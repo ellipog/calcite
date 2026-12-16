@@ -1,17 +1,17 @@
 ---
-title: Persistent and session data
-description: The calcite_v1 functions in the data group.
+title: 持久数据和会话数据
+description: calcite_v1 数据组中的函数。
 ---
 
-# Persistent and session data
+# 持久数据和会话数据
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36).
+由宿主存储、按玩家、实体、区块、世界或全局实例划分的 NBT 记录，随世界保存并记入救援日志（D36）。
 
 ## data_read
 
-Reads a stored record. The host owns the bytes, so they move with their owner across regions and survive reloads.
+读取存储记录。字节由宿主持有，随所有者跨区域移动，重载后仍保留。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name, such as the type that holds it. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | 记录归属的对象类型。 |
+| `key` | `u64` | 所有者的句柄，0 表示全局实例。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 持久数据或会话数据。 |
+| `name` | `str` | 记录名称，例如保存它的类型。 |
 
-结果： `bytes`. The record as an NBT compound, empty if there's none yet.
+结果： `bytes`. 作为 NBT 复合标签返回的记录；尚无记录时为空。
 
 ## data_write
 
-Writes a stored record, saved with the world's autosave and journaled in the rescue journal.
+写入记录。记录随世界自动保存，并写入救援日志。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,17 +44,17 @@ int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name. |
-| `nbt` | `bytes` | The record as an NBT compound. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | 记录归属的对象类型。 |
+| `key` | `u64` | 所有者的句柄，0 表示全局实例。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 持久数据或会话数据。 |
+| `name` | `str` | 记录名称。 |
+| `nbt` | `bytes` | 采用 NBT 复合标签的记录。 |
 
 成功时返回 0。
 
 ## data_remove
 
-Removes a stored record.
+删除存储的记录。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -66,9 +66,9 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | 记录归属的对象类型。 |
+| `key` | `u64` | 所有者的句柄，0 表示全局实例。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 持久数据或会话数据。 |
+| `name` | `str` | 记录名称。 |
 
 成功时返回 0。

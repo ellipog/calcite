@@ -1,17 +1,17 @@
 ---
-title: Entities
-description: The calcite_v1 functions in the entity group.
+title: 实体
+description: calcite_v1 实体组中的函数。
 ---
 
-# Entities
+# 实体
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Entities by handle, and entity snapshots in bulk.
+通过句柄操作实体，以及批量读取实体快照。
 
 ## entity_snapshot
 
-An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those returns `unsupported`.
+实体的位置、速度、生命值和标志。玩家在任何上下文均可读取。在 `mob_ai` 中，读取当前行动生物的即时状态，其他生物取本刻开始调用 `sense` 时的状态；在 `combat` 中由 `combat` 提供程序决定。其他上下文的生物句柄返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
 
-结果： [`layout:EntitySnapshot`](types.md#entitysnapshot). The snapshot.
+结果： [`layout:EntitySnapshot`](types.md#entitysnapshot). 快照。
 
 ## entity_spawn
 
-Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing.
+调用返回后像 `/summon` 一样生成实体。调用中按 `/summon` 的顺序分配 ID 和 UUID；末影龙的部位占用接下来的 ID。由 `/summon` 同时添加的坐骑或乘客（如蜘蛛骑士）在调用的其他生成请求之后取得 ID。仅在命令调用中可用，其他场合返回 `wrong_phase`。对其他世界或调用区域外的位置返回 `out_of_region`，在全局命令中返回 `wrong_scope`，不可召唤的类型或在和平难度下被 `/summon` 拒绝的类型返回 `denied`。调用异常终止则不生成任何实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,16 +41,16 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, vanilla or custom, one that can be summoned. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where, in this region. |
-| `nbt` | `bytes` | Extra entity NBT, or empty. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 可召唤的原版或自定义实体类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 本区域内的生成位置。 |
+| `nbt` | `bytes` | 实体的额外 NBT，也可为空。 |
 
-结果： [`handle:entity`](README.md#handles). The new entity.
+结果： [`handle:entity`](README.md#handles). 新实体。
 
 ## entity_remove
 
-Removes an entity without killing it, dropping nothing.
+移除实体而不是杀死它，不产生掉落物。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,13 +62,13 @@ int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
 
 成功时返回 0。
 
 ## entity_teleport
 
-Asks to teleport an entity, handed over at the barrier when it leaves the region.
+请求传送实体。若离开区域，在屏障处移交。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,14 +80,14 @@ int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t*
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `to` | [`layout:Location`](types.md#location) | 目的地。 |
 
 成功时返回 0。
 
 ## entity_set_velocity
 
-Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, `denied` for another entity and `unsupported` elsewhere.
+设置实体速度。在 `mob_ai` 的 `act` 及目标的 `start`、`stop`、`tick` 中，仅对当前生物可用，与其他指令一起在它移动前执行。在 `sense`、`can_use` 和 `can_continue` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -99,14 +99,14 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `velocity` | [`layout:Vec3`](types.md#vec3) | Blocks per tick, each component finite and at most 10 either way. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `velocity` | [`layout:Vec3`](types.md#vec3) | 单位为方块每刻，各分量必须有限且在 -10 至 10 之间。 |
 
 成功时返回 0。
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+按原版伤害规则和所有战斗提供程序对实体造成伤害。在 `mob_ai` 的 `act` 中仅可作用于当前生物，返回时按 `/damage` 的方式结算。伤害不归功于玩家，所以攻击者若为玩家、有主人的驯养动物或马则返回 `bad_argument`。若生物最近 100 刻内受过玩家伤害，其死亡仍计为该玩家击杀，与原版 `/damage` 相同。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,16 +118,16 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | The damage, before armor: finite and at least 0. |
-| `source` | [`handle:registry_entry`](README.md#handles) | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | The attacking mob, in this region, or null: not a player, nor a tame animal or horse with an owner. 可以是空句柄。 |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `amount` | `f32` | 护甲减免前的伤害，必须为有限数且不小于 0。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 本区域内攻击的生物，或空值。不得为玩家、有主人的驯养动物或马。 可以是空句柄。 |
 
 成功时返回 0。
 
 ## entity_heal
 
-Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+治疗活体实体，不超过其最大生命值。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -139,14 +139,14 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | Health points, finite and at least 0. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `amount` | `f32` | 生命值点数，必须为有限数且不小于 0。 |
 
 成功时返回 0。
 
 ## entity_add_effect
 
-Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+给活体实体施加状态效果。在 `mob_ai` 的 `act` 中仅可作用于当前生物，调用返回时按 `/effect give` 的规则生效。在 `sense` 与 `goal` 返回 `wrong_phase`，目标为其他实体时返回 `denied`，其他场合返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -158,17 +158,17 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
-| `duration` | `i32` | Ticks, at least 1, or -1 for infinite. |
-| `amplifier` | `i32` | The level minus one, from 0 to 255. |
-| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. No other bits. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 状态效果。 |
+| `duration` | `i32` | 持续刻数，至少为 1，或用 -1 表示无限。 |
+| `amplifier` | `i32` | 等级减一，范围 0 至 255。 |
+| `flags` | `u32` | 仅允许以下位：1 环境效果，2 显示粒子，4 显示图标。 |
 
 成功时返回 0。
 
 ## entity_nbt_read
 
-An entity's full NBT, as `/data get entity` shows it.
+实体的完整 NBT，与 `/data get entity` 显示的一致。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -180,13 +180,13 @@ int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
 
-结果： `bytes`. The NBT compound.
+结果： `bytes`. NBT 复合标签。
 
 ## entity_nbt_merge
 
-Merges NBT into an entity, as `/data merge entity` does.
+像 `/data merge entity` 一样把 NBT 合并到实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -198,14 +198,14 @@ int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `nbt` | `bytes` | The NBT compound to merge. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `nbt` | `bytes` | 要合并的 NBT 复合标签。 |
 
 成功时返回 0。
 
 ## entities_in_box
 
-Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were before any entity moved this tick, when the `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns `unsupported`.
+一次调用返回位置落在方框内的全部实体的快照。在 `mob_ai` 调用中，先列玩家，再按刻更新顺序列生物；快照取自 `sense` 开始、任何实体移动前。在 `combat` 调用中由 `combat` 提供程序决定。其他场合返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -217,14 +217,14 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `box` | [`layout:BlockBox`](types.md#blockbox) | The box, in this region. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 本区域内的方框。 |
 
-结果： [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per entity, in a fixed order.
+结果： [`layouts:EntitySnapshot`](types.md#entitysnapshot). 按固定顺序每个实体返回一份快照。
 
 ## mob_navigate
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物像目标的 `moveTo` 一样走向指定点，由导航寻路并移动。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,15 +236,15 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `to` | [`layout:Vec3`](types.md#vec3) | Where to: finite, within 30,000,000 blocks across, and with y between -4,096 and 4,096. |
-| `speed` | `f64` | Its speed modifier, finite and between 0 and 10 inclusive. 1 is its normal walking speed. |
+| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 目的地坐标须有限，水平绝对值不超过 30,000,000 个方块，Y 在 -4,096 至 4,096 之间。 |
+| `speed` | `f64` | 速度倍率，必须有限且在 0 至 10 之间（含端点）。1 为正常步速。 |
 
 成功时返回 0。
 
 ## mob_stop
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物放弃路径。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
 
 成功时返回 0。
 
 ## mob_look_at
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物以正常速度转头朝向指定点。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
+| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 点的坐标须有限，水平绝对值不超过 30,000,000 个方块，垂直绝对值不超过 20,000,000 个方块。 |
 
 成功时返回 0。
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，命令当前生物像攻击目标选择器一样锁定或放弃目标。不可攻击的目标会使生物失去目标，例如死亡实体、创造或旁观模式玩家、恶魂、铁傀儡不会攻击的实体，以及驯养生物的主人。有主人的生物只能选择驯服狼为主人会选择的对象：不会选择主人、苦力怕、恶魂、同一主人的驯服狼、其他驯养动物或驯服的马、主人无法伤害的玩家；主人离线时不选择任何玩家。不能选择的目标仍返回 `ok`，但不留下目标。与原版一样，令苦力怕锁定山羊时会保留原目标。在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`，其他场合或对其他生物返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob, or null for none. 可以是空句柄。 |
+| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `target` | [`handle:entity`](README.md#handles) | 本区域内除当前行动生物外的生物或玩家；空值表示无目标。 可以是空句柄。 |
 
 成功时返回 0。
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+在 `mob_ai` 的 `act` 或目标的 `start`、`stop`、`tick` 中，让当前生物像执行近战目标一样攻击实体。生物思考时，若实体在攻击范围且看得见，就挥击并造成伤害。`mob_set_target` 不会选中的实体（如已死亡的实体或创造模式玩家）以及超出攻击范围或视野的实体不会被击中，但仍返回 `ok`。没有自动控制攻击间隔，插件须设置冷却。有主人的生物只能攻击 `mob_set_target` 允许选中的目标；类型被插件声明接管的驯服狼造成伤害不会给其主人记功。原版中有攻击伤害但无近战攻击的生物（如守卫者、唤魔者、幻术师、女巫、凋灵、鹦鹉、兔子）造成其攻击伤害，史莱姆和岩浆怪按体型造成伤害；苦力怕挥击但不造成伤害。没有攻击伤害的类型（如牛和马）及不伤人的极小史莱姆返回 `unsupported`；在 `sense`、`can_use`、`can_continue` 返回 `wrong_phase`；其他场合或对其他生物发出指令返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,14 +312,14 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | 当前行动的生物。 |
+| `target` | [`handle:entity`](README.md#handles) | 本区域内除当前行动生物外的生物或玩家。 |
 
 成功时返回 0。
 
 ## entity_remove_effect
 
-Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+移除活体实体的状态效果。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -331,7 +331,7 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 状态效果。 |
 
 成功时返回 0。

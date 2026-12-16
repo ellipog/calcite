@@ -1,17 +1,17 @@
 ---
-title: Core
-description: The calcite_v1 functions in the core group.
+title: Núcleo
+description: Funciones de calcite_v1 del grupo principal.
 ---
 
-# Core
+# Núcleo
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation.
+Versión de la ABI, funciones, capacidades, errores, registros y entrada y salida de la invocación actual.
 
 ## abi_version
 
-The host's ABI version. A plugin built against a later minor version checks features before using functions added since.
+La versión de la ABI del anfitrión. Si el plugin se compiló para una versión menor posterior, comprueba las funciones disponibles antes de usar las añadidas desde entonces.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ The host's ABI version. A plugin built against a later minor version checks feat
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
 ```
 
-Resultado: `u32`. The version as `major << 16 | minor`.
+Resultado: `u32`. La versión como `major << 16 | minor`.
 
 ## has_feature
 
-Whether this host provides a feature (`host.has(feature)`).
+Si el anfitrión ofrece una función (`host.has(feature)`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -37,13 +37,13 @@ int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `feature` | `u32` | The feature's bit. |
+| `feature` | `u32` | El bit de la función. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
 ## has_capability
 
-Whether this plugin was granted a capability.
+Si se concedió una capacidad a este plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -55,13 +55,13 @@ int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `capability` | `u32` | The capability's bit. |
+| `capability` | `u32` | El bit de la capacidad. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
 ## last_error
 
-Why the last call in this invocation failed, in words, for logs and messages.
+El motivo del fallo de la última llamada de esta invocación, en forma de texto para registros y mensajes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Why the last call in this invocation failed, in words, for logs and messages.
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `str`. The message, empty if no call has failed.
+Resultado: `str`. El mensaje, vacío si no ha fallado ninguna llamada.
 
 ## log
 
-Writes a line to the server log under the plugin's name.
+Escribe una línea en el registro del servidor con el nombre del plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,14 +87,14 @@ int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr,
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `level` | [`enum:LogLevel`](types.md#loglevel) | How severe the line is. |
-| `message` | `str` | The line. |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | El nivel de gravedad de la línea. |
+| `message` | `str` | La línea del registro. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## plugin_id
 
-The plugin's ID, from its `plugin.toml`.
+El ID del plugin, tomado de su `plugin.toml`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,11 +104,11 @@ The plugin's ID, from its `plugin.toml`.
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `str`. The ID.
+Resultado: `str`. El identificador.
 
 ## invocation_input
 
-The input of the current call from the host, as its `CallKind` describes. Inputs are pulled, so the host never writes into plugin memory uninvited.
+La entrada de la llamada actual del anfitrión, según su `CallKind`. El plugin la recupera, de modo que el anfitrión nunca escribe en la memoria del plugin sin que se lo pidan.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,11 +118,11 @@ The input of the current call from the host, as its `CallKind` describes. Inputs
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. The input.
+Resultado: `bytes`. La entrada.
 
 ## invocation_output
 
-Sets the output of the current call from the host: a provider operation's or service call's result, or a command's suggestions.
+Fija la salida de la llamada actual del anfitrión: el resultado de una operación de proveedor o de una llamada de servicio, o las sugerencias de un comando.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -134,13 +134,13 @@ int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `data` | `bytes` | The output, replacing any set before. |
+| `data` | `bytes` | La salida, que sustituye cualquier valor anterior. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## scratch_read
 
-Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in parts.
+Lee hasta `len` bytes de un búfer temporal a partir de `offset`, para recuperar resultados grandes por partes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,15 +152,15 @@ int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
-| `offset` | `u64` | The first byte to read. |
-| `len` | `u32` | Maximum number of bytes to read. |
+| `buffer` | [`handle:scratch`](README.md#handles) | El búfer. |
+| `offset` | `u64` | El primer byte que se lee. |
+| `len` | `u32` | El número máximo de bytes que se pueden leer. |
 
-Resultado: `bytes`. At most `len` bytes from `offset`, or empty when `offset` is at or past the end.
+Resultado: `bytes`. Hasta `len` bytes desde `offset`, o vacío si `offset` está al final o más allá.
 
 ## scratch_free
 
-Frees a scratch buffer before the invocation ends, which would free it anyway.
+Libera un búfer temporal antes de que termine la invocación, que lo liberaría de todos modos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -172,13 +172,13 @@ int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
+| `buffer` | [`handle:scratch`](README.md#handles) | El búfer. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## take_result
 
-The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer than its buffer, which the host kept, so the caller reads it without running the call again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped when the invocation ends.
+Devuelve el resultado completo de la última llamada de esta invocación cuyo resultado `str`, `bytes` o de estructura no cupo en el búfer y quedó guardado en el anfitrión. No hace falta repetir la llamada. Devuelve `not_found` si no hay nada guardado. Los bytes pertenecen a la invocación: se borran al caber en el búfer, se conservan si este es pequeño y se descartan al terminar la invocación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -188,4 +188,4 @@ The whole result of this invocation's last call whose `str`, `bytes` or layout r
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. The kept result bytes.
+Resultado: `bytes`. Los bytes del resultado guardado.
