@@ -25,7 +25,7 @@ Chunk generation for a dimension, whole or by stage, on chunk worker threads. A 
 
 ## chunk_storage
 
-Where a world's chunks are kept: in memory for ephemeral worlds, or a custom store. Calls come off the tick, like vanilla's chunk I/O.
+处理整个区块的旧版 ABI，不能打开绑定了提供者的世界。使用 `storage_claim` 提供可协商的格式。
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
