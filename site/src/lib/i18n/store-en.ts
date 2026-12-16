@@ -247,7 +247,7 @@ export interface StudioDict {
 	moveUp: string;
 	moveDown: string;
 	fields: Record<DraftField | 'kind', string>;
-	problems: { required: string; format: string; long: string; taken: string; tags: string };
+	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
 	chooseCategory: string;
 	tagsPlaceholder: string;
 	authors: string;
@@ -604,6 +604,8 @@ export const STORE_EN: StoreDict = {
 			upstream: 'Original mod',
 			projectPage: 'Original project page',
 			permission: 'License or permission',
+			commands: 'Commands',
+			trailer: 'Video',
 			description: 'Description',
 		},
 		problems: {
@@ -612,6 +614,7 @@ export const STORE_EN: StoreDict = {
 			long: '{field} is over {n} characters',
 			taken: '{field} is already one of your projects',
 			tags: 'At most {n} tags',
+			commands: 'At most {n} commands',
 		},
 		chooseCategory: 'Choose category',
 		tagsPlaceholder: 'Up to {n}, comma separated',

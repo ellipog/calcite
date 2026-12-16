@@ -16,6 +16,8 @@ import {
 	drafts,
 	draftProblems,
 	fieldsOf,
+	isPageLink,
+	linesOf,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -356,4 +358,23 @@ test('the profile comes from the directory as text', async () => {
 	assert.deepEqual(await saveProfile('tok', p), p);
 	assert.equal(put[0].init.method, 'PUT');
 	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('a draft carries its commands and trailer into the table and back', () => {
+	const cats = ['utility'];
+	const shown = draft({ commands: ['/home set <name>', '/home <name>'], trailer: 'https://example.org/trailer' });
+	assert.deepEqual(draftProblems(shown, cats), []);
+	assert.match(directoryToml(shown), /\ncommands = \["\/home set <name>", "\/home <name>"\]\ntrailer = "https:\/\/example.org\/trailer"\n/);
+	assert.deepEqual(draftProblems(draft({ commands: Array.from({ length: 17 }, (_, i) => `/c${i}`) }), cats), [{ field: 'commands', kind: 'commands', max: 16 }]);
+	for (const c of ['home', '/ home', `/${'x'.repeat(128)}`]) assert.deepEqual(draftProblems(draft({ commands: [c] }), cats), [{ field: 'commands', kind: 'format' }], c);
+	for (const t of ['http://example.org/trailer', 'https://example.org', 'https://example.org/video.zip']) {
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.equal(isPageLink(t), false, t);
+	}
+	assert.deepEqual(linesOf(' /a\n\n/b \n/a'), ['/a', '/b']);
+	const body = fieldsOf(shown);
+	assert.deepEqual([body.commands, body.trailer], [shown.commands, shown.trailer]);
+	assert.deepEqual([fieldsOf(draft()).commands, fieldsOf(draft()).trailer], [null, null]);
+	const back = draftOf({ id: 'teacup', revision: 1, commands: ['/a', 3], trailer: 'https://example.org/trailer' });
+	assert.deepEqual([back?.commands, back?.trailer], [['/a'], 'https://example.org/trailer']);
 });
