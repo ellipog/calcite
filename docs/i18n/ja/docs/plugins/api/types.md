@@ -172,6 +172,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `wrap` | 0 | 次のプロバイダーを包み、`provider_call_next` で呼び出せる。ラッパーは優先度順に合成する。 |
 | `replace` | 1 | ターゲットのシステムを完全に置き換える。ターゲットごとに 1 つのプラグインだけが採用され、競合はログとオペレーター向けチャットで通知される。 |
 
+### WorldOpenState
+
+直近のティック境界における動的ワールドのオープン状態。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `pending` | 0 | まだ公開されていません。 |
+| `ready` | 1 | 公開済みで使用できます。 |
+| `failed` | 2 | ワールドを開けませんでした。 |
+
 ### VirtualKind
 
 パケットにのみ存在するオブジェクトの種類。
@@ -326,6 +336,15 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- |
 | `main` | 0 | メインハンド。 |
 | `off` | 1 | オフハンド。 |
+
+### VirtualInteractAction
+
+プレイヤーが偽のエンティティに対して試みた操作。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `attack` | 0 | 攻撃。 |
+| `interact` | 1 | いずれかの手での使用。 |
 
 ### Face
 

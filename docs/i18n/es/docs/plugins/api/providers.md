@@ -25,7 +25,7 @@ Genera chunks de una dimensión en los hilos de chunks, de forma completa o por 
 
 ## chunk_storage
 
-Dónde se guardan los chunks de un mundo: en memoria para mundos efímeros o en un almacén personalizado. Las llamadas se hacen fuera del tick, como la E/S de chunks de vanilla.
+ABI anterior para chunks completos. No puede abrir un mundo fijado a un proveedor. Usa `storage_claim` para ofrecer un formato negociado.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |

@@ -25,7 +25,7 @@ Gera chunks de uma dimensão nas threads de chunks, por inteiro ou por etapa. Su
 
 ## chunk_storage
 
-Onde os chunks de um mundo são guardados: na memória para mundos efêmeros ou em armazenamento personalizado. As chamadas são feitas fora do tick, como na E/S de chunks do jogo vanilla.
+ABI antiga para chunks inteiros. Não pode abrir um mundo vinculado a um provedor. Use `storage_claim` para oferecer um formato negociado.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
