@@ -41,7 +41,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
-| [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
+| [Eventos](event.md) | Assinatura de eventos, alteração e cancelamento do evento atual e eventos definidos por plugins. |
 | [Comandos](command.md) | Árvores de comandos do Brigadier registradas no carregamento, respostas aos emissores e comandos do console. |
 | [Permissões](permission.md) | Nós de permissão com valores padrão por nível de operador e verificação de permissões. |
 | [Dados persistentes e de sessão](data.md) | Registros NBT mantidos pelo host por jogador, entidade, chunk, mundo ou instância global, salvos junto do mundo e no diário de resgate (D36). |

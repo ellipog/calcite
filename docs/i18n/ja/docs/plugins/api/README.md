@@ -41,7 +41,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
-| [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
+| [イベント](event.md) | イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。 |
 | [コマンド](command.md) | ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。 |
 | [権限](permission.md) | オペレーターレベルに応じた既定値を持つ権限ノードと、その確認。 |
 | [永続データとセッションデータ](data.md) | プレイヤー、エンティティ、チャンク、ワールド、グローバルインスタンスごとにホストが管理する NBT レコード。ワールドに付随して保存し、復旧ジャーナルにも記録します (D36)。 |
