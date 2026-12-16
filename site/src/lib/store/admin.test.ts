@@ -127,6 +127,8 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		official: false,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
 	};
 	const html = renderToStaticMarkup(createElement(Release, { r, onDone: async () => {} }));
 	assert.ok(!html.includes('<img'), html);

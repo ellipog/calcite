@@ -31,6 +31,7 @@ import {
 	saveProfile,
 	STATUSES,
 	tomlString,
+	uploadBundle,
 	uploads,
 	type Draft,
 	type MediaItem,
@@ -71,6 +72,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		decided_at: null,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
 		...over,
 	};
 }
@@ -356,4 +359,13 @@ test('the profile comes from the directory as text', async () => {
 	assert.deepEqual(await saveProfile('tok', p), p);
 	assert.equal(put[0].init.method, 'PUT');
 	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('a bundle upload sends its release notes and Git tag in the query', async () => {
+	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }], 202);
+	await uploadBundle('t', new Blob(['x']), { notes: ' Fixes spawns.\nAnd kettles. ', tag: 'v1.0.0' });
+	await uploadBundle('t', new Blob(['x']), { notes: ' ', tag: '' });
+	assert.match(sent[0].url, /\/uploads\?notes=Fixes\+spawns\.%0AAnd\+kettles\.&tag=v1\.0\.0$/);
+	assert.match(sent[1].url, /\/uploads$/);
+	assert.equal(sent[0].init.method, 'POST');
 });

@@ -334,6 +334,8 @@ export const STORE_PT: StoreDict = {
 		createDraft: 'Criar rascunho',
 		saveDraft: 'Salvar rascunho',
 		draftSaved: 'Rascunho salvo',
+		releaseNotes: 'Notas da versão',
+		gitTag: 'Tag do Git',
 		downloadFile: 'Baixar {file}',
 		profileFields: { name: 'Nome de exibição', bio: 'Bio', website: 'Site', discord: 'Discord', x: 'X' },
 		saveProfile: 'Salvar perfil',

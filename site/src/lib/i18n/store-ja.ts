@@ -329,6 +329,8 @@ export const STORE_JA: StoreDict = {
 		createDraft: '下書きを作成',
 		saveDraft: '下書きを保存',
 		draftSaved: '下書きを保存しました',
+		releaseNotes: 'リリースノート',
+		gitTag: 'Git タグ',
 		downloadFile: '{file} をダウンロード',
 		profileFields: { name: '表示名', bio: '自己紹介', website: 'ウェブサイト', discord: 'Discord', x: 'X' },
 		saveProfile: 'プロフィールを保存',

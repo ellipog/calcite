@@ -255,6 +255,8 @@ export interface StudioDict {
 	createDraft: string;
 	saveDraft: string;
 	draftSaved: string;
+	releaseNotes: string;
+	gitTag: string;
 	downloadFile: string;
 	profileFields: Record<ProfileField, string>;
 	saveProfile: string;
@@ -620,6 +622,8 @@ export const STORE_EN: StoreDict = {
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
 		draftSaved: 'Draft saved',
+		releaseNotes: 'Release notes',
+		gitTag: 'Git tag',
 		downloadFile: 'Download {file}',
 		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
 		saveProfile: 'Save profile',

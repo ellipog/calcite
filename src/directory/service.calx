@@ -61,7 +61,7 @@ import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, 
 import plugin.directory_featured.{Shelf, ShelfProblem, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
-import plugin.directory_mcp.{Result as McpResult, Tool, projects}
+import plugin.directory_mcp.{Result as McpResult, Tool, projects, valid_said}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Staged, StoreError, UploadDraft, feedback_problem}
 import plugin.escape.{escaped}
@@ -437,19 +437,25 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
         StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc, draft) => {
             var submission: Json? = none
             if let d = draft {
-                if d.project != inspection.id {
-                    return [StoreAnswer.Mcp(t, McpResult.Error("manifest_project_mismatch"))]
-                }
-                match store.creator_upload_snapshot(uploader.copy(), d.project.copy(), d.revision) {
-                    ok(some(listing)) => submission = some(wrapped("listing", listing)),
-                    ok(none) => return [StoreAnswer.Mcp(t, McpResult.Error("revision_conflict"))],
-                    err(e) => return [failed(t, e)],
-                }
-                if let Json.Object(fields) = submission.copy() {
-                    var out = fields.copy()
+                var out = LinkedMap<String, Json>()
+                // One from the studio's form names no draft.
+                if not d.project.is_empty() {
+                    if d.project != inspection.id {
+                        return [StoreAnswer.Mcp(t, McpResult.Error("manifest_project_mismatch"))]
+                    }
+                    match store.creator_upload_snapshot(uploader.copy(), d.project.copy(), d.revision) {
+                        ok(some(listing)) => out.insert(String("listing"), listing),
+                        ok(none) => return [StoreAnswer.Mcp(t, McpResult.Error("revision_conflict"))],
+                        err(e) => return [failed(t, e)],
+                    }
                     out.insert(String("notes"), Json.Str(d.notes.copy()))
-                    submission = some(Json.Object(out))
+                } else if not d.notes.is_empty() {
+                    out.insert(String("notes"), Json.Str(d.notes.copy()))
                 }
+                if not d.tag.is_empty() {
+                    out.insert(String("tag"), Json.Str(d.tag.copy()))
+                }
+                submission = some(Json.Object(out))
             }
             let digest = inspection.sha256.copy()
             let before = match store.details(digest.copy()) {
@@ -1023,6 +1029,8 @@ struct Upload {
     account: Account
     ci: CiFacts?
     mcp: McpUpload?
+    // The release notes and Git tag sent with it from the studio's form.
+    said: UploadDraft?
     // Its body's length in bytes.
     size: u64
     thread: Thread
@@ -1559,7 +1567,7 @@ impl Loop {
                     return
                 }
                 parked.req.body = bytes
-                self.upload(parked, account, none, now, some(McpUpload { id: id, draft: draft }))
+                self.upload(parked, account, none, now, some(McpUpload { id: id, draft: draft }), none)
             },
             mcp.Request.Work(id, Tool.Events(project, after), _) => {
                 match self.hooks.creator_events(owner_of(account), project, after) {
@@ -1638,7 +1646,17 @@ impl Loop {
                 let res = answer(200, Json.Object(body)).with_header(String("Set-Cookie"), set_cookie(SESSION_COOKIE, String(), self.secure, 0))
                 self.send(at, res)
             },
-            Route.Upload => self.upload(at, session.account.copy(), none, now, none),
+            Route.Upload => {
+                let q = form_decode(at.req.query.copy())
+                let notes = param(q.copy(), "notes")
+                let tag = param(q, "tag")
+                if not valid_said(notes.copy(), tag.copy()) {
+                    self.bad_request(at)
+                    return
+                }
+                let said: UploadDraft? = if notes.is_empty() and tag.is_empty() { none } else { some(UploadDraft { project: String(), revision: 0, notes: notes, tag: tag }) }
+                self.upload(at, session.account.copy(), none, now, none, said)
+            },
             Route.UploadState(digest) => {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.UploadState(t, digest.copy(), owner_of(session.account)))
@@ -2202,7 +2220,7 @@ impl Loop {
         let badge = official(t.copy(), ci.workflow)
         // Uploads from CI count against the repository owner's account, as the owner's own do.
         let account = Account { provider: String("github"), account: "{t.repository_owner_id}" }
-        self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now, none)
+        self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now, none, none)
     }
 
     fn fetch_keys(mut self, url: own String, now: i64) {
@@ -2245,7 +2263,7 @@ impl Loop {
 
     // An upload from `account`, from CI when `ci` says so: refused over a limit, else inspected
     // on a thread of its own.
-    fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64, rpc: own McpUpload?) {
+    fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64, rpc: own McpUpload?, said: own UploadDraft?) {
         let loc = at.loc
         let usage = match self.db.usage(account.copy(), now) {
             ok(u) => u,
@@ -2295,7 +2313,7 @@ impl Loop {
         parked.req.body = List<u8>()
         let ticket = self.ticket()
         let thread = unsafe { Thread.spawn(InspectTask { ticket: ticket, bytes: bytes, out: self.inspected_to.copy(), waker: self.waker }) }
-        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, mcp: rpc, size: size, thread: thread })
+        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, mcp: rpc, said: said, size: size, thread: thread })
     }
 
     fn inspections_done(mut self, now: i64) {
@@ -2334,7 +2352,7 @@ impl Loop {
                 Inspected.Good(_, inspection, bytes) => {
                     let ci = if let f = u.ci { some(ci_source(f)) } else { none }
                     let t = self.ticket()
-                    let draft = if let m = u.mcp { some(m.draft.copy()) } else { none }
+                    let draft = if let m = u.mcp { some(m.draft.copy()) } else { u.said.copy() }
                     self.store_asks.send(StoreAsk.Stage(t, inspection, bytes, owner_of(u.account), ci, now, loc, draft))
                     let then = if let m = u.mcp { Then.McpStaged(m.id.copy(), u.account.copy(), u.size) } else { Then.Staged(u.account.copy(), u.size) }
                     self.park(t, u.at, then)

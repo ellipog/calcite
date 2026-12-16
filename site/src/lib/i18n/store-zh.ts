@@ -329,6 +329,8 @@ export const STORE_ZH: StoreDict = {
 		createDraft: '创建草稿',
 		saveDraft: '保存草稿',
 		draftSaved: '草稿已保存',
+		releaseNotes: '发布说明',
+		gitTag: 'Git 标签',
 		downloadFile: '下载 {file}',
 		profileFields: { name: '显示名称', bio: '简介', website: '网站', discord: 'Discord', x: 'X' },
 		saveProfile: '保存资料',

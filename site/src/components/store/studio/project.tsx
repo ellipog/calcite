@@ -36,6 +36,7 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 				</small>
 				<small className="when">{utc(intl, u.published_at ?? u.decided_at ?? u.staged_at)}</small>
 			</div>
+			{u.release_notes && <p className="release-notes">{u.release_notes}</p>}
 			{u.feedback && (
 				<>
 					<h3>{d.admin.reviewFeedback}</h3>
@@ -44,6 +45,12 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 			)}
 			<small>
 				{size(intl, d, u.size)} · {d.admin.routes[u.route]} · <code>{u.sha256}</code>
+				{u.tag && (
+					<>
+						{' · '}
+						{s.gitTag} <code>{u.tag}</code>
+					</>
+				)}
 			</small>
 		</li>
 	);
@@ -114,7 +121,7 @@ function Releases({ p }: { p: StudioProject }) {
 		<div className="admin-columns">
 			<section>
 				<h2>{s.uploadBundle}</h2>
-				<UploadForm send={(file) => uploadBundle(token, file)} />
+				<UploadForm send={(file, said) => uploadBundle(token, file, said)} said tag={Boolean(p.draft?.source)} />
 			</section>
 			<section>
 				<h2>{s.history}</h2>

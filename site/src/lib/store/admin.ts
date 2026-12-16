@@ -52,6 +52,9 @@ export interface ReleaseDetails {
 	official: boolean;
 	published_at: number | null;
 	revoked_at: number | null;
+	/** The release notes and Git tag its publisher sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
 }
 
 export const EVENT_TYPES = ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested', 'review.approved', 'review.rejected'] as const;
