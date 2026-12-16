@@ -59,6 +59,7 @@ import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import auth.session.{SessionKeys, iv_pair, x25519_public_der}
 import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
+import protocol.play.{BossOperation, ClientboundBossEvent}
 import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundBlockChangedAck, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundForgetLevelChunk, ClientboundLevelChunkWithLight, ClientboundLogin, ClientboundSectionBlocksUpdate, ServerboundPlayerAction, ServerboundUseItemOn, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, INITIALIZE_CHAT, PlayerInfo, ClientboundSetActionBarText, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ClientboundSetPassengers, ON_GROUND}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
@@ -525,6 +526,7 @@ struct Player {
     // done says where it wasn't: each one it sent and its sequence, each block the server told it
     // there, and each ack.
     spot_log: List<String> = List<String>()
+    boss_events: List<ClientboundBossEvent> = List<ClientboundBossEvent>()
 }
 
 // The dimension's sections, from the lowest, as the overworld has them.
@@ -836,6 +838,8 @@ impl Player {
                         self.digging = none
                         self.pending.clear()
                         self.loaded = false
+                    } else if name == "boss_event" {
+                        self.boss_events.push(ClientboundBossEvent.read(mut r)!)
                     } else if name == "player_info_update" {
                         self.tab_list(ClientboundPlayerInfoUpdate.read(mut r)!.info)
                     } else if name == "player_info_remove" {
@@ -2074,12 +2078,41 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     println("joined: Alice and Bob in online mode, encrypted and compressed, Alice's signed message checks, each client has both with their chat sessions and shows it, and has the world's blocks as the server has them, 16 mobs and a minecart about")
 
     // The restart, after a fresh start, with nothing changed.
+    let boss_from = c.players[alice].boss_events.len()
+    c.enter(String(#"bossbar add calcite:restart {"text":"Restart check"}"#))
+    c.enter(String("bossbar set calcite:restart players Alice"))
+    c.enter(String("bossbar set calcite:restart value 75"))
+    let boss_at = c.now()
+    while c.players[alice].boss_events.len() < boss_from + 2 {
+        if c.now() - boss_at >= WAIT_MS { c.abort("Alice wasn't sent the boss bar and its update") }
+        c.pump(20)
+    }
+    let added_bar = c.players[alice].boss_events[boss_from].copy()
+    let updated_bar = c.players[alice].boss_events[boss_from + 1].copy()
+    if let BossOperation.Add(_) = added_bar.operation {} else {
+        c.abort("Alice wasn't sent a boss bar Add")
+    }
+    if let BossOperation.Progress(progress) = updated_bar.operation {
+        if updated_bar.bar != added_bar.bar or progress != 0.75 {
+            c.abort("Alice wasn't sent the same bar at 75% progress")
+        }
+    } else {
+        c.abort("Alice wasn't sent a boss bar Progress update")
+    }
+    let boss_before = c.players[alice].boss_events.len()
     let chunks_before = [c.players[alice].chunks, c.players[bob].chunks]
     let teleports_before = [c.players[alice].teleports, c.players[bob].teleports]
     let bob_added = c.players[bob].added.len()
     let bob_removed = c.players[bob].removed.len()
     let fresh_from = c.lines.len()
     let (took, gap) = c.restart("restart", |k: Check| k.enter(String("restart")))
+    var removed_bar = false
+    for event in c.players[alice].boss_events[boss_before..] {
+        if let BossOperation.Remove = event.operation {
+            if event.bar == added_bar.bar { removed_bar = true }
+        }
+    }
+    if not removed_bar { c.abort("Alice wasn't sent Remove for the updated boss bar after restart") }
     for i in fresh_from..c.lines.len() {
         if c.lines[i].contains("Changed since the clients joined") or c.lines[i].contains("by transfer") {
             c.abort("the restart after a fresh start, with nothing changed, found a change: {c.lines[i]}")
