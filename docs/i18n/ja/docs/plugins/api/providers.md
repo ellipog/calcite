@@ -74,8 +74,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | そのティックのチャンクの自然スポーンを選びます。 | 操作 ID の後に `chunk`、`category`、`caps` の NBT コンパウンド。 | 出現させるエンティティの NBT リスト。各要素は `type`、`pos`、`nbt` を含みます。 |
-| `special` | 1 | 特殊スポーン処理を実行します。 | 操作 ID の後に `phantom` や `wandering_trader` などのスポーン処理を指定する NBT コンパウンド。 | 出現させるエンティティの NBT リスト。 |
+| `natural` | 0 | そのティックのチャンクの自然スポーンを選びます。 | 操作 ID の後に、`world`（long）、`chunk`（X/Z の int 配列）、`category`（文字列）、`caps`（`count`、`limit` の int と `regional`、`local_eligible` の byte）を持つ NBT コンパウンド。 | バニラに任せるバイト `0`、または最大 16 件のコンパウンドを含む NBT リスト。各要素は `type`（文字列）、`pos`（XYZ の double リスト）、`nbt`（コンパウンド）を持ちます。空のリストはスポーンを抑制します。 |
+| `special` | 1 | 特殊スポーン処理を実行します。 | 操作 ID の後に `world`（long）、`spawner`（名前空間付き文字列）、任意の `origin`（XYZ の double リスト）を持つ NBT コンパウンド。 | バニラに任せるバイト `0`、または最大 16 件のコンパウンドを含む NBT リスト。各要素は `type`（文字列）、`pos`（XYZ の double リスト）、`nbt`（コンパウンド）を持ちます。空のリストはスポーンを抑制します。 |
 
 ## combat
 
