@@ -11,9 +11,12 @@ module test.plugin_vanilla_items
 import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.bundle.{native_ext, target}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
+import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -22,19 +25,29 @@ import registry.registries.{Registries}
 import registry.streams.{Decoded, Streams, network_id}
 import server.log.{Entry}
 import server.configuration.{update_tags}
+import server.link.{Link}
+import server.plugin_resource_pack.{pack_id, settings as pack_settings}
+import std.bytes.{hex}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha1}
+import std.http.{Header, fetch, request}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, use_item, with_registries}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter, Zip}
+import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
+import world.dragon.{BODY as DRAGON_BODY}
 import world.states.{StateCodec}
+import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
+import calcite.{AbiError, Entity, GlobalCtx, Inventory, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, Vec3, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -44,6 +57,12 @@ pub struct Gems {
     content: Content
     join: Join
     consumed: Consumed
+    use_block: UseBlock
+    use_entity: UseEntity
+    inventory_click: InventoryClick
+    died: Died
+    respawn: Respawn
+    changed_world: ChangedWorld
 }
 
 pub struct Content {}
@@ -116,6 +135,128 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
     if count == 2 { try Event.cancel(ctx, true) }
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count}")
+}
+
+@on("player_interact_block")
+pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(face) = e.fields["face"] else fail AbiError { code: -1 }
+    let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
+    if pos[2] == 2 { try Event.cancel(ctx, true) }
+    if pos[2] == 4 {
+        var to = try ctx.player_location(player)
+        to.x += 0.5
+        try ctx.player_teleport(player, to)
+    }
+    let held = e.fields.contains("item")
+    try ctx.log(LOG_LEVEL_INFO, "use block {pos[0]} {pos[1]} {pos[2]} {face} {hand} {held}")
+}
+
+@on("player_interact_entity")
+pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.Long(raw) = e.fields["entity"] else fail AbiError { code: -1 }
+    if raw == 0 { fail AbiError { code: -1 } }
+    let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
+    let snapshot = match ctx.entity_snapshot(Entity { raw: u64.wrap(raw) }) {
+        ok(_) => String("ok"),
+        err(failure) => String(failure.name()),
+    }
+    if hand == 1 {
+        var to = try ctx.player_location(player)
+        to.x += 0.5
+        try ctx.player_teleport(player, to)
+    } else {
+        try Event.cancel(ctx, true)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "use entity {hand} {snapshot}")
+}
+
+@on("inventory_click")
+pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.Long(raw) = e.fields["inventory"] else fail AbiError { code: -1 }
+    let Tag.Int(slot) = e.fields["slot"] else fail AbiError { code: -1 }
+    let Tag.Int(button) = e.fields["button"] else fail AbiError { code: -1 }
+    let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -1 }
+    let inventory = Inventory { raw: u64.wrap(raw) }
+    let size = try ctx.inventory_size(inventory)
+    if action == 5 {
+        if button == 2 {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, "cancel drag finish")
+        }
+        return
+    }
+    if slot != 44 and not (size == 63 and slot == 0) { return }
+    let item = try ctx.inventory_get(inventory, u32.wrap(slot))
+    let read_only = match ctx.inventory_set(inventory, u32.wrap(slot), []) {
+        ok => String("ok"),
+        err(failure) => String(failure.name()),
+    }
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "inventory click {size} {slot} {button} {action} {not item.is_empty()} {read_only}")
+}
+
+@on("entity_death")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let snapshot = try ctx.entity_snapshot(Entity { raw: raw })
+    let zombie = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:zombie"))
+    if snapshot.kind != zombie.raw or snapshot.health != 0.0f32 { fail AbiError { code: -1 } }
+    if let killer = e.player("killer") {
+        if try ctx.player_name(killer) != "Steve" { fail AbiError { code: -1 } }
+        let Tag.Compound(weapon) = e.fields["weapon"] else fail AbiError { code: -1 }
+        let Tag.Compound(components) = weapon["components"] else fail AbiError { code: -1 }
+        let Tag.Compound(enchants) = components["minecraft:enchantments"] else fail AbiError { code: -1 }
+        let Tag.Int(looting) = enchants["minecraft:looting"] else fail AbiError { code: -1 }
+        let xp = e.get<i32>("xp") else fail AbiError { code: -1 }
+        if xp <= 0 { fail AbiError { code: -1 } }
+        var edit = e.copy()
+        let Tag.List(drops) = parse_snbt("[\{id:'minecraft:diamond',count:1\}]")! else fail AbiError { code: -1 }
+        var bytes = List<u8>()
+        encode_any(Tag.List(drops), mut bytes)
+        try ctx.event_set_field("drops", bytes)
+        try edit.set(ctx, "xp", 7i32)
+        try ctx.log(LOG_LEVEL_INFO, "death zombie looting={looting}")
+    } else {
+        if e.fields.contains("weapon") { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "death zombie no credit")
+    }
+}
+
+@on("player_respawn")
+pub fn respawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let location = try ctx.player_location(player)
+    let raw: u64 = e.get("world") ?? 0
+    let before = try ctx.world_name(World { raw: raw })
+    let source = try ctx.world_name(World { raw: location.world })
+    let target = try ctx.world_by_name(String("minecraft:the_end"))
+    var edited = e.copy()
+    let invalid = match edited.set(ctx, "at", Vec3 { x: 30000000.0, y: 80.0, z: 0.5 }) {
+        ok => String("ok"),
+        err(reason) => String(reason.name()),
+    }
+    try edited.set(ctx, "world", target.raw)
+    try edited.set(ctx, "at", Vec3 { x: 100.5, y: 80.0, z: 0.5 })
+    try ctx.log(LOG_LEVEL_INFO, "respawn {source} {before} {invalid}")
+}
+
+@on("player_change_world")
+pub fn changed_world(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let from: u64 = e.get("from") ?? 0
+    let to: u64 = e.get("to") ?? 0
+    let location = try ctx.player_location(player)
+    if location.world != to { fail AbiError { code: -1 } }
+    let left = try ctx.world_name(World { raw: from })
+    let entered = try ctx.world_name(World { raw: to })
+    try ctx.log(LOG_LEVEL_INFO, "changed_world {left} {entered}")
 }
 "#
 
@@ -331,9 +472,9 @@ fn hashed(c: Vanilla, stack: Tag?, w: mut Writer, count: i32? = none) {
 // A click on the inventory menu's `slot` with the left button, picking up or putting down, that
 // says the slot now holds `left`, or `left_count` of it, and the cursor `carried`, as the vanilla
 // client hashes them.
-fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_count: i32? = none) -> List<u8> {
+fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_count: i32? = none, menu: i32 = 0) -> List<u8> {
     var w = Writer.new()
-    w.varint(0)
+    w.varint(menu)
     w.varint(state_id)
     w.i16(slot)
     w.i8(0i8)
@@ -342,6 +483,18 @@ fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_c
     w.i16(slot)
     hashed(c, left, mut w, left_count)
     hashed(c, carried, mut w)
+    return named(String("container_click"), w)
+}
+
+fn drag(c: Vanilla, menu: i32, state: i32, slot: i16, button: i8, carried: own Tag) -> List<u8> {
+    var w = Writer.new()
+    w.varint(menu)
+    w.varint(state)
+    w.i16(slot)
+    w.i8(button)
+    w.varint(5)
+    w.varint(0)
+    hashed(c, some(carried), mut w)
     return named(String("container_click"), w)
 }
 
@@ -355,7 +508,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>
     } else {
         settings.trusted = ["gems"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\"]\n")!
     let vanilla = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
     let startup = host.take_notices()
@@ -401,6 +554,69 @@ fn saved(rig: mut Rig, slot: i32) -> String {
     return answer(mut rig, "data get entity Steve Inventory[\{Slot:{slot}b\}]")
 }
 
+fn death(rig: mut Rig, at: usize, runtime: String) {
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule mob_drops true"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("tp Steve 0.5 -60 0.5 0 0"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:looting\":3\}]"))
+    rig.tick()
+    rig.accept_pending(at)
+    rig.tick()
+    rig.console(String("summon minecraft:zombie 0.5 -60 3.0 \{NoAI:1b,Health:1.0f,Tags:[\"melee\"]\}"))
+    rig.tick()
+    let zombie = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.send(at, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(line(lines(mut rig), "death") == "zombie looting=3", "{runtime}: lethal melee event")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: melee death did not use and clear the client budget")
+    } else {
+        panic("{runtime}: no plugins")
+    }
+    let diamond = answer(mut rig, "data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\},limit=1] Item.id")
+    assert(diamond.contains("minecraft:diamond"), "{runtime}: the edited drop: {diamond}")
+    let xp = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:7s\}]")
+    if not xp.contains("Test passed") {
+        let any_orb = answer(mut rig, "data get entity @e[type=minecraft:experience_orb,limit=1]")
+        let player_xp = answer(mut rig, "data get entity Steve XpTotal")
+        panic("{runtime}: the edited XP: {xp}; orb: {any_orb}; player XP: {player_xp}")
+    }
+    rig.console(String("summon minecraft:zombie 0.5 -60 2.2 \{NoAI:1b,Tags:[\"environment\"]\}"))
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.console(String("kill @e[tag=environment]"))
+    rig.tick()
+    assert(line(lines(mut rig), "death") == "zombie no credit", "{runtime}: server-driven death without player credit")
+    let d = rig.server.driver.value else panic("{runtime}: no plugins")
+    assert(d.host.plugins[0].guard.client == 0 and d.host.client == 0, "{runtime}: console death used the client budget")
+}
+
+fn remote_death(rig: mut Rig, at: usize, runtime: String) {
+    let east = rig.join("East")
+    rig.console("tp East 1024.5 -60 0.5")
+    rig.accept_pending(east)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:iron_sword[minecraft:enchantments={looting:1}]"#)
+    rig.console(#"summon zombie 1024.5 -60 4.5 {NoAI:1b,Health:1f,Tags:["remote_death"]}"#)
+    rig.console("summon evoker_fangs 0.5 -60 4.5 \{Warmup:-6,Owner:{player_owner("Steve")}\}")
+    rig.tick()
+    let victim = tagged_entity(rig, "remote_death").id
+    rig.console("tp @e[tag=remote_death] 0.5 -60 4.5")
+    let region = rig.server.entity_region(0, victim)
+    assert(region != none and region != rig.server.entity_region(0, rig.clients[at].id), "{runtime}: killer must be remote")
+    before_delivery(mut rig)
+    assert(rig.server.living_turn(0, victim)!.1 == 1.0f32, "{runtime}: fangs hit before delivery")
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments={looting:3}]"#)
+    rig.server.barrier()
+    let heard = lines(mut rig)
+    assert(line(heard, "death") == "zombie looting=3", "{runtime}: same-tick weapon swap: {heard}")
+}
+
 fn consume(rig: mut Rig, at: usize, runtime: String) {
     rig.console(String("gamerule natural_health_regeneration false"))
     rig.console(String("gamemode survival Steve"))
@@ -436,6 +652,121 @@ fn consume(rig: mut Rig, at: usize, runtime: String) {
             }
         }
     }
+}
+
+fn use_block_at(z: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
+}
+
+fn expected_client_event(rig: mut Rig, expected: own String) {
+    let heard = lines(mut rig)
+    assert(heard == [expected], "event notices: {heard}")
+    let d = mut rig.server.driver.value else panic("no plugins")
+    assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "event did not use and clear the client budget")
+    d.host.plugins[0].guard.client = 0
+}
+
+fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
+    rig.clients[at].listening = true
+    _ = answer(mut rig, String("item replace entity Steve hotbar.0 with minecraft:stone"))
+    _ = answer(mut rig, String("item replace entity Steve hotbar.8 with minecraft:stone"))
+    _ = answer(mut rig, String("setblock 1 -60 2 minecraft:lever[face=floor,facing=north]"))
+    _ = answer(mut rig, String(#"setblock 1 -60 3 minecraft:chest{Items:[{Slot:0b,id:"minecraft:stone",count:1},{Slot:1b,id:"minecraft:stone",count:4}]}"#))
+    _ = answer(mut rig, String("setblock 1 -60 4 minecraft:lever[face=floor,facing=north]"))
+    _ = answer(mut rig, String("tp Steve 1.5 -60 1.5"))
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.send(at, use_block_at(2, 11))
+    rig.tick()
+    expected_client_event(mut rig, String("use block 1 -60 2 1 0 true"))
+    let unpowered = answer(mut rig, String("execute if block 1 -60 2 minecraft:lever[powered=false]"))
+    assert(unpowered.contains("Test passed"), "cancelled use powered the lever")
+
+    let player_state = rig.clients[at].state_id
+    let from = kept_count(rig, at)
+    rig.send(at, click(c, player_state, 44i16, none, none))
+    rig.tick()
+    expected_client_event(mut rig, String("inventory click 46 44 0 0 true denied"))
+    let inventory = seen(mut c, rig, at, from, "cancelled inventory click")
+    assert(inventory.packets.contains("container_set_content"), "cancelled inventory click did not resync")
+    assert(field(inventory.slots[44].copy()!, "id") == some(Tag.Str(String("minecraft:stone"))), "cancelled click moved the stack")
+
+    _ = answer(mut rig, String("clear Steve minecraft:stone"))
+    rig.send(at, use_block_at(3, 12))
+    rig.tick()
+    expected_client_event(mut rig, String("use block 1 -60 3 1 0 false"))
+    let menu = rig.clients[at].container
+    assert(menu != 0, "allowed use did not open the chest")
+    let menu_state = rig.clients[at].state_id
+    rig.send(at, click(c, menu_state, 0i16, none, none, none, menu))
+    rig.tick()
+    expected_client_event(mut rig, String("inventory click 63 0 0 0 true denied"))
+    let kept = answer(mut rig, String("data get block 1 -60 3 Items[0].id"))
+    assert(kept.contains("minecraft:stone"), "cancelled chest click moved the stack")
+    let stones = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let pickup_state = rig.clients[at].state_id
+    rig.send(at, click(c, pickup_state, 1i16, none, some(stones.copy()), none, menu))
+    rig.tick()
+    assert(answer(mut rig, #"execute unless data block 1 -60 3 Items[{Slot:1b}]"#).contains("Test passed"), "drag setup did not pick up the stack")
+    for (slot, button) in [(-999i16, 0i8), (2i16, 1i8), (-999i16, 2i8)] {
+        let state = rig.clients[at].state_id
+        rig.send(at, drag(c, menu, state, slot, button, stones.copy()))
+        rig.tick()
+    }
+    expected_client_event(mut rig, String("cancel drag finish"))
+    let drag_state = rig.clients[at].state_id
+    rig.send(at, drag(c, menu, drag_state, -999i16, 6i8, stones.copy()))
+    rig.tick()
+    assert(answer(mut rig, #"execute unless data block 1 -60 3 Items[{Slot:2b}]"#).contains("Test passed"), "cancelled drag left a queued slot")
+    var close = Writer.new()
+    close.varint(menu)
+    rig.send(at, named(String("container_close"), close))
+    rig.tick()
+    _ = answer(mut rig, String("clear Steve minecraft:stone"))
+    rig.send(at, use_block_at(4, 13))
+    rig.tick()
+    expected_client_event(mut rig, String("use block 1 -60 4 1 0 false"))
+    assert(rig.server.player_awaiting_teleport(String("Steve")) != none, "block handler did not teleport")
+    assert(answer(mut rig, String("execute if block 1 -60 4 minecraft:lever[powered=false]")).contains("Test passed"), "teleported block user powered the lever")
+    rig.accept_pending(at)
+
+    let seen_before = rig.clients[at].seen.len()
+    _ = answer(mut rig, String("summon chest_minecart 1.5 -60 1.5"))
+    rig.tick()
+    let ids = rig.clients[at].seen.copy()
+    assert(ids.len() > seen_before, "chest minecart not tracked")
+    let from_entity = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: ids[ids.len() - 1], hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    expected_client_event(mut rig, String("use entity 0 unsupported"))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    for i in from_entity..packets.len() {
+        let (kind, _) = packets[i].copy()
+        assert(names[usize.wrap(kind)] != "open_screen", "cancelled use opened the minecart")
+    }
+    let from_teleport = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: ids[ids.len() - 1], hand: 1, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    expected_client_event(mut rig, String("use entity 1 unsupported"))
+    assert(rig.server.player_awaiting_teleport(String("Steve")) != none, "entity handler did not teleport")
+    let after_teleport = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    for i in from_teleport..after_teleport.len() {
+        let (kind, _) = after_teleport[i].copy()
+        assert(names[usize.wrap(kind)] != "open_screen", "teleported entity user opened the minecart")
+    }
+    rig.accept_pending(at)
+
+    _ = answer(mut rig, String(#"summon ender_dragon 2.5 -57 2.5 {DragonPhase:10,Tags:["interact_dragon"]}"#))
+    rig.tick()
+    let dragon = tagged_entity(rig, String("interact_dragon"))
+    _ = answer(mut rig, "tp Steve {dragon.x} {dragon.y} {dragon.z}")
+    rig.accept_pending(at)
+    let body = dragon.id + 1 + i32.wrap(DRAGON_BODY)
+    rig.send(at, packet(ServerboundInteract { entity_id: body, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    expected_client_event(mut rig, String("use entity 0 unsupported"))
 }
 
 // Item tags hold no custom item shown as its base, even where a pack puts it in one.
@@ -524,6 +855,45 @@ fn check_icon(c: Vanilla, r: Registries, runtime: String) {
     _ = rd.varint()!
     if let err(e) = c.streams.read_patch(mut rd, c.codecs, c.r) {
         panic("{runtime}: a vanilla client can't read the icon's components: {e.message}")
+    }
+}
+
+fn respawn_and_change_world(rig: mut Rig, at: usize, runtime: String) {
+    _ = lines(mut rig)
+    _ = answer(mut rig, String("kill Steve"))
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    var requested = Writer.new()
+    requested.varint(0)
+    rig.send(at, named(String("client_command"), requested))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(rig.clients[at].at == (100.5, 80.0, 0.5), "{runtime}: respawn position: {rig.clients[at].at}")
+    let hooks = lines(mut rig)
+    assert(hooks == [String("respawn minecraft:overworld minecraft:overworld bad_argument"), String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: {hooks}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: respawn did not use and clear the client budget")
+    }
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.console(String("execute in minecraft:overworld run tp Steve 0.5 -60 0.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig) == [String("changed_world minecraft:the_end minecraft:overworld")], "{runtime}: expected only the world change for a cross-world teleport")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client == 0, "{runtime}: console teleport used the client budget")
+    }
+    rig.console(String("tp Steve 2.5 -60 0.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig).is_empty(), "{runtime}: a same-world teleport fired a world change")
+    _ = answer(mut rig, String("op Steve"))
+    var command = Writer.new()
+    command.string("execute in minecraft:the_end run tp Steve 100.5 80 0.5", 256)
+    rig.send(at, named(String("chat_command"), command))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig) == [String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: client teleport did not fire a world change")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: client teleport did not use and clear the client budget")
     }
 }
 
@@ -662,6 +1032,10 @@ fn exercise(dir: String, runtime: String) {
     let box_picked = seen(mut c, rig, at, from, "box pick up")
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
     consume(mut rig, at, runtime)
+    interaction_checks(mut c, mut rig, at)
+    death(mut rig, at, runtime)
+    remote_death(mut rig, at, runtime)
+    respawn_and_change_world(mut rig, at, runtime)
     stopped(mut rig)
 }
 
@@ -669,9 +1043,201 @@ fn build(dir: String, wasm: bool) {
     assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\"", wasm), "gems: building the fixture needs calx")
 }
 
+const ASSET_PLUGIN: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return abi.log(token, 2, "pictures loaded")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_token: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return 0
+}
+"#
+
+const ASSET: str = "assets/gems/items/ruby.json"
+
+fn pack_bundle(dir: String, runtime: String, asset: String, data: String, revision: i32) {
+    let folder = join(dir.copy(), "asset-plugins")
+    make_dir_all(folder.copy())!
+    let binary = if runtime == "wasm" { String("pictures.wasm") } else { "pictures.{native_ext()}" }
+    let entry = if runtime == "wasm" { String("plugin.wasm") } else { "native/{target()}.{native_ext()}" }
+    var zip = ZipWriter.new()
+    zip.add("plugin.toml", "id = \"pictures\"\nversion = \"1.0.{revision}\"\napi_version = \"1.0\"\n".to_bytes())
+    zip.add(entry, read(join(dir, "plugins/pack-fixture/plugins/{binary}"))!)
+    zip.add(String(ASSET), asset.to_bytes())
+    zip.add("data/gems/test.json", data.to_bytes())
+    write(join(folder, "pictures.calcite"), zip.finish())!
+}
+
+fn offers(rig: Rig, at: usize, from: usize) -> (List<ClientboundResourcePackPush>, List<ClientboundResourcePackPop>) {
+    var pushes = List<ClientboundResourcePackPush>()
+    var pops = List<ClientboundResourcePackPop>()
+    let packets = rig.clients[at].play_bytes.copy()!
+    for i in from..packets.len() {
+        let (pid, bytes) = packets[i].copy()
+        if pid == ClientboundResourcePackPush.id(State.Play) {
+            var reader = Reader.new(bytes)
+            pushes.push(ClientboundResourcePackPush.read(mut reader)!)
+        } else if pid == ClientboundResourcePackPop.id(State.Play) {
+            var reader = Reader.new(bytes)
+            pops.push(ClientboundResourcePackPop.read(mut reader)!)
+        }
+    }
+    return (pushes, pops)
+}
+
+fn downloads(push: ClientboundResourcePackPush, asset: str) {
+    assert(push.pack == pack_id() and not push.required and push.url.ends_with("/{push.hash}.zip"))
+    let response = fetch(push.url.copy(), timeout_ms: 5000)!
+    assert(response.status == 200 and hex(sha1(response.body)) == push.hash)
+    let archive = Zip.open(response.body)!
+    assert(archive.read_named(String(ASSET))! == asset.to_bytes())
+    assert(archive.find("pack.mcmeta") != none and archive.find("data/gems/test.json") == none)
+    let wrong = fetch("{push.url}?other", timeout_ms: 5000)!
+    assert(wrong.status == 404)
+    var post = request("POST", push.url.copy(), [], [], 5000, 4096)
+    assert(post.wait()!.status == 405)
+    var large = request("GET", push.url.copy(), [Header { name: "X-Test", value: "x".repeat(8192) }], [], 5000, 4096)
+    assert(large.wait()!.status == 431)
+}
+
+fn reload_pack(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver.value {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some(["pictures"]), false) else panic("not readying")
+    }
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "plugin reload timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    rig.settle()
+    if let d = mut rig.server.driver.value { return d.host.take_notices() }
+    return []
+}
+
+fn reloaded(n: Notice) -> bool {
+    if let Notice.Reloaded(_, _, _, _, _) = n { return true }
+    return false
+}
+
+fn resource_pack_host(dir: String, runtime: String, registries: own Shared<Registries>) -> PluginHost {
+    let folder = join(dir.copy(), "asset-plugins")
+    var config = Settings { dir: folder, cache: join(dir.copy(), "asset-cache"), universe: dir.copy(), resource_assets: true }
+    config.budgets.tick_ms = 5000
+    if runtime == "wasm" { config.wasm = some(WasmConfig { allow_download: true }) }
+    else { config.trusted = ["pictures"] }
+    var host = PluginHost.boot(config, [], some(registries))
+    let startup = host.take_notices()
+    assert(host.load_order == [String("pictures")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    return host
+}
+
+fn record_pack_bind_failure(dir: String, runtime: String) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.record(net), join(dir.copy(), "asset-world"), true)
+    server.install_plugins(resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy()))
+    let port = server.listen("127.0.0.1", 0)!
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    let settings = pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!
+    server.start_plugin_resource_pack(settings.copy())
+    let startup = server.take_logs()
+    assert(startup.any(|e| e.message.contains("127.0.0.1:{http}:")), "{startup}")
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    assert(rig.server.players_online() == 1 and offers(rig, at, 0) == ([], []))
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "bind-failure.inputs"), rig.server.take_log())!
+    write_text(join(dir, "bind-failure.port"), "{http}")!
+    stopped(mut rig)
+    reserved.free()
+}
+
+fn replay_pack_bind_failure(dir: String, runtime: String) {
+    let vanilla = load_vanilla_data()
+    let log = read(join(dir.copy(), "bind-failure.inputs"))!
+    let http = read_text(join(dir.copy(), "bind-failure.port"))!!
+    var replay = open_server_on(vanilla, Link.replay(log)!, join(dir.copy(), "asset-replay"), true, false)
+    replay.install_plugins(resource_pack_host(dir, runtime.copy(), vanilla.registries.copy()))
+    replay.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same() and replay.players_online() == 1, report.to_string())
+    println("{runtime} plugin resource pack bind failure replay: {report.to_string()}")
+}
+
+fn resource_pack_case(dir: String, runtime: String, again: bool) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let host = resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "asset-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    reserved.free()
+    server.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!.copy())
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    let (joined, popped) = offers(rig, at, 0)
+    assert(joined.len() == 1 and popped.is_empty(), "{joined}, {popped}")
+    downloads(joined[0], "first")
+    let hash_file = join(dir.copy(), "pack.sha1")
+    if again {
+        assert(read_text(hash_file)!! == joined[0].hash, "pack hash changed after restarting")
+        var from = kept_count(rig, at)
+        pack_bundle(dir.copy(), runtime.copy(), "first", "original", 1)
+        let same = reload_pack(mut rig)
+        assert(same.any(reloaded), "{same}")
+        assert(offers(rig, at, from) == ([], []), "same assets resent the pack")
+        from = kept_count(rig, at)
+        pack_bundle(dir.copy(), runtime.copy(), "second", "original", 2)
+        let changed = reload_pack(mut rig)
+        assert(changed.any(reloaded), "{changed}")
+        let (new, removed) = offers(rig, at, from)
+        assert(new.len() == 1 and removed.len() == 1 and removed[0].pack == some(pack_id()) and new[0].hash != joined[0].hash)
+        downloads(new[0], "second")
+        let expired = fetch(joined[0].url.copy(), timeout_ms: 5000)!
+        assert(expired.status == 404)
+        from = kept_count(rig, at)
+        pack_bundle(dir.copy(), runtime.copy(), "third", "changed", 3)
+        let refused = reload_pack(mut rig)
+        assert(refused.any(|n| match n {
+            Notice.NotReloaded(_, _, Problem.ReloadPacks) => true,
+            _ => false,
+        }), "{refused}")
+        assert(offers(rig, at, from) == ([], []), "refused reload changed the offer")
+        downloads(new[0], "second")
+    } else {
+        write_text(hash_file, joined[0].hash.copy())!
+    }
+    rig.server.stop_plugin_resource_pack()
+    stopped(mut rig)
+    let checked = if again { "reload and restart" } else { "join" }
+    println("{runtime} plugin resource pack {checked} ok")
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
-        exercise(dir, variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native"))
+        let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
+        if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
+            if step == "bind-record" { record_pack_bind_failure(dir, runtime) }
+            else if step == "bind-replay" { replay_pack_bind_failure(dir, runtime) }
+            else { resource_pack_case(dir, runtime, step == "again") }
+        }
+        else { exercise(dir, runtime) }
         return
     }
     let prebuilt = variable("CALCITE_VANILLA_ITEMS_FIXTURES")
@@ -682,6 +1248,10 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             build(dir.copy(), runtime == "wasm")
+            let fixture = temp_dir()!
+            assert(build_plugin(fixture.copy(), "pictures", String(ASSET_PLUGIN), "", runtime == "wasm"))
+            copy_dir_all(join(fixture.copy(), "plugins"), join(dir.copy(), "plugins/pack-fixture/plugins"))!
+            remove_dir_all(fixture)!
         }
         if let root = variable(publish) {
             copy_dir_all(join(dir.copy(), "plugins"), join(root, String(runtime)))!
@@ -692,6 +1262,11 @@ pub fn main() {
         // keeps their files.
         let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        for step in ["first", "again", "bind-record", "bind-replay"] {
+            let pack = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ITEMS_PACK", String(step)).output()!
+            assert(pack.status.success(), "{runtime} resource pack: {pack.text()}{pack.error_text()}")
+            print(pack.text())
+        }
         remove_dir_all(dir)!
         println("{runtime} ok")
     }

@@ -1,0 +1,402 @@
+module test.directory_acceptance
+
+// The G7.8 acceptance round through the plugin directory service (CAL-2281), for a regular plugin
+// and a Mod Port, from uploads by hand and from CI. The service runs on this machine with a fake
+// sign-in provider and CI key set and a throwaway root. For each: a first release left pending,
+// then rejected, is never listed, indexed, served or installed, pinned or not, and CI can't
+// upload it; other bytes under the same version need their own decision, and once one digest of
+// it is approved, other bytes under it are refused at upload and at approval; approved isn't
+// public until it's published; an update from CI stays private while pending and after
+// rejection, with the last approved release still installed and offered, and its verified build
+// badge doesn't skip review; a published update is
+// offered and installed; a takedown (CAL-2284) takes a release out of listings, storage,
+// installs and updates, a server that has it installed being told, and the last approved one is
+// served again; and a revoke does the same but keeps the bytes. A port's listing and signed
+// entry give each supported combination's
+// server and player requirements, the original project's page, its authors and the port's
+// maintainers apart, the license or permission, and its status, unofficial until a review
+// confirms it official.
+//
+// What a server does with the directory is `install` and `update` below, through the fetch on
+// main (`check_directory`, `install_candidate`, `update_check`, `fetch_release`). The install
+// half of `/update --plugins` (CAL-1917) goes in those two, so each case here checks it too.
+import plugin.directory_client.{Source, check_directory, fetch_release}
+import plugin.directory_index.{Directory, Index}
+import plugin.directory_listing.{VERIFIED_CI_BUILD}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{ReleasePin, pin_version}
+import server.i18n.{Locale}
+import std.bytes.{hex}
+import std.fs.{remove_dir_all, temp_dir}
+import std.hash.{sha256}
+import std.http
+import std.http.{Header}
+import std.json.{Json}
+import std.zip.{Writer}
+import test.support.directory_uploads.{DIRECTORY, root}
+import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
+import test.support.fake_github.{FakeGitHub, tag_push}
+
+// The account the fake CI tokens name as the repository's owner, who publishes both projects.
+const PUBLISHER: str = "8999999999990001"
+
+// A plugin's [directory] table.
+const PLUGIN_LISTING: str = "\n[directory]\nsummary = 'Set homes and go back to them'\ncategory = 'utility'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n"
+
+// A port's [directory] table: two supported combinations, each with what the server and the
+// player install, the original project, its credits and the permission.
+const PORT_LISTING: str = "\n[directory]\nsummary = 'Lanterns that light the blocks around them'\ncategory = 'world'\n\n[directory.port]\nupstream = 'Example Lanterns'\nproject_page = 'https://example.invalid/lanterns'\nauthors = ['Example Lanterns Team']\nmaintainers = ['Example Port Team']\nlicense_or_permission = 'Permission from the authors, 2026-12-01'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\n\n[directory.compatibility.players]\nmod = 'Example Lanterns'\nmod_version = '3.2.0'\nloader = 'fabric'\nloader_version = '0.17.0'\n\n[directory.compatibility.players.dependencies]\nexample-api = '>=1.4'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn digest(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+fn items(j: Json?) -> List<Json> {
+    return match j {
+        some(Json.Array(a)) => a.copy(),
+        _ => List<Json>(),
+    }
+}
+
+fn text(j: Json?) -> String {
+    return j?.as_str() ?? String()
+}
+
+// What each round uploads: a regular plugin or a port, under `id`.
+struct Project {
+    id: String
+    port: bool
+}
+
+impl Project {
+    // Its bundle at `version`, `note` changing the bytes.
+    fn bundle(self, version: str, note: str) -> List<u8> {
+        let listing = if self.port { PORT_LISTING } else { PLUGIN_LISTING }
+        var zip = Writer.new()
+        zip.add(String("plugin.toml"), "id = '{self.id}'\nname = 'Sample {self.id}'\nversion = '{version}'\napi_version = '1.0'\nmc_version = '26.4'\nprotocol = [778]\n# {note}\n{listing}".to_bytes())
+        zip.add(String("plugin.wasm"), [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8].to_list())
+        return zip.finish()
+    }
+}
+
+fn directory() -> Directory {
+    return Directory { id: String(DIRECTORY), roots: [root(1)] }
+}
+
+fn source(port: u16) -> Source {
+    return Source.new("http://127.0.0.1:{port}/")!
+}
+
+fn review_in(resp: http.Response) -> Json {
+    return json_of(resp).get(String("upload")) ?? panic("no upload: {String.from_utf8(resp.body.copy()) ?? String()}")
+}
+
+fn pending_sha(resp: http.Response, bytes: List<u8>, what: str) -> String {
+    check(resp.status == 202, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+    let r = review_in(resp)
+    check(r.get(String("state")) == some(Json.Str(String("pending"))), "{what}: pending")
+    let sha = text(r.get(String("sha256")))
+    check(sha == digest(bytes), "{what}: its digest")
+    return sha
+}
+
+// An upload by hand, staged for review.
+fn by_hand(port: u16, mine: List<Header>, bytes: List<u8>, what: str) -> String {
+    return pending_sha(send("POST", port, String("/api/v1/uploads"), mine, bytes.copy()), bytes, what)
+}
+
+// The owner's tag push through the directory's reviewed workflow, with the token ID `jti`.
+fn from_ci(port: u16, gh: FakeGitHub, jti: String, bytes: List<u8>) -> http.Response {
+    var claims = tag_push(unix_now(), AUDIENCE, "jti", "{WORKFLOW}@refs/tags/v1", REVIEWED)
+    claims.insert(String("jti"), Json.Str(jti.copy()))
+    let token = gh.mint(claims)
+    return send("POST", port, String("/api/v1/ci/uploads"), [h("Authorization", "Bearer {token}")], bytes)
+}
+
+fn changed(port: u16, admin: List<Header>, path: String, body: str) {
+    let resp = send("POST", port, path.copy(), admin, String(body).to_bytes())
+    check(resp.status == 200 and json_of(resp).get(String("changed")) == some(Json.Bool(true)), "{path}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+}
+
+fn decide(port: u16, admin: List<Header>, sha: String, body: str) {
+    changed(port, admin, "/api/v1/admin/reviews/{sha}", body)
+}
+
+fn publish(port: u16, admin: List<Header>, sha: String) {
+    changed(port, admin, "/api/v1/admin/publish/{sha}", "")
+}
+
+fn take_down(port: u16, admin: List<Header>, sha: String, reason: str) {
+    let resp = send("POST", port, "/api/v1/admin/takedown/{sha}", admin, "\{\"reason\":\"{reason}\"\}".to_bytes())
+    check(resp.status == 200, "takedown: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
+}
+
+fn revoke(port: u16, admin: List<Header>, sha: String) {
+    changed(port, admin, "/api/v1/admin/revoke/{sha}", "")
+}
+
+// The releases index.json lists, as `id version sha256`.
+fn indexed(port: u16) -> List<String> {
+    let resp = send("GET", port, String("/index.json"), [], [])
+    check(resp.status == 200, "index.json: {resp.status}")
+    var out: List<String> = []
+    for r in items(json_of(resp).get(String("releases"))) {
+        out.push("{text(r.pointer(String("/entry/approval/id")))} {text(r.pointer(String("/entry/approval/version")))} {text(r.pointer(String("/entry/approval/sha256")))}")
+    }
+    return out
+}
+
+// The IDs the store lists.
+fn listed(port: u16) -> List<String> {
+    var out: List<String> = []
+    for l in items(json_of(send("GET", port, String("/api/v1/listings"), [], [])).get(String("listings"))) {
+        out.push(text(l.get(String("id"))))
+    }
+    return out
+}
+
+// The releases the store lists of `id`, newest first.
+fn releases_of(port: u16, id: String) -> List<Json> {
+    let resp = send("GET", port, "/api/v1/listings/{id}", [], [])
+    if resp.status == 404 {
+        return []
+    }
+    check(resp.status == 200, "listing {id}: HTTP {resp.status}")
+    return items(json_of(resp).get(String("releases")))
+}
+
+fn checked(state: String, port: u16) -> Index {
+    return match check_directory(state, directory(), source(port), unix_now(), 0) {
+        ok(i) => i,
+        err(p) => panic("the client refused the directory: {p.describe()}"),
+    }
+}
+
+fn version_pin(v: str) -> ReleasePin {
+    return pin_version(String(v), Locale.En)!
+}
+
+fn exact_pin(v: str, sha: String) -> ReleasePin {
+    let ReleasePin.Version(rv) = version_pin(v) else panic("the pin {v}")
+    return ReleasePin.Exact(rv, sha.copy())
+}
+
+// What a server installs of `id` with `pin`, from the index it checks now: the bundle, fetched
+// and checked, or why not. CAL-1917's `/update --plugins` install goes here beside it.
+fn install(state: String, port: u16, id: String, pin: ReleasePin) -> List<u8> ! String {
+    let index = checked(state, port)
+    let r = index.install_candidate(id, pin) else fail String("no release")
+    return match fetch_release(source(port), index, r) {
+        ok(b) => b.into_bytes(),
+        err(p) => fail p.describe(),
+    }
+}
+
+// What a server that has `installed` is told by an update check from the index it checks now:
+// whether it was withdrawn, and the bundle of the release offered, fetched and checked. As
+// `install`, CAL-1917's update goes here beside it.
+fn update(state: String, port: u16, installed: Review) -> (bool, List<u8>?) ! String {
+    let index = checked(state, port)
+    let found = index.update_check(installed, ReleasePin.Latest)
+    let next = found.next else return (found.withdrawn, none)
+    return match fetch_release(source(port), index, next.copy()) {
+        ok(b) => (found.withdrawn, some(b.into_bytes())),
+        err(p) => fail p.describe(),
+    }
+}
+
+fn installs(state: String, port: u16, id: String, pin: ReleasePin) -> bool {
+    return match install(state, port, id, pin) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+fn offered(state: String, port: u16, installed: Review) -> (bool, List<u8>?) {
+    return match update(state, port, installed) {
+        ok(u) => u,
+        err(e) => panic("an update check: {e}"),
+    }
+}
+
+fn approved(id: String, version: str, sha: String) -> Review {
+    return Review { id: id.copy(), version: String(version), sha256: sha.copy(), decision: Decision.ManuallyApproved }
+}
+
+// `sha`, a release of `id` at `version`, is in no public listing, the signed index, the blob
+// store or any install, pinned to its version or its exact bytes.
+fn kept_private(state: String, port: u16, id: String, version: str, sha: String, what: str) {
+    check(not indexed(port).contains("{id} {version} {sha}"), "{what}: indexed")
+    for r in releases_of(port, id.copy()) {
+        check(text(r.pointer(String("/entry/approval/sha256"))) != sha, "{what}: listed")
+    }
+    refused(send("GET", port, "/blobs/{sha}.calcite", [], []), 404, "not_found", what)
+    check(send("HEAD", port, "/blobs/{sha}.calcite", [], []).status == 404, "{what}: HEAD of its blob")
+    check(not installs(state.copy(), port, id.copy(), exact_pin(version, sha.copy())), "{what}: installed by its exact pin")
+    let pinned = match install(state, port, id, version_pin(version)) {
+        ok(b) => digest(b) != sha,
+        err(_) => true,
+    }
+    check(pinned, "{what}: installed by its version")
+}
+
+// A port's listing and signed entry: each supported combination's server and player
+// requirements, the original project's page, its authors and the port's maintainers apart, the
+// license or permission, and the status the review gave.
+fn port_listed(state: String, port: u16, id: String, sha: String, status: str) {
+    var listing = Json.Null
+    for r in releases_of(port, id.copy()) {
+        if text(r.pointer(String("/entry/approval/sha256"))) == sha {
+            listing = r.get(String("entry")) ?? Json.Null
+        }
+    }
+    var signed = Json.Null
+    for r in checked(state, port).releases() {
+        if r.sha256 == sha {
+            signed = r.entry.copy()
+        }
+    }
+    check(listing != Json.Null and listing == signed, "the port's listing is its signed entry")
+    let p = listing.get(String("port")) ?? Json.Null
+    check(text(p.get(String("upstream"))) == "Example Lanterns" and text(p.get(String("project_page"))) == "https://example.invalid/lanterns", "the original project and its page: {p}")
+    check(p.get(String("authors")) == some(Json.Array([Json.Str(String("Example Lanterns Team"))].to_list())) and p.get(String("maintainers")) == some(Json.Array([Json.Str(String("Example Port Team"))].to_list())), "authors and maintainers apart: {p}")
+    check(text(p.get(String("license_or_permission"))) == "Permission from the authors, 2026-12-01", "the permission: {p}")
+    check(text(p.get(String("status"))) == status, "{status}: {p}")
+    let rows = items(listing.get(String("compatibility")))
+    check(rows.len() == 2, "two combinations: {rows.len()}")
+    for row in rows {
+        check(text(row.get(String("mc_version"))) == "26.4" and row.get(String("protocol")) == some(Json.Int(778)) and text(row.pointer(String("/server/calcite_version"))) == "0.1.0", "the server's requirements: {row}")
+    }
+    let players = rows[0].get(String("players")) ?? Json.Null
+    check(text(players.get(String("mod"))) == "Example Lanterns" and text(players.get(String("mod_version"))) == "3.2.0" and text(players.get(String("loader"))) == "fabric" and text(players.get(String("loader_version"))) == "0.17.0", "the player's mod and loader: {players}")
+    check(text(players.pointer(String("/dependencies/example-api"))) == ">=1.4", "and its client dependency: {players}")
+    check(text(rows[1].get(String("players"))) == "no_client_install", "a combination players install nothing for")
+}
+
+// One project's round, by hand and from CI, `jti` naming its CI tokens.
+fn round(port: u16, admin: List<Header>, mine: List<Header>, gh: FakeGitHub, p: Project, jti: str) {
+    let client = temp_dir()!
+    let id = p.id.copy()
+
+    // A first release, pending and then rejected, isn't public in any way, and CI can't upload
+    // an ID's first release.
+    let first_try = p.bundle("1.0.0", "first try")
+    let first_try_sha = by_hand(port, mine.copy(), first_try.copy(), "a first release")
+    check(not listed(port).contains(id.copy()), "a pending first release listed")
+    kept_private(client.copy(), port, id.copy(), "1.0.0", first_try_sha.copy(), "a pending first release")
+    check(not installs(client.copy(), port, id.copy(), ReleasePin.Latest), "a pending first release installed")
+    refused(from_ci(port, gh, "{jti}-0", p.bundle("1.0.0", "from CI first")), 409, "refused", "a first release from CI")
+    decide(port, admin.copy(), first_try_sha.copy(), #"{"decision":"reject","feedback":"Not yet."}"#)
+    check(not listed(port).contains(id.copy()), "a rejected first release listed")
+    kept_private(client.copy(), port, id.copy(), "1.0.0", first_try_sha.copy(), "a rejected first release")
+    check(not installs(client.copy(), port, id.copy(), ReleasePin.Latest), "a rejected first release installed")
+
+    // Other bytes under 1.0.0 need their own decision. Once one is approved, other bytes under
+    // it are refused at upload and at approval, and approved isn't public until it's published.
+    let first = p.bundle("1.0.0", "first")
+    let first_sha = by_hand(port, mine.copy(), first.copy(), "the first release again")
+    let twin_sha = by_hand(port, mine.copy(), p.bundle("1.0.0", "a twin"), "other bytes under it")
+    decide(port, admin.copy(), first_sha.copy(), #"{"decision":"approve"}"#)
+    refused(send("POST", port, "/api/v1/admin/reviews/{twin_sha}", admin.copy(), String(#"{"decision":"approve"}"#).to_bytes()), 409, "unchanged", "approving other bytes of an approved version")
+    refused(send("POST", port, String("/api/v1/uploads"), mine.copy(), p.bundle("1.0.0", "a replacement")), 409, "refused", "uploading other bytes of an approved version")
+    refused(from_ci(port, gh, "{jti}-1", p.bundle("1.0.0", "a replacement from CI")), 409, "refused", "the same from CI")
+    check(not listed(port).contains(id.copy()), "an approved release listed before it's published")
+    kept_private(client.copy(), port, id.copy(), "1.0.0", first_sha.copy(), "approved, not published")
+    publish(port, admin.copy(), first_sha.copy())
+    check(listed(port).contains(id.copy()) and indexed(port).contains("{id} 1.0.0 {first_sha}"), "published: listed and indexed")
+    let blob = send("GET", port, "/blobs/{first_sha}.calcite", [], [])
+    check(blob.status == 200 and blob.body == first, "its blob served")
+    check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == first, "installed")
+    check(install(client.copy(), port, id.copy(), exact_pin("1.0.0", first_sha.copy()))! == first, "installed by its exact pin")
+    kept_private(client.copy(), port, id.copy(), "1.0.0", first_try_sha.copy(), "the rejected bytes of a published version")
+    kept_private(client.copy(), port, id.copy(), "1.0.0", twin_sha.copy(), "the unapproved bytes of a published version")
+    if p.port {
+        port_listed(client.copy(), port, id.copy(), first_sha.copy(), "unofficial")
+    } else {
+        check((releases_of(port, id.copy())[0].pointer(String("/entry/port")) ?? Json.Null) == Json.Null, "a plugin's entry has no port")
+    }
+    let installed = approved(id.copy(), "1.0.0", first_sha.copy())
+
+    // An update from CI, pending and then rejected, stays private, and the last approved release
+    // is still what's installed and what an update check leaves in place.
+    let rejected_sha = pending_sha(from_ci(port, gh, "{jti}-2", p.bundle("1.1.0", "rejected")), p.bundle("1.1.0", "rejected"), "an update from CI")
+    for what in ["a pending update", "a rejected update"] {
+        kept_private(client.copy(), port, id.copy(), "1.1.0", rejected_sha.copy(), what)
+        let (gone, next) = offered(client.copy(), port, installed.copy())
+        check(not gone and next == none, "{what} offered")
+        check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == first, "{what}: the last approved release installed")
+        if what == "a pending update" {
+            decide(port, admin.copy(), rejected_sha.copy(), #"{"decision":"reject","feedback":"Crashes on start."}"#)
+        }
+    }
+
+    // An approved update from CI is offered once it's published, and installed. A port's review
+    // can confirm it official.
+    let newer = p.bundle("1.2.0", "from CI")
+    let newer_sha = pending_sha(from_ci(port, gh, "{jti}-3", newer.copy()), newer.copy(), "an update from CI")
+    decide(port, admin.copy(), newer_sha.copy(), if p.port { #"{"decision":"approve","official":true}"# } else { #"{"decision":"approve"}"# })
+    kept_private(client.copy(), port, id.copy(), "1.2.0", newer_sha.copy(), "an approved update, not published")
+    let (_, before) = offered(client.copy(), port, installed.copy())
+    check(before == none, "an unpublished update offered")
+    publish(port, admin.copy(), newer_sha.copy())
+    let (gone, next) = offered(client.copy(), port, installed.copy())
+    check(not gone and next == some(newer.copy()), "the published update offered")
+    check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == newer, "and installed")
+    check(releases_of(port, id.copy())[0].pointer(String("/entry/provenance_badge")) == some(Json.Str(String(VERIFIED_CI_BUILD))), "the update has the verified build badge, and it still waited for review")
+    if p.port {
+        port_listed(client.copy(), port, id.copy(), newer_sha.copy(), "confirmed_official")
+        port_listed(client.copy(), port, id.copy(), first_sha.copy(), "unofficial")
+    }
+
+    // Taken down, the update is neither listed, served, installed nor offered, not even from an
+    // index a server checked before the takedown, and a server that has it installed is told it's
+    // withdrawn. The last approved release is listed and installed again. Revoking that too
+    // leaves nothing to install.
+    let stale = checked(client.copy(), port)
+    let stale_release = stale.install_candidate(id.copy(), ReleasePin.Latest) ?? panic("no release before the takedown")
+    refused(send("POST", port, "/api/v1/admin/takedown/{newer_sha}", admin.copy(), []), 400, "bad_request", "a takedown without a reason")
+    take_down(port, admin.copy(), newer_sha.copy(), "Mines on players' machines")
+    kept_private(client.copy(), port, id.copy(), "1.2.0", newer_sha.copy(), "an update taken down")
+    let fetched = match fetch_release(source(port), stale, stale_release) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    check(not fetched, "an update taken down fetched from an earlier index")
+    let (still, nothing) = offered(client.copy(), port, installed.copy())
+    check(not still and nothing == none, "an update taken down offered")
+    let (withdrawn, older) = offered(client.copy(), port, approved(id.copy(), "1.2.0", newer_sha.copy()))
+    check(withdrawn and older == none, "a server that had it told it's withdrawn, and offered nothing older")
+    check(listed(port).contains(id.copy()) and indexed(port).contains("{id} 1.0.0 {first_sha}"), "the last approved release listed and indexed again")
+    check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == first, "and installed again")
+    revoke(port, admin.copy(), first_sha.copy())
+    kept_private(client.copy(), port, id.copy(), "1.0.0", first_sha.copy(), "a revoked first release")
+    check(not installs(client.copy(), port, id.copy(), ReleasePin.Latest), "nothing left to install")
+    let (also_gone, none_left) = offered(client.copy(), port, installed)
+    check(also_gone and none_left == none, "a server that has it told it's withdrawn")
+    remove_dir_all(client)!
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    let svc = started(service_settings(dir.copy(), gh, true, "{DISK_BLOBS}[limits]\nuploads_per_hour = 100\n"))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let admin = write_headers(admin_session, admin_form)
+    let mine = write_headers(me, my_form)
+    round(port, admin.copy(), mine.copy(), gh, Project { id: String("homes"), port: false }, "jti-homes")
+    println("ok plugin")
+    round(port, admin.copy(), mine.copy(), gh, Project { id: String("lanterns"), port: true }, "jti-lanterns")
+    println("ok port")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

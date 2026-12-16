@@ -159,9 +159,19 @@ heap-mb = 512
 
 `--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
 
+[相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
+
+### 插件资源包 {#plugin-resource-packs}
+
+在 `calcite.properties` 中同时设置 `plugin-resource-pack-bind`（例如 `127.0.0.1:8660`）和 `plugin-resource-pack-url`（例如 `https://packs.example.org/`），即可提供插件资源。两项默认为空。监听地址是服务端本地地址，URL 必须可供玩家访问。使用反向代理时，请原样转发 URL 路径。
+
+Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果多个插件提供相同路径，最后加载的插件优先，冲突会记入日志。玩家加入时会收到生成的资源包，它与 `resource-pack` 分开。插件重载成功且内容变化时，只替换生成的资源包。`data/` 的改动仍需重启才能应用到插件；原版 `/reload` 不会重新生成此资源包。
+
 ### 插件目录 {#the-plugin-directory}
 
-`update --plugins` 会从插件目录获取签名的密钥列表和索引。`calcite.properties` 中的三个设置决定使用哪个目录：
+`update --plugins` 会从插件目录获取签名的密钥列表和索引。即使服务端程序已是最新版本，它也会把索引中已知的已安装 `.calcite` 包更新到获批的较新版本。安装前会验证获批的确切 ID、版本和 SHA-256。`--force` 不会绕过审批。如果已安装的版本之后被目录撤下，它会提示并保留该版本不变。插件变更需要冷重启，玩家会断开连接。定时更新不会安装插件。
+
+`calcite.properties` 中的三个设置决定使用哪个目录：
 
 | 设置 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -190,7 +200,7 @@ heap-mb = 512
    `BUNDLES` 中的每个新包都会像官方目录检查上传那样被检查，然后列入索引。`OUT` 中会生成 `keys.json`、`index.json` 和 `blobs/`。
 3. 原样上传 `OUT`，把 `plugin-directory-url` 设为它的地址，`plugin-directory-id` 设为 ID，`plugin-directory-root-keys` 设为根密钥。
 
-请保留 `STATE`，不要对外提供：每个索引都从它上次签名的编号往后编号，而 Calcite 会拒绝比已见过的更旧的索引，以及编号相同的另一个索引。如果丢失了 `STATE`，请用根密钥签名一个 `--index-floor` 大于上一个索引编号的密钥列表。索引有效期为 7 天（可用 `--days` 缩短），且不会超过密钥列表中在线密钥的截止时间，请在到期前重新签名。新包按文件名顺序列入索引，Calcite 把每个插件最后列入的版本当作其最新版本。包离开 `BUNDLES` 后，其版本仍会保留在索引中，直到用 `--withdraw SHA256` 永久撤下。当有包被拒绝或已被 `OUT` 中的索引撤下、密钥列表比 `OUT` 中的旧、索引编号不大于 `OUT` 中的编号，或 `OUT` 中有目录文件以外的内容时，`sign-index` 不会向 `OUT` 写入任何内容。
+请保留 `STATE`，不要对外提供：每个索引都从它上次签名的编号往后编号，而 Calcite 会拒绝比已见过的更旧的索引，以及编号相同的另一个索引。如果丢失了 `STATE`，请用根密钥签名一个 `--index-floor` 大于上一个索引编号的密钥列表。索引有效期为 7 天（可用 `--days` 缩短），且不会超过密钥列表中在线密钥的截止时间，请在到期前重新签名。新包按文件名顺序列入索引，Calcite 把每个插件最后列入的版本当作其最新版本。包离开 `BUNDLES` 后，其版本仍会保留在索引中，直到用 `--withdraw SHA256` 永久撤下。`--reason TEXT` 会把撤下原因与每个被撤下的版本一起记录在 `STATE` 中。当有包被拒绝或已被 `OUT` 中的索引撤下、密钥列表比 `OUT` 中的旧、索引编号不大于 `OUT` 中的编号，或 `OUT` 中有目录文件以外的内容时，`sign-index` 不会向 `OUT` 写入任何内容。
 
 ### 迁移插件文件 {#migrating-plugin-files}
 

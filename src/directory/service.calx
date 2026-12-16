@@ -32,7 +32,8 @@
 ///   the service's memory: 16 at the default 128 MiB need 2 GiB;
 /// - time out clients that send slowly, and limit the connections and requests from one
 ///   address, to `GET /api/v1/sign-in` and `/blobs/` above all, since those need no account;
-/// - cache `/blobs/`, whose answers never change;
+/// - not cache `/blobs/` in a shared cache: each blob served whole counts as a download, and a
+///   cache would hide them. Its answers say `private`, so a cache that follows them doesn't;
 /// - serve the media host at its own host name, take no body there, and cache `/media/` as its
 ///   answers say: a year for an image, a minute for a 404, and never a `/preview/` address. A
 ///   takedown or revoke doesn't reach an image a cache keeps: purge its `/media/` address.
@@ -51,7 +52,7 @@ import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
 import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -64,7 +65,7 @@ import plugin.directory_mcp.{Result as McpResult, Tool, projects}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Staged, StoreError, UploadDraft, feedback_problem}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_media_blocked, directory_media_full, directory_media_off, directory_media_owner, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_media_blocked, directory_media_full, directory_media_off, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -134,11 +135,60 @@ fn mcp_store(store: DirectoryStore, owner: Owner, tool: Tool) -> McpResult ! Sto
     }
 }
 
+// What the creator pages ask of the store (CAL-2248): the publisher's draft listings, one saved,
+// a new one at revision 0, or removed, and their profile, or a new one at a time.
+enum StudioAsk {
+    Projects(Owner)
+    Save(Owner, String, i64, Json)
+    Remove(Owner, String)
+    Profile(Owner)
+    SetProfile(Owner, Json, i64)
+}
+
+// A draft listing saved as the MCP tools save it, answered as `GET /api/v1/projects` lists it.
+fn save_project(store: DirectoryStore, owner: Owner, id: String, revision: i64, fields: Json) -> McpResult ! StoreError {
+    let call = if revision == 0 { Tool.Create(id.copy(), fields.copy()) } else { Tool.Update(id.copy(), revision, fields.copy()) }
+    if let McpResult.Error(code) = try projects(store, owner.copy(), call) {
+        return McpResult.Error(code)
+    }
+    let rows = try store.studio_projects(owner, id)
+    return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
+}
+
+fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreError {
+    match ask {
+        StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.studio_projects(owner, String()))),
+        StudioAsk.Save(owner, id, revision, fields) => return try save_project(store, owner, id, revision, fields),
+        StudioAsk.Remove(owner, id) => {
+            if not (try store.remove_creator_project(owner, id)) {
+                return McpResult.Error("project_not_found")
+            }
+            return McpResult.Data(Json.Bool(true))
+        },
+        StudioAsk.Profile(owner) => return McpResult.Data(try store.creator_profile(owner) ?? empty_profile()),
+        StudioAsk.SetProfile(owner, profile, now) => {
+            try store.set_creator_profile(owner, profile.copy(), now)
+            return McpResult.Data(profile)
+        },
+    }
+}
+
+// The creator pages' answer to what the store said, `key` naming its member.
+fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
+    return match value {
+        McpResult.Data(v) => answer(200, wrapped(key, v)),
+        McpResult.Error("invalid_listing") => refusal(400, "bad_request", directory_bad_request(loc)),
+        McpResult.Error("project_exists_or_limit") => refusal(409, "project_exists", directory_project_exists(loc)),
+        McpResult.Error("revision_conflict") => refusal(409, "revision_conflict", directory_revision_conflict(loc)),
+        McpResult.Error(_) => refusal(404, "not_found", directory_not_found(loc)),
+    }
+}
+
 // What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
 // are the loop's clock, read when the request came.
 enum StoreAsk {
     // The published blob under this digest, or only its size, for `HEAD`.
-    Download(u64, String)
+    Download(u64, String, i64)
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
     // did, and the uploader's language.
@@ -148,6 +198,7 @@ enum StoreAsk {
     UploadState(u64, String, Owner)
     // A page of the reviews staged for this publisher.
     Uploads(u64, Owner, String?, usize)
+    Studio(u64, StudioAsk)
     // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
     Decisions(u64)
@@ -155,7 +206,10 @@ enum StoreAsk {
     // its feedback.
     Decide(u64, String, Decision, bool, String, Owner, i64)
     Publish(u64, String, i64)
-    Revoke(u64, String, Owner, i64)
+    // A revoke of the release of this digest, with the admin's reason if they gave one, and a
+    // takedown of it, with their reason (CAL-2284).
+    Revoke(u64, String, String?, Owner, i64)
+    TakeDown(u64, String, String, Owner, i64)
     // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
     // it was offered to, or forced by an admin.
     Offer(u64, String, Owner, Owner, i64)
@@ -163,8 +217,8 @@ enum StoreAsk {
     Force(u64, String, Owner, ForcedReason, Owner, i64)
     // The repositories the plugin ID's owner takes CI uploads from.
     CiRepositories(u64, String, Owner, List<i64>)
-    Listings(u64, String?, usize)
-    Listing(u64, String)
+    Listings(u64, String?, usize, i64)
+    Listing(u64, String, i64)
     // The featured shelves, and new ones on an admin's say.
     Featured(u64)
     SetFeatured(u64, List<Shelf>, Owner, i64)
@@ -367,8 +421,12 @@ fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i6
 // the index lists, a new index first, so the loop serves it before it answers.
 fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: u64, ask: own StoreAsk, resigned: mut bool) -> List<StoreAnswer> {
     return match ask {
-        StoreAsk.Download(t, digest) => match store.download(digest) {
-            ok(some(d)) => [StoreAnswer.Blob(t, some(d.bytes))],
+        StoreAsk.Download(t, digest, now) => match store.download(digest) {
+            ok(some(d)) => {
+                // A count that fails doesn't keep the bytes from the client.
+                if let err(_) = store.count_download(d.release.copy(), now) {}
+                [StoreAnswer.Blob(t, some(d.bytes))]
+            },
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
         },
@@ -405,6 +463,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             }
         },
         StoreAsk.Mcp(t, tool, owner) => match mcp_store(store, owner, tool) {
+            ok(value) => [StoreAnswer.Mcp(t, value)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Studio(t, studio) => match studio_store(store, studio) {
             ok(value) => [StoreAnswer.Mcp(t, value)],
             err(e) => [failed(t, e)],
         },
@@ -462,13 +524,28 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => [failed(t, e)],
             }
         },
-        StoreAsk.Revoke(t, digest, admin, now) => {
-            let event = match revoke_event(store, digest.copy()) {
+        StoreAsk.Revoke(t, digest, reason, admin, now) => {
+            let event = match revoke_event(store, digest.copy(), "revoked") {
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
             match store.published_size(digest.copy()) {
-                ok(was) => match store.revoke(digest.copy(), admin, now) {
+                ok(was) => match store.revoke(digest.copy(), admin, reason, now) {
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(false) => [StoreAnswer.Changed(t, some(false))],
+                    err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
+                },
+                err(e) => [failed(t, e)],
+            }
+        },
+        // A takedown changes what the index lists as a revoke does: only when it was listed.
+        StoreAsk.TakeDown(t, digest, reason, admin, now) => {
+            let event = match revoke_event(store, digest.copy(), "taken_down") {
+                ok(e) => e,
+                err(e) => return [failed(t, e)],
+            }
+            match store.published_size(digest.copy()) {
+                ok(was) => match store.take_down(digest.copy(), admin, reason, now) {
                     ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
                     err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
@@ -508,12 +585,18 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(b) => [StoreAnswer.Changed(t, some(b))],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Listings(t, after, limit) => match store.listings(after, limit) {
-            ok(list) => [StoreAnswer.Listed(t, list)],
+        StoreAsk.Listings(t, after, limit, now) => match store.listings(after, limit) {
+            ok(list) => match store.counted(list, now) {
+                ok(counted) => [StoreAnswer.Listed(t, counted)],
+                err(e) => [failed(t, e)],
+            },
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Listing(t, id) => match store.listing(id) {
-            ok(list) => [StoreAnswer.Listed(t, list)],
+        StoreAsk.Listing(t, id, now) => match store.listing(id) {
+            ok(list) => match store.counted(list, now) {
+                ok(counted) => [StoreAnswer.Listed(t, counted)],
+                err(e) => [failed(t, e)],
+            },
             err(e) => [failed(t, e)],
         },
         StoreAsk.Handovers(t, id) => match store.handover_records(id) {
@@ -644,12 +727,13 @@ fn release_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreE
     return some(StoreAnswer.Event(kind, review_data(d.review.copy(), d.publisher.copy())))
 }
 
-// The event a revoke of `digest` makes if it changes anything: its project is updated.
-fn revoke_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreError {
+// The event a revoke or takedown of `digest` makes if it changes anything: its project is
+// updated, with `change` saying which.
+fn revoke_event(store: DirectoryStore, digest: String, change: str) -> StoreAnswer? ! StoreError {
     let d = try store.details(digest) else return none
     let owned = try store.owner(d.review.id.copy())
     let owner = owned ?? d.publisher.copy()
-    return some(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(d.review.id.copy(), owner, d.review.version.copy())))
+    return some(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(d.review.id.copy(), owner, d.review.version.copy(), change)))
 }
 
 // Where the image the media host was asked for with ticket `t` is: an approved one shown on a
@@ -977,6 +1061,8 @@ enum Then {
     Pending(usize)
     Uploads(usize)
     Listings(usize)
+    // A creator page's draft listings or profile, answered in this member.
+    Studio(str)
     // The reviews decided last.
     Decisions
     // The releases of this plugin ID.
@@ -1340,7 +1426,7 @@ impl Loop {
                 if at.req.method == "HEAD" {
                     self.store_asks.send(StoreAsk.Head(t, digest))
                 } else {
-                    self.store_asks.send(StoreAsk.Download(t, digest))
+                    self.store_asks.send(StoreAsk.Download(t, digest, now))
                 }
                 self.park(t, at, Then.Blob)
             },
@@ -1350,12 +1436,12 @@ impl Loop {
                     return
                 }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Listings(t, page.after.copy(), page.limit))
+                self.store_asks.send(StoreAsk.Listings(t, page.after.copy(), page.limit, now))
                 self.park(t, at, Then.Listings(page.limit))
             },
             Route.Listing(id) => {
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Listing(t, id.copy()))
+                self.store_asks.send(StoreAsk.Listing(t, id.copy(), now))
                 self.park(t, at, Then.Listing(id))
             },
             Route.Handovers(id) => {
@@ -1382,6 +1468,19 @@ impl Loop {
             self.public_waiting += 1
         }
         self.waiting.push(Waiting { ticket: t, at: at, then: then })
+    }
+
+    // Asks the store what a creator page asked for, and answers with it.
+    fn studio(mut self, at: own Parked, ask: own StudioAsk) {
+        let key = match ask {
+            StudioAsk.Projects(_) => "projects",
+            StudioAsk.Save(_, _, _, _) => "project",
+            StudioAsk.Remove(_, _) => "removed",
+            _ => "profile",
+        }
+        let t = self.ticket()
+        self.store_asks.send(StoreAsk.Studio(t, ask))
+        self.park(t, at, Then.Studio(key))
     }
 
     fn bad_request(mut self, at: own Parked) {
@@ -1554,6 +1653,32 @@ impl Loop {
                 self.store_asks.send(StoreAsk.Uploads(t, owner_of(session.account), page.after.copy(), page.limit))
                 self.park(t, at, Then.Uploads(page.limit))
             },
+            Route.Projects => self.studio(at, StudioAsk.Projects(owner_of(session.account))),
+            Route.SaveProject(id) => {
+                let fields = long_body_json(at.req.body, LONG_BODY_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let revision: i64 = match fields.get(String("revision")) ?? Json.Null {
+                    Json.Null => 0,
+                    Json.Int(asked) => if asked >= 1 and asked <= 2147483647 { asked } else { -1 },
+                    _ => -1,
+                }
+                if revision < 0 {
+                    self.bad_request(at)
+                    return
+                }
+                self.studio(at, StudioAsk.Save(owner_of(session.account), id.copy(), revision, fields))
+            },
+            Route.RemoveProject(id) => self.studio(at, StudioAsk.Remove(owner_of(session.account), id.copy())),
+            Route.Profile => self.studio(at, StudioAsk.Profile(owner_of(session.account))),
+            Route.SetProfile => {
+                let profile = profile_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                self.studio(at, StudioAsk.SetProfile(owner_of(session.account), profile, now))
+            },
             Route.Handover(id) => {
                 let to = owner_in(body_json(at.req.body) ?? Json.Null, "to") else {
                     self.bad_request(at)
@@ -1610,8 +1735,36 @@ impl Loop {
                 self.park(t, at, Then.Change)
             },
             Route.Revoke(digest) => {
+                // No body, `{}` or a null reason revokes without one.
+                var reason: String? = none
+                if not at.req.body.is_empty() {
+                    let doc = body_json(at.req.body) else {
+                        self.bad_request(at)
+                        return
+                    }
+                    let given = match doc.get(String("reason")) ?? Json.Null {
+                        Json.Null => false,
+                        _ => true,
+                    }
+                    if given {
+                        let kept = reason_in(doc) else {
+                            self.bad_request(at)
+                            return
+                        }
+                        reason = some(kept)
+                    }
+                }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Revoke(t, digest.copy(), owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Revoke(t, digest.copy(), reason, owner_of(session.account), now))
+                self.park(t, at, Then.Change)
+            },
+            Route.TakeDown(digest) => {
+                let reason = reason_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.TakeDown(t, digest.copy(), reason, owner_of(session.account), now))
                 self.park(t, at, Then.Change)
             },
             Route.ForceHandover(id) => {
@@ -2378,6 +2531,7 @@ impl Loop {
                         if let err(e) = self.db.log_unkept_upload(account, size, now) { self.note("{e}") }
                         self.send(at, mcp.result(id, value))
                     },
+                    Then.Studio(key) => self.send(at, studio_answer(key, value, loc)),
                     _ => self.unavailable(at),
                 }
             },
@@ -2450,7 +2604,7 @@ impl Loop {
             },
             StoreAnswer.Changed(_, some(false)) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
             StoreAnswer.Unserved(_, digest) => {
-                self.note("the publish or revoke of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
+                self.note("the publish, revoke or takedown of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
                 self.timer.unserved(now)
                 self.send(at, unserved())
             },
@@ -2471,9 +2625,13 @@ impl Loop {
             StoreAnswer.Media(_, rows) => self.media_answered(at, then, rows),
             StoreAnswer.Listed(_, list) => {
                 let media_url = self.media_url()
+                let described = match then {
+                    Then.Listing(_) => true,
+                    _ => false,
+                }
                 var items: List<Json> = []
                 for l in list {
-                    items.push(listed_json(l, media_url.copy()))
+                    items.push(listed_json(l, media_url.copy(), described))
                 }
                 var body = LinkedMap<String, Json>()
                 // Before the first index is signed, the listings are as of no index.

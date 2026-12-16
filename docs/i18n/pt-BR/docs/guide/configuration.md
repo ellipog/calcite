@@ -159,9 +159,19 @@ Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
 
+As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por jogador. Os [sons e partículas](../plugins/worlds-and-blocks.md) podem ser enviados a um jogador ou a quem estiver por perto.
+
+### Pacotes de recursos de plugins {#plugin-resource-packs}
+
+Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
+
+O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Os jogadores recebem o pacote gerado ao entrar, separadamente de `resource-pack`. Um recarregamento de plugins bem-sucedido substitui apenas o pacote gerado se o conteúdo mudar. Alterações em `data/` ainda exigem reinício para recarregar plugins; o comando original `/reload` não gera o pacote novamente.
+
 ### O diretório de plugins {#the-plugin-directory}
 
-`update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Três configurações do `calcite.properties` escolhem qual:
+`update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Ele atualiza os pacotes `.calcite` instalados que constam nesse índice para versões posteriores aprovadas, mesmo quando o binário do servidor já está atualizado. Antes de instalar, verifica o ID, a versão e o SHA-256 exatos que foram aprovados. `--force` não pula a aprovação. Se o diretório retirou depois uma versão instalada, ele avisa e a deixa como está. Alterações nos plugins exigem um reinício completo, que desconecta os jogadores. Atualizações agendadas não instalam plugins.
+
+Três configurações do `calcite.properties` escolhem o diretório:
 
 | Configuração | Padrão | O que define |
 | --- | --- | --- |
@@ -190,7 +200,7 @@ Um diretório próprio pode ser arquivos simples em uma hospedagem estática, as
    Cada pacote novo em `BUNDLES` é verificado como o diretório oficial verifica um envio, e listado. `OUT` recebe `keys.json`, `index.json` e `blobs/`.
 3. Envie `OUT` como está e defina `plugin-directory-url` com o endereço dele, `plugin-directory-id` com o ID e `plugin-directory-root-keys` com a chave raiz.
 
-Guarde `STATE` e não o sirva: cada índice é numerado a partir do último que ele assinou, e o Calcite recusa um índice mais antigo, ou outro com o mesmo número. Se `STATE` se perder, faça a raiz assinar uma lista de chaves com `--index-floor` acima do último índice. Um índice vale por 7 dias, ou menos com `--days`, e nunca além do fim da chave online na lista de chaves, então assine de novo antes que ele expire. Os pacotes novos são listados pela ordem do nome do arquivo, e o Calcite considera o último listado de um plugin como a release mais recente dele. Uma release continua listada depois que o pacote dela sai de `BUNDLES`, até que `--withdraw SHA256` a retire para sempre. `sign-index` não escreve nada em `OUT` quando um pacote é recusado ou foi retirado pelo índice de lá, a lista de chaves é mais antiga que a que está lá, o índice teria número igual ou menor que o de lá, ou `OUT` contém algo além dos arquivos do diretório.
+Guarde `STATE` e não o sirva: cada índice é numerado a partir do último que ele assinou, e o Calcite recusa um índice mais antigo, ou outro com o mesmo número. Se `STATE` se perder, faça a raiz assinar uma lista de chaves com `--index-floor` acima do último índice. Um índice vale por 7 dias, ou menos com `--days`, e nunca além do fim da chave online na lista de chaves, então assine de novo antes que ele expire. Os pacotes novos são listados pela ordem do nome do arquivo, e o Calcite considera o último listado de um plugin como a release mais recente dele. Uma release continua listada depois que o pacote dela sai de `BUNDLES`, até que `--withdraw SHA256` a retire para sempre. `--reason TEXT` guarda o motivo em `STATE` com cada release que ela retira. `sign-index` não escreve nada em `OUT` quando um pacote é recusado ou foi retirado pelo índice de lá, a lista de chaves é mais antiga que a que está lá, o índice teria número igual ou menor que o de lá, ou `OUT` contém algo além dos arquivos do diretório.
 
 ### Migração de arquivos de plugins {#migrating-plugin-files}
 
