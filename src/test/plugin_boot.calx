@@ -69,7 +69,7 @@ import calcite.abi
 import calcite.{Abilities, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import calcite.kit.{recall, remember, to_bytes}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
-import calcite.{LOG_LEVEL_INFO, STATUS_PENDING, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
+import calcite.{LOG_LEVEL_INFO, STATUS_PENDING, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import calcite.{CALL_KIND_PROVIDER, STATUS_WRONG_SCOPE}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
 import std.nbt.{Tag}
@@ -259,7 +259,9 @@ fn on_load(ctx: u64) -> i32 {
         if abi.provider_claim(ctx, PROVIDER_CHUNK_STORAGE, "testmod:store", PROVIDER_MODE_REPLACE, 0, mut claim) != STATUS_UNSUPPORTED {
             return -16
         }
-        if abi.storage_claim(ctx, "testmod:store", 7, mut claim) != 0 or abi.storage_claim(ctx, "testmod:store", 8, mut claim) != STATUS_CONFLICT {
+        var mismatch = List<u8>()
+        let format = if abi.data_read(ctx, 0, 0, 0, "WrongStorageFormat", mut mismatch) > 0 { 9u32 } else { 7u32 }
+        if abi.storage_claim(ctx, "testmod:store", format, mut claim) != 0 or abi.storage_claim(ctx, "testmod:store", 8, mut claim) != STATUS_CONFLICT {
             return -17
         }
         if abi.storage_claim(ctx, "testmod:close-fails", 8, mut claim) != 0 { return -78 }
@@ -378,7 +380,7 @@ fn said(command: str) -> List<u8> {
     return out
 }
 
-fn dynamic_world(ctx: u64, restarting: bool, storage: str) -> i32 {
+fn dynamic_world(ctx: u64, restarting: bool, storage: str, refused: bool = false) -> i32 {
     let name = String("testmod:provider")
     let phase = recall(ctx, String("provider-phase")) ?? 0
     var handle = recall(ctx, String("provider-world")) ?? 0u64
@@ -394,6 +396,10 @@ fn dynamic_world(ctx: u64, restarting: bool, storage: str) -> i32 {
         var state = 0u32
         if abi.world_open_state(ctx, handle, mut state) != 0 { return -111 }
         if state == WORLD_OPEN_STATE_PENDING { return 0 }
+        if refused and state == WORLD_OPEN_STATE_FAILED {
+            remember(ctx, String("provider-phase"), 5u64)!
+            return abi.log(ctx, LOG_LEVEL_INFO, "provider world refused")
+        }
         if state != WORLD_OPEN_STATE_READY { return -112 }
         if restarting or phase == 4 {
             if abi.log(ctx, LOG_LEVEL_INFO, "provider world reopened") != 0 { return -116 }
@@ -574,6 +580,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == 0 and target == u64(EVENT_TICK_START) {
         if (ctx >> 56) & 0xf != u64(SCOPE_GLOBAL) { return -11 }
         var mode = List<u8>()
+        if abi.data_read(ctx, 0, 0, 0, "DynamicRefused", mut mode) > 0 { return dynamic_world(ctx, true, "testmod:store", true) }
         if abi.data_read(ctx, 0, 0, 0, "DynamicReopen", mut mode) > 0 { return dynamic_world(ctx, true, "testmod:store") }
         if abi.data_read(ctx, 0, 0, 0, "DynamicStorage", mut mode) > 0 { return dynamic_world(ctx, false, "testmod:store") }
         if abi.data_read(ctx, 0, 0, 0, "DynamicSectionReopen", mut mode) > 0 { return dynamic_world(ctx, true, "testmod:sections") }
@@ -1140,7 +1147,7 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     check(entities.close() == none and stores.drain_rest().is_empty(), "shared journal store did not close")
 }
 
-fn dynamic_startup(dir: String) {
+fn dynamic_startup(dir: String, wasm: bool) {
     let binary = variable("CALCITE_BOOT_SERVER") else return
     let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
     let startup = join(dir.copy(), "production-dynamic")
@@ -1161,6 +1168,11 @@ fn dynamic_startup(dir: String) {
     let opened = read(handle)!
     check(not pinned.is_empty() and opened.len() == 8, "dynamic world did not open its pinned provider")
     let identity = pin_read(world)!!.world.to_string()
+    for missing in [false, true] {
+        for mixed in [false, true] {
+            shared_startup_policy(server, startup, wasm, missing, mixed, identity.copy())
+        }
+    }
     let rescue = "{startup}/rescue/world"
     var lines = List<Entry>()
     let setup = JournalSetup { folder: rescue, level: String("world"), max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("journal") }
@@ -1230,16 +1242,21 @@ fn dynamic_sections_startup(dir: String) {
     check(recovered == after, "dynamic section restart lost the shared delta")
 }
 
-fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: String) {
+fn dynamic_mode(startup: String, mode: String, mismatch: bool = false) {
     var data = LinkedMap<String, DataTag>()
     data.insert(String("CalcitePluginData"), DataTag.Int(PLUGIN_DATA_FORMAT))
     data.insert(String("plugin"), DataTag.String(String("testmod")))
     var records = LinkedMap<String, DataTag>()
     records.insert(mode.copy(), DataTag.Compound(LinkedMap<String, DataTag>()))
+    if mismatch { records.insert(String("WrongStorageFormat"), DataTag.Compound(LinkedMap<String, DataTag>())) }
     var entries = LinkedMap<String, DataTag>()
     entries.insert(String(), DataTag.Compound(records))
     data.insert(String("entries"), DataTag.Compound(entries))
     write_bytes("{startup}/plugins-data/testmod/global.dat", NbtFile.new(DataTag.Compound(data)).encode())!
+}
+
+fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: String) {
+    dynamic_mode(startup, mode)
     var child = Command.new(binary).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
     var logs = List<String>()
     var reopened = false
@@ -1256,6 +1273,73 @@ fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: St
     if child.wait_timeout(30000) == none { child.kill() }
     let result = child.wait()
     check(reopened and result.status.success(), "dynamic provider lifecycle:\n{logs.join(String("\n"))}\n{result.text()}")
+}
+
+fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bool, mixed: bool, identity: String) {
+    let startup = "{source}-policy-{missing}-{mixed}"
+    copy_dir_all(source, startup.copy())!
+    let world = "{startup}/world"
+    let provider = "{world}/dimensions/testmod/provider/storage"
+    let pin = read("{provider}/pin.txt")!
+    let handle = read("{provider}/testmod/handle")!
+    let rescue = "{startup}/rescue/world"
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1, id: String("0112"), started_ms: 1, prefix: String("journal") }
+    var journal = Journal.open(setup, world.copy(), mut lines)
+    let key = spatial_key("dimensions/testmod/provider/entities", ChunkPos { x: 9, z: 0 })
+    let next = [42u8; 16]
+    let record = shared_provider_record(key, 1, identity.copy(), ProviderMutation { base: none, next: next, payload: [] })!
+    let player = Uuid.parse("e39e5865-8988-44cc-a9d5-9c3fbc8f802a")!
+    let player_key = "players/data/{player.to_string()}.dat"
+    var player_data = JavaHashMap<String, Tag>()
+    player_data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    player_data.insert(String("UUID"), Tag.IntArray(player.ints()))
+    let player_bytes = gzipped(Tag.Compound(player_data))
+    let save = (player_key.copy(), 1u64, player_bytes.copy())
+    var orders = List<JournalRevision>()
+    journal.add_shared(1, if mixed { [save.copy()] } else { [] }, [record], mut lines, mut orders)
+    if not mixed { journal.add(2, [save], mut lines) }
+    check(journal.active() and orders.len() == 1, "policy fixture did not sync")
+    journal.close()
+    let journals = journal_files(rescue, "journal")
+    let file = journals[journals.len() - 1].1.copy()
+    let saved = read(file.copy())!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let plugin = "{startup}/plugins/testmod.{ext}"
+    let disabled = "{startup}/testmod.{ext}"
+    if missing { rename(plugin.copy(), disabled.copy())! }
+    dynamic_mode(startup, "DynamicRefused", mismatch: not missing)
+    let marker = if missing { "Done (" } else { "provider world refused" }
+    var child = Command.new(server.copy()).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var logs = List<String>()
+    var ready = false
+    var refused = false
+    while let line = child.read_line(30000) {
+        ready = ready or line.contains("Done (")
+        refused = refused or line.contains(marker)
+        logs.push(line.copy())
+        if ready and refused { break }
+    }
+    if ready {
+        if let err(_) = child.write_text("stop\n") { child.kill() }
+    }
+    if child.wait_timeout(30000) == none { child.kill() }
+    let result = child.wait()
+    let output = "{logs.join(String("\n"))}\n{result.text()}"
+    let reason = if missing { "the pinned storage plugin testmod is not enabled" } else { "testmod does not offer pinned format 7" }
+    check(output.contains("pinned world testmod:provider ({identity})") and output.contains(reason), "wrong provider refusal:\n{output}")
+    check(read("{provider}/pin.txt")! == pin and read("{provider}/testmod/handle")! == handle, "provider opened or pin changed")
+    if mixed {
+        check(not ready and read(file)! == saved and not is_file("{world}/{player_key}"), "mixed batch was not left intact:\n{output}")
+    } else {
+        check(ready and refused and result.status.success() and read("{world}/{player_key}")! == player_bytes, "unrelated player recovery or world refusal failed:\n{output}")
+    }
+    if missing { rename(disabled, plugin)! }
+    run_dynamic_startup(server, startup, "DynamicReopen", "provider world reopened")
+    var expected = List<u8>()
+    expected.extend(next)
+    expected.extend([0u8; 4])
+    check(read("{provider}/testmod/record")! == expected and read("{world}/{player_key}")! == player_bytes, "restored provider did not recover the pending batch")
 }
 
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity: String, wasm: bool) {
@@ -1275,7 +1359,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     check(read(pin_file)! == pin_bytes, "dynamic storage refusal changed the pin")
     shared_provider_gate(dir.copy(), mut host, true)
     shared_provider_gate(dir.copy(), mut host, false)
-    dynamic_startup(dir.copy())
+    dynamic_startup(dir.copy(), wasm)
     dynamic_sections_startup(dir.copy())
     let factory = host.storage_factory("testmod:store", 7, "{dir}/wire-store")!
     let world = WorldId.mint()
