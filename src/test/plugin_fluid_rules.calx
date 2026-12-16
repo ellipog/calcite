@@ -1,0 +1,140 @@
+module test.plugin_fluid_rules
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build, mob_server, same_lines}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.support.plugin_fluid_fixtures.{FLUID_FIXTURE}
+
+struct Run {
+    states: List<u32>
+    logs: List<String>
+    log: List<u8>
+}
+
+fn fixtures(dir: String, calx: String, wasm: bool) {
+    let mode = if wasm { "wasm" } else { "native" }
+    let dest = join(dir.copy(), String(mode))
+    let source = if wasm { "wasm-src" } else { "native-src" }
+    build(dir, calx, source, "fluid_test", String(FLUID_FIXTURE), dest.copy(), wasm: wasm)
+    let extension = if wasm { "wasm" } else { native_ext() }
+    copy(join(dest.copy(), "fluid_test.{extension}"), join(dest.copy(), "fluid_wrap.{extension}"))!
+    write_text(join(dest, "fluid_wrap.toml"), "id = \"fluid_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"world_write\"]\n")!
+}
+
+fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    var s = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
+        universe: join(dir, "universe-{name}"), trusted: ["fluid_test", "fluid_wrap"], replays: replaying,
+    }
+    s.budgets.tick_ms = 5000
+    if mode == "wasm" { s.wasm = some(WasmConfig { allow_download: true }) }
+    var h = PluginHost.start(s, [])
+    assert(h.plugins.len() == 2, "expected both {mode} fluid rule plugins, got {h.plugins.len()}: {h.take_notices()}")
+    for p in h.plugins { assert(p.runtime == mode, "expected {mode}, got {p.runtime}") }
+    h.bind_registries(v.registries.copy())
+    _ = h.take_notices()
+    return h
+}
+
+fn traces(notices: List<Notice>) -> List<String> {
+    var lines = List<String>()
+    for n in notices {
+        if let Notice.Log(id, _, text) = n { lines.push("{id} {text}") }
+        if let Notice.Faulted(f) = n { lines.push("{f}") }
+    }
+    return lines
+}
+
+fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> Run {
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{mode}"))
+    let port = server.listen("127.0.0.1", 0)!
+    if mode != "plain" { server.install_plugins(host(v, dir, mode, mode, false)) }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.command(String("gamerule spawn_mobs false"))
+    rig.server.command(String("gamerule random_tick_speed 0"))
+    rig.server.command(String("forceload add -16 -16 47 15"))
+    rig.tick_n(20)
+    rig.server.command(String("setblock 26 -59 2 minecraft:stone"))
+    for x in [2, 8, 14, 20, 26, 32] {
+        rig.server.command("setblock {x} -58 2 minecraft:water")
+    }
+    rig.server.command(String("setblock 32 -58 2 minecraft:air"))
+    rig.tick_n(7)
+    var states = List<u32>()
+    for x in [2, 8, 14, 20] { states.push(rig.server.block_state_for_test(0, x, -59, 2)) }
+    states.push(rig.server.block_state_for_test(0, 27, -58, 2))
+    states.push(rig.server.block_state_for_test(0, 32, -59, 2))
+    var logs = List<String>()
+    if let d = mut rig.server.driver.value { logs = traces(d.host.take_notices()) }
+    let log = if record {
+        _ = rig.server.take_logs()
+        rig.server.take_log()
+    } else { [] }
+    stopped(mut rig)
+    return Run { states: states, logs: logs, log: log }
+}
+
+fn replay(v: Vanilla, dir: String, log: own List<u8>) -> List<String> {
+    var server = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-replay"))
+    server.install_plugins(host(v, dir, "replay", "native", true))
+    let result = server.replay_all()
+    assert(result.same(), "fluid replay differs: {result.to_string()}")
+    let d = mut server.driver.value else panic("no host after replay")
+    return traces(d.host.take_notices())
+}
+
+fn exercise(dir: String) {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let plain = scene(v, dir.copy(), "plain", false)
+    let recorded = scene(v, dir.copy(), "native", true)
+    assert(plain.states.len() == 6 and plain.states[0] != 0 and plain.states[1] != 0 and plain.states[2] != 0 and plain.states[3] != 0 and plain.states[4] != 0 and plain.states[5] == 0, "vanilla spread fixture: {plain.states}")
+    assert(recorded.states == [0u32, 0u32, plain.states[2], plain.states[3], 0u32, 0u32], "fluid veto, keep, invalid fallback, delegation, override and stale tick: {recorded.states}, vanilla {plain.states}; logs {recorded.logs}")
+    assert(recorded.logs.contains(String("fluid_wrap fluid tick 2 -58 2")) and recorded.logs.contains(String("fluid_test fluid spread 2 -58 2 0")), "both layers and both ops ran: {recorded.logs}")
+    assert(not recorded.logs.contains(String("fluid_test fluid tick 32 -58 2")), "stale scheduled tick called the plugin")
+    set_workers(4)
+    let again = replay(v, dir.copy(), recorded.log)
+    same_lines(recorded.logs, again, String("fluid rules replayed on four workers"))
+    if is_dir(join(dir.copy(), "wasm")) {
+        let wasm = scene(v, dir, "wasm", false)
+        assert(wasm.states == recorded.states, "Wasmtime spread: {wasm.states}, native {recorded.states}")
+        same_lines(recorded.logs, wasm.logs, String("fluid rules on Wasmtime"))
+        println("ok fluid rules on native and Wasmtime, replay 1 to 4 workers")
+    } else {
+        assert(variable("CI") == none, "fluid rules Wasmtime fixtures are required on CI")
+        println("ok fluid rules on native, skipped Wasmtime without wasm-ld")
+    }
+    set_workers(original)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_FLUID_FIXTURES") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? which("calx") else panic("the fluid rules fixtures need calx")
+    make_dir_all(dir.copy())!
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    fixtures(dir.copy(), calx.copy(), false)
+    if which("wasm-ld") != none { fixtures(dir.copy(), calx, true) }
+    let child = Command.new(current_exe()).arg("plugin_fluid_rules").env("CALCITE_FLUID_FIXTURES", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print("{child.text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

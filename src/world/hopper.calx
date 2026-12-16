@@ -120,7 +120,7 @@ pub struct Hoppers {
 /// one pulled where it isn't full, and where either moved, it waits 8 ticks and its `setChanged`.
 pub fn hopper_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, hoppers: mut Hoppers) ! Thrown {
     if let ejected = try hopper_tick_eject(f, mut level, state, x, y, z, mut hoppers) {
-        try hopper_tick_suck(f, mut level, state, x, y, z, ejected, hoppers)
+        _ = try hopper_tick_suck(f, mut level, state, x, y, z, ejected, hoppers)
     }
 }
 
@@ -133,7 +133,7 @@ pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
     let pos = BlockPos { x: x, y: y, z: z }
     hoppers.ticked.insert(pos.pack(), level.time_now())
     let occupied = level.tick_hopper_cooldown(pos) else return none
-    if not f.get_bool(state, "enabled") {
+    if not f.state_enabled(state) {
         return none
     }
     if not occupied {
@@ -148,9 +148,12 @@ pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
     // A merge that only adjusts two existing counts needs no slot arrays. Keep
     // both notifications: tryMoveInItem and ejectItems each call setChanged.
     let (into, side) = output_of(f, state, pos)
-    if try level.merge_hopper_item(f, pos, into) {
+    let into_ticked = (hoppers.ticked.get(into.pack()) ?? 0) >= (hoppers.ticked.get(pos.pack()) ?? 0)
+    if try level.merge_hopper_item(f, pos, into, into_ticked) {
         try touch(f, mut level, into.x, into.y, into.z)
-        try touch(f, mut level, into.x, into.y, into.z)
+        if level.has_nearby_comparator(into.x, into.y, into.z) {
+            try touch(f, mut level, into.x, into.y, into.z)
+        }
         return some(true)
     }
     var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: level.container_items(x, y, z, 5) }
@@ -164,12 +167,12 @@ pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
 /// Second phase of `HopperBlockEntity.pushItemsTick`: runs `suckInItems` against the live
 /// `hopper_world` (seeing any items dropped during `ejectItems`) and applies the 8-tick cooldown
 /// and `setChanged` when either phase moved an item (CAL-1475).
-pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, ejected: bool, hoppers: Hoppers) ! Thrown {
+pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, ejected: bool, hoppers: Hoppers) -> bool ! Thrown {
     var changed = ejected
-    // With a slot free, check the live sources before materializing the hopper again.
-    // A possibly full hopper must check its inventory before asking for the chunk above.
-    let possibly_full = level.block_entity_list_len(x, y, z, "Items") >= 5
-    if possibly_full or level.has_hopper_entities(x, y, z) or not level.is_loaded(x, y + 1, z) or (try level.state(f, x, y + 1, z)) != f.ids.air_state {
+    // With air above and no entities to pull, nothing can be sucked whether full or not.
+    let above_empty = not level.has_hopper_entities(x, y, z) and level.is_loaded(x, y + 1, z) and (try level.state(f, x, y + 1, z)) == f.ids.air_state
+    if not above_empty {
+        let possibly_full = level.block_entity_list_len(x, y, z, "Items") >= 5
         var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: level.container_items(x, y, z, 5) }
         let full = possibly_full and match level.world_loot() {
             some(shared) => hopper_full(me, shared.value),
@@ -191,6 +194,7 @@ pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
         level.keep_block_entity_value(x, y, z, "TransferCooldown", Tag.Int(8))
         try touch(f, mut level, x, y, z)
     }
+    return changed
 }
 
 /// `HopperBlockEntity.entityInside` of the hopper `state` at x, y, z and the item entity `item`
@@ -210,7 +214,7 @@ pub fn hopper_inside<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: 
         return
     }
     // `isOnCooldown`, more than 0 left.
-    if (level.block_entity_int(x, y, z, "TransferCooldown") ?? -1) > 0 or not f.get_bool(state, "enabled") {
+    if (level.block_entity_int(x, y, z, "TransferCooldown") ?? -1) > 0 or not f.state_enabled(state) {
         return
     }
     let has_loot = level.block_entity_has(x, y, z, "LootTable")
@@ -253,12 +257,12 @@ fn move_items<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
 
 // The destination and the side it receives from, opposite the hopper's facing.
 pub fn output_of(f: Facts, state: u32, pos: BlockPos) -> (BlockPos, i32) {
-    let facing = f.get_name(state, "facing") ?? String("down")
-    let (dx, dy, dz, side) = match facing {
-        "north" => (0, 0, -1, 3),
-        "south" => (0, 0, 1, 2),
-        "west" => (-1, 0, 0, 5),
-        "east" => (1, 0, 0, 4),
+    let dir = f.state_facing(state)
+    let (dx, dy, dz, side) = match dir {
+        2 => (0, 0, -1, 3),
+        3 => (0, 0, 1, 2),
+        4 => (-1, 0, 0, 5),
+        5 => (1, 0, 0, 4),
         _ => (0, -1, 0, UP),
     }
     return (BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }, side)
