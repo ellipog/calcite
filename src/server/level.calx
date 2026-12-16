@@ -167,7 +167,9 @@ import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
-import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
+import world.ticks.{ChunkTicks, ScheduledTick}
+import server.region_ticks.{TickQueues}
+import server.regions.{Owners}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
@@ -2091,8 +2093,9 @@ pub struct Level {
     // full or to tick since `check_ticks` last looked, each whose holder's level changed and those
     // around each that came to be loaded; and `subTickCount`, how many ticks have been
     // scheduled, which orders those due together.
-    block_ticks: LevelTicks = LevelTicks()
-    fluid_ticks: LevelTicks = LevelTicks()
+    block_ticks: TickQueues = TickQueues()
+    fluid_ticks: TickQueues = TickQueues()
+    tick_drain_for_test: List<(bool, ScheduledTick)>? = none
     ticking_gen: u64 = 1
     block_ticks_gen: u64 = 0
     fluid_ticks_gen: u64 = 0
@@ -2650,6 +2653,25 @@ fn terrain_check_env() -> bool {
 }
 
 impl Level {
+    pub fn reconcile_tick_owners(mut self, dim: usize, owners: Owners) {
+        self.block_ticks.reconcile(dim, owners)
+        self.fluid_ticks.reconcile(dim, owners)
+    }
+
+    pub fn schedule_tied_tick_for_test(mut self, fluid: bool, kind: u32, pos: BlockPos, delay: i64) {
+        let tick = ScheduledTick { kind: kind, x: pos.x, y: pos.y, z: pos.z, trigger: self.game_time + delay, priority: 0, sub: -1 }
+        let queued = if fluid { self.fluid_ticks.schedule(tick) } else { self.block_ticks.schedule(tick) }
+        assert(queued, "tied tick needs a full chunk")
+    }
+
+    pub fn watch_tick_drain_for_test(mut self) {
+        self.tick_drain_for_test = some([])
+    }
+
+    pub fn take_tick_drain_for_test(mut self) -> List<(bool, ScheduledTick)> {
+        return self.tick_drain_for_test.take()!
+    }
+
     /// A world whose player tickets reach `view` chunks and whose simulation distance is
     /// `simulation`, as the chunk map sets them, which reads nothing until it's opened. Its
     /// player tickets load `PLAYER_LOADS` chunks at once.
@@ -4615,12 +4637,10 @@ impl Level {
             p.fresh = true
             return p
         }
-        self.terrain_lookup(true)
         p.starts = match g.starts_at(pos.x, pos.z) {
             some(t) => starts_of(t),
             none => none,
         }
-        self.terrain_lookup(false)
         for e in g.problems {
             lines.push(e.copy().on(gen_thread()))
         }
@@ -6212,13 +6232,24 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        let taken = self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
-        if not self.settled_saved.is_empty() {
-            for t in taken {
-                self.mark_post_settled_dirty(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+        let out = if self.settled_saved.is_empty() {
+            self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        } else {
+            let taken = self.block_ticks.collect_fast_with_owner(self.game_time, MOST_TICKS, ticking)
+            var list = List<ScheduledTick>()
+            list.reserve(taken.len())
+            for (k, t) in taken {
+                self.mark_post_settled_dirty(k)
+                list.push(t)
+            }
+            list
+        }
+        if let drain = mut self.tick_drain_for_test {
+            for tick in out {
+                drain.push((false, tick))
             }
         }
-        return taken
+        return out
     }
 
     /// The fluid ticks due now, as `take_block_ticks` takes the blocks'.
@@ -6240,13 +6271,24 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        let taken = self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
-        if not self.settled_saved.is_empty() {
-            for t in taken {
-                self.mark_post_settled_dirty(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+        let out = if self.settled_saved.is_empty() {
+            self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        } else {
+            let taken = self.fluid_ticks.collect_fast_with_owner(self.game_time, MOST_TICKS, ticking)
+            var list = List<ScheduledTick>()
+            list.reserve(taken.len())
+            for (k, t) in taken {
+                self.mark_post_settled_dirty(k)
+                list.push(t)
+            }
+            list
+        }
+        if let drain = mut self.tick_drain_for_test {
+            for tick in out {
+                drain.push((true, tick))
             }
         }
-        return taken
+        return out
     }
 
     /// Pre-caches full chunk `k` in `columns.rtick_*` for zero-HashMap `state_here`/`own_state` reads.
@@ -15705,8 +15747,9 @@ impl Level {
             loaded = match g.full(pos.x, pos.z) {
                 ok(made) => {
                     let (chunk, rest) = made
+                    let spawn_due = due and not chunk.skip_vanilla_mobs
                     var saved = generated(chunk, rest, f.states, self.sections)
-                    saved.spawn_due = due and not saved.upgrading
+                    saved.spawn_due = spawn_due and not saved.upgrading
                     saved.legacy = legacy
                     Loaded.Saved(saved)
                 },
