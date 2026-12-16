@@ -188,7 +188,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## provider_claim_ops
 
-Limita uma reivindicação `combat` ou `block_rules` deste plugin a certas operações do provedor. Nas outras, o plugin não é chamado e o restante da cadeia executa como se ele não estivesse nela. Sem limite, abrange todas as operações. Uma reivindicação de outro provedor retorna `unsupported`; se não for deste plugin, retorna `stale_handle`.
+Limita uma reivindicação `combat`, `block_rules` ou `fluid_rules` deste plugin a certas operações do provedor. Nas outras, o plugin não é chamado e o restante da cadeia executa como se ele não estivesse nela. Sem limite, abrange todas as operações. Uma reivindicação de outro provedor retorna `unsupported`; se não for deste plugin, retorna `stale_handle`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

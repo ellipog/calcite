@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-このプラグインの `combat` または `block_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
+このプラグインの `combat`、`block_rules` または `fluid_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

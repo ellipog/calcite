@@ -470,6 +470,9 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_VIEW 13u
 #define CALCITE_V1_PROVIDER_VIEW_OP_CHUNK 0u
 #define CALCITE_V1_PROVIDER_VIEW_OP_ENTITY 1u
+#define CALCITE_V1_PROVIDER_FLUID_RULES 14u
+#define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK 0u
+#define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SPREAD 1u
 
 /* A UUID as its two halves, as Java's `UUID` holds it. */
 typedef struct CalciteV1Uuid {
@@ -936,6 +939,75 @@ typedef struct CalciteV1BlockRuleAnswer {
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockRuleAnswer) == 8, "CalciteV1BlockRuleAnswer is 8 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, action) == 0, "CalciteV1BlockRuleAnswer.action is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, state) == 4, "CalciteV1BlockRuleAnswer.state is at 4");
+
+/* A live, matching scheduled fluid tick. */
+typedef struct CalciteV1FluidTickCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t fluid;
+    int32_t amount;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1FluidTickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FluidTickCall) == 40, "CalciteV1FluidTickCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, world) == 0, "CalciteV1FluidTickCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, x) == 8, "CalciteV1FluidTickCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, y) == 12, "CalciteV1FluidTickCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, z) == 16, "CalciteV1FluidTickCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, state) == 20, "CalciteV1FluidTickCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, fluid) == 24, "CalciteV1FluidTickCall.fluid is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, amount) == 28, "CalciteV1FluidTickCall.amount is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, flags) == 32, "CalciteV1FluidTickCall.flags is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, reserved) == 36, "CalciteV1FluidTickCall.reserved is at 36");
+
+/* A destination selected for spread during a scheduled fluid tick. */
+typedef struct CalciteV1FluidSpreadCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    int32_t to_x;
+    int32_t to_y;
+    int32_t to_z;
+    uint32_t state;
+    uint32_t to_state;
+    uint32_t fluid;
+    int32_t amount;
+    uint32_t flags;
+    uint32_t direction;
+} CalciteV1FluidSpreadCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FluidSpreadCall) == 56, "CalciteV1FluidSpreadCall is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, world) == 0, "CalciteV1FluidSpreadCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, x) == 8, "CalciteV1FluidSpreadCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, y) == 12, "CalciteV1FluidSpreadCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, z) == 16, "CalciteV1FluidSpreadCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_x) == 20, "CalciteV1FluidSpreadCall.to_x is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_y) == 24, "CalciteV1FluidSpreadCall.to_y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_z) == 28, "CalciteV1FluidSpreadCall.to_z is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, state) == 32, "CalciteV1FluidSpreadCall.state is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_state) == 36, "CalciteV1FluidSpreadCall.to_state is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, fluid) == 40, "CalciteV1FluidSpreadCall.fluid is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, amount) == 44, "CalciteV1FluidSpreadCall.amount is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, flags) == 48, "CalciteV1FluidSpreadCall.flags is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, direction) == 52, "CalciteV1FluidSpreadCall.direction is at 52");
+
+/* The decision for a scheduled fluid tick. */
+typedef struct CalciteV1FluidTickAnswer {
+    uint32_t action;
+    int32_t drop_off;
+    int32_t slope;
+    int32_t delay;
+    uint32_t converts;
+} CalciteV1FluidTickAnswer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FluidTickAnswer) == 20, "CalciteV1FluidTickAnswer is 20 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, action) == 0, "CalciteV1FluidTickAnswer.action is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, drop_off) == 4, "CalciteV1FluidTickAnswer.drop_off is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, slope) == 8, "CalciteV1FluidTickAnswer.slope is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, delay) == 12, "CalciteV1FluidTickAnswer.delay is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, converts) == 16, "CalciteV1FluidTickAnswer.converts is at 16");
 
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
@@ -1745,10 +1817,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
-/* Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its
- * plugin isn't called for the others, which run the rest of the chain as if it weren't there.
- * Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that
- * isn't this plugin's returns `stale_handle`. (ID 161)
+/* Limits one of this plugin's `combat`, `block_rules` or `fluid_rules` claims to some of the
+ * provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it
+ * weren't there. Without it a claim covers every op. Another provider's claim returns
+ * `unsupported`, and one that isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 /* Reads every section of the chunk stage in one call, including the stage's pending writes. (ID
