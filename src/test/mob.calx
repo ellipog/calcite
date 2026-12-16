@@ -83,6 +83,7 @@ import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
 import world.paths.{PathTypeCache}
 import world.variants.{MobFacts, Selector, SpawnAt, Variants}
+import world.vibrations.{Carried}
 import worldgen.facts.{Facts}
 import world.structure_mobs.{LIVE_MADE, LIVE_RANDOM, LiveMobs, SEEDED_UUID, Seeding, WorldgenMobs}
 import random.any.{AnyRandom}
@@ -2930,6 +2931,15 @@ fn endermen(s: Setup) {
     carrying.insert(String("carriedBlockState"), Tag.Compound(stone.copy()))
     var holder = Mob.loaded(s.lf, s.facts, enderman.living.kind, 9, 9, carrying, mut lines) ?? panic("an enderman didn't read")
     check(holder.carried() == none and holder.kept.contains("carriedBlockState"), "an enderman's carried block wasn't kept for the server to read")
+    // Loading a tag without `carriedBlockState`, or with air, clears the block kept before, as
+    // `Enderman.readAdditionalSaveData` sets it to null.
+    var loaded_stone = Mob.loaded(s.lf, s.facts, enderman.living.kind, 12, 12, carrying.copy(), mut lines) ?? panic("an enderman didn't read")
+    check(loaded_stone.kept.contains("carriedBlockState"), "an enderman's carried block not kept")
+    _ = loaded_stone.load_onto(s.lf, m.copy(), mut lines)
+    check(not loaded_stone.kept.contains("carriedBlockState"), "an enderman's carried block kept when loaded without one")
+    var loaded_air = Mob.loaded(s.lf, s.facts, enderman.living.kind, 13, 13, carrying.copy(), mut lines) ?? panic("an enderman didn't read")
+    _ = loaded_air.load_onto(s.lf, bare.copy(), mut lines)
+    check(not loaded_air.kept.contains("carriedBlockState"), "an enderman's carried block kept when loaded with air")
     // The server reads the kept block as a state, as `readAdditionalSaveData` does: stone's is 1.
     holder.set_carried(some(1u32), some(Tag.Compound(stone)))
     check(holder.carried() == some(1u32), "an enderman didn't carry the block it read")
@@ -4327,6 +4337,44 @@ fn structure_witches(s: Setup) {
     println("structure witches: made, persistent, finalized from the region's random and saved whole")
 }
 
+// Loading a mob again with a tag that has no raid ID or legacy anger time clears the load-only
+// raid and anger values left by the previous tag.
+fn clear_load_state(s: Setup) {
+    var lines = List<Entry>()
+    let witch = animal(s, WITCH, "witch", 40, 155)
+    let Tag.Compound(base) = witch.saved() else panic("a witch's tag isn't a compound")
+    var raided = base.copy()
+    raided.insert(String("RaidId"), Tag.Int(3))
+    var w = Mob.loaded(s.lf, s.facts, witch.living.kind, 40, 155, raided, mut lines) ?? panic("a raiding witch didn't read")
+    check(w.saved_raid == some(3), "a witch read with a raid didn't keep it")
+    check(w.load_onto(s.lf, base.copy(), mut lines), "a witch didn't load without its raid")
+    check(w.saved_raid == none, "a witch read again kept its old raid")
+    let Tag.Compound(after) = w.saved() else panic("a witch's tag isn't a compound")
+    check(not after.contains("RaidId"), "a witch read again still saved its old raid")
+
+    let golem = animal(s, IRON_GOLEM, "iron_golem", 41, 156)
+    let Tag.Compound(gbase) = golem.saved() else panic("an iron golem's tag isn't a compound")
+    var legacy = gbase.copy()
+    _ = legacy.remove("anger_end_time")
+    legacy.insert(String("AngerTime"), Tag.Int(300))
+    var g = Mob.loaded(s.lf, s.facts, golem.living.kind, 41, 156, legacy.copy(), mut lines) ?? panic("a legacy-angry iron golem didn't read")
+    check(g.legacy_anger == some(300), "a legacy-angry iron golem didn't keep its legacy anger")
+    check(g.load_onto(s.lf, gbase.copy(), mut lines), "an iron golem didn't load without its legacy anger")
+    check(g.legacy_anger == none, "an iron golem read again kept its old legacy anger")
+    g.anger_from(1000i64)
+    let Tag.Compound(plain) = g.saved() else panic("an iron golem's tag isn't a compound")
+    check(plain["anger_end_time"] == gbase["anger_end_time"], "a cleared legacy anger changed the golem's anger end")
+
+    var explicit = gbase.copy()
+    explicit.insert(String("anger_end_time"), Tag.Long(50))
+    var h = Mob.loaded(s.lf, s.facts, golem.living.kind, 42, 157, legacy, mut lines) ?? panic("a legacy-angry iron golem didn't read")
+    check(h.load_onto(s.lf, explicit, mut lines), "an iron golem didn't load with an anger end")
+    h.anger_from(1000i64)
+    let Tag.Compound(ended) = h.saved() else panic("an iron golem's tag isn't a compound")
+    check(ended["anger_end_time"] == Tag.Long(50), "a saved anger end was overwritten by old legacy anger")
+    println("clear load state: stale raid and legacy anger cleared on load")
+}
+
 pub fn main() {
     kept_trade_stack()
     raiders_tags()
@@ -4476,6 +4524,7 @@ pub fn main() {
     peaceful_piglin_stays_alive(s)
     raider_banner_pickup_before_travel(s)
     illager_refuses_baby_villager(s)
+    clear_load_state(s)
     println("ok")
 }
 
@@ -5633,6 +5682,25 @@ fn listeners(s: Setup) {
     check(not loaded.living.listener_moved(), "a loaded allay's listeners sent as they're first registered")
     loaded.living.body.y = 40.0
     check(loaded.living.listener_moved(), "a loaded allay's listeners not moved once registered")
+    // Loading a tag without `listener` replaces the listener with a fresh one, as vanilla's
+    // `readAdditionalSaveData` does, not keeping the old one.
+    var lines = List<Entry>()
+    var listener = JavaHashMap<String, Tag>()
+    var selector = JavaHashMap<String, Tag>()
+    selector.insert(String("tick"), Tag.Long(5))
+    listener.insert(String("selector"), Tag.Compound(selector))
+    listener.insert(String("event_delay"), Tag.Int(7))
+    var stale = animal(s, ALLAY, "allay", 34, 305)
+    stale.allay_listener = Carried.from_tag(Tag.Compound(listener.copy()))
+    check(stale.allay_listener.travel == 7 and stale.allay_listener.selector.tick == 5, "an allay's listener not set")
+    let empty = JavaHashMap<String, Tag>()
+    _ = stale.load_onto(s.lf, empty.copy(), mut lines)
+    check(stale.allay_listener.travel == 0 and stale.allay_listener.selector.tick == -1 and not stale.allay_listener.reload_particle, "an allay's listener kept when loaded without one")
+    var warden = animal(s, WARDEN, "warden", 35, 306)
+    warden.allay_listener = Carried.from_tag(Tag.Compound(listener.copy()))
+    check(warden.allay_listener.travel == 7 and warden.allay_listener.selector.tick == 5, "a warden's listener not set")
+    _ = warden.load_onto(s.lf, empty.copy(), mut lines)
+    check(warden.allay_listener.travel == 0 and warden.allay_listener.selector.tick == -1 and not warden.allay_listener.reload_particle, "a warden's listener kept when loaded without one")
     println("listeners: an allay's moved as its feet change section and its eyes are elsewhere")
 }
 
@@ -6051,6 +6119,13 @@ fn loaded_inventories(s: Setup) {
     let d = Mob.loaded(s.lf, s.facts, donkey.living.kind, 26, 192, chested, mut lines) ?? panic("the donkey didn't load")
     check(count_named(d.chest_items[2].copy()) == "minecraft:ender_pearl 16", "the donkey's pearls cut to 16")
     check(count_named(d.chest_items[0].copy()) == "minecraft:stone 5", "a stack with no slot in the first, as `Slot` is 0 where it's missing")
+    // `ItemStackWithSlot.CODEC` drops a stack whose `Slot` isn't a number.
+    var bad = dt.copy()
+    bad.insert(String("ChestedHorse"), Tag.Byte(1i8))
+    bad.insert(String("Items"), parse(String("[\{Slot:\"bad\",id:\"minecraft:stone\",count:5\}]"))!)
+    var bad_lines = List<Entry>()
+    let malformed = Mob.loaded(s.lf, s.facts, donkey.living.kind, 26, 192, bad, mut bad_lines) ?? panic("the donkey didn't load")
+    check(malformed.chest_items[0] == none, "a chested horse kept a stack whose Slot is not a number")
     println("loaded inventories: merged and cut to their stack sizes")
 }
 

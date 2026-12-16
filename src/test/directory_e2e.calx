@@ -29,7 +29,7 @@ import std.net.{Event, Net}
 import std.sqlite.{Database, Value}
 import std.thread.{sleep}
 import test.support.directory_uploads.{DIRECTORY, key_list, online, root, upload}
-import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
+import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, PUBLIC, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
 import test.support.fake_dav.{finish, start}
 import test.support.fake_github.{FakeGitHub, tag_push}
 
@@ -80,7 +80,12 @@ fn state_of(port: u16, session: String, sha: String) -> String {
 
 // Uploads `bytes` with `headers` and checks it's staged for review.
 fn staged(port: u16, headers: List<Header>, bytes: List<u8>, what: str) -> String {
-    let resp = send("POST", port, String("/api/v1/uploads"), headers, bytes.copy())
+    return staged_to(port, String("/api/v1/uploads"), headers, bytes, what)
+}
+
+// As `staged`, to `path`.
+fn staged_to(port: u16, path: String, headers: List<Header>, bytes: List<u8>, what: str) -> String {
+    let resp = send("POST", port, path, headers, bytes.copy())
     check(resp.status == 202, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
     let r = review_in(resp)
     check(r.get(String("state")) == some(Json.Str(String("pending"))), "{what}: pending")
@@ -169,7 +174,11 @@ fn round(dir: String, tables: String, blob_dir: String) {
     // An upload waits for review, seen by its uploader and the admins only, and is nowhere
     // public.
     let first = upload("sample", "1.0.0", "e2e")
-    let first_sha = staged(port, mine.copy(), first.copy(), "the first upload")
+    // Release notes and a Git tag go with it in the query, checked before it's read (CAL-2313).
+    refused(send("POST", port, String("/api/v1/uploads?tag=-v1"), mine.copy(), first.copy()), 400, "bad_request", "a tag Git can't name")
+    let long = "a".repeat(2001)
+    refused(send("POST", port, "/api/v1/uploads?notes={long}", mine.copy(), first.copy()), 400, "bad_request", "release notes over 2000 characters")
+    let first_sha = staged_to(port, String("/api/v1/uploads?notes=Fixes+spawns.%0AAnd%20kettles.&tag=v1.0.0"), mine.copy(), first.copy(), "the first upload")
     check(state_of(port, me.copy(), first_sha.copy()) == "pending", "its uploader sees it pending")
     refused(send("GET", port, "/api/v1/uploads/{first_sha}", [h("Cookie", "calcite_directory_session={other}")], []), 404, "not_found", "another account's upload")
     let pending = send("GET", port, String("/api/v1/admin/pending"), admin_cookie.copy(), [])
@@ -180,6 +189,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(waiting.get(String("sha256")) == some(Json.Str(first_sha.copy())) and waiting.get(String("state")) == some(Json.Str(String("pending"))), "its review")
     check(waiting.pointer(String("/publisher/account_id")) == some(Json.Str(String(PUBLISHER))) and waiting.get(String("route")) == some(Json.Str(String("manual"))), "its publisher and route")
     check(waiting.get(String("size")) == some(Json.Int(i64.wrap(u64(first.len())))) and waiting.get(String("ci")) == some(Json.Null), "its size, and no CI run")
+    check(waiting.get(String("release_notes")) == some(Json.Str(String("Fixes spawns.\nAnd kettles."))) and waiting.get(String("tag")) == some(Json.Str(String("v1.0.0"))), "its release notes and Git tag")
     check(waiting.pointer(String("/entry/name")) != none and waiting.get(String("notes")) != none and waiting.get(String("decided_at")) == some(Json.Null), "its draft entry and notes")
     refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a pending blob")
     check(indexed(port).is_empty(), "nothing indexed while pending")
@@ -206,6 +216,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
         let rejected = u.get(String("sha256")) == some(Json.Str(bad_sha.copy()))
         check(u.get(String("state")) == some(Json.Str(String(if rejected { "rejected" } else { "pending" }))), "each one's state")
         check(u.get(String("feedback")) == some(if rejected { Json.Str(String("Fix the name.\nThen send it again.")) } else { Json.Null }), "each one's feedback")
+        check(u.get(String("tag")) == some(if rejected { Json.Null } else { Json.Str(String("v1.0.0")) }), "each one's Git tag")
         check(u.pointer(String("/entry/name")) != none and u.get(String("route")) == some(Json.Str(String("manual"))) and u.get(String("staged_at")) != some(Json.Null), "its draft entry, route and time")
         check(u.get(String("notes")) == none and u.get(String("decided_by")) == none and u.get(String("publisher")) == none, "nothing only admins read")
     }
@@ -250,6 +261,21 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(trend > 0, "and rising: {trend}")
     check(counted[0].get(String("description")) == some(Json.Null) and counted[0].get(String("commands")) == some(Json.Array(List<Json>())) and counted[0].get(String("trailer")) == some(Json.Null), "no page")
 
+    // The store's pages count a view and a save by the day, from their own site only, and the
+    // publisher reads them beside the downloads (CAL-2310).
+    let here: List<Header> = [h("Origin", String(PUBLIC)), h("Sec-Fetch-Site", String("same-origin")), h("Content-Type", String("application/json"))].to_list()
+    let viewed = send("POST", port, String("/api/v1/listings/sample/view"), here.copy(), String(#"{"source":"featured"}"#).to_bytes())
+    check(viewed.status == 200 and json_of(viewed).get(String("counted")) == some(Json.Bool(true)), "a view counted")
+    check(send("POST", port, String("/api/v1/listings/sample/save"), here.copy(), List<u8>()).status == 200, "a save counted")
+    refused(send("POST", port, String("/api/v1/listings/sample/view"), [h("Origin", String("https://elsewhere.example"))], String(#"{"source":"featured"}"#).to_bytes()), 403, "cross_site", "a view from another site")
+    refused(send("POST", port, String("/api/v1/listings/sample/view"), here.copy(), String(#"{"source":"mail"}"#).to_bytes()), 400, "bad_request", "a view from no known source")
+    refused(send("POST", port, String("/api/v1/listings/missing/save"), here.copy(), List<u8>()), 404, "not_found", "a save of an ID that isn't listed")
+    refused(send("GET", port, String("/api/v1/activity"), [], []), 401, "signed_out", "activity needs a session")
+    let activity = json_of(send("GET", port, String("/api/v1/activity?days=1"), mine.copy(), []))
+    check(activity.pointer(String("/activity/0/id")) == some(Json.Str(String("sample"))) and activity.pointer(String("/activity/0/views/featured")) == some(Json.Int(1)), "the publisher's views: {activity}")
+    check(activity.pointer(String("/activity/0/saves")) == some(Json.Int(1)) and activity.pointer(String("/activity/0/downloads")) == some(Json.Int(2)), "saves and downloads: {activity}")
+    check(items(json_of(send("GET", port, String("/api/v1/activity"), write_headers(other.copy(), other_form.copy()), [])).get(String("activity"))).is_empty(), "nothing for another publisher")
+
     // Listed, it can be featured on its tab, and the store's pages read the shelf.
     let shelf = #"{"shelves":[{"id":"picks","tab":"plugins","title":{"en":"Picks","zh":"精选","ja":"おすすめ","es":"Destacados","pt":"Destaques"},"items":["sample"],"ranked":true}]}"#
     let on_ports = String(shelf).replace("\"plugins\"", "\"ports\"")
@@ -258,6 +284,14 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(featured.status == 200, "featured: HTTP {featured.status}, {String.from_utf8(featured.body.copy()) ?? String()}")
     let shelves = json_of(send("GET", port, String("/api/v1/featured"), [], []))
     check(shelves.pointer(String("/shelves/0/items/0")) == some(Json.Str(String("sample"))) and shelves.pointer(String("/shelves/0/title/ja")) == some(Json.Str(String("おすすめ"))), "the shelf as set: {shelves}")
+    let event = #""event":{"tab":"plugins","title":{"en":"Jam","zh":"大赛","ja":"ジャム","es":"Jam","pt":"Jam"},"starts":"2026-12-01","ends":"2026-12-14","art":null,"entries":["sample"],"placement":"feature"}"#
+    let with_event = String(shelf).replace("\}]\}", "\}],{event}\}")
+    let unlisted = with_event.replace("\"entries\":[\"sample\"]", "\"entries\":[\"missing\"]")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), unlisted.to_bytes()), 400, "bad_shelves", "an event entry that isn't listed")
+    let evented = send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), with_event.to_bytes())
+    check(evented.status == 200, "an event: HTTP {evented.status}, {String.from_utf8(evented.body.copy()) ?? String()}")
+    let both = json_of(send("GET", port, String("/api/v1/featured"), [], []))
+    check(both.pointer(String("/event/entries/0")) == some(Json.Str(String("sample"))) and both.pointer(String("/event/placement")) == some(Json.Str(String("feature"))) and both.pointer(String("/shelves/0/id")) == some(Json.Str(String("picks"))), "the event beside the shelf: {both}")
 
     // A restart signs a new index from where the store was; the store kept now is restored later.
     svc.stop()
