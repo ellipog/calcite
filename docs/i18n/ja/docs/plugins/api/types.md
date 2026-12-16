@@ -327,6 +327,15 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `main` | 0 | メインハンド。 |
 | `off` | 1 | オフハンド。 |
 
+### VirtualInteractAction
+
+プレイヤーが偽のエンティティに対して試みた操作。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `attack` | 0 | 攻撃。 |
+| `interact` | 1 | いずれかの手での使用。 |
+
 ### Face
 
 ブロックの面。
