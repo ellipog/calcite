@@ -1,0 +1,292 @@
+/// Checks that a jukebox advances its playlist from every container block entity vanilla accepts
+/// above it: a decorated pot's single `item`, a jukebox's `RecordItem`, and a chiseled
+/// bookshelf's six book slots, with each container's own save format and side effects.
+module test.jukebox_playlist_containers
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag as RegistryTag}
+import registry.songs.{JukeboxSong, Songs}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.block_entity_ticks.{tick_block_entity, ticker_of}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.loot.{Loot}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.shapes.{is_in_playlist_mode}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn check_eq<T: Equal + Display>(got: T, want: T, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn stack(snbt: str) -> Tag {
+    return parse(String(snbt))!
+}
+
+fn cat() -> Tag {
+    return stack("\{id:\"minecraft:music_disc_cat\",count:1\}")
+}
+
+fn blocks() -> Tag {
+    return stack("\{id:\"minecraft:music_disc_blocks\",count:1\}")
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, value: str) -> u32 {
+    return f.with_name(state, String(prop), String(value))!
+}
+
+fn state_at(level: Level, f: Facts, x: i32, y: i32, z: i32) -> u32 {
+    return level.state(f, x, y, z)!
+}
+
+fn be_tags(level: Level, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag> {
+    return match level.block_entity_tag(x, y, z) {
+        some(Tag.Compound(m)) => m.copy(),
+        _ => JavaHashMap<String, Tag>(),
+    }
+}
+
+fn item_id(tags: JavaHashMap<String, Tag>, key: str) -> String {
+    if not tags.contains(key) {
+        return String("-")
+    }
+    let Tag.Compound(m) = tags[key] else return String("-")
+    if not m.contains("id") {
+        return String("-")
+    }
+    let Tag.Str(id) = m["id"] else return String("-")
+    return id.copy()
+}
+
+// The built-in registries with the block tag `#minecraft:jukebox_containers` and the item tag
+// `#minecraft:bookshelf_books`, which vanilla's playlist and chiseled bookshelf read.
+fn tagged_registries() -> Registries {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    let containers: List<str> = ["chest", "trapped_chest", "barrel", "shulker_box", "dispenser", "dropper", "crafter", "hopper", "furnace", "blast_furnace", "smoker", "brewing_stand", "chiseled_bookshelf", "decorated_pot", "jukebox", "oak_shelf"]
+    var container_ids = List<i32>()
+    for n in containers {
+        let id = builtin[5].id(full(String(n))) else panic("no block {n}")
+        container_ids.push(id)
+    }
+    builtin[5].tags.push(RegistryTag { name: full(String("jukebox_containers")), values: container_ids })
+    let books: List<str> = ["book", "written_book", "enchanted_book", "knowledge_book"]
+    var book_ids = List<i32>()
+    for n in books {
+        let id = builtin[8].id(full(String(n))) else panic("no item {n}")
+        book_ids.push(id)
+    }
+    builtin[8].tags.push(RegistryTag { name: full(String("bookshelf_books")), values: book_ids })
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin }
+}
+
+fn tagged_context(regs: Registries) -> ChunkContext {
+    let made = ChunkFormat.new(regs.copy())!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn tagged_facts(regs: Registries) -> Facts {
+    return match Facts.new(regs.builtin[5].copy(), regs.builtin[2].copy(), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn test_songs() -> Songs {
+    var songs = Songs()
+    songs.add(String("minecraft:cat"), JukeboxSong { id: 0, length: 5.0f32, output: 1 })
+    songs.add(String("minecraft:blocks"), JukeboxSong { id: 1, length: 5.0f32, output: 2 })
+    songs.add_item(String("minecraft:music_disc_cat"), String("minecraft:cat"))
+    songs.add_item(String("minecraft:music_disc_blocks"), String("minecraft:blocks"))
+    return songs
+}
+
+fn tagged_level(f: Facts, regs: Registries) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, tagged_context(regs), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.shared_items = some(Shared(ItemCodecs.new(Shared(regs.copy()))))
+    level.items = some(ItemCodecs.new(Shared(regs.copy())))
+    level.loot = some(Shared(Loot.new(Shared(regs.copy()))))
+    level.songs = test_songs()
+    return level
+}
+
+fn test_decorated_pot_pull() {
+    let regs = tagged_registries()
+    let f = tagged_facts(regs)
+    var level = tagged_level(f, regs)
+    let jb = with_prop(f, named(f, "jukebox"), "playlist_mode", "true")
+    check(level.set_block(2, -60, 2, jb, UPDATE_ALL), "set jukebox")
+    check(level.set_block(2, -59, 2, named(f, "decorated_pot"), UPDATE_ALL), "set pot")
+    level.set_block_entity_key(2, -59, 2, "item", cat())
+    check(is_in_playlist_mode(f, level, 2, -60, 2)!, "pot above jukebox is playlist mode")
+    let ticker = ticker_of(f, true, String("minecraft:jukebox"), jb)
+    check(ticker > 0, "playlist ticker active")
+    tick_block_entity(f, mut level, ticker, false, jb, 2, -60, 2)!
+    let jb_state = state_at(level, f, 2, -60, 2)
+    check(f.get_bool(jb_state, "has_record"), "jukebox pulled record from pot")
+    let jb_tags = be_tags(level, 2, -60, 2)
+    check_eq(item_id(jb_tags, "RecordItem"), String("minecraft:music_disc_cat"), "jukebox holds cat")
+    check(jb_tags.contains("ticks_since_song_started"), "jukebox started playing")
+    let pot_tags = be_tags(level, 2, -59, 2)
+    check(not pot_tags.contains("item"), "pot emptied")
+    check(not pot_tags.contains("Items"), "pot not saved as Items")
+}
+
+fn test_decorated_pot_swap() {
+    let regs = tagged_registries()
+    let f = tagged_facts(regs)
+    var level = tagged_level(f, regs)
+    let jb = with_prop(f, with_prop(f, named(f, "jukebox"), "playlist_mode", "true"), "has_record", "true")
+    check(level.set_block(2, -60, 2, jb, UPDATE_ALL), "set jukebox")
+    check(level.set_block(2, -59, 2, named(f, "decorated_pot"), UPDATE_ALL), "set pot")
+    level.set_block_entity_key(2, -60, 2, "RecordItem", blocks())
+    level.set_block_entity_key(2, -60, 2, "ticks_since_song_started", Tag.Long(1000))
+    level.set_block_entity_key(2, -59, 2, "item", cat())
+    let ticker = ticker_of(f, true, String("minecraft:jukebox"), jb)
+    tick_block_entity(f, mut level, ticker, false, jb, 2, -60, 2)!
+    let jb_tags = be_tags(level, 2, -60, 2)
+    check_eq(item_id(jb_tags, "RecordItem"), String("minecraft:music_disc_cat"), "jukebox swapped to cat")
+    check_eq(jb_tags["ticks_since_song_started"].number_long() ?? -1, 0, "jukebox restarted song")
+    let pot_tags = be_tags(level, 2, -59, 2)
+    check_eq(item_id(pot_tags, "item"), String("minecraft:music_disc_blocks"), "pot holds old record")
+}
+
+fn test_jukebox_above() {
+    let regs = tagged_registries()
+    let f = tagged_facts(regs)
+    var level = tagged_level(f, regs)
+    let lower = with_prop(f, named(f, "jukebox"), "playlist_mode", "true")
+    let upper = with_prop(f, named(f, "jukebox"), "has_record", "true")
+    check(level.set_block(4, -60, 2, lower, UPDATE_ALL), "set lower jukebox")
+    check(level.set_block(4, -59, 2, upper, UPDATE_ALL), "set upper jukebox")
+    level.set_block_entity_key(4, -59, 2, "RecordItem", cat())
+    level.set_block_entity_key(4, -59, 2, "ticks_since_song_started", Tag.Long(0))
+    let ticker = ticker_of(f, true, String("minecraft:jukebox"), lower)
+    tick_block_entity(f, mut level, ticker, false, lower, 4, -60, 2)!
+    let low_state = state_at(level, f, 4, -60, 2)
+    check(f.get_bool(low_state, "has_record"), "lower jukebox pulled record from upper jukebox")
+    let low_tags = be_tags(level, 4, -60, 2)
+    check_eq(item_id(low_tags, "RecordItem"), String("minecraft:music_disc_cat"), "lower jukebox holds cat")
+    let up_state = state_at(level, f, 4, -59, 2)
+    check(not f.get_bool(up_state, "has_record"), "upper jukebox lost its record")
+    let up_tags = be_tags(level, 4, -59, 2)
+    check(not up_tags.contains("RecordItem"), "upper jukebox RecordItem removed")
+    check(not up_tags.contains("ticks_since_song_started"), "upper jukebox stopped playing")
+
+    // Swapping the lower jukebox's old record into the upper jukebox starts the old song there.
+    let lower2 = with_prop(f, with_prop(f, named(f, "jukebox"), "playlist_mode", "true"), "has_record", "true")
+    let upper2 = with_prop(f, named(f, "jukebox"), "has_record", "true")
+    check(level.set_block(6, -60, 2, lower2, UPDATE_ALL), "set lower jukebox 2")
+    check(level.set_block(6, -59, 2, upper2, UPDATE_ALL), "set upper jukebox 2")
+    level.set_block_entity_key(6, -60, 2, "RecordItem", blocks())
+    level.set_block_entity_key(6, -60, 2, "ticks_since_song_started", Tag.Long(1000))
+    level.set_block_entity_key(6, -59, 2, "RecordItem", cat())
+    level.set_block_entity_key(6, -59, 2, "ticks_since_song_started", Tag.Long(0))
+    let ticker2 = ticker_of(f, true, String("minecraft:jukebox"), lower2)
+    tick_block_entity(f, mut level, ticker2, false, lower2, 6, -60, 2)!
+    let low2_tags = be_tags(level, 6, -60, 2)
+    check_eq(item_id(low2_tags, "RecordItem"), String("minecraft:music_disc_cat"), "lower jukebox 2 holds cat")
+    let up2_tags = be_tags(level, 6, -59, 2)
+    check_eq(item_id(up2_tags, "RecordItem"), String("minecraft:music_disc_blocks"), "upper jukebox holds old record")
+    check_eq(up2_tags["ticks_since_song_started"].number_long() ?? -1, 0, "upper jukebox plays old record")
+}
+
+fn test_chiseled_bookshelf() {
+    let regs = tagged_registries()
+    let f = tagged_facts(regs)
+    var level = tagged_level(f, regs)
+    let jb = with_prop(f, named(f, "jukebox"), "playlist_mode", "true")
+    let shelf = named(f, "chiseled_bookshelf")
+    check(level.set_block(8, -60, 2, jb, UPDATE_ALL), "set jukebox")
+    check(level.set_block(8, -59, 2, shelf, UPDATE_ALL), "set chiseled bookshelf")
+    var b = JavaHashMap<String, Tag>()
+    b.insert(String("Slot"), Tag.Byte(0))
+    b.insert(String("id"), Tag.Str(String("minecraft:book")))
+    b.insert(String("count"), Tag.Int(1))
+    var d = JavaHashMap<String, Tag>()
+    d.insert(String("Slot"), Tag.Byte(2))
+    d.insert(String("id"), Tag.Str(String("minecraft:music_disc_cat")))
+    d.insert(String("count"), Tag.Int(1))
+    level.set_block_entity_key(8, -59, 2, "Items", Tag.List([Tag.Compound(b), Tag.Compound(d)]))
+    let ticker = ticker_of(f, true, String("minecraft:jukebox"), jb)
+    tick_block_entity(f, mut level, ticker, false, jb, 8, -60, 2)!
+    let jb_tags = be_tags(level, 8, -60, 2)
+    check_eq(item_id(jb_tags, "RecordItem"), String("minecraft:music_disc_cat"), "jukebox pulled disc from bookshelf")
+    let shelf_tags = be_tags(level, 8, -59, 2)
+    check_eq(shelf_tags["last_interacted_slot"].number_int() ?? -1, 2, "bookshelf last_interacted_slot is 2")
+    let Tag.List(items) = shelf_tags["Items"] else panic("bookshelf missing Items")
+    check_eq(items.len(), 1usize, "bookshelf kept only the book")
+    let Tag.Compound(kept) = items[0] else panic("bookshelf item not compound")
+    check_eq(kept["Slot"].number_int() ?? -1, 0, "bookshelf kept slot 0")
+    let Tag.Str(kept_id) = kept["id"] else panic("bookshelf item missing id")
+    check_eq(kept_id, String("minecraft:book"), "bookshelf kept the book")
+    let shelf_state = state_at(level, f, 8, -59, 2)
+    check(f.get_bool(shelf_state, "slot_0_occupied"), "bookshelf slot 0 occupied")
+    check(not f.get_bool(shelf_state, "slot_2_occupied"), "bookshelf slot 2 empty")
+}
+
+fn main() {
+    test_decorated_pot_pull()
+    test_decorated_pot_swap()
+    test_jukebox_above()
+    test_chiseled_bookshelf()
+    println("ok")
+}

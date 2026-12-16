@@ -14,14 +14,14 @@ import math.mth.{table_cos}
 import nbt.tag.{MAX_DEPTH, Tag, copied_map}
 import random.source.{RandomSource}
 import registry.builtin.{builtin_entries}
-import registry.components.{CONTAINER_STACK_DEPTH, SHULKER_STACK_DEPTH}
+import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, SHULKER_STACK_DEPTH}
 import registry.songs.{JukeboxSong}
 import world.attributes.{Attributes, attribute_id}
 import world.beacon.{beacon_tick}
 import world.conduit.{conduit_tick}
 import world.potent_sulfur.{sulfur_tick}
 import world.block_level.{BlockLevel, Breaker, Released, update_output_signal}
-import world.containers.{items_at, shulker_tick}
+import world.containers.{items_at, set_book, shulker_tick}
 import world.event_source.{EventSource}
 import world.game_events.{post, received_power, tick_vibration, vibration_data_changed}
 import world.sources.{sculk_activate}
@@ -562,7 +562,40 @@ fn jukebox_container_slots(kind: String) -> usize {
     if kind == "minecraft:furnace" or kind == "minecraft:blast_furnace" or kind == "minecraft:smoker" or kind == "minecraft:shelf" {
         return 3
     }
+    if kind == "minecraft:chiseled_bookshelf" {
+        return 6
+    }
+    if kind == "minecraft:decorated_pot" or kind == "minecraft:jukebox" {
+        return 1
+    }
     return 0
+}
+
+// The slots of the playlist container at x, y, z as `Container.getItem` reads them: a decorated
+// pot's `item` and a jukebox's `RecordItem` are single named stacks, the others `Items`.
+fn playlist_slots_at<L: BlockAccess>(level: L, kind: String, x: i32, y: i32, z: i32, slots: usize) -> List<Tag?> {
+    if kind == "minecraft:decorated_pot" {
+        return single_playlist_slot(level, x, y, z, "item")
+    }
+    if kind == "minecraft:jukebox" {
+        return single_playlist_slot(level, x, y, z, "RecordItem")
+    }
+    return items_at(level, x, y, z, slots)
+}
+
+fn single_playlist_slot<L: BlockAccess>(level: L, x: i32, y: i32, z: i32, key: str) -> List<Tag?> {
+    var out = List<Tag?>()
+    out.push(none)
+    let saved = level.block_entity_tag(x, y, z) ?? Tag.End
+    let Tag.Compound(tags) = saved else return out
+    if not tags.contains(key) {
+        return out
+    }
+    match tags[key] {
+        Tag.Compound(m) => out[0] = some(Tag.Compound(m.copy())),
+        _ => {},
+    }
+    return out
 }
 
 fn save_playlist_slots<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, above_block: u32, x: i32, y: i32, z: i32, slots: List<Tag?>) ! Thrown {
@@ -579,6 +612,37 @@ fn save_playlist_slots<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, abov
     level.get_block_entity(x, y, z)
     level.set_block_entity_value(x, y, z, "Items", Tag.List(list))
     try update_output_signal(f, mut level, above_block, x, y, z)
+}
+
+// `Container.setItem` of `old_item` into slot `slot` of the playlist container above the jukebox:
+// a decorated pot's `item`, a jukebox's `RecordItem` through `setTheItem`, a chiseled
+// bookshelf's book through `setItem`, or the other containers' `Items` list.
+fn save_playlist_slot<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, above_state: u32, above_block: u32, kind: String, x: i32, y: i32, z: i32, slot: usize, old_item: Tag?) ! Thrown {
+    if kind == "minecraft:decorated_pot" {
+        match old_item.copy() {
+            some(stack) => level.set_block_entity_value(x, y, z, "item", stack),
+            none => level.remove_block_entity_value(x, y, z, "item"),
+        }
+        return
+    }
+    if kind == "minecraft:jukebox" {
+        try jukebox_set_item(f, mut level, above_state, x, y, z, old_item)
+        return
+    }
+    if kind == "minecraft:chiseled_bookshelf" {
+        let here = playlist_slots_at(level, kind, x, y, z, 6)[slot].copy()
+        let accepted = match old_item.copy() {
+            some(stack) => level.item_in_tag(stack, "bookshelf_books"),
+            none => here != none,
+        }
+        if accepted {
+            try set_book(f, mut level, above_state, x, y, z, i32.wrap(slot), old_item)
+        }
+        return
+    }
+    var slots = items_at(level, x, y, z, jukebox_container_slots(kind))
+    slots[slot] = old_item.copy()
+    try save_playlist_slots(f, mut level, above_block, x, y, z, slots)
 }
 
 // `JukeboxBlockEntity.setTheItem`: updates `RecordItem`, sets `has_record` (flags 2), emits
@@ -630,14 +694,15 @@ pub fn try_advance_playlist<L: BlockAccess + BlockLevel>(f: Facts, level: mut L,
         }
         return
     }
-    var slots = items_at(level, x, y + 1, z, size)
+    let slots = playlist_slots_at(level, kind, x, y + 1, z, size)
     let tags = tags_at(level, x, y, z)
     let start_pos = int_at(tags, "playlist_position") ?? -1
     if let new_pos = find_next_playlist_position(level, slots, start_pos) {
         // RecordItem sits one level shallower than a playlist slot. A shulker
-        // must also fit when packed into its dropped item.
+        // must also fit when packed into its dropped item, and a pot or jukebox
+        // saves the stack as a named field rather than in `Items`.
         if tags.contains("RecordItem") {
-            let depth = if kind == "minecraft:shulker_box" { SHULKER_STACK_DEPTH } else { CONTAINER_STACK_DEPTH }
+            let depth = if kind == "minecraft:shulker_box" { SHULKER_STACK_DEPTH } else if kind == "minecraft:decorated_pot" or kind == "minecraft:jukebox" { BLOCK_ITEM_DEPTH } else { CONTAINER_STACK_DEPTH }
             if not tags["RecordItem"].fits_depth(MAX_DEPTH - depth) {
                 if replay_otherwise {
                     try jukebox_set_item(f, mut level, state, x, y, z, some(tags["RecordItem"].copy()))
@@ -646,10 +711,10 @@ pub fn try_advance_playlist<L: BlockAccess + BlockLevel>(f: Facts, level: mut L,
             }
         }
         level.set_block_entity_value(x, y, z, "playlist_position", Tag.Int(new_pos))
-        let record_item = slots[usize.wrap(new_pos)].copy()
+        let slot = usize.wrap(new_pos)
+        let record_item = slots[slot].copy()
         let old_item: Tag? = if tags.contains("RecordItem") { some(tags["RecordItem"].copy()) } else { none }
-        slots[usize.wrap(new_pos)] = old_item
-        try save_playlist_slots(f, mut level, above_block, x, y + 1, z, slots)
+        try save_playlist_slot(f, mut level, above, above_block, kind, x, y + 1, z, slot, old_item)
         try jukebox_set_item(f, mut level, state, x, y, z, record_item)
     } else {
         if tags.contains("playlist_position") {

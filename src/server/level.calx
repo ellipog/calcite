@@ -169,7 +169,7 @@ import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStora
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
 import world.ticks.{ChunkTicks, ScheduledTick}
 import server.region_ticks.{TickQueues}
-import server.regions.{Owners}
+import server.regions.{GLOBAL, Owners}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
@@ -1754,7 +1754,26 @@ impl LevelRegistryFence {
     }
 }
 
+struct RegionReadCaches {
+    owners: Shared<Owners>
+    dim: usize
+    ids: List<u32>
+    caches: List<ChunkReads>
+}
+
+impl RegionReadCaches {
+    fn index(self, k: i64) -> usize {
+        let p = unpacked(k)
+        let owner = self.owners.value.of(self.dim, p.x, p.z)
+        for (i, id) in self.ids.enumerate() {
+            if owner == id { return i }
+        }
+        return 0
+    }
+}
+
 pub struct Level {
+    region_reads: RegionReadCaches? = none
     /// The tickets and players, and the chunks' holders.
     pub dm: DistanceManager
     /// The chunks the server's thread last asked for, `lastChunkPos`, and the `UNKNOWN` tickets
@@ -2795,6 +2814,80 @@ fn terrain_check_env() -> bool {
 }
 
 impl Level {
+    pub fn reconcile_read_owners(mut self, dim: usize, owners: own Shared<Owners>, regions: own List<u32>) {
+        var ids = regions
+        ids.insert(0, GLOBAL)
+        var prior = self.region_reads.take()
+        var caches = List<ChunkReads>()
+        for id in ids {
+            var cached: ChunkReads? = none
+            if let old = mut prior {
+                var found: usize? = none
+                for (i, was) in old.ids.enumerate() {
+                    if was == id { found = some(i) }
+                }
+                if let i = found {
+                    _ = old.ids.remove(i)
+                    cached = some(old.caches.remove(i))
+                }
+            }
+            let cache = cached ?? ChunkReads.slots_only()
+            cache.set_aside(self.asked_chunks.aside())
+            caches.push(cache)
+        }
+        self.region_reads = some(RegionReadCaches { owners: owners, dim: dim, ids: ids, caches: caches })
+    }
+
+    fn read_cache_hit(self, key: i64, status: i64, load: bool) -> bool {
+        if let local = self.region_reads { return local.caches[local.index(key)].hit(key, status, load) }
+        return self.asked_chunks.hit(key, status, load)
+    }
+
+    fn read_cache_hit_kept(self, key: i64, status: i64, load: bool) -> bool {
+        if let local = self.region_reads { return local.caches[local.index(key)].hit_kept(key, status, load) }
+        return self.asked_chunks.hit_kept(key, status, load)
+    }
+
+    fn read_cache_held(self, key: i64, status: i64) -> i64 {
+        if let local = self.region_reads { return local.caches[local.index(key)].held(key, status) }
+        return self.asked_chunks.held(key, status)
+    }
+
+    fn read_cache_now(self, key: i64, full: bool) {
+        if let local = self.region_reads {
+            local.caches[local.index(key)].now(key, full)
+        } else {
+            self.asked_chunks.now(key, full)
+        }
+    }
+
+    pub fn use_whole_reads(mut self) {
+        if self.region_reads.take() != none { self.asked_chunks.clear() }
+    }
+
+    fn read_cache_miss(self, key: i64, status: i64, there: bool, load: bool) {
+        if let local = self.region_reads {
+            local.caches[local.index(key)].remember(key, status, there, load)
+            // Reads here are already in coordinator order; workers import at their existing cuts.
+            if load { _ = self.asked_chunks.wait(key, read_level(status)) }
+        } else {
+            self.asked_chunks.miss(key, status, there, load)
+        }
+    }
+
+    fn read_cache_get(self, key: i64, status: i64, there: bool, load: bool) {
+        if not self.read_cache_hit(key, status, load) {
+            self.read_cache_miss(key, status, there, load)
+        }
+    }
+
+    fn set_read_cache_aside(self, aside: bool) {
+        if let local = self.region_reads {
+            for cache in local.caches { cache.set_aside(aside) }
+        }
+        self.asked_chunks.set_aside(aside)
+    }
+
     pub fn reconcile_tick_owners(mut self, dim: usize, owners: Owners) {
         self.block_ticks.reconcile(dim, owners)
         self.fluid_ticks.reconcile(dim, owners)
@@ -3231,7 +3324,7 @@ impl Level {
     /// Sets the chunk cache aside, or takes it back, as a path's search does, so reads ahead of
     /// the mobs' turns ask nothing of it (CAL-2038).
     pub fn set_reads_aside(self, aside: bool) {
-        self.asked_chunks.set_aside(aside)
+        self.set_read_cache_aside(aside)
     }
 
     /// For tests: the revision the mob waves' terrain is kept by while it doesn't move (CAL-1748).
@@ -4110,6 +4203,13 @@ impl Level {
         if let f = self.columns.flat {
             flat = some(f.copy())
         }
+        self.lighting = false
+        self.light_eager = false
+        self.light_here = none
+        self.light_setup = none
+        self.light_to = none
+        self.light_pending = none
+        self.light_back = none
         if let f = flat {
             var setup = LightSetup { min_section: context.min_section, sections: context.sections, sky: context.sky_light, flat: f, table: context.table.copy() }
             self.lighting = true
@@ -4901,7 +5001,7 @@ impl Level {
     pub fn load_now(mut self, chunk: ChunkPos) {
         let k = chunk.pack()
         let full = self.full(chunk)
-        _ = self.asked_chunks.get(k, READ_FULL, full, true)
+        self.read_cache_get(k, READ_FULL, full, true)
         if not full {
             self.take_reads()
             _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, FULL))
@@ -4935,7 +5035,7 @@ impl Level {
         let k = pos.pack()
         // A read that finds its chunk among the 4 asks nothing of the distance manager, whatever
         // the bounds, so the newest slot, which most reads are in, is looked at before them.
-        if self.asked_chunks.hit(k, READ_FULL, true) {
+        if self.read_cache_hit(k, READ_FULL, true) {
             return
         }
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
@@ -4944,7 +5044,7 @@ impl Level {
         if not in_valid_across(x, z) {
             return
         }
-        self.asked_chunks.miss(k, READ_FULL, self.full(pos), true)
+        self.read_cache_miss(k, READ_FULL, self.full(pos), true)
     }
 
     /// `getChunk(x, z)` on the server's thread for the chunk at `pos`, `FULL`, loading it, as a
@@ -4957,8 +5057,8 @@ impl Level {
             return
         }
         let k = pos.pack()
-        if not self.asked_chunks.hit(k, READ_FULL, true) {
-            self.asked_chunks.miss(k, READ_FULL, self.full(pos), true)
+        if not self.read_cache_hit(k, READ_FULL, true) {
+            self.read_cache_miss(k, READ_FULL, self.full(pos), true)
         }
     }
 
@@ -5307,7 +5407,7 @@ impl Level {
             // to be added and the run made again, `mining_reads`, or to stop it, `reads_differ`.
             let k = pos.pack()
             if self.full_chunks.contains(k) { return true }
-            _ = self.asked_chunks.get(k, READ_FULL, false, true)
+            self.read_cache_get(k, READ_FULL, false, true)
             return false
         }
         return self.dm.chunk_level(pos.pack(), false) <= FULL
@@ -11326,7 +11426,13 @@ impl Level {
             }
         }
         if not self.peeking {
-            pass.reads.replay(self.asked_chunks)
+            if self.region_reads != none {
+                for i in 0..pass.reads.len() {
+                    self.read_cache_get(pass.reads.key_at(i), READ_FULL, true, true)
+                }
+            } else {
+                pass.reads.replay(self.asked_chunks)
+            }
         }
         return true
     }
@@ -11886,6 +11992,11 @@ impl Level {
         self.hearts.insert(BlockPos { x: x, y: y, z: z }.pack(), h)
     }
 
+    /// How many creaking hearts the level keeps unsaved state for.
+    pub fn hearts_len(self) -> usize {
+        return self.hearts.len()
+    }
+
     // The UUID of the creaking of the heart at x, y, z, `creakingInfo` (CAL-412).
     fn heart_creaking_of(self, x: i32, y: i32, z: i32) -> (i64, i64)? {
         let t = self.block_entity_tag(x, y, z) else return none
@@ -12161,6 +12272,7 @@ impl Level {
     // brushing, a test block's triggering, the recipe it last cooked by, when a hopper last
     // ticked, and which one it is (CAL-430).
     fn forget_unsaved(mut self, p: i64) {
+        _ = self.hearts.remove(p)
         _ = self.beacons.remove(p)
         _ = self.conduits.remove(p)
         _ = self.untracked_outputs.remove(p)
@@ -12241,6 +12353,13 @@ impl Level {
         }
         if not self.recipe_hints.is_empty() {
             for (p, _) in self.recipe_hints {
+                if BlockPos.unpack(p).chunk().pack() == k {
+                    kept_by.push(p)
+                }
+            }
+        }
+        if not self.hearts.is_empty() {
+            for (p, _) in self.hearts {
                 if BlockPos.unpack(p).chunk().pack() == k {
                     kept_by.push(p)
                 }
@@ -12588,7 +12707,7 @@ impl Level {
                         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
                         let rtick_live = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
                         let read_live = self.columns.read_ok and self.columns.read_key == k and self.terrain == none
-                        let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and (rtick_live or read_live) and self.post_center == none and self.region == none and not self.peeking and self.asked_chunks.hit(k, READ_FULL, true)
+                        let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and (rtick_live or read_live) and self.post_center == none and self.region == none and not self.peeking and self.read_cache_hit(k, READ_FULL, true)
                         let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
                         var cur = next
                         while cur < 6 {
@@ -12769,7 +12888,7 @@ impl Level {
             if let shared = self.env.copy() {
                 let Env { facts: f, .. } = shared.value
                 let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-                if (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true) {
+                if (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true) {
                     let li = self.columns.rtick_live_idx
                     var i = 0
                     while i < 6 {
@@ -12791,7 +12910,7 @@ impl Level {
 
     fn update_neighbours_at_fast(mut self, f: Facts, x: i32, y: i32, z: i32, source: u32, li: usize, k: i64) {
         if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
-            let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true)
             var i = 0
             while i < 6 {
                 let d = update_order(i)
@@ -12833,7 +12952,7 @@ impl Level {
     fn update_neighbour_shapes_fast(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32, li: usize, k: i64, wire_power_only: bool) {
         let can_filter = not self.debug_views.neighbors and ((self.update_count == 0 and self.max_chained != 0) or (wire_power_only and (self.max_chained < 0 or (self.max_chained >= 10000 and self.update_count + 1000 < self.max_chained))))
         if can_filter {
-            var same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            var same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true)
             let skip_wire = wire_power_only or (flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0)
             let wire = f.ids.redstone_wire
             var i = 0
@@ -12867,7 +12986,7 @@ impl Level {
         if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
             let lx = x & 15
             let lz = z & 15
-            let same_chunk = lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            let same_chunk = lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true)
             if same_chunk {
                 let ly = y & 15
                 let (sw, se, sd, su, sn, ss) = if ly >= 1 and ly <= 14 {
@@ -12934,7 +13053,7 @@ impl Level {
         }
         let mask = f.wire_side_mask(state)
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.asked_chunks.hit(k, READ_FULL, true)
+        let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.read_cache_hit(k, READ_FULL, true)
         let li = self.columns.rtick_live_idx
         for i in 0..4 {
             let d = horizontal(i)
@@ -13203,7 +13322,7 @@ impl Level {
                 }
                 if updated {
                     self.columns.invalidate_rtick()
-                    self.asked_chunks.clear()
+                    self.clear_reads()
                 }
                 self.sync_join_urgent()
                 return
@@ -13276,11 +13395,14 @@ impl Level {
     /// (CAL-904).
     pub fn reads_back_to(self, i: usize) {
         self.asked_chunks.keep(i + 1)
-        self.asked_chunks.clear()
+        self.clear_reads()
     }
 
     /// `clearCache` at the end of the chunk source's tick, `ServerChunkCache.tick` (CAL-525).
     pub fn clear_reads(self) {
+        if let local = self.region_reads {
+            for cache in local.caches { cache.clear() }
+        }
         self.asked_chunks.clear()
     }
 
@@ -13289,7 +13411,7 @@ impl Level {
     /// Whether it was aside.
     pub fn reads_aside(self, aside: bool) -> bool {
         let was = self.asked_chunks.aside()
-        self.asked_chunks.set_aside(aside)
+        self.set_read_cache_aside(aside)
         return was
     }
 
@@ -13304,7 +13426,7 @@ impl Level {
             return self.full(pos)
         }
         let k = pos.pack()
-        let held = self.asked_chunks.held(k, READ_FULL)
+        let held = self.read_cache_held(k, READ_FULL)
         if held == HELD_NONE {
             return false
         }
@@ -13312,8 +13434,8 @@ impl Level {
             return true
         }
         let full = self.full(pos)
-        if held == NOT_HELD and not self.asked_chunks.hit(k, READ_FULL, false) {
-            self.asked_chunks.miss(k, READ_FULL, full, false)
+        if held == NOT_HELD and not self.read_cache_hit(k, READ_FULL, false) {
+            self.read_cache_miss(k, READ_FULL, full, false)
         }
         return full
     }
@@ -13326,9 +13448,9 @@ impl Level {
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
-        let held = self.asked_chunks.held(k, READ_FULL)
-        if held == NOT_HELD and not self.asked_chunks.hit(k, READ_FULL, false) {
-            self.asked_chunks.miss(k, READ_FULL, self.full(pos), false)
+        let held = self.read_cache_held(k, READ_FULL)
+        if held == NOT_HELD and not self.read_cache_hit(k, READ_FULL, false) {
+            self.read_cache_miss(k, READ_FULL, self.full(pos), false)
         }
         return held != HELD_NONE
     }
@@ -13341,8 +13463,8 @@ impl Level {
             return
         }
         let k = ChunkPos { x: qx >> 2, z: qz >> 2 }.pack()
-        if not self.asked_chunks.hit(k, READ_BIOMES, false) {
-            self.asked_chunks.miss(k, READ_BIOMES, false, false)
+        if not self.read_cache_hit(k, READ_BIOMES, false) {
+            self.read_cache_miss(k, READ_BIOMES, false, false)
         }
     }
 
@@ -13354,7 +13476,7 @@ impl Level {
             return self.full(pos)
         }
         let k = pos.pack()
-        let held = self.asked_chunks.held(k, READ_FULL)
+        let held = self.read_cache_held(k, READ_FULL)
         if held == HELD_NONE {
             return false
         }
@@ -13363,7 +13485,7 @@ impl Level {
         }
         let full = self.full(pos)
         if held == NOT_HELD {
-            self.asked_chunks.now(k, full)
+            self.read_cache_now(k, full)
         }
         return full
     }
@@ -19445,7 +19567,7 @@ impl Level {
         let cx = x >> 4
         let cz = z >> 4
         if row.valid and row.cx == cx and row.cz == cz and self.post_center == none {
-            if not self.asked_chunks.hit(row.k, READ_FULL, true) {
+            if not self.read_cache_hit(row.k, READ_FULL, true) {
                 self.read_block_chunk(x, y, z)
             }
             return some(self.columns.live_chunks[row.li].block(x & 15, y, z & 15))
@@ -19467,7 +19589,7 @@ impl Level {
         let max_y = (self.min_section + self.sections) * 16
         let lx = x & 15
         let lz = z & 15
-        if row.valid and row.cx == (x >> 4) and row.cz == (z >> 4) and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > min_y and y + 1 < max_y and self.post_center == none and self.asked_chunks.hit(row.k, READ_FULL, true) {
+        if row.valid and row.cx == (x >> 4) and row.cz == (z >> 4) and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > min_y and y + 1 < max_y and self.post_center == none and self.read_cache_hit(row.k, READ_FULL, true) {
             return
         }
         var i = 0
@@ -19485,7 +19607,7 @@ impl Level {
                 }
                 if not skip {
                     let nk = ChunkPos { x: nx >> 4, z: nz >> 4 }.pack()
-                    if not self.asked_chunks.hit(nk, READ_FULL, true) {
+                    if not self.read_cache_hit(nk, READ_FULL, true) {
                         row.valid = false
                     }
                     self.read_block_chunk(nx, ny, nz)
@@ -19512,7 +19634,7 @@ impl Level {
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
-        if not (row.valid and row.k == k and self.table != none and self.asked_chunks.hit(k, READ_FULL, true)) {
+        if not (row.valid and row.k == k and self.table != none and self.read_cache_hit(k, READ_FULL, true)) {
             self.ask_chunk(pos)
             if not self.full(pos) or self.table == none {
                 row.valid = false
@@ -19668,7 +19790,7 @@ impl Level {
                 }
             }
             if row.valid and self.post_center == none {
-                if not self.asked_chunks.hit(k, READ_FULL, true) {
+                if not self.read_cache_hit(k, READ_FULL, true) {
                     self.read_block_chunk(x, y, z)
                 }
                 now = self.columns.live_chunks[row.li].block(x & 15, y, z & 15)
@@ -22033,8 +22155,8 @@ impl Level {
                         let by = if mobs.structures[fortress].adapted { 12 } else { 0 }
                         var matched = false
                         for key in fkeys {
-                            if self.region == none and not self.asked_chunks.hit(key, READ_STARTS, true) {
-                                self.asked_chunks.miss(key, READ_STARTS, true, true)
+                            if self.region == none and not self.read_cache_hit(key, READ_STARTS, true) {
+                                self.read_cache_miss(key, READ_STARTS, true, true)
                             }
                             let (_, held) = self.start_in(key, fortress.copy())
                             if not matched {
@@ -22086,8 +22208,8 @@ impl Level {
             let by = if mobs.structures[id].adapted { 12 } else { 0 }
             var matched = false
             for key in keys {
-                if self.region == none and not self.asked_chunks.hit(key, READ_STARTS, true) {
-                    self.asked_chunks.miss(key, READ_STARTS, true, true)
+                if self.region == none and not self.read_cache_hit(key, READ_STARTS, true) {
+                    self.read_cache_miss(key, READ_STARTS, true, true)
                 }
                 let (_, held) = self.start_in(key, id.copy())
                 if not matched {
@@ -22290,8 +22412,8 @@ impl Level {
     pub fn read_references(self, x: i32, z: i32) {
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
-        if self.region == none and not self.asked_chunks.hit(k, READ_STRUCTURES, true) {
-            self.asked_chunks.miss(k, READ_STRUCTURES, self.full(pos), true)
+        if self.region == none and not self.read_cache_hit(k, READ_STRUCTURES, true) {
+            self.read_cache_miss(k, READ_STRUCTURES, self.full(pos), true)
         }
     }
 
@@ -22328,8 +22450,8 @@ impl Level {
                 continue
             }
             for key in keys {
-                if not self.asked_chunks.hit(key, READ_STARTS, true) {
-                    self.asked_chunks.miss(key, READ_STARTS, true, true)
+                if not self.read_cache_hit(key, READ_STARTS, true) {
+                    self.read_cache_miss(key, READ_STARTS, true, true)
                 }
             }
         }
@@ -24193,13 +24315,13 @@ impl BlockLevel for Level {
             let ecz = pos.z - self.exp_cache.cz0
             if ecx >= 0 and ecx < 3 and ecz >= 0 and ecz < 3 {
                 exp_ci = usize.wrap(ecz) * 3 + usize.wrap(ecx)
-                if self.exp_cache.chunk_kind[exp_ci] == EXP_CHUNK_LIVE and self.exp_cache.chunk_key[exp_ci] == k and self.table != none and self.asked_chunks.hit(k, READ_FULL, true) {
+                if self.exp_cache.chunk_kind[exp_ci] == EXP_CHUNK_LIVE and self.exp_cache.chunk_key[exp_ci] == k and self.table != none and self.read_cache_hit(k, READ_FULL, true) {
                     li = self.exp_cache.chunk_live[exp_ci]
                     fast_live = true
                 }
             }
         }
-        if not fast_live and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.table != none and self.asked_chunks.hit(k, READ_FULL, true) {
+        if not fast_live and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.table != none and self.read_cache_hit(k, READ_FULL, true) {
             li = self.columns.rtick_live_idx
             fast_live = true
         }
@@ -24490,7 +24612,7 @@ impl BlockLevel for Level {
         let full = self.full(pos)
         // A location predicate may stop at this check, before reading a
         // block. Only the private view records it for mining_reads to retry.
-        if self.mining_view and not full { _ = self.asked_chunks.get(pos.pack(), READ_FULL, false, true) }
+        if self.mining_view and not full { self.read_cache_get(pos.pack(), READ_FULL, false, true) }
         return full
     }
 
@@ -26014,7 +26136,7 @@ impl BlockLevel for Level {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let rtick_live = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
         let read_live = self.columns.read_ok and self.columns.read_key == k and self.terrain == none
-        if not (rtick_live or read_live) or not self.asked_chunks.hit(k, READ_FULL, true) {
+        if not (rtick_live or read_live) or not self.read_cache_hit(k, READ_FULL, true) {
             return none
         }
         let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
@@ -26721,11 +26843,11 @@ impl BlockAccess for Level {
         }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if self.columns.rtick_kind == RTICK_LIVE {
-            if self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.asked_chunks.hit(k, READ_FULL, true) {
+            if self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.read_cache_hit(k, READ_FULL, true) {
                 return self.columns.live_chunks[self.columns.rtick_live_idx].block(x & 15, y, z & 15)
             }
         }
-        if self.columns.read_ok and self.columns.read_key == k and self.post_center == none and self.region == none and not self.peeking and self.terrain == none and self.asked_chunks.hit(k, READ_FULL, true) {
+        if self.columns.read_ok and self.columns.read_key == k and self.post_center == none and self.region == none and not self.peeking and self.terrain == none and self.read_cache_hit(k, READ_FULL, true) {
             return self.columns.live_chunks[self.columns.read_idx].block(x & 15, y, z & 15)
         }
         let s = self.collision_state(x, y, z) else fail Thrown { exception: "Unimplemented", message: "Reading a block where its chunk isn't full" }
@@ -26824,6 +26946,16 @@ impl BlockAccess for Level {
 
     fn jukebox_song(self, record: Tag) -> JukeboxSong? {
         return self.songs.of(record)
+    }
+
+    fn item_in_tag(self, stack: Tag, tag: str) -> bool {
+        if let shared = self.shared_items.copy() {
+            return shared.value.item_in_tag(stack.copy(), tag)
+        }
+        if let shared = self.loot.copy() {
+            return shared.value.items.item_in_tag(stack.copy(), tag)
+        }
+        return false
     }
 
     fn draw_shape_int(mut self, bound: i32) -> i32? {
@@ -27266,11 +27398,11 @@ impl CollisionBlocks for Level {
                 _ = self.chunk_now(ChunkPos { x: cx, z: cz })
             }
         }
-        self.asked_chunks.set_aside(true)
+        self.set_read_cache_aside(true)
     }
 
     fn close_region(self) {
-        self.asked_chunks.set_aside(false)
+        self.set_read_cache_aside(false)
     }
 
     // With CALCITE_CHECK_TERRAIN, each search taken as found ahead is found again and checked
@@ -29243,8 +29375,8 @@ impl Level {
         if self.sections == 0 or self.region != none or self.peeking {
             return
         }
-        if not self.asked_chunks.hit(k, READ_FULL, true) {
-            self.asked_chunks.miss(k, READ_FULL, true, true)
+        if not self.read_cache_hit(k, READ_FULL, true) {
+            self.read_cache_miss(k, READ_FULL, true, true)
         }
     }
 
@@ -29255,7 +29387,7 @@ impl Level {
         var mask: u32 = 0u32
         for lci in 0usize..4 {
             let bit = 1u32 << u32.wrap(lci)
-            if (full_cmask & bit) != 0u32 and self.asked_chunks.hit(self.exp_cache.l1_chunk_key[lci], READ_FULL, true) {
+            if (full_cmask & bit) != 0u32 and self.read_cache_hit(self.exp_cache.l1_chunk_key[lci], READ_FULL, true) {
                 mask = mask | bit
             }
         }
@@ -29267,7 +29399,7 @@ impl Level {
         if (resident_mask & bit) != 0u32 {
             return
         }
-        self.asked_chunks.miss(self.exp_cache.l1_chunk_key[lci], READ_FULL, true, true)
+        self.read_cache_miss(self.exp_cache.l1_chunk_key[lci], READ_FULL, true, true)
         resident_mask = self.exp_l1_resident_mask(full_cmask)
     }
 
@@ -30202,7 +30334,7 @@ impl Level {
         var missing: i64? = none
         for i in 0usize..pending.chunk_count {
             let k = if i == 0 { pending.chunk_key0 } else if i == 1 { pending.chunk_key1 } else if i == 2 { pending.chunk_key2 } else { pending.chunk_key3 }
-            if not self.asked_chunks.hit(k, READ_FULL, true) {
+            if not self.read_cache_hit(k, READ_FULL, true) {
                 if missing != none {
                     return none
                 }
@@ -30216,7 +30348,7 @@ impl Level {
         // Its miss pushes the oldest slot out, which mustn't be one the others are found in.
         for i in 0usize..pending.chunk_count {
             let k = if i == 0 { pending.chunk_key0 } else if i == 1 { pending.chunk_key1 } else if i == 2 { pending.chunk_key2 } else { pending.chunk_key3 }
-            if k != lone and not self.asked_chunks.hit_kept(k, READ_FULL, true) {
+            if k != lone and not self.read_cache_hit_kept(k, READ_FULL, true) {
                 return none
             }
         }
@@ -30234,16 +30366,16 @@ impl Level {
         if pending.chunk_count == 0 {
             return false
         }
-        if pending.chunk_count >= 1 and not self.asked_chunks.hit(pending.chunk_key0, READ_FULL, true) {
+        if pending.chunk_count >= 1 and not self.read_cache_hit(pending.chunk_key0, READ_FULL, true) {
             return false
         }
-        if pending.chunk_count >= 2 and not self.asked_chunks.hit(pending.chunk_key1, READ_FULL, true) {
+        if pending.chunk_count >= 2 and not self.read_cache_hit(pending.chunk_key1, READ_FULL, true) {
             return false
         }
-        if pending.chunk_count >= 3 and not self.asked_chunks.hit(pending.chunk_key2, READ_FULL, true) {
+        if pending.chunk_count >= 3 and not self.read_cache_hit(pending.chunk_key2, READ_FULL, true) {
             return false
         }
-        if pending.chunk_count >= 4 and not self.asked_chunks.hit(pending.chunk_key3, READ_FULL, true) {
+        if pending.chunk_count >= 4 and not self.read_cache_hit(pending.chunk_key3, READ_FULL, true) {
             return false
         }
         return true
@@ -30730,7 +30862,7 @@ impl Level {
         }
         let ci = usize.wrap((z >> 4) - self.exp_cache.cz0) * 3 + usize.wrap((x >> 4) - self.exp_cache.cx0)
         let k = self.exp_cache.chunk_key[ci]
-        if ci != last_ci or not self.asked_chunks.hit(k, READ_FULL, true) {
+        if ci != last_ci or not self.read_cache_hit(k, READ_FULL, true) {
             self.touch_full_chunk(k)
             last_ci = ci
         }
@@ -30908,14 +31040,14 @@ impl Level {
         if rcx0 == rcx1 and rcz0 == rcz1 {
             let ci = usize.wrap(rcz0 - cz0) * 3 + usize.wrap(rcx0 - cx0)
             let ck = self.exp_cache.chunk_key[ci]
-            if not self.asked_chunks.hit(ck, READ_FULL, true) {
+            if not self.read_cache_hit(ck, READ_FULL, true) {
                 self.touch_full_chunk(ck)
             }
         } else {
             for rcz in rcz0..=rcz1 {
                 for rcx in rcx0..=rcx1 {
                     let ci = usize.wrap(rcz - cz0) * 3 + usize.wrap(rcx - cx0)
-                    if not self.asked_chunks.hit(self.exp_cache.chunk_key[ci], READ_FULL, true) {
+                    if not self.read_cache_hit(self.exp_cache.chunk_key[ci], READ_FULL, true) {
                         all_asked = false
                         break
                     }
