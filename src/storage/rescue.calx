@@ -159,6 +159,7 @@ const KIND_PROVIDER: u8 = 5
 
 /// The saver's journals' prefix.
 pub const SAVER: str = "journal"
+const DEFERRED: str = "journal-deferred-"
 
 // A batch's length and checksum, and its sequence, tick and count; and the least a record takes.
 const FRAME_HEAD: usize = 8
@@ -364,6 +365,15 @@ fn decode_provider_record(record: own Record, shared: bool) -> (String?, Provide
         return (some(pin), mutation)
     }
     return (none, try read_provider_record(record))
+}
+
+fn shared_dimension(key: String) -> String {
+    return match target_of(key) {
+        some(Target.Chunk(folder, _)) => dimension_of(folder.copy()),
+        some(Target.Entities(folder, _)) => dimension_of(folder.copy()),
+        some(Target.Poi(folder, _)) => dimension_of(folder.copy()),
+        _ => panic("invalid shared provider key"),
+    }
 }
 
 fn provider_key(key: String) -> bool {
@@ -964,7 +974,7 @@ fn journal_name(name: String) -> (String, u64)? {
     let dash = name.find_last("-") else return none
     let n = u64.parse(name[dash + 1..name.len() - 4].copy()) else return none
     let prefix = name[..dash].copy()
-    if prefix != SAVER and not prefix.starts_with("entities-") {
+    if prefix != SAVER and not prefix.starts_with(DEFERRED) and not prefix.starts_with("entities-") {
         return none
     }
     return some((prefix, n))
@@ -992,6 +1002,10 @@ fn later(a: (String, u64, String), b: (String, u64, String)) -> bool {
     if a_saver != b_saver {
         return a_saver
     }
+    let a_deferred = a.0.starts_with(DEFERRED)
+    let b_deferred = b.0.starts_with(DEFERRED)
+    if a_deferred != b_deferred { return a_deferred }
+    if a_deferred and a.1 != b.1 { return a.1 > b.1 }
     if a.0 != b.0 {
         return a.0 > b.0
     }
@@ -1085,6 +1099,16 @@ impl Attempt {
     /// Its folder's name in the rescue folder.
     pub fn folder(self) -> String {
         return "{RECOVERING}{self.id}"
+    }
+
+    fn deferred_name(self) -> String {
+        var number = 1u64
+        for (name, _, _) in self.journals {
+            if let (prefix, n) = journal_name(name.copy()) {
+                if prefix.starts_with(DEFERRED) and n >= number { number = n + 1 }
+            }
+        }
+        return "{DEFERRED}{self.id}-{number}.bin"
     }
 
     /// Its marker: the magic, then `name=value` lines, the level's and the world's names in hex.
@@ -1538,7 +1562,7 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
 pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
     var anvil = AnvilRecovery {}
     var preview: RecoveryPreview? = none
-    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false, mut preview)
+    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false, mut preview, Set<String>())
 }
 
 /// Like `recover_in`, with each region folder's records in the store `stores` gives for it, as
@@ -1547,17 +1571,32 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
 /// taken as a provider's (CAL-1939).
 pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>) -> Recovery {
     var preview: RecoveryPreview? = none
-    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true, mut preview)
+    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true, mut preview, Set<String>())
+}
+
+pub fn recover_shared<S: RecoveryStores>(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, unavailable: Set<String>) -> Recovery {
+    var preview: RecoveryPreview? = none
+    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut stores, mut lines, true, mut preview, unavailable)
 }
 
 pub struct RecoveryPreview {
     pub level: List<u8>? = none
     pub plugin_data: Map<String, List<u8>> = Map<String, List<u8>>()
     pub dynamic_worlds: Map<String, String> = Map<String, String>()
+    pub player_worlds: Set<String> = Set<String>()
 }
 
-pub fn has_shared_recovery(rescue: String) -> bool {
-    for (_, file) in journal_files(rescue, String(SAVER)) {
+pub fn has_shared_recovery(rescue: String, level: String) -> bool {
+    let ok(names) = listed(rescue.copy()) else return false
+    var journals = List<(String, u64, String)>()
+    add_named(rescue.copy(), names, mut journals)
+    if let ok(some(a)) = find_attempt_in(rescue.copy(), level, names) {
+        let folder = join(rescue.copy(), a.folder())
+        if let ok(inside) = listed(folder.copy()) { add_named(folder, inside, mut journals) }
+    }
+    for (prefix, _, file) in journals {
+        if prefix.starts_with(DEFERRED) { return true }
+        if prefix != SAVER { continue }
         if let ok(bytes) = read(file.copy()) {
             if read_journal(bytes).batches.any(|b| b.records.any(|r| r.kind == KIND_PROVIDER)) { return true }
         }
@@ -1568,14 +1607,14 @@ pub fn has_shared_recovery(rescue: String) -> bool {
 pub fn preview_pinned_recovery(rescue: String, world: String, level: String, world_id: String, loc: Locale, lines: mut List<Entry>) -> RecoveryPreview ! String {
     var preview = some(RecoveryPreview {})
     var stores = AnvilRecovery {}
-    match recover_with(rescue, world, level, world_id, String(), none, loc, mut stores, mut lines, true, mut preview) {
+    match recover_with(rescue, world, level, world_id, String(), none, loc, mut stores, mut lines, true, mut preview, Set<String>()) {
         Recovery.Nothing => return preview!,
         Recovery.Retry(why) => fail why.copy(),
         _ => fail "the pinned journal could not be previewed",
     }
 }
 
-fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool, preview: mut RecoveryPreview?) -> Recovery {
+fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool, preview: mut RecoveryPreview?, unavailable: Set<String>) -> Recovery {
     // A start before this one began applying the journal through the stores and didn't finish:
     // the world is part way to it, so whatever's wrong with it now, nothing's set aside or
     // removed, and the server doesn't start till it's applied (D2306). One cut off before its
@@ -1717,10 +1756,16 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     var sums = Map<String, (u64, String)>()
     var provider_journal = false
     var shared_provider_journal = false
+    var ordinary_journal = false
+    var ordinary_batches = false
+    var deferred_batches = List<Batch>()
+    var player_worlds = Set<String>()
     for (prefix, _, _) in journals {
+        if prefix.starts_with(DEFERRED) {
+            shared_provider_journal = true
+        }
         if prefix.starts_with(POI_PREFIX) or prefix.starts_with(PROVIDER_PREFIX) {
             provider_journal = true
-            break
         }
     }
     if provider_journal and not allow_poi {
@@ -1738,6 +1783,8 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         sums.insert(name.copy(), (u64(bytes.len()), hex(sha256(bytes))))
         let poi = prefix.starts_with(POI_PREFIX)
         let provider = prefix.starts_with(PROVIDER_PREFIX)
+        let deferred = prefix.starts_with(DEFERRED)
+        ordinary_journal = ordinary_journal or not deferred
         let r = read_journal_format(bytes, if provider { PROVIDER_FORMAT } else if poi { POI_FORMAT } else { FORMAT })
         if let p = r.problem {
             problem = some("{name}: {p}")
@@ -1753,18 +1800,24 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             problem = some("{name}: it was written at data version {h.data_version}, not {DATA_VERSION}")
             break
         }
-        if not h.level_hash.is_empty() {
+        if not deferred and not h.level_hash.is_empty() {
             known.insert(h.level_hash.copy())
         }
-        let saver = prefix == SAVER
+        let saver = prefix == SAVER or deferred
         for b in r.batches {
             batches += 1
+            ordinary_batches = ordinary_batches or not deferred
+            let player = saver and b.records.any(|rec| rec.kind == KIND_FILE and rec.key.starts_with("players/data/"))
+            var deferred_records = List<Record>()
             if b.tick > tick {
                 tick = b.tick
             }
             for i in 0..b.records.len() {
                 let rec = b.records[i].copy()
                 let shared = saver and rec.kind == KIND_PROVIDER
+                if deferred and not shared {
+                    return unfinished(rescue, "{name}: {rec.key}: a deferred journal holds a non-provider record", loc, mut lines)
+                }
                 if shared and not allow_poi {
                     return unfinished(rescue, "{name}: {rec.key}: the shared journal requires its dynamic provider", loc, mut lines)
                 }
@@ -1776,6 +1829,16 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                             problem = some("{name}: {rec.key}: {why}")
                             break
                         },
+                    }
+                    if shared {
+                        let dimension = shared_dimension(rec.key)
+                        if player { player_worlds.insert(dimension.copy()) }
+                        if unavailable.contains(dimension) {
+                            if player {
+                                return unfinished(rescue, "{name}: pinned world {dimension} has a pending player write", loc, mut lines)
+                            }
+                            deferred_records.push(rec.copy())
+                        }
                     }
                     if mutation.payload.is_empty() {
                         if let Target.Chunk(_, _) = target_of(rec.key) {
@@ -1833,6 +1896,9 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 }
                 latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: rec.payload.copy() })
             }
+            if not deferred_records.is_empty() {
+                deferred_batches.push(Batch { seq: b.seq, tick: b.tick, records: deferred_records })
+            }
             if problem != none {
                 break
             }
@@ -1857,7 +1923,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         return Recovery.Nothing
     }
     // The world must be the one the journal was written for: its level.dat one the journal saw.
-    if problem == none {
+    if problem == none and (ordinary_batches or not shared_provider_journal) {
         let live = join(world.copy(), String("level.dat"))
         if not is_file(live.copy()) {
             problem = some(String("the world has no level.dat"))
@@ -1890,14 +1956,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     var dynamic_worlds = Map<String, String>()
     for key in order {
         if let pin = latest[key].pinned_world {
-            let target = target_of(key)!
-            let folder = match target {
-                Target.Chunk(f, _) => f.copy(),
-                Target.Entities(f, _) => f.copy(),
-                Target.Poi(f, _) => f.copy(),
-                _ => panic("invalid shared provider key"),
-            }
-            let dimension = dimension_of(folder)
+            let dimension = shared_dimension(key)
             if dynamic_worlds.contains(dimension) and dynamic_worlds[dimension] != pin {
                 return unfinished(rescue, "the shared journal names different pinned worlds for {dimension}", loc, mut lines)
             }
@@ -1906,6 +1965,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     }
     if let p = mut preview {
         p.dynamic_worlds = dynamic_worlds.copy()
+        p.player_worlds = player_worlds
         var planned = List<PlannedFile>()
         if let why = plan_files(world, latest, order, mut planned) {
             return unfinished(rescue, why, loc, mut lines)
@@ -1928,7 +1988,10 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     // Each folder asked for, in order, and whether its store is a provider's, for the marker.
     var through = List<(String, bool)>()
     var unopened: String? = none
+    var apply_order = List<String>()
     for key in order {
+        let defer = latest[key].pinned_world != none and unavailable.contains(shared_dimension(key))
+        if not defer { apply_order.push(key.copy()) }
         let target = target_of(key) else continue
         var folder = String()
         var kind = RecordKind.Chunk
@@ -1953,6 +2016,10 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             continue
         }
         asked.insert(folder.copy())
+        if defer {
+            through.push((folder.copy(), true))
+            continue
+        }
         match stores.store(folder.copy(), kind) {
             ok(StoreFor.Pinned(s)) => {
                 // Only a store of the folder's own records is written through.
@@ -2017,6 +2084,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         return Recovery.Retry(why)
     }
     if not held.is_empty() or half_applied or provider_journal or not dynamic_worlds.is_empty() {
+        if not half_applied and not ordinary_journal and apply_order.is_empty() { return Recovery.Nothing }
         for (folder, kind) in anvil_folders {
             held.push(FolderStore { folder: folder.copy(), kind: kind, store: RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), true) })
         }
@@ -2041,7 +2109,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 }
             }
         }
-        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, order, tick, torn, mut stores, held, attempt, half_applied, mut lines)
+        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, mut lines)
     }
     let applied = join(rescue.copy(), "applied-{stamp}")
     let replaced = join(applied.copy(), String("replaced"))
@@ -2308,7 +2376,7 @@ struct PlannedRecord {
 
 // The journal applied through `held`, each region folder's store, restartably, as the module's
 // top says: nothing put back where it fails, and every step one a second start can take again.
-fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, lines: mut List<Entry>) -> Recovery {
+fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, lines: mut List<Entry>) -> Recovery {
     var folders = held
     let recovering = join(rescue.copy(), attempt.folder())
     let replaced = join(recovering.copy(), String("replaced"))
@@ -2342,7 +2410,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     if failed == none {
         failed = plan_records(latest, order, mut folders, mut planned, mut done, loc, mut lines)
     }
-    var changes = false
+    var changes = not deferred.is_empty()
     for p in planned_files {
         changes = changes or p.differs
     }
@@ -2562,9 +2630,31 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             failed = some("a store of the world's provider can't be closed: {why}")
         }
     }
+    // Publish deferred provider records before retiring any of the source journals. The attempt
+    // excludes its own output from its inputs, so a cut can repeat this step from the same set.
+    if failed == none and not deferred.is_empty() {
+        let header = Header { level: attempt.level.copy(), data_version: DATA_VERSION, id: attempt.id.copy(), level_hash: String(), started_ms: 0 }
+        var bytes = file_start(header)
+        var seq = 0u64
+        for batch in deferred {
+            seq += 1
+            bytes.extend(frame(seq, batch.tick, batch.records))
+        }
+        stores.before_change()
+        failed = write_synced(join(rescue.copy(), attempt.deferred_name()), bytes, PART)
+    } else if failed == none and resumed {
+        let output = join(rescue.copy(), attempt.deferred_name())
+        if exists(output.copy()) {
+            stores.before_change()
+            if let err(e) = rename_synced(output.copy(), join(recovering.copy(), "replayed-deferred")) {
+                failed = some("{output} can't be retired: {e}")
+            }
+        }
+    }
     // Only then is the journal let go: each moved into the attempt's folder, read again from there if
     // this is cut off, which then becomes `applied-<stamp>`.
-    let kept = join(rescue.copy(), "applied-{stamp}")
+    let shared_deferral = not deferred.is_empty() or attempt.journals.any(|journal| journal.0.starts_with(DEFERRED))
+    let kept = join(rescue.copy(), if shared_deferral { "applied-{stamp}-{attempt.id}" } else { "applied-{stamp}" })
     if failed == none {
         for (_, file) in files {
             let to = join(recovering.copy(), path.file_name(file.copy()) ?? String("journal.bin"))
@@ -2993,7 +3083,11 @@ fn listed(rescue: String) -> List<String> ! String {
 // in both folders, or one's there the attempt doesn't name.
 fn attempt_journals(rescue: String, a: Attempt, missing: mut List<String>) -> List<(String, u64, String)> ! String {
     let folder = join(rescue.copy(), a.folder())
-    var here = try listed_journals(rescue.copy())
+    var here = List<(String, u64, String)>()
+    let output = a.deferred_name()
+    for (prefix, n, file) in try listed_journals(rescue.copy()) {
+        if path.file_name(file.copy()) != some(output.copy()) { here.push((prefix.copy(), n, file.copy())) }
+    }
     here.extend(try listed_journals(folder.copy()))
     var seen = Set<String>()
     for (_, _, file) in here {
@@ -3697,6 +3791,7 @@ impl Journal {
             }
         }
         var records = List<Record>()
+        var shared_frames = List<Batch>()
         var kept_order = List<String>()
         if not want.is_empty() {
             if let f = self.file.take() {
@@ -3726,16 +3821,37 @@ impl Journal {
             }
             var payloads = Map<String, Record>()
             var provider_keys = Set<String>()
+            var last_file = Map<String, usize>()
+            var i = 0usize
             for b in parsed.batches {
                 for r in b.records {
                     if want.contains(r.key) {
                         if r.kind == KIND_PROVIDER {
-                            records.push(r.copy())
+                            if self.setup.prefix != SAVER { records.push(r.copy()) }
                             provider_keys.insert(r.key.copy())
                         } else {
+                            last_file.insert(r.key.copy(), i)
                             payloads.insert(r.key.copy(), r.copy())
                         }
                     }
+                }
+                i += 1
+            }
+            if self.setup.prefix == SAVER and not provider_keys.is_empty() {
+                i = 0
+                for b in parsed.batches {
+                    let provider = b.records.any(|r| r.kind == KIND_PROVIDER and provider_keys.contains(r.key))
+                    var batch_records = List<Record>()
+                    for r in b.records {
+                        if not want.contains(r.key) { continue }
+                        if r.kind == KIND_PROVIDER or last_file[r.key] == i or (provider and r.key.starts_with("players/data/")) {
+                            batch_records.push(r.copy())
+                        }
+                    }
+                    if not batch_records.is_empty() {
+                        shared_frames.push(Batch { seq: b.seq, tick: b.tick, records: batch_records })
+                    }
+                    i += 1
                 }
             }
             for key in order {
@@ -3771,7 +3887,12 @@ impl Journal {
         let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
         var bytes = file_start_format(header, self.format())
         var new_seq: u64 = 0
-        if not records.is_empty() {
+        if not shared_frames.is_empty() {
+            for batch in shared_frames {
+                new_seq += 1
+                bytes.extend(frame(new_seq, batch.tick, batch.records))
+            }
+        } else if not records.is_empty() {
             new_seq = 1
             bytes.extend(frame(new_seq, most, records))
         }
@@ -3807,9 +3928,7 @@ impl Journal {
         self.order = kept_order
         self.oldest = oldest
         self.seq = new_seq
-        if new_seq > 0 {
-            self.batches += 1
-        }
+        self.batches += new_seq
         self.bytes += u64(bytes.len())
         self.syncs += 2
         self.size = u64(bytes.len())
@@ -3883,7 +4002,7 @@ impl Journal {
             }
             let sum = crc32c(bytes.copy())
             let len = bytes.len()
-            let forced = provider or (i < force.len() and force[i])
+            let forced = provider or (not providers.is_empty() and key.starts_with("players/data/")) or (i < force.len() and force[i])
             let gen = if i < gens.len() { gens[i] } else { self.gen }
             let prev: LatestMeta? = if batch_meta.contains(key) {
                 some(batch_meta[key])
@@ -4075,8 +4194,8 @@ pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>) {
                     return
                 }
             }
-            for (_, _, file) in left {
-                forget(file.copy())
+            for (prefix, _, file) in left {
+                if not prefix.starts_with(DEFERRED) { forget(file.copy()) }
             }
         },
         err(why) => lines.push(Entry.warn(log_rescue_prune_unlisted(loc, folder.copy(), why))),
