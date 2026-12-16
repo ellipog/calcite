@@ -29,10 +29,14 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
-import std.fs.{is_dir, list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import server.saving.{Saving}
+import std.env.{os, user_id}
+import std.fs.{create, is_dir, is_file, list, make_dir_all, read, remove_dir_all, set_mode, temp_dir, write}
+import std.net.{Net}
 import std.path.{file_name}
+import storage.players.{PlayerFiles}
 import storage.region.{Compression}
-import storage.regions.{encode_tag}
+import storage.regions.{RegionStorage, encode_tag}
 import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, remove_journals, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId}
 import storage.world.{gzipped}
@@ -396,6 +400,142 @@ fn removed_at_a_stop(dir: String, failures: mut List<String>) {
     }
 }
 
+fn kept_after_failed_prune(case: String) {
+    make_dir_all("{case}/world/region")!
+    write("{case}/world/level.dat", level(0))!
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup("{case}/rescue"), "{case}/world", mut lines)
+    let chunk1 = compound([("xPos", Tag.Int(E1.x)), ("zPos", Tag.Int(E1.z)), ("DataVersion", Tag.Int(DATA_VERSION)), ("LastUpdate", Tag.Long(20))])
+    let chunk2 = compound([("xPos", Tag.Int(E2.x)), ("zPos", Tag.Int(E2.z)), ("DataVersion", Tag.Int(DATA_VERSION)), ("LastUpdate", Tag.Long(30))])
+    saver.base(mut lines, BEFORE)
+    saver.add(20, [(spatial_key(String("region"), E2), 15u64, []), (spatial_key(String("region"), E1), 20u64, encode_tag(chunk1.copy(), Compression.Deflate))], mut lines, gens: [0u64, BEFORE])
+    assert(lines.is_empty(), "the initial saver records failed: {lines}")
+    let blocker = "{case}/rescue/journal-3.bin.tmp"
+    make_dir_all(blocker.copy())!
+    saver.prune(BEFORE, mut lines)
+    assert(not saver.active() and not lines.is_empty(), "the blocked prune unexpectedly succeeded")
+    remove_dir_all(blocker)!
+    lines.clear()
+    saver.add(30, [(spatial_key(String("region"), E2), 30u64, encode_tag(chunk2.copy(), Compression.Deflate))], mut lines)
+    assert(saver.active() and lines.is_empty(), "the saver did not recover for the next batch: {lines}")
+    saver.close()
+    match recover("{case}/rescue", "{case}/world", String("world"), String("retry-prune"), none, mut lines) {
+        Recovery.Done(_) => {},
+        _ => panic("recovery did not apply the saver journal: {lines}"),
+    }
+    var store = RegionStorage.new("{case}/world/region", false)
+    let first = store.read(E1, mut lines)!
+    let second = store.read(E2, mut lines)!
+    store.close()!
+    assert(first == some(chunk1) and second == some(chunk2), "recovery lost a chunk after the failed prune")
+}
+
+fn kept_after_failed_entity_append(case: String) {
+    make_dir_all("{case}/world/entities")!
+    write("{case}/world/level.dat", level(0))!
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup("{case}/rescue"), "{case}/world", mut lines)
+    var log = Journal.open(log_setup("{case}/rescue"), String(), mut lines)
+    saver.add(50, [(key(E1), 50u64, entities(E1, "saver-50"))], mut lines)
+    thread_writes(case.copy(), mut log, 60, [(E1, "log-60")], mut lines)
+    assert(lines.is_empty(), "the initial journals failed: {lines}")
+    log.fail_next_sync()
+    log.add(70, [(key(E2), 70u64, entities(E2, "unsynced-70"))], mut lines)
+    assert(not log.active() and not lines.is_empty(), "the injected append failure did not reach the log")
+    lines.clear()
+    log.add(80, [(key(E2), 80u64, entities(E2, "log-80"))], mut lines)
+    assert(log.active() and lines.is_empty(), "the next log batch failed: {lines}")
+    saver.close()
+    log.close()
+    match recover("{case}/rescue", "{case}/world", String("world"), String("retry-append"), none, mut lines) {
+        Recovery.Done(_) => {},
+        _ => panic("recovery did not apply the journals: {lines}"),
+    }
+    assert(name_in(case.copy(), E1) == "log-60", "recovery replaced the newer committed entity with the older saver snapshot")
+    assert(name_in(case, E2) == "log-80", "recovery lost the log's retried batch")
+}
+
+fn saver_prune_cannot_list(case: String) {
+    if os() != "linux" or user_id() == some(0u32) {
+        return
+    }
+    let rescue = "{case}/rescue"
+    make_dir_all("{case}/world")!
+    write("{case}/world/level.dat", level(0))!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{case}/world/players/data" }, "{case}/world", net.waker()!, false)
+    saving.open_journal(saver_setup(rescue.copy()))
+    saving.wait()
+    _ = saving.take_done()
+    set_mode(rescue.copy(), 0o300)!
+    let unlisted = match list(rescue.copy()) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    var prune = saving.prune(BEFORE) ?? panic("the saver did not accept a prune")
+    let reply = prune.wait()
+    saving.wait()
+    set_mode(rescue.copy(), 0o700)!
+    assert(unlisted, "the test rescue folder could still be listed")
+    assert(reply == some(false), "the saver said it was safe to prune the entity logs")
+    var saw_warning = false
+    for batch in saving.take_done() {
+        for e in batch {
+            if e.message.contains("Couldn't list the rescue journals in {rescue}, so the entity logs keep their records") {
+                saw_warning = true
+            }
+        }
+    }
+    assert(saw_warning, "the saver did not warn that it could not list the rescue folder")
+}
+
+fn stop_keeps_log_when_saver_file_is_open(case: String) {
+    if os() != "windows" {
+        return
+    }
+    let folder = "{case}/rescue"
+    make_dir_all("{case}/world/entities")!
+    write("{case}/world/level.dat", level(0))!
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup(folder.copy()), "{case}/world", mut lines)
+    saver.add(50, [(key(E1), 50u64, entities(E1, "saver-50"))], mut lines)
+    saver.close()
+    var log = Journal.open(log_setup(folder.copy()), String(), mut lines)
+    thread_writes(case.copy(), mut log, 60, [(E1, "log-60")], mut lines)
+    log.close()
+    assert(lines.is_empty(), "the initial journals failed: {lines}")
+
+    let (name, bytes) = newest(folder.copy(), "journal")
+    let path = "{folder}/{name}"
+    // On Windows create shares reads, not deletes.
+    let locked = create(path.copy())!
+    locked.write_parts([(0u64, bytes)], true)!
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{case}/world/players/data" }, "{case}/world", net.waker()!, false)
+    saving.open_journal(saver_setup(folder.copy()))
+    saving.wait()
+    _ = saving.take_done()
+    saving.clean()
+    saving.wait()
+    locked.close()!
+    assert(is_file(path), "the real saver file did not stay behind at stop")
+    assert(not journal_files(folder.copy(), String(LOG_PREFIX)).is_empty(), "the stop removed the entity log despite the retained saver file")
+    var warned = false
+    for batch in saving.take_done() {
+        for e in batch {
+            if e.message.contains("is still there") {
+                warned = true
+            }
+        }
+    }
+    assert(warned, "the saver did not warn about the file it could not remove")
+    match recover(folder, "{case}/world", String("world"), String("locked-stop"), none, mut lines) {
+        Recovery.Done(_) | Recovery.Matched => {},
+        _ => panic("recovery after the locked stop did not finish: {lines}"),
+    }
+    assert(name_in(case, E1) == "log-60", "recovery did not retain the entity log's newer record")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     var failures = List<String>()
@@ -405,6 +545,10 @@ pub fn main() {
     left_behind(dir.copy(), mut failures)
     repeats(dir.copy(), mut failures)
     removed_at_a_stop(dir.copy(), mut failures)
+    kept_after_failed_prune("{dir}/retry-prune")
+    kept_after_failed_entity_append("{dir}/retry-append")
+    saver_prune_cannot_list("{dir}/saver-unlisted")
+    stop_keeps_log_when_saver_file_is_open("{dir}/locked-stop")
     remove_dir_all(dir)!
     for p in failures {
         eprintln("cal_1945: {p}")

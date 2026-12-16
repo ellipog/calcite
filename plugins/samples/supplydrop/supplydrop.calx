@@ -1,155 +1,182 @@
-// Sample addon 5 of 5: supply drops.
-// Stresses the scheduler, the global instance and broadcasting to every region.
-// Every so often a chest of loot lands near a random player, and everyone is told where.
-// It goes away after a while if nobody opens it.
-// Imagined Calx syntax from Phase 0. Nothing here compiles yet. ../README.md explains the conventions.
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, Player, REGISTRY_SOUND_EVENT, RegionCtx, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, Vec3, World}
+import calcite.attrs.{Owner, Priority, config, every, message, nbt, on, plugin, save}
+import calcite.kit.{Delivery, Event, To, random, random_below, to_bytes}
+import std.nbt.{Tag}
 
-@plugin(id: "supplydrop", name: "Supply drops", version: "0.1.0", api: 1)
-module supplydrop
-
-import calcite.{Chunk, BlockPos, WorldKey, Tick, Ticks, LootTableKey, Block, Chest, Heightmap, Sound, ContainerOpen}
+@plugin(id: "supplydrop", name: "Supply drops", version: "0.2.0")
+pub struct SupplyDrop {
+    config: Config
+    schedule: Schedule
+    crates: Crates
+    place: Place
+    remove: Remove
+    announcement: Announcement
+    announce: Announce
+    pulse: Pulse
+    opened: Opened
+}
 
 @config
-struct Config {
-    every: Ticks = Ticks.minutes(30)
-    min_players: i32 = 2
-    radius: i32 = 300                // how far from the chosen player it can land
-    lifetime: Ticks = Ticks.minutes(10)
-    // The plugin ships this loot table in its own data pack, plugins/supplydrop/data/.
-    loot: LootTableKey = LootTableKey("supplydrop:crate")
+pub struct Config {
+    pub every: i32 = 36000
+    pub min_players: i32 = 2
+    pub radius: i32 = 300
+    pub lifetime: i32 = 12000
+    pub loot: String = "supplydrop:crate"
 }
 
-// What the global instance knows about a crate.
-struct Crate {
-    id: i64
-    world: WorldKey
-    at: BlockPos
-    expires: Tick
+@save(per: Owner.Global)
+pub struct Schedule {
+    pub next: i64 = 0
 }
 
-@message
-struct Place {
-    id: i64
-    world: WorldKey
-    near: BlockPos
+@nbt
+pub struct Crate {
+    pub at: BlockPos
+    pub expires: i64
 }
 
-@message
-struct Placed {
-    id: i64
-    world: WorldKey
-    at: BlockPos
+@save(per: Owner.World)
+pub struct Crates {
+    pub active: List<Crate> = []
 }
 
-@message
-struct Remove {
-    id: i64
-    at: BlockPos
+@message(region: "land")
+pub struct Place {
+    pub player: u64
 }
 
-@message
-struct Looted {
-    id: i64
-    by_name: String
+@message(region: "expire")
+pub struct Remove {
+    pub world: u64
 }
 
-// Saved with the chunk, so the marker loads and unloads with the chest it marks.
-@save(per: Chunk)
-struct Markers {
-    crates: Map<BlockPos, i64> = {}
+@message(global: "broadcast")
+pub struct Announcement {
+    pub text: String
 }
 
-// There is one global instance per plugin. It's the only place a plugin keeps world-wide state, and
-// its fields with @save are written beside the world when the server saves (D36, D42).
-global {
-    @save var active: List<Crate> = []
-    @save var next_id: i64 = 1
+@message(region: "tell_player")
+pub struct Announce {
+    pub player: u64
+    pub text: String
+}
 
-    // Runs in the global phase. The interval is read again after each run, so a config reload takes
-    // effect from the next drop.
-    @every(ticks: config.every)
-    fn drop() {
-        // The player directory as it was at the start of this tick, in a fixed order.
-        let players = server.players()
-        if players.len() < config.min_players {
-            return
-        }
-        let rng = global.random()
-        let who = players[rng.next_int(players.len())]
-        let r = config.radius
-        let near = who.block_position() + BlockPos(rng.range(-r, r), 0, rng.range(-r, r))
-        let id = next_id
-        next_id += 1
-        // region_at routes by chunk when the message is delivered, so it reaches whichever region owns
-        // that chunk then. load: true asks the host to load the chunk and deliver once it's in. A
-        // finished chunk load is in the input log (D21), so the delivery tick replays the same.
-        send region_at(who.world, near, load: true) Place { id, world: who.world, near }
+fn broadcast(ctx: GlobalCtx, notice: Announcement) ! AbiError {
+    for who in try ctx.server_players() {
+        let msg = Announce { player: who.player, text: notice.text.copy() }
+        try msg.send(ctx, To.Player(Player { raw: who.player }), Delivery {})
     }
+}
 
-    @receive
-    fn placed(m: Placed) {
-        active.push(Crate { id: m.id, world: m.world, at: m.at, expires: server.tick() + config.lifetime })
-        // Fans out to every region in the message exchange, so every player sees it on the same tick.
-        server.broadcast(t"<gold>A supply drop landed near <white>{m.at.x}, {m.at.z}</white>!")
-        server.broadcast_sound(Sound.ui_toast_challenge_complete)
+fn tell_player(ctx: RegionCtx, m: Announce) ! AbiError {
+    try ctx.player_send(Player { raw: m.player }, to_bytes(Tag.String(m.text.copy())), false)
+}
+
+@every(ticks: 20)
+pub fn pulse(ctx: GlobalCtx) ! AbiError {
+    let settings = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    let players = try ctx.server_players()
+    var cycle = try Schedule.of(ctx)
+    if cycle.next == 0 {
+        cycle.next = now + i64(settings.every.max(1))
+        try cycle.put(ctx)
+    } else if now >= cycle.next and not players.is_empty() and players.len() >= usize.wrap(settings.min_players.max(1)) {
+        let who = players[usize.wrap(try random_below(ctx, u64(players.len())))].copy()
+        try (Place { player: who.player }).send(ctx, To.Player(Player { raw: who.player }), Delivery {})
+        cycle.next = now + i64(settings.every.max(1))
+        try cycle.put(ctx)
     }
-
-    @receive
-    fn looted(m: Looted) {
-        if active.remove_where(|c| c.id == m.id) == 0 {
-            return
-        }
-        server.broadcast(t"<gold>{m.by_name}</gold> <yellow>found the supply drop.")
-    }
-
-    @every(ticks: 200)
-    fn sweep() {
-        let now = server.tick()
-        for c in active.drain_where(|c| c.expires <= now) {
-            // No point loading a chunk just to take a chest out of it. With load: false the host keeps
-            // the message with the chunk's saved data and delivers it the next time the chunk loads.
-            send region_at(c.world, c.at, load: false) Remove { id: c.id, at: c.at }
+    for who in players {
+        let world = World { raw: who.world }
+        let crates = try Crates.of(ctx, world)
+        if crates.active.any(|c| c.expires <= now) {
+            try (Remove { world: world.raw }).send(ctx, To.Player(Player { raw: who.player }), Delivery {})
         }
     }
 }
 
-region {
-    @receive
-    fn place(m: Place) {
-        let world = region.world
-        // The same heightmap vanilla uses to decide where falling things land.
-        let y = world.top_y(m.near.x, m.near.z, Heightmap.motion_blocking_no_leaves)
-        let at = BlockPos(m.near.x, y, m.near.z)
-        world.set_block(at, Block.chest)
-        // A block entity is a handle. Asking for one as a type gives none if it isn't that type.
-        let chest = world.block_entity(at, Chest) else return
-        // Vanilla rolls the loot the first time someone opens the chest, as it does for dungeon chests.
-        chest.set_loot_table(config.loot, seed: region.random().next_i64())
-        world.chunk_at(at).data(Markers).crates.put(at, m.id)
-        world.play_sound(Sound.block_beacon_activate, at: at, volume: 4.0)
-        send global Placed { id: m.id, world: m.world, at }
+fn surface(ctx: RegionCtx, world: World, x: i32, z: i32) -> BlockPos? ! AbiError {
+    let y = match ctx.world_top_y(world, x, z, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES) {
+        ok(y) => y,
+        err(e) => {
+            if e.code == STATUS_NOT_FOUND or e.code == STATUS_OUT_OF_REGION { return none }
+            fail e
+        },
     }
+    return some(BlockPos { x: x, y: y, z: z })
+}
 
-    @receive
-    fn remove(m: Remove) {
-        let world = region.world
-        let markers = world.chunk_at(m.at).data(Markers)
-        // Gone already if it was opened, or replaced by another crate in the same spot.
-        if markers.crates.get(m.at) != m.id {
-            return
-        }
-        markers.crates.remove(m.at)
-        if world.block(m.at).is(Block.chest) {
-            world.set_block(m.at, Block.air, drops: false)
-        }
-    }
+fn land(ctx: RegionCtx, m: Place) ! AbiError {
+    let location = try ctx.player_location(Player { raw: m.player })
+    let world = World { raw: location.world }
+    let settings = try Config.get(ctx)
+    let radius = i64(settings.radius.max(0))
+    let x = i32.saturate(location.x.floor())
+    let z = i32.saturate(location.z.floor())
+    let span = u64.wrap(radius * 2 + 1)
+    let dx = i64.wrap(try random_below(ctx, span)) - radius
+    let dz = i64.wrap(try random_below(ctx, span)) - radius
+    var spot = try surface(ctx, world, i32.wrap(i64(x) + dx), i32.wrap(i64(z) + dz))
+    if spot == none { spot = try surface(ctx, world, x, z) }
+    let at = spot else return
+    var crates = try Crates.of(ctx, world)
+    if crates.active.any(|c| same_pos(c.at, at)) { return }
+    let air = try ctx.block_state_resolve("minecraft:air")
+    if try ctx.block_get(world, at) != air { return }
+    let chest = try ctx.block_state_resolve("minecraft:chest")
+    try ctx.block_set(world, at, chest, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+    try ctx.container_set_loot_table(world, at, settings.loot, i64.wrap(try random(ctx)))
+    crates.active.push(Crate { at: at, expires: (try ctx.server_tick()) + i64(settings.lifetime.max(1)) })
+    try crates.put(ctx, world)
+    let sound = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "minecraft:block.beacon.activate")
+    try ctx.world_play_sound(world, sound, Vec3 { x: f64(at.x) + 0.5, y: f64(at.y) + 0.5, z: f64(at.z) + 0.5 }, 4.0f32, 1.0f32)
+    try (Announcement { text: "A supply drop landed at {at.x}, {at.y}, {at.z}!" }).send(ctx, To.Global, Delivery {})
+}
 
-    @on(ContainerOpen)
-    fn opened(e: ContainerOpen) {
-        // Minecarts and other entity containers have no block position.
-        let at = e.block_position else return
-        let id = region.world.chunk_at(at).data(Markers).crates.remove(at) else return
-        // Once opened, it's an ordinary chest and stays.
-        send global Looted { id, by_name: e.player.name() }
+fn same_pos(a: BlockPos, b: BlockPos) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+fn expire(ctx: RegionCtx, m: Remove) ! AbiError {
+    let world = World { raw: m.world }
+    var crates = try Crates.of(ctx, world)
+    let now = try ctx.server_tick()
+    let air = try ctx.block_state_resolve("minecraft:air")
+    var i = crates.active.len()
+    var changed = false
+    while i > 0 {
+        i -= 1
+        let crate = crates.active[i]
+        if crate.expires > now { continue }
+        let state = match ctx.block_get(world, crate.at) {
+            ok(state) => state,
+            err(e) => {
+                if e.code == STATUS_NOT_FOUND or e.code == STATUS_OUT_OF_REGION { continue }
+                fail e
+            },
+        }
+        let name = try ctx.block_state_name(state)
+        if name == "minecraft:chest" or name.starts_with("minecraft:chest[") {
+            try ctx.block_set(world, crate.at, air, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+        }
+        _ = crates.active.remove(i)
+        changed = true
     }
+    if changed { try crates.put(ctx, world) }
+}
+
+@on("container_open", priority: Priority.Observe)
+pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let at = e.get<BlockPos>("pos") else return
+    let player = e.player("player") else return
+    let world = World { raw: (try ctx.player_location(player)).world }
+    var crates = try Crates.of(ctx, world)
+    let i = crates.active.position(|c| same_pos(c.at, at)) else return
+    _ = crates.active.remove(i)
+    try crates.put(ctx, world)
+    let name = try ctx.player_name(player)
+    try (Announcement { text: "{name} found the supply drop." }).send(ctx, To.Global, Delivery {})
 }

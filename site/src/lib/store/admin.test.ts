@@ -10,8 +10,8 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, move, problemLines, revoke, shelfProblems, takeDown, utc, type ReleaseDetails } from './admin';
-import type { Shelf } from './listing';
+import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, problemLines, revoke, shelfProblems, takeDown, utc, type ReleaseDetails } from './admin';
+import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ id: 'plugins-top', tab: 'plugins', title: title('Top'), items: ['a', 'b'], ranked: true, ...over });
@@ -64,6 +64,24 @@ test('shelf problems read as lines naming the shelf', () => {
 		'Shelf 1: the ID takes lowercase letters, digits and hyphens, starts with a letter, and is at most 40 bytes',
 		'plugins-top: a is listed more than once',
 	]);
+});
+
+const jam = (over: Partial<StoreEvent> = {}): StoreEvent => ({ tab: 'plugins', title: title('Jam'), starts: '2026-12-01', ends: '2026-12-14', art: null, entries: ['a'], placement: 'feature', ...over });
+
+test('event checks catch each limit', () => {
+	assert.deepEqual(eventProblems(jam()), []);
+	assert.deepEqual(eventProblems(jam({ art: 'https://media.example.invalid/ice.webp', starts: '2026-12-14' })), [], 'art, and one day');
+	assert.deepEqual(eventProblems(jam({ starts: '' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ ends: '2026-11-30' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ starts: '2026-13-01' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ starts: '2026-02-31' })), [{ kind: 'dates' }], 'a day past its month');
+	assert.deepEqual(eventProblems(jam({ ends: '2027-02-29' })), [{ kind: 'dates' }], 'February 29 outside a leap year');
+	assert.deepEqual(eventProblems(jam({ ends: '2028-02-29' })), [], 'February 29 in a leap year');
+	assert.deepEqual(eventProblems(jam({ art: 'http://media.example.invalid/x.webp' })), [{ kind: 'art' }]);
+	assert.deepEqual(eventProblems(jam({ entries: [] })), [{ kind: 'items', max: 24 }]);
+	assert.deepEqual(eventProblems(jam({ entries: ['a', 'a'] })), [{ kind: 'duplicateItem', item: 'a' }]);
+	assert.deepEqual(eventProblems(jam({ title: { ...title('Jam'), pt: '' } })), [{ kind: 'title', locale: 'pt' }]);
+	assert.deepEqual(eventLines(STORE_EN, eventProblems(jam({ ends: '2026-11-30', entries: [] }))), ['Event: give a start and an end on or after it', 'Event: 1 to 24 plugins']);
 });
 
 test('move shifts one entry and stops at either end', () => {
@@ -128,6 +146,8 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		official: false,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
 		revoked_by: null,
 		revoked_reason: null,
 		taken_down: false,
@@ -166,6 +186,8 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
 		revoked_reason: '<b>Malware</b>',
 		taken_down: true,
+		release_notes: null,
+		tag: null,
 	};
 	const admin = { token: 'tok', version: 0, pending: [], reloadPending: async () => {}, run: async () => true, fail: () => {}, busy: false };
 	const render = (over: Partial<ReleaseDetails>) =>

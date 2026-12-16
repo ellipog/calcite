@@ -74,8 +74,8 @@ Generación natural y especial: qué aparece, dónde y cuándo.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Elige qué aparece de forma natural en el chunk durante un tick. | ID de operación, seguido de un compuesto NBT con `chunk`, `category` y `caps`. | Lista NBT de entidades que aparecerán, cada una con `type`, `pos` y `nbt`. |
-| `special` | 1 | Ejecuta un generador especial. | ID de operación, seguido de un compuesto NBT que identifica el generador, como `phantom` o `wandering_trader`. | Lista NBT de entidades que aparecerán. |
+| `natural` | 0 | Elige qué aparece de forma natural en el chunk durante un tick. | ID de operación seguido de un compuesto NBT: `world` (long), `chunk` (arreglo int X/Z), `category` (cadena) y `caps` (enteros `count`, `limit` y bytes `regional`, `local_eligible`). | Byte `0` para el comportamiento original o una lista NBT de hasta 16 compuestos con `type` (cadena), `pos` (lista double XYZ) y `nbt` (compuesto). Una lista vacía suprime el intento. |
+| `special` | 1 | Ejecuta un generador especial. | ID de operación seguido de un compuesto NBT: `world` (long), `spawner` (cadena con espacio de nombres) y `origin` opcional (lista double XYZ). | Byte `0` para el comportamiento original o una lista NBT de hasta 16 compuestos con `type` (cadena), `pos` (lista double XYZ) y `nbt` (compuesto). Una lista vacía suprime el intento. |
 
 ## combat
 
@@ -190,3 +190,16 @@ Lo que recibe cada jugador: bloques y entidades se reescriben individualmente pa
 | --- | --- | --- | --- | --- |
 | `chunk` | 0 | Reescribe un chunk antes de enviarlo al jugador. | ID de operación, identificador del jugador como `u64` little-endian y X y Z del chunk como `i32` little-endian. | Nada, o la Y de la sección más baja como `i32` little-endian, seguida de los registros `ChunkSection` que sustituyen a los reales. |
 | `entity` | 1 | Decide cómo ve una entidad el jugador. | ID de operación, seguido del identificador del jugador y del de la entidad, ambos como `u64` little-endian. | Un byte: 0 muestra y 1 oculta. Puede seguir un identificador opcional del tipo de entidad con el que se mostrará. |
+
+## fluid_rules
+
+Propagación programada de agua y lava. Reclama `minecraft:water` o `minecraft:lava`. Las envolturas van por prioridad y orden de carga, antes del reemplazo y vanilla. Las llamadas son de solo lectura. Los fallos usan vanilla.
+
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | `providers` | no |
+
+| Operación | ID | Descripción | Entrada | Salida |
+| --- | --- | --- | --- | --- |
+| `scheduled_tick` | 0 | Tras comprobar el fluido actual, antes de mutaciones o sorteos. | ID de operación `u32` little-endian, seguido de `FluidTickCall`. | Un `FluidTickAnswer`. Vanilla devuelve la acción 0 sin ejecutar el tick. |
+| `spread` | 1 | Antes de colocar el fluido. Omitir el destino no repite la búsqueda de pendiente. | ID de operación `u32` little-endian, seguido de `FluidSpreadCall`. | `u32` little-endian: 0 coloca como vanilla, 1 omite el destino. |

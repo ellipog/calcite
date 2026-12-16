@@ -1,0 +1,98 @@
+/// Checks that a structure template's block entity loads its `components` through
+/// `DataComponentMap.CODEC`, as a chunk's block entity does (CAL-1424): unknown components are
+/// left out with the failed decode reported, and the components that read are kept.
+module test.block_entity_components
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries}
+import registry.components.{ItemCodecs}
+import registry.registry.{Registry}
+import registry.registries.{Registries, builtin_registries}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{Facts}
+import worldgen.region.{Region, RegionChunk}
+import worldgen.terrain.{Filled}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn facts() -> Facts {
+    var blocks = Registry.new(full(String("block")), false)
+    for e in builtin_entries(5) {
+        blocks.add(full(e), none)
+    }
+    var fluids = Registry.new(full(String("fluid")), false)
+    for e in builtin_entries(2) {
+        fluids.add(full(e), none)
+    }
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("facts: {e}"),
+    }
+}
+
+fn region(f: Facts) -> Region {
+    let sections = 4
+    let min_y = 0
+    let height = sections * 16
+    var chunks = List<RegionChunk>()
+    var biomes = List<Shared<List<i32>>>()
+    for _ in 0..9 {
+        var marked = List<List<u16>>()
+        for _ in 0..sections {
+            marked.push(List<u16>())
+        }
+        let filled = Filled { min_y: min_y, height: height, states: [u16.wrap(f.ids.air_state); usize.wrap(sections * 4096)], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        chunks.push(RegionChunk.of(f, filled))
+        biomes.push(Shared([0; usize.wrap(sections * 64)]))
+    }
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: min_y, height: height, seed: 0, chunks: biomes }
+    return Region.around(0, 0, chunks, zoom, 0, 63, AnyRandom.Legacy(LegacyRandom.new(1)))
+}
+
+pub fn main() {
+    let f = facts()
+    let items = Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() })))
+    var r = region(f)
+    let chest = f.default_state(f.named_block(String("chest"))!)
+    check(r.set_block(f, 4, 10, 4, chest, 2), "the chest wasn't placed")
+    _ = r.block_entity(f, 4, 10, 4)!
+
+    let Tag.Compound(given) = parse_compound(String("\{id:\"minecraft:chest\",components:\{\"minecraft:custom_name\":\{text:\"Box\"\},\"minecraft:nope\":1\}\}"))! else panic("no compound")
+    let problems = r.load_block_entity(4, 10, 4, given.copy(), some(items.copy()), none)!
+
+    var components = JavaHashMap<String, Tag>()
+    var found = false
+    for be in r.chunks[4].block_entities {
+        if be.x == 4 and be.y == 10 and be.z == 4 {
+            components = be.components.copy()
+            found = true
+        }
+    }
+    check(found, String("the loaded chest wasn't kept"))
+    check(components.contains("minecraft:custom_name"), String("the valid component wasn't kept"))
+    check(not components.contains("minecraft:nope"), String("the unknown component wasn't left out"))
+    var reported = false
+    for p in problems {
+        if p.starts_with("Failed to decode value") and p.contains("from field 'components'") and p.contains("Unknown registry key") {
+            reported = true
+        }
+    }
+    check(reported, String("the unknown component wasn't reported"))
+    println("ok")
+}

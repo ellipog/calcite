@@ -6,7 +6,7 @@
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
 import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -24,6 +24,9 @@ export interface Upload {
 	decided_at: number | null;
 	published_at: number | null;
 	revoked_at: number | null;
+	/** The release notes and Git tag sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
 	revoked_reason: string | null;
 	/** Whether it was taken down rather than revoked. */
 	taken_down: boolean;
@@ -52,7 +55,21 @@ export async function uploads(): Promise<Upload[]> {
 	return out;
 }
 
-export const uploadBundle = (token: string, file: Blob) => api<{ upload: Staged }>('POST', '/uploads', token, file).then((r) => r.upload);
+/** What a publisher can send with a bundle. */
+export interface Said {
+	notes?: string;
+	tag?: string;
+}
+
+export function uploadPath({ notes, tag }: Said = {}): string {
+	const q = new URLSearchParams();
+	if (notes?.trim()) q.set('notes', notes.trim());
+	if (tag?.trim()) q.set('tag', tag.trim());
+	const query = q.toString();
+	return query ? `/uploads?${query}` : '/uploads';
+}
+
+export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
 
 export type MediaKind = 'icon' | 'gallery';
 export type MediaState = 'pending' | 'approved' | 'rejected';
@@ -68,6 +85,8 @@ export interface MediaItem {
 	size: number;
 	alt: string;
 	position: number;
+	/** Where it's cropped as the banner, from 0 to FOCUS_MAX. */
+	focus: number;
 	state: MediaState;
 	reason: string | null;
 	/** Where it's served: the public file once approved, a private preview while pending. */
@@ -84,6 +103,26 @@ export const uploadMedia = (token: string, id: string, kind: MediaKind, alt: str
 	api<{ media: MediaItem }>('POST', `/ids/${enc(id)}/media?kind=${kind}&alt=${enc(alt)}`, token, file).then((r) => r.media);
 export const orderGallery = (token: string, id: string, gallery: string[]) => api<{ changed: true }>('PUT', `/ids/${enc(id)}/media`, token, { gallery });
 export const removeMedia = (token: string, id: string, sha256: string) => api<{ changed: true }>('DELETE', `/ids/${enc(id)}/media/${enc(sha256)}`, token);
+export const setFocus = (token: string, id: string, sha256: string, focus: number) =>
+	api<{ changed: true }>('PUT', `/ids/${enc(id)}/media/${enc(sha256)}`, token, { focus });
+
+/** Saves the banner crop of image `sha256`, then passes it to `saved`. A refusal throws first, so the
+ *  crop stays unsaved. */
+export async function saveCrop(token: string, id: string, sha256: string, focus: number, saved: (focus: number) => void): Promise<void> {
+	await setFocus(token, id, sha256, focus);
+	saved(focus);
+}
+
+export async function runCropSave(run: (action: () => Promise<void>) => Promise<boolean>, save: () => Promise<void>, reload: () => Promise<void>) {
+	const result: { state: 'busy' | 'failed' | 'saved' } = { state: 'busy' };
+	await run(async () => {
+		result.state = 'failed';
+		await save();
+		result.state = 'saved';
+		await reload();
+	});
+	return result.state;
+}
 
 /** A media address the service gave, as an <img> may load it. */
 export const mediaSrc = imageSrc;
@@ -106,6 +145,20 @@ export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] 
 	if (from < 0 || from >= order.length || to < 0 || to >= order.length) return order;
 	[order[from], order[to]] = [order[to], order[from]];
 	return order;
+}
+
+/** The side a 2:1 banner frame cuts from a `width` by `height` image: x when it's wider, y when
+ *  it's taller, or null when it fits. */
+export function cropAxis(width: number, height: number): 'x' | 'y' | null {
+	const aspect = width / height;
+	if (Math.abs(aspect - 2) < 0.01) return null;
+	return aspect > 2 ? 'x' : 'y';
+}
+
+/** The crop after dragging the banner `delta` pixels from `start`, with `extra` pixels of the
+ *  image outside the frame. */
+export function dragged(start: number, delta: number, extra: number): number {
+	return Math.round(Math.min(FOCUS_MAX, Math.max(0, start - (FOCUS_MAX * delta) / extra)));
 }
 
 // Projects: a publisher's uploads by ID, with their drafts.
