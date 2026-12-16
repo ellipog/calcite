@@ -255,7 +255,7 @@ pub struct Call {
     pub replies: List<(List<u8>, bool)>
     kept: List<u8>?
     writes: Pending? = none
-    tasks: TaskBatch = TaskBatch {}
+    tasks: TaskBatch? = none
     messages: List<Message> = []
     // Each message's place in its outermost call's sends, which the services it called share
     // (CAL-1760): they go out in that order.
@@ -266,6 +266,8 @@ pub struct Call {
     root: u32? = none
     // Its changes to packet-only objects, kept as it ends well.
     virtuals: Draft? = none
+    // Set when the call stages any service effect that `finish` must commit or discard.
+    dirty: bool = false
 }
 
 /// A field of a plugin's own event (CAL-2085): its name, the type its plugin names it to
@@ -441,15 +443,17 @@ pub struct ServiceHost {
     world: dyn World
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
-    calls: Map<u32, Call>
+    // Slot 0 is unused so live call slots start at 1; ended slots are recycled via `free_slots`.
+    calls: List<Call?> = [none]
+    free_slots: List<u32> = []
     standalone_text: Shared<ItemCodecs>? = none
     serial: u32
-    next_slot: u32
     next_command: u32
     next_rpc: u32 = 1
     next_service: u64
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
+    service_owners: Map<u64, String> = Map<u64, String>()
     // The services the version a live reload replaces exported, by plugin, while the new one
     // loads: a new export of one keeps its handle where every caller takes the new version.
     swapping: Map<String, List<Service>> = Map<String, List<Service>>()
@@ -488,9 +492,17 @@ fn known_world(world: String, worlds: List<String>?) -> bool {
 const GLOBAL_CACHE: u32 = 4294967295
 
 impl ServiceHost {
+    fn has_call(self, slot: u32) -> bool {
+        let i = usize(slot)
+        return i < self.calls.len() and self.calls[i] != none
+    }
+
     pub fn stage_reply(mut self, ctx: CtxToken, checked: own List<u8>, failure: bool) -> i32 {
-        if let c = mut self.calls.find(ctx.slot()) {
-            c.replies.push((checked, failure))
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let c = mut self.calls[i] {
+                c.replies.push((checked, failure))
+            }
         }
         return STATUS_OK
     }
@@ -498,20 +510,27 @@ impl ServiceHost {
     /// Stages call `ctx`'s new packet-only object of `kind`, read from `bytes` with `states`
     /// block states, in one of `worlds` where the call knows them.
     pub fn stage_virtual_create(mut self, ctx: CtxToken, kind: u32, bytes: List<u8>, states: u32, worlds: List<String>?, out: mut AbiHandle) -> i32 {
-        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        if not self.has_call(ctx.slot()) { return STATUS_INTERNAL }
         let spec = match read_spec(kind, bytes, states, none) {
             ok(s) => s,
             err(s) => return s,
         }
         if spec.border == none and spec.hud == none and spec.dialog == none and not known_world(spec.world, worlds) { return STATUS_NOT_FOUND }
         let plugin = self.plugin_of(ctx)
-        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let i = usize(ctx.slot())
+        var draft = Draft {}
+        if let c = mut self.calls[i] {
+            draft = c.virtuals.take() ?? Draft {}
+        }
         let made = match self.virtuals.stage_create(plugin, mut draft, kind, spec) {
             ok(id) => some(id),
             err(_) => none,
         }
         if draft.take_over_total() { self.warn_over_total(plugin) }
-        self.calls[ctx.slot()].virtuals = some(draft)
+        if let c = mut self.calls[i] {
+            c.virtuals = some(draft)
+            c.dirty = true
+        }
         let id = made else return STATUS_DENIED
         out = object_handle(id)
         return STATUS_OK
@@ -520,12 +539,19 @@ impl ServiceHost {
     /// Stages call `ctx`'s change to `object` from `bytes`, as `stage_virtual_create` reads them.
     pub fn stage_virtual_update(mut self, ctx: CtxToken, object: AbiHandle, bytes: List<u8>, states: u32, worlds: List<String>?) -> i32 {
         let id = object_id(object) else return STATUS_BAD_HANDLE
-        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        if not self.has_call(ctx.slot()) { return STATUS_INTERNAL }
         let plugin = self.plugin_of(ctx)
-        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let i = usize(ctx.slot())
+        var draft = Draft {}
+        if let c = mut self.calls[i] {
+            draft = c.virtuals.take() ?? Draft {}
+        }
         let status = self.update_virtual(plugin, mut draft, id, bytes, states, worlds)
         if draft.take_over_total() { self.warn_over_total(plugin) }
-        self.calls[ctx.slot()].virtuals = some(draft)
+        if let c = mut self.calls[i] {
+            c.virtuals = some(draft)
+            c.dirty = true
+        }
         return status
     }
 
@@ -559,30 +585,44 @@ impl ServiceHost {
     /// Stages call `ctx` showing `object` to the player `player`, or hiding it where not `shown`.
     pub fn stage_virtual_show(mut self, ctx: CtxToken, object: AbiHandle, player: u64, shown: bool) -> i32 {
         let id = object_id(object) else return STATUS_BAD_HANDLE
-        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        if not self.has_call(ctx.slot()) { return STATUS_INTERNAL }
         let who = self.world.player_uuid(player) else return STATUS_STALE_HANDLE
         let plugin = self.plugin_of(ctx)
-        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let i = usize(ctx.slot())
+        var draft = Draft {}
+        if let c = mut self.calls[i] {
+            draft = c.virtuals.take() ?? Draft {}
+        }
         let status = match self.virtuals.stage_show(plugin, mut draft, id, who, shown) {
             ok => STATUS_OK,
             err(s) => s,
         }
         if draft.take_over_total() { self.warn_over_total(plugin) }
-        self.calls[ctx.slot()].virtuals = some(draft)
+        if let c = mut self.calls[i] {
+            c.virtuals = some(draft)
+            c.dirty = true
+        }
         return status
     }
 
     /// Stages call `ctx` destroying `object`.
     pub fn stage_virtual_destroy(mut self, ctx: CtxToken, object: AbiHandle) -> i32 {
         let id = object_id(object) else return STATUS_BAD_HANDLE
-        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        if not self.has_call(ctx.slot()) { return STATUS_INTERNAL }
         let plugin = self.plugin_of(ctx)
-        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let i = usize(ctx.slot())
+        var draft = Draft {}
+        if let c = mut self.calls[i] {
+            draft = c.virtuals.take() ?? Draft {}
+        }
         let status = match self.virtuals.stage_destroy(plugin, mut draft, id) {
             ok => STATUS_OK,
             err(s) => s,
         }
-        self.calls[ctx.slot()].virtuals = some(draft)
+        if let c = mut self.calls[i] {
+            c.virtuals = some(draft)
+            c.dirty = true
+        }
         return status
     }
 
@@ -629,9 +669,7 @@ impl ServiceHost {
             world: world,
             provider: none,
             plugins: Map<String, Plugin>(),
-            calls: Map<u32, Call>(),
             serial: 0,
-            next_slot: 1,
             next_command: 1,
             next_service: 1,
             queues: SortedMap<u32, IoQueue>(),
@@ -666,13 +704,17 @@ impl ServiceHost {
     // An old invocation must never acquire a replacement plugin's grants or publish its exports.
     fn invalidate_calls(mut self, id: String) {
         var slots = List<u32>()
-        for (slot, call) in self.calls {
-            if call.plugin == id {
-                slots.push(slot)
+        for i in 1..self.calls.len() {
+            if let call = self.calls[i] {
+                if call.plugin == id {
+                    slots.push(u32.wrap(i))
+                }
             }
         }
         for slot in slots {
-            if let call = self.calls.remove(slot) {
+            let idx = usize(slot)
+            if let call = self.calls[idx].take() {
+                self.free_slots.push(slot)
                 if let staged = call.staged { self.io.discard(staged) }
             }
             self.rewind_root(slot, 0)
@@ -1047,11 +1089,29 @@ impl ServiceHost {
     /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
     /// load if `load`, with `input`: the token to call it with.
     pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>, player: u64? = none, command: bool = false) -> CtxToken {
-        self.serial += 1
-        let slot = self.next_slot
-        self.next_slot += 1
+        self.serial = (self.serial + 1) & 0xffffff
+        if self.serial == 0 {
+            self.serial = 1
+        }
+        let slot = if let reused = self.free_slots.pop() {
+            reused
+        } else {
+            let s = u32.wrap(self.calls.len())
+            self.calls.push(none)
+            s
+        }
         let token = CtxToken.make(scope, load, self.serial, slot)
-        self.calls.insert(slot, Call { token: token, plugin: plugin.copy(), region: region, guarded_player: player, command: command, input: input.copy(), output: [], replies: [], kept: none })
+        self.calls[usize(slot)] = some(Call {
+            token: token,
+            plugin: plugin.copy(),
+            region: region,
+            guarded_player: player,
+            command: command,
+            input: if input.is_empty() { [] } else { input.copy() },
+            output: [],
+            replies: [],
+            kept: none,
+        })
         return token
     }
 
@@ -1067,12 +1127,8 @@ impl ServiceHost {
 
     /// The plugin that exports `service` now, if one does (CAL-1760).
     pub fn service_owner(self, service: AbiHandle) -> String? {
-        for (id, p) in self.plugins {
-            for s in p.services {
-                if s.pending == none and s.handle.raw == service.raw { return some(id.copy()) }
-            }
-        }
-        return none
+        let id = self.service_owners.find(service.raw) else return none
+        return some(id.copy())
     }
 
     /// Whether any plugin exports a service now.
@@ -1081,22 +1137,27 @@ impl ServiceHost {
     }
 
     fn recount_exports(mut self) {
-        self.exporting = false
-        for (_, p) in self.plugins {
+        self.service_owners.clear()
+        for (id, p) in self.plugins {
             for s in p.services {
-                if s.pending == none { self.exporting = true }
+                if s.pending == none {
+                    self.service_owners.insert(s.handle.raw, id.copy())
+                }
             }
         }
+        self.exporting = not self.service_owners.is_empty()
     }
 
     /// Starts a call of plugin `plugin`'s service from the live call `parent`, in its scope,
     /// region and player session, handed `input` (CAL-1760): the call's token, or none for a
     /// parent that has ended.
     pub fn begin_service(mut self, parent: CtxToken, plugin: String, input: List<u8>) -> CtxToken? {
+        let pi = usize(parent.slot())
+        if pi >= self.calls.len() { return none }
         var root = parent.slot()
         var region: u32? = none
         var player: u64? = none
-        if let caller = self.calls.find(parent.slot()) {
+        if let caller = self.calls[pi] {
             if caller.token.raw != parent.raw { return none }
             root = caller.root ?? root
             region = caller.region
@@ -1105,7 +1166,10 @@ impl ServiceHost {
             return none
         }
         let token = self.begin(plugin, parent.scope(), region, false, input, player)
-        if let c = mut self.calls.find(token.slot()) { c.root = some(root) }
+        if let c = mut self.calls[usize(token.slot())] {
+            c.root = some(root)
+            c.dirty = true
+        }
         return some(token)
     }
 
@@ -1113,7 +1177,10 @@ impl ServiceHost {
     // among its outermost call's and the services' that call called (CAL-1760).
     fn mark_sent(mut self, ctx: CtxToken) {
         self.next_sent += 1
-        self.calls[ctx.slot()].sent.push(self.next_sent)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.sent.push(self.next_sent)
+            c.dirty = true
+        }
     }
 
     /// How many services' calls the outermost call of the live call `token` has kept so far, for
@@ -1145,11 +1212,14 @@ impl ServiceHost {
     }
 
     fn root_of(self, token: CtxToken) -> u32 {
-        let call = self.calls.find(token.slot()) else return token.slot()
+        let i = usize(token.slot())
+        if i >= self.calls.len() { return token.slot() }
+        let call = self.calls[i] else return token.slot()
         return call.root ?? token.slot()
     }
 
     fn rewind_root(mut self, root: u32, mark: usize) {
+        if self.nested.is_empty() { return }
         var dropped = List<CtxToken>()
         if let kept = mut self.nested.find(root) {
             while kept.len() > mark { dropped.push(kept.pop()!) }
@@ -1165,7 +1235,9 @@ impl ServiceHost {
         var i = kept.len()
         while i > 0 {
             i -= 1
-            let call = self.calls.find(kept[i].slot()) else continue
+            let si = usize(kept[i].slot())
+            if si >= self.calls.len() { continue }
+            let call = self.calls[si] else continue
             if call.plugin != plugin { continue }
             if let writes = call.writes {
                 if let bytes = writes.lookup(plugin, owner, lifetime, name) { return some(bytes) }
@@ -1175,14 +1247,23 @@ impl ServiceHost {
     }
 
     fn finish(mut self, token: CtxToken, success: bool) -> Call? {
-        var call = self.calls.remove(token.slot()) else return none
-        if call.token.raw != token.raw {
-            self.calls.insert(token.slot(), call)
+        let idx = usize(token.slot())
+        if idx >= self.calls.len() { return none }
+        if let c = self.calls[idx] {
+            if c.token.raw != token.raw { return none }
+        } else {
             return none
         }
+        var call = self.calls[idx].take()!
+        self.free_slots.push(token.slot())
+        if not call.dirty and self.nested.is_empty() and self.held.is_empty() and not token.in_load() {
+            return some(call)
+        }
         // The services' calls made within it end with it, in the order they returned.
-        if let kept = self.nested.remove(token.slot()) {
-            for t in kept { _ = self.finish(t, success) }
+        if not self.nested.is_empty() {
+            if let kept = self.nested.remove(token.slot()) {
+                for t in kept { _ = self.finish(t, success) }
+            }
         }
         if success {
             if let staged = call.staged.take() {
@@ -1202,20 +1283,26 @@ impl ServiceHost {
                     self.store.apply(self.files, mut direct)
                 }
             }
-            self.scheduler.accept(call.tasks, call.plugin, call.region, call.guarded_player)
+            if let tasks = call.tasks.take() {
+                self.scheduler.accept(tasks, call.plugin, call.region, call.guarded_player)
+            }
             if let draft = call.virtuals.take() { self.virtuals.commit(call.plugin, draft) }
             if call.root != none {
                 // A kept service's messages wait for its outermost call, to go out in the order
                 // they were sent (CAL-1760).
-                for (k, m) in call.messages.enumerate() { self.held.push((call.sent[k], call.region, m.copy())) }
-            } else {
+                if not call.messages.is_empty() {
+                    for (k, m) in call.messages.enumerate() { self.held.push((call.sent[k], call.region, m.copy())) }
+                }
+            } else if not self.held.is_empty() or not call.messages.is_empty() {
                 var out = List<(u64, u32?, Message)>()
                 while let h = self.held.pop() { out.push(h) }
                 for (k, m) in call.messages.enumerate() { out.push((call.sent[k], call.region, m.copy())) }
                 out.sort_by(|a, b| a.0.cmp(b.0))
                 for (_, region, m) in out { self.post.send(region, m.copy()) }
             }
-            self.console.extend(call.commands.copy())
+            if not call.commands.is_empty() {
+                self.console.extend(call.commands.copy())
+            }
             if let config = call.config.take() {
                 if not self.files.replay and config.generation() != self.plugins[call.plugin].config.generation() {
                     if self.swapping.contains(call.plugin.copy()) {
@@ -1386,18 +1473,12 @@ impl ServiceHost {
         return none
     }
 
-    // The invocation `ctx` names, which `dispatch` has checked is live.
-    fn call(self, ctx: CtxToken) -> Call? {
-        let c = self.calls.find(ctx.slot()) else return none
-        if c.token.raw != ctx.raw {
-            return none
-        }
-        return some(c.copy())
-    }
-
     fn plugin_of(self, ctx: CtxToken) -> String {
-        if let c = self.calls.find(ctx.slot()) {
-            return c.plugin.copy()
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let c = self.calls[i] {
+                return c.plugin.copy()
+            }
         }
         return String()
     }
@@ -1406,8 +1487,11 @@ impl ServiceHost {
         if ctx.scope() != SCOPE_REGION {
             return none
         }
-        if let c = self.calls.find(ctx.slot()) {
-            return c.region
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let c = self.calls[i] {
+                return c.region
+            }
         }
         return none
     }
@@ -1505,7 +1589,9 @@ fn id_of(h: AbiHandle) -> u64 {
 
 impl HostV1 for ServiceHost {
     fn invocation(self, ctx: CtxToken) -> Invocation? {
-        let c = self.calls.find(ctx.slot()) else return none
+        let i = usize(ctx.slot())
+        if i >= self.calls.len() { return none }
+        let c = self.calls[i] else return none
         var granted: u64 = 0
         if let p = self.plugins.find(c.plugin) {
             granted = p.granted
@@ -1514,17 +1600,23 @@ impl HostV1 for ServiceHost {
     }
 
     fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
-        if let c = mut self.calls.find(ctx.slot()) {
-            if c.token.raw == ctx.raw {
-                c.kept = some(data.copy())
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let c = mut self.calls[i] {
+                if c.token.raw == ctx.raw {
+                    c.kept = some(data.copy())
+                }
             }
         }
     }
 
     fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
-        if let c = mut self.calls.find(ctx.slot()) {
-            if c.token.raw == ctx.raw {
-                return c.kept.take()
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let c = mut self.calls[i] {
+                if c.token.raw == ctx.raw {
+                    return c.kept.take()
+                }
             }
         }
         return none
@@ -1558,14 +1650,20 @@ impl HostV1 for ServiceHost {
     }
 
     fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
-        let c = self.call(ctx) else return STATUS_INTERNAL
+        let i = usize(ctx.slot())
+        if i >= self.calls.len() { return STATUS_INTERNAL }
+        let c = self.calls[i] else return STATUS_INTERNAL
+        if c.token.raw != ctx.raw { return STATUS_INTERNAL }
         out = c.input.copy()
         return STATUS_OK
     }
 
     fn invocation_output(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
-        if let c = mut self.calls.find(ctx.slot()) {
-            c.output = data.copy()
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let c = mut self.calls[i] {
+                c.output = data.copy()
+            }
         }
         return STATUS_OK
     }
@@ -1576,7 +1674,9 @@ impl HostV1 for ServiceHost {
         if buffer.raw != 0x0800000100000000 {
             return STATUS_BAD_HANDLE
         }
-        let c = self.calls.find(ctx.slot()) else return STATUS_INTERNAL
+        let i = usize(ctx.slot())
+        if i >= self.calls.len() { return STATUS_INTERNAL }
+        let c = self.calls[i] else return STATUS_INTERNAL
         if c.token.raw != ctx.raw {
             return STATUS_INTERNAL
         }
@@ -1648,7 +1748,10 @@ impl HostV1 for ServiceHost {
         if line.is_empty() or line.contains("\n") {
             return STATUS_BAD_ARGUMENT
         }
-        self.calls[ctx.slot()].commands.push(line.copy())
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.commands.push(line.copy())
+            c.dirty = true
+        }
         return STATUS_OK
     }
 
@@ -1663,10 +1766,11 @@ impl HostV1 for ServiceHost {
         let id = self.world.player_uuid(player.raw) else return STATUS_STALE_HANDLE
         let level = self.world.op_level(player.raw)
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
-        var cache = self.caches.remove(key) ?? RegionCache.new()
-        cache.begin(u64.wrap(self.elapsed))
-        let has = self.permissions.check(mut cache, mut self.provider, player.raw, id, level, node)
-        self.caches.insert(key, cache)
+        if not self.caches.contains(key) {
+            self.caches.insert(key, RegionCache.new())
+        }
+        self.caches[key].begin(u64.wrap(self.elapsed))
+        let has = self.permissions.check(mut self.caches[key], mut self.provider, player.raw, id, level, node)
         return if has { 1 } else { 0 }
     }
 
@@ -1676,22 +1780,23 @@ impl HostV1 for ServiceHost {
             err(s) => return s,
         }
         let plugin = self.plugin_of(ctx)
-        if let writes = self.calls[ctx.slot()].writes {
+        let ci = usize(ctx.slot())
+        if let writes = self.calls[ci]!.writes {
             if let bytes = writes.lookup(plugin, o, lifetime, name) {
                 out = bytes
                 return i32.wrap(u64(out.len()))
             }
         }
-        if let root = self.calls[ctx.slot()].root {
+        if let root = self.calls[ci]!.root {
             if let bytes = self.kept_write(root, plugin, o, lifetime, name) {
                 out = bytes
                 return i32.wrap(u64(out.len()))
             }
         }
         if let r = self.region_of(ctx) {
-            let bound = self.calls[ctx.slot()].guarded_player
+            let bound = self.calls[ci]!.guarded_player
             let player = if owner == DATA_OWNER_PLAYER and bound == some(key) { bound } else { none }
-            if let bytes = self.pending.lookup(r, player, plugin, o, lifetime, name, self.calls[ctx.slot()].command) {
+            if let bytes = self.pending.lookup(r, player, plugin, o, lifetime, name, self.calls[ci]!.command) {
                 out = bytes
                 return i32.wrap(u64(out.len()))
             }
@@ -1707,8 +1812,17 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
-        if self.calls[ctx.slot()].writes == none { self.calls[ctx.slot()].writes = some(Pending.new()) }
-        return self.store.write(self.files, mut self.calls[ctx.slot()].writes, plugin, o, lifetime, name, nbt)
+        let ci = usize(ctx.slot())
+        var writes: Pending? = none
+        if let c = mut self.calls[ci] {
+            writes = some(c.writes.take() ?? Pending.new())
+        }
+        let status = self.store.write(self.files, mut writes, plugin, o, lifetime, name, nbt)
+        if let c = mut self.calls[ci] {
+            c.writes = writes
+            c.dirty = true
+        }
+        return status
     }
 
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
@@ -1722,14 +1836,23 @@ impl HostV1 for ServiceHost {
             var before = List<u8>()
             if self.data_read(ctx, owner, key, lifetime, name, mut before) == 0 { return STATUS_NOT_FOUND }
         }
-        if self.calls[ctx.slot()].writes == none { self.calls[ctx.slot()].writes = some(Pending.new()) }
-        return self.store.remove(self.files, mut self.calls[ctx.slot()].writes, plugin, o, lifetime, name)
+        let ci = usize(ctx.slot())
+        var writes: Pending? = none
+        if let c = mut self.calls[ci] {
+            writes = some(c.writes.take() ?? Pending.new())
+        }
+        let status = self.store.remove(self.files, mut writes, plugin, o, lifetime, name)
+        if let c = mut self.calls[ci] {
+            c.writes = writes
+            c.dirty = true
+        }
+        return status
     }
 
     fn config_read(mut self, ctx: CtxToken, out: mut String) -> i32 {
         let plugin = self.plugin_of(ctx)
         let p = self.plugins.find(plugin) else return STATUS_NOT_FOUND
-        out = if let config = self.calls[ctx.slot()].config { config.text() } else { p.config.text() }
+        out = if let config = self.calls[usize(ctx.slot())]!.config { config.text() } else { p.config.text() }
         return STATUS_OK
     }
 
@@ -1738,10 +1861,14 @@ impl HostV1 for ServiceHost {
         if not self.plugins.contains(plugin) {
             return STATUS_NOT_FOUND
         }
-        var config = self.calls[ctx.slot()].config.copy() ?? self.plugins[plugin].config.copy()
+        let ci = usize(ctx.slot())
+        var config = self.calls[ci]!.config.copy() ?? self.plugins[plugin].config.copy()
         return match config.write_default(toml, false) {
             ok => {
-                self.calls[ctx.slot()].config = some(config)
+                if let c = mut self.calls[ci] {
+                    c.config = some(config)
+                    c.dirty = true
+                }
                 STATUS_OK
             },
             err(e) => {
@@ -1762,7 +1889,16 @@ impl HostV1 for ServiceHost {
         let plugin = self.plugin_of(ctx)
         let region = self.region_of(ctx)
         let now = self.task_tick()
-        let (status, id) = self.scheduler.stage(mut self.calls[ctx.slot()].tasks, plugin, follows, now, delay, period, callback, captures, region)
+        let ci = usize(ctx.slot())
+        var batch = TaskBatch {}
+        if let c = mut self.calls[ci] {
+            batch = c.tasks.take() ?? TaskBatch {}
+        }
+        let (status, id) = self.scheduler.stage(mut batch, plugin, follows, now, delay, period, callback, captures, region)
+        if let c = mut self.calls[ci] {
+            c.tasks = some(batch)
+            c.dirty = true
+        }
         if status != STATUS_OK {
             return status
         }
@@ -1776,8 +1912,17 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         let region = self.region_of(ctx)
-        let player = self.session(self.calls[ctx.slot()].guarded_player)
-        let status = self.scheduler.stage_cancel(mut self.calls[ctx.slot()].tasks, plugin, id_of(task), region, player)
+        let ci = usize(ctx.slot())
+        let player = self.session(self.calls[ci]!.guarded_player)
+        var batch = TaskBatch {}
+        if let c = mut self.calls[ci] {
+            batch = c.tasks.take() ?? TaskBatch {}
+        }
+        let status = self.scheduler.stage_cancel(mut batch, plugin, id_of(task), region, player)
+        if let c = mut self.calls[ci] {
+            c.tasks = some(batch)
+            c.dirty = true
+        }
         return if status == STATUS_NOT_FOUND { STATUS_STALE_HANDLE } else { status }
     }
 
@@ -1790,7 +1935,9 @@ impl HostV1 for ServiceHost {
             return STATUS_BAD_ARGUMENT
         }
         let plugin = self.plugin_of(ctx)
-        self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.messages.push(Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
+        }
         self.mark_sent(ctx)
         return STATUS_OK
     }
@@ -1803,7 +1950,9 @@ impl HostV1 for ServiceHost {
             return STATUS_BAD_ARGUMENT
         }
         let from = self.plugin_of(ctx)
-        self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: from, target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.messages.push(Message { plugin: plugin.copy(), from_plugin: from, target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
+        }
         self.mark_sent(ctx)
         return STATUS_OK
     }
@@ -1972,10 +2121,13 @@ impl HostV1 for ServiceHost {
     }
 
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
-        if let call = self.calls.find(ctx.slot()) {
-            if let q = call.staged {
-                let status = q.staged_status(op.raw, STATUS_OK)
-                if status != STATUS_OK { return status }
+        let i = usize(ctx.slot())
+        if i < self.calls.len() {
+            if let call = self.calls[i] {
+                if let q = call.staged {
+                    let status = q.staged_status(op.raw, STATUS_OK)
+                    if status != STATUS_OK { return status }
+                }
             }
         }
         return self.io.result(self.plugin_of(ctx), op.raw, mut out)
@@ -1995,13 +2147,17 @@ impl ServiceHost {
     // Stage until the guard returns, then start global work or commit to the region.
     fn queue_for(mut self, ctx: CtxToken) -> IoQueue? {
         let region = self.region_of(ctx)
-        if not self.calls.contains(ctx.slot()) { return none }
-        if let player = self.calls[ctx.slot()].guarded_player {
-            let staged = self.calls[ctx.slot()].staged.take()
+        if not self.has_call(ctx.slot()) { return none }
+        let i = usize(ctx.slot())
+        if let player = self.calls[i]!.guarded_player {
+            var staged: IoQueue? = none
+            if let c = mut self.calls[i] {
+                staged = c.staged.take()
+            }
             let r = region else return some(staged ?? IoQueue.global_call())
             if not self.queues.contains(r) { self.queues.insert(r, IoQueue.new(r)) }
             var q = staged ?? IoQueue.new(r)
-            q.resume(self.queues[r], self.calls[ctx.slot()].plugin, player)
+            q.resume(self.queues[r], self.calls[i]!.plugin, player)
             return some(q)
         }
         let r = region else return none
@@ -2011,9 +2167,13 @@ impl ServiceHost {
     // Puts a region's queue back.
     fn put_queue(mut self, ctx: CtxToken, q: own IoQueue?) {
         let queue = q else return
-        if self.calls[ctx.slot()].guarded_player != none {
+        let i = usize(ctx.slot())
+        if self.calls[i]!.guarded_player != none {
             if let r = self.region_of(ctx) { self.queues[r].reserve(queue) }
-            self.calls[ctx.slot()].staged = some(queue)
+            if let c = mut self.calls[i] {
+                c.staged = some(queue)
+                c.dirty = true
+            }
         } else if let r = self.region_of(ctx) {
             self.queues.insert(r, queue)
         }
