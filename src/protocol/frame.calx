@@ -3,7 +3,7 @@
 /// writes them.
 module protocol.frame
 
-import protocol.wire.{DecodeError, Writer}
+import protocol.wire.{DecodeError}
 import std.net.{Net, Conn}
 
 extern "C" {
@@ -33,7 +33,16 @@ impl FrameReader {
 
     /// Adds bytes as if they'd arrived.
     pub fn push(mut self, bytes: List<u8>) {
-        self.data.extend(bytes)
+        let n = bytes.len()
+        if n == 0usize {
+            return
+        }
+        let cur = self.data.len()
+        self.data.reserve(n)
+        unsafe {
+            _ = memcpy(self.data.as_mut_ptr().add(cur), bytes.as_ptr(), n)
+            self.data.set_len(cur + n)
+        }
     }
 
     /// The bytes not yet taken as frames.
@@ -67,45 +76,84 @@ impl FrameReader {
     /// The next whole frame's body, or `none` until all of it has arrived. Fails as vanilla does
     /// on a length longer than 3 bytes or of 0, after which the connection is broken.
     pub fn next(mut self) -> List<u8>? ! DecodeError {
+        return match try self.next_with_zero_strip(false) {
+            some((body, _)) => some(body),
+            none => none,
+        }
+    }
+
+    /// Like `next`, and when `strip_zero` is true and the frame begins with a `0u8` uncompressed
+    /// marker, strips that byte while copying so the caller avoids an extra `memmove`.
+    pub fn next_with_zero_strip(mut self, strip_zero: bool) -> (List<u8>, bool)? ! DecodeError {
         let left = self.data.len() - self.at
-        var bits: i32 = 0
+        if left == 0usize {
+            self.compact()
+            return none
+        }
+        var length: usize = 0
         var header: usize = 0
-        loop {
-            if header == 3 {
-                fail DecodeError { message: "length wider than 21-bit" }
+        let b0 = unsafe { self.data.as_ptr().add(self.at).read() }
+        if b0 < 0x80u8 {
+            if b0 == 0u8 {
+                fail DecodeError { message: "Frame length cannot be zero" }
             }
-            if header == left {
+            length = usize(b0)
+            header = 1usize
+        } else if left >= 2usize {
+            let b1 = unsafe { self.data.as_ptr().add(self.at + 1usize).read() }
+            if b1 < 0x80u8 {
+                let bits = i32(b0 & 0x7Fu8) | (i32(b1) << 7)
+                if bits == 0 {
+                    fail DecodeError { message: "Frame length cannot be zero" }
+                }
+                length = usize.wrap(bits)
+                header = 2usize
+            } else if left == 2usize {
                 self.compact()
                 return none
+            } else {
+                let b2 = unsafe { self.data.as_ptr().add(self.at + 2usize).read() }
+                if b2 >= 0x80u8 {
+                    fail DecodeError { message: "length wider than 21-bit" }
+                }
+                let bits = i32(b0 & 0x7Fu8) | (i32(b1 & 0x7Fu8) << 7) | (i32(b2) << 14)
+                if bits == 0 {
+                    fail DecodeError { message: "Frame length cannot be zero" }
+                }
+                length = usize.wrap(bits)
+                header = 3usize
             }
-            let b = self.data[self.at + header]
-            bits |= i32(b & 0x7F) << (7 * i32.wrap(header))
-            header += 1
-            if b & 0x80 == 0 {
-                break
-            }
-        }
-        let length = usize.wrap(bits)
-        if length == 0 {
-            fail DecodeError { message: "Frame length cannot be zero" }
+        } else {
+            self.compact()
+            return none
         }
         if left - header < length {
             self.compact()
             return none
         }
         let start = self.at + header
+        var copy_start = start
+        var copy_len = length
+        var stripped = false
+        if strip_zero and length > 0usize and unsafe { self.data.as_ptr().add(start).read() } == 0u8 {
+            copy_start = start + 1usize
+            copy_len = length - 1usize
+            stripped = true
+        }
         var body = List<u8>()
-        body.reserve(length)
-        unsafe {
-            _ = memcpy(body.as_mut_ptr(), self.data.as_ptr().add(start), length)
-            body.set_len(length)
+        if copy_len > 0usize {
+            body.reserve(copy_len)
+            unsafe {
+                _ = memcpy(body.as_mut_ptr(), self.data.as_ptr().add(copy_start), copy_len)
+                body.set_len(copy_len)
+            }
         }
         self.at = start + length
         if self.at == self.data.len() {
             self.data.clear()
             self.at = 0
         }
-        return some(body)
+        return some((body, stripped))
     }
 
     // Drops the bytes already taken once they're most of the buffer, so it doesn't grow forever.
@@ -133,11 +181,30 @@ impl FrameReader {
 /// `body` as a frame: its length, then itself. A body longer than `MAX_FRAME` can't be one, and
 /// gives vanilla's message instead.
 pub fn frame(body: List<u8>) -> List<u8> ! String {
-    if body.len() > MAX_FRAME {
-        fail "Packet too large: size {body.len()} is over 8"
+    let blen = body.len()
+    if blen > MAX_FRAME {
+        fail "Packet too large: size {blen} is over 8"
     }
-    var w = Writer.with_capacity(body.len() + 3)
-    w.varint(i32.wrap(body.len()))
-    w.raw(body)
-    return w.into_bytes()
+    let u = u32.wrap(i32.wrap(blen))
+    let hlen: usize = if u < 0x80u32 { 1usize } else if u < 0x4000u32 { 2usize } else { 3usize }
+    var out = List<u8>()
+    out.reserve(hlen + blen)
+    unsafe {
+        let to = out.as_mut_ptr()
+        if hlen == 1usize {
+            to.write(u8.wrap(u))
+        } else if hlen == 2usize {
+            to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            to.add(1usize).write(u8.wrap(u >> 7))
+        } else {
+            to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            to.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+            to.add(2usize).write(u8.wrap(u >> 14))
+        }
+        if blen > 0usize {
+            _ = memcpy(to.add(hlen), body.as_ptr(), blen)
+        }
+        out.set_len(hlen + blen)
+    }
+    return out
 }

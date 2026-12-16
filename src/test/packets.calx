@@ -8,7 +8,8 @@ import java.uuid.{Uuid}
 import protocol.common.{ClientboundTransfer, ModEntry, ModListPayload, ModProperty, TransferProperty}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
 import protocol.login.{ClientboundApplyOptions, ClientboundCookieRequest, ClientboundKey, ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, FLAG_ENCRYPTION, LoginIn, ServerboundCookieResponse}
-import protocol.play.{BlastParticle, ClientboundAddEntityMotion, ClientboundEntityPositionSync, ClientboundExplode, ON_GROUND, Particle, PlayIn, Point, ServerboundDebugSubscriptionRequest, ServerboundEditBook, ServerboundInteract, ServerboundMovePlayerPos, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetGameRule, ServerboundSetStructureBlock, ServerboundTestInstanceBlockAction, SoundHolder}
+import nbt.tag.{Tag}
+import protocol.play.{BlastParticle, ClientboundAddEntityMotion, ClientboundEntityPositionSync, ClientboundExplode, ClientboundSetObjective, NumberFormat, ObjectiveBody, ON_GROUND, Particle, PlayIn, Point, ServerboundDebugSubscriptionRequest, ServerboundEditBook, ServerboundInteract, ServerboundMovePlayerPos, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetGameRule, ServerboundSetStructureBlock, ServerboundTestInstanceBlockAction, SoundHolder}
 import world.item_tracker.{lp_vec3_bytes}
 import world.pos.{BlockPos}
 import protocol.state.{State}
@@ -343,6 +344,13 @@ pub fn main() {
     check(test_instance_action("rig:pass"), "read")
     check(test_instance_action("../escaped:proof"), "Failed to decode packet 'serverbound/minecraft:test_instance_block_action': Non [a-z0-9_.-] character in namespace of identifier: ../escaped:proof")
 
+    // A text component's NBT is read with the 2 MiB quota. A small packet can name a list of
+    // 20,000 empty siblings, which would build over 3 MiB of tags with no quota.
+    let big = test_instance_big_error(20000)
+    if not big.contains("NbtAccounterException: Tried to read NBT tag that was too big") {
+        panic("oversized component: {big}")
+    }
+
     // `IdentifierException`'s message, through `escapeJava` (CAL-1181), the text before it as
     // given.
     check(read_login("040361c3a900"), "Failed to decode packet 'serverbound/minecraft:cookie_response': Non [a-z0-9/._-] character in path of location: minecraft:a\\u00E9")
@@ -356,6 +364,7 @@ pub fn main() {
     }
     enums()
     interactions()
+    objective_body()
     println("ok")
 }
 
@@ -369,6 +378,35 @@ fn game_rule_entries(count: usize) -> String {
         w.string(String("true"), 32767)
     }
     return read_play_bytes(w.into_bytes())
+}
+
+// A `set_objective` carries its body only for methods 0 (add) and 2 (change); a method 1
+// (remove) or 3 (unknown) has none, as `ClientboundSetObjectivePacket` reads and writes it.
+fn objective_body() {
+    var w = Writer.new()
+    w.string(String("a"), 32767)
+    w.i8(3)
+    let fields = w.into_bytes()
+    var r = Reader.new(fields.copy())
+    let p = match ClientboundSetObjective.read(mut r) {
+        ok(p) => p,
+        err(e) => panic("method 3: {e.message}"),
+    }
+    check("{p.name} {p.body.method} {p.body.hearts} {p.body.format == none}", "a 3 false true")
+    check(p.body.display_name.to_snbt(), "\"\"")
+    var full = Writer.new()
+    full.varint(ClientboundSetObjective.id(State.Play))
+    full.raw(fields.copy())
+    check(packet_bytes(p, State.Play), hex(full.into_bytes()))
+    // Method 2 still reads and writes its body.
+    let body = ObjectiveBody { method: 2, display_name: Tag.Str(String("hi")), hearts: true, format: some(NumberFormat { kind: 0 }) }
+    var cw = Writer.new()
+    cw.string(String("a"), 32767)
+    body.write(mut cw)
+    var cr = Reader.new(cw.into_bytes())
+    let cp = ClientboundSetObjective.read(mut cr)!
+    check("{cp.body.method} {cp.body.hearts} {cp.body.format != none}", "2 true true")
+    check(cp.body.display_name.to_snbt(), "\"hi\"")
 }
 
 // A play packet read from its bytes as they are.
@@ -403,6 +441,43 @@ fn test_instance_action(test: str) -> String {
     w.bool(false)
     w.varint(0)
     w.bool(false)
+    return read_play_bytes(w.into_bytes())
+}
+
+// A test instance block save action whose error message is a text component with `count` empty
+// siblings, valid NBT that takes 10 bytes on the wire and 156 bytes of NBT quota each.
+fn test_instance_big_error(count: usize) -> String {
+    var w = Writer.new()
+    w.varint(ServerboundTestInstanceBlockAction.id(State.Play))
+    w.i64(BlockPos { x: 0, y: -60, z: 2 }.pack())
+    w.varint(4)
+    w.bool(true)
+    w.string(String("rig:pass"), 32767)
+    w.varint(1)
+    w.varint(1)
+    w.varint(1)
+    w.varint(0)
+    w.bool(false)
+    w.varint(0)
+    w.bool(true)
+    w.u8(10u8)
+    w.u8(8u8)
+    w.u16(4u16)
+    w.raw("text".to_bytes())
+    w.u16(0u16)
+    w.u8(9u8)
+    w.u16(5u16)
+    w.raw("extra".to_bytes())
+    w.u8(10u8)
+    w.i32(i32.wrap(count))
+    for _ in 0..count {
+        w.u8(8u8)
+        w.u16(4u16)
+        w.raw("text".to_bytes())
+        w.u16(0u16)
+        w.u8(0u8)
+    }
+    w.u8(0u8)
     return read_play_bytes(w.into_bytes())
 }
 

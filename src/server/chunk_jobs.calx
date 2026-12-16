@@ -79,7 +79,7 @@ import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, en
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
-import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
+import worldgen.scheduler.{Carried, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -1498,45 +1498,41 @@ fn listed_of(context: ChunkContext, data: ChunkData) -> List<bool> {
 fn light_of(sky: own List<List<u8>?>, block: own List<List<u8>?>) -> LightData {
     var sky_layers = sky
     var block_layers = block
-    var sky_bits = List<bool>()
-    var block_bits = List<bool>()
-    let sky_data = layers(mut sky_layers, mut sky_bits)
-    let block_data = layers(mut block_layers, mut block_bits)
-    return LightData { sky_mask: mask(sky_bits), block_mask: mask(block_bits), empty_sky_mask: [], empty_block_mask: [], sky: sky_data, block: block_data }
+    let (sky_mask, sky_data) = layers_and_mask(mut sky_layers)
+    let (block_mask, block_data) = layers_and_mask(mut block_layers)
+    return LightData { sky_mask: sky_mask, block_mask: block_mask, empty_sky_mask: [], empty_block_mask: [], sky: sky_data, block: block_data }
 }
 
-// The layers there are, from the lowest, with a bit in `bits` for each place, set where there's
-// one.
-fn layers(from: mut List<List<u8>?>, bits: mut List<bool>) -> List<LightLayer> {
+// The layers there are, from the lowest, together with their `BitSet.toByteArray` mask: 8 bits to
+// a byte from the lowest, low bit first, with no zero bytes at the end.
+fn layers_and_mask(from: mut List<List<u8>?>) -> (List<u8>, List<LightLayer>) {
+    let n = from.len()
+    var mask_out = List<u8>()
     var out = List<LightLayer>()
-    for i in 0..from.len() {
+    if n == 0usize {
+        return (mask_out, out)
+    }
+    let mask_bytes = (n + 7usize) >> 3
+    mask_out.reserve(mask_bytes)
+    out.reserve(n)
+    var byte_acc: u8 = 0u8
+    for i in 0usize..n {
         if let data = from[i].take() {
-            bits.push(true)
+            byte_acc |= u8.wrap(1 << i32.wrap(i & 7usize))
             out.push(LightLayer { data: data })
-        } else {
-            bits.push(false)
+        }
+        if (i & 7usize) == 7usize {
+            mask_out.push(byte_acc)
+            byte_acc = 0u8
         }
     }
-    return out
-}
-
-// The bits as `BitSet.toByteArray` gives them: 8 to a byte from the lowest, low bit first, with
-// no zero bytes at the end.
-fn mask(bits: List<bool>) -> List<u8> {
-    var out = List<u8>()
-    for i in 0..bits.len() {
-        if i % 8 == 0 {
-            out.push(0)
-        }
-        if bits[i] {
-            let last = out.len() - 1
-            out[last] = out[last] | u8.wrap(1 << i32.wrap(i % 8))
-        }
+    if (n & 7usize) != 0usize {
+        mask_out.push(byte_acc)
     }
-    while not out.is_empty() and out[out.len() - 1] == 0 {
-        _ = out.pop()
+    while not mask_out.is_empty() and mask_out[mask_out.len() - 1] == 0 {
+        _ = mask_out.pop()
     }
-    return out
+    return (mask_out, out)
 }
 
 fn nibbles(layer: List<i8>) -> List<u8> {
@@ -1930,6 +1926,7 @@ struct IoThread {
     table: BlockStates
     light: LightStates? = none
     storage: RecordStore
+    release_on_close: bool
     report: IoReport?
     asks: Receiver<Ask>
     work: Sender<Work>
@@ -1950,6 +1947,7 @@ pub struct IoState {
     save_point: u64? = none
     table: BlockStates? = none
     storage: RecordStore
+    release_on_close: bool = false
     report: IoReport?
     work: Sender<Work>
     saves: Sender<Work>
@@ -2040,8 +2038,10 @@ impl Task for IoThread {
     fn run(own self) {
         thread_name("Chunk IO")
         var asks = self.asks
-        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, began: unsafe { Instant.now() } }
-        while step_io(mut s, mut asks, true) {}
+        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, release_on_close: self.release_on_close, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, began: unsafe { Instant.now() } }
+        while step_io(mut s, mut asks, true) {
+            if s.release_on_close and s.closed { break }
+        }
     }
 }
 
@@ -3461,10 +3461,11 @@ impl IoState {
         // An instance's last flush failing loses what it was handed; Anvil's writes are the
         // system's once written (CAL-1882).
         var flushed = true
-        if let e = self.storage.drain() {
+        let why = if self.release_on_close { self.storage.close() } else { self.storage.drain() }
+        if let e = why {
             logged.extend(self.storage.untold())
             logged.push(Entry.error("Failed to close the region files: {e}"))
-            flushed = self.storage.is_anvil()
+            flushed = not self.release_on_close and self.storage.is_anvil()
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
@@ -5238,6 +5239,8 @@ struct GenState {
     // The worker as it was first made, which each thread copies, and which `/reload` makes again
     // with the tags it bound, where none's been made again (CAL-880).
     made: Shared<Worker>? = none
+    saved_setup: GenSetup? = none
+    saved_templates: Sender<TemplateAsk>? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -5287,6 +5290,7 @@ struct GenState {
     // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
+    saved_carried: Map<i64, Carried> = Map<i64, Carried>()
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -5409,6 +5413,8 @@ impl Task for GenThread {
         s.live_terrain = setup.terrain_hook != none
         let saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
+        s.saved_setup = some(saved_setup.copy())
+        s.saved_templates = if let st = saved_templates { some(st.share()) } else { none }
         var dispatch_out = dispatch_tx
         if let held = start_hold {
             var hold = held
@@ -5482,10 +5488,25 @@ impl Task for GenThread {
                         }
                     }
                 }
-                if next == none and not s.init_pending and s.settled and can_release_gen(s) {
-                    release_gen_state(mut s)
-                    s.init_pending = true
-                    release_thread_mem()
+                if next == none and not s.init_pending and s.settled {
+                    if can_settle(s) and s.init_held.is_empty() and s.full_unwritten.is_empty() and s.parking.is_empty() and s.parked_failed.is_empty() and s.parked_pending.is_empty() and s.waiting_peeks.is_empty() and s.pending_seq.is_empty() and s.want_queue.is_empty() and s.tasks_out == 0 {
+                        if let g = s.sched.take() {
+                            if g.holds_any() and g.chunk_jobs_out() == 0 {
+                                s.sched = some(renewed(mut s, g, mut out))
+                                forget(mut s)
+                            } else {
+                                s.sched = some(g)
+                            }
+                        }
+                    }
+                    if can_release_gen(s) {
+                        release_gen_state(mut s)
+                        s.init_pending = true
+                        release_thread_mem()
+                    } else if can_release_made(s) {
+                        release_made(mut s)
+                        release_thread_mem()
+                    }
                 }
                 if next == none {
                     if let tx = mut dispatch_out {
@@ -6147,6 +6168,9 @@ impl GenOut {
             // after the reload is handed out, as vanilla's chunks read the tags bound once
             // `/reload` is done.
             GenIn.Retag(registries, mob_facts) => {
+                if s.changes.value.base == none and s.made == none {
+                    ensure_made(mut s)
+                }
                 let from = s.changes.value.base.copy() ?? s.made.copy()
                 if let b = from {
                     match b.value.retagged(registries, mob_facts) {
@@ -6301,14 +6325,16 @@ impl GenOut {
         if not s.locates.is_empty() {
             if not sched.rings_whole() {
                 sched.hurry_rings()
-            } else if let t = s.to_tasks.take() {
+            } else {
                 ensure_gen_workers(mut s, 1usize)
-                var tasks = t
-                while not s.locates.is_empty() {
-                    tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
+                if let t = s.to_tasks.take() {
+                    var tasks = t
+                    while not s.locates.is_empty() {
+                        tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
+                    }
+                    s.to_tasks = some(tasks)
+                    progressed = true
                 }
-                s.to_tasks = some(tasks)
-                progressed = true
             }
         }
         // The chunks read for `STRUCTURE_STARTS` whose starts are made go back, each kept to be
@@ -6366,6 +6392,9 @@ impl GenOut {
             let (x, z) = spot
             s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
             progressed = true
+        }
+        if s.to_tasks == none and s.made == none and sched.ready() > 0 {
+            ensure_made(mut s)
         }
         if let t = s.to_tasks.take() {
             var tasks = t
@@ -7210,6 +7239,10 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                         sched.refs_saved(pos.x, pos.z)
                     }
                     s.pending_refs_saved.clear()
+                    if not s.saved_carried.is_empty() {
+                        sched.restore_carried(s.saved_carried.copy())
+                        s.saved_carried = Map<i64, Carried>()
+                    }
                     sched.prioritize_chunks(s.urgent_wants)
                     sched.prioritize_forward_chunks(s.forward_wants)
                     s.sched = some(sched)
@@ -7240,7 +7273,48 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
     }
 }
 
+fn ensure_made(s: mut GenState) {
+    if s.made != none {
+        return
+    }
+    let setup = s.saved_setup.copy() else return
+    match setup_shared_data(setup, mut s.lines) {
+        ok(zip) => {
+            match Worker.new_shared(zip, setup) {
+                ok(first) => {
+                    var made = first
+                    for e in made.take_compile_lines() {
+                        s.lines.push(e.copy().on(gen_thread()))
+                    }
+                    if s.to_templates == none {
+                        s.to_templates = some(match s.saved_templates {
+                            some(link) => made.use_templates(link.share()),
+                            none => made.serve_templates(),
+                        })
+                    } else if let link = s.to_templates {
+                        _ = made.use_templates(link.share())
+                    }
+                    s.made = some(Shared(made))
+                    let tasks = Receiver<GenGiven>()
+                    s.to_tasks = some(tasks.sender())
+                    s.task_rx = some(tasks)
+                    var shared_ls: LightStates? = none
+                    if let ctx = s.context {
+                        shared_ls = ctx.value.light.copy()
+                    }
+                    s.light_states = some(shared_ls ?? LightStates.with_table(s.block_table()))
+                },
+                err(_) => {},
+            }
+        },
+        err(_) => {},
+    }
+}
+
 fn ensure_gen_workers(s: mut GenState, want: usize) {
+    if s.made == none and s.sched != none {
+        ensure_made(mut s)
+    }
     let target = want.min(s.workers)
     if s.workers_spawned >= target {
         return
@@ -7285,14 +7359,51 @@ fn can_release_gen(s: GenState) -> bool {
         return false
     }
     if let g = s.sched {
-        if g.chunk_jobs_out() != 0 or g.holds_any() or g.carried_count() != 0 {
+        if g.chunk_jobs_out() != 0 or g.holds_any() {
+            return false
+        }
+    }
+    return s.made != none or s.sched != none
+}
+
+fn can_release_made(s: GenState) -> bool {
+    if not can_settle(s) {
+        return false
+    }
+    if not s.want_queue.is_empty() or s.tasks_out != 0 {
+        return false
+    }
+    if s.changes.value.reloads != 0 or s.changes.value.retags != 0 or not s.changes.value.saved.is_empty() {
+        return false
+    }
+    if let g = s.sched {
+        if g.chunk_jobs_out() != 0 {
             return false
         }
     }
     return s.made != none
 }
 
+fn release_made(s: mut GenState) {
+    if let t = s.to_templates {
+        var to = t.share()
+        to.send(TemplateAsk.Forget)
+    }
+    s.to_io.send(Ask.Trim)
+    s.made = none
+    s.to_tasks = none
+    s.task_rx = none
+    s.workers_spawned = 0
+    s.light_states = none
+}
+
 fn release_gen_state(s: mut GenState) {
+    if let g = mut s.sched {
+        let c = g.take_carried()
+        if not c.is_empty() {
+            s.saved_carried = c
+        }
+    }
     if let t = s.to_templates {
         var to = t.share()
         to.send(TemplateAsk.Forget)
@@ -7759,6 +7870,7 @@ impl TerrainTurn {
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
+    release_on_close: bool = false
     deterministic_saves: bool = false
     terrain: Shared<TerrainHook>? = none
     wave: TerrainWave? = none
@@ -7816,6 +7928,10 @@ pub struct ChunkJobs {
 }
 
 impl ChunkJobs {
+    pub fn close_permanently_on_stop(mut self) {
+        self.release_on_close = true
+    }
+
     /// Only the asynchronous generator gets the provider. Never install it on
     /// the level's synchronous generator for lookups and placement.
     /// Recording, `record`, a chunk's terrain is handed back just before the first decoration
@@ -8101,6 +8217,13 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    /// Asks the IO thread to drop recent-chunk caches and trim thread-local slabs when idle.
+    pub fn trim_idle(mut self) {
+        if self.started > 0 {
+            self.to_asks.send(Ask.Trim)
+        }
+    }
+
     pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
         let held = self.to_gen.take() else return
         var g = held
@@ -8114,7 +8237,6 @@ impl ChunkJobs {
         g.send(GenIn.ForwardChunks(keys))
         self.to_gen = some(g)
     }
-
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
@@ -8443,11 +8565,12 @@ impl ChunkJobs {
     pub fn close(mut self) {
         self.turn = none
         if self.storage != none {
-            if let why = self.drain_unstarted() {
+            let release = self.release_on_close
+            if let why = self.drain_unstarted(release) {
                 // Told as the IO thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the region files: {why}").on(io_thread())]
-                self.to_done.send(Done.Closed(lines, self.unstarted_anvil()))
+                self.to_done.send(Done.Closed(lines, not self.release_on_close and self.unstarted_anvil()))
                 self.waker.wake()
             }
             return
@@ -8638,10 +8761,10 @@ impl ChunkJobs {
 
     // Drains the store the IO thread would have had, had it started: none, or why it failed. A
     // call it gave up on is told as the IO thread tells one, for the server to log (CAL-1886).
-    fn drain_unstarted(mut self) -> String? {
+    fn drain_unstarted(mut self, release: bool = false) -> String? {
         let held = self.storage.take() else return none
         var store = held
-        let why = store.drain()
+        let why = if release { store.close() } else { store.drain() }
         let late = store.untold()
         self.storage = some(store)
         if not late.is_empty() {
@@ -8718,7 +8841,7 @@ impl ChunkJobs {
             }
             empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
         }
-        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves }) }
+        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves }) }
     }
 
     // Starts the generator thread and its first chunk reader + saver workers on demand.

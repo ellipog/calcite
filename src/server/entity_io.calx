@@ -19,7 +19,7 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.entities.{EntityChunk}
 import storage.region.{Compression, External, Stored}
-import storage.regions.{ChunkRead, encode_tag, unpack_root}
+import storage.regions.{ChunkRead, encode_tag, encode_tag_cached, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.poi.{POI_PROVIDER_READ_FAILED, PoiSource}
@@ -403,6 +403,7 @@ impl PendingEntityWrites {
 pub struct EntityIoState {
     deterministic_saves: bool = false
     storage: RecordStore
+    release_on_close: bool = false
     compression: Compression
     decode_entities: bool
     keep_raw: bool
@@ -434,6 +435,8 @@ pub struct EntityIoState {
     wal_failed_at: u64? = none
     began: Instant
     pub clock_override: u64? = none
+    nbt_buf: List<u8> = List<u8>()
+    comp_buf: List<u8> = List<u8>()
 }
 
 impl EntityIoState {
@@ -562,7 +565,7 @@ impl EntityIoState {
                 most = t
             }
             let bytes: List<u8> = match self.writes.list[i].tag {
-                some(tag) => encode_tag(tag.copy(), self.compression),
+                some(tag) => encode_tag(tag, self.compression),
                 none => List<u8>(),
             }
             entries.push((spatial_key(self.folder_key, pos), t, bytes))
@@ -660,7 +663,7 @@ impl EntityIoState {
                 most = t
             }
             let enc: List<u8>? = match tag {
-                some(tg) => some(encode_tag(tg.copy(), self.compression)),
+                some(tg) => some(encode_tag_cached(tg, self.compression, mut self.nbt_buf, mut self.comp_buf)),
                 none => none,
             }
             if self.wal != none {
@@ -787,9 +790,10 @@ impl EntityIoState {
 
     fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
         var encoded = List<(ChunkPos, List<u8>?)>()
+        encoded.reserve(batch.len())
         for w in batch {
             let bytes: List<u8>? = match w.tag {
-                some(t) => some(encode_tag(t, self.compression)),
+                some(t) => some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)),
                 none => none,
             }
             encoded.push((w.pos, bytes))
@@ -827,8 +831,9 @@ impl EntityIoState {
         if let idx = self.writes.place(key) {
             let mem: ChunkRead = match self.writes.list[idx].tag {
                 some(t) => {
-                    let bytes = encode_tag(t.copy(), self.compression)
-                    ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None })
+                    let bytes = encode_tag(t, self.compression)
+                    let len = i64.wrap(bytes.len())
+                    ChunkRead.Stored(Stored { sectors: bytes, length: len, external: External.None })
                 },
                 none => ChunkRead.Absent,
             }
@@ -1618,10 +1623,11 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             // An instance's last flush failing loses what it was handed; Anvil's writes are the
             // system's once written (CAL-1882).
             var flushed = true
-            if let e = s.storage.drain() {
+            let why = if s.release_on_close { s.storage.close() } else { s.storage.drain() }
+            if let e = why {
                 logged.extend(s.storage.untold())
                 logged.push(Entry.error("Failed to close the entity region files: {e}"))
-                flushed = s.storage.is_anvil()
+                flushed = not s.release_on_close and s.storage.is_anvil()
             }
             var lines = List<Entry>()
             on_io(logged, mut lines)
@@ -1636,6 +1642,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
 struct EntityIoThread {
     deterministic_saves: bool
     storage: RecordStore
+    release_on_close: bool
     compression: Compression
     decode_entities: bool
     keep_raw: bool
@@ -1648,8 +1655,10 @@ impl Task for EntityIoThread {
     fn run(own self) {
         thread_name("Entity IO")
         var asks = self.asks
-        var s = EntityIoState { storage: self.storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, done: self.done, waker: self.waker, began: unsafe { Instant.now() }, deterministic_saves: self.deterministic_saves }
-        while step_entity_io(mut s, mut asks, true) {}
+        var s = EntityIoState { storage: self.storage, release_on_close: self.release_on_close, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, done: self.done, waker: self.waker, began: unsafe { Instant.now() }, deterministic_saves: self.deterministic_saves }
+        while step_entity_io(mut s, mut asks, true) {
+            if s.release_on_close and s.closed { break }
+        }
     }
 }
 
@@ -1847,6 +1856,7 @@ impl PoiSource for PoiJobsReader {
 /// A dimension's entity chunks' thread, and the queues to and from it, which starts with the first
 /// thing asked.
 pub struct EntityJobs {
+    release_on_close: bool = false
     deterministic_saves: bool = false
     storage: RecordStore?
     compression: Compression
@@ -1871,6 +1881,10 @@ pub struct EntityJobs {
 }
 
 impl EntityJobs {
+    pub fn close_permanently_on_stop(mut self) {
+        self.release_on_close = true
+    }
+
     pub fn enable_deterministic_saves(mut self) {
         self.deterministic_saves = true
     }
@@ -2161,11 +2175,12 @@ impl EntityJobs {
     pub fn close(mut self) {
         self.flush_write_group()
         if self.storage != none {
-            if let why = self.drain_unstarted() {
+            let release = self.release_on_close
+            if let why = self.drain_unstarted(release) {
                 // Told as the thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the entity region files: {why}").on(io_thread())]
-                self.to_done.send(EntityDone.Closed(lines, self.unstarted_anvil()))
+                self.to_done.send(EntityDone.Closed(lines, not self.release_on_close and self.unstarted_anvil()))
                 self.waker.wake()
             }
             return
@@ -2178,13 +2193,17 @@ impl EntityJobs {
     /// open to the disk, and waits till it has, as `save-all flush`'s `permanentStorage.flush(true)`
     /// waits (CAL-1130).
     pub fn sync(mut self) {
+        _ = self.sync_checked()
+    }
+
+    pub fn sync_checked(mut self) -> bool {
         self.flush_write_group()
         if self.storage != none {
-            return
+            return true
         }
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Sync(reply.sender()))
-        _ = reply.wait()
+        return reply.wait() ?? false
     }
 
     /// Has the thread, if it's started, write all it's been handed, and waits till it has, for a hot
@@ -2238,10 +2257,10 @@ impl EntityJobs {
 
     // Drains the store the thread would have had, had it started: none, or why it failed. A call
     // it gave up on is told as the thread tells one, for the server to log (CAL-1886).
-    fn drain_unstarted(mut self) -> String? {
+    fn drain_unstarted(mut self, release: bool = false) -> String? {
         let held = self.storage.take() else return none
         var store = held
-        let why = store.drain()
+        let why = if release { store.close() } else { store.drain() }
         let late = store.untold()
         self.storage = some(store)
         if not late.is_empty() {
@@ -2336,6 +2355,6 @@ impl EntityJobs {
             state.started = true
             put.send(state)
         }
-        _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker, deterministic_saves: self.deterministic_saves }) }
+        _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, release_on_close: self.release_on_close, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker, deterministic_saves: self.deterministic_saves }) }
     }
 }
