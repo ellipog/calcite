@@ -111,3 +111,25 @@ export function AllTags({ project }: { project: Project }) {
 		</div>
 	);
 }
+
+/** A read-only value with a copy button. */
+export function CopyField({ label, value }: { label: string; value: string }) {
+	const { d } = useStore();
+	const [copied, setCopied] = useState<boolean | null>(null);
+	const copy = () =>
+		navigator.clipboard.writeText(value).then(
+			() => setCopied(true),
+			() => setCopied(false),
+		);
+	return (
+		<div className="secret">
+			<label>
+				{label}
+				<input readOnly value={value} onFocus={(e) => e.currentTarget.select()} autoComplete="off" spellCheck={false} />
+			</label>
+			<button type="button" className="btn" onClick={copy}>
+				{copied === null ? d.admin.copy : copied ? d.admin.copied : d.admin.copyFailed}
+			</button>
+		</div>
+	);
+}

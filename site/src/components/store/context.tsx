@@ -17,7 +17,7 @@ interface StoreData {
 
 const StoreContext = createContext<StoreData>({ d: STORE_EN, asOf: '1970-01-01', categories: [], names: {} });
 
-export function StoreProvider({ children, ...value }: StoreData & { children: ReactNode }) {
+export function StoreProvider({ children, ...value }: StoreData & { children?: ReactNode }) {
 	return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }
 

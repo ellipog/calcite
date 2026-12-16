@@ -1,192 +1,192 @@
 ---
-title: Providers
-description: Every replaceable calcite_v1 game system and its ops.
+title: プロバイダー
+description: calcite_v1 の置き換え可能な全ゲームシステムとその操作。
 ---
 
-# Providers
+# プロバイダー
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-A plugin claims a provider with `provider_claim`, for a target or everything, to wrap or replace it. The host calls its `calcite_v1_on_call` with `CallKind.provider` and the claim's handle; the input starts with the op's ID as a little-endian `u32`, and the plugin sets the output with `invocation_output`. A wrap calls `provider_call_next`; a replacement can call `provider_call_vanilla`. When two plugins replace an exclusive provider's target, the higher priority wins, `plugins/overrides.toml` can say otherwise, and the conflict is logged and told to operators in chat.
+プラグインは `provider_claim` で、特定の対象または全対象のプロバイダーをラップまたは置き換え用に登録します。ホストは `CallKind.provider` と登録のハンドルで `calcite_v1_on_call` を呼びます。入力は操作 ID のリトルエンディアン `u32` から始まり、出力は `invocation_output` で設定します。ラップは `provider_call_next` を呼び、置き換えは `provider_call_vanilla` を呼べます。同じ排他的プロバイダーの対象を 2 つのプラグインが置き換える場合は優先度の高い方が選ばれ、`plugins/overrides.toml` で上書きできます。競合はログに記録され、運用者にチャットで通知されます。
 
 ## worldgen
 
-Chunk generation for a dimension, whole or by stage, on chunk worker threads. A replacement of one stage leaves the rest to vanilla.
+チャンクのワーカースレッドでディメンションのチャンクを生成します。全体またはステージ単位で置き換えられ、1 ステージだけ置き換えると残りはバニラのままです。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 0 | 1.0 | worldgen | `worldgen` | はい |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | `structure_starts` では、保存形式の構造物開始データを持つコンパウンドの NBT リストを `invocation_output` で返します。不正な開始データがあれば結果全体が拒否されます。他のステージは何も返さず、ワールド生成関数でセクション、高さマップ、エンティティ、ブロックエンティティを書き込みます。 |
-| `spawn_position` | 1 | Picks the world's spawn position. | The op ID, then the world handle as a little-endian `u64`. | A `BlockPos`. |
-| `locate_structure` | 2 | Finds the nearest structure for `/locate`. | The op ID, then an NBT compound: `structure` and `from` as a block position. | A `BlockPos`, or nothing if there's none in range. |
+| `stage` | 0 | チャンクに対して `WorldgenStage` を 1 つ実行します。 | 操作 ID。`worldgen_stage` でチャンクを、`worldgen_section_read` でセクションを読みます。 | `structure_starts` では、保存形式の構造物開始データを持つコンパウンドの NBT リストを `invocation_output` で返します。不正な開始データがあれば結果全体が拒否されます。他のステージは何も返さず、ワールド生成関数でセクション、高さマップ、エンティティ、ブロックエンティティを書き込みます。 |
+| `spawn_position` | 1 | ワールドのスポーン位置を選びます。 | 操作 ID の後にリトルエンディアン `u64` のワールドのハンドル。 | `BlockPos`。 |
+| `locate_structure` | 2 | `/locate` 用に最も近い構造物を探します。 | 操作 ID の後に `structure` とブロック座標の `from` を含む NBT コンパウンド。 | `BlockPos`。範囲内になければ何も返しません。 |
 
 ## chunk_storage
 
-Where a world's chunks are kept: in memory for ephemeral worlds, or a custom store. Calls come off the tick, like vanilla's chunk I/O.
+ワールドのチャンクの保存先です。一時ワールド用のメモリやカスタムストレージが使えます。バニラのチャンク I/O と同様、ティックスレッドの外で呼ばれます。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 1 | 1.0 | worldgen | `dynamic_worlds` | はい |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `load` | 0 | Loads a chunk. | The op ID, then the chunk's X and Z as little-endian `i32`s. | The chunk's NBT as Anvil saves it, or nothing if it doesn't exist. |
-| `save` | 1 | Saves a chunk. | The op ID, the chunk's X and Z as little-endian `i32`s, then its NBT. | Nothing. |
-| `flush` | 2 | Makes every save so far durable, before the world's save is reported done. | The op ID. | Nothing. |
+| `load` | 0 | チャンクを読み込みます。 | 操作 ID の後にチャンクの X と Z がリトルエンディアン `i32` で続きます。 | Anvil 形式で保存されたチャンクの NBT。存在しなければ何も返しません。 |
+| `save` | 1 | チャンクを保存します。 | 操作 ID、リトルエンディアン `i32` のチャンクの X と Z、チャンクの NBT の順です。 | なし。 |
+| `flush` | 2 | ワールドの保存完了を報告する前に、ここまでの保存をすべて永続化します。 | 操作 ID。 | なし。 |
 
 ## mob_ai
 
-A mob type's AI, in two phases so crowded regions can run the first in parallel (CAL-1561). Replacing a goal-driven type, such as `minecraft:zombie`, runs `sense` and `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its sensing. A `wrap` claim runs around the type's AI, and each layer hands its op on with `provider_call_next` or `provider_call_vanilla`, as the Wraps section of the providers guide has it. `*`, types that aren't mobs and brain-driven types such as villagers and piglins return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one type. `goal` runs the goals plugins add to a type's own with `goal_add`, without a claim.
+モブタイプの AI は 2 段階で、混雑したリージョンでは第 1 段階を並列に実行できます（CAL-1561）。`minecraft:zombie` のようにゴールで動くタイプを置き換えると、毎ティックのゴールの代わりに `sense` と `act` が実行されます。移動、乗り物の操縦、感知は引き続きバニラが行います。`wrap` の登録はそのタイプの AI をラップし、各層はプロバイダーガイドのラップの節のとおり `provider_call_next` または `provider_call_vanilla` で操作を渡します。`*`、モブでないタイプ、村人やピグリンのようなブレインで動くタイプは `unsupported` です。`plugins/overrides.toml` の `[mob_ai]` は同じタイプを登録したプラグインから選びます。`goal` は、登録なしで `goal_add` によりタイプに追加されたゴールを実行します。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 2 | 1.0 | region | `providers` | はい |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `sense` | 0 | Reads the world without changing it, before any entity moves this tick, for every claimed mob in the region in tick order. May run on several threads at once. `block_get`, `blocks_read` and `world_top_y` read the blocks as they are before any entity moves. Functions that change something return `wrong_phase`; `random_u64` and `random_bytes` draw from a stream seeded from the world seed, the plugin, the mob, the game time and the op, apart from every vanilla random. | The op ID, then the mob's `EntitySnapshot`. | Up to 4 KiB of state, kept by the host and handed to `act` this tick. |
-| `act` | 1 | Gives the mob its orders at the start of its own turn, in entity order on the tick thread. `block_get`, `blocks_read` and `world_top_y` read the blocks as they are then, with what the turns before it changed. The orders apply only if the call succeeds, and only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at`, `entity_set_velocity`, `mob_set_target`, `mob_attack`, `entity_damage` and `entity_heal`, and for each effect the last `entity_add_effect` or `entity_remove_effect`. Damage, healing and effects apply as the call returns, in the order of those last calls, and the other orders where its goals would run; once damage kills the mob, none of the rest apply. When no plugin claims the type any more, or another plugin takes it over, its mobs drop the target the plugin gave them; effects it gave stay, as `/effect give` leaves them. Functions that change players or send payloads return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB, or that died after it, gets no `act` and no orders this tick. | The op ID, the mob's `EntitySnapshot` as it is now, then the state `sense` gave. | Nothing. Steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity`, fight with `mob_set_target` and `mob_attack`, and change it with `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect`. |
-| `goal` | 2 | Runs a goal that `goal_add` added, for one mob, as its goal selector asks it, on the tick thread in the middle of the mob's turn. The target is the goal's handle. `can_use` and `can_continue` only read, as `sense` does: functions that change something return `wrong_phase`. `start`, `stop` and `tick` steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` and `mob_attack`, which apply as the call returns, only the last of each kind; `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` return `wrong_phase`. `block_get`, `blocks_read` and `world_top_y` read the blocks as they are then, and `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue` and does nothing in the other phases; a `stop` that doesn't run drops the mob's path and target where the goal holds those controls. A disabled plugin's goals are asked nothing and answer no until they're taken out at the next tick. A type whose AI a plugin's `mob_ai` replaces runs no goals, plugin goals included. Functions that change players or send payloads return `wrong_phase`. | The op ID, the `GoalPhase` as a little-endian `u32`, then the mob's `EntitySnapshot` as it is now. | In `can_use` and `can_continue`, one byte: 1 for yes, anything else for no. Nothing in the other phases. |
+| `sense` | 0 | そのティックでどのエンティティも動く前に、リージョン内で登録対象となる各モブについて、ティック順にワールドを読み取ります。複数のスレッドで同時に動くことがあります。`block_get`、`blocks_read`、`world_top_y` はどのエンティティも動く前のブロックを読みます。変更する関数は `wrong_phase` を返します。`random_u64` と `random_bytes` は、ワールドシード、プラグイン、モブ、ゲーム内時間、操作からシードを作った、バニラの乱数とは独立のストリームを使います。 | 操作 ID の後にモブの `EntitySnapshot`。 | 最大 4 KiB の状態。ホストが保持し、同じティックの `act` に渡します。 |
+| `act` | 1 | モブ自身のターンの冒頭に指示を出します。ティックスレッドでエンティティ順に実行されます。`block_get`、`blocks_read`、`world_top_y` は先行ターンの変更を含む、その時点のブロックを読みます。呼び出しが成功した場合のみ、各種類の最後の指示を適用します。`mob_navigate` または `mob_stop` の最後の 1 回、`mob_look_at`、`entity_set_velocity`、`mob_set_target`、`mob_attack`、`entity_damage`、`entity_heal` の各最後の 1 回、および効果ごとの `entity_add_effect` または `entity_remove_effect` の最後の 1 回です。ダメージ、回復、効果は呼び出しから戻る際に、残った呼び出しの順に適用し、それ以外はゴールが動く箇所で適用します。ダメージでモブが死ぬと、残りは適用しません。タイプの登録がなくなるか別のプラグインが引き継ぐと、モブは元のプラグインに与えられたターゲットを解除します。付与された効果は `/effect give` と同様に残ります。プレイヤーを変更する関数やペイロードを送る関数は `wrong_phase` を返します。`sense` が失敗した、スキップされた、4 KiB を超えた、またはその後にモブが死亡した場合、そのティックの `act` と指示はありません。 | 操作 ID、モブの現在の `EntitySnapshot`、`sense` が返した状態の順です。 | なし。`mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity` で操作し、`mob_set_target` と `mob_attack` で戦闘し、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` で状態を変更します。 |
+| `goal` | 2 | `goal_add` で追加したゴールを、ゴールセレクターの要求に応じて 1 体のモブについて実行します。モブ自身のターンの途中にティックスレッドで実行され、対象はゴールのハンドルです。`can_use` と `can_continue` は `sense` 同様に読み取り専用で、変更する関数は `wrong_phase` を返します。`start`、`stop`、`tick` では `mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity`、`mob_set_target`、`mob_attack` でモブを操作します。各種類で最後の指示のみ、呼び出しから戻る際に適用します。`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` は `wrong_phase` を返します。`block_get`、`blocks_read`、`world_top_y` はその時点のブロックを読み、`entities_in_box` や他のモブのハンドルは、そのティックでどのエンティティも動く前のモブを参照します。異常終了、時間切れ、エラーでは `can_use` と `can_continue` は不可を返し、他のフェーズでは何もしません。`stop` が実行されなかった場合は、そのゴールが制御していた経路やターゲットを解除します。無効になったプラグインのゴールは呼ばれず、次のティックで削除されるまで不可を返します。プラグインの `mob_ai` で AI を置き換えたタイプは、プラグインのゴールを含めて一切ゴールを実行しません。プレイヤーを変更する関数やペイロードを送る関数は `wrong_phase` を返します。 | 操作 ID、リトルエンディアン `u32` の `GoalPhase`、モブの現在の `EntitySnapshot` の順です。 | `can_use` と `can_continue` では 1 バイトを返します。1 は可、それ以外は不可です。他のフェーズでは何も返しません。 |
 
 ## pathfinding
 
-Path searches and node costs for mobs.
+モブの経路探索とノードコスト。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 3 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Finds a path. | The op ID, the mob's handle as a little-endian `u64`, then the goal as a `BlockPos`. | The path as `BlockPos` records, or nothing if there's none. |
-| `node_cost` | 1 | Prices one node of a search. | The op ID, the mob's handle as a little-endian `u64`, then a `BlockPos`. | A little-endian `f32` cost, or negative to block the node. |
+| `find_path` | 0 | 経路を探します。 | 操作 ID、リトルエンディアン `u64` のモブのハンドル、目標の `BlockPos` の順です。 | `BlockPos` レコードで表す経路。なければ何も返しません。 |
+| `node_cost` | 1 | 探索のノード 1 個のコストを求めます。 | 操作 ID、リトルエンディアン `u64` のモブのハンドル、`BlockPos` の順です。 | コストのリトルエンディアン `f32`。負ならそのノードは通行不可です。 |
 
 ## spawning
 
-Natural and special spawners: what spawns where and when.
+自然スポーンと特殊スポーンで何をどこにいつ出現させるか。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 4 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The op ID, then an NBT compound: `chunk`, `category` and `caps`. | An NBT list of entities to spawn, each with `type`, `pos` and `nbt`. |
-| `special` | 1 | Runs a special spawner. | The op ID, then an NBT compound naming the spawner, such as `phantom` or `wandering_trader`. | An NBT list of entities to spawn. |
+| `natural` | 0 | そのティックのチャンクの自然スポーンを選びます。 | 操作 ID の後に `chunk`、`category`、`caps` の NBT コンパウンド。 | 出現させるエンティティの NBT リスト。各要素は `type`、`pos`、`nbt` を含みます。 |
+| `special` | 1 | 特殊スポーン処理を実行します。 | 操作 ID の後に `phantom` や `wandering_trader` などのスポーン処理を指定する NBT コンパウンド。 | 出現させるエンティティの NBT リスト。 |
 
 ## combat
 
-Damage, armor, enchantment, knockback, sweep, shield and invulnerability formulas. A claim's target is the type of the op's subject, `minecraft:player` included, or `*` for every type; a type claim takes the place of the same plugin's `*` claim for that type. Each op runs the subject's chain: the wraps on its type and on `*`, the highest priority first, then the first loaded; then the replacement, among the claims on the type itself that cover the op or else among the `*` claims, which `[combat]` in `plugins/overrides.toml` picks among plugins, a type's pin among the `*` claims where no plugin claims the type itself; then vanilla. A layer hands the op on once, with `provider_call_next` or `provider_call_vanilla` but not both. `provider_claim_ops` limits a claim to some ops. Ops run on the tick thread in the middle of the hit, so they only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. Entity reads see the subject's level's entities and the online players as the tick began, before its packets, or for a hit in a task between ticks, as an RCON command's, as the task began, or for one that plugins' changes between ticks outside a task bring about, as those changes are applied; not live values: an attacker or direct entity that moved earlier in the tick is read where it was then, and one that isn't a mob or a player, as a projectile, isn't found; an attacker who respawned, changed dimension or joined since is named in the `DamageSource` by the handle they have now, which `entity_snapshot` doesn't know yet and answers `stale_handle` for; and after a reload in the tick, entities are read as the reload ended. Block reads are live at the hit, as goal ops read them. The subject's own `EntitySnapshot` and the `DamageSource` fields are the hit's live inputs. `random_u64` and `random_bytes` draw from a stream seeded from the world seed, the plugin, the op, the subject, the game time and how many `combat` calls came before it at that game time, apart from every vanilla random. Vanilla's own inputs come drawn already, so a chain that hands every op on unchanged gives vanilla's answer for each hit. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that hit, as does the op where its first plugin was disabled during the tick; where a later layer fails, the layer that handed it the op gets no answer and a status: `service_failed` where it faulted, answered out of range or ran past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle` where its plugin was disabled during the tick, or else the error it returned. A mob whose type a claim covers for `damage`, `invulnerability` or `knockback` ticks on the tick thread, never on a worker, so a `*` claim of those keeps every mob there but those of the types its plugin claims apart for none of them. Moving mobs there can order their effects, as the IDs and seeds of drops, differently against mobs in other regions, so packets can differ from a run with no plugin; they're the same on one worker or many and on a replay.
+ダメージ、防具、エンチャント、ノックバック、なぎ払い、盾、無敵判定の計算です。登録の対象は操作の主体のタイプ（`minecraft:player` を含む）か、全タイプを示す `*` です。タイプ指定の登録は同じプラグインのそのタイプへの `*` 登録に優先します。各操作では主体のチェーンを実行します。タイプと `*` のラップを優先度の高い順、同順位ならロードの早い順に実行します。次に、操作をカバーするタイプ指定の登録、なければ `*` の登録から、置き換えを選びます。`plugins/overrides.toml` の `[combat]` でプラグインを選べます。タイプ自体を登録したプラグインがなければ、そのタイプの固定指定を `*` の選択に使えます。最後はバニラです。各層は `provider_call_next` または `provider_call_vanilla` のどちらか一方で操作を一度だけ渡します。`provider_claim_ops` で登録する操作を限定できます。操作は命中処理中にティックスレッドで実行されるため読み取り専用です。変更する関数は `wrong_phase`、`service_call` と `event_fire` は `denied` を返します。主体のワールドのエンティティとオンラインのプレイヤーは、通常はパケット処理前のティック開始時点、RCON コマンドなどのティック間タスクによる命中ならタスク開始時点、タスク外のティック間のプラグイン変更による命中なら変更適用時点で参照します。現在値ではないため、ティック中に先に移動した攻撃元や直接の原因エンティティは移動前の位置で読み取られ、飛翔体などモブでもプレイヤーでもないものは見つかりません。その後リスポーン、ディメンション移動、参加をした攻撃者は `DamageSource` に現在のハンドルが入り、まだ認識していない `entity_snapshot` は `stale_handle` を返します。ティック中に再読み込みした後は、その再読み込み終了時点のエンティティを参照します。ブロックはゴールの操作と同じく命中時の現在値を読みます。主体自身の `EntitySnapshot` と `DamageSource` のフィールドも命中時の値です。`random_u64` と `random_bytes` はバニラとは独立した乱数列を使い、ワールドシード、プラグイン、操作、主体、ゲーム内時間、その時刻の先行 `combat` 呼び出し数からシードを作ります。バニラの入力は先に乱数で決まっているので、すべての操作をそのまま渡せば各命中の応答はバニラと同じです。異常終了、時間切れ、エラー、範囲外の応答、または最初のプラグインがそのティック中に無効になった場合、その命中にはバニラの応答を使います。後続の層が失敗すると、操作を渡した層には応答でなくステータスが返ります。後続層が異常終了、範囲外、または自身の時間切れなら `service_failed`、渡した層が時間切れなら `budget_exceeded`、後続層のプラグインがそのティック中に無効になったなら `stale_handle`、それ以外は後続層のエラーです。`damage`、`invulnerability`、`knockback` のいずれかの登録に該当するモブはワーカーでなくティックスレッドで処理します。これらの `*` 登録では、同じプラグインがどの該当操作も指定せず個別に登録したタイプを除き、全モブがそこで処理されます。このため、ドロップの ID やシードなどの効果の順序が他リージョンのモブに対して変わることがあります。プラグインなしの場合とパケットは異なり得ますが、ワーカー 1 本と複数本、リプレイでは一致します。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 5 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `damage` | 0 | Works out what armor, Resistance, enchantments and a witch's resistance leave of a hit, after the armor's wear. Absorption, health, the combat tracker and statistics follow the answer as vanilla's. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, the `DamageSource`, then a `DamageIn`. | The damage left for absorption and health, as a little-endian `f32`, at least 0. Vanilla's applies the reductions `DamageIn` names in its order: armor, Resistance, protection, then a witch's. |
-| `attack_strength` | 1 | Works out a melee attack's strength. | The op ID, then an NBT compound: `attacker` and `weapon`. | An NBT compound: `damage`, `sweep` and `critical`. |
-| `invulnerability` | 2 | Decides what a hit does against its victim's damage cooldown, before `damage`. `excess` sets `last_hurt` to the hit's damage; `full` sets it too. Spawn protection and other invulnerability that isn't the damage cooldown stay vanilla's and come first. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, the `DamageSource`, then a `CooldownIn`. | A `CooldownOut`. Vanilla's, where the damage type doesn't bypass the cooldown and more than 10 ticks of it are left, is `ignore` for damage no more than `last_hurt` and `excess` otherwise; else `full` with 20 ticks. An unknown outcome, `full` with a cooldown outside 0 to 1200 ticks, or `excess` for damage no more than `last_hurt` is out of range. |
-| `knockback` | 3 | Works out how a hit or an explosion pushes a living victim, wherever vanilla pushes it, even where its resistance leaves nothing. A player, or a mob a player steers, that an explosion pushes is sent how much the answer changes its velocity, as their client moves them; a player a hit pushes is sent the answer where the hit's hurt sends them their motion, as vanilla's push is. The attacker's own slowdown after its attack stays vanilla's, as do armor stands, a hit's push of a sitting ender dragon, which takes none, or of a sulfur cube holding a block, which follows where it was aimed at, though an explosion pushes both and asks, as an arrow does the sulfur cube, a creaking that can't move, which nothing pushes, players an explosion doesn't push (riding, spectating, or flying in creative), and pushes that aren't knockback, such as a mace smash's push of those around it. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, whose velocity and on-ground flag are from before the push, the `DamageSource`, then a `KnockbackIn`. | The victim's new velocity, as a `Vec3`, each component finite and at most 10 either way. Vanilla's, with `p` as `strength` times one less `resistance`: for `hurt`, `attack`, `sweep` and `shield`, the velocity as it was where `p` isn't above 0, else half of it across less the way made a unit long times `p`, and on the ground, half of it up and `p` more, at most 0.4; for `projectile`, with `p` at least 0, the velocity and the way made a unit long times `p` and 0.1 up, where that's anything across; for `explosion`, the velocity and the way times `p`, where that's finite. |
+| `damage` | 0 | 防具の耐久度を減らした後、防具、耐性、エンチャント、ウィッチの耐性で軽減した残りのダメージを計算します。衝撃吸収、体力、戦闘トラッカー、統計にはバニラと同じ方法で結果を適用します。 | 操作 ID のリトルエンディアン `u32`、被害者の `EntitySnapshot`、`DamageSource`、`DamageIn` の順です。 | 衝撃吸収と体力に適用する残りのダメージを、0 以上のリトルエンディアン `f32` で返します。バニラは `DamageIn` の順に防具、耐性、防護、ウィッチの耐性で軽減します。 |
+| `attack_strength` | 1 | 近接攻撃の強さを計算します。 | 操作 ID の後に `attacker` と `weapon` を含む NBT コンパウンド。 | `damage`、`sweep`、`critical` を含む NBT コンパウンド。 |
+| `invulnerability` | 2 | `damage` より前に、被害者のダメージクールダウン中の命中を処理します。`excess` と `full` はどちらも `last_hurt` を今回のダメージに設定します。スポーン保護など、ダメージクールダウン以外の無敵はバニラのままで、先に判定します。 | 操作 ID のリトルエンディアン `u32`、被害者の `EntitySnapshot`、`DamageSource`、`CooldownIn` の順です。 | `CooldownOut`。バニラでは、ダメージタイプがクールダウンを無視せず残りが 10 ティックを超える場合、ダメージが `last_hurt` 以下なら `ignore`、それより大きければ `excess`、それ以外は 20 ティックの `full` です。不明な結果、0 から 1200 ティックの範囲外の `full`、ダメージが `last_hurt` 以下の `excess` は範囲外です。 |
+| `knockback` | 3 | 命中や爆発で生き物の被害者が受ける押し出しを、バニラが押す箇所で計算します。耐性で押し出しがゼロになる場合も含みます。爆発がプレイヤーやプレイヤーが操縦するモブを押す場合、クライアント側で移動するため、応答による速度の変化量を送信します。命中でプレイヤーが押される場合は、バニラの押し出しと同様、被弾処理が速度を送る箇所で応答を送ります。攻撃後の攻撃者自身の減速と防具立てはバニラのままです。着地中のエンダードラゴンは命中では押されず、ブロックを持つ硫黄キューブは狙われた方向に従います。ただし爆発は両方を押してプロバイダーに問い合わせ、矢も硫黄キューブについて問い合わせます。動けないクリーキングは何にも押されず、騎乗中、観戦中、クリエイティブで飛行中のプレイヤーは爆発で押されません。メイスのスマッシュで周囲が押される場合など、ノックバック以外の押し出しもバニラのままです。 | 操作 ID のリトルエンディアン `u32`、被害者の `EntitySnapshot`（速度と接地フラグは押される前の値）、`DamageSource`、`KnockbackIn` の順です。 | 被害者の新しい速度を `Vec3` で返します。各成分は有限で絶対値 10 以下です。バニラでは `p` を `strength` × (1 − `resistance`) とします。`hurt`、`attack`、`sweep`、`shield` では `p` が 0 以下なら速度はそのままです。そうでなければ水平速度は元の半分から正規化した方向に `p` を掛けた値を引き、接地中の上向き速度は元の半分に `p` を足した値で上限は 0.4 です。`projectile` では `p` の下限を 0 とし、水平方向がゼロでなければ元の速度に正規化した方向の `p` 倍と上向き 0.1 を足します。`explosion` では有限なら元の速度に方向の `p` 倍を足します。 |
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+エンティティの移動、重力、抵抗、流体による押し出し、飛翔体の飛行。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 6 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | エンティティを 1 ティック分移動させます。 | 操作 ID の後にエンティティの `EntitySnapshot` と、予定の移動量を表す `Vec3`。 | 適用する移動量の `Vec3`。 |
 
 ## block_rules
 
-Block behavior, for vanilla and custom blocks. A claim's target is one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a target that is no block once every plugin's registries are in claims nothing. Each op runs the block's chain where vanilla's own code for it would run: its wraps, the highest priority first, then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml` picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed`; claims of the other ops are kept and not called. Vanilla's answer runs nothing in the call, and the block's own code runs once the chain returns, so a chain that hands every op on changes nothing. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer.
+バニラとカスタムのブロックの挙動です。登録の対象は単一のブロック ID で、`*` は使えません。カスタムブロックはプラグインが登録する前から対象にでき、全プラグインのレジストリがそろった時点でブロックでない対象には登録は適用されません。各操作はバニラの処理と同じ箇所でチェーンを実行します。ラップを優先度の高い順、同順位ならロードの早い順に実行し、次に `plugins/overrides.toml` の `[block_rules]` でプラグインから選ぶ置き換え、最後にバニラです。ティック開始時に有効なプラグインの登録を使い、ティック間のタスクではタスク開始時点の登録を使います。このサーバーで実行されるのは `neighbor_changed` だけです。他の操作の登録は保持しますが呼び出しません。バニラの応答は呼び出し内で何も実行せず、チェーンが戻ってからブロック本来の処理が走るため、すべてを次に渡すチェーンは挙動を変えません。異常終了、時間切れ、エラー、範囲外の応答にはバニラの応答を使います。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 7 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `neighbor_changed` | 0 | A block's neighbor changed: vanilla's `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after `keep` or `set`, neither runs. | The op ID as a little-endian `u32`, then a `BlockNeighborCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
-| `random_tick` | 1 | A block got a random tick. | The op ID, then an NBT compound: `pos` and `state`. | Nothing. |
-| `redstone_power` | 2 | The power a block gives on a face. | The op ID, then an NBT compound: `pos`, `state` and `face`. | The power as a little-endian `i32`. |
+| `neighbor_changed` | 0 | 隣接ブロックが変化しました。各隣接更新で呼ばれるバニラの `neighborChanged` に相当します。`set` はフラグ 3 の `setBlock` と同様にブロックを設定します。カスタムブロックのテンプレートとそれに続く `neighbor` コールバックは `vanilla` の場合のみ実行され、`keep` と `set` では実行されません。 | 操作 ID のリトルエンディアン `u32` に続いて `BlockNeighborCall`。 | `BlockRuleAnswer`。バニラの応答は `vanilla` です。不明なアクションや、サーバーにない状態への `set` は範囲外です。 |
+| `random_tick` | 1 | ブロックがランダムティックを受けました。 | 操作 ID の後に `pos` と `state` を含む NBT コンパウンド。 | なし。 |
+| `redstone_power` | 2 | ブロックが指定面に出力する信号強度です。 | 操作 ID の後に `pos`、`state`、`face` を含む NBT コンパウンド。 | 信号強度のリトルエンディアン `i32`。 |
 
 ## loot
 
-Loot table rolls.
+戦利品テーブルの抽選。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 8 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Rolls a loot table. | The op ID, then an NBT compound: `table`, `seed` and the loot context. | An NBT list of item stacks. |
+| `roll` | 0 | 戦利品テーブルを抽選します。 | 操作 ID の後に `table`、`seed`、戦利品コンテキストを含む NBT コンパウンド。 | アイテムスタックの NBT リスト。 |
 
 ## recipes
 
-Recipe matching and results for crafting, smelting, smithing, stonecutting and custom recipe types.
+クラフト、精錬、鍛冶、石切り、カスタムレシピタイプでの照合と結果。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 9 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Finds the recipe for some inputs. | The op ID, then an NBT compound: `type` and `inputs`. | An NBT compound: `recipe` and `result`, or nothing for no match. |
+| `match` | 0 | 指定された入力に合うレシピを探します。 | 操作 ID の後に `type` と `inputs` を含む NBT コンパウンド。 | `recipe` と `result` の NBT コンパウンド。一致しなければ何も返しません。 |
 
 ## trades
 
-Villager and wandering trader offers.
+村人と行商人の取引内容。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 10 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Makes a trader's new offers. | The op ID, then an NBT compound: `trader`, `profession` and `level`. | An NBT list of offers. |
+| `offers` | 0 | 商人の新しい取引内容を作ります。 | 操作 ID の後に `trader`、`profession`、`level` の NBT コンパウンド。 | 取引内容の NBT リスト。 |
 
 ## auth
 
-Login decisions in place of Mojang's session servers, compatible with proxy forwarding, so offline-mode bridges or custom accounts can log players in.
+Mojang のセッションサーバーに代わってログインを判定します。プロキシ転送に対応し、オフラインモードのブリッジや独自アカウントでログインできます。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 11 | 1.0 | net | `providers` | はい |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A client is logging in. | The op ID, then an NBT compound: `name`, `address` and `forwarded` data. | Nothing. Decide with `auth_complete`, in this call or a later one. |
+| `login` | 0 | クライアントがログイン中です。 | 操作 ID の後に NBT コンパウンドが続きます。`name`、`address`、`forwarded` データを含みます。 | なし。この呼び出しか後の呼び出しで `auth_complete` を使って判定します。 |
 
 ## permissions
 
-Where permission checks are answered, cached per region for the tick.
+権限チェックに応答します。結果はそのティック中、リージョンごとにキャッシュされます。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 12 | 1.0 | region | `providers` | はい |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `check` | 0 | Answers a permission check. | The op ID, the player's handle as a little-endian `u64`, then the node in UTF-8. | One byte: 1 granted, 0 denied, 2 no opinion so the node's default applies. |
+| `check` | 0 | 権限チェックに応答します。 | 操作 ID、リトルエンディアン `u64` のプレイヤーのハンドル、UTF-8 の権限ノードの順です。 | 1 バイト。1 は許可、0 は拒否、2 は判定せずノードの既定値を使います。 |
 
 ## view
 
-What each player is sent: per-player block and entity rewrites, for per-player virtual worlds and disguises.
+プレイヤーごとに送る内容です。ブロックやエンティティを書き換えて、個別の仮想ワールドや変装を実現します。
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | 導入バージョン | スコープ | 機能 | 排他 |
 | --- | --- | --- | --- | --- |
 | 13 | 1.0 | region | `providers` | いいえ |
 
-| Op | ID | Does | Input | Output |
+| 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `chunk` | 0 | Rewrites a chunk before a player is sent it. | The op ID, the player's handle as a little-endian `u64`, then the chunk's X and Z as little-endian `i32`s. | Nothing, or `ChunkSection` records to send in place of the real ones, after a little-endian `i32` lowest section Y. |
-| `entity` | 1 | Decides how a player sees an entity. | The op ID, the player's handle, then the entity's handle, as little-endian `u64`s. | One byte: 0 show, 1 hide; then an optional entity type handle to show it as. |
+| `chunk` | 0 | プレイヤーに送る前にチャンクを書き換えます。 | 操作 ID、リトルエンディアン `u64` のプレイヤーのハンドル、リトルエンディアン `i32` のチャンクの X と Z の順です。 | なし、または最低セクションの Y を表すリトルエンディアン `i32` に続いて、本来のセクションの代わりに送る `ChunkSection` レコード。 |
+| `entity` | 1 | エンティティがプレイヤーにどう見えるかを決めます。 | 操作 ID の後にプレイヤー、エンティティの順でリトルエンディアン `u64` のハンドル。 | 1 バイト。0 は表示、1 は非表示。表示する別のエンティティタイプのハンドルを後に付けられます。 |
