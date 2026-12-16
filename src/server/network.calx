@@ -151,7 +151,7 @@ import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Sh
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
-import server.regions.{Contents as RegionContents, GLOBAL, Owners, Regions, WholeTick}
+import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, Regions, WholeTick}
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
@@ -5510,6 +5510,7 @@ pub struct Network {
     // sequences and map IDs, which every phase draws from the one region, as it holds it alone.
     regions: Regions<Whole, i32>
     lockstep_topology: (usize, usize)? = none
+    live_actors: LiveActors? = none
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -11589,7 +11590,7 @@ impl Network {
     }
 
     pub fn lockstep_region_counts(self) -> (usize, usize) {
-        return (self.regions.entity_owners.total_regions(), self.regions.actors.len() - 1)
+        return (self.regions.entity_owners.total_regions(), self.live_actor_count())
     }
 
     pub fn watch_lockstep_topology(mut self) {
@@ -12283,10 +12284,56 @@ impl Network {
         // and the blocks plugins' `block_rules` claim (CAL-2203).
         self.frame_combat()
         self.frame_block_rules(true)
-        if not Regions<Whole, i32>.tick_whole(mut self, now) {
+        let completed = if self.live_actors != none {
+            self.tick_with_live_actors(now)
+        } else {
+            Regions<Whole, i32>.tick_whole(mut self, now)
+        }
+        if not completed {
             return
         }
         self.finish_tick(now)
+    }
+
+    pub fn enable_live_actors(mut self) {
+        var actors = LiveActors {}
+        actors.reconcile(self.regions.layout)
+        self.live_actors = some(actors)
+    }
+
+    pub fn live_actor_report(self) -> String? {
+        if let actors = self.live_actors {
+            return some(actors.report())
+        }
+        return none
+    }
+
+    pub fn live_actor_count(self) -> usize {
+        if let actors = self.live_actors {
+            return actors.count()
+        }
+        return self.regions.actors.len() - 1
+    }
+
+    fn tick_with_live_actors(mut self, now: u64) -> bool {
+        let start = unsafe { Instant.now() }
+        if not self.packet_phase(now) {
+            return false
+        }
+        let packets = unsafe { Instant.now() }
+        self.global_phase(now)
+        let global = unsafe { Instant.now() }
+        if let actors = mut self.live_actors {
+            actors.observe(self.regions.layout)
+        }
+        self.world_phase(now)
+        let world = unsafe { Instant.now() }
+        self.barrier()
+        let barrier = unsafe { Instant.now() }
+        if let actors = mut self.live_actors {
+            actors.tally(packets.nanos_since(start), global.nanos_since(packets), world.nanos_since(global), barrier.nanos_since(world))
+        }
+        return true
     }
 
     fn advance_after_packets(mut self, now: u64) -> bool {
@@ -21349,6 +21396,9 @@ impl Network {
         let placed = self.placed_players()
         let tickets = collect_ticket_anchors(self.levels)
         _ = self.regions.barrier_with_tickets(placed, tickets)
+        if let actors = mut self.live_actors {
+            actors.reconcile(self.regions.layout)
+        }
         if let prior = self.lockstep_topology {
             let (logical, actors) = self.lockstep_region_counts()
             self.lockstep_topology = some((prior.0.max(logical), prior.1.max(actors)))
