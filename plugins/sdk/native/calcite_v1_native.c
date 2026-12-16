@@ -1359,4 +1359,20 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
     return t->container_set_loot_table(t->host, ctx, world, pos_ptr, pos_len, table_ptr, table_len, seed);
 }
 
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 166u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_play_sound) + sizeof(t->player_play_sound) || t->player_play_sound == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_play_sound(t->host, ctx, player, sound, at_ptr, at_len, volume, pitch);
+}
+
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 167u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_particles) + sizeof(t->player_particles) || t->player_particles == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_particles(t->host, ctx, player, particle, at_ptr, at_len, spread_ptr, spread_len, count, speed);
+}
+
 #endif

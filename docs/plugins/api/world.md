@@ -106,7 +106,7 @@ Result: `i32`. The Y above the highest matching block.
 
 ## world_play_sound
 
-Plays a sound to the players in range, as vanilla does.
+Plays a sound in the calling region's world for players in vanilla sound range. The position must be in the calling region.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Returns 0 on success.
 
 ## world_particles
 
-Shows particles to the players in range, as `/particle` does.
+Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types that need options return `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
