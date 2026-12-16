@@ -24,10 +24,39 @@ module world.path_finder
 
 import random.source.{RandomSource}
 import world.collision.{Aabb, CollisionBlocks}
-import world.entity_facts.{COMPUTATION_LAND, COMPUTATION_WATER, PATH_BIG_MOBS_CLOSE_TO_DANGER, PATH_BLOCKED, PATH_BREACH, PATH_AVOID_IN_AIR, PATH_DAMAGING, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_LAVA, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_TYPE_COUNT, PATH_UNPASSABLE_RAIL, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER, path_maluses}
+import world.entity_facts.{COMPUTATION_LAND, COMPUTATION_WATER, PATH_BIG_MOBS_CLOSE_TO_DANGER, PATH_BLOCKED, PATH_BREACH, PATH_AVOID_IN_AIR, PATH_DAMAGING, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_LAVA, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_UNPASSABLE_RAIL, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER, path_maluses}
 import world.movement.{MovementStates, Mover, moved}
-import world.paths.{PathStates, PathTypeCache, state_at}
+import world.paths.{FloorSlot, HashSlot, PathSearchScratch, PathStates, PathTypeCache, TypeSlot, state_at}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, LAVA_FLUID}
+
+fn filled_hash(n: usize) -> List<HashSlot> {
+    var out = List<HashSlot>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(HashSlot())
+    }
+    return out
+}
+
+fn filled_type(n: usize) -> List<TypeSlot> {
+    var out = List<TypeSlot>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(TypeSlot())
+    }
+    return out
+}
+
+fn filled_floor(n: usize) -> List<FloorSlot> {
+    var out = List<FloorSlot>()
+    out.reserve(n)
+    for _ in 0..n {
+        out.push(FloorSlot())
+    }
+    return out
+}
+
+const DEFAULT_MALUSES: [f32; 27] = [-1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, -1.0f32, -1.0f32, 8.0f32, 8.0f32, 0.0f32, -1.0f32, 8.0f32, 16.0f32, 8.0f32, -1.0f32, 0.0f32, -1.0f32, -1.0f32, 4.0f32, -1.0f32, 8.0f32, 0.0f32, 0.0f32, 0.0f32, 4.0f32]
 
 /// What the search reads of the mob it's for, as vanilla reads it of a `Mob`: where it is and its
 /// box; its size, `getBbWidth` and `getBbHeight`; whether it's on the ground and in a fluid of
@@ -225,6 +254,9 @@ impl JavaHash for NodeKey {
 /// come, then each of that set's, as it goes over them, made a target in a `HashMap`, which goes
 /// over them by their nodes' hashes, those of a bucket in the order they went in.
 pub fn target_order(targets: List<(i32, i32, i32)>) -> List<(i32, i32, i32)> {
+    if targets.len() <= 1 {
+        return targets.copy()
+    }
     var set = JavaHashSet<PosKey>()
     for (x, y, z) in targets {
         set.insert(PosKey { x: x, y: y, z: z })
@@ -247,13 +279,19 @@ pub fn target_order(targets: List<(i32, i32, i32)>) -> List<(i32, i32, i32)> {
 // `targetMap`'s.
 fn taken_order(ts: List<Target>, reached: bool) -> List<usize> {
     var out = List<usize>()
+    let n = ts.len()
+    if n == 1 {
+        if not reached or ts[0].reached {
+            out.push(0)
+        }
+        return out
+    }
     if not reached {
-        for i in 0..ts.len() {
+        for i in 0..n {
             out.push(i)
         }
         return out
     }
-    let n = ts.len()
     let room = if n < 3 { n + 1 } else { usize.wrap(i32.saturate(f64(float_of(i32.wrap(n)) / 0.75f32 + 1.0f32))) }
     var set = JavaHashSet<NodeKey>(room)
     for t in ts {
@@ -282,11 +320,24 @@ fn float_of(v: i32) -> f32 {
     return f32.nearest(f64(v))
 }
 
-// `Node.distanceTo`, in floats.
+// `Node.distanceTo`, in floats, with exact fast paths for unit/diagonal neighbor steps.
 fn distance(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f32 {
-    let xd = float_of(bx - ax)
-    let yd = float_of(by - ay)
-    let zd = float_of(bz - az)
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let sq = dx * dx + dy * dy + dz * dz
+    if sq == 1 {
+        return 1.0f32
+    }
+    if sq == 2 {
+        return 1.4142135f32
+    }
+    if sq == 3 {
+        return 1.7320508f32
+    }
+    let xd = float_of(dx)
+    let yd = float_of(dy)
+    let zd = float_of(dz)
     return f32.nearest(f64(xd * xd + yd * yd + zd * zd).sqrt())
 }
 
@@ -331,13 +382,16 @@ pub fn find_path<B: CollisionBlocks, R: RandomSource>(p: PathStates, m: Movement
     if targets.is_empty() {
         return none
     }
-    var s = Search.new(f, p, mob, min_y)
-    return s.find(p, m, blocks, mut cache, mut random, targets, max_length, reach, max_visited, multiplier)
+    var scratch = cache.take_scratch()
+    scratch.reset()
+    var s = Search.new(f, p, mob, min_y, scratch)
+    let found = s.find(p, m, blocks, mut cache, mut random, targets, max_length, reach, max_visited, multiplier)
+    cache.put_scratch(s.scratch)
+    return found
 }
 
-// A search: the mob, the nodes made so far by their hash, the types for the mob of the places
-// looked at, the open set, the nodes each side gave the last node's neighbours, and the water
-// block, which a flying search starts up out of.
+// A search: the mob, reusable SoA nodes and flat open-addressed maps in `scratch`, the open set,
+// the nodes each side gave the last node's neighbours, and the water block for flying starts.
 struct Search {
     mob: Seeker
     f: Facts
@@ -345,13 +399,17 @@ struct Search {
     floatable: u32
     wide: i32
     tall: i32
-    nodes: List<Node>
-    by_hash: Map<i32, usize>
-    mob_types: Map<i64, u8>
-    heap: List<usize>
+    mob_bx: i32
+    mob_by: i32
+    mob_bz: i32
+    jump_height: f64
+    plain_walk: bool
+    walkable_open_zero: bool
+    scratch: PathSearchScratch
     size: usize
-    sides: List<usize?>
-    water_block: u32
+    sides: [i32; 4]
+    around: [usize; 26]
+    around_len: usize
     // A frog's `#frog_prefer_jump_to`, empty for any other (CAL-207).
     prefer_jump: BlockSet
 }
@@ -361,7 +419,7 @@ impl Search {
     // floats in, a bit each.
     // An amphibious one's, `AmphibiousNodeEvaluator.prepare`: water no cost, walking 6 and the
     // water's border 4, for the search, which its mob's are put back to after, `done`, but water's.
-    fn new(f: Facts, p: PathStates, given: own Seeker, min_y: i32) -> Search {
+    fn new(f: Facts, p: PathStates, given: own Seeker, min_y: i32, scratch: own PathSearchScratch) -> Search {
         var mob = given
         if mob.amphibious {
             let pinned = mob.pinned
@@ -371,10 +429,12 @@ impl Search {
         }
         let wide = floor_of(f64(mob.width + 1.0f32))
         let tall = floor_of(f64(mob.height + 1.0f32))
-        var sides = List<usize?>()
-        for _ in 0..4 {
-            sides.push(none)
-        }
+        let mob_bx = floor_of(mob.x)
+        let mob_by = floor_of(mob.y)
+        let mob_bz = floor_of(mob.z)
+        let jump_height = if f64(mob.step) > 1.125 { f64(mob.step) } else { 1.125 }
+        let plain_walk = not mob.flying and not mob.frog and not mob.amphibious and mob.home == none
+        let walkable_open_zero = mob.maluses[usize(PATH_OPEN)] == 0.0f32 and mob.maluses[usize(PATH_WALKABLE)] == 0.0f32
         let prefer_jump = if mob.frog { f.tag(String("minecraft:frog_prefer_jump_to")) } else { BlockSet.empty(0u32) }
         return Search {
             mob: mob,
@@ -383,13 +443,17 @@ impl Search {
             floatable: p.floatable,
             wide: wide,
             tall: tall,
-            nodes: List<Node>(),
-            by_hash: Map<i32, usize>(),
-            mob_types: Map<i64, u8>(),
-            heap: List<usize>(),
+            mob_bx: mob_bx,
+            mob_by: mob_by,
+            mob_bz: mob_bz,
+            jump_height: jump_height,
+            plain_walk: plain_walk,
+            walkable_open_zero: walkable_open_zero,
+            scratch: scratch,
             size: 0,
-            sides: sides,
-            water_block: f.block_named(String("minecraft:water")) ?? u32.MAX,
+            sides: [-1, -1, -1, -1],
+            around: [0usize; 26],
+            around_len: 0,
             prefer_jump: prefer_jump,
         }
     }
@@ -398,100 +462,268 @@ impl Search {
         return self.mob.maluses[usize(t)]
     }
 
+    fn make_node(self, i: usize) -> Node {
+        let from = self.scratch.node_from[i]
+        return Node {
+            x: self.scratch.node_x[i],
+            y: self.scratch.node_y[i],
+            z: self.scratch.node_z[i],
+            kind: self.scratch.node_kind[i],
+            cost_malus: self.scratch.node_malus[i],
+            closed: self.scratch.node_closed[i] != 0,
+            walked: self.scratch.node_walked[i],
+            heap_at: self.scratch.node_heap_at[i],
+            g: self.scratch.node_g[i],
+            h: self.scratch.node_h[i],
+            f: self.scratch.node_f[i],
+            came_from: if from < 0 { none } else { some(usize.wrap(from)) },
+        }
+    }
+
+    fn grow_hash(mut self) {
+        let old_cap = self.scratch.hash_slots.len()
+        let new_cap = old_cap * 2
+        let mask = new_cap - 1
+        var new_slots = filled_hash(new_cap)
+        let gen = self.scratch.gen
+        for i in 0..old_cap {
+            let slot = self.scratch.hash_slots[i]
+            if slot.gen == gen {
+                var s = usize(u32.wrap(slot.key).wrapping_mul(0x9E3779B9u32)) & mask
+                while new_slots[s].gen == gen {
+                    s = (s + 1) & mask
+                }
+                new_slots[s] = slot
+            }
+        }
+        self.scratch.hash_slots = new_slots
+    }
+
+    fn grow_types(mut self) {
+        let old_cap = self.scratch.type_slots.len()
+        let new_cap = old_cap * 2
+        let mask = new_cap - 1
+        var new_slots = filled_type(new_cap)
+        let gen = self.scratch.gen
+        for i in 0..old_cap {
+            let slot = self.scratch.type_slots[i]
+            if slot.gen == gen {
+                var s = usize.wrap(u64.wrap(slot.key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+                while new_slots[s].gen == gen {
+                    s = (s + 1) & mask
+                }
+                new_slots[s] = slot
+            }
+        }
+        self.scratch.type_slots = new_slots
+    }
+
+    fn grow_floors(mut self) {
+        let old_cap = self.scratch.floor_slots.len()
+        let new_cap = old_cap * 2
+        let mask = new_cap - 1
+        var new_slots = filled_floor(new_cap)
+        let gen = self.scratch.gen
+        for i in 0..old_cap {
+            let slot = self.scratch.floor_slots[i]
+            if slot.gen == gen {
+                var s = usize.wrap(u64.wrap(slot.key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+                while new_slots[s].gen == gen {
+                    s = (s + 1) & mask
+                }
+                new_slots[s] = slot
+            }
+        }
+        self.scratch.floor_slots = new_slots
+    }
+
     // `getNode`: the node of `x`, `y`, `z`, made if there's none of its hash.
     fn node(mut self, x: i32, y: i32, z: i32) -> usize {
         let h = node_hash(x, y, z)
-        if self.by_hash.contains(h) {
-            return self.by_hash[h]
+        let gen = self.scratch.gen
+        var cap = self.scratch.hash_slots.len()
+        var mask = cap - 1
+        var s = usize(u32.wrap(h).wrapping_mul(0x9E3779B9u32)) & mask
+        unsafe {
+            let ptr = self.scratch.hash_slots.as_mut_ptr()
+            loop {
+                let cur = ptr.add(s).read()
+                if cur.gen != gen {
+                    break
+                }
+                if cur.key == h {
+                    return usize(cur.val)
+                }
+                s = (s + 1) & mask
+            }
         }
-        self.nodes.push(Node { x: x, y: y, z: z })
-        let i = self.nodes.len() - 1
-        self.by_hash.insert(h, i)
+        if (self.scratch.hash_len + 1) * 2 >= cap {
+            self.grow_hash()
+            cap = self.scratch.hash_slots.len()
+            mask = cap - 1
+            s = usize(u32.wrap(h).wrapping_mul(0x9E3779B9u32)) & mask
+            unsafe {
+                let ptr = self.scratch.hash_slots.as_mut_ptr()
+                while ptr.add(s).read().gen == gen {
+                    s = (s + 1) & mask
+                }
+            }
+        }
+        let i = self.scratch.node_x.len()
+        self.scratch.node_x.push(x)
+        self.scratch.node_y.push(y)
+        self.scratch.node_z.push(z)
+        self.scratch.node_kind.push(PATH_BLOCKED)
+        self.scratch.node_malus.push(0.0f32)
+        self.scratch.node_closed.push(0u8)
+        self.scratch.node_walked.push(0.0f32)
+        self.scratch.node_heap_at.push(-1)
+        self.scratch.node_g.push(0.0f32)
+        self.scratch.node_h.push(0.0f32)
+        self.scratch.node_f.push(0.0f32)
+        self.scratch.node_from.push(-1)
+        unsafe {
+            self.scratch.hash_slots.as_mut_ptr().add(s).write(HashSlot { key: h, gen: gen, val: u32.wrap(i) })
+        }
+        self.scratch.hash_len += 1
         return i
+    }
+
+    fn find_by_hash(self, h: i32) -> usize {
+        let gen = self.scratch.gen
+        let mask = self.scratch.hash_slots.len() - 1
+        var s = usize(u32.wrap(h).wrapping_mul(0x9E3779B9u32)) & mask
+        while self.scratch.hash_slots[s].gen == gen {
+            if self.scratch.hash_slots[s].key == h {
+                return usize(self.scratch.hash_slots[s].val)
+            }
+            s = (s + 1) & mask
+        }
+        return 0
     }
 
     // `PathFinder.findPath`'s search, once the mob's node is found.
     fn find<B: CollisionBlocks, R: RandomSource>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, targets: List<(i32, i32, i32)>, max_length: f32, reach: i32, max_visited: i32, multiplier: f32) -> Path? {
         let from = if self.mob.flying { self.fly_start(p, blocks, mut cache, mut random) } else if self.mob.swimming { self.swim_start() } else { self.start(p, blocks, mut cache) }
         var ts = List<Target>()
+        ts.reserve(targets.len())
         for (x, y, z) in targets {
             _ = self.node(x, y, z)
             ts.push(Target { x: x, y: y, z: z })
         }
-        self.nodes[from].g = 0.0f32
+        self.scratch.node_g[from] = 0.0f32
         let first = self.best_h(from, mut ts)
-        self.nodes[from].h = first
-        self.nodes[from].f = first
+        self.scratch.node_h[from] = first
+        self.scratch.node_f[from] = first
         self.size = 0
         self.insert(from)
-        let fx = self.nodes[from].x
-        let fy = self.nodes[from].y
-        let fz = self.nodes[from].z
+        let fx = self.scratch.node_x[from]
+        let fy = self.scratch.node_y[from]
+        let fz = self.scratch.node_z[from]
         var count = 0
         var reached = false
-        var closed = JavaHashSet<NodeKey>()
+        var closed: JavaHashSet<NodeKey>? = if self.mob.capture { some(JavaHashSet<NodeKey>()) } else { none }
         let most = i32.saturate(f64(float_of(max_visited) * multiplier))
+        let reach_f = float_of(reach)
+        let across_only = self.mob.across_only
+        let is_flying = self.mob.flying
+        let is_swimming = self.mob.swimming
+        let single_target = ts.len() == 1
+        let t0x = ts[0].x
+        let t0y = ts[0].y
+        let t0z = ts[0].z
         while self.size > 0 {
             count += 1
             if count >= most {
                 break
             }
             let cur = self.pop()
-            self.nodes[cur].closed = true
-            let cx = self.nodes[cur].x
-            let cy = self.nodes[cur].y
-            let cz = self.nodes[cur].z
-            for i in 0..ts.len() {
-                if manhattan(cx, cy, cz, ts[i].x, ts[i].y, ts[i].z) <= float_of(reach) {
-                    ts[i].reached = true
+            self.scratch.node_closed[cur] = 1u8
+            let cx = self.scratch.node_x[cur]
+            let cy = self.scratch.node_y[cur]
+            let cz = self.scratch.node_z[cur]
+            if single_target {
+                if manhattan(cx, cy, cz, t0x, t0y, t0z) <= reach_f {
+                    ts[0].reached = true
                     reached = true
+                }
+            } else {
+                for i in 0..ts.len() {
+                    if manhattan(cx, cy, cz, ts[i].x, ts[i].y, ts[i].z) <= reach_f {
+                        ts[i].reached = true
+                        reached = true
+                    }
                 }
             }
             if reached {
                 break
             }
-            if self.mob.capture {
-                closed.insert(NodeKey { x: cx, y: cy, z: cz })
+            if let cl = mut closed {
+                cl.insert(NodeKey { x: cx, y: cy, z: cz })
             }
             if distance(cx, cy, cz, fx, fy, fz) >= max_length {
                 continue
             }
-            let around = if self.mob.flying { self.fly_neighbours(p, blocks, mut cache, cur) } else if self.mob.swimming { self.swim_neighbours(p, blocks, cur) } else { self.neighbours(p, m, blocks, mut cache, cur) }
-            for n in around {
-                let d = if self.mob.across_only { distance_xz(cx, cz, self.nodes[n].x, self.nodes[n].z) } else { distance(cx, cy, cz, self.nodes[n].x, self.nodes[n].y, self.nodes[n].z) }
-                self.nodes[n].walked = self.nodes[cur].walked + d
-                let tentative = self.nodes[cur].g + d + self.nodes[n].cost_malus
-                if self.nodes[n].walked < max_length and (self.nodes[n].heap_at < 0 or tentative < self.nodes[n].g) {
-                    self.nodes[n].came_from = some(cur)
-                    self.nodes[n].g = tentative
+            self.around_len = 0
+            if is_flying {
+                self.fly_neighbours(p, blocks, mut cache, cur)
+            } else if is_swimming {
+                self.swim_neighbours(p, blocks, cur)
+            } else {
+                self.neighbours(p, m, blocks, mut cache, cur)
+            }
+            let cur_walked = self.scratch.node_walked[cur]
+            let cur_g = self.scratch.node_g[cur]
+            for k in 0..self.around_len {
+                let n = self.around[k]
+                let nx = self.scratch.node_x[n]
+                let ny = self.scratch.node_y[n]
+                let nz = self.scratch.node_z[n]
+                let d = if across_only { distance_xz(cx, cz, nx, nz) } else { distance(cx, cy, cz, nx, ny, nz) }
+                let walked = cur_walked + d
+                self.scratch.node_walked[n] = walked
+                let tentative = cur_g + d + self.scratch.node_malus[n]
+                let heap_at = self.scratch.node_heap_at[n]
+                if walked < max_length and (heap_at < 0 or tentative < self.scratch.node_g[n]) {
+                    self.scratch.node_from[n] = i32.wrap(cur)
+                    self.scratch.node_g[n] = tentative
                     let h = self.best_h(n, mut ts)
-                    self.nodes[n].h = h * 1.5f32
-                    let cost = self.nodes[n].g + self.nodes[n].h
-                    if self.nodes[n].heap_at >= 0 {
+                    let scaled_h = h * 1.5f32
+                    self.scratch.node_h[n] = scaled_h
+                    let cost = tentative + scaled_h
+                    if heap_at >= 0 {
                         self.change_cost(n, cost)
                     } else {
-                        self.nodes[n].f = cost
+                        self.scratch.node_f[n] = cost
                         self.insert(n)
                     }
                 }
             }
         }
         var best: Path? = none
-        for i in taken_order(ts, reached) {
-            let t = ts[i]
-            let end = t.best else continue
-            let path = self.reconstruct(end, t.x, t.y, t.z, reached)
-            let better = if let b = best {
-                if reached {
-                    path.nodes.len() < b.nodes.len()
-                } else {
-                    path.dist_to_target < b.dist_to_target or (path.dist_to_target == b.dist_to_target and path.nodes.len() < b.nodes.len())
+        if single_target {
+            if not reached or ts[0].reached {
+                if let end = ts[0].best {
+                    best = some(self.reconstruct(end, t0x, t0y, t0z, reached))
                 }
-            } else {
-                true
             }
-            if better {
-                best = some(path)
+        } else {
+            for i in taken_order(ts, reached) {
+                let t = ts[i]
+                let end = t.best else continue
+                let path = self.reconstruct(end, t.x, t.y, t.z, reached)
+                let better = if let b = best {
+                    if reached {
+                        path.nodes.len() < b.nodes.len()
+                    } else {
+                        path.dist_to_target < b.dist_to_target or (path.dist_to_target == b.dist_to_target and path.nodes.len() < b.nodes.len())
+                    }
+                } else {
+                    true
+                }
+                if better {
+                    best = some(path)
+                }
             }
         }
         // `setDebug` of what the search left, where it's kept (CAL-505).
@@ -500,11 +732,13 @@ impl Search {
                 var kept = found.copy()
                 var open = List<Node>()
                 for i in 0..self.size {
-                    open.push(self.nodes[self.heap[i]])
+                    open.push(self.make_node(self.scratch.heap[i]))
                 }
                 var shut = List<Node>()
-                for k in closed {
-                    shut.push(self.nodes[self.by_hash[node_hash(k.x, k.y, k.z)]])
+                if let cl = closed {
+                    for k in cl {
+                        shut.push(self.make_node(self.find_by_hash(node_hash(k.x, k.y, k.z))))
+                    }
                 }
                 var aimed = List<Node>()
                 for t in ts {
@@ -520,10 +754,18 @@ impl Search {
     // `getBestH`: the least of the node's distances to the targets, each target keeping the node
     // nearest it.
     fn best_h(self, n: usize, ts: mut List<Target>) -> f32 {
+        let x = self.scratch.node_x[n]
+        let y = self.scratch.node_y[n]
+        let z = self.scratch.node_z[n]
+        if ts.len() == 1 {
+            let h = distance(x, y, z, ts[0].x, ts[0].y, ts[0].z)
+            if h < ts[0].best_h {
+                ts[0].best_h = h
+                ts[0].best = some(n)
+            }
+            return h
+        }
         var best = f32.MAX
-        let x = self.nodes[n].x
-        let y = self.nodes[n].y
-        let z = self.nodes[n].z
         for i in 0..ts.len() {
             let h = distance(x, y, z, ts[i].x, ts[i].y, ts[i].z)
             if h < ts[i].best_h {
@@ -539,19 +781,25 @@ impl Search {
 
     // `reconstructPath`: the nodes from the mob's to `end`, and its distance from the target.
     fn reconstruct(self, end: usize, x: i32, y: i32, z: i32, reached: bool) -> Path {
-        var back = List<Node>()
-        var at = end
-        back.push(self.nodes[at])
-        loop {
-            let from = self.nodes[at].came_from else break
-            at = from
-            back.push(self.nodes[at])
-        }
         var nodes = List<Node>()
-        var i = back.len()
-        while i > 0 {
-            i -= 1
-            nodes.push(back[i])
+        var at = end
+        nodes.push(self.make_node(at))
+        loop {
+            let from = self.scratch.node_from[at]
+            if from < 0 {
+                break
+            }
+            at = usize.wrap(from)
+            nodes.push(self.make_node(at))
+        }
+        var lo: usize = 0
+        var hi = nodes.len() - 1
+        while lo < hi {
+            let tmp = nodes[lo]
+            nodes[lo] = nodes[hi]
+            nodes[hi] = tmp
+            lo += 1
+            hi -= 1
         }
         let last = nodes[nodes.len() - 1]
         return Path { nodes: nodes, target: (x, y, z), dist_to_target: manhattan(last.x, last.y, last.z, x, y, z), reached: reached }
@@ -560,34 +808,34 @@ impl Search {
     // `BinaryHeap.insert`.
     fn insert(mut self, n: usize) {
         let at = self.size
-        if at == self.heap.len() {
-            self.heap.push(n)
+        if at == self.scratch.heap.len() {
+            self.scratch.heap.push(n)
         } else {
-            self.heap[at] = n
+            self.scratch.heap[at] = n
         }
-        self.nodes[n].heap_at = i32.wrap(at)
+        self.scratch.node_heap_at[n] = i32.wrap(at)
         self.size = at + 1
         self.up_heap(at)
     }
 
     // `BinaryHeap.pop`.
     fn pop(mut self) -> usize {
-        let popped = self.heap[0]
+        let popped = self.scratch.heap[0]
         self.size -= 1
-        let last = self.heap[self.size]
-        self.heap[0] = last
+        let last = self.scratch.heap[self.size]
+        self.scratch.heap[0] = last
         if self.size > 0 {
             self.down_heap(0)
         }
-        self.nodes[popped].heap_at = -1
+        self.scratch.node_heap_at[popped] = -1
         return popped
     }
 
     // `BinaryHeap.changeCost`.
     fn change_cost(mut self, n: usize, cost: f32) {
-        let old = self.nodes[n].f
-        self.nodes[n].f = cost
-        let at = usize.wrap(self.nodes[n].heap_at)
+        let old = self.scratch.node_f[n]
+        self.scratch.node_f[n] = cost
+        let at = usize.wrap(self.scratch.node_heap_at[n])
         if cost < old {
             self.up_heap(at)
         } else {
@@ -596,58 +844,69 @@ impl Search {
     }
 
     fn up_heap(mut self, idx: usize) {
-        let node = self.heap[idx]
-        let cost = self.nodes[node].f
-        var i = idx
-        while i > 0 {
-            let parent_at = (i - 1) / 2
-            let parent = self.heap[parent_at]
-            if not (cost < self.nodes[parent].f) {
-                break
+        unsafe {
+            let heap_ptr = self.scratch.heap.as_mut_ptr()
+            let f_ptr = self.scratch.node_f.as_mut_ptr()
+            let at_ptr = self.scratch.node_heap_at.as_mut_ptr()
+            let node = heap_ptr.add(idx).read()
+            let cost = f_ptr.add(node).read()
+            var i = idx
+            while i > 0 {
+                let parent_at = (i - 1) >> 1
+                let parent = heap_ptr.add(parent_at).read()
+                if not (cost < f_ptr.add(parent).read()) {
+                    break
+                }
+                heap_ptr.add(i).write(parent)
+                at_ptr.add(parent).write(i32.wrap(i))
+                i = parent_at
             }
-            self.heap[i] = parent
-            self.nodes[parent].heap_at = i32.wrap(i)
-            i = parent_at
+            heap_ptr.add(i).write(node)
+            at_ptr.add(node).write(i32.wrap(i))
         }
-        self.heap[i] = node
-        self.nodes[node].heap_at = i32.wrap(i)
     }
 
     fn down_heap(mut self, idx: usize) {
-        let node = self.heap[idx]
-        let cost = self.nodes[node].f
-        var i = idx
-        loop {
-            let left_at = 1 + i * 2
-            let right_at = left_at + 1
-            if left_at >= self.size {
-                break
-            }
-            let left = self.heap[left_at]
-            let left_cost = self.nodes[left].f
-            var right_cost = f32.INFINITY
-            if right_at < self.size {
-                right_cost = self.nodes[self.heap[right_at]].f
-            }
-            if left_cost < right_cost {
-                if not (left_cost < cost) {
+        let size = self.size
+        unsafe {
+            let heap_ptr = self.scratch.heap.as_mut_ptr()
+            let f_ptr = self.scratch.node_f.as_mut_ptr()
+            let at_ptr = self.scratch.node_heap_at.as_mut_ptr()
+            let node = heap_ptr.add(idx).read()
+            let cost = f_ptr.add(node).read()
+            var i = idx
+            loop {
+                let left_at = 1 + (i << 1)
+                let right_at = left_at + 1
+                if left_at >= size {
                     break
                 }
-                self.heap[i] = left
-                self.nodes[left].heap_at = i32.wrap(i)
-                i = left_at
-            } else {
-                if not (right_cost < cost) {
-                    break
+                let left = heap_ptr.add(left_at).read()
+                let left_cost = f_ptr.add(left).read()
+                var right_cost = f32.INFINITY
+                if right_at < size {
+                    right_cost = f_ptr.add(heap_ptr.add(right_at).read()).read()
                 }
-                let right = self.heap[right_at]
-                self.heap[i] = right
-                self.nodes[right].heap_at = i32.wrap(i)
-                i = right_at
+                if left_cost < right_cost {
+                    if not (left_cost < cost) {
+                        break
+                    }
+                    heap_ptr.add(i).write(left)
+                    at_ptr.add(left).write(i32.wrap(i))
+                    i = left_at
+                } else {
+                    if not (right_cost < cost) {
+                        break
+                    }
+                    let right = heap_ptr.add(right_at).read()
+                    heap_ptr.add(i).write(right)
+                    at_ptr.add(right).write(i32.wrap(i))
+                    i = right_at
+                }
             }
+            heap_ptr.add(i).write(node)
+            at_ptr.add(node).write(i32.wrap(i))
         }
-        self.heap[i] = node
-        self.nodes[node].heap_at = i32.wrap(i)
     }
 
     // Whether the state's fluid is one the mob floats in.
@@ -666,32 +925,42 @@ impl Search {
             let up = if self.mob.frog { 0.0 } else { 0.5 }
             return self.start_node(p, blocks, mut cache, floor_of(b.min_x), floor_of(b.min_y + up), floor_of(b.min_z))
         }
-        let bx = floor_of(self.mob.x)
-        let bz = floor_of(self.mob.z)
-        var start_y = floor_of(self.mob.y)
-        var state = state_at(blocks, bx, start_y, bz)
-        if self.mob.on_lava and lava_fluid(self.f.fluid(state)) {
-            while lava_fluid(self.f.fluid(state)) {
-                start_y += 1
-                state = state_at(blocks, bx, start_y, bz)
+        let bx = self.mob_bx
+        let bz = self.mob_bz
+        var start_y = self.mob_by
+        var handled = false
+        if self.mob.on_lava {
+            var state = state_at(blocks, bx, start_y, bz)
+            if lava_fluid(self.f.fluid(state)) {
+                while lava_fluid(self.f.fluid(state)) {
+                    start_y += 1
+                    state = state_at(blocks, bx, start_y, bz)
+                }
+                start_y -= 1
+                handled = true
             }
-            start_y -= 1
-        } else if self.mob.can_float and self.mob.floating {
+        }
+        if not handled and self.mob.can_float and self.mob.floating {
+            var state = state_at(blocks, bx, start_y, bz)
             while self.floats(state) {
                 start_y += 1
                 state = state_at(blocks, bx, start_y, bz)
             }
             start_y -= 1
-        } else if self.mob.on_ground {
-            start_y = floor_of(self.mob.y + 0.5)
-        } else {
-            var y = floor_of(self.mob.y + 1.0)
-            while y > self.min_y {
-                start_y = y
-                y -= 1
-                let below = state_at(blocks, bx, y, bz)
-                if not self.f.is_air(below) and not p.pathfindable(below, COMPUTATION_LAND) {
-                    break
+            handled = true
+        }
+        if not handled {
+            if self.mob.on_ground {
+                start_y = floor_of(self.mob.y + 0.5)
+            } else {
+                var y = floor_of(self.mob.y + 1.0)
+                while y > self.min_y {
+                    start_y = y
+                    y -= 1
+                    let below = state_at(blocks, bx, y, bz)
+                    if not self.f.is_air(below) and not p.pathfindable(below, COMPUTATION_LAND) {
+                        break
+                    }
                 }
             }
         }
@@ -712,8 +981,8 @@ impl Search {
     fn start_node<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> usize {
         let n = self.node(x, y, z)
         let t = self.cached_type(p, blocks, mut cache, x, y, z)
-        self.nodes[n].kind = t
-        self.nodes[n].cost_malus = self.malus(t)
+        self.scratch.node_kind[n] = t
+        self.scratch.node_malus[n] = self.malus(t)
         return n
     }
 
@@ -728,12 +997,13 @@ impl Search {
     // `iteratePathfindingStartNodeCandidatePositions`, that it may, a mob a block or more across
     // trying its box's corners at its own height instead.
     fn fly_start<B: CollisionBlocks, R: RandomSource>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, random: mut R) -> usize {
-        let bx = floor_of(self.mob.x)
-        let bz = floor_of(self.mob.z)
+        let bx = self.mob_bx
+        let bz = self.mob_bz
         var start_y = floor_of(self.mob.y + 0.5)
         if self.mob.can_float and self.mob.in_water {
-            start_y = floor_of(self.mob.y)
-            while self.f.block(state_at(blocks, bx, start_y, bz)) == self.water_block {
+            let water_block = self.f.block_named(String("minecraft:water")) ?? u32.MAX
+            start_y = self.mob_by
+            while self.f.block(state_at(blocks, bx, start_y, bz)) == water_block {
                 start_y += 1
             }
         }
@@ -812,59 +1082,58 @@ impl Search {
     // down; the twelve edges, up then down then across, each where both its sides were accepted;
     // and the eight corners, each where its three sides and three edges were; every one only
     // where it's open.
-    fn fly_neighbours<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, cur: usize) -> List<usize> {
-        var out = List<usize>()
-        let x = self.nodes[cur].x
-        let y = self.nodes[cur].y
-        let z = self.nodes[cur].z
-        let s = self.fly_open(p, blocks, mut cache, x, y, z + 1, true, mut out)
-        let w = self.fly_open(p, blocks, mut cache, x - 1, y, z, true, mut out)
-        let e = self.fly_open(p, blocks, mut cache, x + 1, y, z, true, mut out)
-        let n = self.fly_open(p, blocks, mut cache, x, y, z - 1, true, mut out)
-        let u = self.fly_open(p, blocks, mut cache, x, y + 1, z, true, mut out)
-        let d = self.fly_open(p, blocks, mut cache, x, y - 1, z, true, mut out)
-        let su = self.fly_open(p, blocks, mut cache, x, y + 1, z + 1, s and u, mut out)
-        let wu = self.fly_open(p, blocks, mut cache, x - 1, y + 1, z, w and u, mut out)
-        let eu = self.fly_open(p, blocks, mut cache, x + 1, y + 1, z, e and u, mut out)
-        let nu = self.fly_open(p, blocks, mut cache, x, y + 1, z - 1, n and u, mut out)
-        let sd = self.fly_open(p, blocks, mut cache, x, y - 1, z + 1, s and d, mut out)
-        let wd = self.fly_open(p, blocks, mut cache, x - 1, y - 1, z, w and d, mut out)
-        let ed = self.fly_open(p, blocks, mut cache, x + 1, y - 1, z, e and d, mut out)
-        let nd = self.fly_open(p, blocks, mut cache, x, y - 1, z - 1, n and d, mut out)
-        let ne = self.fly_open(p, blocks, mut cache, x + 1, y, z - 1, n and e, mut out)
-        let se = self.fly_open(p, blocks, mut cache, x + 1, y, z + 1, s and e, mut out)
-        let nw = self.fly_open(p, blocks, mut cache, x - 1, y, z - 1, n and w, mut out)
-        let sw = self.fly_open(p, blocks, mut cache, x - 1, y, z + 1, s and w, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x + 1, y + 1, z - 1, ne and n and e and u and nu and eu, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x + 1, y + 1, z + 1, se and s and e and u and su and eu, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x - 1, y + 1, z - 1, nw and n and w and u and nu and wu, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x - 1, y + 1, z + 1, sw and s and w and u and su and wu, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x + 1, y - 1, z - 1, ne and n and e and d and nd and ed, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x + 1, y - 1, z + 1, se and s and e and d and sd and ed, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x - 1, y - 1, z - 1, nw and n and w and d and nd and wd, mut out)
-        _ = self.fly_open(p, blocks, mut cache, x - 1, y - 1, z + 1, sw and s and w and d and sd and wd, mut out)
-        return out
+    fn fly_neighbours<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, cur: usize) {
+        let x = self.scratch.node_x[cur]
+        let y = self.scratch.node_y[cur]
+        let z = self.scratch.node_z[cur]
+        let s = self.fly_open(p, blocks, mut cache, x, y, z + 1, true)
+        let w = self.fly_open(p, blocks, mut cache, x - 1, y, z, true)
+        let e = self.fly_open(p, blocks, mut cache, x + 1, y, z, true)
+        let n = self.fly_open(p, blocks, mut cache, x, y, z - 1, true)
+        let u = self.fly_open(p, blocks, mut cache, x, y + 1, z, true)
+        let d = self.fly_open(p, blocks, mut cache, x, y - 1, z, true)
+        let su = self.fly_open(p, blocks, mut cache, x, y + 1, z + 1, s and u)
+        let wu = self.fly_open(p, blocks, mut cache, x - 1, y + 1, z, w and u)
+        let eu = self.fly_open(p, blocks, mut cache, x + 1, y + 1, z, e and u)
+        let nu = self.fly_open(p, blocks, mut cache, x, y + 1, z - 1, n and u)
+        let sd = self.fly_open(p, blocks, mut cache, x, y - 1, z + 1, s and d)
+        let wd = self.fly_open(p, blocks, mut cache, x - 1, y - 1, z, w and d)
+        let ed = self.fly_open(p, blocks, mut cache, x + 1, y - 1, z, e and d)
+        let nd = self.fly_open(p, blocks, mut cache, x, y - 1, z - 1, n and d)
+        let ne = self.fly_open(p, blocks, mut cache, x + 1, y, z - 1, n and e)
+        let se = self.fly_open(p, blocks, mut cache, x + 1, y, z + 1, s and e)
+        let nw = self.fly_open(p, blocks, mut cache, x - 1, y, z - 1, n and w)
+        let sw = self.fly_open(p, blocks, mut cache, x - 1, y, z + 1, s and w)
+        _ = self.fly_open(p, blocks, mut cache, x + 1, y + 1, z - 1, ne and n and e and u and nu and eu)
+        _ = self.fly_open(p, blocks, mut cache, x + 1, y + 1, z + 1, se and s and e and u and su and eu)
+        _ = self.fly_open(p, blocks, mut cache, x - 1, y + 1, z - 1, nw and n and w and u and nu and wu)
+        _ = self.fly_open(p, blocks, mut cache, x - 1, y + 1, z + 1, sw and s and w and u and su and wu)
+        _ = self.fly_open(p, blocks, mut cache, x + 1, y - 1, z - 1, ne and n and e and d and nd and ed)
+        _ = self.fly_open(p, blocks, mut cache, x + 1, y - 1, z + 1, se and s and e and d and sd and ed)
+        _ = self.fly_open(p, blocks, mut cache, x - 1, y - 1, z - 1, nw and n and w and d and nd and wd)
+        _ = self.fly_open(p, blocks, mut cache, x - 1, y - 1, z + 1, sw and s and w and d and sd and wd)
     }
 
-    // The node at `x`, `y`, `z` as `findAcceptedNode` accepts it, pushed to `out` where `allowed`
+    // The node at `x`, `y`, `z` as `findAcceptedNode` accepts it, pushed to `around` where `allowed`
     // and it's open, `isOpen`; whether it was accepted, so has a malus it may take, `hasMalus`.
     // Accepted, it's looked at whether or not it's allowed, as vanilla finds each first.
-    fn fly_open<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, allowed: bool, out: mut List<usize>) -> bool {
+    fn fly_open<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, allowed: bool) -> bool {
         let t = self.cached_type(p, blocks, mut cache, x, y, z)
         let cost = self.malus(t)
         if cost < 0.0f32 {
             return false
         }
         let i = self.node(x, y, z)
-        self.nodes[i].kind = t
-        if cost > self.nodes[i].cost_malus {
-            self.nodes[i].cost_malus = cost
+        self.scratch.node_kind[i] = t
+        if cost > self.scratch.node_malus[i] {
+            self.scratch.node_malus[i] = cost
         }
         if t == PATH_WALKABLE {
-            self.nodes[i].cost_malus = self.nodes[i].cost_malus + 1.0f32
+            self.scratch.node_malus[i] = self.scratch.node_malus[i] + 1.0f32
         }
-        if allowed and not self.nodes[i].closed {
-            out.push(i)
+        if allowed and self.scratch.node_closed[i] == 0 {
+            self.around[self.around_len] = i
+            self.around_len += 1
         }
         return true
     }
@@ -879,44 +1148,75 @@ impl Search {
     // up, north, south, west and east, each where it's accepted and open; then each side across,
     // north, east, south and west, with the one clockwise of it, where both were accepted, so had
     // a malus it may take, the corner between, where that's accepted and open.
-    fn swim_neighbours<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cur: usize) -> List<usize> {
-        var out = List<usize>()
-        let x = self.nodes[cur].x
-        let y = self.nodes[cur].y
-        let z = self.nodes[cur].z
-        _ = self.swim_open(p, blocks, x, y - 1, z, mut out)
-        _ = self.swim_open(p, blocks, x, y + 1, z, mut out)
-        let n = self.swim_open(p, blocks, x, y, z - 1, mut out)
-        let s = self.swim_open(p, blocks, x, y, z + 1, mut out)
-        let w = self.swim_open(p, blocks, x - 1, y, z, mut out)
-        let e = self.swim_open(p, blocks, x + 1, y, z, mut out)
+    fn swim_neighbours<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cur: usize) {
+        let x = self.scratch.node_x[cur]
+        let y = self.scratch.node_y[cur]
+        let z = self.scratch.node_z[cur]
+        _ = self.swim_open(p, blocks, x, y - 1, z)
+        _ = self.swim_open(p, blocks, x, y + 1, z)
+        let n = self.swim_open(p, blocks, x, y, z - 1)
+        let s = self.swim_open(p, blocks, x, y, z + 1)
+        let w = self.swim_open(p, blocks, x - 1, y, z)
+        let e = self.swim_open(p, blocks, x + 1, y, z)
         if n and e {
-            _ = self.swim_open(p, blocks, x + 1, y, z - 1, mut out)
+            _ = self.swim_open(p, blocks, x + 1, y, z - 1)
         }
         if e and s {
-            _ = self.swim_open(p, blocks, x + 1, y, z + 1, mut out)
+            _ = self.swim_open(p, blocks, x + 1, y, z + 1)
         }
         if s and w {
-            _ = self.swim_open(p, blocks, x - 1, y, z + 1, mut out)
+            _ = self.swim_open(p, blocks, x - 1, y, z + 1)
         }
         if w and n {
-            _ = self.swim_open(p, blocks, x - 1, y, z - 1, mut out)
+            _ = self.swim_open(p, blocks, x - 1, y, z - 1)
         }
-        return out
     }
 
     // `SwimNodeEvaluator.findAcceptedNode` of the place at `x`, `y`, `z` (CAL-178): a node where
     // its type for the mob is water, `PathType.WATER`, with a malus it may take, the greater of
-    // that and what it had, 8 more where the place itself has no fluid; pushed to `out` where it's
+    // that and what it had, 8 more where the place itself has no fluid; pushed to `around` where it's
     // open. Whether it was accepted, `hasMalus`.
-    fn swim_open<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, x: i32, y: i32, z: i32, out: mut List<usize>) -> bool {
+    fn swim_open<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, x: i32, y: i32, z: i32) -> bool {
         let key = pack(x, y, z)
+        let gen = self.scratch.gen
+        var cap = self.scratch.type_slots.len()
+        var mask = cap - 1
+        var s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+        var found = false
         var t = PATH_BLOCKED
-        if self.mob_types.contains(key) {
-            t = self.mob_types[key]
-        } else {
+        unsafe {
+            let ptr = self.scratch.type_slots.as_mut_ptr()
+            loop {
+                let cur = ptr.add(s).read()
+                if cur.gen != gen {
+                    break
+                }
+                if cur.key == key {
+                    t = cur.val
+                    found = true
+                    break
+                }
+                s = (s + 1) & mask
+            }
+        }
+        if not found {
             t = self.swim_type(p, blocks, x, y, z)
-            self.mob_types.insert(key, t)
+            if (self.scratch.type_len + 1) * 2 >= cap {
+                self.grow_types()
+                cap = self.scratch.type_slots.len()
+                mask = cap - 1
+                s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+                unsafe {
+                    let ptr = self.scratch.type_slots.as_mut_ptr()
+                    while ptr.add(s).read().gen == gen {
+                        s = (s + 1) & mask
+                    }
+                }
+            }
+            unsafe {
+                self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, val: t })
+            }
+            self.scratch.type_len += 1
         }
         // A dolphin's breaches too, `allowBreaching` (CAL-201).
         if t != PATH_WATER and not (self.mob.breaching and t == PATH_BREACH) {
@@ -927,15 +1227,16 @@ impl Search {
             return false
         }
         let i = self.node(x, y, z)
-        self.nodes[i].kind = t
-        if cost > self.nodes[i].cost_malus {
-            self.nodes[i].cost_malus = cost
+        self.scratch.node_kind[i] = t
+        if cost > self.scratch.node_malus[i] {
+            self.scratch.node_malus[i] = cost
         }
         if self.f.fluid(state_at(blocks, x, y, z)) == EMPTY_FLUID {
-            self.nodes[i].cost_malus = self.nodes[i].cost_malus + 8.0f32
+            self.scratch.node_malus[i] = self.scratch.node_malus[i] + 8.0f32
         }
-        if not self.nodes[i].closed {
-            out.push(i)
+        if self.scratch.node_closed[i] == 0 {
+            self.around[self.around_len] = i
+            self.around_len += 1
         }
         return true
     }
@@ -966,11 +1267,40 @@ impl Search {
     // `getCachedPathType`: the place's type for the mob, worked out once a search.
     fn cached_type<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
         let key = pack(x, y, z)
-        if self.mob_types.contains(key) {
-            return self.mob_types[key]
+        let gen = self.scratch.gen
+        var cap = self.scratch.type_slots.len()
+        var mask = cap - 1
+        var s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+        unsafe {
+            let ptr = self.scratch.type_slots.as_mut_ptr()
+            loop {
+                let cur = ptr.add(s).read()
+                if cur.gen != gen {
+                    break
+                }
+                if cur.key == key {
+                    return cur.val
+                }
+                s = (s + 1) & mask
+            }
         }
         let t = self.type_of_mob(p, blocks, mut cache, x, y, z)
-        self.mob_types.insert(key, t)
+        if (self.scratch.type_len + 1) * 2 >= cap {
+            self.grow_types()
+            cap = self.scratch.type_slots.len()
+            mask = cap - 1
+            s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+            unsafe {
+                let ptr = self.scratch.type_slots.as_mut_ptr()
+                while ptr.add(s).read().gen == gen {
+                    s = (s + 1) & mask
+                }
+            }
+        }
+        unsafe {
+            self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, val: t })
+        }
+        self.scratch.type_len += 1
         return t
     }
 
@@ -979,12 +1309,27 @@ impl Search {
     // would rather not most, which for a wide mob is only near danger where the place itself
     // costs less, and for another is open where the place is and the others cost nothing.
     fn type_of_mob<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
-        let types = self.within_box(p, blocks, mut cache, x, y, z)
+        if self.plain_walk and self.wide == 1 and self.tall == 2 {
+            let raw0 = p.at(blocks, mut cache, self.min_y, x, y, z)
+            let raw1 = p.at(blocks, mut cache, self.min_y, x, y + 1, z)
+            if raw0 == PATH_WALKABLE and raw1 == PATH_OPEN and self.walkable_open_zero {
+                return PATH_WALKABLE
+            }
+            if raw0 == PATH_OPEN and raw1 == PATH_OPEN {
+                return PATH_OPEN
+            }
+            let t0 = self.remap_box_type(p, blocks, mut cache, raw0)
+            let t1 = self.remap_box_type(p, blocks, mut cache, raw1)
+            return self.resolve_box_types((1u32 << u32(t0)) | (1u32 << u32(t1)), raw0)
+        }
+        let (types, here) = self.within_box(p, blocks, mut cache, x, y, z)
+        return self.resolve_box_types(types, here)
+    }
+
+    fn resolve_box_types(self, types: u32, here: u8) -> u8 {
         if types & (types - 1) == 0 {
-            for t in 0..PATH_TYPE_COUNT {
-                if types == 1u32 << u32.wrap(t) {
-                    return u8.wrap(t)
-                }
+            if types != 0 {
+                return u8.wrap(types.trailing_zeros())
             }
         }
         if types & (1u32 << u32(PATH_FENCE)) != 0 {
@@ -995,20 +1340,19 @@ impl Search {
         }
         var best = PATH_BLOCKED
         var best_malus = self.malus(PATH_BLOCKED)
-        for i in 0..PATH_TYPE_COUNT {
-            let t = u8.wrap(i)
-            if types & (1u32 << u32(t)) != 0 {
-                let m = self.malus(t)
-                if m < 0.0f32 {
-                    return t
-                }
-                if m >= best_malus {
-                    best_malus = m
-                    best = t
-                }
+        var rem = types
+        while rem != 0 {
+            let t = u8.wrap(rem.trailing_zeros())
+            rem = rem & (rem - 1)
+            let m = self.malus(t)
+            if m < 0.0f32 {
+                return t
+            }
+            if m >= best_malus {
+                best_malus = m
+                best = t
             }
         }
-        let here = self.type_at(p, blocks, mut cache, x, y, z)
         if self.wide > 1 {
             if self.malus(here) < best_malus and self.malus(PATH_BIG_MOBS_CLOSE_TO_DANGER) < best_malus {
                 return PATH_BIG_MOBS_CLOSE_TO_DANGER
@@ -1021,33 +1365,46 @@ impl Search {
         return best
     }
 
+    fn remap_box_type<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, raw: u8) -> u8 {
+        var t = raw
+        let passes = self.mob.can_pass_doors
+        if t == PATH_DOOR_WOOD_CLOSED and self.mob.can_open_doors and passes {
+            t = PATH_WALKABLE_DOOR
+        } else if t == PATH_DOOR_OPEN and not passes {
+            t = PATH_BLOCKED
+        } else if t == PATH_RAIL and self.type_at(p, blocks, mut cache, self.mob_bx, self.mob_by, self.mob_bz) != PATH_RAIL and self.type_at(p, blocks, mut cache, self.mob_bx, self.mob_by - 1, self.mob_bz) != PATH_RAIL {
+            t = PATH_UNPASSABLE_RAIL
+        }
+        return t
+    }
+
     // `getPathTypeWithinMobBB`: the types of the blocks the mob's box takes up from the place, a
     // bit each, a closed wooden door walkable where it opens and passes doors, an open one blocked
-    // where it doesn't pass them, and a rail it isn't on or over unpassable.
-    fn within_box<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u32 {
+    // where it doesn't pass them, and a rail it isn't on or over unpassable. Also returns the raw
+    // `type_at(x, y, z)` computed at (0, 0, 0) so `type_of_mob` avoids re-scanning 24 neighbours.
+    fn within_box<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> (u32, u8) {
+        if self.wide == 1 and self.tall == 2 {
+            let raw0 = self.type_at(p, blocks, mut cache, x, y, z)
+            let t0 = self.remap_box_type(p, blocks, mut cache, raw0)
+            let raw1 = self.type_at(p, blocks, mut cache, x, y + 1, z)
+            let t1 = self.remap_box_type(p, blocks, mut cache, raw1)
+            return ((1u32 << u32(t0)) | (1u32 << u32(t1)), raw0)
+        }
         var types = 0u32
-        let mx = floor_of(self.mob.x)
-        let my = floor_of(self.mob.y)
-        let mz = floor_of(self.mob.z)
+        var raw_here = PATH_BLOCKED
         for dx in 0..self.wide {
             for dy in 0..self.tall {
                 for dz in 0..self.wide {
-                    var t = self.type_at(p, blocks, mut cache, x + dx, y + dy, z + dz)
-                    let passes = self.mob.can_pass_doors
-                    if t == PATH_DOOR_WOOD_CLOSED and self.mob.can_open_doors and passes {
-                        t = PATH_WALKABLE_DOOR
+                    let raw = self.type_at(p, blocks, mut cache, x + dx, y + dy, z + dz)
+                    if dx == 0 and dy == 0 and dz == 0 {
+                        raw_here = raw
                     }
-                    if t == PATH_DOOR_OPEN and not passes {
-                        t = PATH_BLOCKED
-                    }
-                    if t == PATH_RAIL and self.type_at(p, blocks, mut cache, mx, my, mz) != PATH_RAIL and self.type_at(p, blocks, mut cache, mx, my - 1, mz) != PATH_RAIL {
-                        t = PATH_UNPASSABLE_RAIL
-                    }
+                    let t = self.remap_box_type(p, blocks, mut cache, raw)
                     types = types | (1u32 << u32(t))
                 }
             }
         }
-        return types
+        return (types, raw_here)
     }
 
     // `getPathType`: the block's static type, `getPathTypeStatic`; but for an amphibious mob,
@@ -1060,7 +1417,7 @@ impl Search {
             // and no nearer it than the mob's block, `mobPosition`.
             let (hx, hy, hz) = home
             let there = dist_sqr(hx, hy, hz, x, y, z)
-            if there > 1024.0 and there >= dist_sqr(hx, hy, hz, floor_of(self.mob.x), floor_of(self.mob.y), floor_of(self.mob.z)) {
+            if there > 1024.0 and there >= dist_sqr(hx, hy, hz, self.mob_bx, self.mob_by, self.mob_bz) {
                 return PATH_BLOCKED
             }
         }
@@ -1084,22 +1441,57 @@ impl Search {
     }
 
     // `getFloorLevel`: half up a block of a fluid the mob floats in, where it floats or is
-    // amphibious, else the top of the block below.
-    fn floor_level<B: CollisionBlocks>(self, m: MovementStates, blocks: B, x: i32, y: i32, z: i32) -> f64 {
-        if (self.mob.can_float or self.mob.amphibious) and self.floats(state_at(blocks, x, y, z)) {
-            return f64(y) + 0.5
+    // amphibious, else the top of the block below. Cached per search in `scratch.floor_slots`.
+    fn floor_level<B: CollisionBlocks>(mut self, m: MovementStates, blocks: B, x: i32, y: i32, z: i32) -> f64 {
+        let key = pack(x, y, z)
+        let gen = self.scratch.gen
+        var cap = self.scratch.floor_slots.len()
+        var mask = cap - 1
+        var s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+        unsafe {
+            let ptr = self.scratch.floor_slots.as_mut_ptr()
+            loop {
+                let cur = ptr.add(s).read()
+                if cur.gen != gen {
+                    break
+                }
+                if cur.key == key {
+                    return cur.val
+                }
+                s = (s + 1) & mask
+            }
         }
-        return floor_at(self.f, m, blocks, x, y, z)
+        let val = if (self.mob.can_float or self.mob.amphibious) and self.floats(state_at(blocks, x, y, z)) {
+            f64(y) + 0.5
+        } else {
+            floor_at(self.f, m, blocks, x, y, z)
+        }
+        if (self.scratch.floor_len + 1) * 2 >= cap {
+            self.grow_floors()
+            cap = self.scratch.floor_slots.len()
+            mask = cap - 1
+            s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+            unsafe {
+                let ptr = self.scratch.floor_slots.as_mut_ptr()
+                while ptr.add(s).read().gen == gen {
+                    s = (s + 1) & mask
+                }
+            }
+        }
+        unsafe {
+            self.scratch.floor_slots.as_mut_ptr().add(s).write(FloorSlot { key: key, val: val, gen: gen })
+        }
+        self.scratch.floor_len += 1
+        return val
     }
 
     // `getNeighbors`: the nodes each side accepts, then each diagonal's between two sides that
     // let it, stepping up as far as the mob steps where the block above it doesn't stop it and
     // it isn't on honey.
-    fn neighbours<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, cur: usize) -> List<usize> {
-        var out = List<usize>()
-        let cx = self.nodes[cur].x
-        let cy = self.nodes[cur].y
-        let cz = self.nodes[cur].z
+    fn neighbours<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, cur: usize) {
+        let cx = self.scratch.node_x[cur]
+        let cy = self.scratch.node_y[cur]
+        let cz = self.scratch.node_z[cur]
         var jump = 0
         let above = self.cached_type(p, blocks, mut cache, cx, cy + 1, cz)
         let here = self.cached_type(p, blocks, mut cache, cx, cy, cz)
@@ -1108,22 +1500,27 @@ impl Search {
             jump = floor_of(f64(up))
         }
         let height = self.floor_level(m, blocks, cx, cy, cz)
+        let cur_malus_neg = self.scratch.node_malus[cur] < 0.0f32
         for d in 0..4 {
             let n = self.accepted(p, m, blocks, mut cache, cx + step_x(d), cy, cz + step_z(d), jump, height, d, here)
-            self.sides[usize.wrap(d)] = n
             if let i = n {
-                if not self.nodes[i].closed and (self.nodes[i].cost_malus >= 0.0f32 or self.nodes[cur].cost_malus < 0.0f32) {
-                    out.push(i)
+                self.sides[usize.wrap(d)] = i32.wrap(i)
+                if self.scratch.node_closed[i] == 0 and (self.scratch.node_malus[i] >= 0.0f32 or cur_malus_neg) {
+                    self.around[self.around_len] = i
+                    self.around_len += 1
                 }
+            } else {
+                self.sides[usize.wrap(d)] = -1
             }
         }
         for d in 0..4 {
-            let second = (d + 1) % 4
+            let second = (d + 1) & 3
             if self.diagonal_between(cur, self.sides[usize.wrap(d)], self.sides[usize.wrap(second)]) {
                 let n = self.accepted(p, m, blocks, mut cache, cx + step_x(d) + step_x(second), cy, cz + step_z(d) + step_z(second), jump, height, d, here)
                 if let i = n {
-                    if not self.nodes[i].closed and self.nodes[i].kind != PATH_WALKABLE_DOOR and self.nodes[i].cost_malus >= 0.0f32 {
-                        out.push(i)
+                    if self.scratch.node_closed[i] == 0 and self.scratch.node_kind[i] != PATH_WALKABLE_DOOR and self.scratch.node_malus[i] >= 0.0f32 {
+                        self.around[self.around_len] = i
+                        self.around_len += 1
                     }
                 }
             }
@@ -1136,55 +1533,64 @@ impl Search {
             let down = self.accepted(p, m, blocks, mut cache, cx, cy - 1, cz, jump, height, DOWN_STEP, here)
             if self.vertical(cur, up) {
                 if let i = up {
-                    out.push(i)
+                    self.around[self.around_len] = i
+                    self.around_len += 1
                 }
             }
             if self.vertical(cur, down) and here != PATH_DROP_DOWN {
                 if let i = down {
-                    out.push(i)
+                    self.around[self.around_len] = i
+                    self.around_len += 1
                 }
             }
             if self.mob.frog {
                 // Preferring shallow water, each in water more than 10 under the sea level a step
                 // dearer, each time it's found (CAL-207).
-                for i in out {
-                    if self.nodes[i].kind == PATH_WATER and self.nodes[i].y < self.mob.sea_level - 10 {
-                        self.nodes[i].cost_malus = self.nodes[i].cost_malus + 1.0f32
+                let shallow_y = self.mob.sea_level - 10
+                for k in 0..self.around_len {
+                    let i = self.around[k]
+                    if self.scratch.node_kind[i] == PATH_WATER and self.scratch.node_y[i] < shallow_y {
+                        self.scratch.node_malus[i] = self.scratch.node_malus[i] + 1.0f32
                     }
                 }
             }
         }
-        return out
     }
 
     // `isVerticalNeighborValid`: a node not closed, that costs nothing more or comes from one that
     // can't be gone to, `isNeighborValid`, and is water.
     fn vertical(self, cur: usize, n: usize?) -> bool {
         let i = n else return false
-        let node = self.nodes[i]
-        return not node.closed and (node.cost_malus >= 0.0f32 or self.nodes[cur].cost_malus < 0.0f32) and node.kind == PATH_WATER
+        return self.scratch.node_closed[i] == 0 and (self.scratch.node_malus[i] >= 0.0f32 or self.scratch.node_malus[cur] < 0.0f32) and self.scratch.node_kind[i] == PATH_WATER
     }
 
     // `isDiagonalValid` of the sides' nodes: both there and no higher, neither a door the mob
     // walks through, neither costly for a wide mob, and each lower or free, or between fence
     // posts a thin mob passes.
-    fn diagonal_between(self, cur: usize, ew: usize?, ns: usize?) -> bool {
-        let e = ew else return false
-        let n = ns else return false
-        let c = self.nodes[cur]
-        let a = self.nodes[e]
-        let b = self.nodes[n]
-        if b.y > c.y or a.y > c.y {
+    fn diagonal_between(self, cur: usize, ew: i32, ns: i32) -> bool {
+        if ew < 0 or ns < 0 {
             return false
         }
-        if a.kind == PATH_WALKABLE_DOOR or b.kind == PATH_WALKABLE_DOOR {
+        let e = usize.wrap(ew)
+        let n = usize.wrap(ns)
+        let cy = self.scratch.node_y[cur]
+        let ay = self.scratch.node_y[e]
+        let by = self.scratch.node_y[n]
+        if by > cy or ay > cy {
             return false
         }
-        if self.mob.width > 1.0f32 and (a.cost_malus > 0.0f32 or b.cost_malus > 0.0f32) {
+        let ak = self.scratch.node_kind[e]
+        let bk = self.scratch.node_kind[n]
+        if ak == PATH_WALKABLE_DOOR or bk == PATH_WALKABLE_DOOR {
             return false
         }
-        let posts = b.kind == PATH_FENCE and a.kind == PATH_FENCE and f64(self.mob.width) < 0.5
-        return (b.y < c.y or b.cost_malus >= 0.0f32 or posts) and (a.y < c.y or a.cost_malus >= 0.0f32 or posts)
+        let am = self.scratch.node_malus[e]
+        let bm = self.scratch.node_malus[n]
+        if self.mob.width > 1.0f32 and (am > 0.0f32 or bm > 0.0f32) {
+            return false
+        }
+        let posts = bk == PATH_FENCE and ak == PATH_FENCE and f64(self.mob.width) < 0.5
+        return (by < cy or bm >= 0.0f32 or posts) and (ay < cy or am >= 0.0f32 or posts)
     }
 
     // `findAcceptedNode`: the node the mob may stand at for the place, none where its floor is
@@ -1194,8 +1600,7 @@ impl Search {
     fn accepted<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, jump: i32, height: f64, d: i32, current: u8) -> usize? {
         var best: usize? = none
         let target_y = self.floor_level(m, blocks, x, y, z)
-        let jump_height = if f64(self.mob.step) > 1.125 { f64(self.mob.step) } else { 1.125 }
-        if target_y - height > jump_height {
+        if target_y - height > self.jump_height {
             return none
         }
         let t = self.cached_type(p, blocks, mut cache, x, y, z)
@@ -1205,7 +1610,7 @@ impl Search {
         }
         if partial(current) {
             if let b = best {
-                if self.nodes[b].cost_malus >= 0.0f32 and not self.reaches(m, blocks, b) {
+                if self.scratch.node_malus[b] >= 0.0f32 and not self.reaches(m, blocks, b) {
                     best = none
                 }
             }
@@ -1213,7 +1618,7 @@ impl Search {
         if t == PATH_WALKABLE or (self.mob.amphibious and t == PATH_WATER) {
             return best
         }
-        let stopped = if let b = best { self.nodes[b].cost_malus < 0.0f32 } else { true }
+        let stopped = if let b = best { self.scratch.node_malus[b] < 0.0f32 } else { true }
         if stopped and jump > 0 and (t != PATH_FENCE or self.mob.can_walk_over_fences) and t != PATH_UNPASSABLE_RAIL and t != PATH_DROP_DOWN and t != PATH_POWDER_SNOW {
             return self.jump_on(p, m, blocks, mut cache, x, y, z, jump, height, d, current)
         }
@@ -1236,7 +1641,7 @@ impl Search {
         if self.mob.width >= 1.0f32 {
             return some(above)
         }
-        let kind = self.nodes[above].kind
+        let kind = self.scratch.node_kind[above]
         if kind != PATH_OPEN and kind != PATH_WALKABLE {
             return some(above)
         }
@@ -1244,9 +1649,9 @@ impl Search {
         let center_z = f64(z - step_z(d)) + 0.5
         let half = f64(self.mob.width) / 2.0
         let low = self.floor_level(m, blocks, floor_of(center_x), y + 1, floor_of(center_z)) + 0.001
-        let ax = self.nodes[above].x
-        let ay = self.nodes[above].y
-        let az = self.nodes[above].z
+        let ax = self.scratch.node_x[above]
+        let ay = self.scratch.node_y[above]
+        let az = self.scratch.node_z[above]
         let high = f64(self.mob.height) + self.floor_level(m, blocks, ax, ay, az) - 0.002
         let grow = box_of(center_x - half, low, center_z - half, center_x + half, high, center_z + half)
         if self.collides(m, blocks, grow) {
@@ -1295,9 +1700,9 @@ impl Search {
     // `getNodeAndUpdateCostToMax`.
     fn raise_cost(mut self, x: i32, y: i32, z: i32, t: u8, cost: f32) -> usize {
         let n = self.node(x, y, z)
-        self.nodes[n].kind = t
-        if cost > self.nodes[n].cost_malus {
-            self.nodes[n].cost_malus = cost
+        self.scratch.node_kind[n] = t
+        if cost > self.scratch.node_malus[n] {
+            self.scratch.node_malus[n] = cost
         }
         return n
     }
@@ -1305,17 +1710,17 @@ impl Search {
     // `getBlockedNode`.
     fn blocked_node(mut self, x: i32, y: i32, z: i32) -> usize {
         let n = self.node(x, y, z)
-        self.nodes[n].kind = PATH_BLOCKED
-        self.nodes[n].cost_malus = -1.0f32
+        self.scratch.node_kind[n] = PATH_BLOCKED
+        self.scratch.node_malus[n] = -1.0f32
         return n
     }
 
     // `getClosedNode`: closed, with the type's own malus.
     fn closed_node(mut self, x: i32, y: i32, z: i32, t: u8) -> usize {
         let n = self.node(x, y, z)
-        self.nodes[n].closed = true
-        self.nodes[n].kind = t
-        self.nodes[n].cost_malus = path_maluses()[usize(t)]
+        self.scratch.node_closed[n] = 1u8
+        self.scratch.node_kind[n] = t
+        self.scratch.node_malus[n] = DEFAULT_MALUSES[usize(t)]
         return n
     }
 
@@ -1326,9 +1731,9 @@ impl Search {
         let xs = b.max_x - b.min_x
         let ys = b.max_y - b.min_y
         let zs = b.max_z - b.min_z
-        var dx = (f64(self.nodes[n].x) - self.mob.x) + xs / 2.0
-        var dy = (f64(self.nodes[n].y) - self.mob.y) + ys / 2.0
-        var dz = (f64(self.nodes[n].z) - self.mob.z) + zs / 2.0
+        var dx = (f64(self.scratch.node_x[n]) - self.mob.x) + xs / 2.0
+        var dy = (f64(self.scratch.node_y[n]) - self.mob.y) + ys / 2.0
+        var dz = (f64(self.scratch.node_z[n]) - self.mob.z) + zs / 2.0
         let size = (xs + ys + zs) / 3.0
         let steps = i32.saturate(((dx * dx + dy * dy + dz * dz).sqrt() / size).ceil())
         let scale = f64(1.0f32 / float_of(steps))

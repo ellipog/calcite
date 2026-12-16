@@ -15,6 +15,7 @@ module world.goals
 import math.mth.{floor, table_atan2}
 import std.java.math.{cos, sin}
 import random.legacy.{LegacyRandom}
+import world.chunk.{AIR_STATE}
 import world.collision.{Aabb, CollisionBlocks, EntityCollision, entity_can_stand_on}
 import world.experience_orb.{Follower}
 import world.movement.{MovementStates, Mover}
@@ -1564,6 +1565,30 @@ pub struct Wrapped {
     pub goal: Goal?
 }
 
+// Conservative bitmask of goal kinds present in a `GoalSelector`, avoiding linear scans in hot
+// per-tick queries (`panicking`, `breeding`, `ranged_target`, `tempting`, `defended`,
+// `melee_path_due`, `has_plugin_goals`, `plugin_held`).
+const KIND_PANIC: u32 = 1
+const KIND_BREED: u32 = 2
+const KIND_RANGED: u32 = 4
+const KIND_TEMPT: u32 = 8
+const KIND_DEFEND: u32 = 16
+const KIND_MELEE: u32 = 32
+const KIND_PLUGIN: u32 = 64
+
+fn goal_kind_bit(g: Goal) -> u32 {
+    return match g {
+        Goal.Panic(_) => KIND_PANIC,
+        Goal.Breed(_) => KIND_BREED,
+        Goal.Ranged(_) => KIND_RANGED,
+        Goal.Tempt(_) => KIND_TEMPT,
+        Goal.Defend(_) => KIND_DEFEND,
+        Goal.Melee(_) => KIND_MELEE,
+        Goal.Plugin(_) => KIND_PLUGIN,
+        _ => 0u32,
+    }
+}
+
 /// A mob's `GoalSelector`: its goals in the order they were added, which goal holds each control,
 /// by the goal's place, and the controls turned off, `disabledFlags`; and what plugins change of
 /// its type's goals, none for nothing (CAL-1853).
@@ -1574,6 +1599,7 @@ pub struct GoalSelector {
     jump_holder: i32 = -1
     target_holder: i32 = -1
     disabled: u32 = 0
+    maybe_kinds: u32 = 0
     edits: Shared<GoalEdits>? = none
     // Whether `removeAllGoals` took all its goals out and its type hasn't added them again since,
     // so plugins' edits coming add none of their goals (CAL-1853).
@@ -1759,6 +1785,9 @@ impl GoalSelector {
     /// The entity ID held by a running `RangedAttackGoal`, which stays alive across `canContinueToUse`
     /// even after `Mob.getTarget()` clears or the target leaves `follow_range` (`RangedAttackGoal.java:60-62`).
     pub fn ranged_target(self) -> i32? {
+        if self.maybe_kinds & KIND_RANGED == 0 {
+            return none
+        }
         for e in self.entries {
             if e.running {
                 if let g = e.goal {
@@ -1775,6 +1804,9 @@ impl GoalSelector {
 
     /// Whether a `BreedGoal` of its runs, which reads the mobs near it (CAL-158).
     pub fn breeding(self) -> bool {
+        if self.maybe_kinds & KIND_BREED == 0 {
+            return false
+        }
         for e in self.entries {
             if e.running {
                 if let g = e.goal {
@@ -1790,6 +1822,9 @@ impl GoalSelector {
     /// Whether its `TemptGoal` runs, `isRunning`, a cat's, which begs for food then (CAL-201), and a
     /// strider's, `isBeingTempted` (CAL-392).
     pub fn tempting(self) -> bool {
+        if self.maybe_kinds & KIND_TEMPT == 0 {
+            return false
+        }
         for e in self.entries {
             if let g = e.goal {
                 if let Goal.Tempt(t) = g {
@@ -1803,6 +1838,9 @@ impl GoalSelector {
     /// Whether a `PanicGoal` of its runs, `PathfinderMob.isPanicking`, which its partners' breeding
     /// reads (D416).
     pub fn panicking(self) -> bool {
+        if self.maybe_kinds & KIND_PANIC == 0 {
+            return false
+        }
         for e in self.entries {
             if e.running {
                 if let g = e.goal {
@@ -1818,6 +1856,9 @@ impl GoalSelector {
     /// The player a `DefendVillageTargetGoal` of its found, `potentialTarget`, whom it holds
     /// wherever they've gone (CAL-780).
     pub fn defended(self) -> i32? {
+        if self.maybe_kinds & KIND_DEFEND == 0 {
+            return none
+        }
         for e in self.entries {
             if let g = e.goal {
                 if let Goal.Defend(found) = g {
@@ -1895,6 +1936,7 @@ impl GoalSelector {
     /// `addGoal`, its flags and whether it ticks every tick, `requiresUpdateEveryTick`, as its
     /// kind sets them.
     pub fn add(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
+        self.maybe_kinds |= goal_kind_bit(goal)
         // What plugins change of its type's goals, for a type they change only (CAL-1853).
         if self.edits != none {
             self.add_edited(priority, flags, every_tick, goal)
@@ -1938,6 +1980,7 @@ impl GoalSelector {
             added = e.value.added.copy()
         }
         for a in added {
+            self.maybe_kinds |= KIND_PLUGIN
             self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Goal.Plugin(a.goal)) })
         }
         return not added.is_empty()
@@ -1945,6 +1988,9 @@ impl GoalSelector {
 
     /// Whether a plugin's goal is among its goals.
     pub fn has_plugin_goals(self) -> bool {
+        if self.maybe_kinds & KIND_PLUGIN == 0 {
+            return false
+        }
         for e in self.entries {
             if let Goal.Plugin(_) = e.goal {
                 return true
@@ -2028,6 +2074,7 @@ impl GoalSelector {
         }
         self.edits = edits
         for a in fresh {
+            self.maybe_kinds |= KIND_PLUGIN
             self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Goal.Plugin(a.goal)) })
         }
         return held
@@ -2150,6 +2197,9 @@ impl GoalSelector {
     /// looked, `canUse`'s. A running goal also finds one again on a 1 in 20 draw, which isn't
     /// guessed at, as most of them don't come (CAL-2060).
     pub fn melee_path_due(self, time: i64, full: bool, x: f64, y: f64, z: f64) -> bool {
+        if self.maybe_kinds & KIND_MELEE == 0 {
+            return false
+        }
         for e in self.entries {
             // A goal whose controls are off can't start and stops before it ticks, as one a
             // plugin removed stays in its place with every control off.
@@ -2231,10 +2281,43 @@ impl GoalSelector {
     /// or by a goal of a greater priority number that may be interrupted, running or not,
     /// `canBeReplacedBy`.
     pub fn replaceable(self, i: usize) -> bool {
-        for k in 0..4 {
-            if self.entries[i].flags & (1u32 << u32.wrap(k)) != 0 {
-                let h = self.holder(k)
-                if h >= 0 and not (self.entries[usize.wrap(h)].interruptable and self.entries[i].priority < self.entries[usize.wrap(h)].priority) {
+        let flags = self.entries[i].flags
+        if flags & 15u32 == 0 {
+            return true
+        }
+        let prio = self.entries[i].priority
+        if flags & FLAG_MOVE != 0 {
+            let h = self.move_holder
+            if h >= 0 {
+                let hi = usize.wrap(h)
+                if not (self.entries[hi].interruptable and prio < self.entries[hi].priority) {
+                    return false
+                }
+            }
+        }
+        if flags & FLAG_LOOK != 0 {
+            let h = self.look_holder
+            if h >= 0 {
+                let hi = usize.wrap(h)
+                if not (self.entries[hi].interruptable and prio < self.entries[hi].priority) {
+                    return false
+                }
+            }
+        }
+        if flags & FLAG_JUMP != 0 {
+            let h = self.jump_holder
+            if h >= 0 {
+                let hi = usize.wrap(h)
+                if not (self.entries[hi].interruptable and prio < self.entries[hi].priority) {
+                    return false
+                }
+            }
+        }
+        if flags & FLAG_TARGET != 0 {
+            let h = self.target_holder
+            if h >= 0 {
+                let hi = usize.wrap(h)
+                if not (self.entries[hi].interruptable and prio < self.entries[hi].priority) {
                     return false
                 }
             }
@@ -2244,19 +2327,17 @@ impl GoalSelector {
 
     /// `lockedFlags.entrySet().removeIf`: the holds of goals not running let go.
     pub fn unlock_stopped(mut self) {
-        for k in 0..4 {
-            let h = self.holder(k)
-            if h >= 0 and not self.entries[usize.wrap(h)].running {
-                if k == 0 {
-                    self.move_holder = -1
-                } else if k == 1 {
-                    self.look_holder = -1
-                } else if k == 2 {
-                    self.jump_holder = -1
-                } else {
-                    self.target_holder = -1
-                }
-            }
+        if self.move_holder >= 0 and not self.entries[usize.wrap(self.move_holder)].running {
+            self.move_holder = -1
+        }
+        if self.look_holder >= 0 and not self.entries[usize.wrap(self.look_holder)].running {
+            self.look_holder = -1
+        }
+        if self.jump_holder >= 0 and not self.entries[usize.wrap(self.jump_holder)].running {
+            self.jump_holder = -1
+        }
+        if self.target_holder >= 0 and not self.entries[usize.wrap(self.target_holder)].running {
+            self.target_holder = -1
         }
     }
 
@@ -2315,6 +2396,7 @@ impl GoalSelector {
         // None left that a plugin took out, and none that plugins add till its type adds its
         // goals again (CAL-1853).
         self.disabled = self.disabled & ~FLAG_REMOVED
+        self.maybe_kinds = 0
         self.emptied = true
     }
 
@@ -2327,6 +2409,9 @@ impl GoalSelector {
     /// The controls its plugins' goals hold as they run, which a mob whose goals are all taken
     /// out where it can't call a plugin lets go of without it (CAL-1853).
     pub fn plugin_held(self) -> u32 {
+        if self.maybe_kinds & KIND_PLUGIN == 0 {
+            return 0
+        }
         var held: u32 = 0
         for e in self.entries {
             if not e.running {
@@ -2370,6 +2455,7 @@ impl GoalSelector {
     }
 
     pub fn put(mut self, i: usize, g: own Goal) {
+        self.maybe_kinds |= goal_kind_bit(g)
         self.entries[i].goal = some(g)
     }
 
@@ -2434,7 +2520,7 @@ pub fn sees<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, mover: M
     let dx = fx - tx
     let dy = fy - ty
     let dz = fz - tz
-    if (dx * dx + dy * dy + dz * dz).sqrt() > 128.0 {
+    if dx * dx + dy * dy + dz * dz > 16384.0 {
         return false
     }
     return not clips(m, f, blocks, mover, fx, fy, fz, tx, ty, tz)
@@ -2443,19 +2529,25 @@ pub fn sees<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, mover: M
 // `BlockGetter.traverseBlocks` with `clip`'s step: each block the line from fx, fy, fz to tx,
 // ty, tz goes through, nudged 1.0E-7 inward at both ends, until one's shape clips it.
 fn clips<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, mover: Mover, fx: f64, fy: f64, fz: f64, tx: f64, ty: f64, tz: f64) -> bool {
-    if fx == tx and fy == ty and fz == tz {
+    let rdx = tx - fx
+    let rdy = ty - fy
+    let rdz = tz - fz
+    if rdx * rdx + rdy * rdy + rdz * rdz < 1.0e-7 {
         return false
     }
+    let px0 = fx + rdx * 0.001
+    let py0 = fy + rdy * 0.001
+    let pz0 = fz + rdz * 0.001
     let to_x = tx + -1.0e-7 * (fx - tx)
     let to_y = ty + -1.0e-7 * (fy - ty)
     let to_z = tz + -1.0e-7 * (fz - tz)
-    let from_x = fx + -1.0e-7 * (tx - fx)
-    let from_y = fy + -1.0e-7 * (ty - fy)
-    let from_z = fz + -1.0e-7 * (tz - fz)
+    let from_x = fx + -1.0e-7 * rdx
+    let from_y = fy + -1.0e-7 * rdy
+    let from_z = fz + -1.0e-7 * rdz
     var bx = floor(from_x)
     var by = floor(from_y)
     var bz = floor(from_z)
-    if block_clips(m, f, blocks, mover, bx, by, bz, fx, fy, fz, tx, ty, tz) {
+    if block_clips(m, f, blocks, mover, bx, by, bz, fx, fy, fz, rdx, rdy, rdz, px0, py0, pz0) {
         return true
     }
     let dx = to_x - from_x
@@ -2486,7 +2578,7 @@ fn clips<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, mover: Move
             bz += sz
             t_z += delta_z
         }
-        if block_clips(m, f, blocks, mover, bx, by, bz, fx, fy, fz, tx, ty, tz) {
+        if block_clips(m, f, blocks, mover, bx, by, bz, fx, fy, fz, rdx, rdy, rdz, px0, py0, pz0) {
             return true
         }
     }
@@ -2509,21 +2601,18 @@ fn frac(v: f64) -> f64 {
 // `VoxelShape.clip` of the block at x, y, z's collision shape: none for an empty shape or a line
 // shorter than 1.0E-7 squared; a hit where a thousandth along the line is inside it; else where the
 // line crosses one of its boxes' faces, `AABB.clip`.
-fn block_clips<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, mover: Mover, x: i32, y: i32, z: i32, fx: f64, fy: f64, fz: f64, tx: f64, ty: f64, tz: f64) -> bool {
+fn block_clips<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, mover: Mover, x: i32, y: i32, z: i32, fx: f64, fy: f64, fz: f64, dx: f64, dy: f64, dz: f64, px0: f64, py0: f64, pz0: f64) -> bool {
     let state = blocks.collision_state(x, y, z) else return false
+    if state == AIR_STATE {
+        return false
+    }
     let boxes = m.boxes_at(f, blocks, state, x, y, z, mover)
     if boxes.is_empty() {
         return false
     }
-    let dx = tx - fx
-    let dy = ty - fy
-    let dz = tz - fz
-    if dx * dx + dy * dy + dz * dz < 1.0e-7 {
-        return false
-    }
-    let px = (fx + dx * 0.001) - f64(x)
-    let py = (fy + dy * 0.001) - f64(y)
-    let pz = (fz + dz * 0.001) - f64(z)
+    let px = px0 - f64(x)
+    let py = py0 - f64(y)
+    let pz = pz0 - f64(z)
     for b in boxes {
         if b.min_x <= px and px < b.max_x and b.min_y <= py and py < b.max_y and b.min_z <= pz and pz < b.max_z {
             return true
@@ -2869,6 +2958,7 @@ fn has_malus<B: CollisionBlocks>(p: PathStates, blocks: B, cache: mut PathTypeCa
 /// or with a malus.
 pub fn land_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, h: i32, v: i32) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let restrict = restricted(w, f64(h))
     for _ in 0..10 {
         let d = random_direction(mut random, h, v)
@@ -2884,13 +2974,14 @@ pub fn land_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: Pat
 /// way across, else the place as `land_tries` has it (CAL-159).
 pub fn away_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, min_h: f64, max_h: f64, v: i32, dir: (f64, f64)) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let (dx, dz) = dir
     // `(float) (Math.PI / 2)`, and `Mth.SQRT_OF_TWO`, floats.
     let right = f64(1.5707964f32)
     let root_two = f64(1.4142135f32)
+    let center = (table_atan2(dz, dx) ?? 0.0) - right
     let restrict = restricted(w, max_h)
     for _ in 0..10 {
-        let center = (table_atan2(dz, dx) ?? 0.0) - right
         let turn = center + f64(2.0f32 * random.next_float() - 1.0f32) * right
         let reach = random.next_double().sqrt()
         let dist = (min_h + reach * (max_h - min_h)) * root_two
@@ -2920,14 +3011,15 @@ pub fn towards_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: 
 /// `(float) (Math.PI / 10)` (CAL-201).
 pub fn towards_tries_within<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, h: i32, v: i32, dir: (f64, f64), angle: f64) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let (dx, dz) = dir
     // `(float) (Math.PI / 2)`, and `Mth.SQRT_OF_TWO`, floats.
     let right = f64(1.5707964f32)
     let root_two = f64(1.4142135f32)
+    let center = (table_atan2(dz, dx) ?? 0.0) - right
     let most = f64(h)
     let restrict = restricted(w, most)
     for _ in 0..10 {
-        let center = (table_atan2(dz, dx) ?? 0.0) - right
         let turn = center + f64(2.0f32 * random.next_float() - 1.0f32) * angle
         let dist = random.next_double().sqrt() * most * root_two
         let xt = -dist * sin(turn)
@@ -2972,6 +3064,7 @@ fn land_place<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathSta
 /// neither moved up nor kept from water.
 pub fn default_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, h: i32, v: i32) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let restrict = restricted(w, f64(h))
     for _ in 0..10 {
         let d = random_direction(mut random, h, v)
@@ -2991,9 +3084,11 @@ pub fn default_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: 
 /// across; and the place that far from it, as `default_tries` keeps them.
 pub fn away_any_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, h: i32, v: i32, dir: (f64, f64)) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let restrict = restricted(w, f64(h))
+    let center = (table_atan2(dir.1, dir.0) ?? 0.0) - f64(1.5707964f32)
     for _ in 0..10 {
-        let d = direction_within(mut random, 0.0, f64(h), v, 0, dir, f64(1.5707964f32)) else {
+        let d = direction_within_center(mut random, 0.0, f64(h), v, 0, center, f64(1.5707964f32)) else {
             out.push(none)
             continue
         }
@@ -3018,11 +3113,9 @@ pub struct Grazed {
 }
 
 // `RandomPos.generateRandomDirectionWithinRadians` (CAL-177): a way within `max_rad` either side of
-// the way `dir` across, from `min_h` to `max_h` away and `v` up or down from `fly` up, drawn from
-// `random`; none where that's past `max_h` either way across.
-fn direction_within(random: mut LegacyRandom, min_h: f64, max_h: f64, v: i32, fly: i32, dir: (f64, f64), max_rad: f64) -> (i32, i32, i32)? {
-    let (dx, dz) = dir
-    let center = (table_atan2(dz, dx) ?? 0.0) - f64(1.5707964f32)
+// the precomputed angle `center` across, from `min_h` to `max_h` away and `v` up or down from `fly`
+// up, drawn from `random`; none where that's past `max_h` either way across.
+fn direction_within_center(random: mut LegacyRandom, min_h: f64, max_h: f64, v: i32, fly: i32, center: f64, max_rad: f64) -> (i32, i32, i32)? {
     let turn = center + f64(2.0f32 * random.next_float() - 1.0f32) * max_rad
     let dist = (min_h + random.next_double().sqrt() * (max_h - min_h)) * f64(1.4142135f32)
     let xt = -dist * sin(turn)
@@ -3064,9 +3157,11 @@ fn above_solid<B: CollisionBlocks>(f: Facts, blocks: B, w: Wander, x: i32, y0: i
 /// the place itself one it may stand on, the top of its collision shape full (CAL-201).
 pub fn hover_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, h: i32, v: i32, dir: (f64, f64), max_rad: f64, max_up: i32, min_up: i32, stands: bool) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let restrict = restricted(w, f64(h))
+    let center = (table_atan2(dir.1, dir.0) ?? 0.0) - f64(1.5707964f32)
     for _ in 0..10 {
-        let d = direction_within(mut random, 0.0, f64(h), v, 0, dir, max_rad) else {
+        let d = direction_within_center(mut random, 0.0, f64(h), v, 0, center, max_rad) else {
             out.push(none)
             continue
         }
@@ -3099,9 +3194,11 @@ pub fn hover_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: Pa
 /// `dry`.
 pub fn air_tries<B: CollisionBlocks>(random: mut LegacyRandom, f: Facts, p: PathStates, blocks: B, cache: mut PathTypeCache, maluses: List<f32>, w: Wander, h: i32, v: i32, fly: i32, dir: (f64, f64), max_rad: f64, dry: bool) -> List<(i32, i32, i32)?> {
     var out = List<(i32, i32, i32)?>()
+    out.reserve(10)
     let restrict = restricted(w, f64(h))
+    let center = (table_atan2(dir.1, dir.0) ?? 0.0) - f64(1.5707964f32)
     for _ in 0..10 {
-        let d = direction_within(mut random, 0.0, f64(h), v, fly, dir, max_rad) else {
+        let d = direction_within_center(mut random, 0.0, f64(h), v, fly, center, max_rad) else {
             out.push(none)
             continue
         }
