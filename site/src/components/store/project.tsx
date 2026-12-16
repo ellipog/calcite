@@ -9,6 +9,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project, ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
+import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
 import { loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
 import { count, date, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
@@ -233,7 +234,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 	);
 }
 
-export function ProjectPage({ project, description }: { project: Project; description: ReactNode }) {
+export function ProjectPage({ project, publisher, description }: { project: Project; publisher: Publisher | null; description: ReactNode }) {
 	const { d, intl, href } = useStore();
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
@@ -264,6 +265,9 @@ export function ProjectPage({ project, description }: { project: Project; descri
 				<div>
 					<h1 className={project.name.length > 32 ? 'long-name' : undefined}>{project.name}</h1>
 					<div className="byline">
+						<Link className="link" href={href(creatorPath(listing.publisher))}>
+							{displayName(d, publisher)}
+						</Link>
 						{httpsUrl(directory.source) && <Out href={directory.source}>{d.page.source}</Out>}
 						{httpsUrl(directory.homepage) && <Out href={directory.homepage}>{d.page.homepage}</Out>}
 						{httpsUrl(directory.issues) && <Out href={directory.issues}>{d.page.issues}</Out>}
