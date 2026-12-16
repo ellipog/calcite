@@ -89,6 +89,7 @@ import plugin.virtual_dialog.{Dialog, action_path, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
 import protocol.common.{ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
+import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
@@ -132053,6 +132054,7 @@ impl Network {
             con.carried.captured.push(packet)
             return
         }
+        var reset_holder: String? = none
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
             if not virtual_view {
@@ -132060,9 +132062,12 @@ impl Network {
                 if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
             }
             if not hud and not con.virtual_hud.is_empty() {
-                if pid == ClientboundSetDisplayObjective.id(State.Play) and hud_sidebar(con.virtual_hud) != none {
-                    if second_varint(packet) != 0 and second_varint(packet) != 2 { return }
+                if pid == ClientboundSetDisplayObjective.id(State.Play) {
+                    let slot = second_varint(packet)
+                    let overlay = if slot >= 3 { 1 } else { slot }
+                    if hud_objective(con.virtual_hud, usize.wrap(overlay)) != none { return }
                 }
+                if pid == ClientboundTabList.id(State.Play) and hud_tab_text(con.virtual_hud) != none { return }
                 if pid == ClientboundSetPlayerTeam.id(State.Play) {
                     var r = Reader.new(packet.copy())
                     _ = r.varint()!
@@ -132212,6 +132217,13 @@ impl Network {
         } else {
             hooked
         }
+        if not con.virtual_hud.is_empty() and sent_now == (State.Play, ClientboundResetScore.id(State.Play)) {
+            var r = Reader.new(outgoing.copy())
+            _ = r.varint()!
+            if let ok(reset) = ClientboundResetScore.read(mut r) {
+                if reset.objective == none { reset_holder = some(reset.owner) }
+            }
+        }
         if not unreplayed {
             self.link.sent(con.conn, outgoing)
         }
@@ -132224,6 +132236,15 @@ impl Network {
         // What an interception sent, after the packet (CAL-2072).
         if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
             self.flush_hooks(mut con)
+        }
+        if let who = reset_holder {
+            for (id, view) in con.virtual_hud.copy() {
+                if let HudView.Scores(s) = view {
+                    if let score = s.scores.get(who.copy()) {
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: hud_key(id), value: ScoreValue { value: score } }, State.Play)
+                    }
+                }
+            }
         }
     }
 
@@ -132426,10 +132447,12 @@ impl Network {
     }
 
     fn change_hud(mut self, con: mut Connection, id: u64, view: HudView?) {
-        let before = hud_sidebar(con.virtual_hud)
+        let sidebar = hud_objective(con.virtual_hud, 1)
+        let list = hud_objective(con.virtual_hud, 0)
+        let below = hud_objective(con.virtual_hud, 2)
+        let tab = hud_tab_text(con.virtual_hud)
         let old = con.virtual_hud.remove(id)
         if let v = view { con.virtual_hud.insert(id, v.copy()) }
-        let after = hud_sidebar(con.virtual_hud)
         var old_members = List<String>()
         if let previous = old {
             match previous {
@@ -132463,6 +132486,21 @@ impl Network {
                         self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
                     }
                 },
+                HudView.Scores(s) => {
+                    let name = hud_key(id)
+                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt() }
+                    self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play)
+                    if let HudView.Scores(prior) = old {
+                        for (who, _) in prior.scores {
+                            if not s.scores.contains(who.copy()) {
+                                self.send(mut con, ClientboundResetScore { owner: who.copy(), objective: some(name.copy()) }, State.Play)
+                            }
+                        }
+                    }
+                    for (who, score) in s.scores {
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: name.copy(), value: ScoreValue { value: score } }, State.Play)
+                    }
+                },
                 HudView.Team(t) => {
                     let name = hud_key(id)
                     let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: 0, collision: 0, color: t.color, options: 0 }
@@ -132489,6 +132527,7 @@ impl Network {
                     let actions = (if old == none { ADD_PLAYER | UPDATE_LISTED } else { 0u8 }) | UPDATE_LATENCY | UPDATE_DISPLAY_NAME | UPDATE_LIST_ORDER
                     self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: actions, entries: [entry] } }, State.Play)
                 },
+                HudView.TabText(_) => {},
             }
         } else if let previous = old {
             self.remove_hud_packet(mut con, id, previous)
@@ -132502,16 +132541,44 @@ impl Network {
                 self.send(mut con, ClientboundSetPlayerTeam { name: team, body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
             }
         }
-        if before != after { self.show_hud_sidebar(mut con, before, after) }
+        let after = hud_objective(con.virtual_hud, 1)
+        if sidebar != after { self.show_hud_sidebar(mut con, sidebar, after) }
+        for (slot, before) in [(0usize, list), (2usize, below)] {
+            let next = hud_objective(con.virtual_hud, slot)
+            if next != before {
+                let name = if let winner = next {
+                    hud_key(winner)
+                } else if slot < self.world.scoreboard.display.len() {
+                    self.world.scoreboard.display[slot].copy() ?? String()
+                } else { String() }
+                self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: name }, State.Play, hud: true)
+            }
+        }
+        let tab_after = hud_tab_text(con.virtual_hud)
+        if tab != tab_after or tab_after == some(id) {
+            let shown = if let winner = tab_after {
+                let HudView.TabText(t) = con.virtual_hud.find(winner) else return
+                ClientboundTabList { header: t.header.copy(), footer: t.footer.copy() }
+            } else {
+                ClientboundTabList { header: Component.literal(""), footer: Component.literal("") }
+            }
+            self.send(mut con, shown, State.Play, hud: true)
+        }
     }
 
     fn remove_hud_packet(mut self, con: mut Connection, id: u64, view: HudView) {
         match view {
             HudView.Boss(_) => self.send(mut con, ClientboundBossEvent { bar: hud_uuid(id, false), operation: BossOperation.Remove }, State.Play),
-            HudView.Sidebar(_) => self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play),
+            HudView.Sidebar(_) => self.remove_hud_objective(mut con, id),
+            HudView.Scores(_) => self.remove_hud_objective(mut con, id),
             HudView.Team(_) => self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(id), body: TeamBody { method: 1 } }, State.Play, hud: true),
             HudView.Tab(_) => self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [hud_uuid(id, true)] }, State.Play),
+            HudView.TabText(_) => {},
         }
+    }
+
+    fn remove_hud_objective(mut self, con: mut Connection, id: u64) {
+        self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play)
     }
 
     fn show_hud_sidebar(mut self, con: mut Connection, before: u64?, after: u64?) {
@@ -140458,7 +140525,7 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
-    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play)) { return true }
+    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
@@ -140561,10 +140628,22 @@ fn hud_uuid(id: u64, tab: bool) -> Uuid {
     return Uuid.new(if tab { 0x43616c6369748001 } else { 0x43616c6369748000 }, i64.wrap(id | (1u64 << 63)))
 }
 
-fn hud_sidebar(objects: SortedMap<u64, HudView>) -> u64? {
+fn hud_objective(objects: SortedMap<u64, HudView>, slot: usize) -> u64? {
     var found: u64? = none
     for (id, view) in objects {
-        if let HudView.Sidebar(_) = view { found = some(id) }
+        match view {
+            HudView.Sidebar(_) => if slot == 1 { found = some(id) },
+            HudView.Scores(s) => if slot == s.slot { found = some(id) },
+            _ => {},
+        }
+    }
+    return found
+}
+
+fn hud_tab_text(objects: SortedMap<u64, HudView>) -> u64? {
+    var found: u64? = none
+    for (id, view) in objects {
+        if let HudView.TabText(_) = view { found = some(id) }
     }
     return found
 }
