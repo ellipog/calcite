@@ -424,6 +424,13 @@ fn simple_tag(id: String, count: i32) -> Tag {
 /// (CAL-503), `none_blown`.
 pub struct Blown {
     stacks: List<Collected>
+    first_open: usize = 0
+    has_complex: bool = false
+    loot_state: i8 = 0
+    open0: usize = 0
+    open1: usize = 0
+    has_open0: bool = false
+    has_open1: bool = false
 }
 
 /// None yet.
@@ -432,11 +439,11 @@ pub fn none_blown() -> Blown {
 }
 
 pub fn collect_into<L: DropLevel>(level: L, b: mut Blown, stack: own Tag?, p: BlockPos) {
-    collect(level, mut b.stacks, stack, p)
+    collect(level, mut b, stack, p)
 }
 
 pub fn collect_simple_into<L: DropLevel>(level: L, b: mut Blown, item_id: String, max_stack: i32, p: BlockPos) {
-    collect_simple(level, mut b.stacks, item_id, max_stack, p)
+    collect_simple(level, mut b, item_id.copy(), max_stack, p)
 }
 
 /// `interactWithBlocks`: the places `places` shuffled by the level's random, then each block
@@ -477,8 +484,7 @@ pub fn blow_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
     if f.is_air(state) {
         return false
     }
-    hit_block_state(f, mut level, e, p, state, mut b.stacks)
-    return f.exp_flags(f.block(state)) & EXP_BEEHIVE != 0
+    return hit_block_state(f, mut level, e, p, state, mut b)
 }
 
 /// What the blocks an explosion broke dropped, `b`, popped, a stack at a time, at the place of
@@ -504,10 +510,24 @@ pub fn pop_blown<L: DropLevel + RandomSource>(level: mut L, b: Blown) {
 // lever or trapdoor triggered first, `explosion_triggers` (CAL-182). A creaking heart's creaking
 // dies of it, `heart_blown` (CAL-412). A beehive blown up by what `frees_bees` lets its bees out
 // in an emergency as its drops are worked out, `BeehiveBlock.getDrops` (CAL-503).
-fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, state: u32, stacks: mut List<Collected>) {
+fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, state: u32, b: mut Blown) -> bool {
     let air = f.ids.air_state
     let block = f.block(state)
     let ef = f.exp_flags(block)
+    if ef == 0 and e.interaction != Interaction.Trigger and not f.has_block_entity(state) {
+        let radius = if e.interaction == Interaction.DestroyWithDecay { some(e.radius) } else { none }
+        match level.roll_simple_explosion_drop(f, block, radius) {
+            SimpleDropOutcome.Empty => {},
+            SimpleDropOutcome.Item(item_id, max_stack) => collect_simple(level, mut b, item_id, max_stack, p),
+            SimpleDropOutcome.Fallback => {
+                for s in explosion_drops(f, mut level, state, p.x, p.y, p.z, none, e.source, radius) {
+                    collect(level, mut b, s.copy(), p)
+                }
+            },
+        }
+        _ = level.set_block_limited(p.x, p.y, p.z, air, 3, UPDATE_LIMIT)
+        return false
+    }
     if e.triggers() and ef & EXP_TRIGGERED != 0 {
         match explosion_triggers(f, mut level, state, p.x, p.y, p.z) {
             ok => {},
@@ -522,7 +542,7 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
         level.heart_blown(p.x, p.y, p.z, f.get_bool(state, "natural") and e.by_player)
     }
     if e.interaction == Interaction.Trigger {
-        return
+        return ef & EXP_BEEHIVE != 0
     }
     let tnt = ef & EXP_TNT != 0
     if not tnt {
@@ -543,7 +563,7 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
             match simple_explosion_drop(f, mut level, state, radius) {
                 SimpleDropOutcome.Empty => handled = true,
                 SimpleDropOutcome.Item(item_id, max_stack) => {
-                    collect_simple(level, mut stacks, item_id, max_stack, p)
+                    collect_simple(level, mut b, item_id, max_stack, p)
                     handled = true
                 },
                 SimpleDropOutcome.Fallback => {},
@@ -551,7 +571,7 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
         }
         if not handled {
             for s in explosion_drops(f, mut level, state, p.x, p.y, p.z, be, e.source, radius) {
-                collect(level, mut stacks, s.copy(), p)
+                collect(level, mut b, s.copy(), p)
             }
         }
     }
@@ -559,59 +579,156 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
     if tnt {
         _ = level.prime_tnt(p.x, p.y, p.z, e.indirect, true)
     }
+    return ef & EXP_BEEHIVE != 0
 }
 
-fn collect_simple<L: DropLevel>(level: L, stacks: mut List<Collected>, item_id: String, max_stack: i32, p: BlockPos) {
-    if level.world_loot() == none {
-        stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id.copy(), simple_max: max_stack })
+fn advance_first_open(b: mut Blown) {
+    while b.first_open < b.stacks.len() and b.stacks[b.first_open].count == 16 {
+        b.first_open += 1
+    }
+}
+
+fn collect_simple<L: DropLevel>(level: L, b: mut Blown, item_id: own String, max_stack: i32, p: BlockPos) {
+    if b.stacks.is_empty() {
+        let cap = if max_stack < 16 { max_stack } else { 16 }
+        if 1 < cap {
+            b.open0 = 0
+            b.has_open0 = true
+        }
+        b.stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id, simple_max: max_stack })
         return
     }
-    for i in 0..stacks.len() {
-        let had = stacks[i].count
-        if had == 16 {
-            continue
-        }
-        if not stacks[i].simple_id.is_empty() {
-            if stacks[i].simple_id == item_id and 1 + had <= max_stack {
-                let most = stacks[i].simple_max
+    if b.loot_state == 0 {
+        b.loot_state = if level.world_loot() != none { 1i8 } else { -1i8 }
+    }
+    if b.loot_state < 0 {
+        b.stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id, simple_max: max_stack })
+        return
+    }
+    if not b.has_complex {
+        if b.has_open0 {
+            let idx = b.open0
+            if b.stacks[idx].simple_id == item_id {
+                let had = b.stacks[idx].count
+                let most = b.stacks[idx].simple_max
                 let cap = if most < 16 { most } else { 16 }
-                if had < cap {
-                    stacks[i].count = had + 1
-                    if stacks[i].stack != none {
-                        stacks[i].stack = some(simple_tag(item_id, had + 1))
+                if 1 + had <= max_stack and had < cap {
+                    let next = had + 1
+                    b.stacks[idx].count = next
+                    if next >= cap {
+                        b.has_open0 = false
+                        if idx == b.first_open and next == 16 {
+                            advance_first_open(mut b)
+                        }
                     }
                     return
                 }
             }
-        } else if stacks[i].stack != none {
-            collect(level, mut stacks, some(simple_tag(item_id, 1)), p)
+        }
+        if b.has_open1 {
+            let idx = b.open1
+            if b.stacks[idx].simple_id == item_id {
+                let had = b.stacks[idx].count
+                let most = b.stacks[idx].simple_max
+                let cap = if most < 16 { most } else { 16 }
+                if 1 + had <= max_stack and had < cap {
+                    let next = had + 1
+                    b.stacks[idx].count = next
+                    if next >= cap {
+                        b.has_open1 = false
+                        if idx == b.first_open and next == 16 {
+                            advance_first_open(mut b)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        advance_first_open(mut b)
+        for i in b.first_open..b.stacks.len() {
+            let had = b.stacks[i].count
+            if had == 16 {
+                continue
+            }
+            if b.stacks[i].simple_id == item_id and 1 + had <= max_stack {
+                let most = b.stacks[i].simple_max
+                let cap = if most < 16 { most } else { 16 }
+                if had < cap {
+                    let next = had + 1
+                    b.stacks[i].count = next
+                    if next < cap {
+                        b.open1 = b.open0
+                        b.has_open1 = b.has_open0
+                        b.open0 = i
+                        b.has_open0 = true
+                    } else if i == b.first_open and next == 16 {
+                        advance_first_open(mut b)
+                    }
+                    return
+                }
+            }
+        }
+        let idx = b.stacks.len()
+        let cap = if max_stack < 16 { max_stack } else { 16 }
+        if 1 < cap {
+            b.open1 = b.open0
+            b.has_open1 = b.has_open0
+            b.open0 = idx
+            b.has_open0 = true
+        }
+        b.stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id, simple_max: max_stack })
+        return
+    }
+    advance_first_open(mut b)
+    for i in b.first_open..b.stacks.len() {
+        let had = b.stacks[i].count
+        if had == 16 {
+            continue
+        }
+        if not b.stacks[i].simple_id.is_empty() {
+            if b.stacks[i].simple_id == item_id and 1 + had <= max_stack {
+                let most = b.stacks[i].simple_max
+                let cap = if most < 16 { most } else { 16 }
+                if had < cap {
+                    b.stacks[i].count = had + 1
+                    if b.stacks[i].stack != none {
+                        b.stacks[i].stack = some(simple_tag(item_id, had + 1))
+                    }
+                    return
+                }
+            }
+        } else if b.stacks[i].stack != none {
+            collect(level, mut b, some(simple_tag(item_id, 1)), p)
             return
         }
     }
-    stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id.copy(), simple_max: max_stack })
+    b.stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id, simple_max: max_stack })
 }
 
 // `addOrAppendStack`: as much of `stack` as each stack collected takes, in their order, `tryMerge`,
 // till there's none left; what's left, collected at `p`.
-fn collect<L: DropLevel>(level: L, stacks: mut List<Collected>, stack: own Tag?, p: BlockPos) {
+fn collect<L: DropLevel>(level: L, b: mut Blown, stack: own Tag?, p: BlockPos) {
+    b.has_complex = true
+    b.has_open0 = false
+    b.has_open1 = false
     var input = stack
     var coming = count_of(input)
     let shared = level.world_loot()
-    for i in 0..stacks.len() {
-        let had = stacks[i].count
+    for i in 0..b.stacks.len() {
+        let had = b.stacks[i].count
         if had == 16 and coming > 0 {
             continue
         }
-        if stacks[i].stack == none and not stacks[i].simple_id.is_empty() {
-            stacks[i].stack = some(simple_tag(stacks[i].simple_id, had))
+        if b.stacks[i].stack == none and not b.stacks[i].simple_id.is_empty() {
+            b.stacks[i].stack = some(simple_tag(b.stacks[i].simple_id, had))
         }
         var delta = 0
         var new_into: Tag? = none
         var new_from: Tag? = none
         if let loot = shared {
             if let from = input {
-                if let into = stacks[i].stack {
-                    if coming + had <= loot.value.items.max_stack_size(from) and same_components(stacks[i].stack, input) {
+                if let into = b.stacks[i].stack {
+                    if coming + had <= loot.value.items.max_stack_size(from) and same_components(b.stacks[i].stack, input) {
                         let most = loot.value.items.max_stack_size(into)
                         let room = (if most < 16 { most } else { 16 }) - had
                         delta = if room < coming { room } else { coming }
@@ -622,9 +739,9 @@ fn collect<L: DropLevel>(level: L, stacks: mut List<Collected>, stack: own Tag?,
             }
         }
         if delta != 0 {
-            stacks[i].stack = new_into
-            stacks[i].count = had + delta
-            stacks[i].simple_id = String()
+            b.stacks[i].stack = new_into
+            b.stacks[i].count = had + delta
+            b.stacks[i].simple_id = String()
             coming -= delta
             input = new_from
         }
@@ -632,7 +749,7 @@ fn collect<L: DropLevel>(level: L, stacks: mut List<Collected>, stack: own Tag?,
             return
         }
     }
-    stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: coming, stack: input })
+    b.stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: coming, stack: input })
 }
 
 /// `createFire`: for each of `places`, in their order, a draw of `nextInt(3)`; where it's 0 and
@@ -664,9 +781,12 @@ pub fn set_fires<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mu
 /// `clip` with `ClipContext.Block.COLLIDER` and `Fluid.NONE`; 0 for a box with a side less than
 /// nothing.
 pub fn seen_percent<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, center: (f64, f64, f64), bb: Aabb) -> f32 {
-    let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0)
-    let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0)
-    let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0)
+    let dx = bb.max_x - bb.min_x
+    let dy = bb.max_y - bb.min_y
+    let dz = bb.max_z - bb.min_z
+    let xs = 1.0 / (dx * 2.0 + 1.0)
+    let ys = 1.0 / (dy * 2.0 + 1.0)
+    let zs = 1.0 / (dz * 2.0 + 1.0)
     let x_offset = (1.0 - (1.0 / xs).floor() * xs) / 2.0
     let z_offset = (1.0 - (1.0 / zs).floor() * zs) / 2.0
     if xs < 0.0 or ys < 0.0 or zs < 0.0 {
@@ -676,14 +796,14 @@ pub fn seen_percent<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, 
     var count = 0
     var xx = 0.0
     while xx <= 1.0 {
+        let x = bb.min_x + xx * dx + x_offset
         var yy = 0.0
         while yy <= 1.0 {
+            let y = bb.min_y + yy * dy
             var zz = 0.0
             while zz <= 1.0 {
-                let x = bb.min_x + xx * (bb.max_x - bb.min_x)
-                let y = bb.min_y + yy * (bb.max_y - bb.min_y)
-                let z = bb.min_z + zz * (bb.max_z - bb.min_z)
-                if clip_collider_misses(f, m, blocks, mover, (x + x_offset, y, z + z_offset), center) {
+                let z = bb.min_z + zz * dz + z_offset
+                if clip_collider_misses(f, m, blocks, mover, (x, y, z), center) {
                     hits += 1
                 }
                 count += 1

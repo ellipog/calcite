@@ -1495,6 +1495,42 @@ impl Decorating {
         if n_step == 0 {
             return
         }
+        let ox = r.cx << 4
+        let oz = r.cz << 4
+        let oy = r.min_y
+        if n_step <= 512usize {
+            var bits: [u64; 8] = [0u64; 8]
+            var any = false
+            for b in self.present_biomes {
+                let bu = usize.wrap(b)
+                if s < d_sh.value.step_gis[bu].len() {
+                    for gi in d_sh.value.step_gis[bu][s] {
+                        let gu = usize.wrap(gi)
+                        bits[gu >> 6] = bits[gu >> 6] | (1u64 << u64(gu & 63))
+                        any = true
+                    }
+                }
+            }
+            if not any {
+                return
+            }
+            r.generating = none
+            let n_words = (n_step + 63usize) >> 6
+            for w in 0..n_words {
+                var word = bits[w]
+                while word != 0u64 {
+                    let tz = usize.wrap(word.trailing_zeros())
+                    word = word & (word - 1u64)
+                    let gi = (w << 6) | tz
+                    let placed = d_sh.value.steps[s][gi]
+                    r.generating_shared = g.catalog.value.placed[placed].generating_key.copy()
+                    self.random.set_feature_seed(self.seed, i32.wrap(gi), step)
+                    _ = try place_placed(g, mut r, mut self.random, placed, ox, oy, oz, true)
+                }
+            }
+            r.generating_shared = none
+            return
+        }
         var seen: List<bool> = [false; n_step]
         var any = false
         for b in self.present_biomes {
@@ -1509,8 +1545,6 @@ impl Decorating {
         if not any {
             return
         }
-        let ox = r.cx << 4
-        let oz = r.cz << 4
         r.generating = none
         for gi in 0..n_step {
             if not seen[gi] {
@@ -1521,7 +1555,6 @@ impl Decorating {
             // names (CAL-706).
             r.generating_shared = g.catalog.value.placed[placed].generating_key.copy()
             self.random.set_feature_seed(self.seed, i32.wrap(gi), step)
-            let oy = r.min_y
             _ = try place_placed(g, mut r, mut self.random, placed, ox, oy, oz, true)
         }
         r.generating_shared = none
@@ -3041,30 +3074,45 @@ fn place_spring(f: Facts, r: mut Region, fluid: u32, legacy: u32, below: bool, r
     if not f.in_set(try r.state(f, x, y + 1, z), valid) {
         return false
     }
-    if below and not f.in_set(try r.state(f, x, y - 1, z), valid) {
-        return false
+    var st_below = 0u32
+    var below_is_valid = false
+    if below {
+        st_below = try r.state(f, x, y - 1, z)
+        below_is_valid = f.in_set(st_below, valid)
+        if not below_is_valid {
+            return false
+        }
     }
     let here = try r.state(f, x, y, z)
     if not f.is_air(here) and not f.in_set(here, valid) {
         return false
     }
     // West, east, north, south, below.
-    let dxs: List<i32> = [-1, 1, 0, 0, 0]
-    let dys: List<i32> = [0, 0, 0, 0, -1]
-    let dzs: List<i32> = [0, 0, -1, 1, 0]
+    let s0 = try r.state(f, x - 1, y, z)
+    let s1 = try r.state(f, x + 1, y, z)
+    let s2 = try r.state(f, x, y, z - 1)
+    let s3 = try r.state(f, x, y, z + 1)
+    let s4 = if below { st_below } else { try r.state(f, x, y - 1, z) }
     var rock_count = 0
-    for i in 0..5usize {
-        if f.in_set(try r.state(f, x + dxs[i], y + dys[i], z + dzs[i]), valid) {
-            rock_count += 1
-        }
+    if f.in_set(s0, valid) { rock_count += 1 }
+    if f.in_set(s1, valid) { rock_count += 1 }
+    if f.in_set(s2, valid) { rock_count += 1 }
+    if f.in_set(s3, valid) { rock_count += 1 }
+    if below {
+        if below_is_valid { rock_count += 1 }
+    } else if f.in_set(s4, valid) {
+        rock_count += 1
+    }
+    if rock_count != rocks {
+        return false
     }
     var hole_count = 0
-    for i in 0..5usize {
-        if f.is_air(try r.state(f, x + dxs[i], y + dys[i], z + dzs[i])) {
-            hole_count += 1
-        }
-    }
-    if rock_count == rocks and hole_count == holes {
+    if f.is_air(s0) { hole_count += 1 }
+    if f.is_air(s1) { hole_count += 1 }
+    if f.is_air(s2) { hole_count += 1 }
+    if f.is_air(s3) { hole_count += 1 }
+    if f.is_air(s4) { hole_count += 1 }
+    if hole_count == holes {
         _ = r.set_block(f, x, y, z, legacy, 2)
         r.schedule_fluid(fluid, x, y, z)
         return true
@@ -3416,6 +3464,37 @@ pub fn should_snow(g: Gen, r: Region, biome: i32, x: i32, y: i32, z: i32) -> boo
 // and snow laid on top, with the block under made snowy.
 fn place_freeze_top_layer(g: Gen, r: mut Region, x: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = g.env
+    if (x & 15) == 0 and (z & 15) == 0 {
+        if let c = r.chunk_at(x, z) {
+            if not r.chunks[c].upscaled_biomes.is_empty() {
+                _ = try r.get_height(f, MOTION_BLOCKING, x, z)
+                let min_y = r.min_y
+                let max_y = min_y + r.height - 1
+                let mb_u = usize.wrap(MOTION_BLOCKING)
+                for dx in 0..16 {
+                    let px = x + dx
+                    for dz in 0..16 {
+                        let pz = z + dz
+                        let col = usize.wrap(dx + (dz << 4))
+                        let y = r.chunks[c].finals[mb_u][col]
+                        let cy = if y < min_y { min_y } else { y.min(max_y) }
+                        let biome = i32.wrap(r.chunks[c].upscaled_biomes[usize.wrap((cy - min_y) >> 4)].get(dx, cy & 15, dz))
+                        if try should_freeze(g, r, biome, px, y - 1, pz) {
+                            _ = r.set_block(f, px, y - 1, pz, f.default_state(f.ids.ice), 2)
+                        }
+                        if try should_snow(g, r, biome, px, y, pz) {
+                            _ = r.set_block(f, px, y, pz, f.default_state(f.ids.snow), 2)
+                            let below = try r.state(f, px, y - 1, pz)
+                            if f.has(below, "snowy") {
+                                _ = r.set_block(f, px, y - 1, pz, try f.with_bool(below, "snowy", true), 2)
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+        }
+    }
     for dx in 0..16 {
         for dz in 0..16 {
             let px = x + dx

@@ -354,21 +354,34 @@ impl TicketStorage {
     /// told if it lowers the chunk's lowest ticket, the simulation tracker first, and it's
     /// `true`.
     pub fn add<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
+        var has_simulation = false
+        var has_loading = false
+        var old_simulation = NO_TICKET
+        var old_loading = NO_TICKET
         if not self.tickets.contains(chunk) {
-            self.tickets.insert(chunk, List<Ticket>())
-        }
-        let n = self.tickets[chunk].len()
-        for i in 0..n {
-            let t = self.tickets[chunk][i]
-            if t.kind == ticket.kind and t.level == ticket.level {
-                self.tickets[chunk][i].ticks_left = t.kind.timeout()
-                self.dirty = true
-                return false
+            var fresh = List<Ticket>()
+            fresh.push(ticket)
+            self.tickets.insert(chunk, fresh)
+        } else {
+            let n = self.tickets[chunk].len()
+            for i in 0..n {
+                let t = self.tickets[chunk][i]
+                if t.kind == ticket.kind and t.level == ticket.level {
+                    self.tickets[chunk][i].ticks_left = t.kind.timeout()
+                    self.dirty = true
+                    return false
+                }
+                if t.kind.simulates() and (not has_simulation or t.level < old_simulation) {
+                    old_simulation = t.level
+                    has_simulation = true
+                }
+                if t.kind.loads() and (not has_loading or t.level < old_loading) {
+                    old_loading = t.level
+                    has_loading = true
+                }
             }
+            self.tickets[chunk].push(ticket)
         }
-        let old_simulation = lowest(self.tickets[chunk], true)
-        let old_loading = lowest(self.tickets[chunk], false)
-        self.tickets[chunk].push(ticket)
         if ticket.kind.has_timeout() {
             self.timed += 1
         }
@@ -407,21 +420,31 @@ impl TicketStorage {
             return false
         }
         var at: usize? = none
+        var has_simulation = false
+        var has_loading = false
+        var simulation = NO_TICKET
+        var loading = NO_TICKET
         let n = self.tickets[chunk].len()
         for i in 0..n {
             let t = self.tickets[chunk][i]
-            if t.kind == ticket.kind and t.level == ticket.level {
+            if at == none and t.kind == ticket.kind and t.level == ticket.level {
                 at = some(i)
-                break
+                continue
+            }
+            if t.kind.simulates() and (not has_simulation or t.level < simulation) {
+                simulation = t.level
+                has_simulation = true
+            }
+            if t.kind.loads() and (not has_loading or t.level < loading) {
+                loading = t.level
+                has_loading = true
             }
         }
         let i = at else return false
         if self.tickets[chunk].remove(i).kind.has_timeout() {
             self.timed -= 1
         }
-        let simulation = lowest(self.tickets[chunk], true)
-        let loading = lowest(self.tickets[chunk], false)
-        if self.tickets[chunk].is_empty() {
+        if n == 1usize {
             _ = self.tickets.remove(chunk)
         }
         if ticket.kind.simulates() {
@@ -643,6 +666,8 @@ impl TicketStorage {
         }
         for j in order {
             let k = keys[j]
+            var has_loading = false
+            var has_simulation = false
             var loading = NO_TICKET
             var simulation = NO_TICKET
             if emptied[j] {
@@ -651,6 +676,17 @@ impl TicketStorage {
                 }
                 if lost[j] & LOST_NON_PLAYER_TICKING != 0 {
                     _ = self.non_player_ticking.remove(k)
+                }
+            } else if purging and lost[j] == 0 {
+                // Fast path: timed tickets only counted down without expiring; update in place
+                // with zero list allocations or map overwrites.
+                let n = self.tickets[k].len()
+                var ti = 0usize
+                while ti < n {
+                    if runs_down(self.tickets[k][ti], k, holders) {
+                        self.tickets[k][ti].ticks_left -= 1
+                    }
+                    ti += 1
                 }
             } else {
                 var kept = List<Ticket>()
@@ -667,16 +703,24 @@ impl TicketStorage {
                         out = t.kind != TicketType.Unknown
                     }
                     if out {
-                        removed.push(u)
+                        if not purging {
+                            removed.push(u)
+                        }
                     } else {
+                        if u.kind.loads() and (not has_loading or u.level < loading) {
+                            loading = u.level
+                            has_loading = true
+                        }
+                        if u.kind.simulates() and (not has_simulation or u.level < simulation) {
+                            simulation = u.level
+                            has_simulation = true
+                        }
                         kept.push(u)
                     }
                 }
                 if not purging {
                     self.keep_deactivated(k, removed)
                 }
-                loading = lowest(kept, false)
-                simulation = lowest(kept, true)
                 self.tickets[k] = kept
                 if lost[j] & LOST_NON_PLAYER_TICKING != 0 {
                     self.refresh_non_player_ticking(k)

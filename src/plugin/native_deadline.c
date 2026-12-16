@@ -254,11 +254,17 @@ static int hard_expired(const Deadline *d, uint64_t wall) {
 
 enum Expiry { NOT_EXPIRED, HARD_LIMIT, WALL_BACKSTOP, WALL_LIMIT, CPU_LIMIT };
 
-static enum Expiry expired(const Deadline *d, uint64_t wall) {
+static enum Expiry wall_expiry(const Deadline *d, uint64_t wall) {
     if (hard_expired(d, wall)) return HARD_LIMIT;
     uint64_t faulted = faulted_ns(d->service_clock);
     uint64_t wall_credit = faulted > d->nested_faulted ? faulted - d->nested_faulted : 0;
     if (wall >= d->backstop && wall - d->backstop >= wall_credit) return WALL_BACKSTOP;
+    return NOT_EXPIRED;
+}
+
+static enum Expiry expired(const Deadline *d, uint64_t wall) {
+    enum Expiry why = wall_expiry(d, wall);
+    if (why) return why;
     uint64_t elapsed = wall - d->began_wall;
     if (elapsed < d->limit || d->cpu_clock < 0) return NOT_EXPIRED;
     uint64_t clock = d->clock ? __atomic_load_n(d->clock, __ATOMIC_RELAXED) : 0;
@@ -417,6 +423,10 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
 int calcite_deadline_interrupted(uint64_t deadline) {
     Deadline *d = (Deadline *)(uintptr_t)deadline;
     return __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
+}
+
+int calcite_deadline_wall_expired(uint64_t deadline, uint64_t wall) {
+    return wall_expiry((Deadline *)(uintptr_t)deadline, wall) != NOT_EXPIRED;
 }
 
 const uint32_t *calcite_deadline_flag(uint64_t deadline) {
