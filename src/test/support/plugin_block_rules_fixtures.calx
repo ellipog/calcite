@@ -3,11 +3,11 @@
 module test.support.plugin_block_rules_fixtures
 
 /// The IDs `RULES` takes, a plugin each, and so a role each.
-pub const RULES_IDS: [str; 4] = ["rwatch", "rpass", "rvan", "rkeep"]
+pub const RULES_IDS: [str; 7] = ["rwatch", "rpass", "rvan", "rkeep", "power_next", "power_vanilla", "power_replace"]
 
 /// Each server's plugins: a folder, then the IDs of `RULES` in it. The last is built for Wasmtime
 /// too, as `rules-keep-wasm`.
-pub const RULES_FOLDERS: [str; 4] = ["rules-watch rwatch", "rules-pass rpass", "rules-vanilla rvan", "rules-keep rkeep rwatch"]
+pub const RULES_FOLDERS: [str; 6] = ["rules-watch rwatch", "rules-pass rpass", "rules-vanilla rvan", "rules-keep rkeep rwatch", "power-pass power_next power_vanilla", "power-change power_next power_replace"]
 
 // One library for every plugin of `test.plugin_block_rules_calls`, a plugin of each ID in
 // `RULES_IDS`, which says what it does. Where it hands a call on, it passes on what comes back as
@@ -26,7 +26,8 @@ pub const RULES: str = #"
 import calcite.abi
 import calcite.{BLOCK_NEIGHBOR_CALL_SIZE, BLOCK_RULE_ACTION_KEEP, BLOCK_RULE_ACTION_SET, BLOCK_RULE_ACTION_VANILLA, BLOCK_RULE_ANSWER_SIZE, BlockNeighborCall, BlockPos, BlockRuleAnswer}
 import calcite.{LOG_LEVEL_INFO, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_OK}
-import std.bytes.{u32_le}
+import calcite.{BLOCK_POWER_CALL_SIZE, BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER, STATUS_WRONG_PHASE}
+import std.bytes.{i32_le, put_i32_le, u32_le}
 
 fn own_id(ctx: u64) -> String {
     var out = List<u8>()
@@ -42,8 +43,11 @@ fn claim(ctx: u64, provider: u32, target: str, mode: u32, priority: i32) -> i32 
 // Claims `blocks` for `block_rules` with `mode` at `priority`: the first status that isn't OK.
 fn claim_all(ctx: u64, blocks: List<str>, mode: u32, priority: i32) -> i32 {
     for b in blocks {
-        let status = claim(ctx, PROVIDER_BLOCK_RULES, b, mode, priority)
+        var held = 0u64
+        let status = abi.provider_claim(ctx, PROVIDER_BLOCK_RULES, String(b), mode, priority, mut held)
         if status != STATUS_OK { return status }
+        let limited = abi.provider_claim_ops(ctx, held, 1)
+        if limited != STATUS_OK { return limited }
     }
     return STATUS_OK
 }
@@ -51,6 +55,14 @@ fn claim_all(ctx: u64, blocks: List<str>, mode: u32, priority: i32) -> i32 {
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     let id = own_id(ctx)
+    if id.starts_with("power_") {
+        let mode = if id == "power_replace" { PROVIDER_MODE_REPLACE } else { PROVIDER_MODE_WRAP }
+        let priority = if id == "power_next" { 5 } else { 0 }
+        var held = 0u64
+        let status = abi.provider_claim(ctx, PROVIDER_BLOCK_RULES, String("minecraft:lever"), mode, priority, mut held)
+        if status != STATUS_OK { return status }
+        return abi.provider_claim_ops(ctx, held, 1u32 << PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER)
+    }
     if id == "rwatch" {
         let status = claim_all(ctx, ["minecraft:redstone_lamp", "minecraft:stone"], PROVIDER_MODE_WRAP, 5)
         if status != STATUS_OK { return status }
@@ -125,11 +137,35 @@ fn watch(ctx: u64, held: u64, input: List<u8>) -> i32 {
     return answer(ctx, out)
 }
 
+fn power(ctx: u64, held: u64, input: List<u8>, id: String) -> i32 {
+    if input.len() != 4 + BLOCK_POWER_CALL_SIZE or u32_le(input, 0) != PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER { return -160 }
+    let c = BlockPowerCall.read(input, 4)
+    if c.direct > 1 or c.face > 5 { return -161 }
+    let pos = BlockPos { x: c.x, y: c.y, z: c.z }.encode()
+    var live = 0u32
+    if abi.block_get(ctx, c.world, pos.copy(), mut live) != STATUS_OK or live != c.state { return -162 }
+    if abi.block_set(ctx, c.world, pos, live, 3) != STATUS_WRONG_PHASE { return -163 }
+    var out = List<u8>()
+    if id == "power_replace" {
+        put_i32_le(mut out, if c.x == 43 { 16 } else { 7 })
+    } else {
+        let status = if id == "power_vanilla" { abi.provider_call_vanilla(ctx, held, input, mut out) } else { abi.provider_call_next(ctx, held, input, mut out) }
+        if status < 0 { return status }
+    }
+    if out.len() != 4 { return -164 }
+    if c.x == 5 {
+        let logged = abi.log(ctx, LOG_LEVEL_INFO, "power {c.x} {c.y} {c.z} {c.face} {c.direct} {i32_le(out, 0)}")
+        if logged != STATUS_OK { return logged }
+    }
+    return answer(ctx, out)
+}
+
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, _kind: u32, target: u64, len: u32) -> i32 {
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return -2 }
     let id = own_id(ctx)
+    if id.starts_with("power_") { return power(ctx, target, input, id) }
     // `rwatch`'s `combat` calls, whose inputs are longer, handed on.
     if input.len() != 4 + BLOCK_NEIGHBOR_CALL_SIZE { return down(ctx, target, input, false) }
     if id == "rpass" { return down(ctx, target, input, false) }

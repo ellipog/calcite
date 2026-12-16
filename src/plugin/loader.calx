@@ -76,10 +76,10 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection}
-import plugin.block_rules.{RULE_OPS, RULE_RUNS}
+import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
+import plugin.stats.{SLOT_BLOCK_POWER}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -1423,10 +1423,9 @@ impl ServiceRouter for Router {
             handler = String(name)
             stat = slot
         } else if call.provider == PROVIDER_BLOCK_RULES {
-            // A `block_rules` op's next layer, its own op; `neighbor_changed` is the only one this
-            // server runs (CAL-2203).
-            handler = String("block_rules.neighbor_changed")
-            stat = SLOT_BLOCK_NEIGHBOR
+            let (name, slot) = rule_handler(call.op)
+            handler = String(name)
+            stat = slot
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
@@ -1614,6 +1613,9 @@ impl Router {
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
                 failed = some(if held_up and spent <= cap_ns + grace_ns { lent.plugin.guard.held_up(lending.handler, wall_ns, backstop) } else { lent.plugin.guard.overran(lending.handler, spent, cap_ns) })
+            }
+            if lending.stat == SLOT_BLOCK_POWER and end == ROUTE_RAN and not out.outer and failed == none and out.status != none and out.code() >= 0 and power_answer(plugin_output(lent.plugin)) == none {
+                failed = some(lent.plugin.guard.bad_answer(lending.handler, "redstone power must be one i32 from 0 to 15"))
             }
             // Stopping a WASM call poisons its instance: it gets a fresh one, as a pooled worker
             // does. A replay's gets one too, whether or not its own run was stopped.
@@ -3292,6 +3294,15 @@ impl PluginHost {
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK { out.output = plugin_output(self.plugins[i]) }
+        if slot == SLOT_BLOCK_POWER and out.fault == none and out.status != none and out.code() >= 0 {
+            out.output = plugin_output(self.plugins[i])
+            if power_answer(out.output) == none {
+                out.fault = some(self.plugins[i].guard.bad_answer(handler, "redstone power must be one i32 from 0 to 15"))
+                self.plugins[i].stats.value.refault(slot)
+                out.effects = Effects()
+                out.output = []
+            }
+        }
         // A callback's answer its callback doesn't take fails it, as a failing status (CAL-2160).
         if kind == CALL_KIND_CALLBACK and out.fault == none and out.status != none and out.code() >= 0 and not answer_ok(subject, input, out.output) {
             out.fault = some(self.plugins[i].guard.bad_answer(handler, "answered {out.output.len()} bytes its callback doesn't take"))

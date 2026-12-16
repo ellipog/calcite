@@ -93,8 +93,8 @@ import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
-import plugin.block_rules.{neighbor_input, rule_answer}
+import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.block_rules.{neighbor_input, power_answer, power_input, rule_answer, rule_handler}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
@@ -225,7 +225,8 @@ import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RuleAction, RuleCall, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, RuleAction, RuleAsk, RuleCall, RuleSkips}
+import worldgen.signals.{vanilla_strong_of, vanilla_weak_of}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
@@ -1429,6 +1430,24 @@ impl LentLevel {
 }
 
 impl MobBlocks for LentLevel {
+    fn vanilla_power(self, call: BlockPowerCall, wires: bool) -> i32? {
+        let level = unsafe { level_at(self.at) }
+        var power: i32? = none
+        if let env = level.value.shared_env() {
+            let f = env.value.facts.copy()
+            if call.state < f.codec.total() {
+                let face = i32.wrap(call.face)
+                if call.direct == 1 {
+                    if let ok(value) = vanilla_strong_of(f, level.value, call.state, call.x, call.y, call.z, face, wires) { power = some(value) }
+                } else {
+                    if let ok(value) = vanilla_weak_of(f, level.value, call.state, call.x, call.y, call.z, face, wires) { power = some(value) }
+                }
+            }
+        }
+        unsafe { _ = level.into_ptr() }
+        return power
+    }
+
     fn state(self, x: i32, y: i32, z: i32) -> u32? {
         let level = unsafe { level_at(self.at) }
         let state = level.value.read_block(x, y, z)
@@ -1780,7 +1799,7 @@ struct RuleCaller {
 }
 
 impl BlockRuleCalls for RuleCaller {
-    fn neighbor_changed(mut self, ask: NeighborAsk, here: u64, time: i64) -> RuleCall {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
         // A caller a turn's start or end didn't point again points where the driver was, which
         // it never reads.
         if unsafe { count_at(self.loans) } != self.loan { return RuleCall.Lent }
@@ -1821,10 +1840,12 @@ unsafe fn count_at(addr: u64) -> u64 {
 // and where the call faulted, ran out of time, was skipped, returned an error or answered out of
 // range. Its block reads read `lent`, the asking level, live; its entity reads `c`'s frame. It
 // only reads: no service, event or write. `time` is the asking level's game time.
-fn rule_call(dr: mut Driver, c: RuleCaller, ask: NeighborAsk, lent: LentLevel, time: i64) -> RuleCall {
+fn rule_call(dr: mut Driver, c: RuleCaller, ask: RuleAsk, lent: LentLevel, time: i64) -> RuleCall {
     if dr.host.bindings.service_ctx != 0 { return RuleCall.MidCall }
-    let op = PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED
-    let chain = rule_chain(dr.host, c.frame, ask.block, op) else return RuleCall.Answered(RuleAction.Vanilla)
+    let is_power = match ask { RuleAsk.Power(_) => true, _ => false }
+    let op = if is_power { PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER } else { PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED }
+    let (block, x, y, z) = ask.target()
+    let chain = rule_chain(dr.host, c.frame, block, op) else return RuleCall.Answered(RuleAction.Vanilla)
     let (i, claim) = chain[0]
     // The calls at a game time are counted from 0, so each call's place among them is its own.
     if dr.rule_time != time {
@@ -1840,16 +1861,23 @@ fn rule_call(dr: mut Driver, c: RuleCaller, ask: NeighborAsk, lent: LentLevel, t
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.region_world = world
     dr.host.bindings.blocks = some(lent)
-    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, ask.x >> 4, ask.z >> 4) } else { GLOBAL }
-    let key = "{op} {c.d} {ask.x} {ask.y} {ask.z} {time} {n}"
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, x >> 4, z >> 4) } else { GLOBAL }
+    let key = "{op} {c.d} {x} {y} {z} {time} {n}"
     let (first, layers) = rule_layers(dr.host, chain, c.seed, key)
-    dr.host.bindings.mob = some(MobCall { provider: PROVIDER_BLOCK_RULES, op: op, entity: 0, acting: false, seed: first, mobs: c.frame.mobs.copy(), index: c.frame.index.copy(), claim: claim, chain: layers })
-    let input = neighbor_input(world, ask, entry_handle(REGISTRY_BLOCK, ask.source).raw)
-    let out = dr.host.call(i, String("block_rules.neighbor_changed"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_BLOCK_NEIGHBOR)
+    let wires = match ask { RuleAsk.Power(a) => a.wires, _ => true }
+    dr.host.bindings.mob = some(MobCall { provider: PROVIDER_BLOCK_RULES, op: op, entity: 0, acting: false, seed: first, mobs: c.frame.mobs.copy(), index: c.frame.index.copy(), claim: claim, chain: layers, wires: wires })
+    let input = match ask {
+        RuleAsk.Neighbor(a) => neighbor_input(world, a, entry_handle(REGISTRY_BLOCK, a.source).raw),
+        RuleAsk.Power(a) => power_input(world, a),
+    }
+    let (handler, slot) = rule_handler(op)
+    let out = dr.host.call(i, String(handler), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: slot)
     _ = dr.host.take_clock(i)
     var action = RuleAction.Vanilla
     if out.fault == none and out.status != none and out.code() >= 0 {
-        if let answered = rule_answer(dr.host.output(i), c.frame.states) { action = answered }
+        if is_power {
+            if let power = power_answer(out.output) { action = RuleAction.Power(power) }
+        } else if let answered = rule_answer(dr.host.output(i), c.frame.states) { action = answered }
     }
     unbind_mob_ai(mut dr.host)
     return RuleCall.Answered(action)
@@ -24171,15 +24199,15 @@ impl Network {
         }
         if ops.is_empty() {
             for d in 0..self.levels.len() {
-                if self.levels[d].block_rules.on { self.levels[d].block_rules = BlockRules {} }
+                if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
             }
             if not self.rule_hooked.is_empty() { self.rehook(List<u32>()) }
             return
         }
         let rules = BlockRules.of(ops)
         for d in 0..self.levels.len() {
-            if self.levels[d].block_rules.same(rules) { continue }
-            self.levels[d].block_rules = rules.copy()
+            if self.levels[d].rule_claims.same(rules) { continue }
+            self.levels[d].set_rule_claims(rules.copy())
         }
         self.rehook(rules.hooked())
         self.frame_rules(Shared(chains), states, combat_framed)
@@ -24255,7 +24283,7 @@ impl Network {
         let loan = self.rule_loans.value
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
         for d in 0..self.levels.len() {
-            if not self.levels[d].block_rules.on { continue }
+            if not self.levels[d].rule_claims.on { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
@@ -24305,6 +24333,10 @@ impl Network {
     pub fn rule_skips_for_test(self) -> RuleSkips {
         var all = RuleSkips {}
         for level in self.levels {
+            let power = level.power_rule_skips()
+            all.no_caller += power.no_caller
+            all.mid_call += power.mid_call
+            all.lent += power.lent
             all.no_caller += level.rule_skips.no_caller
             all.mid_call += level.rule_skips.mid_call
             all.lent += level.rule_skips.lent
@@ -84095,7 +84127,7 @@ impl Network {
             let complete = self.dry_body(mut trial, task)
             // An op of a block plugins claim, which the live level would call them for, stops it
             // as a plugin's command does (CAL-2203).
-            if self.levels[d].dry_ruled { _ = self.dry_stop(DryStop.GuestCall) }
+            if self.levels[d].dry_ruled or not self.levels[d].power_rule_skips().is_empty() { _ = self.dry_stop(DryStop.GuestCall) }
             let dry = self.end_dry(marks)
             var view = self.levels.remove(d)
             self.levels.insert(d, live)

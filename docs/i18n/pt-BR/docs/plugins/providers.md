@@ -361,9 +361,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - `keep`: nada roda, e o bloco fica como está. O callback `neighbor` de um bloco personalizado também não roda.
 - `set`: o bloco passa para o estado da resposta, como o `setBlock` faz com as flags 3, e nada mais roda, nem o callback.
 
-`random_tick`, a op 1, e `redstone_power`, a op 2, podem ser reivindicadas, mas ainda não são chamadas. A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
+`redstone_power`, a op 2, lê o sinal fraco ou direto de um bloco reivindicado. A entrada é um `BlockPowerCall`: `face` aponta de quem lê até o bloco, e `direct` é 0 para sinal fraco ou 1 para direto. Retorne um `i32` em little-endian de 0 a 15. Uma resposta inválida usa o vanilla, que lê o sinal sem entrar na cadeia novamente. A reivindicação não muda se o bloco é fonte ou condutor e não roda durante a geração do mundo. Para reivindicar apenas essa op, chame `provider_claim_ops` com a máscara 4.
 
-Cada op roda a cadeia do bloco: os encapsulamentos dele, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[block_rules]` em `plugins/overrides.toml` fixa a substituição para um bloco, como `"minecraft:redstone_lamp" = "steady"`. Uma camada pode chamar `call_next` e `call_vanilla` da parte dela no máximo uma vez cada. A resposta do vanilla é sempre `vanilla`, e o código do vanilla roda quando a cadeia retorna, então uma cadeia que passa todas as ops adiante não muda nada. Um tick roda as reivindicações dos plugins ativados quando ele começa.
+`random_tick`, a op 1, pode ser reivindicada, mas ainda não é chamada. A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
+
+Cada op roda a cadeia do bloco: os encapsulamentos dele, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[block_rules]` em `plugins/overrides.toml` fixa a substituição para um bloco, como `"minecraft:redstone_lamp" = "steady"`. Uma camada pode chamar `call_next` e `call_vanilla` da parte dela no máximo uma vez cada. Para vizinhos, a resposta do vanilla é `vanilla`, e o código do vanilla roda quando a cadeia retorna, então uma cadeia que passa todas as ops adiante não muda nada. Um tick roda as reivindicações dos plugins ativados quando ele começa.
 
 As ops rodam na thread do servidor no meio da atualização, e só leem: funções que mudam algo retornam `wrong_phase`, e `service_call` e `event_fire` retornam `denied`. As leituras de blocos são ao vivo, como o mundo está na atualização. `random_u64` tira valores de um fluxo próprio do plugin, separado dos aleatórios do vanilla, então uma gravação é reproduzida igual.
 
@@ -392,6 +394,6 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
+Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, são chamadas `neighbor_changed` e `redstone_power`.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

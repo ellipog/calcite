@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -76,6 +76,31 @@ const SEED: str = "20261103"
 
 // The terrain provider's id, which its folder, trust and grant are named by (CAL-1696).
 const PROVIDER_ID: str = "lockstep_terrain"
+const POWER_ID: str = "lockstep_power"
+const POWER_MARK: str = "lever returned 7"
+
+const POWER_RULE: str = #"
+import calcite.abi
+import calcite.{LOG_LEVEL_INFO, PROVIDER_BLOCK_RULES, PROVIDER_MODE_REPLACE, STATUS_OK}
+import std.bytes.{put_i32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_BLOCK_RULES, String("minecraft:lever"), PROVIDER_MODE_REPLACE, 0, mut claim)
+    if status != STATUS_OK { return status }
+    return abi.provider_claim_ops(ctx, claim, 4)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    var out = List<u8>()
+    put_i32_le(mut out, 7)
+    let status = abi.invocation_output(ctx, out)
+    if status != STATUS_OK { return status }
+    return abi.log(ctx, LOG_LEVEL_INFO, String("lever returned 7"))
+}
+"#
 
 // What the server logs as its host disables a plugin of the check's, and as a player joins.
 const DISABLED: str = "PLUGIN DISABLED: lockstep_"
@@ -556,6 +581,7 @@ struct Loaded {
     terrain: bool
     hooks: bool = false
     virtual: bool = false
+    block_rules: bool = false
 }
 
 fn build_dir() -> String {
@@ -799,7 +825,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(POWER_MARK)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -913,11 +939,16 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
         }
     }
     var spread = false
+    var wired = false
     loop {
         if let _ = b.try_wait() {
             break
         }
         if let line = p.read_line(100) {
+            if args.block_rules and not wired and line.contains("bot0") and line.contains(JOINED) {
+                wired = true
+                p.write_text("execute at bot0 run fill ~-2 ~4 ~ ~2 ~4 ~ minecraft:stone\nexecute at bot0 run setblock ~1 ~5 ~ minecraft:redstone_wire\nexecute at bot0 run setblock ~2 ~5 ~ minecraft:redstone_lamp\nexecute at bot0 run setblock ~ ~5 ~ minecraft:lever[face=floor,facing=east,powered=false]\n")!
+            }
             if args.split and not spread and line.contains("bot1[/") and line.contains(JOINED) {
                 if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
                     p.kill()
@@ -1088,6 +1119,8 @@ struct Args {
     /// wrap of every type handing each op on, one handing it to vanilla, and a wrap and a
     /// replacement of a few types.
     combat: bool = false
+    /// Records a redstone circuit with a power provider and replays it on one worker.
+    block_rules: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -1137,11 +1170,11 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual and --combat are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat and --block-rules are separate checks; run them one at a time")
     }
     if args.terrain {
         let calx = find_calx()
@@ -1202,6 +1235,13 @@ pub fn main() {
         println("same: combat wraps of every type handing each op on and handing it to vanilla, and a wrap and a replacement of a few types, replayed as recorded on {args.workers} chunk workers")
         return
     }
+    if args.block_rules {
+        fresh(world.copy(), args)
+        let loaded = Loaded { calx: find_calx(), ids: [String(POWER_ID)], terrain: false, block_rules: true }
+        plugin_world(world.copy(), args.bots, loaded.ids, POWER_RULE)
+        check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
+        return
+    }
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
         check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
@@ -1233,7 +1273,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         terrain = l.terrain
         hooks = l.hooks
         virtual = l.virtual
-        if not l.terrain and not l.hooks and not l.virtual { layers = l.ids.copy() }
+        if not l.terrain and not l.hooks and not l.virtual and not l.block_rules { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1341,6 +1381,11 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             die("lockstep: session {session}: the interceptions plugin turned no head, so it checks too little:\n{last(server_lines, 40)}")
         }
         println("session {session}: the interceptions plugin turned {heard} heads")
+    }
+    if args.block_rules {
+        if server_lines.any(|line| line.contains(DISABLED)) or not server_lines.any(|line| line.contains(POWER_MARK)) {
+            die("lockstep: the redstone rule did not stay active:\n{last(server_lines, 40)}")
+        }
     }
     began = unsafe { Instant.now() }
     let (same, tail, replay_disabled) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors)
