@@ -120,6 +120,17 @@ export async function saveCrop(token: string, id: string, sha256: string, focus:
 	saved(focus);
 }
 
+export async function runCropSave(run: (action: () => Promise<void>) => Promise<boolean>, save: () => Promise<void>, reload: () => Promise<void>) {
+	const result: { state: 'busy' | 'failed' | 'saved' } = { state: 'busy' };
+	await run(async () => {
+		result.state = 'failed';
+		await save();
+		result.state = 'saved';
+		await reload();
+	});
+	return result.state;
+}
+
 /** A media address the service gave, as an <img> may load it. */
 export const mediaSrc = imageSrc;
 
