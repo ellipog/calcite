@@ -1914,7 +1914,7 @@ fn tags() {
 
 const LIFECYCLE: str = #"
 import calcite.abi
-import calcite.{BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, FEATURE_DYNAMIC_WORLDS, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
+import calcite.{BlockBox, BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, FEATURE_DYNAMIC_WORLDS, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import std.bytes.{u32_le}
 import std.nbt.{Tag}
@@ -1925,7 +1925,9 @@ fn load(ctx: u64) -> i32 {
     let status = abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut sub)
     if status != STATUS_OK { return status }
     var claim = 0u64
-    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut claim)
+    let mob = abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut claim)
+    if mob != STATUS_OK { return mob }
+    return abi.worldgen_claim(ctx, "ridge:moon", PROVIDER_MODE_REPLACE, 0, 256, mut claim)
 }
 
 fn create(ctx: u64, name: String, dimension_type: String, world: mut u64) -> i32 {
@@ -1962,9 +1964,20 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     if kind == CALL_KIND_PROVIDER {
         var input = List<u8>()
         if abi.invocation_input(ctx, mut input) < 4 { return -50 }
+        if u32_le(input, 0) == PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE {
+            return abi.invocation_output(ctx, BlockPos { x: 456, y: 80, z: -321 }.encode())
+        }
         if u32_le(input, 0) != PROVIDER_MOB_AI_OP_SENSE { return STATUS_OK }
         var world = 0u64
         var state = 0u32
+        if abi.world_by_name(ctx, String("ridge:moon"), mut world) == STATUS_OK {
+            let pos = BlockPos { x: 2, y: 100, z: 2 }
+            let box = BlockBox { min_x: 0, min_y: 96, min_z: 0, max_x: 4, max_y: 105, max_z: 4 }
+            var entities = List<u8>()
+            if abi.block_get(ctx, world, pos.encode(), mut state) == STATUS_OK and state != 0 and abi.entities_in_box(ctx, world, box.encode(), mut entities) > 0 {
+                _ = abi.log(ctx, LOG_LEVEL_INFO, "dynamic world block and entity reads")
+            }
+        }
         if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -51 }
         let read = abi.block_get(ctx, world, BlockPos { x: 2, y: -61, z: 2 }.encode(), mut state)
         if read != STATUS_OK or state == 0 { return abi.log(ctx, LOG_LEVEL_INFO, "lifecycle mob read failed: {read}, {state}") }
@@ -2016,7 +2029,12 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
         let occupied = step < 5
         if tick < (if occupied { 1100 } else { 1200 }) { return STATUS_OK }
         let expected = if step == 3 or step == 5 { STATUS_PENDING } else if occupied { STATUS_CONFLICT } else { STATUS_IO_ERROR }
-        if abi.world_unload(ctx, world, true) != expected { return -60 - i32.wrap(step) }
+        let status = abi.world_unload(ctx, world, true)
+        if step == 6 and status == STATUS_CONFLICT {
+            if let err(_) = remember(ctx, String("step"), 5) { return -61 }
+            return STATUS_OK
+        }
+        if status != expected { return -60 - i32.wrap(step) }
         if abi.world_name(ctx, world, mut out) != i32.wrap(name.len()) { return -70 - i32.wrap(step) }
         if abi.world_by_name(ctx, name, mut found) != STATUS_OK or found != world { return -80 - i32.wrap(step) }
         if step == 4 or step == 6 {
@@ -2038,7 +2056,8 @@ fn lifecycle_host(world: World, path: String, builds: Builds, wasm: String?, res
         plugins(path, [("ridge", String(LIFECYCLE))])
         Settings { dir: "{path}/plugins", cache: builds.cache_at("{path}/cache"), reports: "{path}/reports", universe: path.copy(), compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy() }
     }
-    settings.trusted = ["ridge"]
+    write_text("{path}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"dynamic_worlds\", \"events\", \"persistence\", \"providers\"]\n")!
+    settings.live_terrain = true
     settings.configure_dynamic_worlds(rescue)
     settings.replays = replay
     if rescue { settings.locale = Locale.Es }
@@ -2127,6 +2146,19 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     rig.accept_pending(player)
     rig.console("execute as Moonwalker at @s if dimension ridge:moon")
     assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: player did not enter the dynamic world: {rig.server.rcon_reply()}")
+    rig.console("execute in ridge:moon run locate structure minecraft:buried_treasure")
+    assert(rig.server.rcon_reply().contains("456") and rig.server.rcon_reply().contains("-321"), "{kind}: dynamic world locate provider was not called: {rig.server.rcon_reply()}")
+    rig.console("execute in ridge:moon run setblock 2 100 2 minecraft:stone")
+    rig.console("execute in ridge:moon run summon minecraft:zombie 2.5 101 2.5")
+    var dynamic_reads = false
+    for _ in 0..20 {
+        rig.tick()
+        if let driver = mut rig.server.driver.value {
+            dynamic_reads = driver.host.take_notices().any(|notice| match notice { Notice.Log(_, _, line) => line == "dynamic world block and entity reads", _ => false })
+        }
+        if dynamic_reads { break }
+    }
+    assert(dynamic_reads, "{kind}: dynamic world block and entity reads did not succeed")
     rig.console("data get entity Moonwalker Pos")
     let position = rig.server.rcon_reply()
     assert(position.contains("2.5d"), "{kind}: could not read player position: {position}")
@@ -2151,8 +2183,13 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     make_dir_all(blocked.copy())!
     rig.console("execute in ridge:moon run worldborder set 100")
     rig.server.set_game_time_for_test(0, 1200)
-    rig.tick()
-    let result = rig.server.driver.value!.host.bindings.world_unloads!.value.get(WorldOpens.handle(3).raw)
+    var result: i32? = none
+    for _ in 0..100 {
+        rig.tick()
+        result = rig.server.driver.value!.host.bindings.world_unloads!.value.get(WorldOpens.handle(3).raw)
+        if result == some(STATUS_IO_ERROR) { break }
+        assert(result == some(STATUS_CONFLICT) or result == none, "{kind}: unexpected unload result {result}")
+    }
     assert(result == some(STATUS_IO_ERROR), "{kind}: failed flush returned {result}, not io_error")
     remove_dir(blocked.copy())!
     rename(backup, blocked)!
