@@ -436,7 +436,11 @@ pub struct EventCall {
     pub fixed: List<String> = []
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
+    pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
 }
+
+// The top bit of an inventory handle's payload is reserved for event snapshots.
+pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
 
 pub enum PlayerChange {
     Create(String)
@@ -1200,7 +1204,7 @@ fn check_native_deadline(at: u64) -> bool {
 
 impl CoreState {
     pub fn new() -> CoreState {
-        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & 0xffffffffffffff }
+        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -1368,7 +1372,7 @@ impl CoreState {
         }
         for p in all.value {
             if p.player != player { continue }
-            self.next_inventory = (self.next_inventory + 1) & 0xffffffffffffff
+            self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
             let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
             self.inventory_grants.push((handle, player))
             return handle
@@ -1803,6 +1807,18 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
+        let s = unsafe { state_at(self.state) }
+        let snapshot = if let b = s.value.bindings {
+            if let event = b.event { event.inventory.copy() } else { none }
+        } else {
+            none
+        }
+        unsafe { _ = s.into_ptr() }
+        let (handle, slots) = snapshot else return none
+        return if inventory == handle { some(slots) } else { none }
     }
 
     // How many block states there are, and the worlds' names where the call knows them, as a
@@ -2560,16 +2576,23 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
 
     fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
-        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
-        var s = unsafe { state_at(self.state) }
-        let (status, stack) = s.value.stack_in(player, slot)
-        unsafe { _ = s.into_ptr() }
-        if status != STATUS_OK { return status }
+        let stack = if let slots = self.inventory_snapshot(inventory) {
+            if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
+            slots.value[usize(slot)].copy()
+        } else {
+            let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+            var s = unsafe { state_at(self.state) }
+            let (status, item) = s.value.stack_in(player, slot)
+            unsafe { _ = s.into_ptr() }
+            if status != STATUS_OK { return status }
+            item
+        }
         out.clear()
         if let t = stack {
             match t.write_any(mut out) {
@@ -2581,6 +2604,7 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
+        if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }

@@ -27,7 +27,7 @@
 module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
@@ -51,7 +51,7 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
+import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -2317,6 +2317,7 @@ pub struct PluginHost {
     terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
+    next_snapshot: u64 = 0
     // Plugin index and priority mask in load order, per plugin event, by its ID (CAL-2085). Each
     // change makes a new map, so a copy taken before a reload stays as it was.
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
@@ -3911,13 +3912,17 @@ impl PluginHost {
     /// Dispatch a built-in event and return what its handlers made of it. Each handler gets the
     /// fields as the ones before it left them; a fault drops what that handler set.
     pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>) -> EventOutcome {
-        return self.dispatch(event, scope, input, none, true)
+        return self.dispatch(event, scope, input, none, true, none)
+    }
+
+    pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>) -> EventOutcome {
+        return self.dispatch(event, SCOPE_REGION, input, none, true, some(slots))
     }
 
     /// Dispatch a built-in event that starts cancelled where `cancelled` says so, as a login the
     /// server refuses does. With no handler to run, it ends as it started.
     pub fn dispatch_from(mut self, event: u32, scope: u32, input: List<u8>, cancelled: bool) -> EventOutcome {
-        return self.dispatch(event, scope, input, none, true, [], cancelled)
+        return self.dispatch(event, scope, input, none, true, none, [], cancelled)
     }
 
     /// Dispatch `block_break`. Where `cancellable` is false, the break already under way as its
@@ -3928,10 +3933,10 @@ impl PluginHost {
         let frame = Shared(Tag.Compound(fields))
         var input = List<u8>()
         if let err(_) = frame.value.write_any(mut input) { return EventOutcome() }
-        return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, fixed)
+        return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, fixed: List<String> = [], cancelled: bool = false) -> EventOutcome {
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -3951,8 +3956,21 @@ impl PluginHost {
                 if mask & bit == 0 { continue }
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
                 let observe = priority == PRIORITY_OBSERVE
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy() })
-                let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, current)
+                var call_input = current.copy()
+                var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
+                if let slots = inventory {
+                    self.next_snapshot = (self.next_snapshot + 1) & INVENTORY_SERIAL_MASK
+                    let h = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_snapshot), u32.wrap(self.next_snapshot >> 32) | 0x800000)
+                    var fields = compound_of(current)
+                    fields.insert(String("inventory"), Tag.Long(i64.wrap(h.raw)))
+                    call_input = match frame_event(fields) {
+                        ok(bytes) => bytes,
+                        err(_) => return outcome,
+                    }
+                    snapshot = some((h, slots.copy()))
+                }
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot })
+                let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input)
                 self.bindings.event = none
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skipped = true
