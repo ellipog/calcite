@@ -49,7 +49,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [タスク](task.md) | 所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。 |
 | [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
-| [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
+| [カスタムレジストリ](registry.md) | プラグインのロード時、ワールドのロード前に登録する追記専用のカスタムレジストリエントリー。 |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |

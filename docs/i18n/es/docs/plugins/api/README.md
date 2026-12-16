@@ -49,7 +49,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Tareas](task.md) | Tareas diferidas y recurrentes que siguen a su propietario entre regiones. |
 | [Mensajes](message.md) | Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en la barrera en un orden fijo (D16, D50). |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
-| [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
+| [Registros personalizados](registry.md) | Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo. |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |

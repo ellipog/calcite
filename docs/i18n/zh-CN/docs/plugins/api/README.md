@@ -49,7 +49,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [任务](task.md) | 跟随所有者跨区域移动的延迟任务和重复任务。 |
 | [消息](message.md) | 在同一插件的实例之间或向其他插件发送的消息，在屏障处按固定顺序投递（D16、D50）。 |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
-| [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
+| [自定义注册表](registry.md) | 插件加载时注册、只能追加的自定义注册表条目；此时世界尚未加载。 |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
