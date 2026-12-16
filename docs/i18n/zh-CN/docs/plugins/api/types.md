@@ -457,346 +457,346 @@ description: calcite_v1 的枚举及批量记录布局。
 
 ### Uuid
 
-A UUID as its two halves, as Java's `UUID` holds it. 16 字节，按 8 字节对齐。
+UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `most` | `u64` | 0 | The most significant 64 bits. |
-| `least` | `u64` | 8 | The least significant 64 bits. |
+| `most` | `u64` | 0 | 高 64 位。 |
+| `least` | `u64` | 8 | 低 64 位。 |
 
 ### BlockPos
 
-A block position. 12 字节，按 4 字节对齐。
+方块位置。 12 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `x` | `i32` | 0 | X. |
-| `y` | `i32` | 4 | Y. |
-| `z` | `i32` | 8 | Z. |
+| `x` | `i32` | 0 | X 坐标。 |
+| `y` | `i32` | 4 | Y 坐标。 |
+| `z` | `i32` | 8 | Z 坐标。 |
 
 ### Vec3
 
-A position or vector. 24 字节，按 8 字节对齐。
+位置或向量。 24 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `x` | `f64` | 0 | X. |
-| `y` | `f64` | 8 | Y. |
-| `z` | `f64` | 16 | Z. |
+| `x` | `f64` | 0 | X 坐标。 |
+| `y` | `f64` | 8 | Y 坐标。 |
+| `z` | `f64` | 16 | Z 坐标。 |
 
 ### Location
 
-A world, a position and a rotation. 40 字节，按 8 字节对齐。
+世界、位置和旋转。 40 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `x` | `f64` | 8 | X. |
-| `y` | `f64` | 16 | Y. |
-| `z` | `f64` | 24 | Z. |
-| `yaw` | `f32` | 32 | Yaw, in degrees. |
-| `pitch` | `f32` | 36 | Pitch, in degrees. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `f64` | 8 | X 坐标。 |
+| `y` | `f64` | 16 | Y 坐标。 |
+| `z` | `f64` | 24 | Z 坐标。 |
+| `yaw` | `f32` | 32 | 偏航角，单位为度。 |
+| `pitch` | `f32` | 36 | 俯仰角，单位为度。 |
 
 ### BlockBox
 
-A box of blocks, both corners inclusive. Bulk block buffers hold one `u32` state per block, in Y, then Z, then X order. 24 字节，按 4 字节对齐。
+一个方块长方体，包含两个角点。批量方块缓冲区按 Y、Z、X 的顺序为每个方块存放一个 `u32` 状态。 24 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `min_x` | `i32` | 0 | The lowest X. |
-| `min_y` | `i32` | 4 | The lowest Y. |
-| `min_z` | `i32` | 8 | The lowest Z. |
-| `max_x` | `i32` | 12 | The highest X. |
-| `max_y` | `i32` | 16 | The highest Y. |
-| `max_z` | `i32` | 20 | The highest Z. |
+| `min_x` | `i32` | 0 | X 的最小值。 |
+| `min_y` | `i32` | 4 | Y 的最小值。 |
+| `min_z` | `i32` | 8 | Z 的最小值。 |
+| `max_x` | `i32` | 12 | X 的最大值。 |
+| `max_y` | `i32` | 16 | Y 的最大值。 |
+| `max_z` | `i32` | 20 | Z 的最大值。 |
 
 ### EntitySnapshot
 
-An entity as it was when the call was made. 96 字节，按 8 字节对齐。
+发起调用时的实体状态。 96 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `entity` | `u64` | 0 | The entity's handle. |
-| `kind` | `u64` | 8 | The entity type's `registry_entry` handle. |
-| `uuid_most` | `u64` | 16 | The most significant half of its UUID. |
-| `uuid_least` | `u64` | 24 | The least significant half of its UUID. |
-| `x` | `f64` | 32 | X. |
-| `y` | `f64` | 40 | Y. |
-| `z` | `f64` | 48 | Z. |
-| `vx` | `f64` | 56 | Velocity along X, in blocks per tick. |
-| `vy` | `f64` | 64 | Velocity along Y, in blocks per tick. |
-| `vz` | `f64` | 72 | Velocity along Z, in blocks per tick. |
-| `yaw` | `f32` | 80 | Yaw, in degrees. |
-| `pitch` | `f32` | 84 | Pitch, in degrees. |
-| `health` | `f32` | 88 | Health, or 0 for an entity that isn't living. |
-| `flags` | `u32` | 92 | Bits: 1 on ground, 2 sneaking, 4 sprinting, 8 on fire, 16 invisible, 32 glowing, 64 living, 128 a player. |
+| `entity` | `u64` | 0 | 实体的句柄。 |
+| `kind` | `u64` | 8 | 实体类型的 `registry_entry` 句柄。 |
+| `uuid_most` | `u64` | 16 | 实体 UUID 的高位半部。 |
+| `uuid_least` | `u64` | 24 | 实体 UUID 的低位半部。 |
+| `x` | `f64` | 32 | X 坐标。 |
+| `y` | `f64` | 40 | Y 坐标。 |
+| `z` | `f64` | 48 | Z 坐标。 |
+| `vx` | `f64` | 56 | 沿 X 轴的速度，单位为方块每刻。 |
+| `vy` | `f64` | 64 | 沿 Y 轴的速度，单位为方块每刻。 |
+| `vz` | `f64` | 72 | 沿 Z 轴的速度，单位为方块每刻。 |
+| `yaw` | `f32` | 80 | 偏航角，单位为度。 |
+| `pitch` | `f32` | 84 | 俯仰角，单位为度。 |
+| `health` | `f32` | 88 | 生命值，非活体实体为 0。 |
+| `flags` | `u32` | 92 | 位标志：1 在地面上，2 潜行，4 疾跑，8 着火，16 隐身，32 发光，64 为活体实体，128 为玩家。 |
 
 ### PlayerInfo
 
-A player in the directory, as of the start of the tick. 88 字节，按 8 字节对齐。
+刻开始时目录中的玩家。 88 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `player` | `u64` | 0 | The player's handle. |
-| `world` | `u64` | 8 | The world they're in. |
-| `uuid_most` | `u64` | 16 | The most significant half of their UUID. |
-| `uuid_least` | `u64` | 24 | The least significant half of their UUID. |
-| `x` | `f64` | 32 | X. |
-| `y` | `f64` | 40 | Y. |
-| `z` | `f64` | 48 | Z. |
-| `game_mode` | `u32` | 56 | Their `GameMode`. |
-| `ping_ms` | `u32` | 60 | Their latency, in milliseconds. |
-| `name_len` | `u32` | 64 | How many bytes of `name` are used. |
-| `name` | `u8[16]` | 68 | Empty if the name does not fit in 16 ASCII bytes. Use `player_name` for the full name. |
-| `reserved` | `u32` | 84 | Zero. |
+| `player` | `u64` | 0 | 玩家的句柄。 |
+| `world` | `u64` | 8 | 玩家所在的世界。 |
+| `uuid_most` | `u64` | 16 | 玩家 UUID 的高位半部。 |
+| `uuid_least` | `u64` | 24 | 玩家 UUID 的低位半部。 |
+| `x` | `f64` | 32 | X 坐标。 |
+| `y` | `f64` | 40 | Y 坐标。 |
+| `z` | `f64` | 48 | Z 坐标。 |
+| `game_mode` | `u32` | 56 | 玩家的 `GameMode`。 |
+| `ping_ms` | `u32` | 60 | 玩家的延迟，以毫秒为单位。 |
+| `name_len` | `u32` | 64 | `name` 中使用的字节数。 |
+| `name` | `u8[16]` | 68 | 如果名称不能用不超过 16 个 ASCII 字节表示，则为空。用 `player_name` 获取完整名称。 |
+| `reserved` | `u32` | 84 | 零。 |
 
 ### ChunkSection
 
-A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as they cross the ABI once per section. 16648 字节，按 4 字节对齐。
+批量传输的 16×16×16 区块段：方块状态运行时 ID 和生物群系索引，每个区块段跨 ABI 传输一次。 16648 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `states` | `u32[4096]` | 0 | Block-state IDs, at index `(y * 16 + z) * 16 + x`. |
-| `biomes` | `u32[64]` | 16384 | Biome runtime IDs per 4x4x4 cell, at index `(y * 4 + z) * 4 + x`. |
-| `non_air` | `u32` | 16640 | How many states aren't air. The host recounts it on write. |
-| `reserved` | `u32` | 16644 | Zero. |
+| `states` | `u32[4096]` | 0 | 方块状态 ID，索引为 `(y * 16 + z) * 16 + x`。 |
+| `biomes` | `u32[64]` | 16384 | 每个 4×4×4 单元格的生物群系运行时 ID，索引为 `(y * 4 + z) * 4 + x`。 |
+| `non_air` | `u32` | 16640 | 非空气状态的数量。宿主在写入时重新计数。 |
+| `reserved` | `u32` | 16644 | 零。 |
 
 ### StageInfo
 
-The chunk stage a worldgen invocation works on. 40 字节，按 8 字节对齐。
+世界生成调用所处理的区块阶段。 40 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `dimension` | `u64` | 8 | The dimension type's `registry_entry` handle. |
-| `chunk_x` | `i32` | 16 | The chunk's X. |
-| `chunk_z` | `i32` | 20 | The chunk's Z. |
-| `min_y` | `i32` | 24 | The world's lowest block Y. |
-| `height` | `i32` | 28 | The world's height in blocks. |
-| `stage` | `u32` | 32 | The `WorldgenStage`. |
-| `reserved` | `u32` | 36 | Zero. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `dimension` | `u64` | 8 | 维度类型的 `registry_entry` 句柄。 |
+| `chunk_x` | `i32` | 16 | 区块的 X 坐标。 |
+| `chunk_z` | `i32` | 20 | 区块的 Z 坐标。 |
+| `min_y` | `i32` | 24 | 世界中方块的最低 Y 坐标。 |
+| `height` | `i32` | 28 | 世界的高度，以方块为单位。 |
+| `stage` | `u32` | 32 | `WorldgenStage` 值。 |
+| `reserved` | `u32` | 36 | 零。 |
 
 ### Abilities
 
-A player's abilities, as vanilla keeps them and sends them in its player abilities packet. 12 字节，按 4 字节对齐。
+玩家的能力，格式与原版保存并在玩家能力数据包中发送的格式相同。 12 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `flags` | `u32` | 0 | Bits: 1 invulnerable, 2 flying, 4 may fly, 8 builds instantly (creative). |
-| `fly_speed` | `f32` | 4 | Flying speed; vanilla's default is 0.05. |
-| `walk_speed` | `f32` | 8 | Walking speed; vanilla's default is 0.1. |
+| `flags` | `u32` | 0 | 位标志：1 无敌，2 正在飞行，4 可以飞行，8 即时建造（创造模式）。 |
+| `fly_speed` | `f32` | 4 | 飞行速度，原版默认为 0.05。 |
+| `walk_speed` | `f32` | 8 | 行走速度，原版默认为 0.1。 |
 
 ### BlockTickCall
 
-A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 字节，按 8 字节对齐。
+自定义方块的 `tick` 或 `random_tick` 回调，位于表示回调位的 4 字节之后。 24 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `x` | `i32` | 8 | X. |
-| `y` | `i32` | 12 | Y. |
-| `z` | `i32` | 16 | Z. |
-| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `i32` | 8 | X 坐标。 |
+| `y` | `i32` | 12 | Y 坐标。 |
+| `z` | `i32` | 16 | Z 坐标。 |
+| `state` | `u32` | 20 | 方块状态的运行时 ID。 |
 
 ### BlockNeighborCall
 
-A custom block's `neighbor` callback, after the 4-byte callback bit. 40 字节，按 8 字节对齐。
+自定义方块的 `neighbor` 回调，位于表示回调位的 4 字节之后。 40 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `x` | `i32` | 8 | X. |
-| `y` | `i32` | 12 | Y. |
-| `z` | `i32` | 16 | Z. |
-| `state` | `u32` | 20 | The block's runtime block-state ID. |
-| `source` | `u64` | 24 | The `registry_entry` handle of the block whose change this is, as vanilla's `neighborChanged` gets it. |
-| `moved` | `u32` | 32 | 1 where a piston moved it, else 0. |
-| `orientation` | `u32` | 36 | The index of the vanilla `Orientation` the update came with, `getIndex`, from 0 to 47, where the world has `redstone_experiments`; else 4294967295, `u32` max. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `i32` | 8 | X 坐标。 |
+| `y` | `i32` | 12 | Y 坐标。 |
+| `z` | `i32` | 16 | Z 坐标。 |
+| `state` | `u32` | 20 | 方块状态的运行时 ID。 |
+| `source` | `u64` | 24 | 发生变更的方块的 `registry_entry` 句柄，与原版 `neighborChanged` 收到的一致。 |
+| `moved` | `u32` | 32 | 由活塞移动时为 1，否则为 0。 |
+| `orientation` | `u32` | 36 | 如果世界启用了 `redstone_experiments`，则为更新所带的原版 `Orientation` 的 `getIndex`，范围为 0 到 47；否则为 4294967295，即 `u32` 最大值。 |
 
 ### BlockUseCall
 
-A custom block's `use` callback, after the 4-byte callback bit. 72 字节，按 8 字节对齐。
+自定义方块的 `use` 回调，位于表示回调位的 4 字节之后。 72 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `x` | `i32` | 8 | X. |
-| `y` | `i32` | 12 | Y. |
-| `z` | `i32` | 16 | Z. |
-| `state` | `u32` | 20 | The block's runtime block-state ID. |
-| `player` | `u64` | 24 | The player's handle. |
-| `hand` | `u32` | 32 | 0 for the main hand, 1 for the off hand. |
-| `face` | `u32` | 36 | The face clicked: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
-| `flags` | `u32` | 40 | Bits: 1 sneaking, 2 an item in that hand. |
-| `reserved` | `u32` | 44 | Zero. |
-| `hit_x` | `f64` | 48 | Where the click hit, X. |
-| `hit_y` | `f64` | 56 | Where the click hit, Y. |
-| `hit_z` | `f64` | 64 | Where the click hit, Z. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `i32` | 8 | X 坐标。 |
+| `y` | `i32` | 12 | Y 坐标。 |
+| `z` | `i32` | 16 | Z 坐标。 |
+| `state` | `u32` | 20 | 方块状态的运行时 ID。 |
+| `player` | `u64` | 24 | 玩家的句柄。 |
+| `hand` | `u32` | 32 | 主手为 0，副手为 1。 |
+| `face` | `u32` | 36 | 被点击的面：0 下，1 上，2 北，3 南，4 西，5 东。 |
+| `flags` | `u32` | 40 | 位标志：1 潜行，2 该手持有物品。 |
+| `reserved` | `u32` | 44 | 零。 |
+| `hit_x` | `f64` | 48 | 点击命中点的 X 坐标。 |
+| `hit_y` | `f64` | 56 | 点击命中点的 Y 坐标。 |
+| `hit_z` | `f64` | 64 | 点击命中点的 Z 坐标。 |
 
 ### BlockBreakCall
 
-A custom block's `break` callback, after the 4-byte callback bit. 32 字节，按 8 字节对齐。
+自定义方块的 `break` 回调，位于表示回调位的 4 字节之后。 32 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `x` | `i32` | 8 | X. |
-| `y` | `i32` | 12 | Y. |
-| `z` | `i32` | 16 | Z. |
-| `state` | `u32` | 20 | The runtime block-state ID it had. |
-| `player` | `u64` | 24 | The player's handle. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `i32` | 8 | X 坐标。 |
+| `y` | `i32` | 12 | Y 坐标。 |
+| `z` | `i32` | 16 | Z 坐标。 |
+| `state` | `u32` | 20 | 它原先的运行时方块状态 ID。 |
+| `player` | `u64` | 24 | 玩家的句柄。 |
 
 ### BlockPlaceCall
 
-A custom block's `place` callback, after the 4-byte callback bit. 32 字节，按 8 字节对齐。
+自定义方块的 `place` 回调，位于表示回调位的 4 字节之后。 32 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | The world's handle. |
-| `x` | `i32` | 8 | X. |
-| `y` | `i32` | 12 | Y. |
-| `z` | `i32` | 16 | Z. |
-| `state` | `u32` | 20 | The block's runtime block-state ID. |
-| `old` | `u32` | 24 | The runtime block-state ID it replaced. |
-| `moved` | `u32` | 28 | 1 where a piston moved it, else 0. |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `i32` | 8 | X 坐标。 |
+| `y` | `i32` | 12 | Y 坐标。 |
+| `z` | `i32` | 16 | Z 坐标。 |
+| `state` | `u32` | 20 | 方块状态的运行时 ID。 |
+| `old` | `u32` | 24 | 它替换的运行时方块状态 ID。 |
+| `moved` | `u32` | 28 | 由活塞移动时为 1，否则为 0。 |
 
 ### EntityTickCall
 
-A custom entity's `tick` callback, after the 4-byte callback bit. 48 字节，按 8 字节对齐。
+自定义实体的 `tick` 回调，位于表示回调位的 4 字节之后。 48 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `entity` | `u64` | 0 | The entity's handle. |
-| `world` | `u64` | 8 | The world's handle. |
-| `x` | `f64` | 16 | X. |
-| `y` | `f64` | 24 | Y. |
-| `z` | `f64` | 32 | Z. |
-| `ticks` | `u32` | 40 | How many ticks it has lived, this one included. |
-| `reserved` | `u32` | 44 | Zero. |
+| `entity` | `u64` | 0 | 实体的句柄。 |
+| `world` | `u64` | 8 | 世界的句柄。 |
+| `x` | `f64` | 16 | X 坐标。 |
+| `y` | `f64` | 24 | Y 坐标。 |
+| `z` | `f64` | 32 | Z 坐标。 |
+| `ticks` | `u32` | 40 | 实体已存在的刻数，包含当前刻。 |
+| `reserved` | `u32` | 44 | 零。 |
 
 ### EntityInteractCall
 
-A custom entity's `interact` callback, after the 4-byte callback bit. 56 字节，按 8 字节对齐。
+自定义实体的 `interact` 回调，位于表示回调位的 4 字节之后。 56 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `entity` | `u64` | 0 | The entity's handle. |
-| `world` | `u64` | 8 | The world's handle. |
-| `player` | `u64` | 16 | The player's handle. |
-| `hand` | `u32` | 24 | 0 for the main hand, 1 for the off hand. |
-| `flags` | `u32` | 28 | Bits: 1 the point below is set, 2 sneaking. |
-| `x` | `f64` | 32 | Where the player clicked on it, from its position, X. |
-| `y` | `f64` | 40 | Where the player clicked on it, from its position, Y. |
-| `z` | `f64` | 48 | Where the player clicked on it, from its position, Z. |
+| `entity` | `u64` | 0 | 实体的句柄。 |
+| `world` | `u64` | 8 | 世界的句柄。 |
+| `player` | `u64` | 16 | 玩家的句柄。 |
+| `hand` | `u32` | 24 | 主手为 0，副手为 1。 |
+| `flags` | `u32` | 28 | 位标志：1 已设置下方的点，2 潜行。 |
+| `x` | `f64` | 32 | 玩家点击点相对实体位置的 X 坐标。 |
+| `y` | `f64` | 40 | 玩家点击点相对实体位置的 Y 坐标。 |
+| `z` | `f64` | 48 | 玩家点击点相对实体位置的 Z 坐标。 |
 
 ### EntityPhysicsCall
 
-A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. 72 字节，按 8 字节对齐。
+自定义实体的 `physics` 回调，位于表示回调位的 4 字节之后。尚未调用。 72 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `entity` | `u64` | 0 | The entity's handle. |
-| `world` | `u64` | 8 | The world's handle. |
-| `x` | `f64` | 16 | X. |
-| `y` | `f64` | 24 | Y. |
-| `z` | `f64` | 32 | Z. |
-| `vx` | `f64` | 40 | Motion along X, in blocks per tick. |
-| `vy` | `f64` | 48 | Motion along Y, in blocks per tick. |
-| `vz` | `f64` | 56 | Motion along Z, in blocks per tick. |
-| `flags` | `u32` | 64 | Bits: 1 on ground. |
-| `reserved` | `u32` | 68 | Zero. |
+| `entity` | `u64` | 0 | 实体的句柄。 |
+| `world` | `u64` | 8 | 世界的句柄。 |
+| `x` | `f64` | 16 | X 坐标。 |
+| `y` | `f64` | 24 | Y 坐标。 |
+| `z` | `f64` | 32 | Z 坐标。 |
+| `vx` | `f64` | 40 | 沿 X 轴的运动量，单位为方块每刻。 |
+| `vy` | `f64` | 48 | 沿 Y 轴的运动量，单位为方块每刻。 |
+| `vz` | `f64` | 56 | 沿 Z 轴的运动量，单位为方块每刻。 |
+| `flags` | `u32` | 64 | 位标志：1 在地面上。 |
+| `reserved` | `u32` | 68 | 零。 |
 
 ### EntityCollideCall
 
-A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. 32 字节，按 8 字节对齐。
+自定义实体的 `collide` 回调，位于表示回调位的 4 字节之后。尚未调用。 32 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `entity` | `u64` | 0 | The entity's handle. |
-| `world` | `u64` | 8 | The world's handle. |
-| `other` | `u64` | 16 | The other entity's handle. |
-| `other_kind` | `u64` | 24 | The other entity's type, its `registry_entry` handle. |
+| `entity` | `u64` | 0 | 实体的句柄。 |
+| `world` | `u64` | 8 | 世界的句柄。 |
+| `other` | `u64` | 16 | 另一个实体的句柄。 |
+| `other_kind` | `u64` | 24 | 另一个实体的类型，以其 `registry_entry` 句柄表示。 |
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. 40 字节，按 8 字节对齐。
+自定义实体的 `hurt` 回调，位于表示回调位的 4 字节之后。尚未调用。 40 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `entity` | `u64` | 0 | The entity's handle. |
-| `world` | `u64` | 8 | The world's handle. |
-| `damage_type` | `u64` | 16 | The damage type's `registry_entry` handle. |
-| `attacker` | `u64` | 24 | The attacker's handle, or 0 for none. |
-| `amount` | `f32` | 32 | The damage. |
-| `reserved` | `u32` | 36 | Zero. |
+| `entity` | `u64` | 0 | 实体的句柄。 |
+| `world` | `u64` | 8 | 世界的句柄。 |
+| `damage_type` | `u64` | 16 | 伤害类型的 `registry_entry` 句柄。 |
+| `attacker` | `u64` | 24 | 攻击者的句柄，无攻击者时为 0。 |
+| `amount` | `f32` | 32 | 伤害量。 |
+| `reserved` | `u32` | 36 | 零。 |
 
 ### DamageSource
 
-What a hit's damage came from, as `combat` ops get it. 56 字节，按 8 字节对齐。
+`combat` 操作收到的命中伤害来源。 56 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `damage_type` | `u64` | 0 | The damage type's `registry_entry` handle. |
-| `attacker` | `u64` | 8 | The entity it's credited to, `getEntity`, as an entity handle; 0 for none. |
-| `direct` | `u64` | 16 | The entity that dealt it, `getDirectEntity`, such as an arrow, as an entity handle; 0 for none. |
-| `x` | `f64` | 24 | X of where it came from, `getSourcePosition`, where `flags` has 512. |
-| `y` | `f64` | 32 | Y of where it came from. |
-| `z` | `f64` | 40 | Z of where it came from. |
-| `flags` | `u32` | 48 | Bits, from its damage type's tags: 1 bypasses armor, 2 bypasses effects, 4 bypasses resistance, 8 bypasses enchantments, 16 bypasses the damage cooldown, 32 a projectile, 64 an explosion, 128 no knockback, 256 scales with difficulty; and 512 it has a source position. |
-| `reserved` | `u32` | 52 | Zero. |
+| `damage_type` | `u64` | 0 | 伤害类型的 `registry_entry` 句柄。 |
+| `attacker` | `u64` | 8 | 伤害归属的实体，即 `getEntity`，以实体句柄表示；没有时为 0。 |
+| `direct` | `u64` | 16 | 直接造成伤害的实体，即 `getDirectEntity`，例如箭，以实体句柄表示；没有时为 0。 |
+| `x` | `f64` | 24 | 当 `flags` 的位 512 已设置时，为来源位置 `getSourcePosition` 的 X 坐标。 |
+| `y` | `f64` | 32 | 来源位置的 Y 坐标。 |
+| `z` | `f64` | 40 | 来源位置的 Z 坐标。 |
+| `flags` | `u32` | 48 | 根据伤害类型标签设置的位：1 绕过盔甲，2 绕过状态效果，4 绕过抗性，8 绕过魔咒，16 绕过伤害冷却，32 为弹射物，64 为爆炸，128 无击退，256 随难度缩放；512 表示有来源位置。 |
+| `reserved` | `u32` | 52 | 零。 |
 
 ### DamageIn
 
-What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection and witch reductions, with what vanilla draws for them already drawn. 28 字节，按 4 字节对齐。
+`combat` 的 `damage` 操作的输入：原版用于计算盔甲、抗性、保护和女巫减伤的输入，其中原版需要随机抽取的值已抽取。 28 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `amount` | `f32` | 0 | The damage reaching armor, after the hurt's own changes and the damage cooldown. |
-| `armor` | `f32` | 4 | The victim's armor after the hit's wear, its `armor` attribute rounded down, also where the damage bypasses armor. |
-| `toughness` | `f32` | 8 | Its `armor_toughness` attribute after the hit's wear. |
-| `armor_share` | `f32` | 12 | Where `flags` has 1, the share of the damage armor takes after the weapon's `armor_effectiveness` effects, from 0 to 1, as drawn; vanilla's armor formula applies otherwise. |
-| `protection` | `f32` | 16 | The protection its enchanted equipment gives against the damage, as drawn; 0 where vanilla draws none, as where Resistance took all of it. |
-| `resistance` | `i32` | 20 | The amplifier of its Resistance effect, -1 for none. |
-| `flags` | `u32` | 24 | Bits: 1 `armor_share` holds the weapon's armor effectiveness, 2 the victim is a witch, 4 it hurt itself, 8 the damage type is in `#witch_resistant_to`. |
+| `amount` | `f32` | 0 | 经过受伤本身的调整和伤害冷却后，交由盔甲处理的伤害。 |
+| `armor` | `f32` | 4 | 此次命中造成损耗后的受击者盔甲值，即向下取整的 `armor` 属性。伤害绕过盔甲时也提供此值。 |
+| `toughness` | `f32` | 8 | 此次命中造成损耗后的 `armor_toughness` 属性。 |
+| `armor_share` | `f32` | 12 | 当 `flags` 的位 1 已设置时，为应用武器的 `armor_effectiveness` 效果后，已算出的盔甲承担的伤害比例，范围为 0 到 1。否则应用原版的盔甲公式。 |
+| `protection` | `f32` | 16 | 已计算的附魔装备对该伤害的保护值。如果原版不计算保护值，例如伤害已被抗性完全抵消，此值为 0。 |
+| `resistance` | `i32` | 20 | 抗性提升效果的放大等级，没有效果时为 -1。 |
+| `flags` | `u32` | 24 | 位标志：1 表示 `armor_share` 包含武器对盔甲效果的修正，2 表示受击者是女巫，4 表示受击者伤到了自己，8 表示伤害类型属于 `#witch_resistant_to`。 |
 
 ### CooldownIn
 
-What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown. 12 字节，按 4 字节对齐。
+`combat` 的 `invulnerability` 操作的输入：一次命中和受击者的伤害冷却。 12 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `amount` | `f32` | 0 | The hit's damage, after the hurt's own changes. |
-| `last_hurt` | `f32` | 4 | The damage of the hit that began the cooldown, `lastHurt`. |
-| `cooldown` | `i32` | 8 | The ticks of cooldown left, `invulnerableTime`. |
+| `amount` | `f32` | 0 | 经过受伤本身调整后的命中伤害。 |
+| `last_hurt` | `f32` | 4 | 启动冷却的那次命中的伤害，即 `lastHurt`。 |
+| `cooldown` | `i32` | 8 | 剩余冷却刻数，即 `invulnerableTime`。 |
 
 ### CooldownOut
 
-What `combat`'s `invulnerability` op answers. 8 字节，按 4 字节对齐。
+`combat` 的 `invulnerability` 操作的返回值。 8 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `outcome` | `u32` | 0 | The `HitCooldown`. |
-| `cooldown` | `i32` | 4 | For `full`, the cooldown to start, from 0 to 1200 ticks; vanilla's is 20. Ignored otherwise. |
+| `outcome` | `u32` | 0 | `HitCooldown` 值。 |
+| `cooldown` | `i32` | 4 | 选择 `full` 时要启动的冷却，范围为 0 到 1200 刻；原版为 20。其他情况忽略此字段。 |
 
 ### KnockbackIn
 
-What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla draws for it already drawn. 48 字节，按 8 字节对齐。
+`combat` 的 `knockback` 操作的输入：原版计算推力使用的数据，其中需要随机抽取的方向已抽取。 48 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `strength` | `f64` | 0 | How hard vanilla pushes before the victim's resistance: 0.4 for `hurt` and `sweep`, the attack's for `attack`, 0.5 for `shield`, six tenths of the weapon's knockback for `projectile`, and for `explosion`, how near its middle the victim is, times how much of the victim it sees, times its knockback multiplier, as a wind charge sets it. |
-| `resistance` | `f64` | 8 | What the victim resists of it: its `knockback_resistance` attribute, or for `explosion` its `explosion_knockback_resistance` as the explosion's hurt left it. |
-| `x` | `f64` | 16 | X of the way. For `hurt`, `attack`, `sweep` and `shield`, the way across it's pushed back from, as vanilla's `knockback` takes it, not a unit long; for `projectile`, the arrow's motion across; for `explosion`, a unit long away from the middle, or zero. |
-| `y` | `f64` | 24 | Y of the way: for `explosion`, else 0. |
-| `z` | `f64` | 32 | Z of the way. |
-| `kind` | `u32` | 40 | The `KnockbackKind`. |
-| `flags` | `u32` | 44 | Bits: 1 vanilla drew the way from the victim's random, as it does where the way it was given has `x * x + z * z` under 1.0E-5 and resistance leaves a push. |
+| `strength` | `f64` | 0 | 原版在应用受击者抗性前的推力强度：`hurt` 和 `sweep` 为 0.4，`attack` 取攻击本身的值，`shield` 为 0.5，`projectile` 为武器击退的 0.6 倍；`explosion` 为受击者离爆炸中心的接近程度乘以其可见比例，再乘以爆炸的击退倍率，例如风弹设置的倍率。 |
+| `resistance` | `f64` | 8 | 受击者对推力的抗性，即其 `knockback_resistance` 属性；对于 `explosion`，则是爆炸伤害结算后的 `explosion_knockback_resistance`。 |
+| `x` | `f64` | 16 | 方向的 X 分量。对于 `hurt`、`attack`、`sweep` 和 `shield`，是原版 `knockback` 接收的水平方向，指向推力来源，不是单位向量。对于 `projectile`，是箭的水平运动方向；对于 `explosion`，是从中心向外的单位向量，或为零。 |
+| `y` | `f64` | 24 | 方向的 Y 分量：用于 `explosion`，否则为 0。 |
+| `z` | `f64` | 32 | 方向的 Z 分量。 |
+| `kind` | `u32` | 40 | `KnockbackKind` 值。 |
+| `flags` | `u32` | 44 | 位标志：1 表示原版使用受击者的随机数生成器抽取方向。当给定方向的 `x * x + z * z` 小于 1.0E-5 且抗性计算后仍有推力时，原版会这样做。 |
 
 ### BlockRuleAnswer
 
-What `block_rules`' `neighbor_changed` op answers. 8 字节，按 4 字节对齐。
+`block_rules` 的 `neighbor_changed` 操作的返回值。 8 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
-| `action` | `u32` | 0 | The `BlockRuleAction`. |
-| `state` | `u32` | 4 | For `set`, the runtime block-state ID the block becomes. Ignored otherwise. |
+| `action` | `u32` | 0 | `BlockRuleAction` 值。 |
+| `state` | `u32` | 4 | 选择 `set` 时，方块将变为此运行时方块状态 ID。其他情况忽略此字段。 |
