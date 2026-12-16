@@ -49,6 +49,8 @@ An untrusted plugin gets the `dynamic_worlds` capability only when the operator 
 
 `storage_claim(target, format)` registers a named storage offer at load time with a nonzero format version. `anvil` and `memory` are reserved. Negotiated provider selection is still disabled; a claim does not open a store.
 
+In a pinned provider callback, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, and `storage_file_sync` use the opaque handle from the open request. They are available only on the storage worker with that instance's live handle. Names are relative to the store directory and follow the plugin file sandbox rules.
+
 ## Blocks
 
 Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBlock` does. The usual value is `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Writes need `world_write`.

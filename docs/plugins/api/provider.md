@@ -36,7 +36,7 @@ Runs the next provider in the chain for the current operation: another plugin's 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net | none | `providers` | version-resilient |
+| 100 | 1.0 | region, global, worldgen, net, storage | none | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Runs vanilla's implementation of the current operation, skipping the rest of the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net | none | `providers` | version-resilient |
+| 101 | 1.0 | region, global, worldgen, net, storage | none | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -223,3 +223,100 @@ int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t
 | `format` | `u32` | The nonzero storage format version used for the pin. |
 
 Result: [`handle:provider`](README.md#handles). The claim used when opening a storage instance.
+
+## storage_file_read
+
+Reads a regular file in the current store. A missing file returns not_found.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name. |
+
+Result: `bytes`. The file's contents.
+
+## storage_file_replace
+
+Atomically replaces a regular file in the current store.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name. |
+| `data` | `bytes` | The replacement contents. |
+
+Returns 0 on success.
+
+## storage_file_rename
+
+Atomically moves a regular file within the current store.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `store` | `u64` | The live store handle from open. |
+| `from` | `str` | The source name. |
+| `to` | `str` | The destination name. |
+
+Returns 0 on success.
+
+## storage_file_remove
+
+Removes a regular file in the current store.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name. |
+
+Returns 0 on success.
+
+## storage_file_sync
+
+Makes a store file or directory durable.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `store` | `u64` | The live store handle from open. |
+| `name` | `str` | A relative file name, or empty to sync the store directory. |
+
+Returns 0 on success.

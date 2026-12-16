@@ -1399,4 +1399,44 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
     return t->world_open_state(t->host, ctx, world, out);
 }
 
+int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 171u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_read) + sizeof(t->storage_file_read) || t->storage_file_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->storage_file_read(t->host, ctx, store, name_ptr, name_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 172u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_replace) + sizeof(t->storage_file_replace) || t->storage_file_replace == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->storage_file_replace(t->host, ctx, store, name_ptr, name_len, data_ptr, data_len);
+}
+
+int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 173u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_rename) + sizeof(t->storage_file_rename) || t->storage_file_rename == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->storage_file_rename(t->host, ctx, store, from_ptr, from_len, to_ptr, to_len);
+}
+
+int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 174u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_remove) + sizeof(t->storage_file_remove) || t->storage_file_remove == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->storage_file_remove(t->host, ctx, store, name_ptr, name_len);
+}
+
+int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 175u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_sync) + sizeof(t->storage_file_sync) || t->storage_file_sync == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->storage_file_sync(t->host, ctx, store, name_ptr, name_len);
+}
+
 #endif

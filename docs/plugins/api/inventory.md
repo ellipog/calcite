@@ -92,7 +92,7 @@ Builds an item stack, checking its data components against their codecs.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 72 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ One data component of an item stack, with the item's default if the stack doesn'
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 73 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);

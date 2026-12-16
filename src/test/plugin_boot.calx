@@ -44,6 +44,7 @@ import std.thread.{sleep}
 import storage.chunk.{ChunkData}
 import storage.rescue.{LiveJournal}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
 import test.plugin_net_hooks.{loaded_tcp}
@@ -57,12 +58,51 @@ import calcite.{Abilities, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_P
 import calcite.kit.{to_bytes}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
 import calcite.{WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
+import calcite.{CALL_KIND_PROVIDER, STATUS_WRONG_SCOPE}
+import std.bytes.{put_u64_le, u32_le, u64_le}
 import std.nbt.{Tag}
 
 const CURRENT: u64 = 0x0900000000000000
 
+fn storage_callback(ctx: u64, input_len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != i32.wrap(input_len) or input.len() < 8 or u32_le(input, 0) != 1 { return -80 }
+    let op = u32_le(input, 4)
+    var out: List<u8> = [0]
+    if op == 0 {
+        let handle = u64_le(input, input.len() - 8)
+        var bytes = List<u8>()
+        if abi.storage_file_read(ctx, 0, "x", mut bytes) != STATUS_STALE_HANDLE { return -81 }
+        for name in ["../escape", "NUL.txt", "tail.", "tail ", "/absolute"] {
+            if abi.storage_file_read(ctx, handle, name, mut bytes) != STATUS_BAD_ARGUMENT { return -82 }
+        }
+        if abi.storage_file_read(ctx, handle, "x", mut bytes) != STATUS_NOT_FOUND { return -83 }
+        if abi.storage_file_replace(ctx, handle, "x", [41, 42]) != 0 { return -84 }
+        if abi.storage_file_rename(ctx, handle, "x", "y") != 0 { return -85 }
+        if abi.storage_file_read(ctx, handle, "y", mut bytes) != 2 or bytes != [41u8, 42] { return -86 }
+        if abi.storage_file_sync(ctx, handle, "y") != 0 or abi.storage_file_sync(ctx, handle, "") != 0 { return -87 }
+        if abi.storage_file_remove(ctx, handle, "y") != 0 { return -88 }
+    } else if op == 2 {
+        out = [1]
+    } else if op == 3 or op == 4 {
+        let at: usize = if input[25] == 0 { 26 } else { 42 }
+        out.extend(input[at..at + 16].copy())
+    } else if op == 5 {
+        put_u64_le(mut out, u64_le(input, 8))
+    } else if op == 6 {
+        for _ in 0..128 { out.push(0) }
+    } else if op == 7 {
+        out.extend([0, 0, 0, 0])
+    } else if op != 1 {
+        return -89
+    }
+    return abi.invocation_output(ctx, out)
+}
+
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
+    var store_bytes = List<u8>()
+    if abi.has_feature(ctx, FEATURE_DYNAMIC_WORLDS) == 1 and abi.storage_file_read(ctx, 0, "x", mut store_bytes) != STATUS_WRONG_SCOPE { return -79 }
     var subscription = 0u64
     var id = List<u8>()
     _ = abi.plugin_id(ctx, mut id)
@@ -200,6 +240,7 @@ fn said(command: str) -> List<u8> {
 
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind == CALL_KIND_PROVIDER { return storage_callback(ctx, input_len) }
     if kind == 0 and u32.wrap(target) == EVENT_PLAYER_JOIN {
         let region = RegionCtx { token: ctx }
         let online = region.server_players()!
@@ -683,6 +724,33 @@ fn pinned_world_replay(dir: String, settings: Settings, regs: Shared<Registries>
     check(forbidden_calls.next() == none, "replay sent no world opens to the factory")
 }
 
+fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
+    let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
+    var host = PluginHost.before_packs(config)
+    host.bind_registries(regs)
+    let factory = host.storage_factory("testmod:store", 7, "{dir}/wire-store")!
+    let world = WorldId.mint()
+    let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+    var owners = StoreOwners.new()
+    var stores = owners.open_pinned(dir, world, id.dimension.copy(), factory, LiveJournal.new("world", id.world.copy()))!
+    var store = stores.take(RecordKind.Entities)!
+    var lines = List<Entry>()
+    let opened = store.open_provider(mut lines)
+    check(opened == none, "wire open failed: {opened}")
+    let pos = ChunkPos { x: -2, z: 513 }
+    check(store.read_revision(pos, mut lines) == RevisionRead.Absent, "wire read")
+    let revision = JournalRevision { tick: 1, saver: false, prefix: String("wire"), file: 1, batch: 1, index: 0 }
+    let next: [u8; 16] = [1; 16]
+    let write = JournalWrite { id: id.copy(), kind: RecordKind.Entities, pos: pos, nbt: some([10u8, 0]), revision: revision.copy(), provider: some(ProviderRevision { base: none, next: next }) }
+    check(store.write_journaled(write, mut lines) == none, "wire save")
+    let deleted = JournalWrite { id: id.copy(), kind: RecordKind.Entities, pos: pos, nbt: none, revision: revision, provider: some(ProviderRevision { base: some(next), next: [2; 16] }) }
+    check(store.write_journaled(deleted, mut lines) == none, "wire delete")
+    check(store.presence(pos, mut lines) == [0u64; 16] and store.regions().is_empty(), "wire presence and scan")
+    check(store.sync() == none, "wire flush")
+    check(store.close() == none and stores.drain_rest().is_empty(), "wire close")
+    host.shutdown()
+}
+
 fn exercise(dir: String, wasm: bool) {
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!)
@@ -693,6 +761,8 @@ fn exercise(dir: String, wasm: bool) {
     settings.universe = dir.copy()
     settings.fault_limit = 2
     settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    pinned_wire(dir.copy(), settings, regs)
+    if variable("CALCITE_BOOT_STORAGE_ONLY") == some(String("1")) { return }
     pinned_world_replay(dir.copy(), settings, regs)
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
     let info = PlayerInfo { player: player, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }

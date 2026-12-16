@@ -37,6 +37,7 @@ import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
+import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
@@ -1288,7 +1289,7 @@ impl TerrainWorker {
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
         var kept = store
         var out = match mut kept {
-            some(inst) => wasm_stage(mut self.guard, self.host.wasm_host(), mut inst, state, token, target),
+            some(inst) => wasm_worker_call(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, 4, String("worldgen.stage")),
             none => {
                 let (setter, entry) = self.native_call()
                 let at = unsafe { u64(self.table.as_ptr().addr()) }
@@ -3287,6 +3288,29 @@ impl PluginHost {
         }
         let offer = found else fail "no negotiated storage provider claims {target}"
         return offer
+    }
+
+    pub fn storage_factory(mut self, target: String, format: u32, root: String) -> StorageFactory ! String {
+        let (index, claim) = try self.storage_provider(target)
+        if claim.format != format { fail "the storage plugin does not offer pinned format {format}" }
+        let limit = self.settings.fault_limit
+        let seconds = self.settings.fault_window_seconds
+        let (runner, features) = match self.plugins[index].backend {
+            Backend.Native(lib) => {
+                let setter = lib.worker_setter()
+                if setter == 0 { fail "the storage plugin has no worker table" }
+                let slots = self.plugins[index].guard.registrations() else fail "the storage plugin has no worker registrations"
+                (StorageRunner.Native(WorkerScope { slots: slots, setter: setter }, lib.call_entry()), lib.features)
+            },
+            Backend.Wasm(wasm, host) => (StorageRunner.Wasm(wasm.worker_stores(), wasm_worker_call), host.features()),
+            _ => fail "the storage plugin cannot run on the storage worker",
+        }
+        let account = self.plugins[index].guard.share_stages()
+        return StorageFactory {
+            runner: runner, plugin: self.plugins[index].manifest.id.copy(), root: root.copy(), target: claim.handle.raw, format: format,
+            granted: self.plugins[index].granted, features: features, budgets: self.plugins[index].guard.budgets, limit: limit, seconds: seconds,
+            watch: self.plugins[index].guard.deadline_watch.copy(), account: account,
+        }
     }
 
     /// Each mob type whose AI an enabled plugin runs, in name order: the type, the plugin's
@@ -5430,12 +5454,12 @@ fn unmade_store(guard: mut Guard, e: WasmError) -> Outcome {
 // Runs a WASM plugin's terrain stage on a chunk worker in `store`, one of `stores`, and gives it
 // back, as a native stage runs in a scratch heap: what it came to, with what it wrote kept only if
 // it returned a status of 0 or more within its budget, and rejected as a native stage's is.
-fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64) -> Outcome {
+fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
     if ms <= 0 {
         return Outcome { status: none, fault: none, micros: 0 }
     }
-    push_plugin_context(guard.id, "worldgen.stage")
+    push_plugin_context(guard.id, handler)
     // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
     // (CAL-1967).
     let start = guard.begin_call(Budget.Worldgen)
@@ -5450,7 +5474,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
         none => -1,
     }
     inst.time_by_fuel(forced != none, fuel)
-    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, 4], u32.wrap(ms)) {
+    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
         ok(status) => returned = some(status),
         err(f) => stop = some(wasm_stop(f)),
     }
@@ -5460,7 +5484,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
     if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
     let ns = guard.took(start)
     pop_context()
-    var out = guard.settle("worldgen.stage", Budget.Worldgen, true, ms, returned, stop, ns, some(start))
+    var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start))
     if out.fault == none and out.code() >= 0 { out.effects = effects }
     return out
 }

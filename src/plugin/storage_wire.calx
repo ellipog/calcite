@@ -1,0 +1,246 @@
+module plugin.storage_wire
+
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import storage.store.{RecordKind}
+import world.pos.{ChunkPos}
+
+pub type Revision = [u8; 16]
+
+pub enum StorageRequest {
+    Open(Revision, String, u32, u64)
+    Close
+    Read(RecordKind, ChunkPos)
+    Save(RecordKind, ChunkPos, u64, Revision?, Revision, List<u8>)
+    Delete(RecordKind, ChunkPos, u64, Revision?, Revision)
+    Flush(u64)
+    Presence(RecordKind, ChunkPos)
+    Scan(RecordKind)
+}
+
+pub enum StorageReply {
+    Ok
+    Found(Revision, List<u8>)
+    Absent
+    Corrupt(String)
+    Failed(bool, String)
+    Conflict
+    Accepted(Revision)
+    Durable(u64)
+    Present(List<u64>)
+    Regions(List<ChunkPos>)
+}
+
+fn kind_byte(kind: RecordKind) -> u8 {
+    return match kind {
+        RecordKind.Chunk => 0,
+        RecordKind.Entities => 1,
+        RecordKind.Poi => 2,
+    }
+}
+
+fn put_blob(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    for byte in bytes {
+        out.push(byte)
+    }
+}
+
+fn put_revision(out: mut List<u8>, revision: Revision) {
+    for byte in revision {
+        out.push(byte)
+    }
+}
+
+fn put_key(out: mut List<u8>, kind: RecordKind, pos: ChunkPos) {
+    out.push(kind_byte(kind))
+    put_u32_le(mut out, u32.wrap(pos.x))
+    put_u32_le(mut out, u32.wrap(pos.z))
+}
+
+fn put_mutation(out: mut List<u8>, kind: RecordKind, pos: ChunkPos, sequence: u64, base: Revision?, next: Revision) {
+    put_key(mut out, kind, pos)
+    put_u64_le(mut out, sequence)
+    if let revision = base {
+        out.push(1)
+        put_revision(mut out, revision)
+    } else {
+        out.push(0)
+    }
+    put_revision(mut out, next)
+}
+
+pub fn encode_request(request: StorageRequest) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, 1)
+    match request {
+        StorageRequest.Open(world, dimension, format, handle) => {
+            put_u32_le(mut out, 0)
+            put_revision(mut out, world)
+            put_blob(mut out, dimension.to_bytes())
+            put_u32_le(mut out, format)
+            put_u64_le(mut out, handle)
+        },
+        StorageRequest.Close => put_u32_le(mut out, 1),
+        StorageRequest.Read(kind, pos) => {
+            put_u32_le(mut out, 2)
+            put_key(mut out, kind, pos)
+        },
+        StorageRequest.Save(kind, pos, sequence, base, next, nbt) => {
+            put_u32_le(mut out, 3)
+            put_mutation(mut out, kind, pos, sequence, base, next)
+            put_blob(mut out, nbt)
+        },
+        StorageRequest.Delete(kind, pos, sequence, base, next) => {
+            put_u32_le(mut out, 4)
+            put_mutation(mut out, kind, pos, sequence, base, next)
+        },
+        StorageRequest.Flush(sequence) => {
+            put_u32_le(mut out, 5)
+            put_u64_le(mut out, sequence)
+        },
+        StorageRequest.Presence(kind, region) => {
+            put_u32_le(mut out, 6)
+            put_key(mut out, kind, region)
+        },
+        StorageRequest.Scan(kind) => {
+            put_u32_le(mut out, 7)
+            out.push(kind_byte(kind))
+        },
+    }
+    return out
+}
+
+fn last_blob(bytes: List<u8>, at: usize) -> List<u8>? {
+    if bytes.len() < at + 4 or usize(u32_le(bytes, at)) != bytes.len() - at - 4 {
+        return none
+    }
+    return some(bytes[at + 4..].copy())
+}
+
+fn revision_at(bytes: List<u8>, at: usize) -> Revision {
+    var out: Revision = [0; 16]
+    for i in 0..out.len() {
+        out[i] = bytes[at + i]
+    }
+    return out
+}
+
+fn accepted_revision(bytes: List<u8>, revision: Revision) -> StorageReply? {
+    if bytes.len() == 17 and revision_at(bytes, 1) == revision {
+        return some(StorageReply.Accepted(revision))
+    }
+    return none
+}
+
+fn decode_ok(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
+    match request {
+        StorageRequest.Open(_, _, _, _) | StorageRequest.Close => {
+            if bytes.len() == 1 { return some(StorageReply.Ok) }
+        },
+        StorageRequest.Read(_, _) => {
+            let nbt = last_blob(bytes, 17) else return none
+            return some(StorageReply.Found(revision_at(bytes, 1), nbt))
+        },
+        StorageRequest.Save(_, _, _, _, revision, _) => return accepted_revision(bytes, revision),
+        StorageRequest.Delete(_, _, _, _, revision) => return accepted_revision(bytes, revision),
+        StorageRequest.Flush(_) => {
+            if bytes.len() == 9 { return some(StorageReply.Durable(u64_le(bytes, 1))) }
+        },
+        StorageRequest.Presence(_, _) => {
+            if bytes.len() != 129 { return none }
+            var bitmap = List<u64>()
+            for i in 0usize..16 {
+                bitmap.push(u64_le(bytes, 1 + i * 8))
+            }
+            return some(StorageReply.Present(bitmap))
+        },
+        StorageRequest.Scan(_) => {
+            if bytes.len() < 5 { return none }
+            let count = usize(u32_le(bytes, 1))
+            if (bytes.len() - 5) % 8 != 0 or count != (bytes.len() - 5) / 8 { return none }
+            var regions = List<ChunkPos>()
+            for i in 0..count {
+                let at = 5 + i * 8
+                regions.push(ChunkPos { x: i32_le(bytes, at), z: i32_le(bytes, at + 4) })
+            }
+            return some(StorageReply.Regions(regions))
+        },
+    }
+    return none
+}
+
+pub fn decode_reply(request: StorageRequest, bytes: List<u8>) -> StorageReply? {
+    if bytes.is_empty() { return none }
+    match bytes[0] {
+        0 => return decode_ok(request, bytes),
+        1 => {
+            if bytes.len() == 1 {
+                if let StorageRequest.Read(_, _) = request { return some(StorageReply.Absent) }
+            }
+        },
+        2 => {
+            let payload = last_blob(bytes, 1) else return none
+            let reason = String.from_utf8(payload) else return none
+            return some(StorageReply.Corrupt(reason))
+        },
+        3 => {
+            if bytes.len() < 2 or bytes[1] > 1 { return none }
+            let payload = last_blob(bytes, 2) else return none
+            let reason = String.from_utf8(payload) else return none
+            return some(StorageReply.Failed(bytes[1] == 0, reason))
+        },
+        4 => {
+            if bytes.len() != 1 { return none }
+            match request {
+                StorageRequest.Save(_, _, _, _, _, _) | StorageRequest.Delete(_, _, _, _, _) => return some(StorageReply.Conflict),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return none
+}
+
+@test
+fn requests_use_little_endian_fields() {
+    let pos = ChunkPos { x: -2, z: 513 }
+    let next: Revision = [9; 16]
+    let prefix: List<u8> = [1, 0, 0, 0, 3, 0, 0, 0, 2, 254, 255, 255, 255, 1, 2, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    let request = encode_request(StorageRequest.Save(RecordKind.Poi, pos, 0x0102030405060708, none, next, [42, 43]))
+    assert(request.len() == prefix.len() + 16 + 6)
+    for i in 0..prefix.len() {
+        assert(request[i] == prefix[i])
+    }
+    for i in prefix.len()..prefix.len() + 16 {
+        assert(request[i] == 9)
+    }
+    assert(request[prefix.len() + 16..] == [2, 0, 0, 0, 42, 43])
+}
+
+@test
+fn replies_distinguish_absence_from_a_tombstone() {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let revision: Revision = [7; 16]
+    let read = StorageRequest.Read(RecordKind.Entities, pos)
+    let StorageReply.Absent = decode_reply(read, [1]) else panic("expected absence")
+    var tombstone: List<u8> = [0]
+    put_revision(mut tombstone, revision)
+    put_blob(mut tombstone, [])
+    let StorageReply.Found(found, nbt) = decode_reply(read, tombstone) else panic("expected tombstone")
+    assert(found == revision and nbt.is_empty())
+    tombstone.push(0)
+    assert(decode_reply(read, tombstone) == none)
+}
+
+@test
+fn mutation_replies_check_the_echoed_revision() {
+    let revision: Revision = [7; 16]
+    let delete = StorageRequest.Delete(RecordKind.Poi, ChunkPos { x: 0, z: 0 }, 1, none, revision)
+    let StorageReply.Conflict = decode_reply(delete, [4]) else panic("expected conflict")
+    var ack: List<u8> = [0]
+    put_revision(mut ack, revision)
+    let StorageReply.Accepted(accepted) = decode_reply(delete, ack) else panic("expected acknowledgement")
+    assert(accepted == revision)
+    ack[1] = 8
+    assert(decode_reply(delete, ack) == none)
+}
