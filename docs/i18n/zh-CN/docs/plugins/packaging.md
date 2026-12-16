@@ -40,6 +40,8 @@ issues = "https://example.org/homes/issues"
 license = "MIT"
 notes = "Homes can have names."
 description_file = "assets/description.md"
+commands = ["/home set <name>", "/home <name>"]
+trailer = "https://example.org/homes/trailer"
 
 [[directory.compatibility]]
 mc_version = "26.4"
@@ -55,6 +57,8 @@ players = "no_client_install"
 - `license`：该版本的许可证，写成不超过 256 字节的 SPDX 许可证表达式，例如 `MIT` 或 `Apache-2.0 OR MIT`。模组移植版的上游许可证仍写在 `license_or_permission` 中。
 - `notes`：该版本的更新内容，不超过 2000 个字符，可以分多行。
 - `description_file`：压缩包 `assets/` 目录中的一个 Markdown 文件，例如 `assets/description.md`，用于在插件目录页面介绍插件。它必须是 UTF-8，不超过 20000 个字符，除制表符和换行外，遵循与其他文本相同的字符规则。插件目录在上传时检查它，并在条目旁显示，但它不属于签名的条目。
+- `commands`：插件命令的用法，显示在插件目录页面上：最多 16 条，不能重复，每条不超过 128 个字符，并以 `/` 和命令名开头，例如 `/home set <name>`。
+- `trailer`：一个指向插件视频页面的 `https://` 链接，必须带路径，规则与 `homepage` 相同。插件目录页面链接到它，但不播放它。与介绍一样，`commands` 和 `trailer` 不属于签名的条目。
 - `[[directory.compatibility]]`（至少一行）：该版本支持的 Minecraft 版本和协议，以及它运行所需的 Calcite 版本。如果 `plugin.toml` 设置了 `mc_version` 或 `protocol`，每一行都必须与之一致。`players` 为 `no_client_install`，或者是一个 `[directory.compatibility.players]` 表，写明玩家需要安装的模组：`mod`、`mod_version`、`loader`、`loader_version`，以及可选的 `dependencies` 表（模组名称和版本）。条目中的每一行都会带上 `[dependencies]` 中的硬依赖。
 
 模组移植版需要添加 `[directory.port]` 表，包含 `upstream`、`project_page`（带路径的 `https://` 页面，不能是 `.jar` 或 `.zip` 下载）、`authors`、`maintainers` 和 `license_or_permission`，并且每一行都要写明 `players`。
