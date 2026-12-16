@@ -82,6 +82,7 @@ import std.fs.{list, remove_file}
 import std.time.{Instant, Timestamp}
 import storage.world.{read_gzipped}
 import storage.check.{check_world}
+import test.support.plugin_fixture.{build_plugin}
 import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 import std.process.{exit}
@@ -1821,7 +1822,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `crash`, `hops`, `rcon`, `server-ip` or `stop-hang`.
+    /// Only one phase: `crash`, `hops`, `plugins`, `rcon`, `server-ip` or `stop-hang`.
     only: String?
     /// A build from before the console channel (CAL-1756), which the stop-hang phase restarts
     /// into and back from before its hang.
@@ -1933,6 +1934,10 @@ pub fn main() {
     let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
     let discovery = services.url("/discovery")
     _ = unsafe { Thread.spawn(services) }
+    if args.only == some(String("plugins")) {
+        plugin_restart_server(program, discovery, dir)
+        return
+    }
     if args.only == some(String("hops")) {
         multi_hop_server(program, discovery, dir)
         return
@@ -1967,6 +1972,157 @@ pub fn main() {
     stop_hang_server(program.copy(), discovery.copy(), dir.copy(), older)
     crash_server(program, discovery, dir)
     println("same: players stay connected across a hot restart, and a crash comes back by itself")
+}
+
+const RESTART_PLUGIN: str = #"
+import calcite.{CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_TASK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_GLOBAL, RegionCtx, TASK_OWNER_GLOBAL}
+import calcite.kit.{Event}
+
+fn session() -> List<u8> {
+    return [10, 3, 0, 1, 110, 0, 0, 0, 42, 0]
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    let kept = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "run")!
+    ctx.log(LOG_LEVEL_INFO, "load kept {kept == session()}")!
+    if kept.is_empty() {
+        ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "run", session())!
+    }
+    _ = ctx.event_subscribe(EVENT_PLAYER_JOIN, 0)!
+    _ = ctx.event_subscribe(EVENT_HOT_RESTART_ADOPT, 0)!
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    ctx.message_send(MESSAGE_TARGET_GLOBAL, 0, 1, [17u8], 0)!
+    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 0, 2, [29u8])!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    if kind == CALL_KIND_EVENT {
+        let ctx = RegionCtx { token: token }
+        let event = Event.read(u32.wrap(target), ctx.invocation_input()!)!
+        let player = event.player("player")!
+        if target == u64(EVENT_PLAYER_JOIN) {
+            ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "run", session())!
+            ctx.log(LOG_LEVEL_INFO, "join")!
+        } else {
+            let kept = ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "run")!
+            ctx.log(LOG_LEVEL_INFO, "adopt kept {kept == session()}")!
+        }
+    } else {
+        let ctx = GlobalCtx { token: token }
+        let kept = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "run")!
+        let data = ctx.invocation_input()!
+        if kind == CALL_KIND_TASK and target == 2 {
+            ctx.log(LOG_LEVEL_INFO, "task kept {kept == session()} payload {data == [29u8]}")!
+        } else if kind == CALL_KIND_MESSAGE and target == 1 {
+            ctx.log(LOG_LEVEL_INFO, "mail kept {kept == session()} payload {data == [17u8]}")!
+        }
+    }
+    return 0
+}
+"#
+
+fn plugin_lines(lines: List<String>, from: usize, id: str, message: str) -> List<usize> {
+    var found = List<usize>()
+    for i in from..lines.len() {
+        if lines[i].ends_with("[{id}] {message}") { found.push(i) }
+    }
+    return found
+}
+
+fn plugin_restart_server(program: String, discovery: String, dir: String) {
+    let world = path.join(dir, "world-plugins")
+    prepare(world.copy(), Props { port: port6() })
+    calcite_properties(world.copy(), 30, "trusted-plugins=warm_native\nwasm-plugins=warm_wasm\n")
+    let ids: List<str> = ["warm_native", "warm_wasm"]
+    for id in ids {
+        assert(build_plugin(world.copy(), id, String(RESTART_PLUGIN), "\"events\", \"persistence\", \"messaging\"", id == "warm_wasm"), "the plugin restart rig needs calx and wasm-ld")
+    }
+    let wrapper = path.join(world.copy(), "restart-child.sh")
+    let starts = path.join(world.copy(), "restart-starts.txt")
+    let exe = program.replace("'", "'\"'\"'")
+    let log = starts.replace("'", "'\"'\"'")
+    put(wrapper.copy(), "#!/bin/sh\nprintf '%s %s\\n' \"$$\" \"$*\" >> '{log}'\nexec '{exe}' \"$@\"\n")
+    set_mode(wrapper.copy(), 0o755)!
+    let server = start_server(program, world.copy(), discovery)
+    var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port6(), server: server, start: unsafe { Instant.now() } }
+    check.expect_since(0, "Done (")
+    check.expect_since(0, "Loaded plugin warm_native 1.0.0 (native)")
+    check.expect_since(0, "Loaded plugin warm_wasm 1.0.0 (wasm)")
+    let player = check.connect("Frank", false)
+    for id in ids { check.expect_since(0, "[{id}] join") }
+    check.all_in("before the plugin restart")
+
+    let success = check.lines.len()
+    check.enter("restart into {wrapper}")
+    check.expect_since(success, "Took over 1 players")
+    check.expect_since(success, "is running, so this one lets go")
+    for id in ids {
+        check.expect_since(success, "[{id}] adopt kept true")
+        check.expect_since(success, "[{id}] task kept true payload true")
+        check.expect_since(success, "[{id}] mail kept true payload true")
+    }
+    check.pump(250)
+    check.all_in("after the plugin restart")
+    if check.players[player].logins.len() != 1 or check.count("Frank joined the game") != 1 or check.count("Frank left the game") != 0 {
+        check.abort("the successful plugin restart did not keep Frank's play session")
+    }
+    let release = first_line_since(check.lines, success, "is running, so this one lets go")
+    for id in ids {
+        let adopt = plugin_lines(check.lines, success, id, "adopt kept true")
+        let tasks = plugin_lines(check.lines, success, id, "task kept true payload true")
+        if plugin_lines(check.lines, success, id, "load kept true").len() != 1 or not plugin_lines(check.lines, success, id, "load kept false").is_empty() or adopt.len() != 1 or adopt[0] >= release or tasks.len() != 1 or tasks[0] <= release or plugin_lines(check.lines, success, id, "mail kept true payload true").len() != 1 or not plugin_lines(check.lines, success, id, "join").is_empty() {
+            check.abort("{id} did not carry its state and run its work once")
+        }
+    }
+    let rollback = check.lines.len()
+    once(world.copy(), "die=go:exit")
+    check.enter("restart into {wrapper}")
+    check.expect_since(rollback, "Took over 1 players")
+    check.expect_since(rollback, "RESTART FAILED after the new process took over")
+    for id in ids {
+        check.expect_since(rollback, "[{id}] task kept true payload true")
+        check.expect_since(rollback, "[{id}] mail kept true payload true")
+    }
+    check.expect_since(rollback, "Holding a player whose server connection ended")
+    let began = check.now()
+    while check.players[player].logins.len() < 2 or not check.players[player].placed {
+        check.all_in("during plugin restart rollback")
+        if check.now() - began >= WAIT_MS { check.abort("Frank was not returned to the original server after rollback") }
+        check.pump(20)
+    }
+    check.all_in("after plugin restart rollback")
+    let failed = first_line_since(check.lines, rollback, "RESTART FAILED after the new process took over")
+    for id in ids {
+        let tasks = plugin_lines(check.lines, rollback, id, "task kept true payload true")
+        let mail = plugin_lines(check.lines, rollback, id, "mail kept true payload true")
+        if plugin_lines(check.lines, rollback, id, "load kept true").len() != 1 or tasks.len() != 1 or tasks[0] <= failed or mail.len() != 1 or mail[0] <= failed {
+            check.abort("{id} did not resume its original work exactly once after rollback")
+        }
+    }
+    let launched = start_lines(starts)
+    if launched.len() != 2 or not launched.all(|s| s.contains("--prewarm")) {
+        check.abort("expected one pre-warmed child per restart, got {launched}")
+    }
+    let first = launched[0][..(launched[0].find(" ") ?? 0)]
+    let second = launched[1][..(launched[1].find(" ") ?? 0)]
+    let holding = first_line_since(check.lines, rollback, "new process ({second}) has the players")
+    if first == second or not check.lines[release].contains("new process ({first})") or holding >= failed {
+        check.abort("the pre-warmed child processes were not the processes that took over: {launched}")
+    }
+    check.enter(String("stop"))
+    let stopped = check.server.wait()
+    if not stopped.status.success() { die("hot_restart: the plugin server ended with {stopped.status}") }
+    println("plugins: native and WASM kept session data, tasks and mail across pre-warmed takeover and rollback")
 }
 
 // The main server: two players, Alice and Bob, through restarts of every kind.
