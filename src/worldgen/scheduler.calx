@@ -191,15 +191,15 @@ fn z_of(n: i64) -> i32 {
 }
 
 // A job: how many of the nodes it needs aren't done, what it's doing, the nodes that wait
-// for it, and where it came among the nodes made, for a decoration that goes in the order it
-// was asked for (CAL-903).
+// for it, and the sequence of the want that added it, with the order within that want
+// as a tiebreaker for decorations (CAL-1881).
 struct Node {
     missing: u32
     state: u8
     refs_saved_while_out: bool = false
     dependents: List<i64>
     starts_requested: bool = false
-    asked: u64 = 0
+    asked: (u64, u64) = (0, 0)
 }
 
 // What a scheduler started again carries on with of a chunk the one before it parked, as the
@@ -324,7 +324,8 @@ pub struct Scheduler {
     /// `FEATURES` step a ticket needs and no other (CAL-903, CAL-847); else for each 2 or less from
     /// it of a lower rank, so a chunk is a pure function of where it is (D214).
     pub by_asking: bool = false
-    // How many nodes it's made, each node's `asked`.
+    // Unsequenced wants (such as spawn) follow the sequenced wants admitted so far.
+    last_ask_seq: u64 = 0
     made_nodes: u64 = 0
     /// Whether a decoration waits to be let go, `permit`, as a replay's generator decorates in
     /// the order the recording's did, which the server recorded (CAL-903).
@@ -439,9 +440,11 @@ impl Scheduler {
     }
 
     /// Asks for the chunk at `x`, `z` finished, with every job it needs.
-    pub fn want(mut self, x: i32, z: i32) {
+    pub fn want(mut self, x: i32, z: i32, ask_seq: u64 = 0) {
         let n = node(FINISH, x, z)
-        _ = self.need(n)
+        self.last_ask_seq = self.last_ask_seq.max(ask_seq)
+        let seq = if ask_seq == 0 { self.last_ask_seq } else { ask_seq }
+        _ = self.need(n, seq)
         if self.urgent_chunks.contains(chunk_key(x, z)) {
             self.prioritize_node(n)
         }
@@ -454,14 +457,16 @@ impl Scheduler {
     /// its chunk to `INITIALIZE_LIGHT` (CAL-901): it's handed back, `take_snapshot`, once it is,
     /// unless not `hand`, as the server has it already, and again as each decoration beside it
     /// changes it, till it's finished.
-    pub fn want_decorated(mut self, x: i32, z: i32, hand: bool) {
+    pub fn want_decorated(mut self, x: i32, z: i32, hand: bool, ask_seq: u64 = 0) {
         let k = chunk_key(x, z)
         self.init_wanted.insert(k, true)
         if not hand {
             self.init_quiet.insert(k, true)
         }
         let n = node(DECORATE, x, z)
-        if self.need(n) {
+        self.last_ask_seq = self.last_ask_seq.max(ask_seq)
+        let seq = if ask_seq == 0 { self.last_ask_seq } else { ask_seq }
+        if self.need(n, seq) {
             self.snapshot_due(k)
         }
         if self.urgent_chunks.contains(k) {
@@ -479,16 +484,20 @@ impl Scheduler {
         if keys.is_empty() {
             return
         }
-        for _ in 0..self.queues.len() {
-            self.urgent_ready.push(Deque<i64>())
-        }
         for k in keys {
-            self.urgent_chunks.insert(k)
-            let x = i32.wrap(k)
-            let z = i32.wrap(k >> 32)
-            self.prioritize_node(node(FINISH, x, z))
-            self.prioritize_node(node(DECORATE, x, z))
+            self.add_urgent_chunk(i32.wrap(k), i32.wrap(k >> 32))
         }
+    }
+
+    pub fn add_urgent_chunk(mut self, x: i32, z: i32) {
+        if self.urgent_ready.is_empty() {
+            for _ in 0..self.queues.len() {
+                self.urgent_ready.push(Deque<i64>())
+            }
+        }
+        self.urgent_chunks.insert(chunk_key(x, z))
+        self.prioritize_node(node(FINISH, x, z))
+        self.prioritize_node(node(DECORATE, x, z))
     }
 
     fn prioritize_node(mut self, n: i64) {
@@ -1737,12 +1746,12 @@ impl Scheduler {
 
     // Makes the node, unless it's made, waiting for the nodes it needs; whether it's done. A look
     // at a chunk already looked at is done at once (D334).
-    fn need(mut self, n: i64) -> bool {
+    fn need(mut self, n: i64, ask_seq: u64 = 0) -> bool {
         if self.nodes.contains(n) {
             return self.nodes[n].state == DONE
         }
         self.made_nodes += 1
-        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: self.made_nodes })
+        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: (ask_seq, self.made_nodes) })
         if kind_of(n) == PEEK {
             if self.seeds.contains(chunk_key(x_of(n), z_of(n))) {
                 self.nodes[n].state = DONE
@@ -1785,9 +1794,10 @@ impl Scheduler {
     // Whether it's done.
     fn expand(mut self, n: i64) -> bool {
         var missing: u32 = 0
+        let seq = self.nodes[n].asked.0
         let deps = self.needs(n)
         for d in deps {
-            if not self.need(d) {
+            if not self.need(d, seq) {
                 if self.urgent_nodes.contains(n) {
                     self.prioritize_node(d)
                 }
@@ -2100,7 +2110,7 @@ impl Scheduler {
             if self.by_asking or self.scripted {
                 // Those 2 or less from it asked for before it and not decorated yet; in a
                 // replay, none, as it goes when it's let go, in the recording's order.
-                let asked = if self.scripted or not self.nodes.contains(n) { 0u64 } else { self.nodes[n].asked }
+                let asked = if self.scripted or not self.nodes.contains(n) { (0u64, 0u64) } else { self.nodes[n].asked }
                 for dz in -2..3 {
                     for dx in -2..3 {
                         let other = node(DECORATE, x + dx, z + dz)

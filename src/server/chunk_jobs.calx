@@ -4523,6 +4523,7 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 enum GenIn {
     ChunkWait(List<i64>)
     ForwardChunks(List<i64>)
+    RenewOnOverflow(Sender<bool>)
     Make(GenWork)
     /// An `ask_chunk` sequence served from disk/cache without reaching `Make` (CAL-1795).
     AskDone(u64)
@@ -4643,7 +4644,7 @@ struct GenWork {
     lit: SavedChunk? = none
     // Whether the server wants it decorated and no further, for a level-34 holder (CAL-901).
     init: bool = false
-    // Monotonic `ChunkJobs.ask_chunk` sequence, or 0 for an internal reread (CAL-1795).
+    // Monotonic `ChunkJobs.ask_chunk` sequence, or 0 for unsequenced work (CAL-1795).
     ask_seq: u64 = 0
     queued_ns: u64 = 0
 }
@@ -5233,9 +5234,10 @@ struct GenState {
     epoch: u32 = 0
     // Bounded active-wants window fed into `Scheduler`: extra wants (both `init` and full) wait in
     // `want_queue` until an active chunk completes or drops, bounding `Scheduler.protos` RAM.
-    want_queue: Deque<(i32, i32, bool)> = Deque<(i32, i32, bool)>()
+    want_queue: Deque<(i32, i32, bool, u64)> = Deque<(i32, i32, bool, u64)>()
     want_queued: OpenHashSet<i64> = OpenHashSet<i64>()
     want_full: OpenHashSet<i64> = OpenHashSet<i64>()
+    renew_on_overflow: Sender<bool>? = none
     sched_active: OpenHashSet<i64> = OpenHashSet<i64>()
     // Periodic trim counter on GenThread so freed `Filled.states` large blocks don't pile up in
     // `calx_alloc`'s 256 MiB large-block cache during sustained high-speed flight.
@@ -5985,6 +5987,7 @@ impl GenOut {
                 self.terrain_fence(mut s)
             },
             GenIn.ResumeTerrain => s.paused = false,
+            GenIn.RenewOnOverflow(reply) => s.renew_on_overflow = some(reply),
             GenIn.PeekLines(to) => {
                 var reply = to
                 reply.send(s.lines.copy())
@@ -6302,6 +6305,10 @@ impl GenOut {
                 s.renew_due = true
             }
         }
+        let renew_overflow = s.renew_on_overflow != none and not s.want_queued.is_empty()
+        if renew_overflow {
+            s.renew_due = true
+        }
         // The scheduler starts again, or the server stops, once no chunk's out, so what it keeps
         // part-way is all there to save; till then no more goes out (CAL-114). Stopping, what the
         // last decorations changed of the chunks the server holds decorated and no further goes
@@ -6321,6 +6328,11 @@ impl GenOut {
             } else {
                 sched = renewed(mut s, sched, mut self)
                 s.renew_due = false
+                if renew_overflow {
+                    let ack = s.renew_on_overflow.take()!
+                    var reply = ack
+                    reply.send(true)
+                }
                 progressed = true
             }
         }
@@ -6332,20 +6344,23 @@ impl GenOut {
         let proto_cap = if bulk { (s.workers * 24).max(384usize).min(1024usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
             let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
-            let (wx, wz, winit) = next_w
+            let (wx, wz, winit, seq) = next_w
             let wk = chunk_key(wx, wz)
             if not s.want_queued.contains(wk) or not s.asked.contains(wk) {
                 s.want_queued.remove(wk)
                 s.want_full.remove(wk)
                 continue
             }
+            if s.asked[wk][0].ask_seq != seq {
+                continue
+            }
             s.want_queued.remove(wk)
             let full = not winit or s.want_full.contains(wk)
             s.want_full.remove(wk)
             if full {
-                sched.want(wx, wz)
+                sched.want(wx, wz, seq)
             } else {
-                sched.want_decorated(wx, wz, true)
+                sched.want_decorated(wx, wz, true, seq)
             }
             s.sched_active.insert(wk)
             progressed = true
@@ -6722,7 +6737,7 @@ impl GenOut {
                     s.want_full.insert(key)
                 } else if let g = s.sched.take() {
                     var sched = g
-                    sched.want(x, z)
+                    sched.want(x, z, w.ask_seq)
                     s.sched_active.insert(key)
                     s.sched = some(sched)
                 }
@@ -6734,9 +6749,10 @@ impl GenOut {
                 s.reread = Map<i64, bool>()
             }
             s.reread.insert(key, true)
-            s.to_io.send(Ask.Chunk(w.pos, 0))
+            s.to_io.send(Ask.Chunk(w.pos, w.ask_seq))
         } else {
             let init = w.init
+            let seq = w.ask_seq
             s.asked.insert(key, [w])
             if s.reread.contains(key) {
                 // Not there when it was read again: it's made again from nothing, by a
@@ -6745,8 +6761,8 @@ impl GenOut {
                 _ = s.reread.remove(key)
                 _ = s.full_unwritten.remove(key)
                 s.renew_due = true
-            } else if not s.closing and s.sched_active.len() >= MAX_SCHED_ACTIVE {
-                s.want_queue.push_last((x, z, init))
+            } else if not s.closing and (s.sched_active.len() >= MAX_SCHED_ACTIVE or not s.want_queued.is_empty()) {
+                s.want_queue.push_last((x, z, init, seq))
                 s.want_queued.insert(key)
                 if not init {
                     s.want_full.insert(key)
@@ -6754,9 +6770,9 @@ impl GenOut {
             } else if let g = s.sched.take() {
                 var sched = g
                 if init {
-                    sched.want_decorated(x, z, true)
+                    sched.want_decorated(x, z, true, seq)
                 } else {
-                    sched.want(x, z)
+                    sched.want(x, z, seq)
                 }
                 s.sched_active.insert(key)
                 s.sched = some(sched)
@@ -6852,6 +6868,7 @@ impl GenOut {
         if what == INIT_FINISH {
             if not s.init_held.contains(key) {
                 if let ws = s.asked.remove(key) {
+                    let seq = ws[0].ask_seq
                     var upgraded = List<GenWork>()
                     for w in ws {
                         var nw = w.copy()
@@ -6864,7 +6881,7 @@ impl GenOut {
                     } else if let g = s.sched.take() {
                         var sched = g
                         sched.unwant_decorated(pos.x, pos.z)
-                        sched.want(pos.x, pos.z)
+                        sched.want(pos.x, pos.z, seq)
                         s.sched_active.insert(key)
                         s.sched = some(sched)
                     }
@@ -6877,7 +6894,7 @@ impl GenOut {
                         if s.want_queued.contains(key) {
                             s.want_full.insert(key)
                         } else {
-                            sched.want(pos.x, pos.z)
+                            sched.want(pos.x, pos.z, s.asked[key][0].ask_seq)
                             s.sched_active.insert(key)
                         }
                     }
@@ -7081,9 +7098,9 @@ impl GenOut {
 }
 
 // A scheduler started again from `old`, with nothing made but the strongholds' rings it
-// found, of the next epoch, wanting each chunk asked for and not handed back, nearest the
-// chunk wanted last first, and the chunk the spawn's search is trying. What the old one has
-// out is let go as it comes back: its ring searches, as no chunk's out. What it kept part-way
+// found, of the next epoch, wanting each chunk asked for and not handed back in ask order,
+// and the chunk the spawn's search is trying. What the old one has out is let go as it comes
+// back: its ring searches, as no chunk's out. What it kept part-way
 // is saved, to carry on from (CAL-114), and the new one knows each chunk finished and not yet
 // written as full, and decorates the terrain this run saved by rank, as the old one would have,
 // so what it makes is what the old one would have.
@@ -7116,39 +7133,37 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
         }
     }
     s.init_saved = Map<i64, bool>()
-    var keys = List<i64>()
-    for (k, _) in s.asked {
-        keys.push(k)
+    var order = List<(u64, i64, bool)>()
+    for (k, works) in s.asked {
+        var init = true
+        for w in works {
+            init = init and w.init
+        }
+        order.push((works[0].ask_seq, k, init))
     }
-    var last: i64 = 0
-    if let r = s.recent.last() {
-        last = r.0
-    }
-    let lx = i32.wrap(last)
-    let lz = i32.wrap(last >> 32)
-    var order = List<i64>()
-    for i in 0..keys.len() {
-        let away = (i32.wrap(keys[i]) - lx).abs().max((i32.wrap(keys[i] >> 32) - lz).abs())
-        order.push((i64(away) << 32) | i64.wrap(i))
-    }
-    order.sort()
+    order.sort_by(|a, b| (a.0, a.1).cmp((b.0, b.1)))
     s.sched_active.clear()
     s.want_queued.clear()
     s.want_full.clear()
     s.want_queue.clear()
     let bulk = s.bulk
     let active_cap = sched_active_cap(bulk, s.workers)
-    for o in order {
-        let k = keys[usize.wrap(o & 0xFFFFFFFF)]
+    for (seq, k, init) in order {
         let kx = i32.wrap(k)
         let kz = i32.wrap(k >> 32)
         if s.sched_active.len() < active_cap {
-            fresh.want(kx, kz)
+            if init {
+                fresh.want_decorated(kx, kz, true, seq)
+            } else {
+                fresh.want(kx, kz, seq)
+            }
             s.sched_active.insert(k)
         } else {
-            s.want_queue.push_last((kx, kz, false))
+            s.want_queue.push_last((kx, kz, init, seq))
             s.want_queued.insert(k)
-            s.want_full.insert(k)
+            if not init {
+                s.want_full.insert(k)
+            }
         }
     }
     if let find = s.spawn {
@@ -7172,7 +7187,36 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     return fresh
 }
 
-fn pop_forward_want(s: mut GenState) -> (i32, i32, bool)? {
+fn earlier_queued_want(s: GenState, k: i64) -> i64? {
+    let seq = s.asked[k][0].ask_seq
+    if seq == 0 { return none }
+    let x = i32.wrap(k)
+    let z = i32.wrap(k >> 32)
+    // Full wants add the 3 by 3 around their center. Two decorations two apart can
+    // affect each other, so two full wants can conflict up to four chunks apart.
+    let reach = if s.want_full.contains(k) { 4 } else { 3 }
+    var first = seq
+    var earlier: i64? = none
+    for dz in -reach..=reach {
+        for dx in -reach..=reach {
+            let other = chunk_key(x + dx, z + dz)
+            if not s.want_queued.contains(other) or not s.asked.contains(other) {
+                continue
+            }
+            if not s.want_full.contains(other) and dx.abs().max(dz.abs()) == reach {
+                continue
+            }
+            let old = s.asked[other][0].ask_seq
+            if old > 0 and old < first {
+                earlier = some(other)
+                first = old
+            }
+        }
+    }
+    return earlier
+}
+
+fn pop_forward_want(s: mut GenState) -> (i32, i32, bool, u64)? {
     var pending = false
     for k in s.forward_wants {
         if s.want_queued.contains(k) {
@@ -7186,9 +7230,9 @@ fn pop_forward_want(s: mut GenState) -> (i32, i32, bool)? {
     let count = s.want_queue.len()
     for i in 0..count {
         let w = s.want_queue.pop_first() else break
-        let (x, z, _) = w
+        let (x, z, _, seq) = w
         let k = chunk_key(x, z)
-        if s.forward_keys.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) {
+        if s.forward_keys.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) and s.asked[k][0].ask_seq == seq and earlier_queued_want(s, k) == none {
             for _ in i + 1..count {
                 let rest = s.want_queue.pop_first() else break
                 s.want_queue.push_last(rest)
@@ -7206,23 +7250,24 @@ fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
     if before >= cap {
         return false
     }
-    for k in s.urgent_wants {
-        if not s.want_queued.contains(k) or not s.asked.contains(k) {
-            continue
+    for target in s.urgent_wants {
+        while s.sched_active.len() < cap and s.want_queued.contains(target) and s.asked.contains(target) {
+            var k = target
+            while let earlier = earlier_queued_want(s, k) { k = earlier }
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            let seq = s.asked[k][0].ask_seq
+            sched.add_urgent_chunk(x, z)
+            if s.want_full.contains(k) {
+                sched.want(x, z, seq)
+            } else {
+                sched.want_decorated(x, z, true, seq)
+            }
+            s.want_queued.remove(k)
+            s.want_full.remove(k)
+            s.sched_active.insert(k)
         }
-        let x = i32.wrap(k)
-        let z = i32.wrap(k >> 32)
-        if s.want_full.contains(k) {
-            sched.want(x, z)
-        } else {
-            sched.want_decorated(x, z, true)
-        }
-        s.want_queued.remove(k)
-        s.want_full.remove(k)
-        s.sched_active.insert(k)
-        if s.sched_active.len() == cap {
-            break
-        }
+        if s.sched_active.len() == cap { break }
     }
     if s.sched_active.len() == before {
         return false
@@ -8913,6 +8958,12 @@ impl ChunkJobs {
         return rx
     }
 
+    pub fn renew_on_overflow_for_test(mut self) -> Receiver<bool> {
+        let rx = Receiver<bool>()
+        if let gen = mut self.to_gen { gen.send(GenIn.RenewOnOverflow(rx.sender())) }
+        return rx
+    }
+
     pub fn hold_gen_start(mut self) -> Sender<bool> {
         let rx = Receiver<bool>()
         let tx = rx.sender()
@@ -9124,6 +9175,32 @@ pub fn check_chunk_wait_headroom(waker: Waker) {
     assert(promote_chunk_waits(mut s, mut sched))
     assert(s.sched_active.len() == cap and s.sched_active.contains(next))
     assert(s.want_queue.len() == 1 and s.want_queued.contains(chunk_key(last - 1, 0)))
+}
+
+pub fn check_renewed_ask_order(waker: Waker) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    let sched = Scheduler.new(structures, [])
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    let last = i32.wrap(MAX_SCHED_ACTIVE) + 2
+    s.init_asks.insert(chunk_key(0, 0), true)
+    s.init_asks.insert(chunk_key(last - 2, 0), true)
+    for x in 0..last {
+        let pos = ChunkPos { x: x, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [], ask_seq: u64.wrap(x) + 1 }))
+    }
+    assert(s.want_queue.len() == 2)
+    let last_key = chunk_key(last - 1, 0)
+    assert(earlier_queued_want(s, last_key) == some(chunk_key(last - 2, 0)))
+    let old = s.sched.take()!
+    let fresh = renewed(mut s, old, mut out)
+    assert(s.sched_active.contains(chunk_key(0, 0)), "renewal left the first ask behind")
+    assert(fresh.wants_decorated(0, 0), "renewal lost the active decoration-only ask")
+    assert(not s.want_full.contains(chunk_key(last - 2, 0)), "renewal upgraded the queued decoration-only ask")
+    assert(s.want_queue.pop_first() == some((last - 2, 0, true, u64.wrap(last) - 1)))
+    assert(s.want_queue.pop_first() == some((last - 1, 0, false, u64.wrap(last))))
 }
 
 /// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` (still held
