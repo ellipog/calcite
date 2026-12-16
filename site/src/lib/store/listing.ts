@@ -74,6 +74,8 @@ export interface ApiListing {
 	published: Record<string, number>;
 	icon: Image | null;
 	gallery: Image[];
+	/** The approved trailer, a WebM file on the media host. */
+	video: Image | null;
 	/** The release's Markdown description: only /api/v1/listings/<id> sends it. */
 	description: string | null;
 	/** How its commands are used, each starting with `/`. */
@@ -91,6 +93,7 @@ export interface Listing {
 	publisher: Account;
 	icon?: Image;
 	gallery: Image[];
+	video?: Image;
 	banner: BannerArt;
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
@@ -181,6 +184,7 @@ export function apiListingOf(v: unknown): ApiListing | null {
 		published,
 		icon: imageOf(v.icon),
 		gallery: Array.isArray(v.gallery) ? v.gallery.map(imageOf).filter((g): g is Image => g !== null) : [],
+		video: imageOf(v.video),
 		description: text(v.description) ?? null,
 		commands: Array.isArray(v.commands) ? [...new Set(v.commands.filter(isCommand))].slice(0, COMMANDS_MAX) : [],
 		trailer: httpsUrl(text(v.trailer)),
@@ -248,6 +252,7 @@ export function listingOf(l: ApiListing): Listing {
 		publisher: l.publisher,
 		...(l.icon ? { icon: l.icon } : {}),
 		gallery: l.gallery,
+		...(l.video ? { video: l.video } : {}),
 		banner: bannerOf(l.id),
 		...(e.license ? { license: e.license } : {}),
 		...(l.description ? { description: l.description } : {}),

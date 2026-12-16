@@ -7,6 +7,8 @@ description: Reinicios en caliente, recuperación ante fallos, diario de rescate
 
 Calcite es código abierto bajo la [Licencia MIT](../LICENSE). Cualquiera puede ejecutar u ofrecer Calcite, incluidas empresas de alojamiento y paneles de control, sin licencia aparte ni registro. Conserva `LICENSE` y `NOTICE` en las copias que distribuyas, como exige la Licencia MIT.
 
+Para el directorio de plugins y el sitio de publicación, consulta la [guía de operaciones de Store](../../../store-operations.md) (en inglés).
+
 ## Reinicios en caliente {#hot-restarts}
 
 Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.

@@ -71,7 +71,7 @@ export function uploadPath({ notes, tag }: Said = {}): string {
 
 export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
 
-export type MediaKind = 'icon' | 'gallery';
+export type MediaKind = 'icon' | 'gallery' | 'trailer';
 export type MediaState = 'pending' | 'approved' | 'rejected';
 
 /** A listing's media file, as GET /api/v1/ids/<id>/media sends it to the ID's owner. */
@@ -97,6 +97,13 @@ export interface MediaItem {
 export const GALLERY_IMAGES = 8;
 export const ALT_MAX = 200;
 export const MEDIA_TYPES = 'image/png,image/jpeg';
+
+/** A trailer the directory takes: a WebM file of at most 50 MiB and 60 seconds, its frame at most
+ *  1920 by 1080 either way up. */
+export const TRAILER_TYPE = 'video/webm';
+export const TRAILER_MB = 50;
+export const TRAILER_SECONDS = 60;
+export const TRAILER_FRAME = { long: 1920, short: 1080 } as const;
 
 export const mediaOf = (id: string) => api<{ id: string; media: MediaItem[] }>('GET', `/ids/${enc(id)}/media`).then((r) => r.media);
 export const uploadMedia = (token: string, id: string, kind: MediaKind, alt: string, file: Blob) =>
@@ -132,10 +139,35 @@ export function galleryOf(media: MediaItem[]): MediaItem[] {
 	return media.filter((m) => m.kind === 'gallery' && m.state !== 'rejected').sort((a, b) => a.position - b.position);
 }
 
+function nextOf(media: MediaItem[], kind: MediaKind): MediaItem | null {
+	const of = media.filter((m) => m.kind === kind);
+	return of.find((m) => m.state === 'pending') ?? of.find((m) => m.state === 'approved') ?? null;
+}
+
 /** The icon a listing shows next: a pending one over the approved one it replaces. */
-export function iconOf(media: MediaItem[]): MediaItem | null {
-	const icons = media.filter((m) => m.kind === 'icon');
-	return icons.find((m) => m.state === 'pending') ?? icons.find((m) => m.state === 'approved') ?? null;
+export const iconOf = (media: MediaItem[]) => nextOf(media, 'icon');
+
+/** The trailer a listing plays next, the same way. */
+export const trailerOf = (media: MediaItem[]) => nextOf(media, 'trailer');
+
+export type TrailerProblem = 'type' | 'size' | 'length' | 'frame';
+
+/** Why the directory would refuse `file` as a trailer, by its type and size and, once the browser
+ *  has read them, its length and frame; null when it wouldn't. A length the browser can't tell is
+ *  left to the directory. */
+export function trailerProblem(
+	file: { type: string; name: string; size: number },
+	read?: { duration: number; width: number; height: number },
+): TrailerProblem | null {
+	const webm = file.type === TRAILER_TYPE || (file.type === '' && file.name.toLowerCase().endsWith('.webm'));
+	if (!webm) return 'type';
+	if (file.size > TRAILER_MB * 1024 * 1024) return 'size';
+	if (!read) return null;
+	if (Number.isFinite(read.duration) && read.duration > TRAILER_SECONDS) return 'length';
+	const long = Math.max(read.width, read.height);
+	const short = Math.min(read.width, read.height);
+	if (long > TRAILER_FRAME.long || short > TRAILER_FRAME.short) return 'frame';
+	return null;
 }
 
 /** The gallery's SHA-256s with the one at `from` moved by `by` places. */

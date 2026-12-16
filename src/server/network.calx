@@ -24,6 +24,7 @@ import server.tick_rate.{Sprinting, TickRate}
 import server.properties.{parse_connection_ids}
 import java.properties.{Properties}
 import java.long_set.{LongOpenHashSet}
+import java.object_set.{StringOpenHashSet}
 import java.uuid.{Uuid}
 import json.gson.{pretty_plain}
 import json.tree.{Json, Member, parse as parse_json}
@@ -9753,6 +9754,18 @@ impl Network {
         self.console_lines.push(line.copy())
     }
 
+    pub fn take_console_lines(mut self) -> List<String> {
+        let lines = self.console_lines.copy()
+        self.console_lines.clear()
+        return lines
+    }
+
+    pub fn restore_console_lines(mut self, lines: own List<String>) {
+        var queued = lines
+        queued.extend(self.take_console_lines())
+        self.console_lines = queued
+    }
+
     // `handleConsoleInputs`, after the tick's connections, as the dedicated server's
     // `tickConnection` runs it (D432): each line typed into the console since, in the order it
     // came, as a command from the console, which may run any, as `Commands.performPrefixedCommand`
@@ -9875,9 +9888,10 @@ impl Network {
     /// the `Performance stats`' `Random tick rate`, the game rule; and its `Active Data Packs`,
     /// once a reload has changed them (CAL-958); its `Available Data Packs`, once they've been
     /// found again, and the errors it caught and carried on from (CAL-1131).
-    pub fn watchdog_details(self) -> ServerNow {
+    pub fn watchdog_details(self, level_stats: bool = false) -> ServerNow {
         var players_shown = String()
         var n = 0
+        var by_level = Map<usize, usize>()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -9888,13 +9902,44 @@ impl Network {
                 }
                 players_shown.push_str("ServerPlayer['{player_name(con)}'/{con.player.entity_id}, l='ServerLevel[{self.level_name}]', x={format_fixed(con.player.x, 2)}, y={format_fixed(con.player.y, 2)}, z={format_fixed(con.player.z, 2)}]")
                 n += 1
+                if level_stats {
+                    let d = con.player.dim
+                    by_level.insert(d, (by_level.get(d) ?? 0) + 1)
+                }
             }
         }
         var available: String? = none
         if let known = self.packs_known {
             available = some(pack_list(known))
         }
-        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
+        var stats = List<String>()
+        if level_stats {
+            for d in self.all_levels() {
+                let players = by_level.get(d) ?? 0
+                var types = List<String>()
+                var manager = String("0,0,0,0,0,0,0")
+                if let es = self.entities[d] {
+                    let (known, sections) = es.list.watchdog_counts(mut types)
+                    for (id, tag) in es.kept {
+                        if not es.list.hidden(id) {
+                            if let Tag.Compound(data) = tag {
+                                if data.contains("id") {
+                                    if let Tag.Str(name) = data["id"] {
+                                        types.push(name.copy())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    manager = "{known + es.kept.len()},{types.len()},{sections},{es.loads.len()},{es.visible.len()},{es.inbox.len()},{es.to_unload.len()}"
+                }
+                let block_types = self.levels[d].watchdog_block_entity_types()
+                let (block_ticks, fluid_ticks) = self.levels[d].tick_count()
+                let chunks = self.levels[d].dm.visible_chunk_count()
+                stats.push("{self.world.dims[d].id}: players: {players}, entities: {manager} [{watchdog_type_counts(types)}], block_entities: {block_types.len()} [{watchdog_type_counts(block_types)}], block_ticks: {block_ticks}, fluid_ticks: {fluid_ticks}, chunk_source: {chunks}")
+            }
+        }
+        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", level_stats: stats.join(",\n"), packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
     }
 
     /// What asks each started dimension's generator what it's working on, by the dimension's
@@ -10922,7 +10967,7 @@ impl Network {
             }
             let id = self.world.dims[d].id.copy()
             let slug = "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")
-            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}" }))
+            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
         }
         return out
     }
@@ -86443,9 +86488,7 @@ impl Network {
                 }
                 let dropping = self.drop_tables(d, adjusted, x, y, z)
                 self.lend_breaking_player(con, d, dropping)
-                // Where its roll may be refused, the world's maps are lent for it too, as they were
-                // where it was rolled ahead of the break (CAL-1685); elsewhere as before.
-                let lent_drops = self.cancellable_loot() and self.maps_acquire(d)
+                let lent_drops = self.maps_acquire(d)
                 self.levels[d].refusing_drops = refusing
                 self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
                 self.levels[d].refusing_drops = false
@@ -99994,7 +100037,7 @@ impl Network {
                 self.plugins_at_profile_start()
                 self.profile_source = some((source, self.source_owner(source)))
                 self.perf_profile_owned = false
-                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, opts.local_only, opts.share)
+                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
                 return 1
             },
@@ -100084,6 +100127,10 @@ impl Network {
         }
     }
 
+    fn profile_will_upload(self, local_only: bool) -> bool {
+        return self.profiler.upload_enabled and not local_only and not self.link.replaying()
+    }
+
     fn finish_user_profile(mut self, source: Source, override_share: bool?, override_local: bool?) {
         let loc = self.source_locale(source)
         self.profile_source = none
@@ -100094,7 +100141,7 @@ impl Network {
         if let p = saved.copy() {
             self.profiler.last_path = some(p)
         }
-        let will_upload = self.profiler.upload_enabled and not res.local_only and not self.link.replaying()
+        let will_upload = self.profile_will_upload(res.local_only)
         for msg in format_profile_summary_in(res.copy(), saved.copy(), will_upload, res.share, self.profiler.upload_url.copy(), loc) {
             self.success(source, msg.copy(), false)
         }
@@ -108409,6 +108456,9 @@ impl Network {
         }
         // A quit handler changes the save, not the live entity or anyone's tab list.
         if departing { return true }
+        if was_spectator != (mode == GameType.Spectator) {
+            self.clear_waypoint_defaults()
+        }
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         var who: Uuid? = none
@@ -135378,6 +135428,28 @@ fn max(a: i32, b: i32) -> i32 {
     return if a > b { a } else { b }
 }
 
+fn watchdog_type_counts(types: List<String>) -> String {
+    var order = StringOpenHashSet.new()
+    var counts = Map<String, usize>()
+    for name in types {
+        _ = order.add(name.copy())
+        counts.insert(name.copy(), (counts.get(name) ?? 0) + 1)
+    }
+    var rows = List<(String, usize, usize)>()
+    var names = order.values()
+    names.reverse()
+    for name in names {
+        rows.push((name.copy(), counts[name], rows.len()))
+    }
+    rows.sort_by(|a, b| if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) })
+    var top = List<String>()
+    for i in 0..rows.len().min(5) {
+        let (name, count, _) = rows[i]
+        top.push("{name}:{count}")
+    }
+    return top.join(",")
+}
+
 // The player as the login listener's `getUserName` gives them: the name they gave and the
 // address, or the address alone before the name came.
 // The player's name, as vanilla's `getPlainTextName` gives it.
@@ -140554,6 +140626,32 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
 }
 
 @test
+fn profile_command_reports_uploads_off() {
+    for replay in [false, true] {
+        let net = Net.new()!
+        let (network, _, _) = connected_server(net)
+        var server = network
+        let dir = temp_dir()!
+        var logs = List<Entry>()
+        server.set_access(Access.load(dir.copy(), false, mut logs))
+        server.profiler.upload_enabled = replay
+        if replay {
+            var recording = Link.record(net)
+            server.link = Link.replay(recording.take_log())!
+        }
+        let source = server.console_source()
+        _ = server.profile_command(source, ProfileAction.Start(String("--share")))!
+        let started = server.take_logs()
+        assert(started.any(|entry| entry.message.contains("[uploads off]")))
+        _ = server.profile_command(source, ProfileAction.Stop(String()))!
+        let stopped = server.take_logs()
+        remove_dir_all(dir)!
+        assert(stopped.any(|entry| entry.message.contains("Profile uploads are off")))
+        assert(server.profiler.last_path != none and server.profile_uploads.is_empty())
+    }
+}
+
+@test
 fn loopback_work_reports_dimensions_without_entity_stores() {
     let net = Net.new()!
     let (server, _, _) = connected_server(net)
@@ -141554,6 +141652,37 @@ fn plugin_entity_removed_before_respawn() {
     c.player = respawned_player(c.player, c.information.copy(), LegacyRandom.new(0), 0, true, true)
     let after = plugin_snapshot(mut c.player, during.value[0].info, mut server.plugin_entities, server.plugin_player_kind)
     assert(plugin_player(c) == raw and after.entity != 0 and after.entity != original)
+}
+
+@test
+fn plugin_spectator_change_clears_waypoint_cache() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var mover = server.connections[slot].take()!
+    let (other, at) = ticking_server(net)
+    var second = other
+    var nearby = second.connections[at].take()!
+    nearby.player.entity_id = 3
+    nearby.profile = some(GameProfile.offline("Alex"))
+    nearby.carried.adopting = true
+    let raw = plugin_player(nearby)
+    while server.connections.len() <= at { server.connections.push(none) }
+    server.connections[at] = some(nearby)
+    server.set_entity_slot(3, at)
+    for mode in [GameType.Spectator, GameType.Survival] {
+        server.waypoint_defaults_valid = true
+        let (before, bounds) = server.waypoint_dim_state(0, mover)
+        assert(before == (mode == GameType.Spectator) and before == (bounds != none))
+        assert(server.waypoint_defaults_dim.len() == 1 and server.waypoint_bounds_dim.len() == 1)
+        if let d = mut server.driver.value { d.host.player_changes.push((0, PlayerChange.Mode(raw, mode))) }
+        server.finish_walk(mut mover)
+        assert(mover.player.mode == GameType.Survival and server.connections[at]!.player.mode == mode)
+        assert(not server.waypoint_defaults_valid and server.waypoint_defaults_dim.is_empty() and server.waypoint_bounds_dim.is_empty())
+        let (after, new_bounds) = server.waypoint_dim_state(0, mover)
+        assert(after != before and after == (new_bounds != none))
+    }
 }
 
 @test
