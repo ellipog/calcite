@@ -1,17 +1,17 @@
 ---
-title: Providers
-description: The calcite_v1 functions in the provider group.
+title: 提供程序
+description: calcite_v1 提供程序组中的函数。
 ---
 
-# Providers
+# 提供程序
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Claiming game systems to wrap or replace, and calling the next provider or vanilla's.
+声明对游戏系统的包装或替换，并调用下一个提供程序或原版实现。
 
 ## provider_claim
 
-Claims a game system for a target, to wrap or replace it.
+声明对某个目标的游戏系统进行包装或替换。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `provider` | `provider` | The provider's ID. |
-| `target` | `str` | What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything. |
-| `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
-| `priority` | `i32` | Higher runs first among wraps, and wins among replacements. |
+| `provider` | `provider` | 提供程序的 ID。 |
+| `target` | `str` | 适用目标，例如 `minecraft:overworld` 或 `minecraft:zombie`；留空表示全部。 |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
+| `priority` | `i32` | 值越大，包装时越先运行，替换时优先获选。 |
 
-结果： [`handle:provider`](README.md#handles). The claim.
+结果： [`handle:provider`](README.md#handles). 声明。
 
 ## provider_call_next
 
-Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation, and in a `combat` op only where `provider_call_vanilla` hasn't run.
+运行当前操作的下一个提供程序：另一个插件的包装或替换实现，或原版实现。每个操作只可调用一次；在 `combat` 操作中，仅当尚未调用 `provider_call_vanilla` 时可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,14 +44,14 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
-| `input` | `bytes` | The operation's input, as given or changed. |
+| `provider` | [`handle:provider`](README.md#handles) | 当前调用对应的声明。 |
+| `input` | `bytes` | 操作的输入，可原样传递或修改。 |
 
-结果： `bytes`. The operation's output.
+结果： `bytes`. 操作的输出。
 
 ## provider_call_vanilla
 
-Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation, and in a `combat` op only where `provider_call_next` hasn't run.
+运行当前操作的原版实现，跳过链中剩余的提供程序。每个操作只可调用一次；在 `combat` 操作中，仅当尚未调用 `provider_call_next` 时可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -63,14 +63,14 @@ int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
-| `input` | `bytes` | The operation's input. |
+| `provider` | [`handle:provider`](README.md#handles) | 当前调用对应的声明。 |
+| `input` | `bytes` | 操作的输入。 |
 
-结果： `bytes`. The operation's output.
+结果： `bytes`. 操作的输出。
 
 ## permission_invalidate
 
-The active permissions provider calls this outside a permission check after a player or group change. On successful return from the callback all command decisions expire, including this tick's, and online players receive fresh trees.
+玩家或组发生变化后，由当前权限提供程序在权限检查之外调用。回调成功返回时，所有命令权限判定均失效，包括本刻的判定；在线玩家会收到新命令树。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_permission_invalidate(uint64_t ctx);
 
 ## goal_remove
 
-Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name, in every mob of the type: those made from now on, and those already loaded from the next tick. The goal keeps its place but never starts, and one running stops at the mob's next full goal tick through its own `stop`. A name no vanilla goal has returns `not_found`. A name the type doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a zombie adds only when it can break doors, is accepted and applies wherever the type adds it, including later, as a weapon or difficulty changes. An edit of a goal that an earlier edit of this plugin or another enabled plugin already covers, at the same priority or with either at -1, returns `conflict`. When the plugin is disabled, its mobs get the goal back at the next tick. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+按原版类名移除目标驱动型生物的普通目标或攻击目标。对今后生成的所有同类生物生效，已加载的同类生物从下一刻起生效。目标保持原来的顺位，但不再启动；已运行的目标在生物下一次完整目标更新时调用自己的 `stop` 停止。若原版没有此目标名称，返回 `not_found`。若该类型不添加它，或仅在某些状态下添加（例如僵尸能破门时才添加的 `BreakDoorGoal`），仍接受变更，并在该类型添加它时生效，包括以后因武器或难度变化而添加的情况。如果此插件或另一个启用的插件已修改同一目标且优先级相同或任一方为 -1，返回 `conflict`。禁用插件后，下一刻恢复目标。村民等大脑驱动类型和非生物类型返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,16 +96,16 @@ int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. The skeleton's melee goal is `MeleeAttackGoal`. |
-| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
+| `target` | `str` | 生物类型，例如 `minecraft:zombie`。 |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | 目标列表或攻击目标列表。 |
+| `goal` | `str` | 不含包名的目标类名，例如 `RandomStrollGoal`。骷髅的近战目标是 `MeleeAttackGoal`。 |
+| `priority` | `i32` | 该类型添加它时使用的优先级；-1 表示所有优先级。 |
 
 成功时返回 0。
 
 ## goal_move
 
-Gives a goal of a goal-driven mob type's goals or target goals another priority, by its vanilla class name, in every mob of the type, as `goal_remove` applies. The goal keeps its place in the order the type adds its goals, which is the order the selector asks them in, so moving it onto a priority another goal holds puts it before or after that goal as the type added them. As in vanilla, a goal only takes the controls of a running goal with a greater priority number, so goals of equal priority don't replace each other. Names, conflicts and the result of a disable are as for `goal_remove`.
+按原版类名调整目标驱动型生物的普通目标或攻击目标的优先级。适用范围与 `goal_remove` 相同，覆盖该类型的所有生物。目标保留该类型添加它时的顺序，选择器也按这个顺序询问，所以调到相同优先级时，前后仍由添加顺序决定。与原版一样，目标只会接管优先级数字更大的运行中目标；同优先级不会相互替换。名称、冲突和禁用效果同 `goal_remove`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -117,17 +117,17 @@ int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t tar
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. |
-| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
-| `to` | `i32` | Its new priority, 0 or more. |
+| `target` | `str` | 生物类型，例如 `minecraft:zombie`。 |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | 目标列表或攻击目标列表。 |
+| `goal` | `str` | 不含包名的目标类名，例如 `RandomStrollGoal`。 |
+| `priority` | `i32` | 该类型添加它时使用的优先级；-1 表示所有优先级。 |
+| `to` | `i32` | 新优先级，至少为 0。 |
 
 成功时返回 0。
 
 ## goal_add
 
-Adds a goal of the plugin's own to a goal-driven mob type's goals or target goals, after those the type adds, in every mob of the type, as `goal_remove` applies. Its selector runs it through `mob_ai`'s `goal` op, with the returned handle as the target; no `mob_ai` claim is needed. Goals that several plugins add to one type come in load order. A type with a plugin goal ticks on the server's thread only, never on worker threads, which costs a server with many of its mobs some tick time. Removing or moving goals doesn't. When the plugin is disabled, the goal is taken out of its mobs at the next tick without a `stop` call; a mob it was running in drops its path and target where the goal held those controls. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+将插件自己的目标加到目标驱动型生物的目标列表或攻击目标列表中，排在类型自带目标之后。适用范围与 `goal_remove` 相同，覆盖该类型的所有生物。选择器通过 `mob_ai` 的 `goal` 操作运行它，以返回的句柄为目标，无需声明 `mob_ai`。多个插件的目标按加载顺序添加。有插件目标的生物类型只在服务器线程更新，不在工作线程更新；此类生物较多时会增加刻耗时。移除目标或调整优先级不会导致这种开销。禁用插件后，下一个刻移除目标而不调用 `stop`；正在执行它的生物会放弃该目标所控制的路径和攻击目标。村民等大脑驱动类型和非生物类型返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -139,17 +139,17 @@ int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t targ
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `priority` | `i32` | Its priority, 0 or more. A lower number runs first and takes the controls of a running goal with a greater one. |
-| `flags` | `u32` | The controls it takes: 1 move, 2 look, 4 jump, 8 target. Other bits return `bad_argument`. |
-| `every_tick` | `bool` | Whether it ticks every tick, `requiresUpdateEveryTick`, else every other tick, as most vanilla goals. |
+| `target` | `str` | 生物类型，例如 `minecraft:zombie`。 |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | 目标列表或攻击目标列表。 |
+| `priority` | `i32` | 优先级，至少为 0。数字较小的先运行，并接管较大数字的运行中目标的控制。 |
+| `flags` | `u32` | 占用的控制：1 移动、2 观察、4 跳跃、8 攻击目标。其他位返回 `bad_argument`。 |
+| `every_tick` | `bool` | 是否每刻更新（`requiresUpdateEveryTick`）；否则像大多数原版目标一样隔刻更新。 |
 
-结果： [`handle:provider`](README.md#handles). The goal, the target of its `goal` calls.
+结果： [`handle:provider`](README.md#handles). 目标，用作其 `goal` 调用的对象。
 
 ## path_malus_set
 
-Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in every mob of the type: those made from now on, and those already loaded from the next tick. The malus holds over the type's own and over any change the mob's goals or navigation make to it later, such as a wolf's water malus while it follows its owner. -1 keeps the mob's paths out of blocks of that type, 0 makes them cost nothing extra, and a greater value adds that much to each step into one. As in vanilla, a place a mob may stand in starts as `blocked` and takes each type in the mob's box whose malus is at least as great, so with a `blocked` malus over 0, places whose types cost less stay `blocked`. A mob keeps a path it has already found until it looks for another. No path search calls the plugin, so searches still run on worker threads. A second malus for the same type and path type, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, its mobs go back to their type's own maluses at the next tick. A type that isn't a mob returns `unsupported`, as do the mannequin and the ender dragon, which no path search moves.
+为某类生物设置指定寻路类型的惩罚值，对应原版 `setPathfindingMalus`。对今后生成的所有同类生物生效，已加载的个体从下一刻开始生效。此值优先于类型自身以及其目标或导航以后设定的值，例如狼跟随主人时的水惩罚值。-1 禁止路径经过该类型，0 不增加代价，正值会增加每次进入这类方块的代价。与原版一样，生物可站的位置初始为 `blocked`，再用其碰撞箱中惩罚值至少同样大的类型替换；所以若 `blocked` 的惩罚值大于 0，惩罚值更低的位置仍是 `blocked`。已找到的路径保留到重新寻路。寻路不会调用插件，仍在工作线程运行。此插件或其他启用的插件已为同一生物类型和寻路类型设值时，返回 `conflict`。禁用插件后，下一刻恢复该类型默认值。非生物类型返回 `unsupported`，不由寻路驱动的假人和末影龙也是如此。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -161,15 +161,15 @@ int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
-| `malus` | `f32` | Its malus: finite and at least -1. |
+| `target` | `str` | 生物类型，例如 `minecraft:zombie`。 |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | 寻路类型。 |
+| `malus` | `f32` | 惩罚值：有限数且不小于 -1。 |
 
 成功时返回 0。
 
 ## path_block_type_set
 
-Gives a block state, a custom block's included, the path type pathfinding gives it in place of the one its block and the world's `pathfinding` block tags give it, for every mob, from the next tick. A mob keeps a path it has already found until it looks for another. The blocks around it take their types from it as in vanilla, so the open blocks beside a state given `damaging` are `damaging_in_neighbor`. Only the types a block can have of itself are taken: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` and `damage_cautious`. Another type, or a state no block has, returns `bad_argument`. A second type for the same state, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, the states go back to their own types at the next tick.
+为某个方块状态（包括自定义方块）覆盖寻路类型，取代由原方块和世界的 `pathfinding` 方块标签确定的类型。自下一刻起对所有生物生效。生物保留已找到的路径，直到重新寻路。相邻方块按原版规则继承影响，例如被设为 `damaging` 的状态旁边的空方块是 `damaging_in_neighbor`。只接受方块自身可具备的类型：`blocked`、`open`、`drop_down`、`powder_snow`、`fence`、`lava`、`water`、`rail`、`fire`、`damaging`、`door_open`、`door_wood_closed`、`door_iron_closed`、`leaves`、`sticky`、`avoid_in_air` 和 `damage_cautious`。其他类型或不存在的方块状态返回 `bad_argument`。此插件或其他启用的插件已为该状态设置类型时，返回 `conflict`。禁用插件后，方块状态在下一刻恢复原类型。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -181,14 +181,14 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `state` | `u32` | The runtime block-state ID, such as `block_states_register` gives. |
-| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
+| `state` | `u32` | 运行时方块状态 ID，例如 `block_states_register` 给出的 ID。 |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | 寻路类型。 |
 
 成功时返回 0。
 
 ## provider_claim_ops
 
-Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it weren't there. Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this plugin's returns `stale_handle`.
+将此插件的一项 `combat` 或 `block_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -200,7 +200,7 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim. |
-| `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
+| `provider` | [`handle:provider`](README.md#handles) | 声明。 |
+| `ops` | `u32` | 涵盖的操作，每项用 `1 << op` 表示。值为零或包含提供程序不支持的操作位时返回 `bad_argument`。 |
 
 成功时返回 0。

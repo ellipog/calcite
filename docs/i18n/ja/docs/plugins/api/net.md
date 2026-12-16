@@ -1,17 +1,17 @@
 ---
-title: Protocol and connections
-description: The calcite_v1 functions in the net group.
+title: プロトコルと接続
+description: calcite_v1 のネットワークグループの関数。
 ---
 
-# Protocol and connections
+# プロトコルと接続
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned.
+生パケット、ハンドシェイク、カスタムペイロードチャンネル、構成タスク、レジストリの再マッピング、ログイン判定。生パケットの関数はプロトコルバージョンに固定されます。
 
 ## packet_intercept
 
-Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in a net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to itself.
+クライアントが送受信する種類のパケットを捕捉します。ネットワークコンテキストで `packet` 呼び出しとして届きます。ログイン中は `unsupported`、Calcite が専用に扱うパケットは `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_packet_intercept(uint64_t ctx, uint32_t state, uint32_t direc
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `state` | [`enum:ProtocolState`](types.md#protocolstate) | The connection state. |
-| `direction` | [`enum:Direction`](types.md#direction) | Which way it travels. |
-| `packet` | `u32` | The packet's ID in this protocol version. |
-| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `state` | [`enum:ProtocolState`](types.md#protocolstate) | 接続状態。 |
+| `direction` | [`enum:Direction`](types.md#direction) | 通信方向。 |
+| `packet` | `u32` | このプロトコルバージョンでのパケット ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーが実行されるタイミング。 |
 
-結果: [`handle:subscription`](README.md#handles). The subscription.
+結果: [`handle:subscription`](README.md#handles). 購読。
 
 ## packet_read
 
-The intercepted packet's body, without its length and ID.
+捕捉したパケットの本体。長さと ID は含みません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,11 +42,11 @@ The intercepted packet's body, without its length and ID.
 int32_t calcite_v1_packet_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. The body.
+結果: `bytes`. 本体。
 
 ## packet_replace
 
-Replaces the intercepted packet's body. For a packet the server sends, returns `denied` where its client answers by places in its lists, and `bad_argument` for a body over 1 MiB.
+捕捉したパケットの本体を置き換えます。サーバーからのパケットにクライアントがリスト中の位置で応答する場合は `denied`、本体が 1 MiB を超える場合は `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -58,13 +58,13 @@ int32_t calcite_v1_packet_replace(uint64_t ctx, const uint8_t* data_ptr, size_t 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `data` | `bytes` | The new body. |
+| `data` | `bytes` | 新しい本体。 |
 
 成功時は 0 を返します。
 
 ## packet_cancel
 
-Drops the intercepted packet. Returns `denied` for the handshake, and for a packet the server sends whose content Calcite keeps for the connection or waits on the client to answer.
+捕捉したパケットを破棄します。ハンドシェイク、および Calcite が接続用に内容を保持するかクライアントの応答を待つサーバー送信パケットには `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -78,7 +78,7 @@ int32_t calcite_v1_packet_cancel(uint64_t ctx);
 
 ## packet_send
 
-Sends a packet the plugin built to a connection.
+プラグインが組み立てたパケットを接続に送信します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -90,16 +90,16 @@ int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `state` | [`enum:ProtocolState`](types.md#protocolstate) | The state it's for, which must be the connection's. |
-| `packet` | `u32` | The packet's ID. |
-| `data` | `bytes` | The body. |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `state` | [`enum:ProtocolState`](types.md#protocolstate) | 対象プロトコル状態。接続の状態と一致する必要があります。 |
+| `packet` | `u32` | パケット ID。 |
+| `data` | `bytes` | 本体。 |
 
 成功時は 0 を返します。
 
 ## handshake_read
 
-The current connection's handshake, as the client sent it.
+現在の接続のハンドシェイク。クライアントが送ったとおりの内容です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -109,11 +109,11 @@ The current connection's handshake, as the client sent it.
 int32_t calcite_v1_handshake_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. The handshake packet's body.
+結果: `bytes`. ハンドシェイクパケットの本体。
 
 ## handshake_replace
 
-Replaces the current connection's handshake before Calcite reads it, as a proxy's forwarding does.
+プロキシの転送と同様に、Calcite が読む前に現在の接続のハンドシェイクを置き換えます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -125,13 +125,13 @@ int32_t calcite_v1_handshake_replace(uint64_t ctx, const uint8_t* data_ptr, size
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `data` | `bytes` | The new body. |
+| `data` | `bytes` | 新しい本体。 |
 
 成功時は 0 を返します。
 
 ## channel_register
 
-Registers a custom payload channel, announced in `minecraft:register`. Payloads on it arrive as invocation input.
+カスタムペイロードチャンネルを登録し、`minecraft:register` で通知します。このチャンネルのペイロードは呼び出しの入力として届きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -143,14 +143,14 @@ int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, si
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `channel` | `str` | The channel's ID. |
-| `states` | `u32` | The states it's open in, one bit per `ProtocolState` value. |
+| `channel` | `str` | チャンネル ID。 |
+| `states` | `u32` | チャンネルを開く状態。`ProtocolState` の値ごとに 1 ビット。 |
 
 成功時は 0 を返します。
 
 ## custom_payload_send
 
-Sends a custom payload on a registered channel. In region and global calls, success means queued, not delivered. After a successful invocation the network drops the payload if the connection is stale, the protocol state changed to one the channel does not support, or the client has not announced the channel in play.
+登録済みチャンネルでカスタムペイロードを送ります。リージョンやグローバルの呼び出しで成功しても、キューに入っただけで配信は保証されません。呼び出し成功後、接続が失効している、プロトコルが非対応の状態に変わった、またはクライアントがプレイ状態でチャンネルを通知していない場合は、ネットワークが破棄します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -162,15 +162,15 @@ int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `channel` | `str` | The channel's ID. |
-| `payload` | `bytes` | The payload. |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `channel` | `str` | チャンネル ID。 |
+| `payload` | `bytes` | ペイロード。 |
 
 成功時は 0 を返します。
 
 ## config_task_register
 
-Registers a configuration task, which every connection runs before configuration finishes: mod detection, version gating or registry sync.
+構成タスクを登録します。各接続は構成完了前に実行します。Mod の検出、バージョン制限、レジストリ同期に使えます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -182,13 +182,13 @@ int32_t calcite_v1_config_task_register(uint64_t ctx, const uint8_t* name_ptr, s
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `name` | `str` | The task's name, in the plugin's namespace. |
+| `name` | `str` | プラグインの名前空間内のタスク名。 |
 
-結果: [`handle:config_task`](README.md#handles). The task.
+結果: [`handle:config_task`](README.md#handles). タスク。
 
 ## config_task_finish
 
-Finishes a configuration task for a connection, letting configuration go on or disconnecting the client.
+接続の構成タスクを完了し、構成を続行するかクライアントを切断します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -200,16 +200,16 @@ int32_t calcite_v1_config_task_finish(uint64_t ctx, uint64_t connection, uint64_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `task` | [`handle:config_task`](README.md#handles) | The task. |
-| `accept` | `bool` | Let the client go on. |
-| `reason` | `bytes` | Why it was refused, as an NBT text component, or empty. |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `task` | [`handle:config_task`](README.md#handles) | タスク。 |
+| `accept` | `bool` | クライアントの続行を許可するか。 |
+| `reason` | `bytes` | 拒否理由を表す NBT テキストコンポーネント。空でもかまいません。 |
 
 成功時は 0 を返します。
 
 ## registry_remap
 
-Remaps a registry's network IDs for one connection, for a client whose mods number entries differently.
+クライアントの Mod が別の番号を使う場合に、接続ごとにレジストリのネットワーク ID を再マッピングします。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -221,15 +221,15 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `registry` | [`enum:Registry`](types.md#registry) | The registry. |
-| `mapping` | `bytes` | Little-endian `u32` pairs: the server's ID, then the client's. |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `registry` | [`enum:Registry`](types.md#registry) | レジストリ。 |
+| `mapping` | `bytes` | リトルエンディアンの `u32` の組。サーバー ID、クライアント ID の順。 |
 
 成功時は 0 を返します。
 
 ## auth_complete
 
-Decides a login as the claimed authentication provider.
+認証を受け持つプロバイダーとしてログインを判定します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,15 +241,15 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection logging in. |
-| `accept` | `bool` | Let them in. |
-| `profile` | `bytes` | An NBT compound: `uuid`, `name` and `properties`, or the refusal's text component under `reason`. |
+| `connection` | [`handle:connection`](README.md#handles) | ログイン中の接続。 |
+| `accept` | `bool` | ログインを許可するか。 |
+| `profile` | `bytes` | NBT コンパウンド: `uuid`、`name`、`properties`、または拒否理由のテキストコンポーネントを入れた `reason`。 |
 
 成功時は 0 を返します。
 
 ## packet_intercept_for
 
-Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
+プラグインのクライアント向けパケット捕捉を 1 接続または全接続で切り替えます。全接続では今後の接続にも適用し、個別設定を消去します。初期状態では全接続で有効です。ロード中は全接続についてのみ呼び出せ、初期状態を設定します。ネットワーク呼び出しでは戻った後に送信するパケットに、それ以外では次のティックの開始時に適用します。このプラグインのクライアント向け捕捉でない購読や接続ハンドルでないキーは `bad_handle`、切断済みの接続は `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -261,8 +261,8 @@ int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uin
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `subscription` | [`handle:subscription`](README.md#handles) | A clientbound interception from `packet_intercept`. |
-| `connection` | `u64` | The connection's handle, or 0 for every connection. |
-| `on` | `bool` | Whether its packets are intercepted. |
+| `subscription` | [`handle:subscription`](README.md#handles) | `packet_intercept` が返すクライアント向けパケット捕捉。 |
+| `connection` | `u64` | 接続ハンドル。0 は全接続。 |
+| `on` | `bool` | その接続のパケットを捕捉するか。 |
 
 成功時は 0 を返します。

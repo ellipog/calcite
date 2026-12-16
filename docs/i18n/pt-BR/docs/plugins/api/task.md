@@ -1,17 +1,17 @@
 ---
-title: Tasks
-description: The calcite_v1 functions in the task group.
+title: Tarefas
+description: Funções de calcite_v1 do grupo de tarefas.
 ---
 
-# Tasks
+# Tarefas
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Delayed and repeating tasks that follow their owner across regions.
+Tarefas agendadas e recorrentes que acompanham o dono entre regiões.
 
 ## task_schedule
 
-Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives its owner moving to another region. A regional handle is provisional until the barrier. If regions compete for the last slots, lower region IDs win, then submission order. The host logs each rejected handle, which becomes stale.
+Agenda uma tarefa após um atraso, para executar uma vez ou de forma recorrente. Os dados capturados acompanham a tarefa, que continua válida se o dono mudar de região. Um identificador regional é provisório até a barreira. Se as regiões disputarem as últimas vagas, a ordem é pelo menor ID regional e, depois, pela ordem de envio. O host registra cada identificador rejeitado, que se torna inválido.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,18 +23,18 @@ int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uin
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `owner` | [`enum:TaskOwner`](types.md#taskowner) | What it follows. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `delay` | `u32` | Ticks before it first runs. |
-| `period` | `u32` | Ticks between runs, or 0 to run once. |
-| `callback` | `u32` | The callback number the plugin's `on_call` gets. |
-| `captures` | `bytes` | What the task needs when it runs, encoded by the plugin. |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | O tipo de entidade ou instância que a tarefa acompanha. |
+| `key` | `u64` | O identificador do dono, ou 0 para a instância global. |
+| `delay` | `u32` | Ticks de espera até a primeira execução. |
+| `period` | `u32` | Ticks entre execuções, ou 0 para executar uma única vez. |
+| `callback` | `u32` | O número do callback que o `on_call` do plugin recebe. |
+| `captures` | `bytes` | Os dados de que a tarefa precisa ao rodar, codificados pelo plugin. |
 
-Resultado: [`handle:task`](README.md#handles). The task.
+Resultado: [`handle:task`](README.md#handles). A tarefa.
 
 ## task_cancel
 
-Cancels a task.
+Cancela uma tarefa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -46,6 +46,6 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `task` | [`handle:task`](README.md#handles) | The task. |
+| `task` | [`handle:task`](README.md#handles) | A tarefa. |
 
 Retorna 0 se a operação for bem-sucedida.

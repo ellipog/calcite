@@ -1,17 +1,17 @@
 ---
-title: Core
-description: The calcite_v1 functions in the core group.
+title: コア
+description: calcite_v1 のコアグループの関数。
 ---
 
-# Core
+# コア
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation.
+ABI バージョン、機能、ケイパビリティ、エラー、ログ、現在の呼び出しの入出力。
 
 ## abi_version
 
-The host's ABI version. A plugin built against a later minor version checks features before using functions added since.
+ホストの ABI バージョン。より新しいマイナーバージョン向けにビルドされたプラグインは、後から追加された関数を使う前に機能を確認します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ The host's ABI version. A plugin built against a later minor version checks feat
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
 ```
 
-結果: `u32`. The version as `major << 16 | minor`.
+結果: `u32`. `major << 16 | minor` で表したバージョン。
 
 ## has_feature
 
-Whether this host provides a feature (`host.has(feature)`).
+このホストが機能を提供しているか (`host.has(feature)`)。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -37,13 +37,13 @@ int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `feature` | `u32` | The feature's bit. |
+| `feature` | `u32` | 機能のビット。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
 
 ## has_capability
 
-Whether this plugin was granted a capability.
+このプラグインにケイパビリティが付与されているか。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -55,13 +55,13 @@ int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `capability` | `u32` | The capability's bit. |
+| `capability` | `u32` | ケイパビリティのビット。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
 
 ## last_error
 
-Why the last call in this invocation failed, in words, for logs and messages.
+この呼び出し内で最後の呼び出しが失敗した理由を示す文言。ログやメッセージ用です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Why the last call in this invocation failed, in words, for logs and messages.
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `str`. The message, empty if no call has failed.
+結果: `str`. メッセージ。失敗した呼び出しがなければ空です。
 
 ## log
 
-Writes a line to the server log under the plugin's name.
+プラグイン名でサーバーログに 1 行書き込みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,14 +87,14 @@ int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr,
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `level` | [`enum:LogLevel`](types.md#loglevel) | How severe the line is. |
-| `message` | `str` | The line. |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | ログ行の深刻度。 |
+| `message` | `str` | ログの行。 |
 
 成功時は 0 を返します。
 
 ## plugin_id
 
-The plugin's ID, from its `plugin.toml`.
+`plugin.toml` に記載されたプラグイン ID。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,11 +104,11 @@ The plugin's ID, from its `plugin.toml`.
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `str`. The ID.
+結果: `str`. ID の値。
 
 ## invocation_input
 
-The input of the current call from the host, as its `CallKind` describes. Inputs are pulled, so the host never writes into plugin memory uninvited.
+現在のホストからの呼び出しの入力。内容は `CallKind` に従います。入力はプラグイン側が取得するので、ホストが無断でプラグインのメモリに書き込むことはありません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,11 +118,11 @@ The input of the current call from the host, as its `CallKind` describes. Inputs
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. The input.
+結果: `bytes`. 入力。
 
 ## invocation_output
 
-Sets the output of the current call from the host: a provider operation's or service call's result, or a command's suggestions.
+現在のホストからの呼び出しの出力を設定します。プロバイダー操作やサービス呼び出しの結果、またはコマンドの候補です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -134,13 +134,13 @@ int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `data` | `bytes` | The output, replacing any set before. |
+| `data` | `bytes` | 出力。以前の値は上書きされます。 |
 
 成功時は 0 を返します。
 
 ## scratch_read
 
-Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in parts.
+一時バッファーの `offset` から最大 `len` バイトを読み、大きな結果を分割取得します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,15 +152,15 @@ int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
-| `offset` | `u64` | The first byte to read. |
-| `len` | `u32` | Maximum number of bytes to read. |
+| `buffer` | [`handle:scratch`](README.md#handles) | バッファー。 |
+| `offset` | `u64` | 読み取りを始めるバイト。 |
+| `len` | `u32` | 読み取る最大バイト数。 |
 
-結果: `bytes`. At most `len` bytes from `offset`, or empty when `offset` is at or past the end.
+結果: `bytes`. `offset` から最大 `len` バイト。`offset` が末尾以降なら空です。
 
 ## scratch_free
 
-Frees a scratch buffer before the invocation ends, which would free it anyway.
+呼び出し終了時に解放される一時バッファーを先に解放します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -172,13 +172,13 @@ int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
+| `buffer` | [`handle:scratch`](README.md#handles) | バッファー。 |
 
 成功時は 0 を返します。
 
 ## take_result
 
-The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer than its buffer, which the host kept, so the caller reads it without running the call again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped when the invocation ends.
+この呼び出し内で、`str`、`bytes`、レイアウトの結果がバッファーに収まらずホストが保持した直近の結果を丸ごと返します。元の呼び出しはやり直しません。保持結果がなければ `not_found` です。保持されたバイト列はこの呼び出しに属し、バッファーに収まれば消去され、小さければ引き続き保持され、呼び出し終了時に破棄されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -188,4 +188,4 @@ The whole result of this invocation's last call whose `str`, `bytes` or layout r
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. The kept result bytes.
+結果: `bytes`. 保持された結果のバイト列。
