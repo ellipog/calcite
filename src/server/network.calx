@@ -63,7 +63,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.loader.{EventOutcome}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
@@ -5334,6 +5334,7 @@ pub struct Network {
     // `connections` meanwhile, so what's sent to all who see something can be sent them too where
     // vanilla's would (CAL-214).
     playing_slot: usize? = none
+    death_event_client: u64 = 0
     post_reload: bool = false
     // Where the library starts among `functions`: after the ones `/reload` replaced while the
     // command queue or the loops that run `#minecraft:tick`'s and those scheduled,
@@ -21860,7 +21861,7 @@ impl Network {
                 con.received += 1
                 if not on_server_thread_play(p) {
                     self.sequences_to(con.player.dim)
-                    let open = self.play_packet(mut con, p, now)
+                    let open = self.client_play_packet(mut con, p, now)
                     self.make_drops_for(mut con)
                     self.packet_callbacks(mut con)
                     return open
@@ -25396,6 +25397,80 @@ impl Network {
             inventories.push(plugin_items(p.info.player, c.player.inventory, c.player.selected))
         }
         if let d = mut self.driver.value { d.host.bindings.inventories = some(Shared(inventories)) }
+    }
+
+    fn entity_death_event(mut self, d: usize, sight: MobSight, credit: (i64, i64)?, stacks: List<Tag>, reward: i32, star: bool) -> EventOutcome {
+        let entity = mob_snapshot(sight, entry_handle(REGISTRY_ENTITY_TYPE, sight.kind).raw)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(entity.entity)))
+        if let who = credit {
+            if let slot = self.connected_slot_of_uuid_anywhere(who) {
+                if let killer = self.connections[slot] {
+                    if not killer.closing and not killer.gone {
+                        fields.insert(String("killer"), Tag.Long(i64.wrap(plugin_player(killer))))
+                        if let stack = weapon_of(killer) { fields.insert(String("weapon"), stack) }
+                    }
+                }
+            }
+        }
+        var drops = stacks.copy()
+        if star { drops.push(item_stack(String("minecraft:nether_star"))) }
+        fields.insert(String("drops"), Tag.List(drops))
+        fields.insert(String("xp"), Tag.Int(reward))
+        let ok(input) = frame_event(fields) else return EventOutcome()
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let worlds = Shared(self.plugin_worlds())
+        self.bind_player_inventories(directory.value)
+        var outcome = EventOutcome()
+        if let driver = mut self.driver.value {
+            driver.host.bindings.region = if let o = owners { o.value.of(d, i32.saturate(sight.x.floor()) >> 4, i32.saturate(sight.z.floor()) >> 4) } else { GLOBAL }
+            driver.host.bindings.region_world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+            driver.host.bindings.worlds = some(worlds)
+            driver.host.bindings.levels = some(LentLevels.of(self.levels))
+            driver.host.bindings.owners = owners
+            driver.host.bindings.online = some(directory)
+            driver.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            driver.host.bindings.dying_entity = some(entity)
+            driver.host.client = self.death_event_client
+            outcome = driver.host.dispatch_fields(EVENT_ENTITY_DEATH, SCOPE_REGION, input)
+            driver.host.clear_region()
+            driver.host.bindings.dying_entity = none
+            driver.host.bindings.inventories = none
+            driver.host.bindings.online = none
+            driver.host.bindings.profiles = none
+            driver.host.bindings.owners = none
+            driver.host.bindings.worlds = none
+            driver.host.bindings.levels = none
+        }
+        self.queue_plugin_writes()
+        return outcome
+    }
+
+    fn emit_death_items(mut self, d: usize, at: (f64, f64, f64), stacks: List<Tag>, star: bool, outcome: EventOutcome) {
+        let (x, y, z) = at
+        if outcome.changed("drops") {
+            if let Tag.List(edited) = outcome.field("drops") ?? Tag.End {
+                var lasting = star
+                let nether_star = item_stack(String("minecraft:nether_star"))
+                for stack in edited {
+                    if lasting and stack.java_equals(nether_star) {
+                        self.levels[d].add_lasting(x, y, z, stack.copy())
+                        lasting = false
+                    } else {
+                        self.levels[d].add_dropped(x, y, z, stack.copy())
+                    }
+                }
+                return
+            }
+        }
+        for stack in stacks {
+            self.levels[d].add_dropped(x, y, z, stack.copy())
+        }
+        if star {
+            self.levels[d].add_lasting(x, y, z, item_stack(String("minecraft:nether_star")))
+        }
     }
 
     // The item codecs plugins check stacks with, once the world has its registries.
@@ -48030,16 +48105,21 @@ impl Network {
     // entity ID, where they're in their slot, as a heart they broke has it (CAL-412).
     fn kill_creaking_by(mut self, d: usize, u: (i64, i64), player: i32) {
         var dealt: Damage? = none
+        let previous = self.death_event_client
+        var client = previous
         if let lf = self.living_facts {
             if let slot = self.slot_of_entity(player) {
                 if let c = self.connections[slot] {
                     let who = player_id(c)
                     dealt = some(Damage.player_attack(lf.damage, player, c.player.x, c.player.y, c.player.z, (who.most, who.least), c.player.abilities.instabuild))
+                    if self.hooks.has(EVENT_ENTITY_DEATH) { client = plugin_player(c) }
                 }
             }
         }
         if let source = dealt {
+            self.death_event_client = client
             self.kill_creaking(d, u, source)
+            self.death_event_client = previous
         }
     }
 
@@ -57107,13 +57187,17 @@ impl Network {
         for _ in 0..death.unequips {
             self.post_by_entity(d, "minecraft:unequip", (x, y, z), by)
         }
-        for stack in stacks {
-            self.levels[d].add_dropped(x, y, z, stack.copy())
+        var outcome = EventOutcome()
+        if self.plugins_listen(EVENT_ENTITY_DEATH) {
+            let sight = self.entities[d]!.list.mob_sight(id)
+            let credit = if death.player_killed { death.killed_by } else { none }
+            if let m = sight {
+                outcome = self.entity_death_event(d, m, credit, stacks, reward, death.star)
+            }
         }
-        // A wither's nether star, after what it wears, `WitherBoss.dropCustomDeathLoot`, its
-        // lifetime extended, `setExtendedLifetime` (CAL-401).
-        if death.star {
-            self.levels[d].add_lasting(x, y, z, item_stack(String("minecraft:nether_star")))
+        self.emit_death_items(d, (x, y, z), stacks, death.star, outcome)
+        if outcome.changed("xp") {
+            if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End { reward = xp }
         }
         for value in orb_values(reward) {
             let pick = self.levels[d].next_int_below(40)
@@ -85361,6 +85445,15 @@ impl Network {
         return false
     }
 
+    fn client_play_packet(mut self, con: mut Connection, p: PlayIn, now: u64) -> bool {
+        if not self.hooks.has(EVENT_ENTITY_DEATH) { return self.play_packet(mut con, p, now) }
+        let previous = self.death_event_client
+        self.death_event_client = plugin_player(con)
+        let open = self.play_packet(mut con, p, now)
+        self.death_event_client = previous
+        return open
+    }
+
     // A play packet, at `now`, as the play listener's handlers and those it shares with
     // configuration. False when the connection is to close.
     fn play_packet(mut self, con: mut Connection, p: PlayIn, now: u64) -> bool {
@@ -86116,6 +86209,11 @@ impl Network {
     fn attack_deferred(mut self) {
         let (slot, id) = self.attacking.take() else return
         let d = self.slot_dim(slot) else return
+        let previous = self.death_event_client
+        if self.hooks.has(EVENT_ENTITY_DEATH) {
+            let client = if let con = self.connections[slot] { plugin_player(con) } else { previous }
+            self.death_event_client = client
+        }
         let es = self.take_entities(d)
         let stand = es.list.is_stand(id)
         let mob = es.list.is_mob(id)
@@ -86158,6 +86256,7 @@ impl Network {
         // What the rest of the attack granted with the level's entities out, a sweep's, an armor
         // stand's or a vehicle's, given as it ends (CAL-1240).
         self.grants_due_slots()
+        self.death_event_client = previous
     }
 
     // `Player.attack` on the mob `id` of the level `d` by the player in the slot `slot` (D416). A
@@ -91245,22 +91344,29 @@ impl Network {
             self.post_by_entity(d, "minecraft:unequip", (x, y, z), by)
         }
         mob.unequips = 0
-        for stack in stacks {
-            self.levels[d].add_dropped(x, y, z, stack.copy())
-        }
-        // `WitherBoss.dropCustomDeathLoot`: drops a nether star with extended lifetime whenever
-        // `shouldDropLoot(level)` is true (CAL-1479).
-        if drops and mob.species == WITHER_BOSS {
-            self.levels[d].add_lasting(x, y, z, item_stack(String("minecraft:nether_star")))
-        }
-        if not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed {
+        let star = drops and mob.species == WITHER_BOSS
+        let earns_xp = not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed
+        let listens = self.plugins_listen(EVENT_ENTITY_DEATH)
+        if not listens { self.emit_death_items(d, (x, y, z), stacks, star, EventOutcome()) }
+        var reward = 0
+        if earns_xp {
             let base = mob.reward_early.take() ?? mob.experience_reward()
             let dying = self.raider_looted(d, some(self.mob_brief_in_by(d, es.list, mob, con)), in_raid, x, y, z) ?? self.mob_brief_in_by(d, es.list, mob, con)
-            let reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
-            for value in orb_values(reward) {
-                let pick = self.levels[d].next_int_below(40)
-                self.levels[d].add_orb(x, y, z, value, pick)
+            reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
+        }
+        if listens {
+            let credit = if killed_by_player { mob.living.hurt_by_player } else { none }
+            let lent = self.lend_player(con)
+            let outcome = self.entity_death_event(d, sight_of(mob), credit, stacks, reward, star)
+            self.take_lent(mut con, lent)
+            self.emit_death_items(d, (x, y, z), stacks, star, outcome)
+            if outcome.changed("xp") {
+                if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End { reward = xp }
             }
+        }
+        for value in orb_values(reward) {
+            let pick = self.levels[d].next_int_below(40)
+            self.levels[d].add_orb(x, y, z, value, pick)
         }
         mob.lie_dying()
         // `AbstractVillager.die`: `stopTrading()` immediately on death (CAL-1440).
@@ -93671,9 +93777,15 @@ impl Network {
                 if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) {
                     source.client = plugin_player(self.connections[slot]!)
                 }
+                let previous = self.death_event_client
+                if self.hooks.has(EVENT_ENTITY_DEATH) {
+                    let client = if let player = self.connections[slot] { plugin_player(player) } else { previous }
+                    self.death_event_client = client
+                }
                 self.task_begun()
                 self.run_command(source, text, signed)
                 self.task_ended()
+                self.death_event_client = previous
                 ran = true
             }
         }
@@ -93862,7 +93974,7 @@ impl Network {
                 Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
                 Inbound.Play(p) => {
                     is_play = true
-                    self.play_packet(mut con, p, now)
+                    self.client_play_packet(mut con, p, now)
                 },
             }
             self.playing_slot = none
