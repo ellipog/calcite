@@ -36,7 +36,7 @@ import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.fs.{File, FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
-import std.plugin.{Heap, Slots, Stop, set_interrupt, set_interrupt_position}
+import std.plugin.{Heap, Slots, Stop, set_interrupt, set_interrupt_position, set_interrupt_timing}
 import std.pool.{workers}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -504,6 +504,8 @@ pub struct NativeTiming {
     cleanup: u64 = 0
     settle: u64 = 0
     release: u64 = 0
+    after_call_cpu: u64 = 0
+    post_trip: (u64, u64, u64)? = none
     watch: [u64; 9] = [0; 9]
     pub faulted: bool = false
 }
@@ -511,6 +513,19 @@ pub struct NativeTiming {
 impl NativeTiming {
     pub fn new() -> NativeTiming {
         return NativeTiming {}
+    }
+
+    pub fn post_trip_wall(self) -> (u64, u64, u64)? {
+        return self.post_trip
+    }
+
+    fn interruption_description(self) -> String {
+        let spans = if let (to_poll, to_reset, to_return) = self.post_trip {
+            "trip to observation={to_poll / 1000} us, observation to reset done={to_reset / 1000} us, reset done to guarded return={to_return / 1000} us"
+        } else {
+            "unavailable"
+        }
+        return "post-trip wall: {spans}; after runtime return wall={(self.cleanup + self.settle) / 1000} us, calling-thread CPU={self.after_call_cpu / 1000} us"
     }
 
     pub fn stop_description(self) -> String {
@@ -521,7 +536,7 @@ impl NativeTiming {
         } else {
             "first trip={first}, max observed wake lateness={wake}, last poll to disarm={self.watch[8] / 1000} us"
         }
-        return "guest wall={self.guest / 1000} us, guest CPU={self.cpu / 1000} us; watchdog {timing}"
+        return "guest wall={self.guest / 1000} us, guest CPU={self.cpu / 1000} us; watchdog {timing}; {self.interruption_description()}"
     }
 
     pub fn describe(self, tick: u64, tick_cpu: u64) -> String {
@@ -535,7 +550,7 @@ impl NativeTiming {
             _ => "no watchdog trip",
         }
         let waited = if self.watch[6] == 0 { "no interrupting poll" } else if self.watch[4] == 1 { "high-resolution timer" } else { "condition variable" }
-        return "tick={tick / 1000} us cpu={tick_cpu / 1000} us, guard setup={self.setup / 1000} guest={self.guest / 1000} (cpu={self.cpu / 1000}) cleanup={self.cleanup / 1000} settle={self.settle / 1000} (heap release={self.release / 1000}) outside guard={outside / 1000} us; watchdog limit={self.watch[0] / 1000} backstop={self.watch[1] / 1000} first trip={self.watch[2] / 1000} preceding poll gap={self.watch[3] / 1000} max poll gap={self.watch[5] / 1000} us ({expiry}; {waited})"
+        return "tick={tick / 1000} us cpu={tick_cpu / 1000} us, guard setup={self.setup / 1000} guest={self.guest / 1000} (cpu={self.cpu / 1000}) cleanup={self.cleanup / 1000} settle={self.settle / 1000} (heap release={self.release / 1000}) outside guard={outside / 1000} us; watchdog limit={self.watch[0] / 1000} backstop={self.watch[1] / 1000} first trip={self.watch[2] / 1000} preceding poll gap={self.watch[3] / 1000} max poll gap={self.watch[5] / 1000} us ({expiry}; {waited}); {self.interruption_description()}"
     }
 }
 
@@ -1420,6 +1435,12 @@ impl Guard {
         var no_position = List<u64>()
         let old_flag: [u64; 1] = [unsafe { u64(set_interrupt(calcite_deadline_flag(interrupt)).addr()) }]
         let old_position: [u64; 1] = [unsafe { u64(set_interrupt_position(position.as_mut_ptr()).addr()) }]
+        var interrupt_times: [u64; 2] = [0, 0]
+        let interrupt_trace = trace and interrupt != 0
+        let old_timing: [u64; 1] = [unsafe {
+            let timing = if interrupt_trace { interrupt_times.as_mut_ptr() } else { no_position.as_mut_ptr() }
+            u64(set_interrupt_timing(timing).addr())
+        }]
         var returned: i32? = none
         var stop: Stop? = none
         var fresh: Slots? = none
@@ -1464,6 +1485,7 @@ impl Guard {
         unsafe {
             _ = set_interrupt_position(no_position.as_mut_ptr())
             _ = set_interrupt(no_flag.as_ptr())
+            if interrupt_trace { _ = set_interrupt_timing(no_position.as_mut_ptr()) }
         }
         let entry = disarm_native_deadline(state)
         let stopped_at = if position[1] != 0 { ~i64.wrap(position[1]) } else { entry }
@@ -1480,6 +1502,7 @@ impl Guard {
         unsafe {
             _ = set_interrupt_position(old_position.as_ptr().cast<*u64>().read())
             _ = set_interrupt(old_flag.as_ptr().cast<*const u32>().read())
+            if old_timing[0] != 0 { _ = set_interrupt_timing(old_timing.as_ptr().cast<*u64>().read()) }
         }
         self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
@@ -1509,11 +1532,21 @@ impl Guard {
             if let t = mut self.native_timing {
                 if out.fault != none or not t.faulted {
                     let end = unsafe { cx_clock_ns() }
+                    let end_cpu = unsafe { cx_clock_thread_cpu_ns() }
+                    let trip = start.wall + trace_watch[2]
+                    let observed = interrupt_times[0]
+                    let reset = interrupt_times[1]
+                    t.post_trip = if trace_watch[2] != 0 and trip <= observed and observed <= reset and reset <= guest_end {
+                        some((observed - trip, reset - observed, end - reset))
+                    } else {
+                        none
+                    }
                     t.setup = guest_start - setup_start
                     t.guest = guest_end - guest_start
                     t.cpu = if guest_cpu_end > guest_cpu_start { guest_cpu_end - guest_cpu_start } else { 0u64 }
                     t.cleanup = settle_start - guest_end
                     t.settle = end - settle_start
+                    t.after_call_cpu = end_cpu.saturating_sub(guest_cpu_end)
                     t.watch = trace_watch
                     t.faulted = out.fault != none
                 }

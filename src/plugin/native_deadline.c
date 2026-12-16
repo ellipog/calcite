@@ -352,13 +352,13 @@ void calcite_deadline_watch_poll(uint64_t watch, uint64_t due) {
                     if (gap > d->timing[5]) d->timing[5] = gap;
                     if (wake_late > d->timing[7]) d->timing[7] = wake_late;
                     if (why) {
-                        d->timing[2] = wall - d->began_wall;
                         d->timing[3] = gap;
 #ifdef _WIN32
                         d->timing[4] = w->high_res_wait;
 #endif
                         d->timing[6] = why;
                         d->timing[7] = wake_late;
+                        d->timing[2] = cx_clock_ns() - d->began_wall;
                     }
                 }
             }
