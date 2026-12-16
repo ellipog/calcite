@@ -1,17 +1,17 @@
 ---
-title: Events
-description: The calcite_v1 functions in the event group.
+title: イベント
+description: calcite_v1 のイベントグループの関数。
 ---
 
-# Events
+# イベント
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Subscribing to events, changing and cancelling the current one, and plugin-defined events.
+イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing.
+プラグインをイベントに登録します。ホストはプラグインが購読したイベントだけを配信するので、未購読のイベントにはコストがかかりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `event` | `event` | The event's ID. |
-| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `event` | `event` | イベント ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーが実行されるタイミング。 |
 
-結果: [`handle:subscription`](README.md#handles). The subscription.
+結果: [`handle:subscription`](README.md#handles). 購読。
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled.
+現在のイベントをキャンセルするか、キャンセルを解除します。後続のハンドラーが解除するまでキャンセル状態が続きます。`observe` ハンドラー内、またはキャンセルできない `block_break` などのイベントでは `denied` を返します。イベントが最終的にキャンセルされるかどうかにかかわらず、ハンドラーの処理は戻った時点で確定します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,13 +42,13 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `cancelled` | `bool` | Whether it's cancelled. |
+| `cancelled` | `bool` | キャンセル状態にするかどうか。 |
 
 成功時は 0 を返します。
 
 ## event_cancelled
 
-Whether the current event is cancelled so far.
+現在のイベントが今の時点でキャンセルされているか。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ int32_t calcite_v1_event_cancelled(uint64_t ctx);
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
+現在のイベントの変更可能なフィールドを一つ変更します。後続のハンドラーと、プラグインイベントなら発火元にも反映されます。`observe` ハンドラー内、プラグインイベントの読み取り専用フィールド、またはすでにドロップを生成した `block_break` の `drops` など、変更できなくなったフィールドでは `denied` を返します。プラグインイベントでは、スキーマにないフィールドなら `not_found`、NBT タグが型と異なれば `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -74,14 +74,14 @@ int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `field` | `str` | The field's name. |
-| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out; a plugin event's fields can't be left out. |
+| `field` | `str` | フィールド名。 |
+| `value` | `bytes` | フィールドの型に対応する NBT タグで表した新しい値。空ならオプションフィールドを省略します。プラグインイベントのフィールドは省略できません。 |
 
 成功時は 0 を返します。
 
 ## event_define
 
-Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's live reloads: a new version that defines it again may add fields, and one that drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in this load and `budget_exceeded` past 256 events a plugin defined in this run.
+他のプラグインが購読できるイベントを定義します。稼働中に再ロードしても ID は変わりません。再定義する新バージョンではフィールドを追加できますが、削除したり型や変更可否を変えたりすると再ロードできません。名前やスキーマが不正なら `bad_argument`、今回のロードですでに同名を定義していれば `conflict`、今回の実行中にプラグインが定義したイベントが 256 個を超えると `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -93,14 +93,14 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `name` | `str` | The event's name, in the plugin's namespace: 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, as a service's. |
-| `schema` | `bytes` | An NBT compound with an entry for each field, at most 64: a compound with `type`, a string naming the field's type to subscribers, and `mutable`, a byte, 1 where subscribers may change the field with `event_set_field`. A field without `mutable` is read-only. |
+| `name` | `str` | プラグインの名前空間内のイベント名。サービスと同じく、`a-z`、`0-9`、`_`、`-`、`.` の 1～128 文字です。 |
+| `schema` | `bytes` | フィールドごとのエントリーを持つ NBT コンパウンド。最大 64 個です。各エントリーは、購読者向けに型を示す文字列 `type` とバイトの `mutable` を含むコンパウンドです。後者が 1 なら購読者は `event_set_field` で変更できます。`mutable` がなければ読み取り専用です。 |
 
-結果: `u32`. The event's ID, at or above `plugin_event_base`.
+結果: `u32`. イベント ID。`plugin_event_base` 以上です。
 
 ## event_fire
 
-Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+このプラグインが定義したイベントを発火します。戻る前にこのスコープで購読ハンドラーを実行し、順序とキャンセルは組み込みイベントに従います。各ハンドラーはサービス呼び出しと同様に扱われ、発火元の残り時間が上限で、サービス呼び出しと発火を合わせて深さは最大 4、発火元が成功した場合にのみ変更を保持します。時間不足か、プラグインがすでに呼び出しチェーンにあるハンドラーはスキップします。他のプラグインのイベント、または `mob_ai`、`on_unload`、権限プロバイダーの呼び出し中は `denied`、未知のイベントなら `not_found` を返します。購読の有無に関係なく、ペイロードにスキーマと同じ名前のフィールドが最短形式で一度ずつそろっていない場合や、文字列に生のゼロバイトがある場合は `bad_argument` です。`on_load` 内では `wrong_phase` を返します。フィールドの型は検証しません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -112,14 +112,14 @@ int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* paylo
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `event` | `u32` | The ID `event_define` gave. |
-| `payload` | `bytes` | The fields, as an NBT compound with each of the schema's. |
+| `event` | `u32` | `event_define` が返した ID。 |
+| `payload` | `bytes` | スキーマの各フィールドを含む NBT コンパウンド。 |
 
-結果: `bytes`. One byte, 1 where the event ended cancelled and 0 where not, then its fields as the handlers left them, as an NBT compound: the payload's own bytes where no handler set one.
+結果: `bytes`. 先頭の 1 バイトはイベントが最終的にキャンセルされた場合は 1、そうでなければ 0 です。その後にハンドラー処理後のフィールドを NBT コンパウンドで返します。変更されなかったフィールドは元のペイロードのバイト列です。
 
 ## event_lookup
 
-Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin that defines it loads first where the caller depends on it, hard or soft. Returns `not_found` where that plugin isn't loaded or defines no such event.
+別のプラグインのイベントを名前で検索し、`event_subscribe` で購読できるようにします。呼び出し元が必須または任意の依存関係を持つ場合は、定義元が先にロードされます。定義元が未ロードかイベントを定義していなければ `not_found` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `plugin` | `str` | The defining plugin's ID. |
-| `name` | `str` | The event's name. |
+| `plugin` | `str` | 定義元のプラグイン ID。 |
+| `name` | `str` | イベント名。 |
 
-結果: `u32`. The event's ID.
+結果: `u32`. イベント ID。

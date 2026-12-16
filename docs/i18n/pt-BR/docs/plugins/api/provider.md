@@ -1,17 +1,17 @@
 ---
-title: Providers
-description: The calcite_v1 functions in the provider group.
+title: Provedores
+description: Funções de calcite_v1 do grupo de provedores.
 ---
 
-# Providers
+# Provedores
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Claiming game systems to wrap or replace, and calling the next provider or vanilla's.
+Reivindicação de sistemas de jogo para envolvê-los ou substituí-los e chamada ao próximo provedor ou ao jogo base.
 
 ## provider_claim
 
-Claims a game system for a target, to wrap or replace it.
+Reivindica um sistema de jogo para um alvo, para envolvê-lo ou substituí-lo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `provider` | `provider` | The provider's ID. |
-| `target` | `str` | What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything. |
-| `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
-| `priority` | `i32` | Higher runs first among wraps, and wins among replacements. |
+| `provider` | `provider` | O ID do provedor. |
+| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | Envolver ou substituir. |
+| `priority` | `i32` | O valor mais alto executa primeiro entre wrappers e vence entre substituições. |
 
-Resultado: [`handle:provider`](README.md#handles). The claim.
+Resultado: [`handle:provider`](README.md#handles). A reivindicação.
 
 ## provider_call_next
 
-Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation, and in a `combat` op only where `provider_call_vanilla` hasn't run.
+Executa o próximo provedor da cadeia para a operação atual: um wrapper de outro plugin, uma substituição ou a implementação do jogo base. Uma vez por operação, e em uma operação `combat` apenas se `provider_call_vanilla` não tiver sido executado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,14 +44,14 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
-| `input` | `bytes` | The operation's input, as given or changed. |
+| `provider` | [`handle:provider`](README.md#handles) | A reivindicação associada à chamada atual. |
+| `input` | `bytes` | A entrada da operação, original ou modificada. |
 
-Resultado: `bytes`. The operation's output.
+Resultado: `bytes`. A saída da operação.
 
 ## provider_call_vanilla
 
-Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation, and in a `combat` op only where `provider_call_next` hasn't run.
+Executa a implementação do jogo base da operação atual e ignora o restante da cadeia. Uma vez por operação, e em uma operação `combat` apenas se `provider_call_next` não tiver sido executado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -63,14 +63,14 @@ int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
-| `input` | `bytes` | The operation's input. |
+| `provider` | [`handle:provider`](README.md#handles) | A reivindicação associada à chamada atual. |
+| `input` | `bytes` | A entrada da operação. |
 
-Resultado: `bytes`. The operation's output.
+Resultado: `bytes`. A saída da operação.
 
 ## permission_invalidate
 
-The active permissions provider calls this outside a permission check after a player or group change. On successful return from the callback all command decisions expire, including this tick's, and online players receive fresh trees.
+O provedor de permissões ativo chama fora da verificação de permissões após uma mudança em jogador ou grupo. Se o callback retornar com sucesso, todas as decisões sobre comandos expiram, inclusive as do tick atual, e os jogadores online recebem árvores novas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## goal_remove
 
-Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name, in every mob of the type: those made from now on, and those already loaded from the next tick. The goal keeps its place but never starts, and one running stops at the mob's next full goal tick through its own `stop`. A name no vanilla goal has returns `not_found`. A name the type doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a zombie adds only when it can break doors, is accepted and applies wherever the type adds it, including later, as a weapon or difficulty changes. An edit of a goal that an earlier edit of this plugin or another enabled plugin already covers, at the same priority or with either at -1, returns `conflict`. When the plugin is disabled, its mobs get the goal back at the next tick. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+Remove um objetivo normal ou de seleção de alvos pelo nome da classe do jogo base dos mobs de um tipo guiado por objetivos. Vale para novos mobs e, a partir do próximo tick, para os já carregados. O objetivo mantém sua posição, mas não inicia mais; se estiver executando, para com seu próprio `stop` no próximo tick completo de objetivos do mob. Um nome que não existe no jogo base retorna `not_found`. Aceita um objetivo que o tipo não adicione ou só adicione sob certas condições, como `BreakDoorGoal` quando um zumbi pode quebrar portas. A alteração vale quando o tipo o adicionar, inclusive após mudança de arma ou dificuldade. Se este ou outro plugin ativo já o editou na mesma prioridade, ou se uma das prioridades for -1, retorna `conflict`. Ao desativar o plugin, o objetivo volta no próximo tick. Tipos guiados por cérebro, como aldeões, e tipos que não são mobs retornam `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,16 +96,16 @@ int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t t
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. The skeleton's melee goal is `MeleeAttackGoal`. |
-| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
+| `target` | `str` | O tipo de mob, como `minecraft:zombie`. |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | A lista de objetivos ou de seleção de alvos. |
+| `goal` | `str` | O nome da classe do objetivo sem o pacote, como `RandomStrollGoal`. O objetivo corpo a corpo do esqueleto é `MeleeAttackGoal`. |
+| `priority` | `i32` | A prioridade que o tipo usa ao adicioná-lo, ou -1 para todas. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## goal_move
 
-Gives a goal of a goal-driven mob type's goals or target goals another priority, by its vanilla class name, in every mob of the type, as `goal_remove` applies. The goal keeps its place in the order the type adds its goals, which is the order the selector asks them in, so moving it onto a priority another goal holds puts it before or after that goal as the type added them. As in vanilla, a goal only takes the controls of a running goal with a greater priority number, so goals of equal priority don't replace each other. Names, conflicts and the result of a disable are as for `goal_remove`.
+Muda, pelo nome de classe do jogo base, a prioridade de um objetivo normal ou de seleção de alvos em todos os mobs do tipo guiado por objetivos, com a mesma abrangência de `goal_remove`. O seletor consulta na ordem original de adição; se outro objetivo ficar com a mesma prioridade, essa ordem decide qual vem primeiro. Como no jogo base, um objetivo só assume controles de outro em execução com número maior; objetivos de mesma prioridade não se substituem. Nomes, conflitos e efeitos ao desativar seguem `goal_remove`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -117,17 +117,17 @@ int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t tar
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. |
-| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
-| `to` | `i32` | Its new priority, 0 or more. |
+| `target` | `str` | O tipo de mob, como `minecraft:zombie`. |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | A lista de objetivos ou de seleção de alvos. |
+| `goal` | `str` | O nome da classe do objetivo sem o pacote, como `RandomStrollGoal`. |
+| `priority` | `i32` | A prioridade que o tipo usa ao adicioná-lo, ou -1 para todas. |
+| `to` | `i32` | A nova prioridade, no mínimo 0. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## goal_add
 
-Adds a goal of the plugin's own to a goal-driven mob type's goals or target goals, after those the type adds, in every mob of the type, as `goal_remove` applies. Its selector runs it through `mob_ai`'s `goal` op, with the returned handle as the target; no `mob_ai` claim is needed. Goals that several plugins add to one type come in load order. A type with a plugin goal ticks on the server's thread only, never on worker threads, which costs a server with many of its mobs some tick time. Removing or moving goals doesn't. When the plugin is disabled, the goal is taken out of its mobs at the next tick without a `stop` call; a mob it was running in drops its path and target where the goal held those controls. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+Adiciona um objetivo do plugin à lista de objetivos ou de seleção de alvos de todo mob de um tipo guiado por objetivos, após os objetivos do tipo, com a mesma abrangência de `goal_remove`. O seletor o executa pela operação `goal` de `mob_ai` e usa o identificador retornado como alvo; não é preciso reivindicar `mob_ai`. Os objetivos de vários plugins entram na ordem de carregamento. Mobs de um tipo com objetivo de plugin são atualizados apenas na thread do servidor, nunca nas threads de trabalho. Isso aumenta o tempo do tick quando há muitos deles; remover ou mudar prioridades não aumenta. Ao desativar o plugin, o objetivo sai no próximo tick sem chamar `stop`; o mob que o executava descarta o caminho e o alvo quando o objetivo os controlava. Tipos guiados por cérebro, como aldeões, e tipos que não são mobs retornam `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -139,17 +139,17 @@ int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t targ
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `priority` | `i32` | Its priority, 0 or more. A lower number runs first and takes the controls of a running goal with a greater one. |
-| `flags` | `u32` | The controls it takes: 1 move, 2 look, 4 jump, 8 target. Other bits return `bad_argument`. |
-| `every_tick` | `bool` | Whether it ticks every tick, `requiresUpdateEveryTick`, else every other tick, as most vanilla goals. |
+| `target` | `str` | O tipo de mob, como `minecraft:zombie`. |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | A lista de objetivos ou de seleção de alvos. |
+| `priority` | `i32` | A prioridade, no mínimo 0. Um número menor executa primeiro e assume os controles de um objetivo em execução com número maior. |
+| `flags` | `u32` | Os controles que assume: 1 movimento, 2 olhar, 4 salto, 8 alvo. Outros bits retornam `bad_argument`. |
+| `every_tick` | `bool` | Se atualiza a cada tick, `requiresUpdateEveryTick`; caso contrário, a cada dois ticks, como a maioria dos objetivos do jogo base. |
 
-Resultado: [`handle:provider`](README.md#handles). The goal, the target of its `goal` calls.
+Resultado: [`handle:provider`](README.md#handles). O objetivo, destino de suas chamadas `goal`.
 
 ## path_malus_set
 
-Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in every mob of the type: those made from now on, and those already loaded from the next tick. The malus holds over the type's own and over any change the mob's goals or navigation make to it later, such as a wolf's water malus while it follows its owner. -1 keeps the mob's paths out of blocks of that type, 0 makes them cost nothing extra, and a greater value adds that much to each step into one. As in vanilla, a place a mob may stand in starts as `blocked` and takes each type in the mob's box whose malus is at least as great, so with a `blocked` malus over 0, places whose types cost less stay `blocked`. A mob keeps a path it has already found until it looks for another. No path search calls the plugin, so searches still run on worker threads. A second malus for the same type and path type, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, its mobs go back to their type's own maluses at the next tick. A type that isn't a mob returns `unsupported`, as do the mannequin and the ender dragon, which no path search moves.
+Define a penalidade de um tipo de caminho para todos os mobs de um tipo, como `setPathfindingMalus` do jogo base: os novos e os já carregados a partir do próximo tick. Prevalece sobre o valor do tipo e sobre alterações posteriores de objetivos ou navegação, como a penalidade de água de um lobo ao seguir o dono. -1 impede passar por esses blocos, 0 não acrescenta custo e um valor positivo acrescenta esse custo por passo. Como no jogo base, um local onde o mob pode ficar começa como `blocked` e adota os tipos em sua caixa com penalidade no mínimo igual. Se `blocked` tiver penalidade positiva, locais de menor custo continuam `blocked`. O mob mantém o caminho até procurar outro. A busca não chama o plugin e continua em threads de trabalho. Outra atribuição para o mesmo tipo de mob e de caminho por este ou outro plugin ativo retorna `conflict`. Ao desativar o plugin, a penalidade original volta no próximo tick. Tipos que não são mobs e o manequim e o dragão do End, que não se movem por busca de caminhos, retornam `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -161,15 +161,15 @@ int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
-| `malus` | `f32` | Its malus: finite and at least -1. |
+| `target` | `str` | O tipo de mob, como `minecraft:zombie`. |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | O tipo de caminho. |
+| `malus` | `f32` | A penalidade, finita e no mínimo -1. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## path_block_type_set
 
-Gives a block state, a custom block's included, the path type pathfinding gives it in place of the one its block and the world's `pathfinding` block tags give it, for every mob, from the next tick. A mob keeps a path it has already found until it looks for another. The blocks around it take their types from it as in vanilla, so the open blocks beside a state given `damaging` are `damaging_in_neighbor`. Only the types a block can have of itself are taken: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` and `damage_cautious`. Another type, or a state no block has, returns `bad_argument`. A second type for the same state, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, the states go back to their own types at the next tick.
+Substitui o tipo de caminho de um estado de bloco, inclusive personalizado, no lugar do definido pelo bloco e pelas tags de bloco `pathfinding` do mundo. Vale para todos os mobs a partir do próximo tick. Um mob mantém seu caminho até procurar outro. Os blocos vizinhos são afetados como no jogo base: blocos abertos ao lado de um estado `damaging` se tornam `damaging_in_neighbor`. Aceita apenas tipos que o próprio bloco pode ter: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` e `damage_cautious`. Outro tipo ou um estado inexistente retorna `bad_argument`. Uma segunda atribuição para o estado por este ou outro plugin ativo retorna `conflict`. Ao desativar o plugin, os estados voltam aos tipos originais no próximo tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -181,14 +181,14 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `state` | `u32` | The runtime block-state ID, such as `block_states_register` gives. |
-| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução, como o fornecido por `block_states_register`. |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | O tipo de caminho. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## provider_claim_ops
 
-Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it weren't there. Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this plugin's returns `stale_handle`.
+Limita uma reivindicação `combat` ou `block_rules` deste plugin a certas operações do provedor. Nas outras, o plugin não é chamado e o restante da cadeia executa como se ele não estivesse nela. Sem limite, abrange todas as operações. Uma reivindicação de outro provedor retorna `unsupported`; se não for deste plugin, retorna `stale_handle`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -200,8 +200,8 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim. |
-| `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
+| `provider` | [`handle:provider`](README.md#handles) | A reivindicação. |
+| `ops` | `u32` | As operações cobertas, com `1 << op` para cada uma. Zero ou um bit de uma operação inexistente no provedor retorna `bad_argument`. |
 
 Retorna 0 se a operação for bem-sucedida.
 

@@ -1,17 +1,17 @@
 ---
-title: Core
-description: The calcite_v1 functions in the core group.
+title: 核心
+description: calcite_v1 核心组中的函数。
 ---
 
-# Core
+# 核心
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation.
+ABI 版本、特性、能力、错误、日志以及本次调用的输入和输出。
 
 ## abi_version
 
-The host's ABI version. A plugin built against a later minor version checks features before using functions added since.
+宿主的 ABI 版本。面向更高次版本构建的插件，应先检查特性，再使用该版本之后添加的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ The host's ABI version. A plugin built against a later minor version checks feat
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
 ```
 
-结果： `u32`. The version as `major << 16 | minor`.
+结果： `u32`. 用 `major << 16 | minor` 表示的版本。
 
 ## has_feature
 
-Whether this host provides a feature (`host.has(feature)`).
+此宿主是否提供某项特性（`host.has(feature)`）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -37,13 +37,13 @@ int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `feature` | `u32` | The feature's bit. |
+| `feature` | `u32` | 该特性对应的位。 |
 
 是则返回 1，否则返回 0。
 
 ## has_capability
 
-Whether this plugin was granted a capability.
+此插件是否获授某项能力。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -55,13 +55,13 @@ int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `capability` | `u32` | The capability's bit. |
+| `capability` | `u32` | 该能力对应的位。 |
 
 是则返回 1，否则返回 0。
 
 ## last_error
 
-Why the last call in this invocation failed, in words, for logs and messages.
+说明本次调用过程中最近一次调用失败的原因，供日志和消息使用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -71,11 +71,11 @@ Why the last call in this invocation failed, in words, for logs and messages.
 int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `str`. The message, empty if no call has failed.
+结果： `str`. 消息；没有失败的调用时为空。
 
 ## log
 
-Writes a line to the server log under the plugin's name.
+以插件名义向服务器日志写入一行。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,14 +87,14 @@ int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr,
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `level` | [`enum:LogLevel`](types.md#loglevel) | How severe the line is. |
-| `message` | `str` | The line. |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | 日志行的严重级别。 |
+| `message` | `str` | 日志行。 |
 
 成功时返回 0。
 
 ## plugin_id
 
-The plugin's ID, from its `plugin.toml`.
+来自 `plugin.toml` 的插件 ID。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,11 +104,11 @@ The plugin's ID, from its `plugin.toml`.
 int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `str`. The ID.
+结果： `str`. ID 值。
 
 ## invocation_input
 
-The input of the current call from the host, as its `CallKind` describes. Inputs are pulled, so the host never writes into plugin memory uninvited.
+当前宿主调用的输入，由其 `CallKind` 描述。输入由插件主动读取，因此宿主不会擅自写入插件内存。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,11 +118,11 @@ The input of the current call from the host, as its `CallKind` describes. Inputs
 int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `bytes`. The input.
+结果： `bytes`. 输入。
 
 ## invocation_output
 
-Sets the output of the current call from the host: a provider operation's or service call's result, or a command's suggestions.
+设置宿主发起的当前调用的输出：提供程序操作或服务调用的结果，或命令的建议。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -134,13 +134,13 @@ int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `data` | `bytes` | The output, replacing any set before. |
+| `data` | `bytes` | 输出，覆盖先前设置的值。 |
 
 成功时返回 0。
 
 ## scratch_read
 
-Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in parts.
+从临时缓冲区的 `offset` 起读取最多 `len` 字节，用于分段读取大型结果。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,15 +152,15 @@ int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
-| `offset` | `u64` | The first byte to read. |
-| `len` | `u32` | Maximum number of bytes to read. |
+| `buffer` | [`handle:scratch`](README.md#handles) | 缓冲区。 |
+| `offset` | `u64` | 从哪个字节开始读。 |
+| `len` | `u32` | 最多可读取的字节数。 |
 
-结果： `bytes`. At most `len` bytes from `offset`, or empty when `offset` is at or past the end.
+结果： `bytes`. 从 `offset` 起最多 `len` 字节；若 `offset` 到达或超出末尾，则为空。
 
 ## scratch_free
 
-Frees a scratch buffer before the invocation ends, which would free it anyway.
+在本次调用结束前释放临时缓冲区。即使不调用，也会在结束时释放。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -172,13 +172,13 @@ int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
+| `buffer` | [`handle:scratch`](README.md#handles) | 缓冲区。 |
 
 成功时返回 0。
 
 ## take_result
 
-The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer than its buffer, which the host kept, so the caller reads it without running the call again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped when the invocation ends.
+返回本次调用中最近一次因缓冲区太小而由宿主保留的完整结果（`str`、`bytes` 或布局），调用方无需重跑原调用。没有保留结果时返回 `not_found`。保留的字节属于本次调用；缓冲区足够时读取并清除，不足时继续保留，调用结束时丢弃。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -188,4 +188,4 @@ The whole result of this invocation's last call whose `str`, `bytes` or layout r
 int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `bytes`. The kept result bytes.
+结果： `bytes`. 保留的结果字节。

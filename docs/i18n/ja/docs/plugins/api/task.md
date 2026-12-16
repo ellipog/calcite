@@ -1,17 +1,17 @@
 ---
-title: Tasks
-description: The calcite_v1 functions in the task group.
+title: タスク
+description: calcite_v1 のタスクグループの関数。
 ---
 
-# Tasks
+# タスク
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Delayed and repeating tasks that follow their owner across regions.
+所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。
 
 ## task_schedule
 
-Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives its owner moving to another region. A regional handle is provisional until the barrier. If regions compete for the last slots, lower region IDs win, then submission order. The host logs each rejected handle, which becomes stale.
+遅延後に一度だけ、または繰り返し実行するタスクを予約します。キャプチャはタスクとともに移るため、所有者が別リージョンに移動してもタスクは有効です。リージョンのハンドルはバリアまで暫定です。残り枠を複数のリージョンが取り合う場合は、リージョン ID の昇順、次いで提出順に割り当てます。ホストは拒否されたハンドルを記録し、それらは無効になります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,18 +23,18 @@ int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uin
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `owner` | [`enum:TaskOwner`](types.md#taskowner) | What it follows. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `delay` | `u32` | Ticks before it first runs. |
-| `period` | `u32` | Ticks between runs, or 0 to run once. |
-| `callback` | `u32` | The callback number the plugin's `on_call` gets. |
-| `captures` | `bytes` | What the task needs when it runs, encoded by the plugin. |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | タスクが追従する対象。 |
+| `key` | `u64` | 所有者のハンドル。0 はグローバルインスタンスを表します。 |
+| `delay` | `u32` | 初回実行まで待つティック数。 |
+| `period` | `u32` | 実行間隔のティック数。0 の場合は一度だけ実行します。 |
+| `callback` | `u32` | プラグインの `on_call` が受け取るコールバック番号。 |
+| `captures` | `bytes` | タスクの実行に必要なデータ。プラグインがエンコードします。 |
 
-結果: [`handle:task`](README.md#handles). The task.
+結果: [`handle:task`](README.md#handles). タスク。
 
 ## task_cancel
 
-Cancels a task.
+タスクをキャンセルします。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -46,6 +46,6 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `task` | [`handle:task`](README.md#handles) | The task. |
+| `task` | [`handle:task`](README.md#handles) | タスク。 |
 
 成功時は 0 を返します。
