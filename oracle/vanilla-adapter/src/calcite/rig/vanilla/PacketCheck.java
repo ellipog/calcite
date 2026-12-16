@@ -54,7 +54,6 @@ public final class PacketCheck {
     private static final Map<String, String> UNORDERED = Map.of(
         "play/login", "its dimensions are read into a HashSet of ResourceKey, which hashes by identity, so vanilla encodes them back in an order that changes from run to run",
         "play/set_time", "its clocks are a HashMap keyed by Holder.Reference, which hashes by identity, so vanilla's order changes from run to run",
-        "play/show_dialog", "the dialog codec may omit default values and reorder fields in its inline NBT",
         "configuration/update_tags", TAGS,
         "play/update_tags", TAGS);
 
