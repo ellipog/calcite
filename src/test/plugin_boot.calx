@@ -5,6 +5,7 @@ import auth.services.{Services}
 import chat.chat_type.{Decoration, load_chat_types}
 import chat.component.{Component}
 import chat.language.{Language}
+import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
@@ -17,7 +18,7 @@ import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{ConnHooks, connection_handle}
 import plugin.notices.{why}
 import plugin.storage.{DiskFiles, FORMAT as PLUGIN_DATA_FORMAT}
-import plugin.storage_instance.{PinnedRecovery}
+import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{WasmConfig}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION}
@@ -41,7 +42,7 @@ import server.properties.{ServerProperties}
 import server.saving.{Save, Saving}
 import std.bytes.{hex, u64_le}
 import std.env.{variable}
-import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes, write_text}
+import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, rename, temp_dir, write as write_bytes, write_text}
 import std.path.{join}
 import std.process.{Command, Stdio, current_exe, which}
 import std.net.{Net}
@@ -177,8 +178,9 @@ fn storage_callback(ctx: u64, target: u64, input_len: u32) -> i32 {
         if key == 2 { return abi.invocation_output(ctx, [3, 0, 4, 0, 0, 0, 98, 117, 115, 121]) }
         if key == 3 { return -93 }
         let handle = if key == 9 { unsafe { fixture_open_handle() } } else { key }
+        let file = if input[8] == 2 { "poi" } else { "record" }
         var bytes = List<u8>()
-        let result = abi.storage_file_read(ctx, handle, "record", mut bytes)
+        let result = abi.storage_file_read(ctx, handle, file, mut bytes)
         if result == STATUS_NOT_FOUND {
             out = [1]
         } else if result >= 20 {
@@ -191,10 +193,11 @@ fn storage_callback(ctx: u64, target: u64, input_len: u32) -> i32 {
     } else if op == 3 or op == 4 {
         let key = u64_le(input, 9)
         let handle = if key == 9 { unsafe { fixture_open_handle() } } else { key }
+        let file = if input[8] == 2 { "poi" } else { "record" }
         let at: usize = if input[25] == 0 { 26 } else { 42 }
         let next = input[at..at + 16].copy()
         var bytes = List<u8>()
-        let result = abi.storage_file_read(ctx, handle, "record", mut bytes)
+        let result = abi.storage_file_read(ctx, handle, file, mut bytes)
         if result != STATUS_NOT_FOUND and result < 0 { return -95 }
         if result >= 0 and result < 16 {
             return abi.invocation_output(ctx, [2, 3, 0, 0, 0, 98, 97, 100])
@@ -207,9 +210,15 @@ fn storage_callback(ctx: u64, target: u64, input_len: u32) -> i32 {
             out.extend(next.copy())
             var record = next
             if op == 3 { record.extend(input[at + 16..].copy()) } else { put_u32_le(mut record, 0) }
-            if abi.storage_file_replace(ctx, handle, "record", record) != 0 { return -96 }
+            if abi.storage_file_replace(ctx, handle, file, record) != 0 { return -96 }
         }
     } else if op == 5 {
+        let handle = unsafe { fixture_open_handle() }
+        for file in ["section", "record", "poi"] {
+            let synced = abi.storage_file_sync(ctx, handle, file)
+            if synced != 0 and synced != STATUS_NOT_FOUND { return -96 }
+        }
+        if abi.storage_file_sync(ctx, handle, "") != 0 { return -96 }
         put_u64_le(mut out, u64_le(input, 8))
     } else if op == 6 {
         for _ in 0..128 { out.push(0) }
@@ -914,7 +923,138 @@ fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>,
     }
 }
 
-fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
+const PARITY_DIM: str = "minecraft:overworld"
+const PARITY_ROOT: str = "dimensions/minecraft/overworld"
+
+fn parity_records(root: String, player: String) -> List<List<u8>> {
+    var records = List<List<u8>>()
+    for filename in ["section", "record", "poi"] {
+        let bytes = read("{root}/{filename}")!
+        check(bytes.len() > 20, "empty {filename} in provider crash fixture")
+        records.push(bytes[20..].copy())
+    }
+    records.push(NbtFile.open(player)!.encode())
+    return records
+}
+
+fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, regs: Shared<Registries>, wasm: bool) {
+    let uuid = Uuid.new(1, 2)
+    let player_file = "{uuid.to_string()}.dat"
+    let provider_files = ["section", "record", "poi"]
+    var expected = List<List<u8>>()
+    for fail_player in [false, true] {
+        let fixture = "{dir}/crash-{fail_player}"
+        let world = "{fixture}/world"
+        let rescue = "{fixture}/rescue"
+        let players = "{world}/players/data"
+        make_dir_all(players.copy())!
+        let pin = pin_first(world, "testmod", 10)!
+        let id = pin.world.to_string()
+        let root = "{world}/{PARITY_ROOT}/storage/testmod"
+        let level = gzipped(parse_compound("\{Data:\{version:19133,Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
+        write_bytes("{world}/level.dat", level)!
+        var lines = List<Entry>()
+        let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0140"), started_ms: 1, prefix: String("journal") }
+        var provider_setup = setup.copy()
+        provider_setup.provider_records = true
+        provider_setup.prefix = "entities-provider-parity"
+        let source = LiveJournal.new("world", id)
+        let journal = LiveProviderJournal.open(provider_setup, world, String(PARITY_DIM), source.copy(), mut lines)!
+        var owners = StoreOwners.new()
+        var stores = owners.open_pinned(world, pin.world.copy(), String(PARITY_DIM), factory.in_dimension(world, String(PARITY_DIM))!, journal)!
+        check(stores.open_provider(mut lines) == none, "crash fixture provider open: {lines}")
+        let net = Net.new()!
+        var saver = Saving.start(PlayerFiles { folder: players.copy() }, world.copy(), net.waker()!)
+        saver.open_journal(setup)
+        saver.provider(String(PARITY_DIM), stores.checkpoint()!)
+        let format = ChunkFormat.new(regs.value)!
+        let table = BlockStates.new([], [], format.biomes.len())
+        let context = ChunkContext { format: format, table: table, min_section: -4, sections: 24, sky_light: true, forbid_whole_nbt_save: true }
+        let region = "{PARITY_ROOT}/region"
+        saver.context(region.copy(), context.copy())
+        var chunk_store = stores.take(RecordKind.Chunk)!
+        let pos = ChunkPos { x: 9, z: 0 }
+        var terrain = Chunk.new(context.table, -64, 24, context.format.plains)
+        var old = List<List<u8>>()
+        var old_player = List<u8>()
+        for tick in 1u64..3 {
+            if tick == 2 {
+                let stone = context.format.states.decode(Tag.Str("minecraft:stone"))!
+                check(terrain.set_block(context.table, 0, 0, 0, stone) == some(AIR_STATE), "crash fixture did not edit a block")
+            }
+            let whole = Whole { chunk: Shared(terrain.copy()), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+            let entity = parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[\{id:\"minecraft:armor_stand\",CustomName:'\"stand {tick}\"'\}]\}")!
+            let poi = parse_compound("\{DataVersion:{DATA_VERSION},Sections:\{\"0\":\{Valid:1b,Records:[\{pos:[I;144,0,0],type:\"minecraft:meeting\",free_tickets:{tick}\}]\}\}\}")!
+            let player = parse_compound("\{DataVersion:{DATA_VERSION},UUID:[I;0,1,0,2],Health:{tick}.0f\}")!
+            saver.snapshot(tick, [Save.Chunk(region.copy(), pos, some(whole)), Save.Entities("{PARITY_ROOT}/entities", pos, some(entity)), Save.Poi("{PARITY_ROOT}/poi", pos, poi)])
+            saver.wait()
+            for batch in saver.take_done() { check(batch.is_empty(), "crash fixture provider checkpoint: {batch}") }
+            check(chunk_store.sync() == none, "crash fixture provider flush")
+            if fail_player and tick == 2 {
+                rename(players.copy(), "{players}-old")!
+                write_bytes(players.copy(), [1u8])!
+            }
+            saver.snapshot(tick, [], live: [Save.Player(uuid, String("CrashProbe"), player)], batch_seq: tick)
+            saver.wait()
+            var failed = false
+            for batch in saver.take_done() {
+                for line in batch {
+                    check(line.message.contains("Failed to save player data for CrashProbe"), "unexpected crash fixture save failure: {line}")
+                    failed = true
+                }
+            }
+            check(failed == (fail_player and tick == 2), "crash fixture did not reach its intended player-write outcome (fault enabled: {fail_player}, tick: {tick}, failed: {failed})")
+            check(saver.take_journal_durable() == (if failed { 0 } else { tick }), "crash fixture reported the wrong saver fence")
+            if tick == 1 {
+                for file in provider_files { old.push(read("{root}/{file}")!) }
+                old_player = read("{players}/{player_file}")!
+            }
+        }
+        let entries = source.snapshot(StoreId { world: id.copy(), dimension: String(PARITY_DIM) })!
+        let delta = entries.find(|entry| entry.kind == RecordKind.Chunk and entry.sections != none and not entry.sections!.snapshot)
+        check(delta != none and delta!.nbt == none and delta!.sections!.sections.len() == 1, "crash fixture did not journal a single-block delta")
+        if not fail_player {
+            expected = parity_records(root, "{players}/{player_file}")
+            for i in 0..provider_files.len() {
+                check(expected[i] != old[i][20..], "crash workload did not change {provider_files[i]}")
+            }
+            for i in 0..expected.len() {
+                let path = "{parity}/{i}"
+                if wasm {
+                    check(read(path)! == expected[i], "native/WASM synced state differs for record {i}")
+                } else {
+                    write_bytes(path, expected[i].copy())!
+                }
+            }
+        } else {
+            let flushed = parity_records(root, "{players}-old/{player_file}")
+            check(flushed[..3] == expected[..3] and flushed[3] != expected[3], "provider-flushed/player-failed cut was not reached")
+            for rewind in [false, true] {
+                let restart = "{dir}/crash-restart-{rewind}"
+                let copied = "{restart}/world"
+                copy_dir_all(world, copied)!
+                copy_dir_all(rescue.copy(), "{restart}/rescue")!
+                let blocked = "{copied}/players/data"
+                rename(blocked.copy(), "{restart}/blocked-player-path")!
+                rename("{blocked}-old", blocked.copy())!
+                check(read("{blocked}/{player_file}")! == old_player, "restart cut lost the old player file")
+                if rewind {
+                    for i in 0..provider_files.len() {
+                        write_bytes("{copied}/{PARITY_ROOT}/storage/testmod/{provider_files[i]}", old[i].copy())!
+                    }
+                }
+                var recovery = PinnedRecovery.new(factory.copy(), copied, pin.world.copy())
+                var recovered = List<Entry>()
+                let result = recover_through("{restart}/rescue", copied, "world", id, "2026-12-16_05-00-02", none, Locale.En, mut recovery, mut recovered)
+                if let Recovery.Done(_) = result {} else { panic("provider crash cut {rewind} did not recover: {result}, {recovered}") }
+                check(parity_records("{copied}/{PARITY_ROOT}/storage/testmod", "{blocked}/{player_file}") == expected, "crash cut {rewind} differs from synced chunk, entity, POI or player state")
+            }
+        }
+        check(chunk_store.close() == none and stores.drain_rest().is_empty(), "crash fixture provider close")
+    }
+}
+
+fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity: String, wasm: bool) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
     var host = PluginHost.before_packs(config.copy())
     host.bind_registries(regs)
@@ -969,6 +1109,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     make_dir_all(section_folder.copy())!
     let section_pin = pin_first(section_folder.copy(), "testmod", 10)!
     let section_factory = host.pinned_storage_factory(section_pin.provider, section_pin.format)!
+    pinned_crash_parity(dir, parity, section_factory.copy(), regs, wasm)
     let section_id = StoreId { world: section_pin.world.to_string(), dimension: id.dimension.copy() }
     let section_rescue = "{dir}/wire-section-rescue"
     let section_setup = JournalSetup { folder: section_rescue.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0113"), started_ms: 1, prefix: String("entities-provider-sections") }
@@ -1144,7 +1285,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     disk_host.shutdown()
 }
 
-fn exercise(dir: String, wasm: bool) {
+fn exercise(dir: String, wasm: bool, parity: String) {
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!)
     let lang = load_language()!
@@ -1154,7 +1295,7 @@ fn exercise(dir: String, wasm: bool) {
     settings.universe = dir.copy()
     settings.fault_limit = 2
     settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
-    pinned_wire(dir.copy(), settings, regs)
+    pinned_wire(dir.copy(), settings, regs, parity, wasm)
     if variable("CALCITE_BOOT_STORAGE_ONLY") == some(String("1")) { return }
     pinned_world_replay(dir.copy(), settings, regs)
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
@@ -1278,12 +1419,13 @@ fn exercise(dir: String, wasm: bool) {
 
 pub fn main() {
     if let dir = variable("CALCITE_BOOT_NATIVE_DIR") {
-        exercise(dir, false)
+        exercise(dir, false, variable("CALCITE_BOOT_PARITY") ?? temp_dir()!)
         return
     }
     // Release workers receive the suite and its fixtures, not the compiler.
     let prebuilt = variable("CALCITE_BOOT_FIXTURES")
     let publish = variable("CALCITE_BUILD_BOOT_FIXTURES")
+    let parity = temp_dir()!
     for wasm in [false, true] {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {
@@ -1309,13 +1451,14 @@ pub fn main() {
             continue
         }
         if wasm {
-            exercise(dir, true)
+            exercise(dir, true, parity.copy())
         } else {
             // Windows holds the DLLs open until the process that mapped them exits.
-            let child = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_NATIVE_DIR", dir.copy()).output()!
+            let child = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_NATIVE_DIR", dir.copy()).env("CALCITE_BOOT_PARITY", parity.copy()).output()!
             check(child.status.success(), "native boot:\n{child.text()}{child.error_text()}")
         }
         remove_dir_all(dir)!
     }
+    remove_dir_all(parity)!
     println("ok")
 }
