@@ -742,3 +742,18 @@ Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin propriet�
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. Omitida em ataques. Opcional. |
 | `hit` | `vec3` | não | A posição do acerto relativa à entidade. Omitida em ataques. Opcional. |
 | `secondary` | `bool` | não | Se o jogador manteve pressionado o controle de agachar. Omitido em ataques. Opcional. |
+
+## player_death
+
+Um jogador morreu com `keepInventory` desligado, depois que os itens com Maldição do Desaparecimento sumiram e antes que algo caísse. Outras tabelas de saque não estão em `drops`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | Onde morreu. |
+| `drops` | `list:item` | sim | As pilhas do inventário e do equipamento que ele derruba, na ordem dos slots. |
+| `xp` | `i32` | sim | A experiência que ele solta. |

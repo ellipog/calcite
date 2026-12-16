@@ -742,3 +742,18 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 可选。 |
 | `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 可选。 |
 | `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 可选。 |
+
+## player_death
+
+玩家在 `keepInventory` 关闭时死亡，此时带有消失诅咒的物品已经消失，尚未掉落任何东西。其他战利品表不在 `drops` 中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 死亡位置。 |
+| `drops` | `list:item` | 是 | 掉落的背包和装备物品堆，按槽位顺序排列。 |
+| `xp` | `i32` | 是 | 掉落的经验。 |

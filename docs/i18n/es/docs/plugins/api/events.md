@@ -742,3 +742,18 @@ Un jugador atacó o usó una entidad falsa visible. Solo el plugin propietario r
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. Se omite en los ataques. Opcional. |
 | `hit` | `vec3` | no | La posición del impacto relativa a la entidad. Se omite en los ataques. Opcional. |
 | `secondary` | `bool` | no | Si el jugador mantenía pulsado el control para agacharse. Se omite en los ataques. Opcional. |
+
+## player_death
+
+Un jugador murió con `keepInventory` desactivado, después de que desaparecieran los objetos con maldición de desaparición y antes de que cayera nada. Las otras tablas de botín no están en `drops`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | Dónde murió. |
+| `drops` | `list:item` | sí | Las pilas del inventario y del equipo que suelta, en orden de ranura. |
+| `xp` | `i32` | sí | La experiencia que suelta. |

@@ -195,6 +195,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`* |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
+| `"player_death"` | no | `player`, `pos`, `drops`*, `xp`* |
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`* |
 | `"command_preprocess"` | yes | `player`, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item` |
@@ -215,6 +216,8 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 `"command_preprocess"` also runs in the global instance for console commands.
 
 `"player_respawn"` fires before the server sends the respawn packet, including after the End credits. A handler can change `world` and `at` for this respawn without changing the saved spawn point. `"player_change_world"` fires after the player enters a different world, including on respawn.
+
+`"player_death"` fires when a player dies with `keepInventory` off, after Curse of Vanishing items are gone and before anything drops. `drops` are the inventory and equipment stacks about to fall, in slot order, and `xp` is the experience about to drop. Replacing `drops` changes what lands on the ground: an empty list drops nothing, which a graves plugin can use after storing the items. Items from separate loot tables aren't in `drops`.
 
 ### Blocks, items and inventories
 
@@ -277,6 +280,6 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.
