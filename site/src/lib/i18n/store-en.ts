@@ -10,6 +10,7 @@ export interface StoreDict {
 	tabs: { plugins: string; ports: string; label: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
+	event: { browse: string; browseOne: string };
 	browse: {
 		heading: string;
 		results: string;
@@ -203,7 +204,15 @@ export interface AdminDict {
 	save: string;
 	shelvesSaved: string;
 	shelfN: string;
-	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string };
+	event: string;
+	addEvent: string;
+	removeEvent: string;
+	placement: string;
+	placements: { feature: string; strip: string };
+	starts: string;
+	ends: string;
+	art: string;
+	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string; dates: string; art: string };
 }
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
@@ -303,6 +312,10 @@ export const STORE_EN: StoreDict = {
 		viewPlugin: 'View plugin',
 		viewPort: 'View port',
 		preview: 'Preview {n}',
+	},
+	event: {
+		browse: 'Browse {n} entries',
+		browseOne: 'Browse 1 entry',
 	},
 	browse: {
 		heading: 'Browse',
@@ -541,6 +554,14 @@ export const STORE_EN: StoreDict = {
 		save: 'Save shelves',
 		shelvesSaved: 'Shelves saved',
 		shelfN: 'Shelf {n}',
+		event: 'Event',
+		addEvent: 'Add event',
+		removeEvent: 'Remove event',
+		placement: 'Placement',
+		placements: { feature: 'In place of the shelves', strip: 'Above the shelves' },
+		starts: 'Starts',
+		ends: 'Ends',
+		art: 'Art',
 		problems: {
 			shelves: 'At most {n} shelves',
 			items: '{shelf}: 1 to {n} plugins',
@@ -548,6 +569,8 @@ export const STORE_EN: StoreDict = {
 			duplicateId: 'Shelf ID {id} is used more than once',
 			title: '{shelf}: the {language} title needs 1 to {n} characters',
 			duplicateItem: '{shelf}: {item} is listed more than once',
+			dates: '{shelf}: give a start and an end on or after it',
+			art: '{shelf}: the art needs an https address',
 		},
 	},
 	studio: {

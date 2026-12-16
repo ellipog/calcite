@@ -6,7 +6,7 @@ import { notFound } from 'next/navigation';
 import { isLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { meta, snippet } from '@/lib/meta';
-import { catalogue, featured, findProject } from '@/lib/store/api';
+import { catalogue, currentEvent, featured, findProject } from '@/lib/store/api';
 import { projectPath, tabPath, type Tab } from '@/lib/store/config';
 import { ProjectPage } from './project';
 import { Rich } from './rich';
@@ -26,8 +26,8 @@ export function browseMetadata(tab: Tab) {
 
 export function browsePage(tab: Tab) {
 	return async function Browse() {
-		const [{ projects: all }, shelves] = await Promise.all([catalogue(), featured(tab)]);
-		return <Shop tab={tab} projects={all[tab]} counts={{ plugins: all.plugins.length, ports: all.ports.length }} shelves={shelves} />;
+		const [{ projects: all }, shelves, event] = await Promise.all([catalogue(), featured(tab), currentEvent(tab)]);
+		return <Shop tab={tab} projects={all[tab]} counts={{ plugins: all.plugins.length, ports: all.ports.length }} shelves={shelves} event={event} />;
 	};
 }
 

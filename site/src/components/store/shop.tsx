@@ -10,10 +10,11 @@ import type { Project } from '@/lib/store/catalogue';
 import { tabPath, type Tab } from '@/lib/store/config';
 import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
-import type { Shelf } from '@/lib/store/listing';
-import { FACETS, matches, rank, SORTS, tagsOf, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
+import type { Shelf, StoreEvent } from '@/lib/store/listing';
+import { FACETS, matches, rank, SORTS, tagsOf, withEvent, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
 import { Card } from './card';
 import { useStore } from './context';
+import { EventBanner } from './event';
 import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
@@ -21,8 +22,9 @@ import { DENSITIES, rememberBrowse, useDensity, useSaved, type Density } from '.
 
 type Chosen = Partial<Record<FacetKey, string>>;
 
-export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: Project[]; counts: Record<Tab, number>; shelves: Shelf[] }) {
+export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: Tab; projects: Project[]; counts: Record<Tab, number>; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, locale, href, categories } = useStore();
+	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale]) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
 	const [chosen, setChosen] = useState<Chosen>({});
@@ -179,7 +181,8 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 					<kbd>/</kbd>
 				</label>
 			</div>
-			<Featured tab={tab} shelves={shelves} projects={projects} onTag={onTag} />
+			{event && <EventBanner event={event} entries={projects.filter((p) => event.entries.includes(p.id)).length} onTag={onTag} />}
+			{event?.placement !== 'feature' && <Featured tab={tab} shelves={shelves} projects={projects} onTag={onTag} />}
 			<div className="tools">
 				<h1>
 					<span>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</span> <small>{list.length}</small>

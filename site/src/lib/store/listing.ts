@@ -100,6 +100,20 @@ export interface Shelf {
 	ranked: boolean;
 }
 
+/** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
+ *  UTC days, its art, and its entries, which the store tags with its title. */
+export interface StoreEvent {
+	tab: 'plugins' | 'ports';
+	title: Record<Locale, string>;
+	starts: string;
+	ends: string;
+	art: string | null;
+	/** Plugin IDs. */
+	entries: string[];
+	/** In place of the featured shelves, or above them. */
+	placement: 'feature' | 'strip';
+}
+
 /** A category: its ID, as listings name it, and its name in every language. */
 export interface Category {
 	id: string;
@@ -176,6 +190,27 @@ export function shelfOf(v: unknown): Shelf | null {
 		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
+	};
+}
+
+/** A UTC day as `YYYY-MM-DD`. */
+export const DAY = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+export function eventOf(v: unknown): StoreEvent | null {
+	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.entries)) return null;
+	const title = v.title;
+	const starts = text(v.starts) ?? '';
+	const ends = text(v.ends) ?? '';
+	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (!DAY.test(starts) || !DAY.test(ends) || ends < starts || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	return {
+		tab: v.tab,
+		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
+		starts,
+		ends,
+		art: imageSrc(text(v.art) ?? null),
+		entries: v.entries.filter((i): i is string => typeof i === 'string'),
+		placement: v.placement,
 	};
 }
 
