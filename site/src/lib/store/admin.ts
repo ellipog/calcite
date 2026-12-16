@@ -53,7 +53,7 @@ export interface ReleaseDetails {
 	published_at: number | null;
 	/** When it was withdrawn, by a revoke or a takedown, by whom, and why. */
 	revoked_at: number | null;
-	revoked_by: Account | null;
+	revoked_by: (Account & { login?: string }) | null;
 	revoked_reason: string | null;
 	/** Whether it was taken down, which also deleted its bundle. */
 	taken_down: boolean;

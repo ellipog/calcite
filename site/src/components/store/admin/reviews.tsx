@@ -257,7 +257,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 						...(r.official ? [[a.official, a.yes] as [string, ReactNode]] : []),
 						...(r.published_at !== null ? [[a.published, utc(intl, r.published_at)] as [string, ReactNode]] : []),
 						...(r.revoked_at !== null ? [[r.taken_down ? a.takenDown : a.revoked, utc(intl, r.revoked_at)] as [string, ReactNode]] : []),
-						...(r.revoked_by ? [[a.withdrawnBy, account(r.revoked_by)] as [string, ReactNode]] : []),
+						...(r.revoked_by ? [[a.withdrawnBy, r.revoked_by.login ? `@${r.revoked_by.login}` : account(r.revoked_by)] as [string, ReactNode]] : []),
 						...(r.revoked_reason ? [[a.reason, r.revoked_reason] as [string, ReactNode]] : []),
 					]}
 				/>
