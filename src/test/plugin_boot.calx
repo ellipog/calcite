@@ -40,9 +40,9 @@ import server.properties.{ServerProperties}
 import server.saving.{Save}
 import std.bytes.{u64_le}
 import std.env.{variable}
-import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes, write_text}
+import std.fs.{absolute, copy, copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes, write_text}
 import std.path.{join}
-import std.process.{Command, current_exe, which}
+import std.process.{Command, Stdio, current_exe, which}
 import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
@@ -68,6 +68,11 @@ import calcite.{WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import calcite.{CALL_KIND_PROVIDER, STATUS_WRONG_SCOPE}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
 import std.nbt.{Tag}
+
+extern "C" {
+    fn fixture_open_handle() -> u64
+    fn fixture_set_open_handle(handle: u64)
+}
 
 const CURRENT: u64 = 0x0900000000000000
 
@@ -97,16 +102,13 @@ fn storage_callback(ctx: u64, target: u64, input_len: u32) -> i32 {
         var handle_bytes = List<u8>()
         put_u64_le(mut handle_bytes, handle)
         if abi.storage_file_replace(ctx, handle, "handle", handle_bytes) != 0 { return -92 }
+        unsafe { fixture_set_open_handle(handle) }
     } else if op == 2 {
-        let handle = u64_le(input, 9)
-        if handle == 1 { return abi.invocation_output(ctx, [2, 3, 0, 0, 0, 98, 97, 100]) }
-        if handle == 2 { return abi.invocation_output(ctx, [3, 0, 4, 0, 0, 0, 98, 117, 115, 121]) }
-        if handle == 3 { return -93 }
-        if handle == 9 {
-            out.extend([42u8; 16])
-            put_u32_le(mut out, 0)
-            return abi.invocation_output(ctx, out)
-        }
+        let key = u64_le(input, 9)
+        if key == 1 { return abi.invocation_output(ctx, [2, 3, 0, 0, 0, 98, 97, 100]) }
+        if key == 2 { return abi.invocation_output(ctx, [3, 0, 4, 0, 0, 0, 98, 117, 115, 121]) }
+        if key == 3 { return -93 }
+        let handle = if key == 9 { unsafe { fixture_open_handle() } } else { key }
         var bytes = List<u8>()
         let result = abi.storage_file_read(ctx, handle, "record", mut bytes)
         if result == STATUS_NOT_FOUND {
@@ -117,7 +119,8 @@ fn storage_callback(ctx: u64, target: u64, input_len: u32) -> i32 {
             return -94
         }
     } else if op == 3 or op == 4 {
-        let handle = u64_le(input, 9)
+        let key = u64_le(input, 9)
+        let handle = if key == 9 { unsafe { fixture_open_handle() } } else { key }
         let at: usize = if input[25] == 0 { 26 } else { 42 }
         let next = input[at..at + 16].copy()
         var bytes = List<u8>()
@@ -571,7 +574,20 @@ fn check(okay: bool, detail: String) {
 fn build(dir: String, calx: String, id: str, wasm: bool) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
-    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\", \"{id}\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n[c]\nsources = [\"fixture.c\"]\n")!
+    write_text(join(src.copy(), "fixture.c"), String(#"
+#if defined(__wasm__)
+static unsigned long long handle;
+#define fixture_open_handle cx_c_fixture_open_handle
+#define fixture_set_open_handle cx_c_fixture_set_open_handle
+#elif defined(_MSC_VER)
+static __declspec(thread) unsigned long long handle;
+#else
+static _Thread_local unsigned long long handle;
+#endif
+unsigned long long fixture_open_handle(void) { return handle; }
+void fixture_set_open_handle(unsigned long long value) { handle = value; }
+"#))!
     write_text(join(src.copy(), "{id}.calx"), plugin_source())!
     let ext = if wasm { "wasm" } else { native_ext() }
     let dest = join(dir.copy(), "plugins/{id}.{ext}")
@@ -778,6 +794,40 @@ fn pinned_world_replay(dir: String, settings: Settings, regs: Shared<Registries>
     check(forbidden_calls.next() == none, "replay sent no world opens to the factory")
 }
 
+fn pinned_startup(dir: String, expected: List<u8>) {
+    let binary = variable("CALCITE_BOOT_SERVER") else return
+    let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
+    let startup = join(dir, "production")
+    make_dir_all(join(startup.copy(), "cache"))!
+    copy(vanilla, join(startup.copy(), "cache/vanilla-26.4.data"))!
+    copy_dir_all(join(dir.copy(), "startup-world"), join(startup.copy(), "world"))!
+    copy_dir_all(join(dir.copy(), "startup-rescue"), join(startup.copy(), "rescue/world"))!
+    copy_dir_all(join(dir.copy(), "plugins-data"), join(startup.copy(), "plugins-data"))!
+    copy_dir_all(join(dir.copy(), "plugins"), join(startup.copy(), "plugins"))!
+    write_text(join(startup.copy(), "eula.txt"), "eula=true\n")!
+    write_text(join(startup.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
+    write_text(join(startup.copy(), "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    var child = Command.new(absolute(binary)!).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var logs = List<String>()
+    var ready = false
+    while let line = child.read_line(30000) {
+        logs.push(line.copy())
+        if line.contains("Done (") {
+            ready = true
+            break
+        }
+    }
+    if not ready {
+        child.kill()
+    } else if let err(_) = child.write_text("stop\n") {
+        child.kill()
+    }
+    if child.wait_timeout(30000) == none { child.kill() }
+    let result = child.wait()
+    check(ready and result.status.success(), "pinned production startup:\n{logs.join(String("\n"))}\n{result.text()}")
+    check(read(join(startup, "world/dimensions/minecraft/overworld/storage/testmod/record"))! == expected, "production startup did not apply the provider mutation")
+}
+
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
     var host = PluginHost.before_packs(config.copy())
@@ -832,9 +882,14 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     let folder = "{dir}/startup-world"
     make_dir_all(folder.copy())!
     let pin = pin_first(folder.copy(), "testmod", 7)!
-    let initial = gzipped(parse_compound("\{Data:\{Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
+    let provider_dir = "{folder}/dimensions/minecraft/overworld/storage/testmod"
+    make_dir_all(provider_dir.copy())!
+    var prior: List<u8> = [41u8; 16]
+    prior.extend([2u8, 0, 0, 0, 10, 0])
+    write_bytes("{provider_dir}/record", prior)!
+    let initial = gzipped(parse_compound("\{Data:\{version:19133,Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
     write_bytes("{folder}/level.dat", initial)!
-    let recovered = gzipped(parse_compound("\{Data:\{Time:37L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
+    let recovered = gzipped(parse_compound("\{Data:\{version:19133,Time:37L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
     var data = LinkedMap<String, DataTag>()
     data.insert(String("CalcitePluginData"), DataTag.Int(PLUGIN_DATA_FORMAT))
     data.insert(String("plugin"), DataTag.String(String("testmod")))
@@ -855,7 +910,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     let setup = JournalSetup { folder: rescue.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("entities-provider-startup") }
     var journal = Journal.open(setup, folder.copy(), mut lines)
     let key = spatial_key("dimensions/minecraft/overworld/entities", ChunkPos { x: 9, z: 0 })
-    let mutation = provider_record(key.copy(), 1, ProviderMutation { base: none, next: [42; 16], payload: [] })!
+    let mutation = provider_record(key.copy(), 1, ProviderMutation { base: some([41; 16]), next: [42; 16], payload: [] })!
     journal.add(1, [(key, 1u64, mutation.payload)], mut lines)
     check(journal.active(), "startup fixture journal did not sync")
     journal.close()
@@ -864,6 +919,9 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     checkpoint.add(1, [(String("level.dat"), 1u64, recovered.copy()), (put.copy(), 1u64, plugin_bytes.copy()), (gone.copy(), 1u64, [])], mut lines)
     check(checkpoint.active(), "startup fixture checkpoint did not sync")
     checkpoint.close()
+    var expected: List<u8> = [42u8; 16]
+    expected.extend([0u8; 4])
+    pinned_startup(dir, expected)
     let preview = preview_pinned_recovery(rescue.copy(), folder.copy(), "world", pin.world.to_string(), Locale.En, mut lines)!
     check(preview.level == some(recovered.copy()) and read("{folder}/level.dat")! == initial, "preview did not expose the recovered level without applying it")
     let view = DiskFiles { root: dir.copy(), recovered: some(Shared(preview.plugin_data.copy())) }
@@ -886,7 +944,8 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
         Recovery.Done(_) => {},
         _ => panic("pinned startup journal did not replay: {lines}"),
     }
-    check(read("{folder}/dimensions/minecraft/overworld/storage/testmod/handle")!.len() == 8, "pinned startup replay did not open the plugin")
+    check(read("{provider_dir}/handle")!.len() == 8, "pinned startup replay did not open the plugin")
+    check(read("{provider_dir}/record")! == expected, "pinned startup did not advance the provider revision")
     let applied = DiskFiles { root: dir.copy() }
     for path in [put, gone, kept] {
         check(applied.read_file(path.copy())! == view.read_file(path.copy())!, "plugin data view changed after applying {path}")
