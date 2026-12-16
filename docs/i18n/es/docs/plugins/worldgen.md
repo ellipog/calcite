@@ -40,7 +40,9 @@ Los proveedores nativos deben compilarse desde el código fuente con la tabla de
 
 Sin la característica, `provider_claim` falla con `unsupported` y el plugin no carga. `@override` hace su reclamación mientras el plugin carga, esté o no la característica, así que un proveedor que deba ser opcional necesita su propio registro. Una forma es poner el proveedor en un plugin aparte. Otra mantiene un solo plugin: implementa `Part` a mano, haz que su `part_target` llame al `part_target` del proveedor generado solo cuando `has_feature(FEATURE_WORLDGEN)` sea verdadero y reenvía `part_call` a él.
 
-El proveedor reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque. Vanilla sigue ejecutando las demás etapas: los biomas antes que ella, y las reglas de superficie, los carvers, las features y los mobs después. El host aún no llama al proveedor para esas etapas.
+Una reclamación de dimensión antigua solo reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque.
+
+Una envoltura de `initial_mobs` puede mantener u omitir la aparición de mobs de vanilla y añadir entidades con `worldgen_add_entity`, pero no puede inspeccionar ni modificar los mobs de vanilla. Vanilla sigue generando sus mobs después de la iluminación. Las entidades del proveedor usan los identificadores y semillas habituales. La reproducción usa la decisión y las entidades grabadas.
 
 El registro explícito con `worldgen_claim` usa una máscara de etapas. En esa máscara, las reglas de superficie y el tallado forman una sola etapa, `surface_and_carvers`. Vanilla intercala ambas operaciones, por lo que no se pueden reclamar por separado. Una envoltura que solo delega en vanilla debe producir exactamente el mismo chunk que vanilla.
 

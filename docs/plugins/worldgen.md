@@ -40,7 +40,9 @@ Native providers must be built from source with the SDK worker table and listed 
 
 Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 
-The provider replaces vanilla's `terrain` stage, which fills the block states. Vanilla still runs the other stages: biomes before it, and surface rules, carvers, features and mobs after it. The host doesn't call the provider for those stages yet.
+A legacy dimension claim replaces only vanilla's `terrain` stage, which fills the block states.
+
+An `initial_mobs` wrapper can keep or suppress vanilla spawning and add entities with `worldgen_add_entity`, but cannot inspect or rewrite vanilla's mobs. Vanilla spawning still runs after lighting; provider entities use the normal entity IDs and seeds. Replay uses the recorded spawn decision and entities.
 
 The explicit `worldgen_claim` registration uses a stage mask. In that mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
 

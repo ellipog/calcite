@@ -14,7 +14,7 @@ import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, Whole, starts_of}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, Whole, prepare, starts_of}
 import server.level.{Level}
 import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, StreamOutcome}
 import server.log.{Entry}
@@ -27,12 +27,13 @@ import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
-import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, wasm_builds, wasm_fixture}
+import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, terrain_server, terrain_server_halt, wasm_builds, wasm_fixture}
 import test.refs_saved_staged.{decorated_text, references_text}
 import world.biome_palette.{BiomeContainer}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE}
 import world.flat.{FlatWorld}
+import world.light.{LightStates}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
@@ -312,6 +313,7 @@ struct Recording {
     arrivals: List<(u64, i64)>
     starts: Map<i64, Tag> = Map<i64, Tag>()
     warnings: List<String> = []
+    spawning: Map<i64, bool> = Map<i64, bool>()
 }
 
 // Records `waves` of chunks asked of `workers` chunk workers, one wave after another, with what
@@ -328,6 +330,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     var arrivals = List<(u64, i64)>()
     var starts = Map<i64, Tag>()
     var warnings = List<String>()
+    var spawning = Map<i64, bool>()
     var wave = 0
     for asks in waves {
         let dir = "{path}/{wave}"
@@ -382,6 +385,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                         link.chunk_read(0, pos, io, bytes)
                         arrivals.push((ticks, pos.pack()))
                         chunks.insert(key(pos.x, pos.z), s.chunk.value.copy())
+                        spawning.insert(pos.pack(), s.spawn_due)
                         if s.rest != none {
                             let rest = s.rest!.unpack()
                             details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
@@ -406,7 +410,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     }
     // The last batch settles at the next tick.
     tick(mut link, mut host, mut ticks, mut seen)
-    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings }
+    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings, spawning: spawning }
 }
 
 struct Replayed {
@@ -421,6 +425,7 @@ struct Replayed {
     left: usize
     starts: Map<i64, Tag> = Map<i64, Tag>()
     warnings: List<String> = []
+    spawning: Map<i64, bool> = Map<i64, bool>()
 }
 
 // Process each arrival before reading the next input, as Network.given does. With `lookups`, the
@@ -448,6 +453,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
     var arrivals = List<(u64, i64)>()
     var starts = Map<i64, Tag>()
     var warnings = List<String>()
+    var spawning = Map<i64, bool>()
     while let input = link.next_input() {
         match input {
             Input.Tick(now) => {
@@ -472,6 +478,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                 if let Loaded.Saved(s) = loaded {
                     arrivals.push((ticks, pos.pack()))
                     chunks.insert(pos.pack(), s.chunk.value.copy())
+                    spawning.insert(pos.pack(), s.spawn_due)
                     if s.rest != none {
                         let rest = s.rest!.unpack()
                         details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
@@ -515,7 +522,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
         }
     }
     if arrivals.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
-    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings }
+    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings, spawning: spawning }
 }
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
@@ -578,23 +585,36 @@ fn starts_source() -> String {
     return String(#"
 import calcite.abi
 import calcite.{STATUS_WRONG_PHASE}
+import calcite.abi.{BlockPos, Vec3}
 import std.bytes.{i32_le}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
-    return abi.worldgen_claim(ctx, "*", 1, 0, 15, mut claim)
+    return abi.worldgen_claim(ctx, "*", 1, 0, 463, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 4 { return -1 }
+    let op = i32_le(input, 0)
+    if op == 1 { return abi.invocation_output(ctx, BlockPos { x: 64, y: 100, z: 64 }.encode()) }
+    if op == 2 { return abi.invocation_output(ctx, BlockPos { x: 456, y: 80, z: -321 }.encode()) }
     var stage = List<u8>()
     if abi.worldgen_stage(ctx, mut stage) != 40 { return -1 }
     let x = i32_le(stage, 16)
     let z = i32_le(stage, 20)
-    var input = List<u8>()
-    if abi.invocation_input(ctx, mut input) != 4 { return -1 }
     let step = i32_le(stage, 32)
+    if step == 6 {
+        if x != 0 or z != 0 {
+            var vanilla = List<u8>()
+            return abi.provider_call_next(ctx, target, input, mut vanilla)
+        }
+        var stand = 0u64
+        if abi.id_resolve(ctx, 2, "minecraft:armor_stand", mut stand) != 0 { return -1 }
+        return abi.worldgen_add_entity(ctx, stand, Vec3 { x: 15.5, y: 305.0, z: 3.5 }.encode(), [])
+    }
     if step == 2 {
         var base = List<u8>()
         return abi.provider_call_next(ctx, target, input, mut base)
@@ -638,7 +658,7 @@ import calcite.abi
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
-    return abi.worldgen_claim(ctx, "*", 0, 0, 47, mut claim)
+    return abi.worldgen_claim(ctx, "*", 0, 0, 111, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
@@ -1262,6 +1282,9 @@ fn live_structure_starts(world: World, dir: String, builds: Builds, wasm: String
     assert(selected == some(ids.copy()), "no replay structure-start provider selected")
     let back = replay_log(world, rec.log, mut replay, selected, asks)
     matches(rec, back, asks, "recorded structure starts")
+    assert(not rec.spawning[asks[0].pack()] and rec.spawning[asks[1].pack()], "the initial-mobs hook did not suppress or keep vanilla spawning")
+    assert(rec.spawning[asks[0].pack()] == back.spawning[asks[0].pack()] and rec.spawning[asks[1].pack()] == back.spawning[asks[1].pack()], "replay changed the vanilla spawn decision")
+    assert(rec.details[asks[0].pack()].1.contains("minecraft:armor_stand"), "the initial-mobs hook did not publish its entity")
     let with_biomes = rec.chunks.find(asks[0].pack()) else panic("missing chunk with replaced biomes")
     assert(with_biomes.noise_biome(0, -16, 0) == 1, "generation dropped the provider biome")
     assert(with_biomes.block(0, -64, 0) == 0, "generation dropped the surface/carving edit")
@@ -1321,7 +1344,61 @@ fn pass_through_chunks(world: World, dir: String, builds: Builds, wasm: String?)
     assert(a.heightmap_longs(WORLD_SURFACE) == b.heightmap_longs(WORLD_SURFACE), "{kind} pass-through changed heightmaps")
     assert(vanilla.starts[packed].java_equals(wrapped.starts[packed]), "{kind} pass-through changed starts")
     assert(vanilla.details[packed] == wrapped.details[packed], "{kind} pass-through changed decoration details")
+    assert(vanilla.spawning[packed] == wrapped.spawning[packed], "{kind} pass-through changed the vanilla spawn decision")
     host.shutdown()
+}
+
+fn generation_commands(world: World, dir: String, builds: Builds, wasm: String?) {
+    let ids: List<String> = [String("ridge")]
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let net = Net.new()!
+    let live = starts_host(world, dir, builds, ids, "command-live", false, wasm)
+    let path = "{dir}/commands-{kind}"
+    let (opened, context) = terrain_server(path, world.setup, world.regs, Link.record(net), live, flat: false)
+    var server = opened
+    assert(server.spawn_chosen(), "{kind}: provider did not select spawn synchronously")
+    let locate = String("locate structure minecraft:buried_treasure")
+    server.rcon(locate)
+    let result = server.rcon_reply()
+    assert(result.contains("456") and result.contains("-321") and not server.rcon_waiting(), "{kind}: /locate missed the provider: {result}")
+    server.rcon("scoreboard objectives add worldgen dummy")
+    server.rcon("execute store result score #distance worldgen run locate structure minecraft:buried_treasure")
+    let synchronous = server.rcon_reply()
+    assert(synchronous.contains("456") and synchronous.contains("-321"), "{kind}: synchronous /locate missed the provider: {synchronous}")
+    server.rcon("pregen center 8 8")
+    server.rcon("pregen radius 1")
+    server.rcon("pregen start")
+    assert(server.pregen_shown() != none, "{kind}: /pregen did not start: {server.rcon_reply()}")
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    var now = 0u64
+    var next = 0u64
+    while server.pregen_shown() != none {
+        assert(unsafe { Instant.now() }.nanos_since(began) < 60000000000, "{kind}: /pregen did not finish")
+        net.poll(20, mut events)
+        now += 50000000
+        _ = server.prepare_step(events, now, mut next)
+        events = List<Event>()
+    }
+    terrain_server_halt(mut server, net)
+    var regions = RegionStorage.new("{path}/region", false)
+    let chunk = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    let read = regions.read_chunk(chunk, mut lines)
+    let Loaded.Saved(generated) = prepare(chunk, read, context, LightStates.with_table(some(context.table.copy())), mut lines) else panic("{kind}: /pregen saved no chunk: {lines}")
+    assert(generated.chunk.value.block(0, -64, 0) == 0, "{kind}: /pregen missed the surface/carving hook")
+    regions.close()!
+    let log = server.take_log()
+    let replay_host = starts_host(world, dir, builds, ids, "command-replay", true, wasm)
+    let (opened_again, _) = terrain_server(path, world.setup, world.regs, Link.replay(log)!, replay_host, flat: false)
+    var replay = opened_again
+    assert(not replay.spawn_chosen(), "{kind}: replay ran the spawn provider")
+    assert(replay.replay_step() and replay.spawn_chosen(), "{kind}: replay did not read the spawn")
+    assert(replay.replay_step() and replay.rcon_reply() == result, "{kind}: replay did not use the /locate answer")
+    assert(replay.replay_step(), "{kind}: missing scoreboard command")
+    assert(replay.replay_step() and replay.rcon_reply() == synchronous, "{kind}: replay did not use the synchronous /locate answer")
+    let report = replay.replay_all()
+    assert(report.same(), "{kind}: command replay diverged: {report.to_string()}")
 }
 
 fn exercise_core(dir: String, builds: Builds) {
@@ -1331,6 +1408,7 @@ fn exercise_core(dir: String, builds: Builds) {
     replay_structure_starts(world)
     live_structure_starts(world, dir, builds)
     pass_through_chunks(world, dir, builds, none)
+    generation_commands(world, dir, builds, none)
     let type_id = world.type_id
     let seed = world.setup.seed
     codec(world.setup.table, world.ctx.format.plains)
@@ -1774,7 +1852,8 @@ pub fn run_replay_core() {
         exercise_core(dir, builds)
         if let wasm = wasm_builds(dir, builds, stages) {
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
-            pass_through_chunks(make_world_only(), dir, builds, some(wasm))
+            pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
+            generation_commands(make_world_only(), dir, builds, some(wasm))
         } else {
             assert(variable("CI") == none, "CI runs the WASM structure-start provider, but there's no wasm-ld and no published fixture")
         }

@@ -40,7 +40,9 @@ Provedores nativos precisam ser compilados a partir do código-fonte com a tabel
 
 Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio. Uma forma é colocar o provedor em um plugin à parte. Outra mantém um só plugin: implemente `Part` à mão, faça seu `part_target` chamar o `part_target` do provedor gerado só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro e encaminhe `part_call` para ele.
 
-O provedor substitui o estágio `terrain` do vanilla, que preenche os estados de bloco. O vanilla ainda executa os outros estágios: os biomas antes dele e, depois dele, as regras de superfície, os carvers, as features e os mobs. O host ainda não chama o provedor nesses estágios.
+Uma reivindicação de dimensão antiga substitui apenas o estágio `terrain` do vanilla, que preenche os estados de bloco.
+
+Um wrapper de `initial_mobs` pode manter ou suprimir a geração de mobs do vanilla e adicionar entidades com `worldgen_add_entity`, mas não pode inspecionar nem alterar os mobs do vanilla. O vanilla ainda gera seus mobs depois da iluminação. As entidades do provedor usam os IDs e as seeds normais. A reprodução usa a decisão e as entidades gravadas.
 
 O registro explícito com `worldgen_claim` usa uma máscara de estágios. Nessa máscara, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
 
