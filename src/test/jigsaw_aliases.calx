@@ -1,0 +1,126 @@
+/// Checks a jigsaw structure's pool aliases (CAL-1198): a weighted alias whose weights come to 0
+/// throws vanilla's `IllegalStateException` instead of panicking worldgen, and a weight sum past
+/// `2147483647` is refused as `WeightedList.codec` refuses it.
+module test.jigsaw_aliases
+
+import json.tree.{Json, Member, parse}
+import pack.data.{Data}
+import random.legacy.{LegacyRandom}
+import random.worldgen.{WorldgenRandom}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import world.states.{StateCodec}
+import worldgen.biome_manager.{SourceBiomes}
+import worldgen.biome_source.{ClimateSampler, read_source}
+import worldgen.density.{Functions}
+import worldgen.facts.{Facts}
+import worldgen.jigsaw.{JigsawConfig, Pools, jigsaw_from, read_jigsaw}
+import worldgen.structure_world.{StructureWorld}
+import worldgen.temperature.{Temperatures}
+import worldgen.template.{Templates}
+import worldgen.terrain.{read_shape}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn member_of(json: Json) -> List<Member> {
+    match json {
+        Json.Object(m) => return m.copy(),
+        _ => panic("not an object"),
+    }
+}
+
+// A structure world with the built-in registries, enough for a jigsaw's aliases to bind.
+fn world() -> StructureWorld {
+    let blocks = registry(5, "block")
+    let fluids = registry(2, "fluid")
+    let states = BlockStates.new([1], [1], 1)
+    let facts = match Facts.new(blocks.copy(), fluids.copy(), states) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let codec = StateCodec.new(blocks.copy())
+    var functions = Functions.new(false, 7)
+    let shape_json = String(#"{"noise":{"min_y":0,"height":384},"default_fluid":{"id":"minecraft:water"},"sea_level":63,"noise_router":{"final_density":{"type":"minecraft:constant","value":0.0}}}"#)
+    let shape = match read_shape(mut functions, Data.new([], []), member_of(parse(shape_json)!), codec, BlockStates.new([1], [1], 1)) {
+        ok(s) => s,
+        err(e) => panic("the shape: {e}"),
+    }
+    let biome = String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#)
+    var biome_registry = Registry.new(full(String("biome")), false)
+    biome_registry.add(full(String("minecraft:plains")), none)
+    let source = match read_source(Data.new([], []), biome_registry, parse(biome)!) {
+        ok(s) => s,
+        err(e) => panic("the biome source: {e}"),
+    }
+    let climate = ClimateSampler { temperature: 0, humidity: 0, continentalness: 0, erosion: 0, depth: 0, weirdness: 0 }
+    return StructureWorld {
+        functions: functions,
+        shape: shape,
+        facts: facts,
+        biomes: SourceBiomes.new(source, climate, 7),
+        templates: Templates.new(),
+        temps: Temperatures.of([], [], []),
+        level_min: 0,
+        level_height: 384,
+        seed: 7,
+    }
+}
+
+fn config(alias: str) -> JigsawConfig ! String {
+    let text = "\{\"start_pool\":\"minecraft:empty\",\"size\":1,\"start_height\":\{\"absolute\":64\},\"use_expansion_hack\":false,\"max_distance_from_center\":80,\"pool_aliases\":[{alias}]\}"
+    return try read_jigsaw(member_of(parse(text)!), 0)
+}
+
+// The exception `jigsaw_from` throws for `alias`, or a panic if it places.
+fn thrown(alias: str) -> String {
+    let c = match config(alias) {
+        ok(c) => c,
+        err(e) => panic("the config didn't read: {e}"),
+    }
+    var w = world()
+    var pools = Pools.new()
+    var random = WorldgenRandom.new(LegacyRandom.new(7))
+    return match jigsaw_from(mut w, mut pools, Data.new([], []), 0, 64, 0, [], mut random, c) {
+        ok(_) => panic("a zero-weight alias placed"),
+        err(t) => "{t.exception}: {t.message}",
+    }
+}
+
+pub fn main() {
+    // `WeightedList.getRandomOrThrow` throws where the total is 0, for a random alias and for a
+    // random group's own weights.
+    check(thrown(#"{"type":"minecraft:random","alias":"minecraft:start","targets":[{"weight":0,"data":"minecraft:empty"}]}"#) == "IllegalStateException: Weighted list has no elements", String("a random alias weighing nothing"))
+    check(thrown(#"{"type":"minecraft:random_group","groups":[{"weight":0,"data":[{"type":"minecraft:direct","alias":"minecraft:start","target":"minecraft:empty"}]}]}"#) == "IllegalStateException: Weighted list has no elements", String("a random group weighing nothing"))
+    // A sum past `2147483647` is refused as `WeightedList.codec` refuses it.
+    for alias in [
+        #"{"type":"minecraft:random","alias":"minecraft:start","targets":[{"weight":2147483647,"data":"minecraft:empty"},{"weight":1,"data":"minecraft:empty"}]}"#,
+        #"{"type":"minecraft:random_group","groups":[{"weight":2147483647,"data":[]},{"weight":1,"data":[]}]}"#,
+    ] {
+        match config(alias) {
+            ok(_) => panic("a weight sum past 2147483647 read"),
+            err(e) => check(e == "Sum of weights must be <= 2147483647", "a weight sum past 2147483647: {e}"),
+        }
+    }
+    println("ok")
+}

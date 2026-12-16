@@ -328,6 +328,8 @@ G7.8 exercises these cases for a regular plugin and a port, from both manual and
 2. Approve a release and submit an update. While the update is pending and after rejection, it stays private and the last approved release remains available to new installs and update checks.
 3. Resubmit changed bytes under the same version. The old decision cannot authorize the new digest, and once a digest of that version is approved, other bytes under it are refused at upload and at approval. A trust badge, CI attestation or `--force` cannot bypass review.
 
+`src/test/directory_acceptance.calx` runs these cases end to end through the directory service, with a fake sign-in and CI provider and a throwaway root. It also checks that a revoke takes a release out of installs and update checks, the last approved release staying, and that a port's listing and signed entry give each combination's server and player requirements, the original project's page, the authors and port maintainers apart, the license or permission, and the status the review set. Its server side is the install and update check the directory client makes on main (`install` and `update` in the test). The install half of `/update --plugins` (`CAL-1917`) goes there, under the same cases, and brings the dependency and `--force` parts of cases 1 and 3 with it.
+
 ### On main today
 
 The local building blocks and the catalog calls the directory service makes are in place. The admin panel, CDN and directory-backed plugin updates are not built yet, and G7.8 is open. `/update --plugins` already parses and reaches the updater, which reports that plugin store updates aren't active and updates only the server binary.
