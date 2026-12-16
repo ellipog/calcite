@@ -1,0 +1,71 @@
+module test.plugin_modded_showcase
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, which}
+import test.plugin_net_hooks.{showcase_tcp}
+import test.support.plugin_fixture.{fixture_runtimes, run_child}
+
+const ID: str = "modded_showcase"
+const SAMPLE: str = "plugins/samples/modded_showcase"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("modded-client showcase needs calx")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "{ID}.toml"), read("{SAMPLE}/{ID}.toml")!)!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.{ID}]\ngrant = [\"registries\", \"modded_clients\"]\n")!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["{ID}.calx", "-o", join(plugins, "{ID}.{ext}")])
+    let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn exercise(dir: String, runtime: str, version: u8?) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = [String(ID)]
+    }
+    var host = PluginHost.start(settings, [])
+    let notices = host.take_notices()
+    assert(host.load_order == [String(ID)] and host.plugins[0].runtime == runtime, "{runtime}: {notices}")
+    showcase_tcp(host, version)
+}
+
+fn clients(runtime: str) -> List<(str, u8?)> {
+    if runtime == "wasm" {
+        return [("CALCITE_SHOWCASE_WASM_COMPATIBLE", some(1u8)), ("CALCITE_SHOWCASE_WASM_INCOMPATIBLE", some(2u8)), ("CALCITE_SHOWCASE_WASM_MISSING", none)]
+    }
+    return [("CALCITE_SHOWCASE_NATIVE_COMPATIBLE", some(1u8)), ("CALCITE_SHOWCASE_NATIVE_INCOMPATIBLE", some(2u8)), ("CALCITE_SHOWCASE_NATIVE_MISSING", none)]
+}
+
+pub fn main() {
+    for runtime in ["native", "wasm"] {
+        for (key, version) in clients(runtime) {
+            if let dir = variable(key) {
+                exercise(dir, runtime, version)
+                return
+            }
+        }
+    }
+    let runtimes = fixture_runtimes(none, "CALCITE_BUILD_SHOWCASE_FIXTURES", [ID])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both showcase runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        build(dir, runtime)
+        for (key, version) in clients(runtime) {
+            run_child("plugin_modded_showcase", key, dir.copy(), version != none)
+        }
+        println("{ID}-{runtime} ok")
+    }
+    println("ok")
+}
