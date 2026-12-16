@@ -867,3 +867,15 @@ The decision for a scheduled fluid tick. 20 bytes, aligned to 4.
 | `slope` | `i32` | 8 | Maximum slope search distance, 1 through 4. |
 | `delay` | `i32` | 12 | Base delay, 1 through 1200 ticks. Vanilla's lava multiplier still applies. |
 | `converts` | `u32` | 16 | 0 or 1: whether two neighboring sources can make a source. |
+
+### Merchant
+
+The merchant whose trading menu a player has open, as it was when the call was made. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The merchant's entity handle. |
+| `xp` | `i32` | 8 | A villager's trading experience, 0 for a wandering trader. |
+| `level` | `i32` | 12 | A villager's level, 1 to 5, 0 for a wandering trader. |
+| `flags` | `u32` | 16 | Bits: 1 a villager, not a wandering trader; 2 it has a job site. |
+| `reserved` | `u32` | 20 | Zero. |

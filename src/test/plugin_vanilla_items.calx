@@ -48,8 +48,8 @@ import world.pos.{BlockPos}
 
 const GEMS: str = #"
 import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE, Vec3, World}
-import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, Part, from_bytes}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Part, Source, Text, from_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
 @plugin(id: "gems")
@@ -64,6 +64,7 @@ pub struct Gems {
     died: Died
     respawn: Respawn
     changed_world: ChangedWorld
+    merchant: Merchant
 }
 
 pub struct Content {}
@@ -211,7 +212,8 @@ pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
 pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
     let where = try ctx.player_location(player)
-    if where.x == 0.5 { return }
+    // At x 4.25, `/gemsmerchant`'s villager opens.
+    if where.x == 0.5 or where.x == 4.25 { return }
     let Tag.Long(raw) = e.fields["entity"] else fail AbiError { code: -1 }
     if raw == 0 { fail AbiError { code: -1 } }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
@@ -254,6 +256,23 @@ pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     }
     try Event.cancel(ctx, true)
     try ctx.log(LOG_LEVEL_INFO, "inventory click {size} {slot} {button} {action} {not item.is_empty()} {read_only}")
+}
+
+// The merchant whose menu the player running it has open, logged, and its offers drawn again.
+@command("gemsmerchant")
+pub fn merchant(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.parse(String("players only"))
+    let said = match ctx.player_merchant(player) {
+        ok(m) => {
+            let reset = match ctx.player_merchant_reset(player) {
+                ok => String("ok"),
+                err(failure) => String(failure.name()),
+            }
+            "merchant {m.flags} {m.xp} {m.level} {m.entity != 0} {reset}"
+        },
+        err(failure) => "merchant {failure.name()}",
+    }
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, said) { fail Text.parse(String("log failed")) }
 }
 
 @on("entity_death")
@@ -796,6 +815,53 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     assert(mounted_move.contains("12.5"), "{runtime}: allowing mount handler did not move Steve: {mounted_move}")
     check_open_packets(rig, at, before_mount, false, runtime, require_sync: false)
     rig.accept_pending(at)
+    merchant_reset(mut rig, at, runtime)
+}
+
+// A plugin reads the merchant whose menu a player has open and draws its offers again: none
+// before the menu opens, then a farmer's own first offers in place of the fixture's, sent again.
+fn merchant_reset(rig: mut Rig, at: usize, runtime: String) {
+    rig.console("tp Steve 4.25 -60 1.5")
+    rig.console(#"summon villager 3.5 -60 1.5 {Tags:["reroll"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:stick",count:33},sell:{id:"minecraft:diamond",count:1}}]}}"#)
+    rig.tick()
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+    let closed = gems_merchant(mut rig, at)
+    assert(closed == ["merchant not_found"], "{runtime}: a merchant with no menu open: {closed}")
+    let villager = tagged_entity(rig, String("reroll")).id
+    // From x 4.25, where the plugin's `player_interact_entity` lets it open.
+    rig.send(at, packet(ServerboundInteract { entity_id: villager, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+    let before = kept_count(rig, at)
+    let open = gems_merchant(mut rig, at)
+    assert(open == ["merchant 1 0 1 true ok"], "{runtime}: the open merchant: {open}")
+    let recipes = answer(mut rig, "data get entity @e[tag=reroll,limit=1] Offers.Recipes")
+    assert(not recipes.contains("minecraft:diamond") and recipes.contains("minecraft:emerald"), "{runtime}: the farmer kept the fixture's offers: {recipes}")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var resent = false
+    for i in before..raw.len() {
+        if names[usize.wrap(raw[i].0)] == "merchant_offers" { resent = true }
+    }
+    assert(resent, "{runtime}: the new offers were not sent")
+    rig.console("kill @e[tag=reroll]")
+    rig.tick()
+}
+
+// What `/gemsmerchant` logged, run by the client at `at`, once a call for it has run.
+fn gems_merchant(rig: mut Rig, at: usize) -> List<String> {
+    var command = Writer.new()
+    command.string("gemsmerchant", 256)
+    rig.send(at, named(String("chat_command"), command))
+    var said = List<String>()
+    for _ in 0..8 {
+        rig.tick()
+        said.extend(lines(mut rig))
+        if not said.is_empty() { break }
+    }
+    return said
 }
 
 fn exercise_containers(dir: String, runtime: String) {
@@ -1217,7 +1283,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\", \"persistence\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\"", wasm), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 172u
+#define CALCITE_V1_FN_COUNT 174u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1010,6 +1010,21 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, slope) == 8, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, delay) == 12, "CalciteV1FluidTickAnswer.delay is at 12");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, converts) == 16, "CalciteV1FluidTickAnswer.converts is at 16");
 
+/* The merchant whose trading menu a player has open, as it was when the call was made. */
+typedef struct CalciteV1Merchant {
+    uint64_t entity;
+    int32_t xp;
+    int32_t level;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1Merchant;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1Merchant) == 24, "CalciteV1Merchant is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, entity) == 0, "CalciteV1Merchant.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, xp) == 8, "CalciteV1Merchant.xp is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, level) == 12, "CalciteV1Merchant.level is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, flags) == 16, "CalciteV1Merchant.flags is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, reserved) == 20, "CalciteV1Merchant.reserved is at 20");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1193,6 +1208,8 @@ typedef struct CalciteHostV1 {
     int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
     int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
     int32_t (*connection_player)(void* host, uint64_t ctx, uint64_t connection, uint64_t* out);
+    int32_t (*player_merchant)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_merchant_reset)(void* host, uint64_t ctx, uint64_t player);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1870,6 +1887,16 @@ CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64
  * the connection's slot and generation. (ID 171)
  */
 CALCITE_V1_IMPORT("connection_player") int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+/* The merchant whose trading menu a player has open. `not_found` when they have none open. (ID
+ * 172)
+ */
+CALCITE_V1_IMPORT("player_merchant") int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Draws new offers for the villager whose trading menu a player has open, as vanilla draws a
+ * villager's first offers for its profession and level, and shows them to the player. Applied when
+ * the call returns, if the menu is still open. `not_found` when they have none open,
+ * `bad_argument` for a wandering trader's. (ID 173)
+ */
+CALCITE_V1_IMPORT("player_merchant_reset") int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

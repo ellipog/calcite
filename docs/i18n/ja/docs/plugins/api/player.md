@@ -554,3 +554,39 @@ int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t
 | `connection` | [`handle:connection`](README.md#handles) | 現在の接続。 |
 
 結果: [`handle:player`](README.md#handles). プレイヤー。
+
+## player_merchant
+
+プレイヤーが取引メニューを開いている商人。開いていなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー（このリージョン内）。 |
+
+結果: [`layout:Merchant`](types.md#merchant). 商人。
+
+## player_merchant_reset
+
+プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、プレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。開いていなければ `not_found`、行商人のものなら `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー（このリージョン内）。 |
+
+成功時は 0 を返します。

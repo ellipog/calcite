@@ -867,3 +867,15 @@ Decisão de um tick de fluido agendado. 20 bytes, com alinhamento de 4.
 | `slope` | `i32` | 8 | Distância máxima de busca, de 1 a 4. |
 | `delay` | `i32` | 12 | Atraso base de 1 a 1200 ticks. O multiplicador de lava ainda vale. |
 | `converts` | `u32` | 16 | 0 ou 1: duas fontes vizinhas podem formar uma fonte. |
+
+### Merchant
+
+O mercador cujo menu de troca um jogador tem aberto, como estava quando a chamada foi feita. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | O identificador de entidade do mercador. |
+| `xp` | `i32` | 8 | A experiência de troca de um aldeão, 0 para um vendedor ambulante. |
+| `level` | `i32` | 12 | O nível de um aldeão, de 1 a 5, 0 para um vendedor ambulante. |
+| `flags` | `u32` | 16 | Bits: 1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho. |
+| `reserved` | `u32` | 20 | Zero. |

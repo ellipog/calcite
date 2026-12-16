@@ -554,3 +554,39 @@ int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t
 | `connection` | [`handle:connection`](README.md#handles) | La conexión actual. |
 
 Resultado: [`handle:player`](README.md#handles). El jugador.
+
+## player_merchant
+
+El comerciante cuyo menú de comercio tiene abierto un jugador. `not_found` si no tiene ninguno abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: [`layout:Merchant`](types.md#merchant). El comerciante.
+
+## player_merchant_reset
+
+Genera ofertas nuevas para el aldeano cuyo menú de comercio tiene abierto un jugador, igual que vanilla genera las primeras ofertas de un aldeano según su profesión y nivel, y se las muestra al jugador. Se aplica cuando la llamada termina, si el menú sigue abierto. `not_found` si no tiene ninguno abierto, `bad_argument` para el de un comerciante ambulante.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Devuelve 0 si la operación se completa correctamente.

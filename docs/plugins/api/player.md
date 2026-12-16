@@ -554,3 +554,39 @@ int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t
 | `connection` | [`handle:connection`](README.md#handles) | The current connection. |
 
 Result: [`handle:player`](README.md#handles). The player.
+
+## player_merchant
+
+The merchant whose trading menu a player has open. `not_found` when they have none open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:Merchant`](types.md#merchant). The merchant.
+
+## player_merchant_reset
+
+Draws new offers for the villager whose trading menu a player has open, as vanilla draws a villager's first offers for its profession and level, and shows them to the player. Applied when the call returns, if the menu is still open. `not_found` when they have none open, `bad_argument` for a wandering trader's.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Returns 0 on success.
