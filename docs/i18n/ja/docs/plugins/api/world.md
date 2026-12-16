@@ -60,13 +60,13 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: `dimension_type`、`generator` (バニラのジェネレーターまたはプラグインのワールド生成プロバイダーのターゲット)、`storage` (`anvil`、`memory`、またはプラグインのチャンクストレージのターゲット)、`seed`。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator` (`generator` はバニラのノイズ設定 ID)、long 型の `seed`、省略可能な文字列の `storage` (既定値は `anvil` で、唯一サポートされるストレージ)。 |
 
-結果: [`handle:world`](README.md#handles). ワールド。
+結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
 ## world_unload
 
-プラグインが作成したワールドをアンロードします。先にプレイヤーをオーバーワールドのスポーン地点へ移動します。
+プラグインが作成したワールドのアンロードをティック境界に予約し、`pending` を返します。同じ呼び出しで結果を確認します。`conflict` はプレイヤーがいるか処理中であることを示します。プラグインはプレイヤーを別のワールドにテレポートさせてから再試行できます。この呼び出しでプレイヤーは移動せず、データを永続ストレージに書き込んだ後にのみ成功します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `save` | `bool` | 先にワールドを保存するかどうか。 |
+| `save` | `bool` | `true` にする必要があります。保存せずにアンロードすることはできません。 |
 
 成功時は 0 を返します。
 

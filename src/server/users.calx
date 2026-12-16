@@ -14,7 +14,7 @@ import server.access.{Named, json_string, list_date, parse_date, user}
 import server.log.{Entry}
 import std.fs.{FsError, read, write}
 import std.text.utf8.{decode_lossy}
-import std.time.{DateTime, Timestamp, days_in_month}
+import std.time.{Timestamp}
 
 // How many players are written back, `GAMEPROFILES_MRU_LIMIT`.
 const KEPT: usize = 1000
@@ -40,7 +40,8 @@ pub struct Profiles {
 /// profile, `resolveOfflineUsers`.
 pub struct UserCache {
     profiles: Shared<Profiles>? = none
-    known: List<Known>
+    known: Map<usize, Known>
+    next: usize
     by_name: Map<String, usize>
     by_id: Map<String, usize>
     operations: i64
@@ -62,7 +63,8 @@ impl UserCache {
         }
         var out = Profiles()
         for (id, i) in self.by_id {
-            if i >= 0x80000000 or now >= self.known[i].expires { continue }
+            if i >= 0x80000000 or not self.known.contains(i) { continue }
+            if now >= self.known[i].expires { continue }
             let name = self.known[i].named.name.to_lower_root()
             // A rename or a reassigned name can leave one vanilla index behind.
             if self.by_name.get(name) != some(i) { continue }
@@ -82,9 +84,14 @@ impl UserCache {
         return self.file.copy()
     }
 
+    /// How many entries the cache keeps in memory.
+    pub fn known_count(self) -> usize {
+        return self.known.len()
+    }
+
     /// No one known, written nowhere.
     pub fn empty() -> UserCache {
-        return UserCache { known: List<Known>(), by_name: Map<String, usize>(), by_id: Map<String, usize>(), operations: 0, offline: true, file: String(), saves: false, stale: false }
+        return UserCache { known: Map<usize, Known>(), next: 0, by_name: Map<String, usize>(), by_id: Map<String, usize>(), operations: 0, offline: true, file: String(), saves: false, stale: false }
     }
 
     /// The players in the file `file`, as vanilla's `load` reads them (CAL-1173): its text as
@@ -154,9 +161,19 @@ impl UserCache {
         self.save()
     }
 
+    // Drops `i` once neither the name nor the UUID map points at it, so replaced entries don't
+    // stay in memory.
+    fn forget_if_unreferenced(mut self, i: usize) {
+        if not self.known.contains(i) { return }
+        if self.by_id.get(self.known[i].named.id.to_string()) != some(i) and self.by_name.get(self.known[i].named.name.to_lower_root()) != some(i) {
+            _ = self.known.remove(i)
+        }
+    }
+
     /// `get(UUID)`: the player with the UUID `id`, where they're known, used now.
     pub fn of_id(mut self, id: Uuid) -> Named? {
         let i = self.by_id.get(id.to_string()) else return none
+        if not self.known.contains(i) { return none }
         self.operations += 1
         self.known[i].last = self.operations
         return some(Named { id: self.known[i].named.id, name: self.known[i].named.name.copy() })
@@ -168,10 +185,18 @@ impl UserCache {
     pub fn cached(mut self, name: String, now: i64) -> Named? {
         let lower = name.to_lower_root()
         let i = self.by_name.get(lower) else return none
+        if not self.known.contains(i) { return none }
         if now >= self.known[i].expires {
             self.profiles = none
-            _ = self.by_id.remove(self.known[i].named.id.to_string())
-            _ = self.by_name.remove(self.known[i].named.name.to_lower_root())
+            let id = self.known[i].named.id.to_string()
+            let lower_name = self.known[i].named.name.to_lower_root()
+            if self.by_id.get(id.copy()) == some(i) {
+                _ = self.by_id.remove(id.copy())
+            }
+            if self.by_name.get(lower_name.copy()) == some(i) {
+                _ = self.by_name.remove(lower_name.copy())
+            }
+            self.forget_if_unreferenced(i)
             self.stale = true
             return none
         }
@@ -205,14 +230,23 @@ impl UserCache {
     }
 
     // `safeAdd`: the player kept till `expires`, used now, by their name in lower case and by
-    // their UUID.
+    // their UUID. An entry it replaces is dropped once both maps point elsewhere.
     fn keep(mut self, named: own Named, expires: i64) {
         self.profiles = none
         self.operations += 1
-        let i = self.known.len()
+        let i = self.next
+        self.next += 1
+        let old_name = self.by_name.get(named.name.to_lower_root())
+        let old_id = self.by_id.get(named.id.to_string())
         self.by_name.insert(named.name.to_lower_root(), i)
         self.by_id.insert(named.id.to_string(), i)
-        self.known.push(Known { named: named, expires: expires, last: self.operations })
+        self.known.insert(i, Known { named: named, expires: expires, last: self.operations })
+        if let old = old_name {
+            self.forget_if_unreferenced(old)
+        }
+        if let old = old_id {
+            self.forget_if_unreferenced(old)
+        }
     }
 
     /// `save`: the 1000 players known by UUID used most recently, the most recent first, each
@@ -225,6 +259,7 @@ impl UserCache {
         var uses = List<i64>()
         var of_use = Map<i64, usize>()
         for (_, i) in self.by_id {
+            if not self.known.contains(i) { continue }
             uses.push(-self.known[i].last)
             of_use.insert(-self.known[i].last, i)
         }
@@ -234,6 +269,7 @@ impl UserCache {
             if items.len() >= KEPT {
                 break
             }
+            if not self.known.contains(of_use[u]) { continue }
             let k = self.known[of_use[u]].copy()
             items.push(Json.Object([
                 Member { key: String("uuid"), value: Json.Str(k.named.id.to_string()) },
@@ -248,17 +284,49 @@ impl UserCache {
     }
 }
 
+// The system's local offset at `unix_ms`.
+fn local_offset_at(unix_ms: i64) -> i32 {
+    return unsafe { Timestamp { unix_ms: unix_ms }.local_offset() }
+}
+
 // A month from `now`, as `Calendar.add(MONTH, 1)` gives it in the system's time zone: the same
 // day of the next month, or its last where it's shorter, at the same time of day.
 fn month_later(now: i64) -> i64 {
+    return month_later_by(now, local_offset_at)
+}
+
+/// A month from `now`, as `Calendar.add(MONTH, 1)` gives it with `offset_at` as the zone's
+/// offsets from UTC at each instant.
+pub fn month_later_by(now: i64, offset_at: fn(i64) -> i32) -> i64 {
     let t = Timestamp { unix_ms: now }
-    let offset = unsafe { t.local_offset() }
-    let d = t.date_time(offset)
-    let year = if d.month == 12 { d.year + 1 } else { d.year }
-    let month = if d.month == 12 { 1 } else { d.month + 1 }
-    let day = d.day.min(days_in_month(year, month))
-    let later = DateTime { year: year, month: month, day: day, hour: d.hour, minute: d.minute, second: d.second, milli: d.milli }
-    // The offset then, which summer time may change.
-    let guess = later.timestamp(offset)
-    return later.timestamp(unsafe { guess.local_offset() }).unix_ms
+    let d = t.date_time(offset_at(now))
+    let later = d.add_months(1)
+    let wall = later.timestamp(0).unix_ms
+    // The offsets on either side of the target, which may cross a summer-time change.
+    var offsets = List<i32>()
+    for probe in [wall - 86400000, wall, wall + 86400000] {
+        let o = offset_at(probe)
+        if not offsets.contains(o) {
+            offsets.push(o)
+        }
+    }
+    var found = false
+    var best: i64 = 0
+    var latest = wall - i64(offsets[0]) * 1000
+    for o in offsets {
+        let at = later.timestamp(o).unix_ms
+        if at > latest {
+            latest = at
+        }
+        if at + i64(offset_at(at)) * 1000 == wall and (not found or at > best) {
+            found = true
+            best = at
+        }
+    }
+    if found {
+        // In the repeated hour, the later, standard-time instant is the one Calendar chooses.
+        return best
+    }
+    // In the skipped hour, the latest candidate moves the wall time forward by the gap.
+    return latest
 }
