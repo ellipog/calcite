@@ -188,8 +188,11 @@ In login, a payload the plugin sends goes out as a login query. The client's ans
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
+| `connection_player(connection)` | The player on the current connection, in play, such as the one who sent a payload. | `wrong_phase` outside play. `stale_handle` for another connection. |
 
 From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle, which `player_connection` gives for an online player. The current-connection handle fails with `stale_handle` there.
+
+A net call can't touch the world. To act on a payload in the game, a handler gets its sender with `connection_player` and sends a message to that player's region with `message_send` (see [Tasks and messages](tasks-and-messages.md)). The message goes out only if the call succeeds, and the region gets it at the next barrier. A `@message` struct's NBT and channel work as the payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
 ## Configuration tasks
 

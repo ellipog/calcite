@@ -300,6 +300,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `slot` | `i32` | いいえ | スロット。ウィンドウ外の場合は -999。 |
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
+| `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
 
 ## container_open
 
