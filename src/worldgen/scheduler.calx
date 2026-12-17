@@ -187,6 +187,29 @@ fn center_continuations_rerank_before_claiming_features() {
     assert(not sched.nodes[later].dependents.contains(earlier), "overlapping decorations do not wait in the reverse direction")
 }
 
+@test
+fn center_ready_queue_skips_demoted_and_cancelled_entries() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.by_asking = true
+    sched.ticket_level(2, 0, 31)
+    sched.ticket_level(1, 0, 31)
+    sched.want(2, 0)
+    sched.want(1, 0)
+    assert(sched.next_ready_center() == some((2, 0)))
+    sched.ticket_level(2, 0, 32)
+    assert(sched.next_ready_center() == some((1, 0)))
+    sched.unwant(1, 0)
+    sched.ticket_level(2, 0, 35)
+    sched.ticket_level(-1, 0, 34)
+    sched.want(-1, 0)
+    assert(sched.next_ready_center() == some((-1, 0)))
+    sched.unwant(-1, 0)
+    assert(sched.next_ready_center() == some((2, 0)))
+    sched.unwant(2, 0)
+    assert(sched.next_ready_center() == none)
+}
+
 /// A chunk saved before the world grew down, to be made again below zero, vanilla's
 /// `BelowZeroRetrogen` (CAL-74): what was saved of it, and whether it's to be made so past its
 /// features, so its decoration sets blocks only below zero, and to `minecraft:spawn` or past it,
@@ -257,11 +280,21 @@ struct Node {
 }
 
 struct CenterTask {
-    sequence: u64
+    sequence: u64 = 0
     full: bool
     hand: bool
     layer: i64 = CENTER_PEEK
     waiting: bool = false
+}
+
+struct CenterRank {
+    key: (i32, u64, i32, i32)
+}
+
+impl Order for CenterRank {
+    fn cmp(self, other: Self) -> Ordering {
+        return self.key.cmp(other.key)
+    }
 }
 
 // What a scheduler started again carries on with of a chunk the one before it parked, as the
@@ -288,6 +321,7 @@ pub struct Scheduler {
     nodes: Map<i64, Node>
     ticket_levels: Map<i64, i32> = Map<i64, i32>()
     centers: Map<i64, CenterTask> = Map<i64, CenterTask>()
+    center_ready: PriorityQueue<CenterRank> = PriorityQueue<CenterRank>()
     center_waits: Deque<(i64, u64)> = Deque<(i64, u64)>()
     next_center_sequence: u64 = 0
     pub center_trace: Shared<Receiver<CenterEvent>>? = none
@@ -585,10 +619,18 @@ impl Scheduler {
             _ = self.ticket_levels.remove(k)
         }
         if self.centers.contains(k) and not self.centers[k].waiting {
-            self.next_center_sequence += 1
-            self.centers[k].sequence = self.next_center_sequence
-            self.trace_center(CenterEvent.Enqueue((x, z), self.next_center_sequence, self.centers[k].layer))
+            self.enqueue_center(x, z)
         }
+    }
+
+    fn enqueue_center(mut self, x: i32, z: i32) {
+        let k = chunk_key(x, z)
+        self.next_center_sequence += 1
+        let seq = self.next_center_sequence
+        self.centers[k].sequence = seq
+        let level = self.ticket_levels.get(k) ?? i32.MAX
+        self.center_ready.push(CenterRank { key: (level, seq, x, z) })
+        self.trace_center(CenterEvent.Enqueue((x, z), seq, self.centers[k].layer))
     }
 
     fn queue_center(mut self, x: i32, z: i32, full: bool, hand: bool) {
@@ -600,9 +642,21 @@ impl Scheduler {
             }
             self.drop_center(x, z)
         }
-        self.next_center_sequence += 1
-        self.centers.insert(k, CenterTask { sequence: self.next_center_sequence, full: full, hand: hand })
-        self.trace_center(CenterEvent.Enqueue((x, z), self.next_center_sequence, CENTER_PEEK))
+        self.centers.insert(k, CenterTask { full: full, hand: hand })
+        self.enqueue_center(x, z)
+    }
+
+    fn next_ready_center(mut self) -> (i32, i32)? {
+        while let top = self.center_ready.peek() {
+            let (_, seq, x, z) = top.key
+            if let active = self.centers.get(chunk_key(x, z)) {
+                if not active.waiting and active.sequence == seq {
+                    return some((x, z))
+                }
+            }
+            _ = self.center_ready.pop()
+        }
+        return none
     }
 
     fn drop_center(mut self, x: i32, z: i32) {
@@ -638,26 +692,14 @@ impl Scheduler {
                         let (x, z) = (i32.wrap(k), i32.wrap(k >> 32))
                         _ = self.nodes.remove(node(active.layer, x, z))
                         self.trace_center(CenterEvent.Complete((x, z), active.layer))
-                        self.next_center_sequence += 1
-                        self.centers[k].sequence = self.next_center_sequence
                         self.centers[k].layer += 1
                         self.centers[k].waiting = false
-                        self.trace_center(CenterEvent.Enqueue((x, z), self.next_center_sequence, active.layer + 1))
+                        self.enqueue_center(x, z)
                     }
                 }
             }
         }
-        loop {
-            var best: (i32, u64, i32, i32)? = none
-            for (k, active) in self.centers {
-                if active.waiting { continue }
-                let level = self.ticket_levels.get(k) ?? 2147483647
-                let rank = (level, active.sequence, i32.wrap(k), i32.wrap(k >> 32))
-                if best == none or rank < best! {
-                    best = some(rank)
-                }
-            }
-            let (_, _, x, z) = best else return
+        while let (x, z) = self.next_ready_center() {
             let k = chunk_key(x, z)
             let active = self.centers[k]
             self.trace_center(CenterEvent.Run((x, z), active.layer))
