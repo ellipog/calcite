@@ -46,6 +46,10 @@ const LAST: str = "minecraft:emerald_block"
 // seconds, and it would take the last block before the full save could (CAL-2042).
 const MOST_TICKS: u64 = 100
 
+const WAITING_FOR_LIGHT: str = "The rescue journal is waiting for chunk lighting before it can check which saves are ready to prune."
+const WAITING_FOR_PROBE: str = "The rescue journal cannot prune saves because a store has not answered its flush probe."
+const PRUNING_RESUMED: str = "The rescue journal has resumed pruning saves."
+
 fn check(holds: bool, what: String) {
     if not holds {
         panic("cal_1975: {what}")
@@ -113,6 +117,26 @@ fn tick_unwaited(rig: mut Rig) {
     rig.now += 50000000
     rig.server.tick(rig.now)
     rig.wait_step()
+}
+
+fn check_prune_wait_log(rig: mut Rig, reason: str, expected_warnings: usize, expected_recoveries: usize) {
+    let logs = rig.server.take_logs()
+    let warnings = logs.filter(|e| e.message == WAITING_FOR_LIGHT or e.message == WAITING_FOR_PROBE)
+    check(warnings.len() == expected_warnings and warnings.filter(|e| e.message == reason).len() == expected_warnings, "the journal did not log {expected_warnings} warnings naming this reason: {reason}")
+    check(logs.filter(|e| e.message == PRUNING_RESUMED).len() == expected_recoveries, "the journal did not log {expected_recoveries} recoveries for this wait: {reason}")
+}
+
+fn check_prune_wait_timing(rig: mut Rig, interval: i32, reason: str) {
+    for _ in 0..(2 * interval - 1) {
+        tick_unwaited(mut rig)
+    }
+    check_prune_wait_log(mut rig, reason, 0, 0)
+    tick_unwaited(mut rig)
+    check_prune_wait_log(mut rig, reason, 1, 0)
+    for _ in 0..interval {
+        tick_unwaited(mut rig)
+    }
+    check_prune_wait_log(mut rig, reason, 0, 0)
 }
 
 // The threads' answers about the full save the journal's batches last asked about, with that
@@ -202,14 +226,14 @@ fn serve_light_held(case: String) {
     // Still before the chunk's next save in play, which nothing but the full save may take.
     let ticks = (rig.now - saved_at) / 50000000
     check(ticks < MOST_TICKS and handed(case.copy()) == before, "the journal held the chunk with the last block {ticks} ticks after the chunk's save in play, too near its next: the instance was told {calls_in(case.copy())}")
-    // Light held across a full save and two of the journal's batches after it, as a light
+    // Light held across a full save and more than two save intervals after it, as a light
     // thread behind on a busy server holds the chunks the save gave it to light first. Asked at
     // the first batch, the chunk thread would answer for a queue without the chunk.
+    rig.console(String("tick rate 1"))
+    _ = rig.server.take_logs()
     rig.server.stall_light_for_test(true)
     rig.server.save_everything()
-    for _ in 0..12 {
-        tick_unwaited(mut rig)
-    }
+    check_prune_wait_timing(mut rig, 300, WAITING_FOR_LIGHT)
     check(handed(case.copy()) == before, "the instance was handed the chunk while light held it: it was told {calls_in(case.copy())}")
     rig.server.stall_light_for_test(false)
     tick_till_handed(mut rig, case.copy(), before, "of light going on after the full save")
@@ -228,10 +252,13 @@ fn serve_light_held(case: String) {
     // ask about this save, and the flush would hide a chunk the instance was handed after the
     // answer.
     let (asked, _) = tick_till_asked(mut rig)
+    check_prune_wait_log(mut rig, WAITING_FOR_LIGHT, 0, 0)
     answers_in(mut rig, asked, "after light went on")
     rig.server.save_everything()
     saves_taken(mut rig)
     check(not journal_holds(rescue.copy(), key.copy()), "the full save after the answers about tick {asked} were in didn't let go of the chunk: the journal holds {journal_keys(rescue.copy())}")
+    rig.tick_n(12)
+    check_prune_wait_log(mut rig, WAITING_FOR_LIGHT, 0, 1)
     _ = owners
     exit(KILLED)
 }
@@ -242,6 +269,8 @@ fn serve_kept(case: String) {
     var rig = started
     let rescue = "{case}/rescue"
     let key = spatial_key(String(REGION), origin())
+    rig.console(String("tick rate 2"))
+    _ = rig.server.take_logs()
     // The Overworld's chunk thread stalled across a full save and the batches till one asks about
     // it: the chunk thread can't answer, as its answer waits on that thread.
     let stall = rig.server.stall_chunk_io_for_test(0) ?? panic("cal_1975: the Overworld's chunk thread can't be stalled")
@@ -255,9 +284,7 @@ fn serve_kept(case: String) {
         some((at, left)) => check(at == asked and left > 0, "the full save before the answers about tick {asked} were in kept those about tick {at}, {left} not in"),
         none => panic("cal_1975: the full save before the answers about tick {asked} were in dropped them"),
     }
-    for _ in 0..12 {
-        tick_unwaited(mut rig)
-    }
+    check_prune_wait_timing(mut rig, 600, WAITING_FOR_PROBE)
     match unanswered(mut rig) {
         some((at, left)) => check(at == asked and left > 0, "the batches after the full save that kept the answers about tick {asked} put those about tick {at} over them, {left} not in"),
         none => panic("cal_1975: the batches after the full save that kept the answers about tick {asked} dropped them"),
@@ -271,6 +298,8 @@ fn serve_kept(case: String) {
     saves_taken(mut rig)
     check(not journal_holds(rescue.copy(), key.copy()), "the full save after the answers about tick {asked} were in didn't let go of the chunk: the journal holds {journal_keys(rescue.copy())}")
     check(unanswered(mut rig) == none, "the full save that let go of the chunk left the answers about tick {asked} waiting")
+    rig.tick_n(12)
+    check_prune_wait_log(mut rig, WAITING_FOR_PROBE, 0, 1)
     _ = owners
     exit(KILLED)
 }

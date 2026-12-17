@@ -95,7 +95,7 @@ Las dos llamadas solo funcionan en la instancia global mientras se carga el plug
 | `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca; `base`, el objeto de vanilla que ven en su lugar los clientes de vanilla; `creative`, si un jugador en creativo puede crearlo (por defecto true). |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, los bloques en los que puede estar; `ticks`; `sync`, si los cambios se envían a los jugadores del chunk. |
-| `REGISTRY_ENTITY_TYPE` | `width` y `height`, cada uno finito y de 0 o más (0 por 0 como el `marker` de vanilla), y `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `data`, sus propias ranuras de datos sincronizados. |
+| `REGISTRY_ENTITY_TYPE` | `template`, el tipo de vanilla que se muestra a clientes sin el tipo personalizado; `width` y `height`, cada uno finito y de 0 o más (0 por 0 como el `marker` de vanilla), y `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `data`, sus propias ranuras de datos sincronizados. |
 | `REGISTRY_FLUID` | `block`, `bucket`, `tick_rate`, `spread` (de 1 a 8), `source_conversion`. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
@@ -164,7 +164,7 @@ Las funciones `on_neighbor`, `on_tick`, `on_random_tick` y `on_place` de un bloq
 
 Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.
 
-Los demás registros no se envían. Un cliente conoce sus entradas por sus propios mods, y el servidor envía una entidad personalizada por su ID numérico, así que un cliente sin un mod que añada las mismas entradas no puede mostrarla. Los bloques y los objetos con `base` son las excepciones, abajo, y también los árboles de comandos: nombran el `fallback` de un tipo de argumento personalizado en su lugar. A un cliente con mods que numeran las entradas de otra forma se le envían sus propios IDs mediante una reasignación para su conexión, que se explica en [Paquetes sin procesar y clientes con mods](raw-packets.md).
+Los demás registros no se envían durante la configuración. Los bloques, los objetos con `base` y las entidades con `template` tienen una vista de vanilla. Los árboles de comandos indican el `fallback` del tipo de argumento personalizado. Un cliente con mods puede usar sus propios IDs mediante el [remapeo](raw-packets.md#registry-remapping) de su conexión.
 
 ### Bloques en clientes de vanilla {#blocks-on-vanilla-clients}
 
