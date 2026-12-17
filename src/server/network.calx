@@ -77,7 +77,7 @@ import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_L
 import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
-import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
+import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, player_slot_id}
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
@@ -976,6 +976,7 @@ struct OpenContainer {
     id: i32
     opening: Opening
     menu: Menu
+    virtual_menu: bool = false
     state: i32 = 0
     spectator: bool = false
     // A crafting table's result and grid, which its menu holds, as no block entity does (CAL-147),
@@ -27058,6 +27059,7 @@ impl Network {
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
         self.apply_inventory_changes(leaving)
+        self.apply_virtual_inventory_opens()
         for (owner, change) in sends {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
@@ -27486,6 +27488,28 @@ impl Network {
                 self.send(mut c, ClientboundSetPlayerInventory { slot: i32.wrap(i), stack: sent }, State.Play)
             }
             self.connections[slot] = some(c)
+        }
+    }
+
+    fn apply_virtual_inventory_opens(mut self) {
+        let opens = if let d = mut self.driver.value {
+            let queued = d.host.virtual_inventory_opens.copy()
+            d.host.virtual_inventory_opens.clear()
+            queued
+        } else { List<VirtualInventoryOpen>() }
+        for queued_open in opens {
+            let slot = self.plugin_slot(queued_open.player) else continue
+            var con = self.connections[slot].take() else continue
+            if player_alive(con) and not con.player.awaiting {
+                let kind = match queued_open.menu {
+                    "minecraft:anvil" => ANVIL_MENU,
+                    "minecraft:hopper" => HOPPER_MENU,
+                    _ => CHEST_MENU,
+                }
+                let o = Opening { kind: kind, menu_type: queued_open.menu.copy(), title: queued_open.title.copy(), parts: [] }
+                _ = self.open_container(mut con, o, virtual_slots: queued_open.slots.copy())
+            }
+            self.connections[slot] = some(con)
         }
     }
 
@@ -33420,6 +33444,9 @@ impl Network {
     // made strictly, one that isn't valid warned of, `asMutable`, and then `toImmutable` throws,
     // so the packet fails and nothing's changed (CAL-1243).
     fn select_bundle_item(mut self, con: mut Connection, b: ServerboundSelectBundleItem) {
+        if let open = con.player.container {
+            if open.virtual_menu { return }
+        }
         let taken = self.items.take() else return
         var warned = List<String>()
         var thrown: String? = none
@@ -33605,7 +33632,9 @@ impl Network {
         if self.plugins_listen(EVENT_INVENTORY_CLICK) {
             var contents = List<Tag?>()
             for n in 0..MENU_SLOTS { contents.push(con.player.inventory.menu_slot(n)) }
-            if self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents) {
+            let cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
+            if con.player.container != none { return true }
+            if cancelled {
                 con.player.menu.reset_quickcraft()
                 self.send_inventory(mut con)
                 return true
@@ -33697,8 +33726,17 @@ impl Network {
     }
 
     // `Player.openMenu` of the container `o` opens (CAL-144): `menu_opening`, then `open_made`.
-    fn open_container(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none) -> OpenResult {
+    fn open_container(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none, virtual_slots: List<Tag?> = []) -> OpenResult {
         if self.menu_opening(mut con) {
+            if not virtual_slots.is_empty() {
+                let d = con.player.dim
+                if self.plugins_listen(EVENT_CONTAINER_OPEN) {
+                    if not self.allow_container_open(mut con, none, virtual_slots.copy()) { return OpenResult.PluginCancelled }
+                    if not player_alive(con) or not self.open_still_reachable(con, d, o, none) { return OpenResult.PluginCancelled }
+                }
+                self.send_open_container(mut con, o.copy(), virtual_slots.copy())
+                return OpenResult.Accepted
+            }
             return self.open_made(mut con, o, clicked)
         }
         return OpenResult.Accepted
@@ -33803,17 +33841,25 @@ impl Network {
         }
         // `playSound` sends at once, before the menu.
         self.send_level_events_with(d, mut con)
+        self.send_open_container(mut con, opened)
+        return OpenResult.Accepted
+    }
+
+    fn send_open_container(mut self, con: mut Connection, opened: own Opening, virtual_slots: own List<Tag?> = []) {
         let id = con.player.container_counter
         let menu_type = self.item_registry_id("menu", opened.menu_type.copy())
         let title = opened.title.copy()
         self.send(mut con, ClientboundOpenScreen { container_id: id, menu_type: menu_type, title: title }, State.Play)
         // A crafter's result is one more, after the player's (CAL-338).
         // A lectern's is its book alone (CAL-229).
-        let size = if opened.kind == LECTERN_MENU { 1usize } else { opened.slots() + 36 + (if opened.kind == CRAFTER_MENU { 1usize } else { 0usize }) }
+        let virtual_menu = not virtual_slots.is_empty()
+        let size = if virtual_menu { virtual_slots.len() + 36 } else if opened.kind == LECTERN_MENU { 1usize } else { opened.slots() + 36 + (if opened.kind == CRAFTER_MENU { 1usize } else { 0usize }) }
         // A crafting table's result and grid, empty as its menu's made (CAL-147), and a merchant's
         // payments and what its trade gives (CAL-160).
         var held = List<Tag?>()
-        if holds_own(opened.kind) {
+        if virtual_menu {
+            held = virtual_slots
+        } else if holds_own(opened.kind) {
             for _ in 0..opened.slots() {
                 held.push(none)
             }
@@ -33821,7 +33867,12 @@ impl Network {
         // An enchanting table's offers, none yet, with the player's enchantment seed (CAL-338).
         let offered: List<i32> = if opened.kind == ENCHANTMENT_MENU { [0, 0, 0, con.player.status.xp_seed, -1, -1, -1, -1, -1, -1] } else { List<i32>() }
         let crafter = opened.kind == CRAFTER_MENU
-        con.player.container = some(OpenContainer { id: id, opening: opened, menu: Menu.of(size), spectator: spectator, held: held, offers: offered })
+        var menu = Menu.of(size)
+        if virtual_menu {
+            menu.set_carried_marked(con.player.menu.take_carried_marked())
+            con.player.menu.reset_quickcraft()
+        }
+        con.player.container = some(OpenContainer { id: id, opening: opened, menu: menu, virtual_menu: virtual_menu, spectator: con.player.mode == GameType.Spectator, held: held, offers: offered })
         // A crafter's menu's result, made as the menu's made, `addSlots`' `refreshRecipeResult`
         // (CAL-1201).
         self.crafter_refreshed(con)
@@ -33829,9 +33880,8 @@ impl Network {
         // `inventory_changed` for each stack of the player's inventory (CAL-164). A crafter's
         // menu tells its own listener of each first, `addSlotListener(this)`'s `broadcastChanges`,
         // so the player's, added after, hears nothing then (CAL-1233).
-        self.listening(mut con, not crafter)
+        self.listening(mut con, not crafter and not virtual_menu)
         self.send_container(mut con)
-        return OpenResult.Accepted
     }
 
     fn open_still_reachable(self, con: Connection, d: usize, o: Opening, pos: (i32, i32, i32)?) -> bool {
@@ -33840,6 +33890,7 @@ impl Network {
         if let (x, y, z) = pos {
             return in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
         }
+        if o.trader == none and o.vehicle == none and o.parts.is_empty() and o.at == none { return true }
         let es = self.entities[d] else return false
         let bounds = if let trader = o.trader {
             let (trading, alive, b) = es.list.merchant(trader) else return false
@@ -34055,6 +34106,9 @@ impl Network {
     // against.
     fn container_slots(self, con: Connection) -> Slots {
         let open = con.player.container else return Slots { inv: con.player.inventory.copy() }
+        if open.virtual_menu {
+            return Slots { inv: con.player.inventory.copy(), container: open.held.copy(), kind: open.opening.kind }
+        }
         let d = con.player.dim
         let menu_held = holds_own(open.opening.kind)
         var held = if menu_held { open.held.copy() } else if open.opening.ender { con.player.ender.items.copy() } else if let boat = open.opening.vehicle { self.boat_items(d, boat) } else { items_of(self.levels[d], open.opening) }
@@ -34299,7 +34353,7 @@ impl Network {
     // took, `broadcastChanges`. The inventory menu has no buttons.
     fn button_click(mut self, con: mut Connection, b: ServerboundContainerButtonClick) {
         let (id, kind) = match con.player.container {
-            some(open) => (open.id, open.opening.kind),
+            some(open) => if open.virtual_menu { return } else { (open.id, open.opening.kind) },
             none => return,
         }
         if b.container_id != id or con.player.mode == GameType.Spectator or not self.container_valid(con) {
@@ -35034,7 +35088,7 @@ impl Network {
     // sends its changes where it broadcast.
     fn rename_item(mut self, con: mut Connection, name: String) {
         let kind = match con.player.container {
-            some(open) => open.opening.kind,
+            some(open) => if open.virtual_menu { return } else { open.opening.kind },
             none => return,
         }
         if kind != ANVIL_MENU or not self.container_valid(con) {
@@ -35347,6 +35401,13 @@ impl Network {
         }
         let at = open.opening.at
         let kind = open.opening.kind
+        if open.virtual_menu {
+            if kind == ANVIL_MENU and all {
+                self.send(mut con, ClientboundContainerSetData { container_id: open.id, slot: 0i16, value: 0i16 }, State.Play)
+            }
+            con.player.container = some(open)
+            return
+        }
         if (kind != CHEST_MENU and kind != BEACON_MENU and kind != FURNACE_MENU and kind != BREWING_MENU and kind != STONECUTTER_MENU and kind != ENCHANTMENT_MENU and kind != ANVIL_MENU and kind != SMITHING_MENU and kind != LOOM_MENU and kind != CRAFTER_MENU and kind != LECTERN_MENU) or at == none {
             con.player.container = some(open)
             return
@@ -35505,8 +35566,8 @@ impl Network {
         if not self.container_valid(con) {
             return true
         }
-        let (size, lectern) = match con.player.container {
-            some(open) => (open.menu.slots(), open.opening.kind == LECTERN_MENU),
+        let (size, lectern, virtual_menu) = match con.player.container {
+            some(open) => (open.menu.slots(), open.opening.kind == LECTERN_MENU, open.virtual_menu),
             none => return true,
         }
         let slot = i32(c.slot)
@@ -35514,17 +35575,21 @@ impl Network {
             return true
         }
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
+        var cancelled = false
         if self.plugins_listen(EVENT_INVENTORY_CLICK) {
             let slots = self.container_slots(con)
             var contents = List<Tag?>()
             for n in 0..size { contents.push(stack_in(slots, n)) }
-            if self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents) {
-                if let open = mut con.player.container {
-                    open.menu.reset_quickcraft()
-                }
-                self.send_container(mut con)
-                return true
+            cancelled = self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents)
+            let still = con.player.container else return true
+            if still.id != id { return true }
+        }
+        if cancelled or virtual_menu {
+            if let open = mut con.player.container {
+                open.menu.reset_quickcraft()
             }
+            self.send_container(mut con)
+            return true
         }
         // A swap moves stacks whole, the one held among them where it's swapped (CAL-1308).
         if input == SWAP {
@@ -36110,6 +36175,14 @@ impl Network {
     // takes what the client was sent of the inventory, `transferState`, and is theirs again.
     fn close_container(mut self, con: mut Connection) {
         let open = con.player.container.take() else return
+        if open.virtual_menu {
+            var menu = open.menu
+            con.player.menu.set_carried_marked(menu.take_carried_marked())
+            con.player.menu.transfer_from(menu, open.held.len())
+            if not con.closing and player_alive(con) { self.send_inventory(mut con) }
+            else { self.close_inventory(mut con) }
+            return
+        }
         if not self.items_ready() {
             return
         }
@@ -37117,6 +37190,11 @@ impl Network {
     // all the same is let be, with a warning, where vanilla has no such case (CAL-709). A stack
     // whose item the world's features keep off is let be (26.4).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
+        let virtual_menu = if let open = con.player.container { open.virtual_menu } else { false }
+        if virtual_menu {
+            self.send_container(mut con)
+            return true
+        }
         var stack: Tag? = none
         var kept = false
         match self.creative_stack(c) {
@@ -80872,7 +80950,8 @@ impl Network {
             if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
                 let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
                 if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
-                    self.send_inventory(mut con)
+                    let virtual_menu = if let open = con.player.container { open.virtual_menu } else { false }
+                    if not virtual_menu { self.send_inventory(mut con) }
                     if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
                     return true
                 }
@@ -87042,7 +87121,8 @@ impl Network {
         // `containerMenu.findSlot`: the container's menu's, where one's open (CAL-144).
         if let open = con.player.container.take() {
             var now = open
-            let n = now.opening.slots() + 27 + usize.wrap(con.player.selected)
+            let first = if now.virtual_menu { now.held.len() } else { now.opening.slots() }
+            let n = first + 27 + usize.wrap(con.player.selected)
             now.menu.set_remote(n, left)
             con.player.container = some(now)
         } else {
@@ -89308,7 +89388,10 @@ impl Network {
                 self.acted(mut con)
                 return self.container_click(mut con, c)
             },
-            PlayIn.ContainerClose(_) => {
+            PlayIn.ContainerClose(c) => {
+                if let open = con.player.container {
+                    if open.virtual_menu and c.container_id != open.id { return true }
+                }
                 self.close_menu(mut con)
                 return true
             },
@@ -98023,7 +98106,7 @@ impl Network {
 
     // Whether plugins queued inventory changes not applied yet (CAL-2186).
     fn inventory_queued(self) -> bool {
-        if let d = self.driver.value { return not d.host.inventory_changes.is_empty() }
+        if let d = self.driver.value { return not d.host.inventory_changes.is_empty() or not d.host.virtual_inventory_opens.is_empty() }
         return false
     }
 
@@ -135717,7 +135800,7 @@ fn menu_drops(player: Player) -> List<Tag> {
         if let c = open.menu.carried_marked() {
             drops.push(c)
         }
-        let (first, last) = menu_removed_range(open.opening.kind, open.held.len())
+        let (first, last) = if open.virtual_menu { (0usize, 0usize) } else { menu_removed_range(open.opening.kind, open.held.len()) }
         for n in first..last {
             if let stack = open.held[n].copy() {
                 drops.push(stack)

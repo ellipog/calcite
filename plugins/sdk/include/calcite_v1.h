@@ -1482,8 +1482,8 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. (ID 70) */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
-/* Opens a container screen backed by no block, whose clicks come to the plugin as
- * `inventory_click` events. (ID 71)
+/* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
+ * without moving items. (ID 71)
  */
 CALCITE_V1_IMPORT("inventory_open_virtual") int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
 /* Builds an item stack, checking its data components against their codecs. (ID 72) */

@@ -35,11 +35,12 @@ import std.hash.{sha1}
 import std.http.{Header, fetch, request}
 import std.net.{Net}
 import std.path.{join}
+import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
 import std.zip.{Writer as ZipWriter, Zip}
 import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.dragon.{BODY as DRAGON_BODY}
@@ -47,7 +48,7 @@ import world.states.{StateCodec}
 import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -198,6 +199,19 @@ pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
     _ = try ctx.player_location(player)
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[0] == 2 and pos[2] >= 2 and pos[2] <= 4 {
+        let menu = ["generic_9x3", "anvil", "hopper"][usize.wrap(pos[2] - 2)]
+        let reg = try ctx.id_resolve(REGISTRY_MENU, "minecraft:{menu}")
+        let view = try ctx.inventory_open_virtual(player, reg, nbt("'Virtual'"))
+        let size = try ctx.inventory_size(view)
+        if size != [27, 3, 5][usize.wrap(pos[2] - 2)] { fail AbiError { code: -1 } }
+        let item = nbt("\{id:'minecraft:gold_ingot',count:1\}")
+        try ctx.inventory_set(view, 0, item.copy())
+        let Tag.Compound(stack) = try from_bytes(try ctx.inventory_get(view, 0)) else fail AbiError { code: -1 }
+        if stack["id"] != Tag.String(String("minecraft:gold_ingot")) { fail AbiError { code: -1 } }
+        try Event.cancel(ctx, true)
+        return
+    }
     if pos[0] != 1 { return }
     let Tag.Int(face) = e.fields["face"] else fail AbiError { code: -1 }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
@@ -270,6 +284,21 @@ pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -1 }
     let inventory = Inventory { raw: u64.wrap(raw) }
     let size = try ctx.inventory_size(inventory)
+    if size == 39 or size == 41 or size == 63 {
+        let bytes = try ctx.inventory_get(inventory, 0)
+        if not bytes.is_empty() {
+            let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+            if stack["id"] == Tag.String(String("minecraft:gold_ingot")) {
+                let Tag.Compound(cursor) = e.fields["carried"] else fail AbiError { code: -1 }
+                if cursor["id"] != Tag.String(String("minecraft:stone")) or cursor["count"] != Tag.Int(4) {
+                    fail AbiError { code: -1 }
+                }
+                if action == 2 { try Event.cancel(ctx, true) }
+                try ctx.log(LOG_LEVEL_INFO, "virtual click {size} {slot} {button} {action}")
+                return
+            }
+        }
+    }
     if action == 5 {
         if button == 2 {
             try Event.cancel(ctx, true)
@@ -651,7 +680,18 @@ fn drag(c: Vanilla, menu: i32, state: i32, slot: i16, button: i8, carried: own T
 
 // The server, with the plugin's items in its registries as a server that loads plugins first has
 // them, those registries, and what the plugin logged as it loaded.
-fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>) {
+fn start(dir: String, runtime: String, virtual_record: bool = false) -> (Rig, Shared<Registries>, List<String>) {
+    let (host, extended, startup) = gems_host(dir, runtime)
+    let v = with_registries(load_vanilla_data(), extended.value.copy())
+    let net = Net.new()!
+    var server = if virtual_record { open_server_on(v, Link.record(net), join(dir, "world"), true) } else { open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true) }
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    return (rig, extended, startup)
+}
+
+fn gems_host(dir: String, runtime: String) -> (PluginHost, Shared<Registries>, List<String>) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" {
@@ -659,19 +699,13 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>
     } else {
         settings.trusted = ["gems"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\", \"console\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\", \"console\", \"virtual\"]\n")!
     let vanilla = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
     let startup = host.take_notices()
     assert(host.load_order == [String("gems")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
     let extended = host.bindings.custom.value.with_items(vanilla.registries.copy())!
-    let v = with_registries(vanilla, extended.value.copy())
-    let net = Net.new()!
-    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
-    server.install_plugins(host)
-    let port = server.listen("127.0.0.1", 0)!
-    let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    return (rig, extended, texts(startup))
+    return (host, extended, texts(startup))
 }
 
 fn texts(notices: List<Notice>) -> List<String> {
@@ -959,6 +993,120 @@ fn exercise_containers(dir: String, runtime: String) {
     rig.tick()
     open_containers(mut rig, at, runtime)
     stopped(mut rig)
+}
+
+fn exercise_virtual_menus(dir: String, runtime: String) {
+    let scene = join(dir.copy(), "virtual-menus")
+    copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
+    let (started, _, _) = start(scene.copy(), runtime.copy(), true)
+    var rig = started
+    _ = rig.server.take_logs()
+    var client = vanilla_client()
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("clear Steve"))
+    rig.console(String("item replace entity Steve hotbar.7 with minecraft:stone 4"))
+    rig.console(String("item replace entity Steve hotbar.0 with minecraft:diamond 2"))
+    for z in 2..5 {
+        rig.console("setblock 2 -60 {z} minecraft:lever[face=floor,facing=north]")
+    }
+    rig.console(String("tp Steve 2.5 -60 1.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    let stone = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let initial = rig.clients[at].state_id
+    rig.send(at, click(client, initial, 43i16, none, some(stone.copy())))
+    rig.tick()
+    _ = lines(mut rig)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var capture = Writer.new()
+    for (z, type_id, own_slots) in [(2, 2u8, 27), (3, 9u8, 3), (4, 17u8, 5)] {
+        let from = kept_count(rig, at)
+        rig.send(at, use_on(BlockPos { x: 2, y: -60, z: z }, z))
+        rig.tick()
+        let reported = lines(mut rig)
+        assert(reported.is_empty(), "{runtime}: virtual open fault: {reported}")
+        let id = rig.clients[at].container
+        let expect: List<u8> = [u8.wrap(z - 1), type_id, 8u8, 0u8, 7u8, 86u8, 105u8, 114u8, 116u8, 117u8, 97u8, 108u8]
+        let raw = rig.clients[at].play_bytes.copy()!
+        var screens = List<List<u8>>()
+        for i in from..raw.len() {
+            let (kind, bytes) = raw[i].copy()
+            let name = names[usize.wrap(kind)].copy()
+            if name == "open_screen" { screens.push(bytes.copy()) }
+            if name == "open_screen" or name == "container_set_content" or name == "container_set_data" {
+                var body = Writer.new()
+                body.varint(kind)
+                body.raw(bytes)
+                let packet_bytes = body.into_bytes()
+                capture.u8(4u8)
+                capture.i32(i32.wrap(packet_bytes.len()))
+                capture.raw(packet_bytes)
+            }
+        }
+        assert(screens == [expect], "{runtime}: screen bytes for type {type_id}: {screens}")
+        for (slot, button, action) in [(0i16, 0i8, 0), (0i16, 0i8, 1), (0i16, 0i8, 2), (-999i16, 0i8, 5), (1i16, 1i8, 5), (-999i16, 2i8, 5)] {
+            let before = kept_count(rig, at)
+            let state = rig.clients[at].state_id
+            rig.send(at, click_slot(id, state, slot, button, action))
+            rig.tick()
+            assert(lines(mut rig) == ["virtual click {own_slots + 36} {slot} {button} {action}"])
+            let now = rig.clients[at].play_bytes.copy()!
+            var synced = false
+            for i in before..now.len() {
+                let (kind, bytes) = now[i].copy()
+                if names[usize.wrap(kind)] != "container_set_content" { continue }
+                var rd = Reader.new(bytes)
+                assert(rd.varint()! == id and rd.varint()! != state)
+                assert(rd.varint()! == own_slots + 36)
+                for n in 0..own_slots + 36 {
+                    let item = read_sent(mut client, mut rd, "virtual menu slot")
+                    if n == 0 {
+                        assert(field(item!, "id") == some(Tag.Str(String("minecraft:gold_ingot"))))
+                    } else if n == own_slots + 27 {
+                        assert(field(item.copy()!, "id") == some(Tag.Str(String("minecraft:diamond"))) and field(item!, "count") == some(Tag.Int(2)))
+                    } else {
+                        assert(item == none, "{runtime}: unexpected item in virtual slot {n}")
+                    }
+                }
+                assert(read_sent(mut client, mut rd, "virtual menu cursor") == some(stone.copy()))
+                synced = true
+            }
+            assert(synced, "{runtime}: virtual click did not resync")
+        }
+        let before_close = kept_count(rig, at)
+        var close = Writer.new()
+        close.varint(id)
+        rig.send(at, named(String("container_close"), close))
+        rig.tick()
+        let returned = seen(mut client, rig, at, before_close, "closed virtual menu")
+        assert(returned.cursor == some(stone.copy()) and returned.slots[43] == none, "{runtime}: close lost or duplicated the cursor")
+    }
+    if let path = variable("CALCITE_VIRTUAL_MENU_CAPTURE") { write(path, capture.into_bytes())! }
+    _ = rig.server.take_logs()
+    write(join(scene.copy(), "menus.inputs"), rig.server.take_log())!
+    stopped(mut rig)
+    for workers in [1usize, 4usize] {
+        let replay = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", scene.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", runtime.copy()).env("CALCITE_VIRTUAL_MENU_REPLAY", "{workers}").output()!
+        assert(replay.status.success(), "{runtime}: {replay.text()}{replay.error_text()}")
+        print(replay.text())
+    }
+}
+
+fn replay_virtual_menus(scene: String, runtime: String, workers: usize) {
+    set_workers(workers)
+    let (host, extended, _) = gems_host(scene.copy(), runtime.copy())
+    let v = with_registries(load_vanilla_data(), extended.value.copy())
+    let log = read(join(scene.copy(), "menus.inputs"))!
+    var replay = open_server_on(v, Link.replay(log)!, join(scene, "replay-{workers}"), true, false)
+    replay.install_plugins(host)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+    println("{runtime} virtual menus, {workers} workers: {report.to_string()}")
+    if let d = mut replay.driver.value { d.host.shutdown() }
 }
 
 fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String, require_sync: bool = true) {
@@ -1426,7 +1574,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\", \"virtual\"", wasm), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"
@@ -1618,14 +1766,19 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
 pub fn main() {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
         let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
-        if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
+        if let workers = variable("CALCITE_VIRTUAL_MENU_REPLAY") {
+            replay_virtual_menus(dir, runtime, if workers == "4" { 4usize } else { 1usize })
+        } else if variable("CALCITE_VIRTUAL_MENUS_ONLY") != none {
+            exercise_virtual_menus(dir, runtime)
+        } else if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
             if step == "bind-record" { record_pack_bind_failure(dir, runtime) }
             else if step == "bind-replay" { replay_pack_bind_failure(dir, runtime) }
             else { resource_pack_case(dir, runtime, step == "again") }
         }
         else {
             exercise(dir.copy(), runtime)
-            exercise_containers(dir, runtime)
+            exercise_containers(dir.copy(), runtime.copy())
+            exercise_virtual_menus(dir, runtime)
         }
         return
     }
@@ -1651,6 +1804,7 @@ pub fn main() {
         // keeps their files.
         let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
         for step in ["first", "again", "bind-record", "bind-replay"] {
             let pack = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ITEMS_PACK", String(step)).output()!
             assert(pack.status.success(), "{runtime} resource pack: {pack.text()}{pack.error_text()}")
