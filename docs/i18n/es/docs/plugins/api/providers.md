@@ -94,7 +94,7 @@ Fórmulas de daño, armadura, encantamientos, retroceso, barrido, escudo e invul
 
 ## physics
 
-Movimiento de entidades, gravedad, resistencia, empuje de fluidos y vuelo de proyectiles.
+Desplazamiento de criaturas reclamadas y controladas por el servidor. La gravedad, el rozamiento, el empuje de fluidos y el vuelo de proyectiles no tienen puntos de extensión propios aquí.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Movimiento de entidades, gravedad, resistencia, empuje de fluidos y vuelo de pro
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Mueve una entidad durante un tick. | ID de operación, seguido del `EntitySnapshot` de la entidad y el movimiento deseado como `Vec3`. | El movimiento que se aplicará, como `Vec3`. |
+| `move` | 0 | Se ejecuta antes de la colisión durante el desplazamiento propio de una criatura reclamada. Vanilla devuelve el movimiento previsto y el anfitrión conserva la colisión y los efectos de caída. | ID de operación, seguido del `EntitySnapshot` de la entidad y el movimiento deseado como `Vec3`. | El desplazamiento que se intentará, como un `Vec3` finito de hasta 10 bloques por eje, salvo si no cambia. |
 
 ## block_rules
 
@@ -152,11 +152,11 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Genera ofertas nuevas para un comerciante. | ID de operación, seguido de un compuesto NBT con `trader`, `profession` y `level`. | Lista NBT de ofertas. |
+| `offers` | 0 | Genera un lote cuando el comerciante necesita ofertas nuevas. Si falla, se usa vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: las cadenas `trader` y `profession` y el entero `level`. | Una lista NBT sin campo de nombre de ofertas guardadas. Una lista vacía omite el lote. |
 
 ## auth
 
-Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reenvío por proxy y permite entrar mediante puentes en modo sin conexión o cuentas personalizadas.
+Identidad personalizada solo para inicios de sesión directos en modo sin conexión, con las capacidades `providers` y `auth`. Un solo complemento puede reclamar todo el proveedor en modo de sustitución. La autenticación de Mojang y el reenvío de Velocity no lo invocan. El perfil pasa por las comprobaciones de admisión habituales.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reen
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente está iniciando sesión. | El ID de la operación, seguido de un compuesto NBT con `name`, `address` y los datos de `forwarded`. | Nada. Decide con `auth_complete` en esta llamada o en una posterior. |
+| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` (long), `name` y `address` (cadenas). | Nada. Decide con `auth_complete` en esta llamada. |
 
 ## permissions
 

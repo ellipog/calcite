@@ -16,6 +16,7 @@ export interface ClientDict {
 	tools: {
 		plan: string; radius: string; estimate: string;
 		search: string; tests: string; differences: string; empty: string; coverage: string; more: string; reset: string;
+		scenarioNotes: string; scenarioSteps: string; scenarioLoading: string; scenarioError: string; scenarioSource: string;
 		run: string;
 		options: string; review: string; appearance: string; eula: string;
 		findDocs: string; noDocs: string;
@@ -310,6 +311,8 @@ export const CLIENT_EN: ClientDict = {
 		plan: 'Pregeneration time', radius: 'Square radius in blocks', estimate: 'Estimates use the selected benchmark rates. Disk speed, terrain and online players can change the result.',
 		search: 'Search for redstone, proxies, locate…', tests: 'Test scenarios', differences: 'Differences', empty: 'No matches. This does not mean the feature is unsupported.',
 		coverage: 'A test scenario shows what we check, not whether it passed.', more: 'Show more', reset: 'Reset',
+		scenarioNotes: 'Rig notes', scenarioSteps: 'Steps', scenarioLoading: 'Loading scenario…',
+		scenarioError: 'Could not load this scenario.', scenarioSource: 'Source on GitHub',
 		run: 'Run',
 		findDocs: 'Search docs', noDocs: 'No matching pages or sections.',
 		options: 'Settings', review: 'Review', appearance: 'Server message and icon',
