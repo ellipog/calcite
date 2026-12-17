@@ -21,6 +21,7 @@ struct Store {
     state: String
     project: String
     site: String
+    legacy_site: String
     downloads: String
     media: String
     bind: String
@@ -147,6 +148,13 @@ fn settings(repo: String, state: String) -> Store ! String {
     let mode = get(e, "STORE_MODE", "standalone")
     if mode != "standalone" and mode != "shared" { fail "STORE_MODE must be standalone or shared" }
     let shared = mode == "shared"
+    let legacy_site = if get(e, "STORE_LEGACY_SITE_HOST").is_empty() { String() } else {
+        try hostname(e, "STORE_LEGACY_SITE_HOST")
+    }
+    if not legacy_site.is_empty() {
+        if not shared { fail "STORE_LEGACY_SITE_HOST requires shared mode" }
+        if legacy_site == site or legacy_site == downloads or legacy_site == media { fail "use a distinct legacy Store hostname" }
+    }
     let site_port = if shared { try integer(e, "STORE_SITE_PORT", "8200", 8200, 8299) } else { 3000 }
     let directory_port = if shared { try integer(e, "STORE_DIRECTORY_PORT", "8201", 8200, 8299) } else { 8640 }
     let media_port = if shared { try integer(e, "STORE_MEDIA_PORT", "8202", 8200, 8299) } else { 8641 }
@@ -155,7 +163,7 @@ fn settings(repo: String, state: String) -> Store ! String {
     if target.starts_with("-") or not safe(target.copy(), "_-/:.") { fail "invalid STORE_BACKUP_TARGET" }
     return Store {
         repo: repo.copy(), state: state.copy(), project: try checked(get(e, "STORE_PROJECT", "calcite-store"), "_-", "STORE_PROJECT"),
-        site: site, downloads: downloads, media: media, bind: bind,
+        site: site, legacy_site: legacy_site, downloads: downloads, media: media, bind: bind,
         http: "{try integer(e, "STORE_HTTP_PORT", "80", 1, 65535)}",
         https: "{try integer(e, "STORE_HTTPS_PORT", "443", 1, 65535)}",
         shared: shared, site_port: site_port, directory_port: directory_port, media_port: media_port,
@@ -254,17 +262,22 @@ fn render(s: Store) ! String {
     settings_text = settings_text.replace("@MEDIA_URL@", media_url).replace("@ONLINE_KEY_ID@", s.online.copy())
     settings_text = settings_text.replace("@ADMINS@", try admins(s.admins.copy())).replace("@OAUTH_ENDPOINTS@", oauth)
     settings_text = settings_text.replace("@BUNDLE@", "{s.bundle}").replace("@CI@", try ci(s.copy()))
-    let mut_auth = if s.private {
+    let main_site = not s.legacy_site.is_empty()
+    let auth = if s.private {
         let raw = (try read(path(s.copy(), "directory/config/secrets/staging-auth"))).trim().copy()
         let words = raw.split(" ")
         if words.len() != 2 or not safe(words[0].copy(), "_-") or not words[1].starts_with("$2") or not safe(words[1].copy(), "$./") {
             fail "staging-auth must contain a username, a space, and the Caddy bcrypt hash"
         }
-        "basic_auth \{\n\t\t\t\t{raw}\n\t\t\t\}"
+        " \{\n\t\t\t\t\t{raw}\n\t\t\t\t\}"
     } else { String() }
     let mcp = 4 * ((s.bundle.min(16777216) + 2) / 3) + 16384
     var caddy = try read("{base}/Caddyfile.template")
     let port = if s.shared and s.https != "443" { ":{s.https}" } else { String() }
+    let legacy = if main_site {
+        (try read("{base}/Caddy-legacy-site.template")).replace("@LEGACY_SITE@", "{s.legacy_site}{port}")
+    } else { String() }
+    caddy = caddy.replace("@LEGACY_SITE_BLOCK@", legacy)
     caddy = caddy.replace("@SITE@", "{s.site}{port}").replace("@DOWNLOAD@", "{s.downloads}{port}").replace("@MEDIA@", "{s.media}{port}")
     let tls = if s.tls == "internal" { String("tls internal") } else if s.shared { String("tls \{\n\t\ton_demand\n\t\}") } else { String() }
     caddy = caddy.replace("@TLS@", tls)
@@ -272,11 +285,17 @@ fn render(s: Store) ! String {
     let directory_backend = if s.shared { String("127.0.0.1") } else { String("directory") }
     caddy = caddy.replace("@SITE_UPSTREAM@", "{site_backend}:{s.site_port}").replace("@DIRECTORY_UPSTREAM@", "{directory_backend}:{s.directory_port}")
     caddy = caddy.replace("@MEDIA_UPSTREAM@", "{directory_backend}:{s.media_port}")
-    caddy = caddy.replace("@AUTH@", mut_auth).replace("@BUNDLE@", "{s.bundle}").replace("@MCP@", "{mcp}")
+    let browser_auth = if not s.private { String() } else if main_site { "basic_auth @store_browser{auth}" } else { "basic_auth{auth}" }
+    let api_auth = if s.private and main_site { "basic_auth @store_api{auth}" } else { String() }
+    let root_redirect = if main_site { String() } else { String("redir / /store 302") }
+    let profile_ip = if main_site { String("header_up cf-connecting-ip \{http.request.remote.host\}") } else { String() }
+    caddy = caddy.replace("@BROWSER_AUTH@", browser_auth).replace("@API_AUTH@", api_auth).replace("@ROOT_REDIRECT@", root_redirect)
+    caddy = caddy.replace("@PROFILE_CLIENT_IP@", profile_ip).replace("@BUNDLE@", "{s.bundle}").replace("@MCP@", "{mcp}")
     try put(path(s.copy(), "directory/config/directory.toml"), settings_text, 0o644)
     if s.shared {
         try put(path(s.copy(), "caddy/calcite-store.caddy"), caddy, 0o600)
-        try put(path(s, "caddy/allowed-domains"), "domain={s.site} domain={s.downloads} domain={s.media}\n", 0o600)
+        let extra = if main_site { " domain={s.legacy_site}" } else { String() }
+        try put(path(s, "caddy/allowed-domains"), "domain={s.site} domain={s.downloads} domain={s.media}{extra}\n", 0o600)
     } else {
         let global = try read("{base}/Caddy-global.template")
         try put(path(s, "caddy/Caddyfile"), "{global}\n{caddy}", 0o600)
@@ -485,7 +504,8 @@ fn health(s: Store) ! String {
     let t = now()
     let backup_time = i64.parse((try read(path(s.copy(), "last-backup"))).trim().copy()) else fail "no successful backup recorded"
     if backup_time > t or t - backup_time > s.backup_hours * 3600 { fail "last successful backup is stale" }
-    _ = try output(curl(s.copy(), s.site.copy(), "/store", true), "probe the Next site")
+    let site_status = try output(curl(s.copy(), s.site.copy(), "/store", true).args(["--output", "/dev/null", "--write-out", #"%{http_code}"#]), "probe the Next site")
+    if site_status != "200" { fail "the Next site returned HTTP {site_status} for /store" }
     let keys = try output(curl(s.copy(), s.downloads.copy(), "/keys.json"), "fetch public keys.json")
     let index = try output(curl(s.copy(), s.downloads.copy(), "/index.json"), "fetch signed index.json")
     let trust = try root(s.copy())

@@ -37,6 +37,14 @@ Keep `STORE_MODE=shared` and `STORE_PRIVATE=1` in the new state. Choose three fr
 
 The operator's `render` command writes `caddy/calcite-store.caddy` and `caddy/allowed-domains` under the state directory. After configuring staging credentials, have the gateway operator add the domain tokens to its TLS ask handler's `@allowed` matcher and install the snippet in its Caddy source and at `/etc/caddy/sites/calcite-store.caddy`. Restrict the snippet to root and the Caddy service. Validate the full host configuration and reload host Caddy. Keep the gateway's server timeouts in its global configuration. Repeat validation and reload for routing, port or staging-auth changes. The Store never edits or reloads the host gateway.
 
+### Main site and Store on one hostname
+
+For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Leave `STORE_PRIVATE=1` until launch approval. The legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
+
+Use a **DNS-only** apex A record pointed at the shared VPS and no apex AAAA unless the VPS serves IPv6. On this layout Caddy overwrites the client IP header used for profile upload rate limiting with the direct peer's IP and still caps those uploads at 4 MiB. Do not enable a proxy without changing the trusted client IP configuration. Leave the download, media and unrelated DNS records unchanged.
+
+Render into a separate checkout/state pair first: rendering also writes the directory's public URL. Add the new apex to the staged TLS allowlist and validate the complete candidate before activation. Probe both names on a private listener using host resolution overrides. At cutover, coordinate the Caddy configuration, apex DNS, directory public URL and GitHub callback `https://calcitemc.com/auth/callback/directory`. Directory sessions remain host-only; old sessions do not carry over. Update the health probe's `monitor.netrc` hostname and verify sign-in and the signed index before retiring the old host's Store routes.
+
 ## Update and rollback
 
 Check out the reviewed revision in the operator checkout and run the bootstrap again with the same mode. It builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
