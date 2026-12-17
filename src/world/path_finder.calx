@@ -23,7 +23,7 @@
 module world.path_finder
 
 import random.source.{RandomSource}
-import world.collision.{Aabb, CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
 import world.entity_facts.{COMPUTATION_LAND, COMPUTATION_WATER, PATH_BIG_MOBS_CLOSE_TO_DANGER, PATH_BLOCKED, PATH_BREACH, PATH_AVOID_IN_AIR, PATH_DAMAGING, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_LAVA, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_UNPASSABLE_RAIL, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER, path_maluses}
 import world.movement.{MovementStates, Mover, moved}
 import world.paths.{FloorSlot, HashSlot, PathSearchScratch, PathStates, PathTypeCache, TypeSlot, state_at}
@@ -390,6 +390,30 @@ pub fn find_path<B: CollisionBlocks, R: RandomSource>(p: PathStates, m: Movement
     return found
 }
 
+pub struct PricedNodes {
+    pub calls: dyn PathCalls
+    pub subject: PathSubject
+}
+
+impl PricedNodes {
+    fn cost(self, x: i32, y: i32, z: i32, vanilla: f32) -> (bool, f32) {
+        let price = self.calls.price(self.subject, (x, y, z), vanilla) else return (false, vanilla)
+        return (price < 0.0f32, price)
+    }
+}
+
+pub fn find_priced_path<B: CollisionBlocks, R: RandomSource>(p: PathStates, m: MovementStates, f: Facts, blocks: B, cache: mut PathTypeCache, random: mut R, mob: own Seeker, min_y: i32, targets: List<(i32, i32, i32)>, max_length: f32, reach: i32, max_visited: i32, multiplier: f32, costs: PricedNodes) -> Path? {
+    if targets.is_empty() {
+        return none
+    }
+    var scratch = cache.take_scratch()
+    scratch.reset()
+    var s = Search.new(f, p, mob, min_y, scratch)
+    let found = s.find_priced(p, m, blocks, mut cache, mut random, targets, max_length, reach, max_visited, multiplier, costs)
+    cache.put_scratch(s.scratch)
+    return found
+}
+
 // A search: the mob, reusable SoA nodes and flat open-addressed maps in `scratch`, the open set,
 // the nodes each side gave the last node's neighbours, and the water block for flying starts.
 struct Search {
@@ -683,6 +707,156 @@ impl Search {
                 let walked = cur_walked + d
                 self.scratch.node_walked[n] = walked
                 let tentative = cur_g + d + self.scratch.node_malus[n]
+                let heap_at = self.scratch.node_heap_at[n]
+                if walked < max_length and (heap_at < 0 or tentative < self.scratch.node_g[n]) {
+                    self.scratch.node_from[n] = i32.wrap(cur)
+                    self.scratch.node_g[n] = tentative
+                    let h = self.best_h(n, mut ts)
+                    let scaled_h = h * 1.5f32
+                    self.scratch.node_h[n] = scaled_h
+                    let cost = tentative + scaled_h
+                    if heap_at >= 0 {
+                        self.change_cost(n, cost)
+                    } else {
+                        self.scratch.node_f[n] = cost
+                        self.insert(n)
+                    }
+                }
+            }
+        }
+        var best: Path? = none
+        if single_target {
+            if not reached or ts[0].reached {
+                if let end = ts[0].best {
+                    best = some(self.reconstruct(end, t0x, t0y, t0z, reached))
+                }
+            }
+        } else {
+            for i in taken_order(ts, reached) {
+                let t = ts[i]
+                let end = t.best else continue
+                let path = self.reconstruct(end, t.x, t.y, t.z, reached)
+                let better = if let b = best {
+                    if reached {
+                        path.nodes.len() < b.nodes.len()
+                    } else {
+                        path.dist_to_target < b.dist_to_target or (path.dist_to_target == b.dist_to_target and path.nodes.len() < b.nodes.len())
+                    }
+                } else {
+                    true
+                }
+                if better {
+                    best = some(path)
+                }
+            }
+        }
+        // `setDebug` of what the search left, where it's kept (CAL-505).
+        if self.mob.capture {
+            if let found = best {
+                var kept = found.copy()
+                var open = List<Node>()
+                for i in 0..self.size {
+                    open.push(self.make_node(self.scratch.heap[i]))
+                }
+                var shut = List<Node>()
+                if let cl = closed {
+                    for k in cl {
+                        shut.push(self.make_node(self.find_by_hash(node_hash(k.x, k.y, k.z))))
+                    }
+                }
+                var aimed = List<Node>()
+                for t in ts {
+                    aimed.push(Node { x: t.x, y: t.y, z: t.z })
+                }
+                kept.debug = some(PathDebug { open: open, closed: shut, targets: aimed })
+                return some(kept)
+            }
+        }
+        return best
+    }
+
+    fn find_priced<B: CollisionBlocks, R: RandomSource>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, targets: List<(i32, i32, i32)>, max_length: f32, reach: i32, max_visited: i32, multiplier: f32, costs: PricedNodes) -> Path? {
+        let from = if self.mob.flying { self.fly_start(p, blocks, mut cache, mut random) } else if self.mob.swimming { self.swim_start() } else { self.start(p, blocks, mut cache) }
+        var ts = List<Target>()
+        ts.reserve(targets.len())
+        for (x, y, z) in targets {
+            _ = self.node(x, y, z)
+            ts.push(Target { x: x, y: y, z: z })
+        }
+        self.scratch.node_g[from] = 0.0f32
+        let first = self.best_h(from, mut ts)
+        self.scratch.node_h[from] = first
+        self.scratch.node_f[from] = first
+        self.size = 0
+        self.insert(from)
+        let fx = self.scratch.node_x[from]
+        let fy = self.scratch.node_y[from]
+        let fz = self.scratch.node_z[from]
+        var count = 0
+        var reached = false
+        var closed: JavaHashSet<NodeKey>? = if self.mob.capture { some(JavaHashSet<NodeKey>()) } else { none }
+        let most = i32.saturate(f64(float_of(max_visited) * multiplier))
+        let reach_f = float_of(reach)
+        let across_only = self.mob.across_only
+        let is_flying = self.mob.flying
+        let is_swimming = self.mob.swimming
+        let single_target = ts.len() == 1
+        let t0x = ts[0].x
+        let t0y = ts[0].y
+        let t0z = ts[0].z
+        while self.size > 0 {
+            count += 1
+            if count >= most {
+                break
+            }
+            let cur = self.pop()
+            self.scratch.node_closed[cur] = 1u8
+            let cx = self.scratch.node_x[cur]
+            let cy = self.scratch.node_y[cur]
+            let cz = self.scratch.node_z[cur]
+            if single_target {
+                if manhattan(cx, cy, cz, t0x, t0y, t0z) <= reach_f {
+                    ts[0].reached = true
+                    reached = true
+                }
+            } else {
+                for i in 0..ts.len() {
+                    if manhattan(cx, cy, cz, ts[i].x, ts[i].y, ts[i].z) <= reach_f {
+                        ts[i].reached = true
+                        reached = true
+                    }
+                }
+            }
+            if reached {
+                break
+            }
+            if let cl = mut closed {
+                cl.insert(NodeKey { x: cx, y: cy, z: cz })
+            }
+            if distance(cx, cy, cz, fx, fy, fz) >= max_length {
+                continue
+            }
+            self.around_len = 0
+            if is_flying {
+                self.fly_neighbours(p, blocks, mut cache, cur)
+            } else if is_swimming {
+                self.swim_neighbours(p, blocks, cur)
+            } else {
+                self.neighbours(p, m, blocks, mut cache, cur)
+            }
+            let cur_walked = self.scratch.node_walked[cur]
+            let cur_g = self.scratch.node_g[cur]
+            for k in 0..self.around_len {
+                let n = self.around[k]
+                let nx = self.scratch.node_x[n]
+                let ny = self.scratch.node_y[n]
+                let nz = self.scratch.node_z[n]
+                let (blocked, malus) = costs.cost(nx, ny, nz, self.scratch.node_malus[n])
+                if blocked { continue }
+                let d = if across_only { distance_xz(cx, cz, nx, nz) } else { distance(cx, cy, cz, nx, ny, nz) }
+                let walked = cur_walked + d
+                self.scratch.node_walked[n] = walked
+                let tentative = cur_g + d + malus
                 let heap_at = self.scratch.node_heap_at[n]
                 if walked < max_length and (heap_at < 0 or tentative < self.scratch.node_g[n]) {
                     self.scratch.node_from[n] = i32.wrap(cur)

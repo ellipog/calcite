@@ -383,6 +383,14 @@ Reivindique `minecraft:water` ou `minecraft:lava`, incluindo a água em blocos a
 
 Delegar ao vanilla retorna um marcador sem alterar o mundo. O servidor aplica a resposta final uma vez e usa o vanilla se a resposta falhar ou for inválida. Pós-processamento de chunks, colunas de bolhas, ticks aleatórios de lava e correntes de entidades não chamam este provedor.
 
+## Busca de caminhos {#pathfinding}
+
+Uma substituição de `find_path` que não delega dispensa a busca. A delegação ao vanilla, por `provider_call_vanilla` ou por `provider_call_next` após a última reivindicação, e a recuperação de uma falha ou resposta inválida usam a mesma busca vanilla sem custos personalizados, no máximo uma vez. `node_cost` só atua em buscas que `find_path` não intercepta.
+
+Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. Buscas com vários objetivos mantêm o comportamento vanilla.
+
+`find_path` retorna pontos `BlockPos` em ordem ou uma resposta vazia se não houver caminho. `node_cost` substitui a penalidade vanilla de um candidato. Um valor negativo bloqueia o nó. Para delegar, chame `provider_call_next` ou `provider_call_vanilla` com a entrada original.
+
 ## Provedores {#providers}
 
 Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
@@ -407,7 +415,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
 
 Reivindique `spawning` para uma categoria com namespace, como `minecraft:monster`, em `natural`, ou para `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` em `special`. Somente categorias elegíveis e tentativas especiais no momento previsto são chamadas. Os limites são somente leitura. Ambas retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para o comportamento original. Delegar retorna o marcador sem gerar entidades na chamada. Blocos geradores, geradores de desafio, carrinhos, invasões e a geração inicial de criaturas de chunks ficam de fora.
 

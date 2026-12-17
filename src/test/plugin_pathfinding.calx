@@ -1,0 +1,135 @@
+module test.plugin_pathfinding
+
+import plugin.abi_v1.{PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.pathfinding.{node_price, path_answer_valid, path_input}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.bytes.{put_f32_le}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build, mob_server}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.support.plugin_pathfinding_fixture.{PATHFINDING_FIXTURE}
+
+fn fixtures(dir: String, calx: String, mode: str) {
+    let wasm = mode == "wasm"
+    let dest = join(dir.copy(), String(mode))
+    build(dir, calx, mode, "paths_test", String(PATHFINDING_FIXTURE), dest.copy(), wasm: wasm)
+    let ext = if wasm { "wasm" } else { native_ext() }
+    copy(join(dest.copy(), "paths_test.{ext}"), join(dest.copy(), "paths_wrap.{ext}"))!
+    write_text(join(dest, "paths_wrap.toml"), "id = \"paths_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+}
+
+fn host(v: Vanilla, dir: String, mode: str, name: String, replaying: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    var s = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
+        universe: join(dir, "universe-{name}"), trusted: ["paths_test", "paths_wrap"], replays: replaying,
+    }
+    s.budgets.tick_ms = 5000
+    if mode == "wasm" { s.wasm = some(WasmConfig { library: variable("CALCITE_TEST_WASMTIME"), allow_download: true }) }
+    var h = PluginHost.start(s, [])
+    assert(h.plugins.len() == 2, "{h.take_notices()}")
+    for p in h.plugins { assert(p.enabled and p.runtime == mode, "expected an enabled {mode} plugin") }
+    h.bind_registries(v.registries.copy())
+    let chains = h.pathfinding_chains()
+    assert(chains.len() == 2, "expected both mob types")
+    for (target, find, price) in chains {
+        assert(price.len() == 2 and find.len() == (if target == "minecraft:zombie" { 2 } else { 0 }), "unexpected pathfinding layers for {target}")
+    }
+    return h
+}
+
+fn scene(v: Vanilla, dir: String, mode: str) -> List<u8> {
+    let net = Net.new()!
+    var server = mob_server(v, Link.record(net), join(dir.copy(), "world-{mode}"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(v, dir, mode, String(mode), false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for cmd in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal", "forceload add 0 0"] {
+        rig.console(String(cmd))
+    }
+    _ = rig.join(String("Walker"), some(160))
+    rig.console(String("gamemode survival Walker"))
+    rig.console(String("tp Walker 9.5 -60 4.5"))
+    rig.accept_pending(0)
+    rig.tick_n(40)
+    rig.console(String("summon zombie 1.5 -60 4.5"))
+    rig.console(String("summon husk 1.5 -60 3.5"))
+    rig.tick_n(50)
+    var find = false
+    var wrapped = false
+    var priced = false
+    var calls = String()
+    if let driver = mut rig.server.driver.value {
+        for plugin in driver.host.plugins {
+            calls.push_str("{plugin.manifest.id}: {plugin.guard.calls} calls, {plugin.guard.faults} faults; ")
+        }
+        for notice in driver.host.take_notices() {
+            if let Notice.Log(id, _, line) = notice {
+                if line == "paths op 0" and id == "paths_wrap" { wrapped = true }
+                if line == "paths op 0" and id == "paths_test" { find = true }
+                if line == "paths blocked a node" { priced = true }
+            }
+        }
+    }
+    assert(find and wrapped and priced, "missing pathfinding calls: find={find} wrapped={wrapped} priced={priced}, mobs={rig.server.mob_rows_for_test(0)}, {calls}")
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    return log
+}
+
+fn exercise(dir: String) {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let log = scene(v, dir.copy(), "native")
+    for count in [1usize, 4usize] {
+        set_workers(count)
+        var replay = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-replay-{count}"))
+        replay.install_plugins(host(v, dir.copy(), "native", "replay-{count}", true))
+        let result = replay.replay_all()
+        assert(result.same(), "pathfinding replay at {count} workers differs: {result.to_string()}")
+    }
+    set_workers(1)
+    if is_dir(join(dir.copy(), String("wasm"))) {
+        _ = scene(v, dir, "wasm")
+        println("ok pathfinding on native and Wasmtime, replay at 1 and 4 workers")
+    } else {
+        assert(variable("CI") == none, "pathfinding Wasmtime fixtures are required on CI")
+    }
+    set_workers(original)
+}
+
+pub fn main() {
+    let input = path_input(PROVIDER_PATHFINDING_OP_FIND_PATH, 7, -3, 64, 8)
+    assert(input.len() == 24 and path_answer_valid(PROVIDER_PATHFINDING_OP_FIND_PATH, input[12..]))
+    assert(path_answer_valid(PROVIDER_PATHFINDING_OP_FIND_PATH, []))
+    assert(not path_answer_valid(PROVIDER_PATHFINDING_OP_FIND_PATH, [0]))
+    var cost = List<u8>()
+    put_f32_le(mut cost, -1.0)
+    assert(node_price(cost) == some(-1.0f32))
+    assert(not path_answer_valid(PROVIDER_PATHFINDING_OP_NODE_COST, [0, 0, 128, 127]))
+    if let dir = variable("CALCITE_PATHFINDING_FIXTURES") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? which("calx") else panic("pathfinding fixtures need calx")
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    fixtures(dir.copy(), calx.copy(), "native")
+    if which("wasm-ld") != none { fixtures(dir.copy(), calx, "wasm") }
+    let child = Command.new(current_exe()).arg("plugin_pathfinding").env("CALCITE_PATHFINDING_FIXTURES", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print("{child.text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
