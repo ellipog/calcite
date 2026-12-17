@@ -43,7 +43,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{PermissionSubject, StorageClaim, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, services_at}
 import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -53,7 +53,7 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
+import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -2438,6 +2438,8 @@ pub struct PluginHost {
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
+    pub auth_revision: u64 = 0
+    auth_answers: Map<u64, AuthCompletion> = Map<u64, AuthCompletion>()
     /// The client whose packet the events and net calls under way are for, which run on
     /// `Budget.Client` and `Budget.Packet` (CAL-2019): a player's handle in configuration and
     /// play, else the key of the address a connection comes from; 0 for the server's own. The
@@ -4015,6 +4017,12 @@ impl PluginHost {
         }
         self.end_service_call(token, mut out)
         if out.fault == none and out.status != none and out.code() >= 0 {
+            if let answer = out.effects.auth_completion {
+                self.remove_auth_token(answer.token)
+                self.auth_answers.insert(answer.token, answer.copy())
+            }
+        }
+        if out.fault == none and out.status != none and out.code() >= 0 {
             if not out.effects.world_unloads.is_empty() {
                 var statuses = if let active = self.bindings.world_unloads { active.value.copy() } else { Map<u64, i32>() }
                 for (handle, acknowledge) in out.effects.world_unloads {
@@ -4068,6 +4076,66 @@ impl PluginHost {
         if not self.plugins[i].enabled { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    pub fn defer_auth(mut self, token: u64) {
+        var pending = if let waiting = self.bindings.auth_pending { waiting.value.copy() } else { Set<u64>() }
+        pending.insert(token)
+        self.bindings.auth_pending = some(Shared(pending))
+    }
+
+    pub fn auth_replay_mark(self) -> (usize, usize, (u32, List<u64>)) {
+        let clocks = if let t = self.clocks { t.value.recorded() } else { 0 }
+        let routes = if let t = self.routes { t.value.kept.len() } else { 0 }
+        let ops = if let s = self.services { s.value.io.auth_mark() } else { (0u32, List<u64>()) }
+        return (clocks, routes, ops)
+    }
+
+    pub fn auth_replay_effects(self, before: (usize, usize, (u32, List<u64>))) -> List<u8> {
+        let (clocks, routes, ops) = before
+        var w = Writer.new()
+        w.count(if let t = self.clocks { t.value.recorded() - clocks } else { 0 })
+        w.count(if let t = self.routes { t.value.kept.len() - routes } else { 0 })
+        if let s = self.services { s.value.io.write_auth_ops(mut w, ops) }
+        return w.into_bytes()
+    }
+
+    pub fn replay_auth_effects(mut self, effects: own List<u8>) -> bool {
+        var r = Reader.new(effects)
+        let ok(clock_count) = r.varint() else return false
+        let ok(route_count) = r.varint() else return false
+        let clocks = usize.wrap(clock_count)
+        let routes = usize.wrap(route_count)
+        if clock_count < 0 or route_count < 0 or clocks > self.clocks_unmatched().1 or routes > self.routes_unmatched().1 { return false }
+        if let t = mut self.clocks {
+            if not t.value.skip(clocks) { return false }
+        }
+        if let t = mut self.routes {
+            for _ in 0..routes { _ = t.value.forced.pop_first() }
+        }
+        if let s = mut self.services {
+            if let err(_) = s.value.io.read_auth_ops(mut r) { return false }
+        }
+        return r.left() == 0
+    }
+
+    fn remove_auth_token(mut self, token: u64) {
+        if let waiting = self.bindings.auth_pending.copy() {
+            if waiting.value.contains(token) {
+                var pending = waiting.value.copy()
+                pending.remove(token)
+                self.bindings.auth_pending = if pending.is_empty() { none } else { some(Shared(pending)) }
+            }
+        }
+    }
+
+    pub fn take_auth_answer(mut self, token: u64) -> AuthCompletion? {
+        return self.auth_answers.remove(token)
+    }
+
+    pub fn drop_auth(mut self, token: u64) {
+        self.remove_auth_token(token)
+        _ = self.take_auth_answer(token)
     }
 
     // Disable only after callbacks have released the slot.
@@ -4189,8 +4257,8 @@ impl PluginHost {
 
     /// Dispatch a built-in event and return what its handlers made of it. Each handler gets the
     /// fields as the ones before it left them; a fault drops what that handler set.
-    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>) -> EventOutcome {
-        return self.dispatch(event, scope, input, none, true, none)
+    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>, entity: EventEntity? = none) -> EventOutcome {
+        return self.dispatch(event, scope, input, none, true, none, entity: entity)
     }
 
     pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>) -> EventOutcome {
@@ -4224,7 +4292,7 @@ impl PluginHost {
         return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none) -> EventOutcome {
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -4259,7 +4327,7 @@ impl PluginHost {
                     }
                     snapshot = some((h, slots.copy()))
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
@@ -6561,6 +6629,7 @@ impl PluginHost {
         }
 
         // The new version took over.
+        if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai

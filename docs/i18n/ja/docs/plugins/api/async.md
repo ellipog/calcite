@@ -11,11 +11,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## async_http
 
-ティック処理の外で HTTP または HTTPS リクエストを開始します。
+ティック外で HTTP または HTTPS リクエストを開始します。net スコープでは、オフライン認証プロバイダーのログインコールバックからのみ開始できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global | `net_http` | `async_io` | プロトコルバージョンに非依存 |
+| 115 | 1.0 | region, global, net | `net_http` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -51,11 +51,11 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 ## async_sql
 
-ティック処理の外で、プラグイン専用の SQLite データベースに対して文を実行します。
+ティック外でプラグイン自身の SQLite データベースに文を実行します。net スコープでは、オフライン認証プロバイダーのログインコールバックからのみ開始できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global | `sqlite` | `async_io` | プロトコルバージョンに非依存 |
+| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 171u
+#define CALCITE_V1_FN_COUNT 172u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1192,6 +1192,7 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
     int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
     int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
+    int32_t (*permission_register_namespace)(void* host, uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1577,11 +1578,15 @@ CALCITE_V1_IMPORT("virtual_show") int32_t calcite_v1_virtual_show(uint64_t ctx, 
 CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 /* Destroys a packet-only object, removing it from every player who sees it. (ID 114) */
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
-/* Starts an HTTP or HTTPS request off the tick. (ID 115) */
+/* Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
+ * login callback may start one. (ID 115)
+ */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
-/* Runs a statement on the plugin's own SQLite database, off the tick. (ID 117) */
+/* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
+ * offline auth provider's login callback may start one. (ID 117)
+ */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
 /* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
 CALCITE_V1_IMPORT("async_socket") int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -1638,8 +1643,9 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
  * differently. (ID 133)
  */
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
-/* Decides a login during its auth provider call. The decision applies only if the callback
- * succeeds; returning without a decision refuses the login. (ID 134)
+/* Decides an offline login. In the provider call, use the connection handle. In a later global
+ * callback, use the login token from the provider call. A decision only applies if the callback
+ * succeeds. (ID 134)
  */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
 /* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer
@@ -1862,6 +1868,12 @@ CALCITE_V1_IMPORT("storage_claim") int32_t calcite_v1_storage_claim(uint64_t ctx
  * cannot be looked up by name. (ID 170)
  */
 CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+/* Sets a default for valid descendant permission nodes, including ones first used after load.
+ * Explicit nodes take precedence, then the most specific registered namespace. A permission
+ * provider's grant or denial still wins. The namespace is removed when the plugin unloads. (ID
+ * 171)
+ */
+CALCITE_V1_IMPORT("permission_register_namespace") int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

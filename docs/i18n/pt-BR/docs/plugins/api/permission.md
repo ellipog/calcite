@@ -46,3 +46,22 @@ int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t
 | `node` | `str` | O nó de permissão. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## permission_register_namespace
+
+Define o padrão dos nós de permissão descendentes válidos, inclusive os usados pela primeira vez após o carregamento. Nós explícitos têm precedência, seguidos pelo espaço de nomes mais específico. A decisão do provedor de conceder ou negar o acesso continua prevalecendo. O espaço de nomes é removido quando o plugin é descarregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, somente durante o carregamento | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `prefix` | `str` | O ID do próprio plugin ou um nó abaixo dele separado por pontos, como `homes.warps` para `homes.warps.spawn`. Não se aplica ao próprio prefixo e não aceita ponto final nem caractere curinga. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem tem as permissões dos nós descendentes por padrão. |
+
+Retorna 0 se a operação for bem-sucedida.
