@@ -27,7 +27,7 @@ import registry.load.{load_registries}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import rig.nbt.{load_language}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Whole}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done as ChunkDone, Whole}
 import server.i18n.{Locale}
 import server.configuration.{Configuration}
 import server.link.{Link}
@@ -39,7 +39,7 @@ import server.regions.{Owners}
 import server.log.{Entry}
 import server.play.{Dimension, World}
 import server.properties.{ServerProperties}
-import server.saving.{Save, Saving}
+import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, Save, Saving}
 import std.bytes.{hex, u64_le}
 import std.env.{variable}
 import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, rename, temp_dir, walk, write as write_bytes, write_text}
@@ -58,6 +58,7 @@ import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
+import test.support.rescue_handles.{check_rescue_handles_closed}
 import test.login.{auth_provider}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
@@ -1335,6 +1336,14 @@ fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bo
     check(read("{provider}/testmod/record")! == expected and read("{world}/{player_key}")! == player_bytes, "restored provider did not recover the pending batch")
 }
 
+fn await_saver_exit(saving: own Saving, exited: mut Receiver<bool>) {
+    {
+        var finishing = saving
+        finishing.wait()
+    }
+    check(unsafe { exited.wait_for(5000000000) } == some(true), "wire section saver did not exit")
+}
+
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: bool) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
     var host = PluginHost.before_packs(config.copy())
@@ -1426,11 +1435,13 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: 
     let context = ChunkContext { format: format, table: table, min_section: -4, sections: 24, sky_light: true, forbid_whole_nbt_save: true }
     let net = Net.new()!
     let region = "dimensions/minecraft/overworld/region"
-    var saving = Saving.start(PlayerFiles { folder: "{section_folder}/players/data" }, section_folder.copy(), net.waker()!)
+    var saver_exit = Receiver<bool>()
+    var saving = Saving.start_with_idle_trim(PlayerFiles { folder: "{section_folder}/players/data" }, section_folder.copy(), net.waker()!, true, SAVER_IDLE_NANOS, none, SAVER_FLUSH_TRIM_INTERVAL_NANOS, some(saver_exit.sender()))
     saving.open_journal(JournalSetup { folder: section_rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0113"), started_ms: 1, prefix: String("journal") })
     saving.provider(id.dimension.copy(), saver_checkpoint)
     saving.context(String(region), context.copy())
     var jobs = ChunkJobs.with_store(section_store, context.copy(), none, net.waker()!, 1)
+    jobs.close_permanently_on_stop()
     saving.gate(jobs.gate())
     var terrain = Chunk.new(context.table, -64, 24, context.format.plains)
     let rest = PackedRest.of(ChunkRest.empty(24))
@@ -1485,7 +1496,23 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: 
     check(section_chain.len() == 4 and section_chain[2].sections!.sections.is_empty() and section_chain[3].sections!.snapshot, "wire journal did not keep metadata-only edit and fenced snapshot retry")
     let final_sections = read("{root}/section")!
     jobs.close()
+    for _ in 0..5000 {
+        for event in jobs.take_done() {
+            if let ChunkDone.Closed(close_lines, flushed) = event {
+                check(flushed, "wire section chunk store did not close: {close_lines}")
+            }
+        }
+        if jobs.closing() == 0 { break }
+        unsafe { sleep(1000000) }
+    }
+    check(jobs.closing() == 0, "wire section chunk store did not finish closing")
     check(section_stores.drain_rest().is_empty(), "wire section provider close")
+    for kind in [RecordKind.Entities, RecordKind.Poi] {
+        var remaining = section_stores.take(kind)!
+        check(remaining.close() == none, "wire section provider didn't release {kind}")
+    }
+    await_saver_exit(saving, mut saver_exit)
+    check_rescue_handles_closed(section_rescue)
     write_bytes("{root}/section", before_delta)!
     var section_recovery = PinnedRecovery.new(section_factory, section_folder, section_pin.world.copy())
     match recover_through(section_rescue, section_folder, "world", section_pin.world.to_string(), "2026-12-16_05-00-01", none, Locale.En, mut section_recovery, mut lines) {
