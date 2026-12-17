@@ -13,7 +13,7 @@ import { Disclosure } from '@/components/ui/feedback';
 import {
 	DEFAULT_RELEASE_LINE,
 	mb,
-	offersTarget,
+	targetAvailability,
 	releaseArchives,
 	releaseDownloadBase,
 	TARGET_LIST,
@@ -60,7 +60,7 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 	const n = build.nightly;
 	const target = TARGETS[targetId];
 	const asset = n?.assets.find((a) => a.name === target.file) ?? null;
-	const offered = offersTarget(target, releaseArchives(build));
+	const availability = targetAvailability(target, releaseArchives(build));
 	const changes = n?.changes ?? [];
 	const perf = changes.filter((c) => c.category === 'performance');
 	const feat = changes.filter((c) => c.category === 'feature');
@@ -92,14 +92,14 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 						calx {n.calx.slice(0, 7)}
 					</a>
 				)}
-				{offered ? (
+				{availability === 'available' ? (
 					<a href={releaseDownloadBase(build.tag) + target.file} className="link">
 						{target.file}
 						{asset ? ` (${mb(asset.size)})` : ''}
 					</a>
 				) : (
 					<span className="text-soft">
-						{target.file} {target.cpu === 'legacy' ? d.legacyUnavailableTag : d.nextNightlyTag}
+						{target.file} {availability === 'unknown' ? d.availabilityUnknown : target.cpu === 'legacy' ? d.legacyUnavailableTag : d.nextNightlyTag}
 					</span>
 				)}
 				<a href={build.htmlUrl} className="link text-soft">
@@ -184,14 +184,14 @@ export function DownloadSections({
 	const latestBuild = activeLine?.builds[0] ?? null;
 	const n = latestBuild?.nightly ?? null;
 
-	const archives = useMemo(() => releaseArchives(latestBuild), [latestBuild]);
+	const archives = useMemo(() => lines.length === 0 ? new Set<string>() : releaseArchives(latestBuild), [latestBuild, lines.length]);
 	const { sizes, available } = useMemo(() => {
 		const nextSizes: Partial<Record<TargetId, number>> = {};
 		const nextAvailable: TargetId[] = [];
 		for (const target of TARGET_LIST) {
 			const a = n?.assets.find((x) => x.name === target.file);
 			if (a) nextSizes[target.id] = a.size;
-			if (offersTarget(target, archives)) nextAvailable.push(target.id);
+			if (targetAvailability(target, archives) === 'available') nextAvailable.push(target.id);
 		}
 		return { sizes: nextSizes, available: nextAvailable };
 	}, [n, archives]);
@@ -206,6 +206,7 @@ export function DownloadSections({
 					setupTitle={setupTitle}
 					nightly={n}
 					archives={archives}
+					releaseKnown={latestBuild !== null}
 					release={release}
 					releaseLines={releaseLines}
 					onReleaseChange={setReleaseTag}
@@ -215,7 +216,7 @@ export function DownloadSections({
 
 			<section id="setup" className="my-12 scroll-mt-24 lg:my-16">
 				<h2 className="mb-6 font-display text-[clamp(32px,4vw,60px)] leading-none font-extrabold tracking-title">{setupTitle}</h2>
-				<Setup defaults={defaults} sizes={sizes} available={available} release={release} target={selectedTarget} />
+				<Setup defaults={defaults} sizes={sizes} available={available} availabilityUnknown={archives === null} release={release} target={selectedTarget} />
 			</section>
 
 			{builds.length > 0 && (

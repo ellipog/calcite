@@ -24,6 +24,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ path: s
 	if (!type) return new Response('No such archive', { status: 404 });
 	const isAlias = rawTag === 'latest' || rawTag === 'nightly';
 	let tag = await resolveReleaseTag(rawTag);
+	if (tag === undefined) return new Response('Release availability could not be verified', { status: 502 });
 	if (!tag) return new Response('No such release', { status: 404 });
 	const fetchArchive = (t: string) => fetch(releaseDownloadBase(t) + file, { cache: 'no-store', signal: AbortSignal.timeout(60_000) });
 	let r: Response;
