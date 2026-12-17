@@ -17,7 +17,7 @@ import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
@@ -494,6 +494,10 @@ pub enum PlayerChange {
     Heal(u64, f32)
     // Experience points, as `/xp add <player> <points> points` gives them.
     Experience(u64, i32)
+    Food(u64, FoodStatus)
+    Title(u64, List<u8>, List<u8>, i32, i32, i32)
+    ClearTitle(u64, bool)
+    OpenBook(u64, Tag)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -841,6 +845,7 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
 
 pub struct OnlinePlayer {
     pub abilities: Abilities = Abilities()
+    pub food: FoodStatus = FoodStatus { food: 20, saturation: 5.0f32 }
     pub snapshot: EntitySnapshot = EntitySnapshot {}
     pub region: u32 = 0
     pub info: PlayerInfo
@@ -1083,12 +1088,17 @@ impl Bindings {
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Mode(id, _) => id,
             PlayerChange.Abilities(id, _) => id,
+            PlayerChange.Food(id, _) => id,
             _ => return,
         }
         let directory = self.online.copy() else return
         var players = directory.value.copy()
         for p in mut players {
             if p.info.player != raw { continue }
+            if let PlayerChange.Food(_, status) = change {
+                p.food = status
+                break
+            }
             if let PlayerChange.Abilities(_, a) = change {
                 p.abilities = a
                 break
@@ -3103,6 +3113,54 @@ impl HostV1 for CoreHost {
     fn player_give_experience(mut self, ctx: CtxToken, player: AbiHandle, points: i32) -> i32 {
         if let err(e) = self.local_player(player, true) { return e }
         return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
+    }
+
+    fn player_send_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>, subtitle: List<u8>, fade_in: i32, stay: i32, fade_out: i32) -> i32 {
+        if fade_in < 0 or stay < 0 or fade_out < 0 { return STATUS_BAD_ARGUMENT }
+        if i64(fade_in) + i64(stay) + i64(fade_out) > 2147483647 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let codecs = self.message_codecs()
+        let (main, main_cost) = if title.is_empty() { (List<u8>(), 0usize) } else {
+            match checked_wire(title, codecs) { ok(checked) => checked, err(status) => return status }
+        }
+        let (sub, sub_cost) = if subtitle.is_empty() { (List<u8>(), 0usize) } else {
+            match checked_wire(subtitle, codecs) { ok(checked) => checked, err(status) => return status }
+        }
+        return self.queue_player(PlayerChange.Title(player.raw, main, sub, fade_in, stay, fade_out), main_cost + sub_cost, some(player))
+    }
+
+    fn player_clear_title(mut self, ctx: CtxToken, player: AbiHandle, reset: bool) -> i32 {
+        if let err(e) = self.local_player(player) { return e }
+        return self.queue_player(PlayerChange.ClearTitle(player.raw, reset), 0, some(player))
+    }
+
+    fn player_food(mut self, ctx: CtxToken, player: AbiHandle, out: mut FoodStatus) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        out = p.food
+        return STATUS_OK
+    }
+
+    fn player_set_food(mut self, ctx: CtxToken, player: AbiHandle, food: i32, saturation: f32) -> i32 {
+        if food < 0 or food > 20 or not (saturation >= 0.0f32 and saturation <= f32.nearest(f64(food))) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.Food(player.raw, FoodStatus { food: food, saturation: saturation }), 0, some(player))
+    }
+
+    fn player_open_book(mut self, ctx: CtxToken, player: AbiHandle, book: List<u8>) -> i32 {
+        if book.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        let (status, stack) = read_stack(book, some(codecs.copy()))
+        if status != STATUS_OK { return status }
+        let given = stack else return STATUS_BAD_ARGUMENT
+        let Tag.Compound(fields) = given else return STATUS_BAD_ARGUMENT
+        if not fields.contains("id") or fields["id"] != Tag.Str(String("minecraft:written_book")) { return STATUS_BAD_ARGUMENT }
+        let content = codecs.value.component(given.copy(), String("minecraft:written_book_content")) else return STATUS_BAD_ARGUMENT
+        let Tag.Compound(_) = content else return STATUS_BAD_ARGUMENT
+        var bytes = List<u8>()
+        if let err(_) = given.write_any(mut bytes) { return STATUS_BAD_ARGUMENT }
+        if bytes.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.OpenBook(player.raw, given.copy()), book.len().max(bytes.len()), some(player))
     }
 
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
