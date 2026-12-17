@@ -300,6 +300,7 @@ Un jugador hizo clic en un contenedor abierto o en su inventario, incluidos los 
 | `slot` | `i32` | no | La ranura, o -999 si se hizo clic fuera de la ventana. |
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
+| `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
 
 ## container_open
 
