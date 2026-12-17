@@ -172,6 +172,7 @@ pub struct PendingEntityWrite {
     pub journaled: bool = false
     pub coalesced: bool = false
     pub need: u64 = 0
+    earliest_need: u64 = 0
     // The number of the last full save whose base the thread was told of before it was handed the
     // write, which the log marks its record with (CAL-1976).
     pub gen: u64 = 0
@@ -217,11 +218,12 @@ impl PendingEntityWrites {
         let key = chunk_key(pos.x, pos.z)
         if let idx = self.at.get(key) {
             let keep_at = self.list[idx].at_ns
-            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, gen: gen }
+            let earliest_need = self.list[idx].earliest_need.min(need)
+            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, earliest_need: earliest_need, gen: gen }
             return
         }
         self.at.insert(key, self.list.len())
-        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, gen: gen })
+        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, earliest_need: need, gen: gen })
         match self.since {
             none => self.since = some(now),
             some(prev) => if now < prev {
@@ -800,6 +802,15 @@ impl EntityIoState {
         return self.failed_writes.is_empty() and not self.sync_failed and not self.wal_failed
     }
 
+    // A replacement that is still gated cannot cover the earlier write it displaced (CAL-2223).
+    fn probe_covers_writes(self, seq: u64) -> bool {
+        if not self.gated { return true }
+        for w in self.writes.list {
+            if w.earliest_need <= seq and w.need > self.durable { return false }
+        }
+        return true
+    }
+
     fn seal_good(self) -> bool {
         return self.base_good() and (not self.gated or (self.gate_failed_from == 0 and self.writes.is_empty()))
     }
@@ -912,7 +923,7 @@ impl EntityIoState {
             Ask.FlushAt(seq, to) => {
                 var reply = to
                 let allowed = not self.gated or (seq <= self.durable and (self.gate_failed_from == 0 or seq < self.gate_failed_from))
-                reply.send(base_good and allowed)
+                reply.send(base_good and allowed and self.probe_covers_writes(seq))
             },
             Ask.Sync(to) => {
                 var reply = to
@@ -1260,7 +1271,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             while let (need, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
-                wreply.send(base_good and allowed)
+                wreply.send(base_good and allowed and s.probe_covers_writes(need))
             }
             var logged = List<Entry>()
             var drain_ok = true
@@ -1322,7 +1333,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 let wrote = s.write_all()
                 s.sync_instance()
                 var reply = to
-                reply.send(wrote and s.base_good())
+                reply.send(wrote and s.base_good() and s.probe_covers_writes(seq))
             } else {
                 s.waiting_flushes.push((seq, to))
             }
@@ -1505,7 +1516,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     while let (need, wto) = s.waiting_flushes.pop() {
                         if need <= s.durable {
                             var wreply = wto
-                            wreply.send(good)
+                            wreply.send(good and s.probe_covers_writes(need))
                         } else {
                             still.push((need, wto))
                         }
@@ -2086,7 +2097,8 @@ impl EntityJobs {
         return some(reply)
     }
 
-    /// Asks the thread to wait until `durable >= seq`, write ready entries, and reply with status.
+    /// Asks the thread to wait until `durable >= seq` and write ready entries. Reports failure if
+    /// a write covered by this sequence was replaced by one that is still held.
     pub fn flush_probe_at(mut self, seq: u64) -> Receiver<bool>? {
         self.flush_write_group()
         if self.storage != none {
