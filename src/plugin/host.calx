@@ -445,6 +445,12 @@ pub interface MobBlocks {
     fn top(self, kind: i32, x: i32, z: i32) -> i32?
 }
 
+pub struct EventEntity {
+    pub snapshot: EntitySnapshot
+    pub region: u32
+    pub world: u64
+}
+
 pub struct EventCall {
     pub cancelled: bool
     pub writable: bool
@@ -459,6 +465,7 @@ pub struct EventCall {
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
     pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
+    pub entity: EventEntity? = none
 }
 
 // The top bit of an inventory handle's payload is reserved for event snapshots.
@@ -597,7 +604,13 @@ pub enum AuthDecision {
     Refuse(Component)
 }
 
-fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
+pub struct AuthCompletion {
+    pub token: u64
+    pub accept: bool
+    pub bytes: List<u8>
+}
+
+pub fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
     if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
     let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
     if not accept {
@@ -644,7 +657,8 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
-    pub auth: AuthDecision? = none
+    pub auth: AuthCompletion? = none
+    pub auth_completion: AuthCompletion? = none
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
@@ -979,6 +993,7 @@ pub struct Bindings {
     pub region_player: u64 = 0
     pub permissions: u32? = none
     pub auth_owner: u32? = none
+    pub auth_pending: Shared<Set<u64>>? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
     /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
@@ -1028,7 +1043,6 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
-    pub dying_entity: EntitySnapshot? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
     /// The item codecs, once the world has its registries.
@@ -2001,6 +2015,14 @@ impl CoreHost {
         return got
     }
 
+    fn async_allowed(self, ctx: CtxToken) -> bool {
+        if ctx.scope() != SCOPE_NET { return true }
+        let s = unsafe { state_at(self.state) }
+        let allowed = s.value.bindings!.net.auth and s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        unsafe { _ = s.into_ptr() }
+        return allowed
+    }
+
     // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
     fn plugin_event(self, event: u32) -> PluginEvent? {
         let (at, _) = self.services() else return none
@@ -2042,16 +2064,25 @@ impl CoreHost {
         return got
     }
 
-    fn dying_entity(self) -> EntitySnapshot? {
+    fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
-        var snapshot: EntitySnapshot? = none
+        var found: (i32, EntitySnapshot)? = none
         if let b = s.value.bindings {
             if let e = b.event {
-                if e.event == EVENT_ENTITY_DEATH { snapshot = b.dying_entity }
+                if let target = e.entity {
+                    let status = if entity.raw != target.snapshot.entity {
+                        STATUS_STALE_HANDLE
+                    } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
+                        b.region != target.region or b.region_world == 0 or b.region_world != target.world or
+                        (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
+                        STATUS_OUT_OF_REGION
+                    } else { STATUS_OK }
+                    found = some((status, target.snapshot))
+                }
             }
         }
         unsafe { _ = s.into_ptr() }
-        return snapshot
+        return found
     }
 
     // Whether this is a `mob_ai` call, and whether it's `sense`, which changes nothing.
@@ -3023,20 +3054,29 @@ impl HostV1 for CoreHost {
     }
 
     fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
-        _ = ctx
         let s = unsafe { state_at(self.state) }
         let auth_net = s.value.bindings!.net
         let owner = s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        let pending = if let tokens = s.value.bindings!.auth_pending { tokens.value.contains(connection.raw) } else { false }
+        let served = s.value.bindings!.serving
         unsafe { _ = s.into_ptr() }
-        if not auth_net.auth or not owner { return STATUS_WRONG_PHASE }
-        let checked = auth_net.check(connection)
-        if checked != STATUS_OK { return checked }
-        let ok(decision) = auth_decision(accept, profile) else return STATUS_BAD_ARGUMENT
+        if not owner or served or ctx.in_load() { return STATUS_WRONG_PHASE }
+        let now = ctx.scope() == SCOPE_NET
+        if now {
+            if not auth_net.auth { return STATUS_WRONG_PHASE }
+            let checked = auth_net.check(connection)
+            if checked != STATUS_OK { return checked }
+        } else if not pending {
+            return STATUS_STALE_HANDLE
+        }
+        if let err(code) = auth_decision(accept, profile) { return code }
         var state = unsafe { state_at(self.state) }
         if not state.value.reserve(profile.len()) { return exhausted(state) }
         var e = state.value.changes()
-        if e.value.auth != none { return leave(state, e, STATUS_CONFLICT) }
-        e.value.auth = some(decision)
+        if e.value.auth != none or e.value.auth_completion != none { return leave(state, e, STATUS_CONFLICT) }
+        let answer = AuthCompletion { token: connection.raw, accept: accept, bytes: profile.copy() }
+        if now { e.value.auth = some(answer) }
+        else { e.value.auth_completion = some(answer) }
         return leave(state, e, STATUS_OK)
     }
 
@@ -3111,7 +3151,10 @@ impl HostV1 for CoreHost {
         }
         if not fields.contains("id") { return STATUS_BAD_ARGUMENT }
         let name = match fields["id"] {
-            Tag.Str(id) => if id.contains(":") { id.copy() } else { "minecraft:{id}" },
+            Tag.Str(id) => {
+                let ok(parsed) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
+                parsed.to_string()
+            },
             _ => return STATUS_BAD_ARGUMENT,
         }
         let s = unsafe { state_at(self.state) }
@@ -3408,10 +3451,9 @@ impl HostV1 for CoreHost {
         // A `mob_ai` call reads its own mob as it is now and the others as the tick's `sense`
         // calls began (CAL-1568).
         if entity.is(HANDLE_ENTITY) and entity.generation() == MOB_HANDLE_GENERATION {
-            if let snapshot = self.dying_entity() {
-                if entity.raw != snapshot.entity { return STATUS_STALE_HANDLE }
-                out = snapshot
-                return STATUS_OK
+            if let (status, snapshot) = self.event_entity(entity) {
+                if status == STATUS_OK { out = snapshot }
+                return status
             }
             let (call, region, _) = self.mob_call() else return STATUS_UNSUPPORTED
             if call.acting and entity.raw == call.entity {
@@ -4437,6 +4479,14 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    fn permission_register_namespace(mut self, ctx: CtxToken, prefix: String, granted_to: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.permission_register_namespace(token, prefix, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
@@ -4795,7 +4845,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_http(token, request, callback, mut out)
@@ -4813,7 +4863,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_sql(token, sql, params, callback, mut out)
