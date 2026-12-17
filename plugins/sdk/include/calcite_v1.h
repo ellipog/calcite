@@ -937,6 +937,25 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1Knoc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
 
+/* A block's `redstone_power` input, after the 4-byte op ID. */
+typedef struct CalciteV1BlockPowerCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t face;
+    uint32_t direct;
+} CalciteV1BlockPowerCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockPowerCall) == 32, "CalciteV1BlockPowerCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, world) == 0, "CalciteV1BlockPowerCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, x) == 8, "CalciteV1BlockPowerCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, y) == 12, "CalciteV1BlockPowerCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, z) == 16, "CalciteV1BlockPowerCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, state) == 20, "CalciteV1BlockPowerCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, face) == 24, "CalciteV1BlockPowerCall.face is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, direct) == 28, "CalciteV1BlockPowerCall.direct is at 28");
+
 /* What the `block_rules` ops `neighbor_changed` and `random_tick` answer. */
 typedef struct CalciteV1BlockRuleAnswer {
     uint32_t action;
