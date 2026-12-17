@@ -33,6 +33,8 @@ docker stop -t 60 calcite
 | `26.3` | Sigue la compilación publicada más reciente de una rama de mantenimiento, para una versión anterior de Minecraft |
 | `26.3-2026-12-13` | Una versión concreta de una rama de mantenimiento |
 
+En equipos x86-64 sin compatibilidad con x86-64-v3 (incluido AVX2), usa `ghcr.io/ellipog/calcite:nightly-legacy` o una etiqueta fechada como `nightly-2026-12-16-legacy`. Las variantes `-legacy` son solo para AMD64 y se publican únicamente para versiones con un archivo Legacy (`x86-64-v2`).
+
 No hay etiqueta `latest`. En un servidor donde juega gente, usa una etiqueta con fecha. Fija el digest de la imagen, como en `ghcr.io/ellipog/calcite@sha256:<digest>`, si necesitas exactamente la misma imagen. Las nightlies solo han pasado las pruebas de Calcite, así que haz una copia de seguridad del mundo antes de pasar a una nueva.
 
 Para actualizar, detén y elimina el contenedor, y vuelve a crearlo con la nueva etiqueta y el mismo volumen:
@@ -155,6 +157,9 @@ Impórtalo en el área de administración del panel (Pterodactyl: Nests, Import 
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` instala la nightly más reciente de `main`. Una versión de Minecraft para la que Calcite tiene compilaciones, como `26.3`, instala la compilación más reciente de esa versión. Con una versión sin compilaciones, la instalación falla y lista las versiones que hay |
 | `CALCITE_BUILD` | `latest` | Una etiqueta de versión, como `nightly-2026-12-13` o `nightly-26.3`, instala esa versión, diga lo que diga `MINECRAFT_VERSION`. `latest` deja la elección a `MINECRAFT_VERSION` |
+| `CALCITE_CPU` | `auto` | En x86-64, `auto` comprueba si el procesador admite x86-64-v3 y elige Legacy si no lo admite. `standard` fuerza x86-64-v3 y `legacy` fuerza x86-64-v2. En ARM64 no tiene efecto |
+
+Reinstala el servidor después de cambiar `CALCITE_CPU`. Si la versión elegida no tiene un archivo Legacy, como algunas compilaciones antiguas de 26.3, elige una versión que lo incluya o usa `standard` solo en un equipo compatible con x86-64-v3.
 
 En cada arranque, el egg pone en `server.properties` `server-ip` a `0.0.0.0`, y `server-port` y `query.port` al puerto asignado al servidor.
 
