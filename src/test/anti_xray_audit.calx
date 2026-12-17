@@ -1,0 +1,1432 @@
+/// Checks from the anti-xray audit (D2490), each a way a client learns where a hidden block is or
+/// an honest player sees a wrong block, or that a fix for one hides too much, in the server's
+/// level with block facts made from the built-in registries. Each case is run without ray tracing
+/// and with it, `anti-xray-line-of-sight`, and reported for each; the run fails if any fails. Hidden
+/// blocks are sent as the dimension's stone for their height: deepslate down here. Fault A is a
+/// hidden block's own change sent to everyone as it is; fault B, light giving a hidden block away,
+/// is fixed by hiding no state that gives off light. The players a block is shown to are a
+/// server's, so that a change still reaches them is `anti_xray_audit_net`'s.
+///
+/// - `buried_chest`: a chest walled in sand, as buried treasure is, is sent as the ground for its
+///   height, without its block entity, and as it is once a block that covers it is broken: to
+///   everyone without ray tracing, to the watches alone with it, the place staying dark.
+/// - `ender_chest_light` (fails till B): a walled-in ender chest is sent as it is, or as deepslate
+///   without its light in its block.
+/// - `traced_chest_light` (fails with ray tracing till B): a chest and a torch in a closed room no
+///   daylight reaches are sent as they are without ray tracing; with it the chest as air, the
+///   torch as it is or as air, and neither air block is where the room's block light is brightest.
+/// - `covered_lit` (fails till A or B): a walled-in redstone ore that lights up is sent to
+///   everyone as its chunk's packet sends it.
+/// - `covered_oxidizes` (fails till A): a walled-in copper block that weathers is sent to everyone
+///   as its chunk's packet sends it.
+/// - `break_shows_covered`: breaking a block two above a walled-in diamond doesn't show the
+///   diamond, still walled in by the block between.
+/// - `thin_lava`: a diamond beside a thin flow of lava, which doesn't cover, is sent as it is
+///   without ray tracing; with it, the place being dark, it's sent as the ground, a player near
+///   is sent it, and the lava doesn't stop the rays.
+/// - `lava_recedes`: a diamond walled in by stone and by falling lava, which covers, is shown once
+///   the lava flows away: to everyone without ray tracing; with it, the place staying dark, to the
+///   watches alone and to a player near.
+/// - `dark_block_entity` (fails with ray tracing till A): a trial spawner in a closed room no
+///   daylight reaches whose state changes to another giving off no light is sent as it is with its
+///   block entity without ray tracing; with it, to everyone as its chunk's packet sends it.
+/// - `piston_uncovers`: a piston pushing away the block that covers a diamond, as it sets the
+///   place it leaves, shows the diamond as breaking that block does.
+/// - `lit_not_hidden` (fails till B): a walled-in lit furnace and lit candle, and a lit candle in
+///   a dark room, are sent as they are, and the walled-in candle isn't withheld once uncovered.
+/// - `unlit_still_hidden`: a walled-in furnace that isn't lit is sent as deepslate, and a candle
+///   that isn't lit in a dark room as air with ray tracing.
+/// - `entity_only_update` (expected to fail with ray tracing after A): a hidden trial spawner whose
+///   block entity's update is sent with no change of state, `sendBlockUpdated`, goes to everyone
+///   as its chunk's packet sends it, without the block entity.
+/// - `held_change`: a walled-in copper block that weathers in a chunk that's held but doesn't
+///   tick goes to the players who have it as its chunk's packet sends it.
+/// - `restate_then_uncover` (expected to fail with ray tracing after A): a walled-in copper block
+///   that weathers and is uncovered into a dark place in the same tick isn't withheld for the
+///   players near as it is and then sent to everyone as the ground in the same flush.
+/// - `restate_then_cover`: one that weathers and is covered in the same tick is sent to everyone
+///   as its chunk's packet sends it.
+/// - `scatter_uncover`: with fake ores, the blocks deep in the field are sent as picks, and as
+///   they are in the same tick as they're uncovered.
+/// - `open_already`: a hidden block already in the open on one side isn't sent again when the
+///   block on its other side is broken, but one that was a fake is.
+/// - `margin_tunnel`: with fake ores, in veins and every one, in the Overworld and the Nether, a
+///   tunnel mined a block a tick never opens a face the player had as a fake up to `MARGIN_TICKS`
+///   ticks before, and what the player has stays what the chunk's packet sends.
+/// - `margin_crater`: the same for a crater blown in one tick, a block a piston pushes out, and
+///   water that flows.
+module test.anti_xray_audit
+
+import protocol.play.{ClientboundLevelChunkWithLight, LightData}
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
+import std.palette.{BitStorage}
+import storage.chunk.{ChunkFormat}
+import world.anti_xray.{defaults}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_MOVE_BY_PISTON}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_world() -> FlatWorld {
+    return FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = flat_world()
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+// The block facts, from the built-in block and fluid registries (5 and 2).
+fn facts() -> Facts {
+    var blocks = Registry.new(full("block"), false)
+    for e in builtin_entries(5) {
+        blocks.add(full(e), none)
+    }
+    var fluids = Registry.new(full("fluid"), false)
+    for e in builtin_entries(2) {
+        fluids.add(full(e), none)
+    }
+    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("lava"), values: [2] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level hiding the Overworld's blocks, tracing rays where `ray`, its spawn's chunks full,
+// ticking and given the facts.
+fn flat_level(f: Facts, ray: bool) -> Level {
+    return flat_level_with(f, ray, [], false)
+}
+
+// A flat level as `flat_level` gives, hiding the blocks `extra` names too, as an operator's
+// `anti-xray-extra-blocks` does.
+fn flat_level_naming(f: Facts, ray: bool, extra: List<String>) -> Level {
+    return flat_level_with(f, ray, extra, false)
+}
+
+// A flat level as `flat_level_naming` gives, sending covered ground and hidden blocks as picks
+// where `scatter`, as `anti-xray-fake-ores` does.
+fn flat_level_with(f: Facts, ray: bool, extra: List<String>, scatter: bool) -> Level {
+    return flat_level_in(f, ray, extra, scatter, false, "minecraft:overworld")
+}
+
+// A flat level as `flat_level_with` gives, sending fake ores in veins where `veins`, as the
+// dimension `dimension` hides its blocks.
+fn flat_level_in(f: Facts, ray: bool, extra: List<String>, scatter: bool, veins: bool, dimension: str) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.set_dimension(0, String(dimension))
+    var config = defaults(String(dimension), extra)
+    config.ray = ray
+    config.scatter = scatter
+    config.veins = veins
+    level.set_anti_xray(some(config))
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), String("a spawn chunk wasn't asked for"))
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), String("the spawn isn't full"))
+    // A player there, so its chunks tick, as a fluid's tick needs.
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), "the block at {x}, {y}, {z} wasn't set")
+}
+
+// A box of `state` from `x0`, `y0`, `z0` to `x1`, `y1`, `z1`, each included.
+fn fill(level: mut Level, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u32) {
+    for y in y0..y1 + 1 {
+        for z in z0..z1 + 1 {
+            for x in x0..x1 + 1 {
+                set(mut level, x, y, z, state)
+            }
+        }
+    }
+}
+
+// What the chunk at 0, 0 is sent as: its blocks, by section from the bottom and index in it,
+// its light, and where its block entities are, in the chunk.
+struct Sent {
+    sections: List<List<u32>>
+    light: LightData
+    entities: List<(i32, i32, i32)>
+}
+
+impl Sent {
+    fn block(self, x: i32, y: i32, z: i32) -> u32 {
+        let up = y + 64
+        return self.sections[usize.wrap(up >> 4)][usize.wrap(((up & 15) << 8) | ((z & 15) << 4) | (x & 15))]
+    }
+
+    // The block light at x, y, z as the packet has it: 0 where its section's isn't sent.
+    fn block_light(self, x: i32, y: i32, z: i32) -> i32 {
+        // Light's sections start one below the world's.
+        let s = usize.wrap(((y + 64) >> 4) + 1)
+        let mask = self.light.block_mask.copy()
+        if s / 8 >= mask.len() or (i32(mask[s / 8]) >> i32.wrap(s % 8)) & 1 == 0 {
+            return 0
+        }
+        // Its layer is after those of the sections below it that are sent.
+        var at = 0usize
+        for b in 0usize..s {
+            if b / 8 < mask.len() and (i32(mask[b / 8]) >> i32.wrap(b % 8)) & 1 != 0 {
+                at += 1
+            }
+        }
+        let i = usize.wrap((((y + 64) & 15) << 8) | ((z & 15) << 4) | (x & 15))
+        let byte = i32(self.light.block[at].data[i / 2])
+        return (byte >> i32.wrap((i % 2) * 4)) & 15
+    }
+
+    // Whether the block light at x, y, z, as the packet has it, is above that of every block
+    // beside it, as it is only where a light is.
+    fn peak(self, x: i32, y: i32, z: i32) -> bool {
+        let here = self.block_light(x, y, z)
+        for (dx, dy, dz) in SIDES {
+            if self.block_light(x + dx, y + dy, z + dz) >= here {
+                return false
+            }
+        }
+        return here > 0
+    }
+}
+
+// The six blocks beside a block, as steps along x, y and z.
+const SIDES: [(i32, i32, i32); 6] = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)]
+
+fn bytes_of(p: ChunkPacket) -> List<u8> {
+    return match p {
+        ChunkPacket.Plain(b) => b.copy(),
+        ChunkPacket.Shared { packet, .. } => packet.copy(),
+        ChunkPacket.Compressed { .. } => panic("a packet was given compressed"),
+        _ => panic("a packet was given deferred"),
+    }
+}
+
+fn sent(level: mut Level, registry: u32) -> Sent {
+    return sent_of(mut level, ChunkPos { x: 0, z: 0 }, registry)
+}
+
+// What the chunk at `pos` is sent as, as `sent` reads the one at 0, 0.
+fn sent_of(level: mut Level, pos: ChunkPos, registry: u32) -> Sent {
+    level.pump()
+    var r = Reader.new(bytes_of(level.packet(pos, flat_world(), false)))
+    _ = r.varint()!
+    let p = ClientboundLevelChunkWithLight.read(mut r)!
+    var sections = List<List<u32>>()
+    var s = Reader.new(p.chunk.sections.copy())
+    while s.left() != 0 {
+        _ = s.i16()!
+        _ = s.i16()!
+        sections.push(read_container(mut s, 4096usize, 8, registry)!)
+        _ = read_container(mut s, BIOME_ENTRIES, BIOME_MAX_BITS, 1u32 << 20)!
+    }
+    var entities = List<(i32, i32, i32)>()
+    for be in p.chunk.block_entities {
+        entities.push((i32(be.packed_xz) >> 4, i32(be.y), i32(be.packed_xz) & 15))
+    }
+    return Sent { sections: sections, light: p.light.copy(), entities: entities }
+}
+
+// A paletted container of `size` entries, as a chunk packet sends it.
+fn read_container(r: mut Reader, size: usize, most_local: i32, registry: u32) -> List<u32> ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        return [v; size]
+    }
+    var palette = List<u32>()
+    let local = i32(bits) <= most_local
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(st) => st,
+        err(_) => fail DecodeError { message: "a container doesn't read" },
+    }
+    var values = storage.values()
+    if local {
+        for i in 0..values.len() {
+            values[i] = palette[usize(values[i])]
+        }
+    }
+    for v in values {
+        if v >= registry {
+            fail DecodeError { message: "a state {v} past the registry" }
+        }
+    }
+    return values
+}
+
+// What the level's changes to send give the block at x, y, z: its state, none where they don't
+// hold it, and whether its block entity's update goes with them.
+fn change_at(level: mut Level, x: i32, y: i32, z: i32) -> (u32?, bool) {
+    var found: u32? = none
+    var entity = false
+    for c in level.take_changes() {
+        for be in c.block_entities {
+            if be.pos.x == x and be.pos.y == y and be.pos.z == z {
+                entity = true
+            }
+        }
+        if c.chunk.x != x >> 4 or c.chunk.z != z >> 4 or c.section_y != y >> 4 {
+            continue
+        }
+        let want = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+        for i in 0..c.places.len() {
+            if c.places[i] == want {
+                found = some(c.states[i])
+            }
+        }
+    }
+    return (found, entity)
+}
+
+// The state the level's changes to send give the block at x, y, z, none where they don't hold it.
+fn changed_to(level: mut Level, x: i32, y: i32, z: i32) -> u32? {
+    return change_at(mut level, x, y, z).0
+}
+
+// The state the level's withheld blocks, for the watches alone, give the block at x, y, z, none
+// where they don't hold it.
+fn withheld_as(level: mut Level, x: i32, y: i32, z: i32) -> u32? {
+    var found: u32? = none
+    for (wx, wy, wz, st) in level.take_withheld() {
+        if wx == x and wy == y and wz == z {
+            found = some(st)
+        }
+    }
+    return found
+}
+
+// Whether a player near the section at 0, -4, 0 is sent the block at x, y, z as `state`.
+fn near_shows(level: mut Level, x: i32, y: i32, z: i32, state: u32) -> bool {
+    for (p, st) in level.reveal(0, -4, 0) {
+        if p.x == x and p.y == y and p.z == z and st == state {
+            return true
+        }
+    }
+    return false
+}
+
+fn mode(ray: bool) -> str {
+    return if ray { "with ray tracing" } else { "without ray tracing" }
+}
+
+// Buried treasure: a chest walled in sand. It's sent as the ground for its height, deepslate
+// below y 1, not as the sand around it: covered, no client sees it, and the lean build keeps one
+// rule for every hidden block. Its block entity isn't sent with it. Breaking the sand above it
+// leaves a closed place no daylight reaches: without ray tracing it's sent to everyone as it is;
+// with it, to the watches alone.
+fn buried_chest(ray: bool) -> String? {
+    let f = facts()
+    let sand = named(f, "sand")
+    let chest = named(f, "chest")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, sand)
+    set(mut level, 4, -58, 4, chest)
+    let p = sent(mut level, f.table.len())
+    if p.block(4, -58, 4) == chest {
+        return some(String("the walled-in chest was sent as it is"))
+    }
+    if p.block(4, -58, 4) != named(f, "deepslate") {
+        return some("the chest walled in sand was sent as {p.block(4, -58, 4)}, not as the ground for its height, deepslate ({named(f, "deepslate")})")
+    }
+    if p.entities.contains((4, -58, 4)) {
+        return some(String("the walled-in chest's block entity was sent with its chunk"))
+    }
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    set(mut level, 4, -57, 4, AIR_STATE)
+    let everyone = changed_to(mut level, 4, -58, 4)
+    let watches = withheld_as(mut level, 4, -58, 4)
+    if not ray {
+        if everyone != some(chest) {
+            return some(String("breaking the sand above the walled-in chest didn't send it as it is"))
+        }
+        return none
+    }
+    if everyone == some(chest) {
+        return some(String("breaking the sand above the walled-in chest, leaving the place dark, sent it to every player with its chunk as it is"))
+    }
+    if watches != some(chest) {
+        return some(String("breaking the sand above the walled-in chest, leaving the place dark, didn't give it the watches"))
+    }
+    return none
+}
+
+// An ender chest gives off light 7. Walled in by stone it may be sent as it is, as a block whose
+// own light tells where it is anyway; but where it's sent as deepslate, which has no block light
+// in its block, the chunk's block light has to have 0 there too.
+fn ender_chest_light(ray: bool) -> String? {
+    let f = facts()
+    let deep = named(f, "deepslate")
+    let ender = named(f, "ender_chest")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, ender)
+    let p = sent(mut level, f.table.len())
+    if p.block(4, -58, 4) == ender {
+        return none
+    }
+    if p.block(4, -58, 4) != deep {
+        return some("the walled-in ender chest was sent as {p.block(4, -58, 4)}, not as itself nor as deepslate ({deep})")
+    }
+    let lit = p.block_light(4, -58, 4)
+    if lit != 0 {
+        return some("the ender chest sent as deepslate has block light {lit} in its block, which deepslate has as 0")
+    }
+    return none
+}
+
+// A chest and a torch in a closed room no daylight reaches. Without ray tracing both are sent as
+// they are: nothing covers them. With it the chest, which gives off no light, is sent as air till
+// a player is near; the torch may be sent as it is, its light telling where it is anyway, but
+// where it's sent as air the light mustn't tell: the room's block light is brightest in a light's
+// own block, 14 against 13 around it, which an air block never is.
+fn traced_chest_light(ray: bool) -> String? {
+    let f = facts()
+    let chest = named(f, "chest")
+    let torch = named(f, "torch")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 9, -54, 9, named(f, "stone"))
+    fill(mut level, 2, -59, 2, 8, -55, 8, AIR_STATE)
+    set(mut level, 5, -59, 5, torch)
+    set(mut level, 3, -59, 5, chest)
+    let p = sent(mut level, f.table.len())
+    if not ray {
+        if p.block(3, -59, 5) != chest or p.block(5, -59, 5) != torch {
+            return some(String("the chest and torch in the open room weren't sent as they are"))
+        }
+        return none
+    }
+    if p.block(3, -59, 5) != AIR_STATE or p.entities.contains((3, -59, 5)) {
+        return some("the chest in the dark room was sent as {p.block(3, -59, 5)}, not as air without its block entity")
+    }
+    if p.peak(3, -59, 5) {
+        return some("the chest sent as air has block light {p.block_light(3, -59, 5)} in its block, above every block beside it")
+    }
+    if p.block(5, -59, 5) == torch {
+        return none
+    }
+    if p.block(5, -59, 5) != AIR_STATE {
+        return some("the torch in the dark room was sent as {p.block(5, -59, 5)}, not as itself nor as air")
+    }
+    if p.peak(5, -59, 5) {
+        return some("the torch sent as air has block light {p.block_light(5, -59, 5)} in its block, above every block beside it, as only a light's block is")
+    }
+    return none
+}
+
+// The state a chunk's packet made now sends the block at x, y, z as, and whether it sends its
+// block entity: what a change to the block has to be sent as to the players with its chunk who
+// aren't shown it.
+fn fresh(level: mut Level, registry: u32, x: i32, y: i32, z: i32) -> (u32, bool) {
+    let p = sent(mut level, registry)
+    return (p.block(x, y, z), p.entities.contains((x & 15, y, z & 15)))
+}
+
+// Whether a change to the block at x, y, z, sent to every player with its chunk as `st` and with
+// its block entity where `entity`, is sent as the chunk's packet sends it now, or none, else why.
+fn as_packet(level: mut Level, registry: u32, x: i32, y: i32, z: i32, st: u32?, entity: bool, what: str) -> String? {
+    let (want, want_entity) = fresh(mut level, registry, x, y, z)
+    if let s = st {
+        if s != want {
+            return some("{what} was sent to every player with its chunk as {s}, where its chunk's packet sends it as {want}")
+        }
+    }
+    if entity and not want_entity {
+        return some("{what} had its block entity sent to every player with its chunk, which its chunk's packet doesn't send")
+    }
+    return none
+}
+
+// A walled-in redstone ore lit, as a player's dig or use through the wall lights it: the change
+// is sent to every player with its chunk as its chunk's packet would send it, not as it is where
+// the packet hides it.
+fn covered_lit(ray: bool) -> String? {
+    let f = facts()
+    let ore = named(f, "redstone_ore")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, ore)
+    _ = sent(mut level, f.table.len())
+    _ = level.take_changes()
+    let lit = match f.with_bool(ore, String("lit"), true) {
+        ok(s) => s,
+        err(_) => panic("redstone ore has no lit"),
+    }
+    set(mut level, 4, -58, 4, lit)
+    let (st, entity) = change_at(mut level, 4, -58, 4)
+    return as_packet(mut level, f.table.len(), 4, -58, 4, st, entity, "the walled-in redstone ore that lit up")
+}
+
+// A walled-in copper block that weathers, as a random tick turns it: copper is traced and gives
+// off no light either way, so the change is sent to every player with its chunk as its chunk's
+// packet sends it, deepslate down here, not as it is.
+fn covered_oxidizes(ray: bool) -> String? {
+    let f = facts()
+    let copper = named(f, "copper_block")
+    let exposed = named(f, "exposed_copper")
+    check(f.light_emission(copper) == 0 and f.light_emission(exposed) == 0, String("copper gives off light"))
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, copper)
+    let p = sent(mut level, f.table.len())
+    if p.block(4, -58, 4) != named(f, "deepslate") {
+        return some("the walled-in copper block was sent as {p.block(4, -58, 4)}, not as deepslate")
+    }
+    _ = level.take_changes()
+    set(mut level, 4, -58, 4, exposed)
+    let (st, entity) = change_at(mut level, 4, -58, 4)
+    return as_packet(mut level, f.table.len(), 4, -58, 4, st, entity, "the walled-in copper block that weathered")
+}
+
+// A block broken two above a walled-in diamond: the diamond is still walled in, by the block
+// between, so it's sent to no one.
+fn break_shows_covered(ray: bool) -> String? {
+    let f = facts()
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "granite"))
+    set(mut level, 4, -58, 4, named(f, "diamond_ore"))
+    _ = sent(mut level, f.table.len())
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    set(mut level, 4, -56, 4, AIR_STATE)
+    if let _ = changed_to(mut level, 4, -58, 4) {
+        return some(String("breaking a block two above a walled-in diamond sent the diamond, still walled in, to every player with its chunk"))
+    }
+    if let _ = withheld_as(mut level, 4, -58, 4) {
+        return some(String("breaking a block two above a walled-in diamond gave the diamond, still walled in, the watches"))
+    }
+    return none
+}
+
+// A thin flow of lava, two ninths of a block high, beside a diamond at the end of a closed
+// tunnel: lava covers only where it fills its block, so the diamond isn't covered. Without ray
+// tracing it's sent as it is. With it, the tunnel being dark, it's sent as the ground till a
+// player is near, a player near is sent it, and the rays aren't stopped by the lava.
+fn thin_lava(ray: bool) -> String? {
+    let f = facts()
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 14, -56, 7, named(f, "stone"))
+    // A tunnel along x at y -58 from the diamond's east side, the lava in its first block.
+    fill(mut level, 5, -58, 4, 13, -57, 4, AIR_STATE)
+    set(mut level, 4, -58, 4, diamond)
+    let thin = match f.with_int(f.ids.lava_state, String("level"), 6) {
+        ok(s) => s,
+        err(_) => panic("lava has no level"),
+    }
+    set(mut level, 5, -58, 4, thin)
+    let p = sent(mut level, f.table.len())
+    if not ray {
+        if p.block(4, -58, 4) != diamond {
+            return some("the diamond beside thin lava was sent as {p.block(4, -58, 4)}, though the lava doesn't cover it")
+        }
+        return none
+    }
+    if p.block(4, -58, 4) != named(f, "deepslate") {
+        return some("the diamond beside thin lava in the dark tunnel was sent as {p.block(4, -58, 4)}, not as the ground")
+    }
+    if not near_shows(mut level, 4, -58, 4, diamond) {
+        return some(String("the diamond beside thin lava in the dark tunnel isn't sent a player near"))
+    }
+    // Every chunk the view may take, so the spawn's is in it.
+    var budget = 81
+    let view = level.ray_view(0, 0, mut budget) else return some(String("the level gave no terrain for the rays"))
+    if view.stops(5, -58, 4) {
+        return some(String("the thin lava stops the rays, so the diamond over it is never seen"))
+    }
+    if not view.stops(4, -58, 4) {
+        return some(String("the diamond doesn't stop the rays"))
+    }
+    return none
+}
+
+// A diamond walled in by stone and by falling lava, which fills its block and so covers, under
+// stone, with no lava above to feed it: the lava's tick takes it away, leaving a closed place
+// beside the diamond no daylight reaches. Without ray tracing the diamond is sent to everyone as
+// it is; with it, to the watches alone, and to a player near.
+fn lava_recedes(ray: bool) -> String? {
+    let f = facts()
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, diamond)
+    let falling = match f.with_int(f.ids.lava_state, String("level"), 8) {
+        ok(s) => s,
+        err(_) => panic("lava has no level"),
+    }
+    set(mut level, 5, -58, 4, falling)
+    let before = sent(mut level, f.table.len())
+    if before.block(4, -58, 4) != named(f, "deepslate") {
+        return some("the diamond walled in by stone and falling lava was sent as {before.block(4, -58, 4)}, not as deepslate")
+    }
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    var everyone: u32? = none
+    var watches: u32? = none
+    for _ in 0..200 {
+        level.game_time += 1
+        level.run_block_ticks()
+        level.run_fluid_ticks()
+        if let st = changed_to(mut level, 4, -58, 4) {
+            everyone = some(st)
+        }
+        if let st = withheld_as(mut level, 4, -58, 4) {
+            watches = some(st)
+        }
+        if level.spawn_state(5, -58, 4) == AIR_STATE {
+            break
+        }
+    }
+    if level.spawn_state(5, -58, 4) != AIR_STATE {
+        return some("the falling lava with nothing above didn't flow away: it's {level.spawn_state(5, -58, 4)}")
+    }
+    if not ray {
+        if everyone != some(diamond) {
+            return some(String("the diamond the lava flowed away from wasn't sent as it is"))
+        }
+        return none
+    }
+    if everyone == some(diamond) {
+        return some(String("the diamond the lava flowed away from, in the dark, was sent to every player with its chunk as it is"))
+    }
+    if watches != some(diamond) {
+        return some(String("the diamond the lava flowed away from, in the dark, wasn't given the watches"))
+    }
+    if not near_shows(mut level, 4, -58, 4, diamond) {
+        return some(String("the diamond the lava flowed away from isn't sent a player near"))
+    }
+    return none
+}
+
+// The first state of a trial spawner besides `from` that gives off no light, as it's hidden with
+// fault B's rule.
+fn dark_spawner_state(f: Facts, from: u32) -> u32 {
+    for v in ["cooldown", "inactive", "waiting_for_players", "active", "waiting_for_reward_ejection", "ejecting_reward"] {
+        let st = match f.with_name(from, String("trial_spawner_state"), String(v)) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        if st != from and f.light_emission(st) == 0 {
+            return st
+        }
+    }
+    panic("no trial spawner state but its own gives off no light")
+}
+
+// A trial spawner in a closed room no daylight reaches, its state changed to another that gives
+// off no light, as a trial spawner's changes whenever players come near or go. Without ray
+// tracing it's in the open: sent as it is, and so is its change, with its block entity. With it,
+// it's hidden till a player sees it, and the change is sent to every player with its chunk as its
+// chunk's packet sends it, without the block entity where the packet doesn't send it.
+fn dark_block_entity(ray: bool) -> String? {
+    let f = facts()
+    let spawner = named(f, "trial_spawner")
+    let quiet = dark_spawner_state(f, spawner)
+    check(f.light_emission(spawner) == 0, String("a trial spawner as it's placed gives off light"))
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 9, -54, 9, named(f, "stone"))
+    fill(mut level, 2, -59, 2, 8, -55, 8, AIR_STATE)
+    set(mut level, 5, -59, 5, spawner)
+    let p = sent(mut level, f.table.len())
+    if not ray and p.block(5, -59, 5) != spawner {
+        return some(String("the trial spawner in the open room wasn't sent as it is"))
+    }
+    if ray and (p.block(5, -59, 5) == spawner or p.entities.contains((5, -59, 5))) {
+        return some(String("the trial spawner in the dark room was sent as it is, or with its block entity"))
+    }
+    _ = level.take_changes()
+    set(mut level, 5, -59, 5, quiet)
+    let (st, entity) = change_at(mut level, 5, -59, 5)
+    if not ray {
+        if st != some(quiet) or not entity {
+            return some(String("the trial spawner in the open room, its state changed, wasn't sent as its new state with its block entity"))
+        }
+        return none
+    }
+    return as_packet(mut level, f.table.len(), 5, -59, 5, st, entity, "the trial spawner hidden in the dark room, its state changed,")
+}
+
+// Fault B's rule: no state that gives off light is hidden. A walled-in lit furnace, and a lit
+// candle in a closed room no daylight reaches, are sent as they are; a lit candle walled in
+// whose wall is broken into a dark place isn't withheld for the watches, as the packet sent it
+// as it is already.
+fn lit_not_hidden(ray: bool) -> String? {
+    let f = facts()
+    let furnace = match f.with_bool(named(f, "furnace"), String("lit"), true) {
+        ok(s) => s,
+        err(_) => panic("a furnace has no lit"),
+    }
+    let candle = match f.with_bool(named(f, "candle"), String("lit"), true) {
+        ok(s) => s,
+        err(_) => panic("a candle has no lit"),
+    }
+    check(f.light_emission(furnace) > 0 and f.light_emission(candle) > 0, String("a lit furnace or candle gives off no light"))
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, furnace)
+    set(mut level, 2, -58, 2, candle)
+    fill(mut level, 9, -60, 1, 15, -54, 7, named(f, "stone"))
+    fill(mut level, 10, -59, 2, 14, -55, 6, AIR_STATE)
+    set(mut level, 12, -59, 4, candle)
+    let p = sent(mut level, f.table.len())
+    if p.block(4, -58, 4) != furnace {
+        return some("the walled-in lit furnace, giving off light {f.light_emission(furnace)}, was sent as {p.block(4, -58, 4)}")
+    }
+    if p.block(2, -58, 2) != candle {
+        return some("the walled-in lit candle, giving off light {f.light_emission(candle)}, was sent as {p.block(2, -58, 2)}")
+    }
+    if p.block(12, -59, 4) != candle {
+        return some("the lit candle in the dark room was sent as {p.block(12, -59, 4)}")
+    }
+    _ = level.take_withheld()
+    set(mut level, 3, -58, 2, AIR_STATE)
+    if let _ = withheld_as(mut level, 2, -58, 2) {
+        return some(String("the lit candle whose wall was broken into a dark place was withheld for the watches"))
+    }
+    return none
+}
+
+// Fault B's rule hides what gives off no light as before: a walled-in furnace that isn't lit is
+// sent as deepslate, and a candle that isn't lit in a closed room no daylight reaches is sent as
+// air with ray tracing, and as it is without it, nothing covering it.
+fn unlit_still_hidden(ray: bool) -> String? {
+    let f = facts()
+    let furnace = named(f, "furnace")
+    let candle = named(f, "candle")
+    check(f.light_emission(furnace) == 0 and f.light_emission(candle) == 0, String("an unlit furnace or candle gives off light"))
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, furnace)
+    fill(mut level, 9, -60, 1, 15, -54, 7, named(f, "stone"))
+    fill(mut level, 10, -59, 2, 14, -55, 6, AIR_STATE)
+    set(mut level, 12, -59, 4, candle)
+    let p = sent(mut level, f.table.len())
+    if p.block(4, -58, 4) != named(f, "deepslate") {
+        return some("the walled-in unlit furnace was sent as {p.block(4, -58, 4)}, not as deepslate")
+    }
+    let want = if ray { AIR_STATE } else { candle }
+    if p.block(12, -59, 4) != want {
+        return some("the unlit candle in the dark room was sent as {p.block(12, -59, 4)}, not as {want}")
+    }
+    return none
+}
+
+// A piston pushing away the stone between a walled-in diamond and a closed place beside it sets
+// the place the stone leaves to air as `moveBlocks` does, with `UPDATE_CLIENTS`,
+// `UPDATE_KNOWN_SHAPE` and `UPDATE_MOVE_BY_PISTON`, no neighbour told. That shows the diamond as
+// breaking the stone does: to everyone without ray tracing; with it, the place staying dark, to
+// the watches alone.
+fn piston_uncovers(ray: bool) -> String? {
+    let f = facts()
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, diamond)
+    set(mut level, 6, -58, 4, AIR_STATE)
+    let p = sent(mut level, f.table.len())
+    if p.block(4, -58, 4) != named(f, "deepslate") {
+        return some("the walled-in diamond was sent as {p.block(4, -58, 4)}, not as deepslate")
+    }
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    check(level.set_block(5, -58, 4, AIR_STATE, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE | UPDATE_MOVE_BY_PISTON), String("the pushed stone's place wasn't set"))
+    let everyone = changed_to(mut level, 4, -58, 4)
+    let watches = withheld_as(mut level, 4, -58, 4)
+    if not ray {
+        if everyone != some(diamond) {
+            return some(String("the diamond a piston uncovered wasn't sent as it is"))
+        }
+        return none
+    }
+    if everyone == some(diamond) {
+        return some(String("the diamond a piston uncovered in the dark was sent to every player with its chunk as it is"))
+    }
+    if watches != some(diamond) {
+        return some(String("the diamond a piston uncovered in the dark wasn't given the watches"))
+    }
+    return none
+}
+
+// A trial spawner hidden in a closed room no daylight reaches whose block entity's update is sent
+// with no change to its state, `sendBlockUpdated`, as a trial spawner's data changes whenever it
+// sees players come or go: it's sent to every player with its chunk as its chunk's packet sends
+// it, without the block entity. Without ray tracing it's in the open: sent as it is, with it.
+fn entity_only_update(ray: bool) -> String? {
+    let f = facts()
+    let spawner = named(f, "trial_spawner")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 9, -54, 9, named(f, "stone"))
+    fill(mut level, 2, -59, 2, 8, -55, 8, AIR_STATE)
+    set(mut level, 5, -59, 5, spawner)
+    _ = sent(mut level, f.table.len())
+    _ = level.take_changes()
+    level.block_updated(5, -59, 5)
+    let (st, entity) = change_at(mut level, 5, -59, 5)
+    if not ray {
+        if st != some(spawner) or not entity {
+            return some(String("the trial spawner in the open room, its block entity updated, wasn't sent as it is with its block entity"))
+        }
+        return none
+    }
+    return as_packet(mut level, f.table.len(), 5, -59, 5, st, entity, "the trial spawner hidden in the dark room, its block entity updated,")
+}
+
+// A walled-in copper block that weathers in a chunk that's held but doesn't tick, as one past the
+// simulation distance a wider view sends: its change goes to the players who have the chunk as
+// the chunk's packet sends it.
+fn held_change(ray: bool) -> String? {
+    let f = facts()
+    let copper = named(f, "copper_block")
+    let exposed = named(f, "exposed_copper")
+    var level = flat_level(f, ray)
+    var cx = 0
+    while level.sendable(ChunkPos { x: cx + 1, z: 0 }) {
+        cx += 1
+    }
+    let pos = ChunkPos { x: cx + 1, z: 0 }
+    if cx >= SPAWN_RADIUS + 1 {
+        return some(String("no chunk east of the spawn is held but doesn't tick"))
+    }
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    let x0 = pos.x * 16
+    fill(mut level, x0 + 1, -60, 1, x0 + 7, -56, 7, named(f, "stone"))
+    set(mut level, x0 + 4, -58, 4, copper)
+    let p = sent_of(mut level, pos, f.table.len())
+    if p.block(x0 + 4, -58, 4) != named(f, "deepslate") {
+        return some("the walled-in copper block in the chunk that doesn't tick was sent as {p.block(x0 + 4, -58, 4)}, not as deepslate")
+    }
+    _ = level.take_changes()
+    _ = level.take_held_changes(OpenHashSet<i64>())
+    var watched = OpenHashSet<i64>()
+    watched.insert(pos.pack())
+    set(mut level, x0 + 4, -58, 4, exposed)
+    if not level.has_held_changes() {
+        return some(String("the copper block that weathered in a chunk that doesn't tick wasn't marked to be sent"))
+    }
+    var st: u32? = none
+    var entity = false
+    for c in level.take_held_changes(watched) {
+        for be in c.block_entities {
+            if be.pos.x == x0 + 4 and be.pos.y == -58 and be.pos.z == 4 {
+                entity = true
+            }
+        }
+        if c.chunk.x != pos.x or c.chunk.z != 0 or c.section_y != -4 {
+            continue
+        }
+        let want = i16.wrap((4 << 8) | (4 << 4) | 6)
+        for i in 0..c.places.len() {
+            if c.places[i] == want {
+                st = some(c.states[i])
+            }
+        }
+    }
+    let q = sent_of(mut level, pos, f.table.len())
+    let now = q.block(x0 + 4, -58, 4)
+    if let s = st {
+        if s != now {
+            return some("the walled-in copper block that weathered in a chunk that doesn't tick was sent to the players who have it as {s}, where its chunk's packet sends it as {now}")
+        }
+    }
+    if entity {
+        return some(String("the walled-in copper block in a chunk that doesn't tick had a block entity sent"))
+    }
+    return none
+}
+
+// A walled-in copper block that weathers, and in the same tick the stone beside it broken into a
+// closed place no daylight reaches. With ray tracing it's withheld for the watches, sent as it is
+// to the players near; then its change mustn't go to everyone as the ground in the same flush,
+// as that overwrites what the players near were just sent. Without ray tracing it's shown: sent
+// as it is.
+fn restate_then_uncover(ray: bool) -> String? {
+    let f = facts()
+    let copper = named(f, "copper_block")
+    let exposed = named(f, "exposed_copper")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "stone"))
+    set(mut level, 4, -58, 4, copper)
+    set(mut level, 6, -58, 4, AIR_STATE)
+    _ = sent(mut level, f.table.len())
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    set(mut level, 4, -58, 4, exposed)
+    set(mut level, 5, -58, 4, AIR_STATE)
+    let watches = withheld_as(mut level, 4, -58, 4)
+    let everyone = changed_to(mut level, 4, -58, 4)
+    let sent_as = everyone ?? 0u32
+    if not ray {
+        if everyone != some(exposed) {
+            return some("the copper block that weathered and was uncovered in the same tick was sent as {sent_as}, not as it is")
+        }
+        return none
+    }
+    if watches == some(exposed) and everyone != none and everyone != some(exposed) {
+        return some("the copper block that weathered and was uncovered in the dark in the same tick was withheld for the players near as it is, and then sent to every player with its chunk as {sent_as}, which overwrites it")
+    }
+    if watches != some(exposed) and everyone != some(exposed) {
+        return some(String("the copper block that weathered and was uncovered in the dark in the same tick was given neither the watches nor anyone as it is"))
+    }
+    return none
+}
+
+// A copper block in a closed place beside it, so not covered, that weathers, and in the same tick
+// the place filled with stone, so it's covered: its change is sent to every player with its chunk
+// as its chunk's packet sends it now.
+fn restate_then_cover(ray: bool) -> String? {
+    let f = facts()
+    let copper = named(f, "copper_block")
+    let exposed = named(f, "exposed_copper")
+    let stone = named(f, "stone")
+    var level = flat_level(f, ray)
+    fill(mut level, 1, -60, 1, 7, -56, 7, stone)
+    set(mut level, 4, -58, 4, copper)
+    set(mut level, 5, -58, 4, AIR_STATE)
+    _ = sent(mut level, f.table.len())
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    set(mut level, 4, -58, 4, exposed)
+    set(mut level, 5, -58, 4, stone)
+    let (st, entity) = change_at(mut level, 4, -58, 4)
+    return as_packet(mut level, f.table.len(), 4, -58, 4, st, entity, "the copper block that weathered and was covered in the same tick")
+}
+
+// A trial spawner the operator names in `anti-xray-extra-blocks`, going inactive, waiting for
+// players and active, as players come near: the last two give off light, and are hidden all the
+// same. Walled in, each change is sent to every player with its chunk as its chunk's packet sends
+// it, without the block entity, and noted for the network to send as it is to the players shown
+// it. In a closed room no daylight reaches, the same with ray tracing; without it the room is
+// open, and each change is sent as it is, with its block entity.
+fn named_spawner_states(ray: bool) -> String? {
+    let f = facts()
+    let spawner = named(f, "trial_spawner")
+    let names = ["inactive", "waiting_for_players", "active"]
+    var states = List<u32>()
+    for v in names {
+        states.push(match f.with_name(spawner, String("trial_spawner_state"), String(v)) {
+            ok(s) => s,
+            err(_) => panic("a trial spawner has no state {v}"),
+        })
+    }
+    check(f.light_emission(states[0]) == 0 and f.light_emission(states[1]) > 0 and f.light_emission(states[2]) > 0, String("a trial spawner's light isn't none, some, some"))
+    for walled in [true, false] {
+        let what = if walled { "the named trial spawner walled in" } else { "the named trial spawner in the dark room" }
+        var level = flat_level_naming(f, ray, [String("trial_spawner")])
+        fill(mut level, 1, -60, 1, 9, -54, 9, named(f, "stone"))
+        if not walled {
+            fill(mut level, 2, -59, 2, 8, -55, 8, AIR_STATE)
+        }
+        set(mut level, 5, -59, 5, states[0])
+        let p = sent(mut level, f.table.len())
+        let shown = not walled and not ray
+        if shown != (p.block(5, -59, 5) == states[0]) {
+            return some("{what} was sent as {p.block(5, -59, 5)}")
+        }
+        _ = level.take_changes()
+        _ = level.take_disguised()
+        for i in 1usize..3 {
+            set(mut level, 5, -59, 5, states[i])
+            let (st, entity) = change_at(mut level, 5, -59, 5)
+            var noted = false
+            for (x, y, z) in level.take_disguised() {
+                if x == 5 and y == -59 and z == 5 {
+                    noted = true
+                }
+            }
+            if shown {
+                if st != some(states[i]) or not entity {
+                    return some("{what}, its state changed to {names[i]}, wasn't sent as it is with its block entity")
+                }
+                continue
+            }
+            if st == some(states[i]) or entity {
+                return some("{what}, its state changed to {names[i]}, which gives off light, was sent as it is, or with its block entity")
+            }
+            if let why = as_packet(mut level, f.table.len(), 5, -59, 5, st, entity, what) {
+                return some(why)
+            }
+            if not noted {
+                return some("{what}, its state changed to {names[i]}, wasn't noted for the players shown it")
+            }
+        }
+    }
+    return none
+}
+
+// With `anti-xray-fake-ores`, stone and a diamond walled in by stone deeper than the margin are
+// sent as picks, ores other than they are; a walled-in stone that becomes granite goes out as its
+// chunk's packet sends it, its pick. The stone between them broken: in the same tick the stone is
+// sent to every player with its chunk as it is, and the diamond too, or with ray tracing, the
+// place staying dark, to the watches alone. Stone farther than the margin from that one, beside
+// another replaced by lava: sent as it is in the same tick, as nothing beside a fluid is a pick.
+fn scatter_uncover(ray: bool) -> String? {
+    let f = facts()
+    let stone = named(f, "stone")
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level_with(f, ray, [], true)
+    // Stone more than the margin deep around each block looked at.
+    fill(mut level, -3, -64, -3, 13, -52, 18, stone)
+    set(mut level, 6, -58, 4, diamond)
+    let p = sent(mut level, f.table.len())
+    for (x, z, was) in [(4, 4, stone), (6, 4, diamond), (4, 12, stone), (3, 6, stone)] {
+        let st = p.block(x, -58, z)
+        if st == was or st == stone or st == named(f, "deepslate") or f.light_emission(st) != 0 {
+            return some("the walled-in block {was} at {x}, -58, {z} was sent as {st}, not as a pick")
+        }
+    }
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    _ = level.take_disguised()
+    set(mut level, 3, -58, 6, named(f, "granite"))
+    let (gst, gentity) = change_at(mut level, 3, -58, 6)
+    if let why = as_packet(mut level, f.table.len(), 3, -58, 6, gst, gentity, "the walled-in stone that became granite") {
+        return some(why)
+    }
+    _ = level.take_changes()
+    set(mut level, 5, -58, 4, AIR_STATE)
+    let changes = level.take_changes()
+    var stone_to: u32? = none
+    var diamond_to: u32? = none
+    for c in changes {
+        if c.chunk.x != 0 or c.chunk.z != 0 or c.section_y != -4 {
+            continue
+        }
+        for i in 0..c.places.len() {
+            if c.places[i] == i16.wrap((4 << 8) | (4 << 4) | 6) {
+                stone_to = some(c.states[i])
+            }
+            if c.places[i] == i16.wrap((6 << 8) | (4 << 4) | 6) {
+                diamond_to = some(c.states[i])
+            }
+        }
+    }
+    let watches = withheld_as(mut level, 6, -58, 4)
+    if stone_to != some(stone) {
+        return some(String("the stone beside the broken one wasn't sent as it is in the same tick"))
+    }
+    if not ray and diamond_to != some(diamond) {
+        return some(String("the diamond beside the broken stone wasn't sent as it is in the same tick"))
+    }
+    if ray and (diamond_to == some(diamond) or watches != some(diamond)) {
+        return some(String("the diamond uncovered in the dark was sent to every player as it is, or not given the watches"))
+    }
+    if let why = as_packet(mut level, f.table.len(), 4, -58, 4, stone_to, false, "the uncovered stone") {
+        return some(why)
+    }
+    set(mut level, 5, -58, 12, named(f, "lava"))
+    if changed_to(mut level, 4, -58, 12) != some(stone) {
+        return some(String("the stone beside lava wasn't sent as it is in the same tick"))
+    }
+    let q = sent(mut level, f.table.len())
+    if q.block(4, -58, 12) != stone {
+        return some("the stone beside lava was sent as {q.block(4, -58, 12)} in a packet made again")
+    }
+    return none
+}
+
+// A diamond walled in by stone but on one side, in the open there, so sent as it is: breaking
+// the stone on its other side sends it nothing, without ray tracing, with fake ores and without.
+// With fake ores, a diamond deep in the field beside a chest, which doesn't cover it but is in the
+// field, is a fake, so breaking the stone on its other side sends it as it is.
+fn open_already(ray: bool) -> String? {
+    let f = facts()
+    let stone = named(f, "stone")
+    let diamond = named(f, "diamond_ore")
+    for scatter in [false, true] {
+        var level = flat_level_with(f, ray, [], scatter)
+        fill(mut level, -3, -64, -3, 13, -52, 18, stone)
+        set(mut level, 4, -58, 4, diamond)
+        set(mut level, 3, -58, 4, AIR_STATE)
+        set(mut level, 8, -58, 12, diamond)
+        set(mut level, 7, -58, 12, named(f, "chest"))
+        let p = sent(mut level, f.table.len())
+        _ = level.take_changes()
+        _ = level.take_withheld()
+        if not ray and p.block(4, -58, 4) != diamond {
+            return some("the diamond in the open on one side was sent as {p.block(4, -58, 4)}")
+        }
+        set(mut level, 5, -58, 4, AIR_STATE)
+        let again = changed_to(mut level, 4, -58, 4)
+        if not ray and again != none {
+            return some("the diamond in the open on one side was sent again as {again ?? 0} when the stone on its other side was broken")
+        }
+        if scatter {
+            if p.block(8, -58, 12) == diamond {
+                return some(String("the diamond deep in the field beside a chest was sent as it is"))
+            }
+            set(mut level, 9, -58, 12, AIR_STATE)
+            let shown = change_at(mut level, 8, -58, 12).0
+            let watches = withheld_as(mut level, 8, -58, 12)
+            if shown != some(diamond) and watches != some(diamond) {
+                return some("the diamond beside a chest, a fake, wasn't sent as it is when the stone on its other side was broken: {shown ?? 0}")
+            }
+        }
+    }
+    return none
+}
+
+// The margin of fake ores, `MARGIN`: no block within it of one that isn't in the field is a fake,
+// so a player mining a block a tick, whose blocks come that many ticks late, never sees a fake on
+// a face they've opened. Each case runs in the Overworld and the Nether, and with the fakes in
+// veins and every one, which have the same margin and send the same way when it's crossed.
+const MARGIN_TICKS: i32 = 4
+const FAKE_DEPTH: i32 = 5
+
+// The box `margin_level` fills, from `BOX_LOW` to `BOX_HIGH` along x and z and `BOX_DOWN` below
+// to `BOX_UP` above the middle of its height; the grid `MarginGrid` reads is a bit wider.
+const BOX_LOW: i32 = -8
+const BOX_HIGH: i32 = 23
+const BOX_DOWN: i32 = 11
+const BOX_UP: i32 = 10
+const GRID_LOW: i32 = -6
+const GRID_SIDE: i32 = 28
+const GRID_DOWN: i32 = 14
+const GRID_HEIGHT: i32 = 30
+
+// The ground of a dimension, the middle of the box's height there, and the dimension.
+struct Ground {
+    dimension: str
+    stone: str
+    mid: i32
+}
+
+fn grounds() -> List<Ground> {
+    return [Ground { dimension: "minecraft:overworld", stone: "stone", mid: -50 }, Ground { dimension: "minecraft:the_nether", stone: "netherrack", mid: 30 }]
+}
+
+// A flat level hiding `g`'s blocks with fake ores, in veins where `veins`, and a box of its ground.
+fn margin_level(f: Facts, ray: bool, veins: bool, g: Ground) -> Level {
+    var level = flat_level_in(f, ray, [], true, veins, g.dimension)
+    fill(mut level, BOX_LOW, g.mid - BOX_DOWN, BOX_LOW, BOX_HIGH, g.mid + BOX_UP, BOX_HIGH, named(f, g.stone))
+    _ = level.take_changes()
+    _ = level.take_withheld()
+    return level
+}
+
+// Where the block at x, y, z of the chunk at 0, 0 is in what a player has of it, by section from
+// the bottom and index in it, as `Sent` has them.
+fn spot(x: i32, y: i32, z: i32) -> usize {
+    return usize.wrap((y + 64) * 256 + ((z & 15) << 4) + (x & 15))
+}
+
+// What a player has of the chunk at 0, 0, as its packet sends it.
+fn view_of(p: Sent) -> List<u32> {
+    var out = List<u32>()
+    for s in p.sections {
+        for st in s {
+            out.push(st)
+        }
+    }
+    return out
+}
+
+// The changes of a tick and the blocks withheld in it, given the player's `view` of the chunk at
+// 0, 0, as a player near has them: how many blocks were sent in all.
+fn take_tick(level: mut Level, view: mut List<u32>) -> usize {
+    var n = 0usize
+    for c in level.take_changes() {
+        n += c.places.len()
+        if c.chunk.x != 0 or c.chunk.z != 0 {
+            continue
+        }
+        for i in 0..c.places.len() {
+            let p = i32(c.places[i])
+            view[spot((p >> 8) & 15, (c.section_y << 4) + (p & 15), (p >> 4) & 15)] = c.states[i]
+        }
+    }
+    for (x, y, z, st) in level.take_withheld() {
+        if x >> 4 == 0 and z >> 4 == 0 {
+            view[spot(x, y, z)] = st
+        }
+    }
+    return n
+}
+
+// Which blocks around the box are near one out of the field, air or a fluid: within `FAKE_DEPTH`
+// of it, by steps along x, y and z, as a fake can't be.
+struct MarginGrid {
+    near: List<bool>
+    low_y: i32
+}
+
+fn grid_at(x: i32, y: i32, z: i32, low_y: i32) -> usize? {
+    let (gx, gy, gz) = (x - GRID_LOW, y - low_y, z - GRID_LOW)
+    if gx < 0 or gz < 0 or gy < 0 or gx >= GRID_SIDE or gz >= GRID_SIDE or gy >= GRID_HEIGHT {
+        return none
+    }
+    return some(usize.wrap((gy * GRID_SIDE + gz) * GRID_SIDE + gx))
+}
+
+fn margin_grid(level: Level, f: Facts, g: Ground) -> MarginGrid {
+    let low_y = g.mid - GRID_DOWN
+    let (water, lava) = (f.block(named(f, "water")), f.block(named(f, "lava")))
+    var near = List<bool>()
+    for gy in 0..GRID_HEIGHT {
+        for gz in 0..GRID_SIDE {
+            for gx in 0..GRID_SIDE {
+                let st = level.spawn_state(gx + GRID_LOW, gy + low_y, gz + GRID_LOW)
+                near.push(st == AIR_STATE or f.block(st) == water or f.block(st) == lava)
+            }
+        }
+    }
+    for _ in 0..FAKE_DEPTH {
+        var grown = near.copy()
+        for gy in 0..GRID_HEIGHT {
+            for gz in 0..GRID_SIDE {
+                for gx in 0..GRID_SIDE {
+                    let i = usize.wrap((gy * GRID_SIDE + gz) * GRID_SIDE + gx)
+                    if near[i] {
+                        continue
+                    }
+                    for (dx, dy, dz) in SIDES {
+                        if let j = grid_at(gx + dx + GRID_LOW, gy + dy + low_y, gz + dz + GRID_LOW, low_y) {
+                            if near[j] {
+                                grown[i] = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        near = grown
+    }
+    return MarginGrid { near: near, low_y: low_y }
+}
+
+// The player's `view` of the chunk at 0, 0 against the level now: none where every block sent
+// as other than it is, a fake, is deeper than the margin, and the view is what its packet sends.
+fn margin_holds(level: mut Level, f: Facts, g: Ground, view: List<u32>, what: String) -> String? {
+    let grid = margin_grid(level, f, g)
+    let packet = view_of(sent(mut level, f.table.len()))
+    for y in grid.low_y..grid.low_y + GRID_HEIGHT {
+        for z in 0..16 {
+            for x in 0..16 {
+                let i = spot(x, y, z)
+                let real = level.spawn_state(x, y, z)
+                if view[i] != packet[i] {
+                    return some("{what}: the block at {x}, {y}, {z} is had as {view[i]}, but its chunk's packet sends {packet[i]}")
+                }
+                let near = grid.near[grid_at(x, y, z, grid.low_y) ?? 0usize]
+                if view[i] != real and near {
+                    return some("{what}: the block at {x}, {y}, {z}, within the margin, is had as a fake, {view[i]}, not {real}")
+                }
+            }
+        }
+    }
+    return none
+}
+
+// How many blocks of the box in the chunk at 0, 0 the player has as fakes.
+fn fakes_in(level: Level, g: Ground, view: List<u32>) -> usize {
+    var n = 0usize
+    for y in g.mid - BOX_DOWN..g.mid + BOX_UP + 1 {
+        for z in 0..16 {
+            for x in 0..16 {
+                if view[spot(x, y, z)] != level.spawn_state(x, y, z) {
+                    n += 1
+                }
+            }
+        }
+    }
+    return n
+}
+
+// A tunnel a block across mined through the box along x, a block a tick: each tick what the
+// player has is what the packet sends and no fake is within the margin, and none of the faces
+// open then is a fake in what the player had up to `MARGIN_TICKS` ticks before.
+fn tunnel_in(ray: bool, veins: bool, g: Ground) -> String? {
+    let f = facts()
+    var level = margin_level(f, ray, veins, g)
+    var view = view_of(sent(mut level, f.table.len()))
+    if fakes_in(level, g, view) == 0 {
+        return some("in {g.dimension} the box has no fakes")
+    }
+    let (y, z) = (g.mid, 8)
+    var had = List<List<u32>>()
+    var cells = 0usize
+    var counted = 0usize
+    for x in BOX_LOW..BOX_HIGH + 1 {
+        had.push(view.copy())
+        set(mut level, x, y, z, AIR_STATE)
+        let n = take_tick(mut level, mut view)
+        if x >= 2 and x <= 13 {
+            cells += n
+            counted += 1
+        }
+        if let why = margin_holds(mut level, f, g, view, "the tunnel at {x} in {g.dimension}") {
+            return some(why)
+        }
+        for (fx, fy, fz) in [(x + 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)] {
+            if fx >> 4 != 0 or fz >> 4 != 0 {
+                continue
+            }
+            let real = level.spawn_state(fx, fy, fz)
+            for back in 1..MARGIN_TICKS + 1 {
+                if usize.wrap(back) > had.len() {
+                    break
+                }
+                if had[had.len() - usize.wrap(back)][spot(fx, fy, fz)] != real {
+                    return some("the face at {fx}, {fy}, {fz} of the tunnel at {x} in {g.dimension} was a fake {back} ticks before")
+                }
+            }
+        }
+    }
+    println("  {g.dimension}: {cells / counted.max(1)} blocks sent a block mined, {fakes_in(level, g, had[0])} fakes in the box at first")
+    return none
+}
+
+fn margin_tunnel(ray: bool) -> String? {
+    for g in grounds() {
+        for veins in [false, true] {
+            if let why = tunnel_in(ray, veins, g) {
+                return some("{if veins { "veins" } else { "full" }}: {why}")
+            }
+        }
+    }
+    return none
+}
+
+// A crater blown in the box in one tick, every block within 3 of its middle; then a block pushed
+// out of a face by a piston; then a face replaced by water, which flows: each as the tunnel's.
+fn crater_in(ray: bool, veins: bool, g: Ground) -> String? {
+    let f = facts()
+    var level = margin_level(f, ray, veins, g)
+    var view = view_of(sent(mut level, f.table.len()))
+    let (cx, cy, cz) = (8, g.mid, 8)
+    for y in cy - 3..cy + 4 {
+        for z in cz - 3..cz + 4 {
+            for x in cx - 3..cx + 4 {
+                let (dx, dy, dz) = (x - cx, y - cy, z - cz)
+                if dx * dx + dy * dy + dz * dz <= 9 {
+                    set(mut level, x, y, z, AIR_STATE)
+                }
+            }
+        }
+    }
+    let n = take_tick(mut level, mut view)
+    if let why = margin_holds(mut level, f, g, view, "the crater in {g.dimension}") {
+        return some(why)
+    }
+    check(level.set_block(cx, cy, cz + 4, AIR_STATE, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE | UPDATE_MOVE_BY_PISTON), String("the pushed block's place wasn't set"))
+    _ = take_tick(mut level, mut view)
+    if let why = margin_holds(mut level, f, g, view, "the pushed block in {g.dimension}") {
+        return some(why)
+    }
+    set(mut level, cx + 4, cy, cz, named(f, "water"))
+    _ = take_tick(mut level, mut view)
+    for tick in 0..30 {
+        level.game_time += 1
+        level.run_block_ticks()
+        level.run_fluid_ticks()
+        _ = take_tick(mut level, mut view)
+        if let why = margin_holds(mut level, f, g, view, "the water at tick {tick} in {g.dimension}") {
+            return some(why)
+        }
+    }
+    println("  {g.dimension}: {n} blocks sent for the crater")
+    return none
+}
+
+fn margin_crater(ray: bool) -> String? {
+    for g in grounds() {
+        for veins in [false, true] {
+            if let why = crater_in(ray, veins, g) {
+                return some("{if veins { "veins" } else { "full" }}: {why}")
+            }
+        }
+    }
+    return none
+}
+
+pub fn main() {
+    var failed = List<String>()
+    let cases: List<(str, fn(bool) -> String?)> = [("buried_chest", buried_chest), ("ender_chest_light", ender_chest_light), ("traced_chest_light", traced_chest_light), ("covered_lit", covered_lit), ("covered_oxidizes", covered_oxidizes), ("break_shows_covered", break_shows_covered), ("thin_lava", thin_lava), ("lava_recedes", lava_recedes), ("dark_block_entity", dark_block_entity), ("piston_uncovers", piston_uncovers), ("lit_not_hidden", lit_not_hidden), ("unlit_still_hidden", unlit_still_hidden), ("entity_only_update", entity_only_update), ("held_change", held_change), ("restate_then_uncover", restate_then_uncover), ("restate_then_cover", restate_then_cover), ("named_spawner_states", named_spawner_states), ("scatter_uncover", scatter_uncover), ("open_already", open_already), ("margin_tunnel", margin_tunnel), ("margin_crater", margin_crater)]
+    for (name, run) in cases {
+        for ray in [false, true] {
+            match run(ray) {
+                some(why) => {
+                    println("FAIL {name} {mode(ray)}: {why}")
+                    failed.push("{name} {mode(ray)}")
+                },
+                none => println("ok {name} {mode(ray)}"),
+            }
+        }
+    }
+    if not failed.is_empty() {
+        panic("{failed.len()} anti-xray audit checks failed")
+    }
+    println("ok")
+}

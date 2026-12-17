@@ -13,13 +13,14 @@ import chat.language.{Language}
 import chat.component.{Component, ClickEvent, HoverEvent, EntityTooltip}
 import java.text.{java_trim, string_hash}
 import java.number.{parse_long}
-import json.tree.{Json, Member, as_i32, get}
+import json.tree.{Json, Member, as_i32, as_string, get}
 import worldgen.density.{data_json}
 import nbt.tag.{Accounter, Tag, read_any}
 import registry.load.{cats_spawn_in}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
+import world.anti_xray.{Settings as AntiXraySettings}
 import world.attributes.{Modifier, attribute_id, operation_names}
 import world.consume_effects.{ConsumeSound, sound_of}
 import world.sulfur.{Archetype, ArchetypeExplosion, ArchetypeModifier, ContactDamage}
@@ -104,6 +105,9 @@ pub struct PlaySettings {
     /// `rig-unpaced` from calcite.properties: whether, with `rig-gate`, each tick's end is told the
     /// players and the next tick starts as soon as the gate opens (CAL-1229).
     pub rig_unpaced: bool = false
+    /// The `anti-xray` settings from calcite.properties, which each dimension's level is made
+    /// with (D2490).
+    pub anti_xray: AntiXraySettings = AntiXraySettings()
     /// `--stage-times FILE`: where each dimension's generator writes how long its workers have
     /// spent in each stage, the Overworld's to `FILE` and another's to `FILE.<its place>`.
     pub stage_times: String? = none
@@ -191,6 +195,13 @@ pub struct Dimension {
     /// noise generator, 0 and 384 for a flat or debug one, which `WorldGenerationContext` takes
     /// with its type's own (CAL-1339).
     pub gen_min_y: i32 = FLAT_GEN_MIN_Y
+    /// Its generator's ground as its noise settings' `material_rule` says: `stone` the block the
+    /// rule ends on (stone, netherrack, end stone), and `deep_stone` the one a height gradient
+    /// puts below, from `deep_below` down, one above where the gradient is sure of it, as
+    /// deepslate in the Overworld; none where they can't be read, and anti-xray's own then (D2490).
+    pub stone: String? = none
+    pub deep_stone: String? = none
+    pub deep_below: i32 = 0
     pub gen_depth: i32 = FLAT_GEN_DEPTH
     /// Its type's lowest block and height, the height of what portals and the like reach, whether
     /// it has a ceiling, and the scale of its coordinates, which a portal to another divides by
@@ -646,6 +657,10 @@ impl World {
                     let (gen_min_y, gen_depth) = noise_shape(data, noise, inline, min_y, height)
                     dim.gen_min_y = gen_min_y
                     dim.gen_depth = gen_depth
+                    let (stone, deep, below) = noise_stones(data, noise, inline, gen_min_y, gen_depth)
+                    dim.stone = stone
+                    dim.deep_stone = deep
+                    dim.deep_below = below
                     dim.flat = false
                 },
             }
@@ -1033,6 +1048,10 @@ impl DynamicDimensions {
             sea_level: noise_sea_level(data, settings, none), flat: false, gen_min_y: min, gen_depth: depth,
             min_y: t.min_y, height: t.height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale,
             weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: t.sky, default_clock: t.default_clock }
+        let (stone, deep, below) = noise_stones(data, settings, none, min, depth)
+        dim.stone = stone
+        dim.deep_stone = deep
+        dim.deep_below = below
         try spawning_of_type(registries.value, type_id, mut dim)
         return dim
     }
@@ -1377,6 +1396,147 @@ fn noise_shape(data: Shared<Data>?, noise: String, inline: Json?, level_min: i32
         }
     }
     return (level_min, level_height)
+}
+
+// The stone of the noise settings `noise`, or given `inline`, as their `material_rule` makes it
+// of the noise's stone: the block its rule ends on with no condition, as the Nether's netherrack
+// and the End's end stone, or stone where it has none, as the Overworld; and the block it puts at
+// and below a `vertical_gradient`'s `true_at_and_below`, with one above that height, as the
+// Overworld's deepslate below 0 (D2490). Bedrock's floor and roof are no stone. A generator
+// `min_y` and `depth` high places the anchors from the bottom and top. None, none and 0 where the
+// settings can't be read.
+pub fn noise_stones(data: Shared<Data>?, noise: String, inline: Json?, min_y: i32, depth: i32) -> (String?, String?, i32) {
+    let value = match inline {
+        some(j) => some(j.copy()),
+        none => match data {
+            some(d) => match data_json(d.value, noise.copy(), String("noise_settings")) {
+                ok(j) => some(j),
+                err(_) => none,
+            },
+            none => none,
+        },
+    }
+    let Json.Object(members) = value ?? Json.Null else return (none, none, 0)
+    let given = get(members, String("material_rule")) else return (none, none, 0)
+    let rule = rule_json(data, given, 0) else return (none, none, 0)
+    var stone = String("minecraft:stone")
+    if let last = last_block(data, rule, 0) {
+        stone = last
+    }
+    if let (deep, at) = deep_rule(data, rule, min_y, depth, 0) {
+        return (some(stone), some(deep), at + 1)
+    }
+    return (some(stone), none, 0)
+}
+
+// A material rule as written out: `value`, or the one it names, read from `data`; none past a
+// few names deep, or where it can't be read.
+fn rule_json(data: Shared<Data>?, value: Json, deep: i32) -> Json? {
+    if deep > 8 {
+        return none
+    }
+    if let name = as_string(value) {
+        let d = data.copy() else return none
+        return match data_json(d.value, name, String("material_rule")) {
+            ok(j) => rule_json(data, j, deep + 1),
+            err(_) => none,
+        }
+    }
+    return some(value.copy())
+}
+
+// The block a material rule ends on with no condition: the rule itself where it's a `block`, or
+// a `sequence`'s last such.
+fn last_block(data: Shared<Data>?, rule: Json, deep: i32) -> String? {
+    let Json.Object(members) = rule else return none
+    let kind = as_string(get(members, String("type")) ?? Json.Null) ?? String()
+    if kind == "minecraft:block" {
+        // Written as a state's text, as `minecraft:end_stone`, or as an object with its `Name`.
+        let state = get(members, String("result_state")) ?? Json.Null
+        if let text = as_string(state) {
+            if let at = text.find("[") {
+                let name = text[..at]
+                return some(name)
+            }
+            return some(text)
+        }
+        if let Json.Object(fields) = state {
+            return as_string(get(fields, String("Name")) ?? Json.Null)
+        }
+        return none
+    }
+    if kind == "minecraft:sequence" {
+        if let Json.Array(items) = get(members, String("sequence")) ?? Json.Null {
+            var found: String? = none
+            for item in items {
+                let inner = rule_json(data, item, deep + 1) else continue
+                let Json.Object(m) = inner else continue
+                if as_string(get(m, String("type")) ?? Json.Null) == some(String("minecraft:block")) {
+                    if let b = last_block(data, inner, deep + 1) {
+                        found = some(b)
+                    }
+                }
+            }
+            return found
+        }
+    }
+    return none
+}
+
+// The first rule in `rule`, depth first, that puts a block other than bedrock where a
+// `vertical_gradient` is true: the block's name and the gradient's `true_at_and_below`.
+fn deep_rule(data: Shared<Data>?, given: Json, min_y: i32, depth: i32, deep: i32) -> (String, i32)? {
+    let rule = rule_json(data, given, deep) else return none
+    match rule {
+        Json.Object(members) => {
+            if as_string(get(members, String("type")) ?? Json.Null) == some(String("minecraft:condition")) {
+                if let Json.Object(cond) = get(members, String("if_true")) ?? Json.Null {
+                    if as_string(get(cond, String("type")) ?? Json.Null) == some(String("minecraft:vertical_gradient")) {
+                        let then = rule_json(data, get(members, String("then_run")) ?? Json.Null, deep + 1) ?? Json.Null
+                        if let name = last_block(data, then, deep + 1) {
+                            if name != "minecraft:bedrock" {
+                                if let at = anchor_y(get(cond, String("true_at_and_below")) ?? Json.Null, min_y, depth) {
+                                    return some((name, at))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for m in members {
+                if m.key == "if_true" {
+                    continue
+                }
+                if let found = deep_rule(data, m.value, min_y, depth, deep + 1) {
+                    return some(found)
+                }
+            }
+        },
+        Json.Array(items) => {
+            for item in items {
+                if let found = deep_rule(data, item, min_y, depth, deep + 1) {
+                    return some(found)
+                }
+            }
+        },
+        _ => {},
+    }
+    return none
+}
+
+// The height a `VerticalAnchor` names: `absolute`, `above_bottom` or `below_top`.
+fn anchor_y(anchor: Json, min_y: i32, depth: i32) -> i32? {
+    let Json.Object(members) = anchor else return none
+    if let v = as_i32(get(members, String("absolute")) ?? Json.Null) {
+        return some(v)
+    }
+    if let v = as_i32(get(members, String("above_bottom")) ?? Json.Null) {
+        return some(min_y + v)
+    }
+    if let v = as_i32(get(members, String("below_top")) ?? Json.Null) {
+        return some(min_y + depth - 1 - v)
+    }
+    return none
 }
 
 // A biome source of `kind`, with `preset` if it's given.

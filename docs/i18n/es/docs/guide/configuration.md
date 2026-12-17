@@ -66,6 +66,26 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
 
+## Anti-xray {#anti-xray}
+
+Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `anti-xray=true`.
+
+- `anti-xray=true` envía cada bloque que vale la pena encontrar (una mena, un cofre u otro contenedor, un generador y similares) rodeado por sus seis lados de bloques opacos completos como la piedra que lo rodea: una mena en granito como granito, una en pizarra profunda como pizarra profunda. Lo que no está rodeado se envía tal cual. Cuando se rompe, se quema, explota o se empuja un bloque junto a uno oculto, el oculto se envía tal cual en el mismo tick, así que los jugadores nunca ven nada raro. Tampoco se envía la entidad de bloque de un cofre oculto, y la paleta de una sección nunca nombra un tipo oculto.
+- `anti-xray-fake-ores=veins` añade pequeñas vetas de menas falsas aquí y allá en lo hondo de la roca, de los tipos que se generan a esa altura; `full` envía como mena cada bloque de roca lo bastante profundo, las reales entre ellas, así que un cliente de x-ray ve un muro de menas. Nunca hay una falsa a menos de 5 bloques de aire, un fluido o un bloque que deje ver a través, y las falsas a las que se acerca una excavación se envían como lo que son antes de que el jugador llegue, así que minar nunca muestra una.
+- `anti-xray-line-of-sight=true` oculta también los mismos bloques en las paredes de las cuevas a las que no llega la luz del día. A cada jugador se le envían los que están a menos de 3 secciones (48 bloques) de la suya solo mientras una línea desde sus ojos llega a ellos, y más allá, hasta su distancia de visión, los de las cuevas unidas a la suya. Trabaja para cada jugador en cada tick, en dos hilos en segundo plano, así que es la capa costosa.
+- `anti-xray-extra-blocks` nombra más bloques que ocultar, por ID, separados por comas.
+
+Lo que oculta un chunk depende solo de sus bloques, nunca de quién mira, así que su paquete se calcula una vez, en los hilos que codifican paquetes, y lo comparten todos los jugadores a los que se envía. Con el anti-xray desactivado, cada paquete es byte a byte el de antes.
+
+| Ajuste | Por defecto | Qué hace |
+| --- | --- | --- |
+| `anti-xray` | `false` | Envía las menas, cofres, generadores y similares rodeados como la piedra que los rodea |
+| `anti-xray-fake-ores` | `false` | `false`, `veins` o `full`: menas falsas en lo hondo de la roca. `true` se lee como `veins` |
+| `anti-xray-line-of-sight` | `false` | Los oculta también en paredes de cuevas oscuras, hasta que un jugador puede verlos |
+| `anti-xray-extra-blocks` | vacío | Más bloques que ocultar, por ID, separados por comas, como `vault,trial_spawner` |
+
+Un cambio se aplica en el siguiente arranque, y el servidor dice al arrancar qué está activado. Mientras el anti-xray está activado, `/mspt` tiene una línea con su tiempo.
+
 ## Idioma {#language}
 
 Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`) y portugués de Brasil (`pt`).

@@ -1,0 +1,163 @@
+/// Checks that anti-xray (D2490) without `anti-xray-fake-ores` sends what it sent before fake ores
+/// came, byte for byte: seeded chunks of stone and deepslate with caves, ores, chests, water,
+/// lava and glass are written with normal mode and with line of sight's near hiding, and a hash of
+/// the bytes and of the block entities left out is checked against the hash the writer gave at
+/// 4087b5c91, the commit before fake ores, for the same chunks.
+module test.anti_xray_plain_bytes
+
+import registry.builtin.{builtin_entries}
+import world.anti_xray.{AntiXray, Scratch, Setup, Sky}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
+
+fn block_id(name: String) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn state(name: str) -> u32 {
+    let b = block_id(String(name))
+    return first_states()[b] + default_offsets()[b]
+}
+
+fn states_of(name: str) -> List<u32> {
+    let b = block_id(String(name))
+    let firsts = first_states()
+    var out = List<u32>()
+    for s in firsts[b]..firsts[b + 1] {
+        out.push(s)
+    }
+    return out
+}
+
+// A cheap random, a step of SplitMix64.
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.s = self.s + 0x9E3779B97F4A7C15u64
+        var x = self.s
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBu64
+        return x ^ (x >> 31)
+    }
+
+    fn below(mut self, n: u64) -> u64 {
+        return self.next() % n
+    }
+}
+
+// A chunk of deepslate below y 0 and stone to y 48, air above, with blobs of air, water and lava
+// for caves, and ores, chests, glass and granite here and there.
+fn chunk(table: BlockStates, d: mut Dice) -> Chunk {
+    var c = Chunk.new(table, -64, 24, 0)
+    let stone = state("stone")
+    let deepslate = state("deepslate")
+    for y in -64..48 {
+        for z in 0..16 {
+            for x in 0..16 {
+                _ = c.set_block(table, x, y, z, if y < 0 { deepslate } else { stone })
+            }
+        }
+    }
+    let holes: List<u32> = [AIR_STATE, AIR_STATE, AIR_STATE, state("water"), state("lava")]
+    for _ in 0..40 {
+        let (cx, cy, cz) = (i32.wrap(d.below(16u64)), -64 + i32.wrap(d.below(112u64)), i32.wrap(d.below(16u64)))
+        let r = 1 + i32.wrap(d.below(3u64))
+        let fill = holes[usize.wrap(d.below(u64(holes.len())))]
+        for y in cy - r..cy + r + 1 {
+            for z in cz - r..cz + r + 1 {
+                for x in cx - r..cx + r + 1 {
+                    if x >= 0 and x < 16 and z >= 0 and z < 16 and y >= -64 and (x - cx).abs() + (y - cy).abs() + (z - cz).abs() <= r {
+                        _ = c.set_block(table, x, y, z, fill)
+                    }
+                }
+            }
+        }
+    }
+    let kinds: List<u32> = [state("diamond_ore"), state("deepslate_diamond_ore"), state("iron_ore"), state("deepslate_iron_ore"), state("gold_ore"), state("chest"), state("glass"), state("granite"), state("redstone_ore"), state("spawner")]
+    for _ in 0..900 {
+        let (x, y, z) = (i32.wrap(d.below(16u64)), -64 + i32.wrap(d.below(112u64)), i32.wrap(d.below(16u64)))
+        _ = c.set_block(table, x, y, z, kinds[usize.wrap(d.below(u64(kinds.len())))])
+    }
+    return c
+}
+
+// The Overworld's anti-xray as the level makes it without fake ores: normal mode, or with
+// line of sight's near hiding where `ray`.
+fn engine(flags: List<u32>, ray: bool) -> AntiXray {
+    var hidden = List<u32>()
+    var traced = List<u32>()
+    for name in ["diamond_ore", "deepslate_diamond_ore", "iron_ore", "deepslate_iron_ore", "gold_ore", "redstone_ore"] {
+        if ray {
+            traced.extend(states_of(name))
+        } else {
+            hidden.extend(states_of(name))
+        }
+    }
+    hidden.extend(states_of("chest"))
+    hidden.extend(states_of("spawner"))
+    return AntiXray.new(Setup { hidden: hidden, traced: traced, lava: [state("lava")], low: state("deepslate"), high: state("stone"), split: 0, near: if ray { 3 } else { 0 }, ray: ray, air: AIR_STATE, water: state("water") }, flags)
+}
+
+fn fnv(h: u64, bytes: List<u8>) -> u64 {
+    var x = h
+    for b in bytes {
+        x = (x ^ u64(b)) * 0x100000001B3u64
+    }
+    return x
+}
+
+// The hash of every chunk's bytes and left-out block entities, a 3 by 3 of seeded chunks with
+// the middle one written with all four beside it and the rest with those of them that are there.
+fn hash(ray: bool) -> u64 {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let xray = engine(flags, ray)
+    var d = Dice { s: 2026u64 }
+    var chunks = List<Shared<Chunk>>()
+    for _ in 0..9 {
+        chunks.push(Shared(chunk(table, mut d)))
+    }
+    var h = 0xCBF29CE484222325u64
+    var s = Scratch()
+    for i in 0usize..9 {
+        let (x, z) = (i % 3usize, i / 3usize)
+        var around = List<Shared<Chunk>?>()
+        around.push(if x > 0 { some(chunks[i - 1usize].copy()) } else { none })
+        around.push(if x < 2 { some(chunks[i + 1usize].copy()) } else { none })
+        around.push(if z > 0 { some(chunks[i - 3usize].copy()) } else { none })
+        around.push(if z < 2 { some(chunks[i + 3usize].copy()) } else { none })
+        var out = List<u8>()
+        let left = chunks[i].value.write_sections_hidden(mut out, xray, around, mut s, Sky())
+        h = fnv(h, out)
+        for e in left {
+            h = fnv(h, [u8.wrap(e), u8.wrap(e >> 8), u8.wrap(e >> 16), u8.wrap(e >> 24)])
+        }
+    }
+    return h
+}
+
+pub fn main() {
+    let normal = hash(false)
+    let near = hash(true)
+    println("normal {normal}, near {near}")
+    if normal != NORMAL or near != NEAR_HASH {
+        panic("anti-xray without fake ores sends other bytes than before them: normal {normal}, want {NORMAL}; near {near}, want {NEAR_HASH}")
+    }
+    println("ok")
+}
+
+// What the writer gave at 4087b5c91, before fake ores.
+const NORMAL: u64 = 15325085050013547969u64
+const NEAR_HASH: u64 = 10190147291668749764u64
