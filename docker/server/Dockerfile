@@ -16,6 +16,7 @@ ARG CALCITE_TAG
 # them fails the build. Left empty, the release's SHA256SUMS is used.
 ARG CALCITE_SHA256_AMD64=""
 ARG CALCITE_SHA256_ARM64=""
+ARG CALCITE_X64_VARIANT=standard
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -26,10 +27,12 @@ RUN set -eu; \
       "") echo "CALCITE_TAG is required, as in --build-arg CALCITE_TAG=nightly-2026-12-13" >&2; exit 1 ;; \
       */*|*..*) echo "CALCITE_TAG is not a release tag: $CALCITE_TAG" >&2; exit 1 ;; \
     esac; \
-    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-      amd64) asset=calcite-linux-x64.tar.gz; want="$CALCITE_SHA256_AMD64" ;; \
-      arm64) asset=calcite-linux-arm64.tar.gz; want="$CALCITE_SHA256_ARM64" ;; \
-      *) echo "no Calcite build for ${TARGETARCH}" >&2; exit 1 ;; \
+    arch=${TARGETARCH:-$(dpkg --print-architecture)}; \
+    case "$arch:$CALCITE_X64_VARIANT" in \
+      amd64:standard) asset=calcite-linux-x64.tar.gz; want="$CALCITE_SHA256_AMD64" ;; \
+      amd64:v2) asset=calcite-linux-x64-v2.tar.gz; want="$CALCITE_SHA256_AMD64" ;; \
+      arm64:standard) asset=calcite-linux-arm64.tar.gz; want="$CALCITE_SHA256_ARM64" ;; \
+      *) echo "no Calcite build for $arch with CALCITE_X64_VARIANT=$CALCITE_X64_VARIANT" >&2; exit 1 ;; \
     esac; \
     base="https://github.com/ellipog/calcite/releases/download/${CALCITE_TAG}"; \
     curl -fsSL --retry 3 -o "$asset" "$base/$asset"; \

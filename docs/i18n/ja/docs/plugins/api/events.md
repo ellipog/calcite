@@ -126,6 +126,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `from` | `vec3` | いいえ | プレイヤーの現在位置。 |
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
 
 ## player_change_world
 
@@ -168,6 +169,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `str` | いいえ | メッセージ。 |
 | `filter_mask` | `nbt` | はい | バニラのフィルターマスク。`type` と、部分的に伏字にする場合は long 配列の `mask` が含まれます。 省略できます。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | はい | このメッセージを受け取らないプレイヤーのハンドル。省略時や空のリストでは誰も除外しません。リストを置き換えると以前の除外も置き換わります。送信者も除外できます。重複、期限切れ、プレイヤー以外のハンドルは無視されます。 省略できます。 |
 
 ## command_preprocess
 
