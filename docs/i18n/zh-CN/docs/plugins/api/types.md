@@ -823,6 +823,20 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 | `kind` | `u32` | 40 | `KnockbackKind` 值。 |
 | `flags` | `u32` | 44 | 位标志：1 表示原版使用受击者的随机数生成器抽取方向。当给定方向的 `x * x + z * z` 小于 1.0E-5 且抗性计算后仍有推力时，原版会这样做。 |
 
+### BlockPowerCall
+
+方块的 `redstone_power` 输入，位于 4 字节操作 ID 之后。 32 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | 世界的句柄。 |
+| `x` | `i32` | 8 | X。 |
+| `y` | `i32` | 12 | Y。 |
+| `z` | `i32` | 16 | Z。 |
+| `state` | `u32` | 20 | 方块状态的运行时 ID。 |
+| `face` | `u32` | 24 | 原版的方向索引，从读取方指向方块，依次为下、上、北、南、西、东。 |
+| `direct` | `u32` | 28 | 0 表示弱信号（`getSignal`），1 表示直接信号（`getDirectSignal`）。 |
+
 ### BlockRuleAnswer
 
 `block_rules` 的 `neighbor_changed` 和 `random_tick` 操作的返回值。 8 字节，按 4 字节对齐。
