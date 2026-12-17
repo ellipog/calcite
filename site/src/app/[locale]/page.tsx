@@ -19,6 +19,7 @@ import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, softwareLd, STUDIO, websiteLd } from '@/lib/ld';
 import { meta } from '@/lib/meta';
 import { compatibilityIndex, probeCases, uptime } from '@/lib/repo';
+import { PLUGIN_DOCS } from '@/lib/site';
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
 	const { locale } = await params;
@@ -80,7 +81,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 	const guides = [
 		{ icon: ICONS.world, path: '/docs/vanilla', label: h.worlds },
 		{ icon: ICONS.memory, path: '/benchmarks', label: h.cores },
-		{ icon: ICONS.plugin, path: '/plugins#sdk', label: h.plugins },
+		{ icon: ICONS.plugin, path: `${PLUGIN_DOCS}#sdk`, label: h.plugins },
 	];
 
 	return (
