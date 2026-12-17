@@ -15,7 +15,7 @@ export const revalidate = 60;
 export default async function StoreLayout({ children, params }: { children: React.ReactNode; params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
 	if (!isLocale(locale)) notFound();
-	const { asOf, projects } = await catalogue();
+	const { asOf, projects } = await catalogue(undefined, locale);
 	const names = Object.fromEntries([...projects.plugins, ...projects.ports].map((p) => [p.id, p.name]));
 	return (
 		<div className="store">

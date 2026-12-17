@@ -51,6 +51,7 @@ players = "no_client_install"
 - `license`: リリースのライセンス。256 バイト以内の SPDX ライセンス式で、`MIT` や `Apache-2.0 OR MIT` のように書きます。Mod の移植版の上流のライセンスは引き続き `license_or_permission` に書きます。
 - `notes`: このリリースの変更点。2000 文字以内で、複数行にできます。
 - `description_file`: アーカイブの `assets/` ディレクトリにある Markdown ファイル（`assets/description.md` など）で、ディレクトリのページでプラグインを説明します。UTF-8 で 20000 文字以内、タブと改行を除いてほかのテキストと同じ文字の規則に従います。ディレクトリはアップロード時にこれを確認してエントリの横に表示しますが、署名されたエントリには含まれません。
+- `translations_file`: `assets/translations.json` など、`assets/` に置く任意の UTF-8 JSON ファイルです。Studio から掲載情報のテーブルと一緒に書き出せます。`en`、`zh`、`ja`、`es`、`pt` をキーにします（例: `{"ja":{"summary":"拠点を保存する"}}`）。言語ごとに `name`、`summary`、Markdown の `description` を個別に上書きでき、省略した項目には既定の文章が使われます。ディレクトリはバンドルと一緒に翻訳を検証、審査し、署名付きエントリとは別に公開します。
 - `commands`: ディレクトリのページに載せる、プラグインのコマンドの使い方です。16 個まで、重複なし、それぞれ 128 文字以内で、`/` とコマンド名で始まります（`/home set <name>` など）。
 - `trailer`: プラグインの動画があるページへの `https://` リンクで、パスが必要です。規則は `homepage` と同じです。ディレクトリのページはこれにリンクし、再生はしません。説明と同じく、`commands` と `trailer` は署名されたエントリには含まれません。
 - `[[directory.compatibility]]`（1 行以上）: リリースが対応する Minecraft のバージョンとプロトコル、および動作する Calcite のバージョン。`plugin.toml` で `mc_version` や `protocol` を指定している場合、すべての行がそれに一致する必要があります。`players` は `no_client_install` か、プレイヤーが導入する Mod を示す `[directory.compatibility.players]` テーブルです。このテーブルには `mod`、`mod_version`、`loader`、`loader_version` と、Mod 名とバージョンを並べた省略可能な `dependencies` テーブルを書きます。エントリの各行には `[dependencies]` の必須依存関係が入ります。

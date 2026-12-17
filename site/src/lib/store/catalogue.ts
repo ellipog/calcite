@@ -1,6 +1,7 @@
 // The store's view of each project: its releases from the directory, newest first, with what its
 // pages show from the newest.
 
+import type { Locale } from '@/lib/i18n/config';
 import type { Tab } from './config';
 import type { Entry } from './directory';
 import { listingOf, type ApiListing, type Listing } from './listing';
@@ -30,31 +31,31 @@ export interface Project {
 export const ymd = (seconds: number) => new Date(Math.floor(seconds) * 1000).toISOString().slice(0, 10);
 
 /** A project from its releases, newest first. A port's newest release puts it under Mod Ports. */
-export function projectOf(releases: ApiListing[]): Project {
+export function projectOf(releases: ApiListing[], locale: Locale = 'en'): Project {
 	const latest = releases[0];
 	return {
 		id: latest.id,
-		name: latest.entry.name,
+		name: latest.translations?.[locale]?.name ?? latest.entry.name,
 		tab: latest.entry.port ? 'ports' : 'plugins',
 		releases: releases.map(({ entry, published }) => {
 			const version = entry.approval.version;
 			const at = published[version];
 			return { version, published: at ? ymd(at) : '', ...(entry.notes ? { notes: entry.notes } : {}), entry };
 		}),
-		listing: listingOf(latest),
+		listing: listingOf(latest, locale),
 		downloads: latest.downloads,
 		trend: latest.trend,
 	};
 }
 
 /** Each ID's newest release as a project, by tab, in the order given. */
-export function catalogueOf(listings: ApiListing[]): Record<Tab, Project[]> {
+export function catalogueOf(listings: ApiListing[], locale: Locale = 'en'): Record<Tab, Project[]> {
 	const out: Record<Tab, Project[]> = { plugins: [], ports: [] };
 	const seen = new Set<string>();
 	for (const l of listings) {
 		if (seen.has(l.id)) continue;
 		seen.add(l.id);
-		const p = projectOf([l]);
+		const p = projectOf([l], locale);
 		out[p.tab].push(p);
 	}
 	return out;
