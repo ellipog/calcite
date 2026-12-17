@@ -212,7 +212,9 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 省略可能な `filter_mask` は複合タグで、`type` は `pass_through`、`fully_filtered`、`partially_filtered` のいずれかです。部分マスクの `mask` は long 型配列で、最下位ビットから順に UTF-16 コード単位を示します。無効なマスクはサーバーに無視されます。
 
-`"command_preprocess"` は、コンソールコマンドに対してグローバルインスタンスでも実行されます。
+`"command_preprocess"` はパケットの署名検証後、コマンド実行前に発火します。プレイヤーの入力はそのリージョンでクライアント予算を使います。コンソールと RCON は `player` フィールドなしで、グローバルスコープのティック予算を使います。書き換え後のコマンドは送信者の現在の権限で解析されます。不正な書き換えは拒否され、署名は変更後のテキストに引き継がれません。
+
+`"player_teleport"` はコマンド、プラグイン、ポータル、エンダーパール、コーラスフルーツなどによる明示的なテレポートの前に、プレイヤーの現在のリージョンで発火します。`to` は絶対座標です。キャンセル、範囲外の座標、無効なワールドはテレポートを中止します。位置補正、リスポーン、乗り物やカメラへの追従では発火しません。
 
 `"player_respawn"` は、エンドのクレジット後も含め、サーバーがリスポーンパケットを送る前に発火します。ハンドラーは保存されたスポーン地点を変えずに、今回のリスポーンの `world` と `at` を変更できます。`"player_change_world"` は、リスポーン時も含め、プレイヤーが別のワールドに入った後に発火します。
 
@@ -277,6 +279,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` はそのハンドラー内だけで有効な読み取り専用スナップショットです。`inventory_size` と `inventory_get` で読み取れます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期されます。生成済みのアイテムはそのまま残ります。

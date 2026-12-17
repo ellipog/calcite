@@ -212,7 +212,9 @@ Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar
 
 O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_through`, `fully_filtered` ou `partially_filtered`. Em uma máscara parcial, `mask` é um vetor de inteiros longos cujos bits marcam unidades de código UTF-16, começando pelo bit menos significativo. O servidor ignora máscaras inválidas.
 
-`"command_preprocess"` também roda na instância global para comandos do console.
+`"command_preprocess"` roda após a validação das assinaturas do pacote e antes da execução do comando. Comandos do jogador usam sua região e o orçamento do cliente. Console e RCON usam o escopo global e o orçamento do tick, sem o campo `player`. O comando reescrito usa as permissões atuais do remetente. Substituições inválidas são rejeitadas e o texto alterado não herda assinaturas.
+
+`"player_teleport"` dispara na região atual do jogador antes de um teletransporte explícito, inclusive por comando, plugin, portal, pérola do Ender ou fruta do coro. `to` é absoluto. Cancelar, indicar um destino fora dos limites ou um mundo inválido impede o teletransporte. Correções de posição, renascimentos e deslocamentos herdados de um veículo ou câmera não disparam o evento.
 
 `"player_respawn"` dispara antes que o servidor envie o pacote de renascimento, inclusive após os créditos do End. Um handler pode mudar `world` e `at` para esse renascimento sem mudar o ponto salvo. `"player_change_world"` dispara após o jogador entrar em outro mundo, inclusive ao renascer.
 
@@ -277,6 +279,6 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O campo `inventory` é uma cópia somente para leitura, válida apenas durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Cancelar impede a abertura do menu e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

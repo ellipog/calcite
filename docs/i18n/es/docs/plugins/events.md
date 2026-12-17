@@ -212,7 +212,9 @@ Un jugador que un reinicio en caliente trajo consigo recibe `"hot_restart_adopt"
 
 El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pass_through`, `fully_filtered` o `partially_filtered`. En una máscara parcial, `mask` es un arreglo de enteros largos cuyos bits marcan unidades de código UTF-16, empezando por el bit menos significativo. El servidor ignora las máscaras no válidas.
 
-`"command_preprocess"` también se ejecuta en la instancia global para los comandos de consola.
+`"command_preprocess"` se ejecuta tras validar las firmas del paquete y antes de ejecutar el comando. Los comandos del jugador usan su región y el presupuesto del cliente. La consola y RCON usan el ámbito global y el presupuesto del tick, sin el campo `player`. El reemplazo usa los permisos actuales del remitente. Se rechazan los reemplazos inválidos y las firmas no se transfieren al texto modificado.
+
+`"player_teleport"` se dispara en la región actual del jugador antes de un teletransporte explícito, incluidos los de comandos, plugins, portales, perlas de Ender o frutas de chorus. `to` es absoluto. Cancelar, indicar un destino fuera de los límites o un mundo inválido impide el teletransporte. Las correcciones de posición, reapariciones y desplazamientos heredados de un vehículo o cámara no lo disparan.
 
 `"player_respawn"` se dispara antes de que el servidor envíe el paquete de reaparición, incluso después de los créditos del End. Un manejador puede cambiar `world` y `at` para esa reaparición sin cambiar el punto guardado. `"player_change_world"` se dispara después de que el jugador entra en otro mundo, también al reaparecer.
 
@@ -277,6 +279,6 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
 
 El evento `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. Su `inventory` es una instantánea de solo lectura válida durante ese manejador. Se lee con `inventory_size` e `inventory_get`. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.

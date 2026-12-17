@@ -212,7 +212,9 @@ A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"pla
 
 The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully_filtered`, or `partially_filtered`. For a partial mask, `mask` is a long array whose bits mark UTF-16 code units, least significant bit first. The server ignores an invalid mask.
 
-`"command_preprocess"` also runs in the global instance for console commands.
+`"command_preprocess"` runs after packet signature checks and before command execution. Player input runs in the player's region on the client budget. Console and RCON input runs globally on the tick budget, without a `player` field. A rewrite is parsed with the sender's current permissions; an invalid replacement is rejected, and signatures never carry over to changed text.
+
+`"player_teleport"` fires in the player's current region before an explicit teleport, including commands, plugin teleports, portals, ender pearls and chorus fruit. `to` is absolute. Cancelling or ending with an out-of-bounds point or invalid world stops the teleport. Position corrections, respawns and moves inherited from a vehicle or camera do not fire it.
 
 `"player_respawn"` fires before the server sends the respawn packet, including after the End credits. A handler can change `world` and `at` for this respawn without changing the saved spawn point. `"player_change_world"` fires after the player enters a different world, including on respawn.
 
@@ -277,6 +279,6 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.
