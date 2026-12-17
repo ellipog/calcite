@@ -29,6 +29,9 @@ const HEADER: usize = 8192
 const EXTERNAL_SECTORS: i64 = 256
 // The flag on a chunk's compression byte that says its bytes are in its own file.
 const EXTERNAL_FLAG: u8 = 128
+// The most a chunk's bytes may inflate to: 32 MiB, far beyond a real chunk and the same limit
+// its rests have, so a small compressed stream can't expand to fill memory.
+const INFLATE_LIMIT: usize = 33554432
 
 /// How a chunk's bytes are compressed, vanilla's `RegionFileVersion`, which server.properties
 /// picks by `region-file-compression`.
@@ -966,23 +969,24 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
         lines.push(Entry.error("Chunk {show(pos)} has invalid chunk stream version {i8.wrap(id)}"))
         return (false, none)
     }
-    let limit: usize = 2147483648
+    let limit = INFLATE_LIMIT
     let est = ((to - from) * 4usize).max(4096usize).min(262144usize)
     out.reserve(est)
     var cut: ReadError? = none
+    var stopped = false
     match compression {
         // A stream that wants a dictionary ends where it asks, as `InflaterInputStream` ends it.
         // One that ends early fails where its reader asks for more than it gave, `fill`, as does
         // a gzip stream's trailer, which is read past its data.
         Compression.Gzip => match zlib_decompress(bytes, from, to, Format.Gzip, limit, mut out) {
-            ok(_) => {},
+            ok(ended) => stopped = not ended,
             err(ZipError.Dictionary) => {},
             err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, true)),
             err(ZipError.Checksum) => cut = some(zip_error(ZipError.Checksum, true)),
             err(e) => fail zip_error(e, true),
         },
         Compression.Deflate => match zlib_decompress(bytes, from, to, Format.Zlib, limit, mut out) {
-            ok(_) => {},
+            ok(ended) => stopped = not ended,
             err(ZipError.Dictionary) => {},
             err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, false)),
             err(e) => fail zip_error(e, false),
@@ -998,10 +1002,13 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
             }
         },
         Compression.Lz4 => match lz4_decompress(bytes, from, to, limit, mut out) {
-            ok(_) => {},
+            ok(ended) => stopped = not ended,
             err(Lz4Error.Truncated) => fail ReadError { exception: String("EOFException"), message: String("Stream ended prematurely") },
             err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
         },
+    }
+    if stopped {
+        fail ReadError { exception: String("IOException"), message: "Chunk {show(pos)} inflates past {limit} bytes" }
     }
     return (true, cut)
 }

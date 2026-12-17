@@ -7,6 +7,7 @@ The public site, and the brand guide and component sheet behind it. It's a Next.
 ```sh
 cd site
 bun install
+bun run data
 bun run dev
 ```
 
@@ -114,6 +115,8 @@ The first section under the hero is hot restarts and crash recovery: a lead, two
 The lanes (`src/components/site/restart-strip.tsx`) draw a tick as it happens, 20 a second, the newest at the window's right edge, each a bar that moves left a step a tick. The upper lane is Calcite's and the lower one stops and saves as vanilla does. The line under a lane is its players' connection. "restart" freezes Calcite's lane for the measured freeze, about three ticks, with its line unbroken, and stops the lower lane, whose line goes to a dot a tick until "Start it again" is pressed. "Crash it" draws the ticks a crash rolls back half-tone, a third of a second in Calcite's lane and everything in view in the lower one, then holds Calcite's lane for the seconds players took to be back in play. What happened is said over each gap and moves with it. The page opens with a restart a few seconds back and the lower lane started again since, so the lanes say what they're for before anything is pressed. Left alone for nine seconds, the page restarts them itself, and starts the lower lane again two and a half seconds later, a wait that stands for someone doing it by hand and isn't a measurement. They run only while on screen. With reduced motion they're still, with a restart and a crash already drawn, and the buttons are gone.
 
 ### The scenarios
+
+Compatibility search opens a scenario's notes and step definitions on the site. `bun run data` generates these details from `src/rig/session.calx` into `public/generated/scenarios/`. Run it again after editing the rig while developing the site. The definitions describe coverage, not test results.
 
 By "Vanilla parity", under the strip of steps, is a wall of squares (`src/components/site/scenario-wall.tsx`), one for each scenario the protocol bot plays on vanilla and on Calcite: the names in `known_scenario()` in `src/rig/session.calx`, in its order. They fill in as the wall comes into view. Then one at a time is picked out and named under the wall, a step every 1.4 seconds, well apart, so the names can be read without pointing. Pointing at a square names it, as do the arrow keys with the wall in focus. The count in the text beside it is rounded down to a hundred, so it stays true between deploys as scenarios are added; the wall has them all as of the last build.
 
