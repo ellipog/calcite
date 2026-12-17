@@ -62,8 +62,8 @@ As visualizações só são enviadas aos jogadores selecionados. Sair apaga a vi
 Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos, mas o modo do placar não pode mudar.
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` é obrigatório. `progress` é um ponto flutuante de 0 a 1 (padrão 1). Os inteiros `color`, `overlay` e `flags` valem 0 por padrão e aceitam 0–6, 0–4 e 0–7.
-- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada).
-- `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão.
+- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada). `mode: list` e `mode: below_name` aceitam `title` e um composto `scores` com até 64 nomes (até 40 bytes cada) associados a inteiros NBT. O maior identificador prevalece em cada posição de exibição. Ao removê-lo, volta a próxima sobreposição ou o objetivo atual do mundo.
+- `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
 
 ## Blocos falsos {#fake-blocks}
 

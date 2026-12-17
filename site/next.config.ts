@@ -5,9 +5,12 @@ import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 // that's only a page extension under `next dev`, or in a build made with CALCITE_INTERNAL=1. A
 // production build doesn't see them at all, so they're not routes, not bundled, and 404.
 export default function config(phase: string): NextConfig {
-	const internal = phase === PHASE_DEVELOPMENT_SERVER || process.env.CALCITE_INTERNAL === '1';
+	const dev = phase === PHASE_DEVELOPMENT_SERVER;
+	const internal = dev || process.env.CALCITE_INTERNAL === '1';
 	return {
 		pageExtensions: internal ? ['internal.tsx', 'tsx', 'ts'] : ['tsx', 'ts'],
+		experimental: { globalNotFound: true },
+		typescript: { tsconfigPath: dev ? 'tsconfig.dev.json' : 'tsconfig.json' },
 		reactStrictMode: true,
 		poweredByHeader: false,
 		// The stylesheet stays a file. Next's experimental inlineCss saves the request the first paint

@@ -649,7 +649,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, flags) == 0, "CalciteV1Abi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, fly_speed) == 4, "CalciteV1Abilities.fly_speed is at 4");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, walk_speed) == 8, "CalciteV1Abilities.walk_speed is at 8");
 
-/* A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. */
+/* A custom block's `tick` or `random_tick` callback payload after the 4-byte callback bit, or the
+ * provider's `random_tick` input after the op ID.
+ */
 typedef struct CalciteV1BlockTickCall {
     uint64_t world;
     int32_t x;
@@ -949,7 +951,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, state) == 20, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, face) == 24, "CalciteV1BlockPowerCall.face is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, direct) == 28, "CalciteV1BlockPowerCall.direct is at 28");
 
-/* What `block_rules`' `neighbor_changed` op answers. */
+/* What the `block_rules` ops `neighbor_changed` and `random_tick` answer. */
 typedef struct CalciteV1BlockRuleAnswer {
     uint32_t action;
     uint32_t state;

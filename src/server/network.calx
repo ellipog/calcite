@@ -24,6 +24,7 @@ import server.tick_rate.{Sprinting, TickRate}
 import server.properties.{parse_connection_ids}
 import java.properties.{Properties}
 import java.long_set.{LongOpenHashSet}
+import java.object_set.{StringOpenHashSet}
 import java.uuid.{Uuid}
 import json.gson.{pretty_plain}
 import json.tree.{Json, Member, parse as parse_json}
@@ -88,6 +89,7 @@ import plugin.virtual_dialog.{Dialog, action_path, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
 import protocol.common.{ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
+import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
@@ -98,9 +100,9 @@ import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerCh
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
-import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
+import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
-import plugin.block_rules.{neighbor_input, power_answer, power_input, rule_answer, rule_handler}
+import plugin.block_rules.{neighbor_input, power_answer, power_input, random_tick_input, rule_answer, rule_handler}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPECIAL_TARGETS, SpawnChoice, spawn_choices, spawning_handler, spawning_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
@@ -1048,7 +1050,6 @@ struct Projected {
 // handed over its writes.
 enum LogTell {
     Prune(u64)
-    Repeat(u64)
     Base(u64)
 }
 
@@ -1894,7 +1895,7 @@ unsafe fn count_at(addr: u64) -> u64 {
     return unsafe { cell.as_ptr().cast<*u64>().read().read() }
 }
 
-// What the chain of claims `c`'s frame has for `ask`'s block makes of `neighbor_changed`, called
+// What the chain of claims `c`'s frame has for `ask`'s block makes of its op, called
 // through `dr` (CAL-2203): `MidCall` where the host is in another plugin's call, whose bindings
 // the call would take over; else the chain's answer. That's `Vanilla` where the block has no
 // chain for the op, or its first plugin is disabled, as a fault earlier in the tick disables it,
@@ -1904,7 +1905,11 @@ unsafe fn count_at(addr: u64) -> u64 {
 fn rule_call(dr: mut Driver, c: RuleCaller, ask: RuleAsk, lent: LentLevel, time: i64) -> RuleCall {
     if dr.host.bindings.service_ctx != 0 { return RuleCall.MidCall }
     let is_power = match ask { RuleAsk.Power(_) => true, _ => false }
-    let op = if is_power { PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER } else { PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED }
+    let op = match ask {
+        RuleAsk.Neighbor(_) => PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED,
+        RuleAsk.Power(_) => PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER,
+        RuleAsk.RandomTick(_) => PROVIDER_BLOCK_RULES_OP_RANDOM_TICK,
+    }
     let (block, x, y, z) = ask.target()
     let chain = rule_chain(dr.host, c.frame, block, op) else return RuleCall.Answered(RuleAction.Vanilla)
     let (i, claim) = chain[0]
@@ -1929,6 +1934,7 @@ fn rule_call(dr: mut Driver, c: RuleCaller, ask: RuleAsk, lent: LentLevel, time:
     dr.host.bindings.mob = some(MobCall { provider: PROVIDER_BLOCK_RULES, op: op, entity: 0, acting: false, seed: first, mobs: c.frame.mobs.copy(), index: c.frame.index.copy(), claim: claim, chain: layers, wires: wires })
     let input = match ask {
         RuleAsk.Neighbor(a) => neighbor_input(world, a, entry_handle(REGISTRY_BLOCK, a.source).raw),
+        RuleAsk.RandomTick(a) => random_tick_input(world, a),
         RuleAsk.Power(a) => power_input(world, a),
     }
     let (handler, slot) = rule_handler(op)
@@ -5697,6 +5703,7 @@ pub struct Network {
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
+    read_owners_revision: u64? = none
     rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
@@ -5720,6 +5727,10 @@ pub struct Network {
     // the records taken before (CAL-1976), and the saver's reply to come saying whether its
     // journal let go of its own (CAL-1945).
     journal_prune_logs: (u64, u64, Receiver<bool>)? = none
+    // Both writers stamp entity records here at capture, before their IO can run out of order.
+    // The log uses the next tick after a snapshot. The next snapshot wins a tie with a log
+    // record, as it is captured later.
+    journal_entity_tick: u64? = none
     journal_clean_due: bool = false
     // The stores whose last flush failed as the server stopped, by their folder and dimension,
     // which lost what they were handed: the stop keeps the journal for them (CAL-1882).
@@ -9780,6 +9791,18 @@ impl Network {
         self.console_lines.push(line.copy())
     }
 
+    pub fn take_console_lines(mut self) -> List<String> {
+        let lines = self.console_lines.copy()
+        self.console_lines.clear()
+        return lines
+    }
+
+    pub fn restore_console_lines(mut self, lines: own List<String>) {
+        var queued = lines
+        queued.extend(self.take_console_lines())
+        self.console_lines = queued
+    }
+
     // `handleConsoleInputs`, after the tick's connections, as the dedicated server's
     // `tickConnection` runs it (D432): each line typed into the console since, in the order it
     // came, as a command from the console, which may run any, as `Commands.performPrefixedCommand`
@@ -9902,9 +9925,10 @@ impl Network {
     /// the `Performance stats`' `Random tick rate`, the game rule; and its `Active Data Packs`,
     /// once a reload has changed them (CAL-958); its `Available Data Packs`, once they've been
     /// found again, and the errors it caught and carried on from (CAL-1131).
-    pub fn watchdog_details(self) -> ServerNow {
+    pub fn watchdog_details(self, level_stats: bool = false) -> ServerNow {
         var players_shown = String()
         var n = 0
+        var by_level = Map<usize, usize>()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -9915,13 +9939,44 @@ impl Network {
                 }
                 players_shown.push_str("ServerPlayer['{player_name(con)}'/{con.player.entity_id}, l='ServerLevel[{self.level_name}]', x={format_fixed(con.player.x, 2)}, y={format_fixed(con.player.y, 2)}, z={format_fixed(con.player.z, 2)}]")
                 n += 1
+                if level_stats {
+                    let d = con.player.dim
+                    by_level.insert(d, (by_level.get(d) ?? 0) + 1)
+                }
             }
         }
         var available: String? = none
         if let known = self.packs_known {
             available = some(pack_list(known))
         }
-        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
+        var stats = List<String>()
+        if level_stats {
+            for d in self.all_levels() {
+                let players = by_level.get(d) ?? 0
+                var types = List<String>()
+                var manager = String("0,0,0,0,0,0,0")
+                if let es = self.entities[d] {
+                    let (known, sections) = es.list.watchdog_counts(mut types)
+                    for (id, tag) in es.kept {
+                        if not es.list.hidden(id) {
+                            if let Tag.Compound(data) = tag {
+                                if data.contains("id") {
+                                    if let Tag.Str(name) = data["id"] {
+                                        types.push(name.copy())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    manager = "{known + es.kept.len()},{types.len()},{sections},{es.loads.len()},{es.visible.len()},{es.inbox.len()},{es.to_unload.len()}"
+                }
+                let block_types = self.levels[d].watchdog_block_entity_types()
+                let (block_ticks, fluid_ticks) = self.levels[d].tick_count()
+                let chunks = self.levels[d].dm.visible_chunk_count()
+                stats.push("{self.world.dims[d].id}: players: {players}, entities: {manager} [{watchdog_type_counts(types)}], block_entities: {block_types.len()} [{watchdog_type_counts(block_types)}], block_ticks: {block_ticks}, fluid_ticks: {fluid_ticks}, chunk_source: {chunks}")
+            }
+        }
+        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", level_stats: stats.join(",\n"), packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
     }
 
     /// What asks each started dimension's generator what it's working on, by the dimension's
@@ -10949,7 +11004,7 @@ impl Network {
             }
             let id = self.world.dims[d].id.copy()
             let slug = "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")
-            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}" }))
+            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
         }
         return out
     }
@@ -11236,7 +11291,9 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.tick = tick
-        saving.snapshot(tick, saves, live, batch_seq)
+        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
+        self.journal_entity_tick = some(snapshot_tick + 1)
+        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
         self.saving = some(saving)
         // A batch after an autosave, once light's handed the chunk savers what the autosave gave
         // it, the chunk and entity threads asked to say once they've written what it handed them
@@ -11404,6 +11461,10 @@ impl Network {
                         tags.push(es.list.saved(id))
                     }
                 }
+            }
+            if not tags.is_empty() {
+                // A later empty write must clear this snapshot even if the region is already empty.
+                es.empty.remove(k)
             }
             out.push(Save.Entities(folder.copy(), pos, if tags.is_empty() { none } else { write_entities(pos, some(tags)) }))
         }
@@ -11578,12 +11639,7 @@ impl Network {
                 // The saver's journal first, the entity threads' logs only once it says no file
                 // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
                 // newer than the saver's snapshot of it, which a recovery reading the snapshot
-                // without the write would put back. Till then, from here, each log writes a
-                // repeat of a record of `asked` or before again, as it would with that record let
-                // go of, so the repeat's tick is never behind a snapshot taken since. Neither
-                // journal leaves a record out as the same as one taken before its last base
-                // anyway, which covers it (CAL-1976).
-                self.tell_entity_logs(LogTell.Repeat(asked))
+                // without the write would put back.
                 if let reply = saving.prune(gen) {
                     self.journal_prune_logs = some((asked, gen, reply))
                 }
@@ -11639,7 +11695,6 @@ impl Network {
                 var jobs = j
                 match tell {
                     LogTell.Prune(gen) => jobs.prune(gen),
-                    LogTell.Repeat(tick) => jobs.repeat_through(tick),
                     LogTell.Base(gen) => jobs.base(gen),
                 }
                 es.jobs = some(jobs)
@@ -11690,26 +11745,36 @@ impl Network {
     /// Once a stopping server has written all it was handed, its rescue journal removed: the world
     /// is whole (CAL-1040). Called as the loop runs.
     pub fn settle_journal(mut self) {
+        if let warning = self.settle_journal_warning() { self.logs.push(warning) }
+    }
+
+    fn settle_journal_warning(mut self) -> Entry? {
         if self.journal_clean_due and self.saves_away() == 1 {
             self.journal_clean_due = false
-            self.journal_clean()
+            return self.journal_clean()
         }
+        return none
+    }
+
+    pub fn settle_journal_to(mut self, out: mut Log) {
+        // A replay has no journal or live store flush to report.
+        if let warning = self.settle_journal_warning() { out.entry("Server thread", warning) }
     }
 
     // A clean stop's saves handed over: the journal's removed once they're written (CAL-1039).
     // Where a store's last flush failed, what it was handed is lost, and the journal's kept with
     // a warning naming it, for the next start to recover (CAL-1882).
-    fn journal_clean(mut self) {
+    fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
         if not self.journal_unflushed.is_empty() {
             let en = restart_stores(Locale.En, self.journal_unflushed.copy())
             let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
-            self.logs.push(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
-            return
+            return some(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
         }
-        var saving = self.saving.take() else return
+        var saving = self.saving.take() else return none
         saving.clean()
         self.saving = some(saving)
+        return none
     }
 
     // That the store of `kind`, `region`, `poi` or `entities`, in dimension `d` failed its last
@@ -12718,11 +12783,32 @@ impl Network {
         actors.reconcile(self.regions.layout)
         self.live_actors = some(actors)
         self.reconcile_tick_owners()
+        self.reconcile_read_owners()
     }
 
     fn reconcile_tick_owners(mut self) {
         for d in 0..self.levels.len() {
             self.levels[d].reconcile_tick_owners(d, self.regions.entity_owners)
+        }
+    }
+
+    fn reconcile_read_owners(mut self) {
+        let revision = self.regions.entity_owners_revision()
+        if self.read_owners_revision == some(revision) {
+            return
+        }
+        self.read_owners_revision = some(revision)
+        var owners: Shared<Owners>? = none
+        for d in 0..self.levels.len() {
+            let ids = self.regions.entity_owners.regions_in(d)
+            if ids.len() <= 1 {
+                self.levels[d].use_whole_reads()
+                continue
+            }
+            if owners == none {
+                owners = some(Shared(self.regions.entity_owners.copy()))
+            }
+            self.levels[d].reconcile_read_owners(d, owners!.copy(), ids)
         }
     }
 
@@ -21925,6 +22011,11 @@ impl Network {
         return some(regions.value.ids[k])
     }
 
+    /// How many sources have a pregen choice, for tests.
+    pub fn pregen_choices_len(self) -> usize {
+        return self.choices.len()
+    }
+
     /// The level `d`'s `mined_answers`, for tests (CAL-1685).
     pub fn mined_answers(self, d: usize) -> usize {
         return self.levels[d].mined_answers()
@@ -22353,6 +22444,7 @@ impl Network {
         }
         if self.live_actors != none {
             self.reconcile_tick_owners()
+            self.reconcile_read_owners()
         }
         if let prior = self.lockstep_topology {
             let (logical, actors) = self.lockstep_region_counts()
@@ -38237,7 +38329,7 @@ impl Network {
                 _ = stand.living.body.random.next_float()
                 es.list.give_back_stand(stand)
             }
-            let by = StandHurter { mob_without_griefing: not source.stand_cause and not self.world.mob_griefing }
+            let by = stand_hurter_of(source, self.world.mob_griefing)
             let (back, _) = self.shoot_stand(es, d, id, source, by, false, false)
             self.put_entities(d, back)
         } else if self.entities[d]!.list.is_crystal(id) or self.entities[d]!.list.is_boat(id) or self.entities[d]!.list.is_cart(id) {
@@ -57091,9 +57183,9 @@ impl Network {
     // next to none; else each entity in the box twice its radius and a block more about its
     // middle, `getEntities`, but what it came from, the players, no spectators, among the rest by
     // the sections they're in (CAL-291), each that doesn't ignore it, `ignoreExplosion`, and is
-    // within twice its radius, how much of each it sees worked out first, `getSeenPercent`, as
-    // nothing's blocks change till all are hurt; then each hurt in that order, `blast_entity`,
-    // `blast_player`. The ender dragons' parts it finds after them, but those of what it
+    // within twice its radius. Each victim's exposure, `getSeenPercent`, is read immediately
+    // before it is hurt, so damage callbacks can change the blocks the next victim sees.
+    // The ender dragons' parts it finds after them, but those of what it
     // came from, `parts_reached`, each hurt after the players, its dragon through it (D667). What
     // it came from doesn't hurt one on its team where that allows no friendly fire, only pushes it,
     // `doTeamsAllowDamage` (CAL-1370). The players it pushed but a spectator or one in
@@ -57105,150 +57197,31 @@ impl Network {
         let reach = f64(e.reach())
         let area = Aabb { min_x: f64(mth_floor(e.x - reach - 1.0)), min_y: f64(mth_floor(e.y - reach - 1.0)), min_z: f64(mth_floor(e.z - reach - 1.0)), max_x: f64(mth_floor(e.x + reach + 1.0)), max_y: f64(mth_floor(e.y + reach + 1.0)), max_z: f64(mth_floor(e.z + reach + 1.0)) }
         let resistance = attribute_id(String("explosion_knockback_resistance")) ?? 0u32
-        var blasted = List<Blasted>()
         if self.movement == none {
             self.movement = some(MovementStates.new(f))
         }
-        var m = self.movement.take() else return
         var all = self.take_entities(d)
         var remote = Map<i32, ((i64, i64), Reached)>()
         let cands = all.list.blast_candidates(area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
-        // Each one's clips that are wholly in the explosion's L1 cube are left for the level to make
-        // with the rest at once, `seen_take`; any other read of the level makes those left first.
-        var deferred = List<usize>()
-        for r in cands {
-            var tried: (Blasted?, usize)? = none
-            if not r.is_player {
-                let before = self.levels[d].reads_waiting()
-                let (got, later) = blasted_defer_at_level(f, m, mut self.levels[d], e, r, r.flying)
-                if self.levels[d].first_unloaded_read(before) == none {
-                    if let b = got {
-                        if later {
-                            deferred.push(blasted.len())
-                        }
-                        blasted.push(b)
-                    }
-                    continue
-                }
-                var have = got
-                if later {
-                    let vals = self.levels[d].seen_take(f, m)
-                    let start = vals.len() - deferred.len() - 1
-                    for i in 0usize..deferred.len() {
-                        blasted[deferred[i]].exposure = vals[start + i]
-                    }
-                    deferred.clear()
-                    if let b = mut have {
-                        b.exposure = vals[vals.len() - 1]
-                    }
-                }
-                tried = some((have, before))
-            }
-            if not deferred.is_empty() {
-                let vals = self.levels[d].seen_take(f, m)
-                for i in 0usize..deferred.len() {
-                    blasted[deferred[i]].exposure = vals[i]
-                }
-                deferred.clear()
-            }
-            // `getSeenPercent`'s clips read a chunk that isn't full there and then, `getChunk`
-            // waiting for it, `managedBlock`: where one's read, the entities and states are put
-            // back for a main-thread pass, `read_now`, and the clips go again once it's full
-            // (CAL-904). Where it can't be, it's read as nothing, as before.
-            loop {
-                var before: usize = 0
-                var got: Blasted? = none
-                if let (have, at) = tried.take() {
-                    got = have
-                    before = at
-                } else {
-                    before = self.levels[d].reads_waiting()
-                    if r.is_player {
-                        let slot = self.player_slot(d, r.id) else break
-                        got = self.blasted_player(f, m, d, e, slot, area, resistance)
-                    } else {
-                        got = blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
-                    }
-                }
-                let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
-                    if let b = got {
-                        blasted.push(b)
-                    }
-                    break
-                }
-                self.put_entities(d, all)
-                self.movement = some(m)
-                let loaded = self.seen_read_now(d, at, waiting)
-                all = self.take_entities(d)
-                m = self.movement.take() ?? panic("the movement states are taken already")
-                if not loaded {
-                    if let b = got {
-                        blasted.push(b)
-                    }
-                    break
-                }
-            }
-        }
-        if not deferred.is_empty() {
-            let vals = self.levels[d].seen_take(f, m)
-            for i in 0usize..deferred.len() {
-                blasted[deferred[i]].exposure = vals[i]
-            }
-        }
         let parts = all.list.parts_reached(area, e.source ?? -1)
-        var parts_blasted = List<(Blasted, (i32, (i64, i64))?)>()
-        var kept_all: LevelEntities? = none
-        if parts.is_empty() {
-            kept_all = some(all)
-        } else {
-            self.put_entities(d, all)
-            for r in parts {
-                loop {
-                    let before = self.levels[d].reads_waiting()
-                    let got = blasted_at_level(f, m, mut self.levels[d], e, r, false)
-                    let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
-                        if let b = got {
-                            parts_blasted.push((b, r.remote_dragon))
-                        }
-                        break
-                    }
-                    self.movement = some(m)
-                    let loaded = self.seen_read_now(d, at, waiting)
-                    m = self.movement.take() ?? panic("the movement states are taken already")
-                    if not loaded {
-                        if let b = got {
-                            parts_blasted.push((b, r.remote_dragon))
-                        }
-                        break
-                    }
-                }
-            }
-        }
-        self.movement = some(m)
-        if blasted.is_empty() and parts_blasted.is_empty() {
-            if let es = kept_all.take() {
-                self.put_entities(d, es)
-            }
-            return
-        }
-        // What it came from hurts only what its team allows, `doTeamsAllowDamage` (CAL-1370): none on
-        // its team where that doesn't allow friendly fire, as a team is allied only to itself.
-        let teamed = kept_all.take() ?? self.take_entities(d)
-        if not remote.is_empty() or parts_blasted.any(|hit| hit.1 != none) {
-            self.observe_mob_gear(d, d, teamed.list, source.cause)
+        if not remote.is_empty() or parts.any(|r| r.remote_dragon != none) {
+            self.observe_mob_gear(d, d, all.list, source.cause)
         }
         let from_team = match e.source {
-            some(s) => self.entity_team_serial(teamed.list, s),
+            some(s) => self.entity_team_serial(all.list, s),
             none => none,
         }
-        if from_team != none and not teamed.list.friendly_fire(from_team) {
-            for i in 0..blasted.len() {
-                blasted[i].spared = self.entity_team_serial(teamed.list, blasted[i].id) == from_team
-            }
-        }
-        var taken: LevelEntities? = some(teamed)
         let kb_mult = knockback_multiplier(e, false)
-        for b in blasted {
+        var taken: LevelEntities? = some(all)
+        for r in cands {
+            var b = self.blast_exposure(d, f, e, r, area, resistance, mut taken) else continue
+            if from_team != none {
+                if taken != none {
+                    b.spared = not taken!.list.friendly_fire(from_team) and self.entity_team_serial(taken!.list, b.id) == from_team
+                } else if let es = self.entities[d] {
+                    b.spared = not es.list.friendly_fire(from_team) and self.entity_team_serial(es.list, b.id) == from_team
+                }
+            }
             if let slot = b.slot {
                 if let es = taken.take() {
                     self.put_entities(d, es)
@@ -57290,18 +57263,46 @@ impl Network {
                 }
             }
         }
-        if not parts_blasted.is_empty() {
-            var later = taken.take() ?? self.take_entities(d)
-            for (b, dragon) in parts_blasted {
-                if let (id, uuid) = dragon {
-                    later.list.mail(EntityMail.Area(id, uuid, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
-                } else {
-                    later = self.blast_entity(later, d, e, source, b)
-                }
+        for r in parts {
+            let b = self.blast_exposure(d, f, e, r, area, resistance, mut taken) else continue
+            var es = taken.take() ?? self.take_entities(d)
+            if let (id, uuid) = r.remote_dragon {
+                es.list.mail(EntityMail.Area(id, uuid, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
+            } else {
+                es = self.blast_entity(es, d, e, source, b)
             }
-            self.put_entities(d, later)
-        } else if let es = taken.take() {
+            taken = some(es)
+        }
+        if let es = taken.take() {
             self.put_entities(d, es)
+        }
+    }
+
+    // `getSeenPercent` finishes before hurting this victim. If its clips ask for a chunk that
+    // isn't full, put back the entity and movement state for the main-thread pass, then retry
+    // just this victim (CAL-904).
+    fn blast_exposure(mut self, d: usize, f: Facts, e: Explosion, r: Reached, area: Aabb, resistance: u32, taken: mut LevelEntities?) -> Blasted? {
+        loop {
+            let before = self.levels[d].reads_waiting()
+            let m = self.movement.take() ?? panic("the movement states are taken already")
+            let got = if r.is_player {
+                if let slot = self.player_slot(d, r.id) { self.blasted_player(f, m, d, e, slot, area, resistance) } else { none }
+            } else {
+                blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
+            }
+            self.movement = some(m)
+            let (at, waiting) = self.levels[d].first_unloaded_read(before) else return got
+            let had_entities = taken != none
+            if let es = taken.take() {
+                self.put_entities(d, es)
+            }
+            let loaded = self.seen_read_now(d, at, waiting)
+            if had_entities {
+                taken = some(self.take_entities(d))
+            }
+            if not loaded {
+                return got
+            }
         }
     }
 
@@ -57607,7 +57608,7 @@ impl Network {
             return if gone { self.gone_now(all, d, id) } else { all }
         }
         if kind == 4 {
-            let stander = StandHurter { mob_without_griefing: source.mob_cause() and not self.world.mob_griefing, player_without_building: false }
+            let stander = stand_hurter_of(source, self.world.mob_griefing)
             let (back, _) = self.shoot_stand(all, d, id, source, stander, false, false)
             return back
         }
@@ -68565,6 +68566,8 @@ impl Network {
             }
         }
         let need_seq = if self.journal_every > 0 { if self.halted { self.journal_batches } else { self.journal_batches + 1 } } else { 0u64 }
+        let tick = u64.wrap(self.world.game_time)
+        let entity_tick = tick.max(self.journal_entity_tick ?? tick)
         if counted == 0 {
             if not fresh {
                 if unloading and self.journal_every > 0 {
@@ -68575,7 +68578,7 @@ impl Network {
                     es.empty.insert(k)
                     if let held = es.jobs.take() {
                         var jobs = held
-                        jobs.write_gated(pos, none, u64.wrap(self.world.game_time), need_seq)
+                        jobs.write_gated(pos, none, entity_tick, need_seq)
                         es.jobs = some(jobs)
                     }
                 }
@@ -68593,7 +68596,7 @@ impl Network {
         }
         if let held = es.jobs.take() {
             var jobs = held
-            jobs.write_gated(pos, encoded, u64.wrap(self.world.game_time), need_seq)
+            jobs.write_gated(pos, encoded, entity_tick, need_seq)
             es.jobs = some(jobs)
         }
         return (some(ids), none)
@@ -81113,7 +81116,7 @@ impl Network {
             let ((low, high), _) = self.test_boxes(b, (x, y, z))
             for cz in (low.2 >> 4)..(high.2 >> 4) + 1 {
                 for cx in (low.0 >> 4)..(high.0 >> 4) + 1 {
-                    if not self.levels[d].entities_ticking_status(ChunkPos { x: cx, z: cz }) {
+                    if not self.levels[d].chunk_loaded(ChunkPos { x: cx, z: cz }) {
                         return
                     }
                 }
@@ -86455,9 +86458,7 @@ impl Network {
                 }
                 let dropping = self.drop_tables(d, adjusted, x, y, z)
                 self.lend_breaking_player(con, d, dropping)
-                // Where its roll may be refused, the world's maps are lent for it too, as they were
-                // where it was rolled ahead of the break (CAL-1685); elsewhere as before.
-                let lent_drops = self.cancellable_loot() and self.maps_acquire(d)
+                let lent_drops = self.maps_acquire(d)
                 self.levels[d].refusing_drops = refusing
                 self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
                 self.levels[d].refusing_drops = false
@@ -100006,7 +100007,7 @@ impl Network {
                 self.plugins_at_profile_start()
                 self.profile_source = some((source, self.source_owner(source)))
                 self.perf_profile_owned = false
-                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, opts.local_only, opts.share)
+                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
                 return 1
             },
@@ -100096,6 +100097,10 @@ impl Network {
         }
     }
 
+    fn profile_will_upload(self, local_only: bool) -> bool {
+        return self.profiler.upload_enabled and not local_only and not self.link.replaying()
+    }
+
     fn finish_user_profile(mut self, source: Source, override_share: bool?, override_local: bool?) {
         let loc = self.source_locale(source)
         self.profile_source = none
@@ -100106,7 +100111,7 @@ impl Network {
         if let p = saved.copy() {
             self.profiler.last_path = some(p)
         }
-        let will_upload = self.profiler.upload_enabled and not res.local_only and not self.link.replaying()
+        let will_upload = self.profile_will_upload(res.local_only)
         for msg in format_profile_summary_in(res.copy(), saved.copy(), will_upload, res.share, self.profiler.upload_url.copy(), loc) {
             self.success(source, msg.copy(), false)
         }
@@ -108421,6 +108426,9 @@ impl Network {
         }
         // A quit handler changes the save, not the live entity or anyone's tab list.
         if departing { return true }
+        if was_spectator != (mode == GameType.Spectator) {
+            self.clear_waypoint_defaults()
+        }
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         var who: Uuid? = none
@@ -131699,6 +131707,7 @@ impl Network {
             profile = some(p.copy())
         }
         let p = profile else return fresh
+        _ = self.choices.remove(p.id.to_string())
         let d = con.player.dim
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
@@ -132001,6 +132010,7 @@ impl Network {
             con.carried.captured.push(packet)
             return
         }
+        var reset_holder: String? = none
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
             if not virtual_view {
@@ -132008,9 +132018,12 @@ impl Network {
                 if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
             }
             if not hud and not con.virtual_hud.is_empty() {
-                if pid == ClientboundSetDisplayObjective.id(State.Play) and hud_sidebar(con.virtual_hud) != none {
-                    if second_varint(packet) != 0 and second_varint(packet) != 2 { return }
+                if pid == ClientboundSetDisplayObjective.id(State.Play) {
+                    let slot = second_varint(packet)
+                    let overlay = if slot >= 3 { 1 } else { slot }
+                    if hud_objective(con.virtual_hud, usize.wrap(overlay)) != none { return }
                 }
+                if pid == ClientboundTabList.id(State.Play) and hud_tab_text(con.virtual_hud) != none { return }
                 if pid == ClientboundSetPlayerTeam.id(State.Play) {
                     var r = Reader.new(packet.copy())
                     _ = r.varint()!
@@ -132160,6 +132173,13 @@ impl Network {
         } else {
             hooked
         }
+        if not con.virtual_hud.is_empty() and sent_now == (State.Play, ClientboundResetScore.id(State.Play)) {
+            var r = Reader.new(outgoing.copy())
+            _ = r.varint()!
+            if let ok(reset) = ClientboundResetScore.read(mut r) {
+                if reset.objective == none { reset_holder = some(reset.owner) }
+            }
+        }
         if not unreplayed {
             self.link.sent(con.conn, outgoing)
         }
@@ -132172,6 +132192,15 @@ impl Network {
         // What an interception sent, after the packet (CAL-2072).
         if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
             self.flush_hooks(mut con)
+        }
+        if let who = reset_holder {
+            for (id, view) in con.virtual_hud.copy() {
+                if let HudView.Scores(s) = view {
+                    if let score = s.scores.get(who.copy()) {
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: hud_key(id), value: ScoreValue { value: score } }, State.Play)
+                    }
+                }
+            }
         }
     }
 
@@ -132374,10 +132403,12 @@ impl Network {
     }
 
     fn change_hud(mut self, con: mut Connection, id: u64, view: HudView?) {
-        let before = hud_sidebar(con.virtual_hud)
+        let sidebar = hud_objective(con.virtual_hud, 1)
+        let list = hud_objective(con.virtual_hud, 0)
+        let below = hud_objective(con.virtual_hud, 2)
+        let tab = hud_tab_text(con.virtual_hud)
         let old = con.virtual_hud.remove(id)
         if let v = view { con.virtual_hud.insert(id, v.copy()) }
-        let after = hud_sidebar(con.virtual_hud)
         var old_members = List<String>()
         if let previous = old {
             match previous {
@@ -132411,6 +132442,21 @@ impl Network {
                         self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
                     }
                 },
+                HudView.Scores(s) => {
+                    let name = hud_key(id)
+                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt() }
+                    self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play)
+                    if let HudView.Scores(prior) = old {
+                        for (who, _) in prior.scores {
+                            if not s.scores.contains(who.copy()) {
+                                self.send(mut con, ClientboundResetScore { owner: who.copy(), objective: some(name.copy()) }, State.Play)
+                            }
+                        }
+                    }
+                    for (who, score) in s.scores {
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: name.copy(), value: ScoreValue { value: score } }, State.Play)
+                    }
+                },
                 HudView.Team(t) => {
                     let name = hud_key(id)
                     let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: 0, collision: 0, color: t.color, options: 0 }
@@ -132437,6 +132483,7 @@ impl Network {
                     let actions = (if old == none { ADD_PLAYER | UPDATE_LISTED } else { 0u8 }) | UPDATE_LATENCY | UPDATE_DISPLAY_NAME | UPDATE_LIST_ORDER
                     self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: actions, entries: [entry] } }, State.Play)
                 },
+                HudView.TabText(_) => {},
             }
         } else if let previous = old {
             self.remove_hud_packet(mut con, id, previous)
@@ -132450,16 +132497,44 @@ impl Network {
                 self.send(mut con, ClientboundSetPlayerTeam { name: team, body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
             }
         }
-        if before != after { self.show_hud_sidebar(mut con, before, after) }
+        let after = hud_objective(con.virtual_hud, 1)
+        if sidebar != after { self.show_hud_sidebar(mut con, sidebar, after) }
+        for (slot, before) in [(0usize, list), (2usize, below)] {
+            let next = hud_objective(con.virtual_hud, slot)
+            if next != before {
+                let name = if let winner = next {
+                    hud_key(winner)
+                } else if slot < self.world.scoreboard.display.len() {
+                    self.world.scoreboard.display[slot].copy() ?? String()
+                } else { String() }
+                self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: name }, State.Play, hud: true)
+            }
+        }
+        let tab_after = hud_tab_text(con.virtual_hud)
+        if tab != tab_after or tab_after == some(id) {
+            let shown = if let winner = tab_after {
+                let HudView.TabText(t) = con.virtual_hud.find(winner) else return
+                ClientboundTabList { header: t.header.copy(), footer: t.footer.copy() }
+            } else {
+                ClientboundTabList { header: Component.literal(""), footer: Component.literal("") }
+            }
+            self.send(mut con, shown, State.Play, hud: true)
+        }
     }
 
     fn remove_hud_packet(mut self, con: mut Connection, id: u64, view: HudView) {
         match view {
             HudView.Boss(_) => self.send(mut con, ClientboundBossEvent { bar: hud_uuid(id, false), operation: BossOperation.Remove }, State.Play),
-            HudView.Sidebar(_) => self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play),
+            HudView.Sidebar(_) => self.remove_hud_objective(mut con, id),
+            HudView.Scores(_) => self.remove_hud_objective(mut con, id),
             HudView.Team(_) => self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(id), body: TeamBody { method: 1 } }, State.Play, hud: true),
             HudView.Tab(_) => self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [hud_uuid(id, true)] }, State.Play),
+            HudView.TabText(_) => {},
         }
+    }
+
+    fn remove_hud_objective(mut self, con: mut Connection, id: u64) {
+        self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play)
     }
 
     fn show_hud_sidebar(mut self, con: mut Connection, before: u64?, after: u64?) {
@@ -135389,6 +135464,28 @@ fn max(a: i32, b: i32) -> i32 {
     return if a > b { a } else { b }
 }
 
+fn watchdog_type_counts(types: List<String>) -> String {
+    var order = StringOpenHashSet.new()
+    var counts = Map<String, usize>()
+    for name in types {
+        _ = order.add(name.copy())
+        counts.insert(name.copy(), (counts.get(name) ?? 0) + 1)
+    }
+    var rows = List<(String, usize, usize)>()
+    var names = order.values()
+    names.reverse()
+    for name in names {
+        rows.push((name.copy(), counts[name], rows.len()))
+    }
+    rows.sort_by(|a, b| if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) })
+    var top = List<String>()
+    for i in 0..rows.len().min(5) {
+        let (name, count, _) = rows[i]
+        top.push("{name}:{count}")
+    }
+    return top.join(",")
+}
+
 // The player as the login listener's `getUserName` gives them: the name they gave and the
 // address, or the address alone before the name came.
 // The player's name, as vanilla's `getPlainTextName` gives it.
@@ -136888,27 +136985,6 @@ fn blasted_at<B: CollisionBlocks>(f: Facts, m: MovementStates, ground: B, e: Exp
     let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
     let exposure = if sees { seen_percent(f, m, ground, r.mover, (e.x, e.y, e.z), r.bounds) } else { 0.0f32 }
     return some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
-}
-
-// `blasted_at_level`, its exposure left to `seen_take` where the second is true.
-fn blasted_defer_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> (Blasted?, bool) {
-    let (dx, dy, dz) = (r.x - e.x, r.y - e.y, r.z - e.z)
-    let dist_sqr = dx * dx + dy * dy + dz * dz
-    let dist = reach_part(e, dist_sqr)
-    if dist > 1.0 {
-        return (none, false)
-    }
-    let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
-    let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
-    var exposure = 0.0f32
-    var later = false
-    if sees {
-        match ground.seen_percent_defer(f, m, r.mover, (e.x, e.y, e.z), r.bounds) {
-            some(v) => exposure = v,
-            none => later = true,
-        }
-    }
-    return (some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying }), later)
 }
 
 fn blasted_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> Blasted? {
@@ -140384,7 +140460,7 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
-    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play)) { return true }
+    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
@@ -140487,10 +140563,22 @@ fn hud_uuid(id: u64, tab: bool) -> Uuid {
     return Uuid.new(if tab { 0x43616c6369748001 } else { 0x43616c6369748000 }, i64.wrap(id | (1u64 << 63)))
 }
 
-fn hud_sidebar(objects: SortedMap<u64, HudView>) -> u64? {
+fn hud_objective(objects: SortedMap<u64, HudView>, slot: usize) -> u64? {
     var found: u64? = none
     for (id, view) in objects {
-        if let HudView.Sidebar(_) = view { found = some(id) }
+        match view {
+            HudView.Sidebar(_) => if slot == 1 { found = some(id) },
+            HudView.Scores(s) => if slot == s.slot { found = some(id) },
+            _ => {},
+        }
+    }
+    return found
+}
+
+fn hud_tab_text(objects: SortedMap<u64, HudView>) -> u64? {
+    var found: u64? = none
+    for (id, view) in objects {
+        if let HudView.TabText(_) = view { found = some(id) }
     }
     return found
 }
@@ -140562,6 +140650,32 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
         }
     }
     panic("no connection")
+}
+
+@test
+fn profile_command_reports_uploads_off() {
+    for replay in [false, true] {
+        let net = Net.new()!
+        let (network, _, _) = connected_server(net)
+        var server = network
+        let dir = temp_dir()!
+        var logs = List<Entry>()
+        server.set_access(Access.load(dir.copy(), false, mut logs))
+        server.profiler.upload_enabled = replay
+        if replay {
+            var recording = Link.record(net)
+            server.link = Link.replay(recording.take_log())!
+        }
+        let source = server.console_source()
+        _ = server.profile_command(source, ProfileAction.Start(String("--share")))!
+        let started = server.take_logs()
+        assert(started.any(|entry| entry.message.contains("[uploads off]")))
+        _ = server.profile_command(source, ProfileAction.Stop(String()))!
+        let stopped = server.take_logs()
+        remove_dir_all(dir)!
+        assert(stopped.any(|entry| entry.message.contains("Profile uploads are off")))
+        assert(server.profiler.last_path != none and server.profile_uploads.is_empty())
+    }
 }
 
 @test
@@ -140663,6 +140777,35 @@ fn ticking_server(net: Net) -> (Network, usize) {
     server.connections[conn.slot()] = some(con)
     server.set_entity_slot(2, conn.slot())
     return (server, conn.slot())
+}
+
+@test
+fn game_test_waits_for_chunk_entities() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    let pos = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(pos, true)
+    server.levels[0].pump()
+    assert(server.levels[0].peek_chunk(pos))
+    server.levels[0].put_block_entity_tag(4, 64, 4, parse_snbt(#"{id:"minecraft:test_instance_block",data:{size:[I;1,1,1]}}"#)!)
+    assert(server.test_block_at(0, 4, 64, 4) != none)
+    server.levels[0].entities_load = true
+    server.levels[0].entities_loaded(pos.pack(), false)
+    server.tests.runs.push(TestRun {
+        def: TestDef { id: "minecraft:always_pass", kind: "minecraft:function", function: "minecraft:always_pass" },
+        pos: some((4, 64, 4)),
+        placed: true,
+        tick: -2,
+    })
+
+    assert(server.levels[0].entities_ticking_status(pos) and not server.levels[0].chunk_loaded(pos))
+    server.tick_test_run(0)
+    assert(not server.tests.runs[0].chunks_loaded and server.tests.runs[0].tick == -2)
+
+    server.levels[0].entities_loaded(pos.pack(), true)
+    server.tick_test_run(0)
+    assert(server.tests.runs[0].chunks_loaded and server.tests.runs[0].tick == -1)
 }
 
 // A real entity's spawn with network ID `id`, as `send_bytes` and the paths around it read one.
@@ -141539,6 +141682,37 @@ fn plugin_entity_removed_before_respawn() {
 }
 
 @test
+fn plugin_spectator_change_clears_waypoint_cache() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var mover = server.connections[slot].take()!
+    let (other, at) = ticking_server(net)
+    var second = other
+    var nearby = second.connections[at].take()!
+    nearby.player.entity_id = 3
+    nearby.profile = some(GameProfile.offline("Alex"))
+    nearby.carried.adopting = true
+    let raw = plugin_player(nearby)
+    while server.connections.len() <= at { server.connections.push(none) }
+    server.connections[at] = some(nearby)
+    server.set_entity_slot(3, at)
+    for mode in [GameType.Spectator, GameType.Survival] {
+        server.waypoint_defaults_valid = true
+        let (before, bounds) = server.waypoint_dim_state(0, mover)
+        assert(before == (mode == GameType.Spectator) and before == (bounds != none))
+        assert(server.waypoint_defaults_dim.len() == 1 and server.waypoint_bounds_dim.len() == 1)
+        if let d = mut server.driver.value { d.host.player_changes.push((0, PlayerChange.Mode(raw, mode))) }
+        server.finish_walk(mut mover)
+        assert(mover.player.mode == GameType.Survival and server.connections[at]!.player.mode == mode)
+        assert(not server.waypoint_defaults_valid and server.waypoint_defaults_dim.is_empty() and server.waypoint_bounds_dim.is_empty())
+        let (after, new_bounds) = server.waypoint_dim_state(0, mover)
+        assert(after != before and after == (new_bounds != none))
+    }
+}
+
+@test
 fn plugin_spectator_visibility() {
     for invisible in [false, true] {
         let net = Net.new()!
@@ -141933,6 +142107,23 @@ fn followers_across_player_turn() {
     assert(cached_after[0].vx == 0.25 and cached_after[0].vz == -0.5)
     assert(server.entities[0]!.list.players_now[0].vx == 0.25 and server.entities[0]!.list.players_now[0].vz == -0.5)
     server.end_items(0)
+}
+
+// Who's behind damage `source` against an armor stand, `StandHurter`: a mob, where
+// `mob_griefing` is off, which the armor stand ignores.
+fn stand_hurter_of(source: Damage, mob_griefing: bool) -> StandHurter {
+    return StandHurter { mob_without_griefing: source.mob_cause() and not mob_griefing }
+}
+
+@test
+fn stand_hurter_of_damage() {
+    let player = Damage { kind: 0, player: some((1i64, 2i64)) }
+    let mob = Damage { kind: 0, living_cause: true }
+    let stand = Damage { kind: 0, living_cause: true, stand_cause: true }
+    assert(not stand_hurter_of(player, false).mob_without_griefing)
+    assert(stand_hurter_of(mob, false).mob_without_griefing)
+    assert(not stand_hurter_of(mob, true).mob_without_griefing)
+    assert(not stand_hurter_of(stand, false).mob_without_griefing)
 }
 
 // The player's motion as the push `k` leaves it, `knock_motion`, or as `answer` has it where that's

@@ -23,13 +23,15 @@ import server.level.{Level, SPAWN_RADIUS}
 import std.env.{variable}
 import std.process.{Command, current_exe}
 import storage.chunk.{ChunkFormat}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RuleAction, RuleAsk, RuleCall, RuleSkips}
-import world.callbacks.{BLOCK_NEIGHBOR}
+import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_RANDOM_TICK}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.level_queue.{QueueEntry}
 import world.level_writer.{UPDATE_ALL}
 import world.pos.{ChunkPos}
+import world.random_ticks.{RandomTicks}
 import worldgen.biome_manager.{Zoom}
 import worldgen.facts.{EAST, Facts, WEST}
 import worldgen.providers.{GenContext}
@@ -124,10 +126,7 @@ fn flat_level(f: Facts, on: bool) -> Level {
 }
 
 fn block_of(f: Facts, name: str) -> u32 {
-    return match f.named_block(String(name)) {
-        ok(b) => b,
-        err(_) => panic("no block {name}"),
-    }
+    return f.block_named(String(name)) ?? panic("no block {name}")
 }
 
 fn named(f: Facts, name: str) -> u32 {
@@ -198,14 +197,24 @@ struct Calls {
     busy: bool = false
     lent: bool = false
     out: Sender<NeighborAsk>
+    random: Sender<RandomTickAsk>? = none
 }
 
 impl BlockRuleCalls for Calls {
     fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
-        let RuleAsk.Neighbor(neighbor) = ask else panic("expected a neighbor rule")
         check(here != 0 and time >= 0, "the level asked from no address, or at a time before 0")
-        var out = self.out.share()
-        out.send(neighbor)
+        match ask {
+            RuleAsk.Neighbor(a) => {
+                var out = self.out.share()
+                out.send(a)
+            },
+            RuleAsk.RandomTick(a) => {
+                let out = self.random else panic("unexpected random tick")
+                var sender = out.share()
+                sender.send(a)
+            },
+            RuleAsk.Power(_) => panic("unexpected power read"),
+        }
         if self.busy {
             return RuleCall.MidCall
         }
@@ -511,18 +520,25 @@ fn dry_view(f: Facts) {
     println("ok dry view")
 }
 
-// `v` with custom blocks after vanilla's: `testmod:glow`, a redstone lamp whose plugin handles its
-// `neighbor` callback, and `testmod:quiet`, a plain stone template.
-fn with_glow(v: Facts) -> Facts {
+// `v` with one custom block after vanilla's: `testmod:glow`, a redstone lamp, lit or not, whose
+// plugin handles its callback. It also has `testmod:quiet`, a plain stone template. The random tick tests add a fluid-only block.
+fn with_glow(v: Facts, callbacks: str = "neighbor", fluid_only: bool = false) -> Facts {
     var plugins = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, v.table.len())
     var bytes = List<u8>()
-    parse(String(#"{template: "minecraft:redstone_lamp", callbacks: ["neighbor"], properties: {lit: ["false", "true"]}, default: {lit: "false"}}"#))!.write_any(mut bytes)!
+    let spec = String(#"{template: "minecraft:redstone_lamp", callbacks: ["CALLBACKS"], properties: {lit: ["false", "true"]}, default: {lit: "false"}}"#).replace("CALLBACKS", callbacks)
+    parse(spec)!.write_any(mut bytes)!
     let (status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("glow"), bytes)
     check(status == STATUS_OK, "the glow wasn't registered: {status}")
     var quiet_bytes = List<u8>()
     parse(String(#"{template: "minecraft:stone"}"#))!.write_any(mut quiet_bytes)!
     let (quiet_status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("quiet"), quiet_bytes)
     check(quiet_status == STATUS_OK, "the quiet block wasn't registered: {quiet_status}")
+    if fluid_only {
+        var fluid = List<u8>()
+        parse(String(#"{template: "minecraft:lava", random_ticks: false}"#))!.write_any(mut fluid)!
+        let (fluid_status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("fluid"), fluid)
+        check(fluid_status == STATUS_OK, "the fluid wasn't registered: {fluid_status}")
+    }
     plugins.freeze()
     let codec = plugins.states_codec(v.codec)
     return plugins.world_facts(v, codec, plugins.states_table(v.table, codec))
@@ -694,6 +710,64 @@ fn callback_block_near_redstone(v: Facts) {
     quiet(mut level, "the custom callback block beside dust and a hopper")
 }
 
+fn random_ticks(v: Facts) {
+    let f = with_glow(v, "random_tick", fluid_only: true)
+    let glow = f.block_named(String("testmod:glow")) else panic("no glow block")
+    let state = f.default_state(glow)
+    let lava = named(f, "lava")
+    let fluid = named(f, "testmod:fluid")
+    let gold = named(f, "gold_block")
+    let stone = named(f, "stone")
+    let ticks = RandomTicks.new(f)!
+    check(f.flags(lava) & (FLUID_RANDOMLY_TICKING | RANDOMLY_TICKING) == (FLUID_RANDOMLY_TICKING | RANDOMLY_TICKING), "lava must tick as a fluid and a block")
+    check(f.flags(fluid) & (FLUID_RANDOMLY_TICKING | RANDOMLY_TICKING) == FLUID_RANDOMLY_TICKING, "the custom fluid must tick only as a fluid")
+    for answer in [RuleAction.Vanilla, RuleAction.Keep, RuleAction.Set(gold)] {
+        var level = flat_level(f, false)
+        let neighbours = Receiver<NeighborAsk>()
+        var random = Receiver<RandomTickAsk>()
+        rule(mut level, f, claiming(f, ["testmod:glow", "testmod:fluid", "stone", "lava"], RULE_RANDOM_TICK))
+        check(skippable(level, block_of(f, "stone")), "a random tick claim hooked stone's neighbor updates")
+        level.rule_calls = some(Calls { answer: answer, out: neighbours.sender(), random: some(random.sender()) })
+        set(mut level, 6, Y, 6, state, "the glow wasn't set")
+        set(mut level, 8, Y, 6, stone, "the stone wasn't set")
+        set(mut level, 10, Y, 6, lava, "the lava wasn't set")
+        set(mut level, 12, Y, 6, fluid, "the fluid wasn't set")
+        check(not level.random_tick_active(ticks, 8, Y, 6), "a claim made stone tick randomly")
+        check(level.random_tick_active(ticks, 12, Y, 6), "the fluid didn't tick")
+        check(random.next() == none, "a fluid-only tick reached the block rule")
+        check(level.random_tick_active(ticks, 6, Y, 6), "the glow didn't tick")
+        let hit = random.next() else panic("the glow's random tick wasn't dispatched")
+        check(hit.block == glow and hit.state == state and hit.x == 6 and hit.y == Y and hit.z == 6, "the glow's random tick input")
+        check(random.next() == none, "more than one random tick was dispatched")
+        var callbacks = 0
+        while let q = level.queue.pop() {
+            if let QueueEntry.Callback(a) = q.entry {
+                if a.bit == BLOCK_RANDOM_TICK and a.state == state and a.x == 6 { callbacks += 1 }
+            }
+        }
+        let expected_state = if let RuleAction.Set(s) = answer { s } else { state }
+        let expected_callbacks = if let RuleAction.Vanilla = answer { 1 } else { 0 }
+        check(level.spawn_state(6, Y, 6) == expected_state and callbacks == expected_callbacks, "the random tick answer didn't control the custom block and callback")
+        level.place.unspectating = [(10.5, f64(Y), 6.5)]
+        level.set_random(TapedRandom.new(SEED))
+        level.tape_random("lava")
+        check(level.random_tick_active(ticks, 10, Y, 6), "lava didn't tick")
+        let liquid_hit = random.next() else panic("lava's block tick wasn't dispatched")
+        check(liquid_hit.state == lava, "the random tick did not see lava")
+        let actual_draws = level.take_random_lines()
+        if let RuleAction.Set(_) = answer {
+            check(level.spawn_state(10, Y, 6) == gold, "lava's block tick didn't set gold")
+            let env = level.shared_env()!
+            level.set_random(TapedRandom.new(SEED))
+            level.tape_random("lava")
+            ticks.tick_flagged(env.value, mut level, lava, FLUID_RANDOMLY_TICKING, 10, Y, 6)!
+            check(not actual_draws.is_empty() and actual_draws == level.take_random_lines(), "the replacement didn't run exactly lava's original fluid tick")
+        }
+        no_skips(level, "random ticks")
+    }
+    println("ok random ticks")
+}
+
 pub fn main() {
     let f = facts()
     if let how = variable("CALCITE_STRICT_SKIP") {
@@ -708,6 +782,7 @@ pub fn main() {
     worker_view(f)
     dry_view(f)
     callback_block(f)
+    random_ticks(f)
     power_reads(f)
     plain_custom_near_redstone(f)
     callback_block_near_redstone(f)

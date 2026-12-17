@@ -192,8 +192,8 @@ Os tipos de objetos que só existem em pacotes.
 | `fake_entity` | 1 | Uma entidade que só existe em pacotes, incluindo entidades de exibição. |
 | `hologram` | 2 | Linhas de texto que flutuam em uma posição. |
 | `boss_bar` | 3 | Uma barra de chefe. |
-| `scoreboard` | 4 | Um objetivo da barra lateral ou uma equipe, exibido sem alterar o placar do mundo. |
-| `tab_list` | 5 | Uma entrada sintética na lista exibida pela tecla Tab do jogador. |
+| `scoreboard` | 4 | Um objetivo na barra lateral, na lista ou abaixo do nome, ou uma equipe, sem alterar o placar do mundo. |
+| `tab_list` | 5 | Uma entrada sintética ou o cabeçalho e o rodapé da lista de jogadores. |
 | `dialog` | 6 | Uma tela de diálogo. |
 | `camera` | 7 | Uma posição de câmera da qual o jogador vê a cena. |
 | `world_border` | 8 | Uma borda do mundo exibida apenas para esse jogador. |
@@ -607,7 +607,7 @@ As habilidades de um jogador, como o vanilla as armazena e envia no pacote de ha
 
 ### BlockTickCall
 
-O callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes que codificam o bit do callback. 24 bytes, com alinhamento de 8.
+Os dados do callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes do bit do callback, ou a entrada da operação `random_tick` do provedor, após o ID da operação. 24 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -827,7 +827,7 @@ Entrada de `redstone_power` de um bloco, após o ID da operação de 4 bytes. 32
 
 ### BlockRuleAnswer
 
-A resposta da operação `neighbor_changed` de `block_rules`. 8 bytes, com alinhamento de 4.
+A resposta das operações `neighbor_changed` e `random_tick` de `block_rules`. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
