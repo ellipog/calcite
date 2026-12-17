@@ -1613,7 +1613,7 @@ const ROUTE_CAPPED: u8 = 1
 const ROUTE_LATE: u8 = 2
 // It ended past its cap and the grace: dropped, and the service faults.
 const ROUTE_OVERRAN: u8 = 3
-const ROUTE_NATIVE_STOP: u8 = 128
+const ROUTE_STOP_POINT: u8 = 128
 
 /// What the clock decided of a routed call: whether its caller's time refused it, the fuel it was
 /// capped at, what became of it, a `ROUTE_*`, and its own budget's verdict (CAL-1760).
@@ -1689,8 +1689,8 @@ fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
         w.i64(v.fuel)
         w.u8(v.end)
         w.i64(v.clock.ms)
-        let stopped = (v.clock.fault == CLOCK_OVER or v.clock.fault == CLOCK_EPOCH) and v.clock.fuel != -1
-        w.u8(if stopped { v.clock.fault | ROUTE_NATIVE_STOP } else { v.clock.fault })
+        let stopped = (v.clock.fault == CLOCK_OVER or v.clock.fault == CLOCK_EPOCH or v.clock.fault == CLOCK_FUEL) and v.clock.fuel != -1
+        w.u8(if stopped { v.clock.fault | ROUTE_STOP_POINT } else { v.clock.fault })
         if stopped { w.varlong(v.clock.fuel) }
         w.bool(v.own_cap)
         w.i64(i64.wrap(v.charged_ns))
@@ -1707,9 +1707,9 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
         let end = try r.u8()
         let ms = try r.i64()
         let flags = try r.u8()
-        let fault = flags & ~ROUTE_NATIVE_STOP
-        let stopped = if flags & ROUTE_NATIVE_STOP != 0 { try r.varlong() } else { -1 }
-        if flags & ROUTE_NATIVE_STOP != 0 and (stopped == -1 or not (fault == CLOCK_EPOCH or (fault == CLOCK_OVER and stopped != 0))) {
+        let fault = flags & ~ROUTE_STOP_POINT
+        let stopped = if flags & ROUTE_STOP_POINT != 0 { try r.varlong() } else { -1 }
+        if flags & ROUTE_STOP_POINT != 0 and (stopped == -1 or not (fault == CLOCK_EPOCH or (fault == CLOCK_FUEL and stopped >= 0) or (fault == CLOCK_OVER and stopped != 0))) {
             fail DecodeError { message: "invalid route stop point {stopped}" }
         }
         let own_cap = try r.bool()
@@ -1992,7 +1992,8 @@ impl Router {
             let caller_fuel = if layer { unsafe { cx_fuel_left() } } else { -1 }
             let called = timer.stamp()
             // A layer's status is its own, as any `mob_ai` call's, and a negative one faults it.
-            let out = invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer)
+            let replay_cap = forced and verdict.end == ROUTE_CAPPED and verdict.clock.fuel != -1
+            let out = invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer, replay_cap: replay_cap)
             if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
             let ran_ns = timer.since(called.wall)
             let nested_ns = clock_ns(b.nest)
@@ -5907,7 +5908,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
     return out
 }
 
-fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false) -> Outcome {
     let status_faults = entry == Entry.Call and statuses_fault
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
@@ -6009,20 +6010,25 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             pop_context()
             // Stopped on its cap, below its own budget: no fault, as a native service.
             let forced_epoch = if let f = forced { f.fault == CLOCK_EPOCH } else { false }
-            if capped and not wasm.global_tick_timed_out() and not forced_epoch {
-                if epoch or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }) {
-                    host.end(false)
-                    var stopped = p.guard.stopped_outer(budget, ns)
-                    stopped.ran = true
-                    stopped.wall = wall
-                    return stopped
+            let fuel_stop = if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }
+            let import_stop = wasm.global_import_stop()
+            if replay_cap or (capped and not wasm.global_tick_timed_out() and not forced_epoch and (epoch or fuel_stop)) {
+                host.end(false)
+                let clocked = if replay_cap { forced! } else { Clocked { ms: ms, fault: if epoch { CLOCK_EPOCH } else { CLOCK_FUEL } } }
+                var stopped = p.guard.stopped_outer(budget, ns, clocked)
+                if import_stop < -1 {
+                    p.guard.stopped_at_import(import_stop)
+                } else if epoch or fuel_stop {
+                    p.guard.stopped_at(wasm.global_fuel())
                 }
+                stopped.ran = true
+                stopped.wall = wall
+                return stopped
             }
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), epoch: epoch)
-            let import_stop = wasm.global_import_stop()
             if import_stop < -1 {
                 p.guard.stopped_at_import(import_stop)
-            } else if epoch or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }) {
+            } else if epoch or fuel_stop {
                 p.guard.stopped_at(wasm.global_fuel())
             }
             if let timing = wasm.global_timing() {
