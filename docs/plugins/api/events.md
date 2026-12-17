@@ -169,6 +169,7 @@ A player sent a signed chat message. It can be cancelled or masked with vanilla'
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `str` | no | The message. |
 | `filter_mask` | `nbt` | yes | Vanilla's filter mask: `type`, and `mask` as a long array for a partial mask. Optional. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Player handles that must not receive this message. Absent or empty excludes nobody. Replacing the list replaces earlier exclusions. The sender can be excluded. Duplicate, stale and non-player handles have no effect. Optional. |
 
 ## command_preprocess
 
