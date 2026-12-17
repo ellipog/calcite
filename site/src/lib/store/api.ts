@@ -3,6 +3,7 @@
 // service's public address; without it the store has nothing in it. Answers are kept for
 // REVALIDATE seconds, and a failed read keeps the page as it was.
 
+import type { Locale } from '@/lib/i18n/config';
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
 import type { Tab } from './config';
 import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
@@ -64,15 +65,15 @@ export async function readShelves(get: Get | null): Promise<Shelf[]> {
 	return body.shelves.map(shelfOf).filter((s): s is Shelf => s !== null);
 }
 
-export async function catalogue(get = directory()): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
+export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
 	const { asOf, listings } = await readListings(get);
-	return { asOf, projects: catalogueOf(listings) };
+	return { asOf, projects: catalogueOf(listings, locale) };
 }
 
 /** The project with `id` under `tab`, with every release. */
-export async function findProject(tab: Tab, id: string, get = directory()): Promise<Project | undefined> {
+export async function findProject(tab: Tab, id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
-	const p = releases ? projectOf(releases) : undefined;
+	const p = releases ? projectOf(releases, locale) : undefined;
 	return p?.tab === tab ? p : undefined;
 }
 
