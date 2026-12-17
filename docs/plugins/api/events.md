@@ -318,7 +318,7 @@ A player is opening a container.
 
 ## container_close
 
-A player closed a container. Fired for menus `inventory_open_virtual` opened, as they close for any reason, before their slots are gone.
+A player closed a container.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -327,7 +327,7 @@ A player closed a container. Fired for menus `inventory_open_virtual` opened, as
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory, readable in this handler. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
 
 ## craft_item
 

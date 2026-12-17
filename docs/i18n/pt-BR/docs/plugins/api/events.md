@@ -318,7 +318,7 @@ Um jogador está abrindo um contêiner.
 
 ## container_close
 
-Um jogador fechou um contêiner. Dispara para os menus que `inventory_open_virtual` abriu, qualquer que seja o motivo do fechamento, antes que os slots deles sumam.
+Um jogador fechou um contêiner.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -327,7 +327,7 @@ Um jogador fechou um contêiner. Dispara para os menus que `inventory_open_virtu
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
-| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner, que pode ser lido neste handler. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
 
 ## craft_item
 

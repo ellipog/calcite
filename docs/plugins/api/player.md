@@ -634,7 +634,7 @@ Gives a living player in this region experience points after a successful call, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 177 | 1.0 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);

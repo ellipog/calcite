@@ -634,7 +634,7 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 177 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);

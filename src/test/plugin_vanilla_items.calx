@@ -47,7 +47,7 @@ import world.states.{StateCodec}
 import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, Player, RegionCtx, RegistryEntry, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -65,9 +65,6 @@ pub struct Gems {
     respawn: Respawn
     changed_world: ChangedWorld
     merchant: Merchant
-    gems_menu: GemsMenu
-    menu_click: MenuClick
-    menu_closed: MenuClosed
     command: CommandPreprocess
     teleport: Teleport
 }
@@ -305,53 +302,6 @@ pub fn merchant(ctx: RegionCtx, src: Source) ! Text {
         err(failure) => "merchant {failure.name()}",
     }
     if let err(_) = ctx.log(LOG_LEVEL_INFO, said) { fail Text.parse(String("log failed")) }
-}
-
-// A plugin's menu: `/gemsmenu` opens three rows with a diamond in the first slot and a button in
-// the last. Taking the diamond is let be; the button's click is cancelled, logged, and closes it.
-@command("gemsmenu")
-pub fn gems_menu(ctx: RegionCtx, src: Source) ! Text {
-    let player = src.player() else fail Text.parse(String("players only"))
-    if let err(e) = open_gems(ctx, player) {
-        if let err(_) = ctx.log(LOG_LEVEL_INFO, "menu {e.name()}") { fail Text.parse(String("log failed")) }
-    }
-}
-
-fn open_gems(ctx: RegionCtx, player: Player) ! AbiError {
-    let menu = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x3"))
-    let inventory = try ctx.inventory_open_virtual(player, menu, try Text.parse(String("Gems")).component(ctx))
-    try ctx.inventory_set(inventory, 0, try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:diamond")), 1, []))
-    try ctx.inventory_set(inventory, 26, try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:redstone")), 1, []))
-    try ctx.log(LOG_LEVEL_INFO, "menu opened {try ctx.inventory_size(inventory)} {not (try ctx.inventory_get(inventory, 0)).is_empty()}")
-}
-
-@on("inventory_click")
-pub fn menu_click(ctx: RegionCtx, e: Event) ! AbiError {
-    let Tag.Long(raw) = e.fields["inventory"] else return
-    let inventory = Inventory { raw: u64.wrap(raw) }
-    let ok(size) = ctx.inventory_size(inventory) else return
-    if size != 27 { return }
-    let Tag.Int(slot) = e.fields["slot"] else return
-    if slot == 26 {
-        try Event.cancel(ctx, true)
-        var carried = String("none")
-        if let Tag.Compound(item) = e.fields["carried"] {
-            if let Tag.String(id) = item["id"] { carried = id.copy() }
-        }
-        try ctx.log(LOG_LEVEL_INFO, "menu button {carried}")
-        try ctx.inventory_close(inventory)
-    } else if slot == 0 {
-        var has_carried = false
-        if let _ = e.fields.find("carried") { has_carried = true }
-        try ctx.log(LOG_LEVEL_INFO, "menu take {not (try ctx.inventory_get(inventory, 0)).is_empty()} {has_carried}")
-    }
-}
-
-@on("container_close")
-pub fn menu_closed(ctx: RegionCtx, e: Event) ! AbiError {
-    let Tag.Long(raw) = e.fields["inventory"] else return
-    let inventory = Inventory { raw: u64.wrap(raw) }
-    try ctx.log(LOG_LEVEL_INFO, "menu closed {(try ctx.inventory_get(inventory, 0)).is_empty()} {not (try ctx.inventory_get(inventory, 26)).is_empty()}")
 }
 
 @on("entity_death")
@@ -709,7 +659,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>
     } else {
         settings.trusted = ["gems"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\", \"virtual\", \"console\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\", \"console\"]\n")!
     let vanilla = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
     let startup = host.take_notices()
@@ -948,105 +898,6 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     check_open_packets(rig, at, before_mount, false, runtime, require_sync: false)
     rig.accept_pending(at)
     merchant_reset(mut rig, at, runtime)
-    plugin_menu(mut rig, at, runtime)
-}
-
-// A click on the menu `menu` at `slot` with the left button and nothing carried, as the client
-// sends it, predicting no change.
-fn menu_click_packet(menu: i32, state: i32, slot: i16) -> List<u8> {
-    var w = Writer.new()
-    w.varint(menu)
-    w.varint(state)
-    w.i16(slot)
-    w.i8(0i8)
-    w.varint(0)
-    w.varint(0)
-    w.bool(false)
-    return named(String("container_click"), w)
-}
-
-// The container ID and state the last `open_screen` and `container_set_content` the client at `at`
-// got since `from` gave, and the open screen's menu type.
-fn opened_menu(rig: Rig, at: usize, from: usize) -> (i32, i32, i32) {
-    let names = packet_names(State.Play, Bound.Clientbound)
-    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
-    var (menu, state, kind) = (-1, -1, -1)
-    for i in from..raw.len() {
-        let (id, payload) = raw[i].copy()
-        let name = names[usize.wrap(id)].copy()
-        var r = Reader.new(payload)
-        if name == "open_screen" {
-            menu = r.varint()!
-            kind = r.varint()!
-        } else if name == "container_set_content" {
-            let of = r.varint()!
-            if of == menu { state = r.varint()! }
-        }
-    }
-    return (menu, state, kind)
-}
-
-// A plugin's menu (`inventory_open_virtual`): opened as a three-row chest with the slots the plugin
-// set; a click it lets be takes the diamond as from a chest; the button's click is cancelled, and
-// its handler's `inventory_close` closes it for the client, firing `container_close`, whose
-// handler still reads its slots. The diamond goes back to the player as the menu closes.
-fn plugin_menu(rig: mut Rig, at: usize, runtime: String) {
-    rig.console("clear Steve minecraft:diamond")
-    rig.tick()
-    _ = lines(mut rig)
-    let before = kept_count(rig, at)
-    let opened = gems_run(mut rig, at, "gemsmenu")
-    assert(opened == ["menu opened 27 true"], "{runtime}: the menu: {opened}")
-    let (menu, state, kind) = opened_menu(rig, at, before)
-    assert(menu > 0 and state >= 0 and kind == 2, "{runtime}: the menu sent: {menu} {state} {kind}")
-    rig.send(at, menu_click_packet(menu, state, 0))
-    rig.tick()
-    let took = lines(mut rig)
-    assert(took == ["menu take true false"], "{runtime}: taking the diamond: {took}")
-    let later = kept_count(rig, at)
-    rig.send(at, menu_click_packet(menu, state, 26))
-    rig.tick()
-    rig.tick()
-    let pressed = lines(mut rig)
-    assert(pressed == ["menu button minecraft:diamond", "menu closed true true"], "{runtime}: the button: {pressed}")
-    let names = packet_names(State.Play, Bound.Clientbound)
-    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
-    var closed = false
-    for i in later..raw.len() {
-        if names[usize.wrap(raw[i].0)] == "container_close" { closed = true }
-    }
-    assert(closed, "{runtime}: the client wasn't told the menu closed")
-    let kept = answer(mut rig, "clear Steve minecraft:diamond 0")
-    assert(kept.contains("1"), "{runtime}: the diamond taken from the menu wasn't kept: {kept}")
-    // A menu whose plugin is disabled closes, rather than let its slots be taken as a chest's.
-    let reopened = gems_run(mut rig, at, "gemsmenu")
-    assert(reopened == ["menu opened 27 true"], "{runtime}: the menu again: {reopened}")
-    let gone = kept_count(rig, at)
-    if let d = mut rig.server.driver.value { d.host.plugins[0].enabled = false }
-    rig.tick()
-    rig.tick()
-    let raw_after = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
-    var shut = false
-    for i in gone..raw_after.len() {
-        if names[usize.wrap(raw_after[i].0)] == "container_close" { shut = true }
-    }
-    if let d = mut rig.server.driver.value { d.host.plugins[0].enabled = true }
-    _ = lines(mut rig)
-    assert(shut, "{runtime}: a disabled plugin's menu stayed open")
-}
-
-// What a `gems` command run by the client at `at` logged, once a call for it has run.
-fn gems_run(rig: mut Rig, at: usize, name: str) -> List<String> {
-    var command = Writer.new()
-    command.string(String(name), 256)
-    rig.send(at, named(String("chat_command"), command))
-    var said = List<String>()
-    for _ in 0..8 {
-        rig.tick()
-        said.extend(lines(mut rig))
-        if not said.is_empty() { break }
-    }
-    return said
 }
 
 // A plugin reads the merchant whose menu a player has open and draws its offers again: none
@@ -1575,7 +1426,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"virtual\", \"world_write\", \"registries\", \"persistence\", \"console\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\"", wasm), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"

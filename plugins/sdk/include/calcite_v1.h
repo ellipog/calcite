@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 179u
+#define CALCITE_V1_FN_COUNT 178u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1237,7 +1237,6 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_player)(void* host, uint64_t ctx, uint64_t connection, uint64_t* out);
     int32_t (*player_merchant)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_merchant_reset)(void* host, uint64_t ctx, uint64_t player);
-    int32_t (*inventory_close)(void* host, uint64_t ctx, uint64_t inventory);
     int32_t (*player_give_experience)(void* host, uint64_t ctx, uint64_t player, int32_t points);
 } CalciteHostV1;
 
@@ -1480,11 +1479,8 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. (ID 70) */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
-/* Opens a container screen backed by no block when the call returns, closing the one the player
- * had open. Its slots start empty and belong to the plugin: `inventory_get`, `inventory_set` and
- * `inventory_size` work on them from any call while it's open. Each click comes to
- * `inventory_click` with this handle; one not cancelled moves items as in a chest.
- * `container_close` fires as it closes. (ID 71)
+/* Opens a container screen backed by no block, whose clicks come to the plugin as
+ * `inventory_click` events. (ID 71)
  */
 CALCITE_V1_IMPORT("inventory_open_virtual") int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
 /* Builds an item stack, checking its data components against their codecs. (ID 72) */
@@ -1949,13 +1945,9 @@ CALCITE_V1_IMPORT("player_merchant") int32_t calcite_v1_player_merchant(uint64_t
  * `bad_argument` for a wandering trader's. (ID 176)
  */
 CALCITE_V1_IMPORT("player_merchant_reset") int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
-/* Closes a menu `inventory_open_virtual` opened, as the player closing it would, when the call
- * returns. (ID 177)
- */
-CALCITE_V1_IMPORT("inventory_close") int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);
 /* Gives a living player in this region experience points after a successful call, as `/xp add
  * <player> <points> points` does: their level, bar and total update and the client is sent them
- * again. (ID 178)
+ * again. (ID 177)
  */
 CALCITE_V1_IMPORT("player_give_experience") int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
 

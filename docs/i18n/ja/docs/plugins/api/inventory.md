@@ -68,7 +68,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_open_virtual
 
-呼び出しが戻ったときに、ブロックと結び付かないコンテナー画面を開き、プレイヤーが開いていた画面を閉じます。スロットは空の状態で始まり、プラグインのものです。開いている間は、どの呼び出しからでも `inventory_get`、`inventory_set`、`inventory_size` で扱えます。クリックはこのハンドル付きで `inventory_click` に届き、キャンセルされなければチェストと同じようにアイテムが動きます。閉じるときに `container_close` が発火します。
+ブロックと結び付かないコンテナー画面を開きます。クリックは `inventory_click` イベントとしてプラグインに届きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -81,10 +81,10 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
-| `menu` | [`handle:registry_entry`](README.md#handles) | メニューの種類：`minecraft:generic_9x1` から `minecraft:generic_9x6`、`minecraft:generic_3x3`、`minecraft:hopper`。 |
+| `menu` | [`handle:registry_entry`](README.md#handles) | メニューの種類。 |
 | `title` | `bytes` | NBT テキストコンポーネントで表したタイトル。 |
 
-結果: [`handle:inventory`](README.md#handles). メニューのインベントリ。閉じるまで有効です。
+結果: [`handle:inventory`](README.md#handles). コンテナーのインベントリ。
 
 ## item_make
 
@@ -124,21 +124,3 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | データコンポーネントの型。 |
 
 結果: `bytes`. NBT 形式のコンポーネント値。スタックにそのコンポーネントがなければ空です。
-
-## inventory_close
-
-`inventory_open_virtual` で開いたメニューを、呼び出しが戻ったときに、プレイヤーが閉じたのと同じように閉じます。
-
-| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
-| --- | --- | --- | --- | --- | --- |
-| 177 | 1.0 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
-
-```c
-int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);
-```
-
-| 引数 | 型 | 説明 |
-| --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | メニューのインベントリ。 |
-
-成功時は 0 を返します。

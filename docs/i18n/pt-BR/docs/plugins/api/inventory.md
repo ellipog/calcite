@@ -68,7 +68,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## inventory_open_virtual
 
-Abre a tela de um contêiner sem bloco associado quando a chamada retorna e fecha a que o jogador tinha aberta. Os slots começam vazios e pertencem ao plugin: `inventory_get`, `inventory_set` e `inventory_size` funcionam com eles a partir de qualquer chamada enquanto ela estiver aberta. Cada clique chega a `inventory_click` com este identificador; um que não é cancelado move itens como num baú. `container_close` dispara quando ela fecha.
+Abre a tela de um contêiner sem bloco associado. Os cliques chegam ao plugin como eventos `inventory_click`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -81,10 +81,10 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
-| `menu` | [`handle:registry_entry`](README.md#handles) | O tipo de menu: de `minecraft:generic_9x1` a `minecraft:generic_9x6`, `minecraft:generic_3x3` ou `minecraft:hopper`. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | O tipo de menu. |
 | `title` | `bytes` | O título como componente de texto NBT. |
 
-Resultado: [`handle:inventory`](README.md#handles). O inventário do menu, válido até ele fechar.
+Resultado: [`handle:inventory`](README.md#handles). O inventário do contêiner.
 
 ## item_make
 
@@ -124,21 +124,3 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | O tipo do componente de dados. |
 
 Resultado: `bytes`. O valor do componente em NBT, vazio se a pilha não o tiver.
-
-## inventory_close
-
-Fecha um menu que `inventory_open_virtual` abriu, como se o jogador o fechasse, quando a chamada retorna.
-
-| ID | Desde | Escopos | Capacidade | Recurso | API |
-| --- | --- | --- | --- | --- | --- |
-| 177 | 1.0 | region | `virtual` | `virtual` | independente da versão do protocolo |
-
-```c
-int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);
-```
-
-| Parâmetro | Tipo | Descrição |
-| --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | O inventário do menu. |
-
-Retorna 0 se a operação for bem-sucedida.

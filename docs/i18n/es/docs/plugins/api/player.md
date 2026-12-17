@@ -634,7 +634,7 @@ Tras una llamada exitosa, da puntos de experiencia a un jugador vivo de esta reg
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 177 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);

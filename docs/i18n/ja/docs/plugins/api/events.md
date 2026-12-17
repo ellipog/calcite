@@ -318,7 +318,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## container_close
 
-プレイヤーがコンテナを閉じました。`inventory_open_virtual` で開いたメニューについては、閉じる理由にかかわらず、スロットが消える前に発火します。
+プレイヤーがコンテナを閉じました。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -327,7 +327,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。このハンドラー内で読み取れます。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
 
 ## craft_item
 

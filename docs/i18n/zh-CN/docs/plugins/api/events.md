@@ -318,7 +318,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## container_close
 
-玩家关闭了容器。对于 `inventory_open_virtual` 打开的菜单，无论因何关闭，都会在其槽位消失前触发。
+玩家关闭了容器。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -327,7 +327,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏，可在此处理器中读取。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
 
 ## craft_item
 
