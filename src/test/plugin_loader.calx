@@ -81,7 +81,7 @@ import std.hash.{sha256}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
 import std.plugin.{Heap, Stop, memory}
-import std.process.{Command, Output, current_exe, which}
+import std.process.{Command, Output, current_exe, output_all, which}
 import std.registration
 import std.thread.{Task, sleep}
 import std.toml
@@ -3359,11 +3359,6 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 }
 
 fn end_to_end(calx: String, root: String, scratch: String) -> String {
-    worker_worldgen(calx, root, scratch)
-    native_worldgen(calx, root, scratch)
-    external_dependency(calx.copy(), root.copy(), scratch.copy())
-    linked_main(calx.copy(), root.copy(), scratch.copy())
-    source_trust(calx.copy(), root.copy(), scratch.copy())
     let server = join(scratch.copy(), "server")
     let plugins = join(server.copy(), "plugins")
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(plugins.copy(), "sdk"))!
@@ -3661,6 +3656,43 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     return again.library_path()
 }
 
+const NATIVE_CASES: [str; 4] = ["worker-worldgen", "native-worldgen", "source-builds", "end-to-end"]
+
+fn native_case(name: String, calx: String, root: String, scratch: String) {
+    match name {
+        "worker-worldgen" => worker_worldgen(calx, root, scratch),
+        "native-worldgen" => native_worldgen(calx, root, scratch),
+        "source-builds" => {
+            external_dependency(calx.copy(), root.copy(), scratch.copy())
+            linked_main(calx.copy(), root.copy(), scratch.copy())
+            source_trust(calx, root, scratch)
+        },
+        "end-to-end" => {
+            let demo = end_to_end(calx, root, scratch)
+            heap_exhaustion(scratch, demo)
+        },
+        _ => panic("unknown native plugin case {name}"),
+    }
+    let (bytes, heaps) = memory()
+    check(heaps == 0 and bytes == 0, "every native plugin heap is freed in {name}: {heaps} heaps, {bytes} bytes")
+}
+
+fn native_cases(scratch: String) {
+    let root = repo_root()
+    let exe = current_exe()
+    var commands = List<Command>()
+    for name in NATIVE_CASES {
+        let dir = join(scratch.copy(), String(name))
+        make_dir_all(dir.copy())!
+        commands.push(Command.new(exe.copy()).arg("plugin_loader").dir(root.copy()).env("CALCITE_TEST_NATIVE_DIR", dir).env("CALCITE_TEST_NATIVE_CASE", String(name)).timeout(600000))
+    }
+    let results = output_all(commands, NATIVE_CASES.len())!
+    for i in 0..NATIVE_CASES.len() {
+        let child = results[i].copy()
+        check(child.status.success(), "native plugin checks ({NATIVE_CASES[i]}): {child.status}\n{child.text()}{child.error_text()}")
+    }
+}
+
 pub fn main() {
     // One terrain case alone, in a process of its own, as libraries stay mapped until exit.
     if variable("CALCITE_TERRAIN_CASE") != none and variable("CALCITE_TEST_NATIVE_DIR") == none {
@@ -3671,10 +3703,7 @@ pub fn main() {
         return
     }
     if let dir = variable("CALCITE_TEST_NATIVE_DIR") {
-        let demo = end_to_end(calx_path()!, repo_root(), dir)
-        heap_exhaustion(dir, demo)
-        let (bytes, heaps) = memory()
-        check(heaps == 0 and bytes == 0, "every native plugin heap is freed: {heaps} heaps, {bytes} bytes")
+        native_case(variable("CALCITE_TEST_NATIVE_CASE")!, calx_path()!, repo_root(), dir)
         return
     }
     manifests()
@@ -3704,9 +3733,8 @@ pub fn main() {
     summary_refusals(scratch.copy())
     foreign_runtime(scratch.copy())
     if calx_path() != none {
-        // CLibrary keeps DLLs mapped until exit. Re-enter just this test, even in a suite batch.
-        let child = Command.new(current_exe()).arg("plugin_loader").dir(repo_root()).env("CALCITE_TEST_NATIVE_DIR", scratch.copy()).output()!
-        check(child.status.success(), "native plugin checks:\n{child.text()}{child.error_text()}")
+        // CLibrary keeps DLLs mapped until exit. Each case re-enters just this test, even in a suite batch.
+        native_cases(scratch.copy())
     } else {
         println("no calx, so the end-to-end plugin checks are skipped")
     }
