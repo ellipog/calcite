@@ -8,7 +8,7 @@
   <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
 </p>
 
-一个使用 [Calx](https://calxlang.com) 从零编写的 Minecraft Java 版 26.4 服务端。
+一个使用 [Calx](https://calxlang.com) 从零编写的 Minecraft Java 版 26.4.1 服务端。
 
 ## 开发进度
 

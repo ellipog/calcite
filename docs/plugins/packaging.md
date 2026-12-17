@@ -38,8 +38,8 @@ commands = ["/home set <name>", "/home <name>"]
 trailer = "https://example.org/homes/trailer"
 
 [[directory.compatibility]]
-mc_version = "26.4"
-protocol = 778
+mc_version = "26.4.1"
+protocol = 779
 calcite_version = "0.1.0"
 players = "no_client_install"
 ```
