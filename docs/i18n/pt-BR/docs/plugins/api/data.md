@@ -72,3 +72,42 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 | `name` | `str` | O nome do registro. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_data_read
+
+Lê um registro persistente do jogador pertencente ao plugin que fez a chamada, sem exigir que o jogador esteja conectado. Não lê dados da sessão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global | `persistence` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+| `name` | `str` | O nome do registro. |
+
+Resultado: `bytes`. O registro como composto NBT, ou vazio se não existir.
+
+## player_data_write
+
+Grava um registro persistente do jogador pertencente ao plugin que fez a chamada, mesmo se o UUID nunca entrou. Não cria perfil nem sessão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global | `persistence` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+| `name` | `str` | O nome do registro. |
+| `nbt` | `bytes` | O registro como composto NBT. |
+
+Retorna 0 se a operação for bem-sucedida.

@@ -72,3 +72,42 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 | `name` | `str` | レコード名。 |
 
 成功時は 0 を返します。
+
+## player_data_read
+
+オンラインでなくても、呼び出し元プラグイン自身のプレイヤー永続レコードを読み取ります。セッションデータは読み取りません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global | `persistence` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | レコード名。 |
+
+結果: `bytes`. NBT コンパウンド形式のレコード。存在しなければ空です。
+
+## player_data_write
+
+一度も参加したことのない UUID でも、呼び出し元プラグイン自身のプレイヤー永続レコードを書き込みます。プロファイルやセッションは作成しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global | `persistence` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | レコード名。 |
+| `nbt` | `bytes` | NBT コンパウンド形式のレコード。 |
+
+成功時は 0 を返します。

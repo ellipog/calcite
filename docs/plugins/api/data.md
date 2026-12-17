@@ -72,3 +72,42 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 | `name` | `str` | The record's name. |
 
 Returns 0 on success.
+
+## player_data_read
+
+Reads the calling plugin's saved player record without requiring a live player. Does not read session data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global | `persistence` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+| `name` | `str` | The record's name. |
+
+Result: `bytes`. The record as an NBT compound, empty if it does not exist.
+
+## player_data_write
+
+Writes the calling plugin's saved player record, even for a UUID that has never joined. Does not create a player profile or session.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global | `persistence` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+| `name` | `str` | The record's name. |
+| `nbt` | `bytes` | The record as an NBT compound. |
+
+Returns 0 on success.
