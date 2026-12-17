@@ -49,6 +49,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
+| [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
 | [`jvm-server-properties.md`](jvm-server-properties.md) | platform | JVM-only `use-native-transport` and `enable-jmx-monitoring` flags are parsed and ignored |
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
 | [`log-line-endings.md`](log-line-endings.md) | platform | logs/latest.log ends its lines with `\n` on Windows too |
@@ -67,5 +68,6 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
+| [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |

@@ -508,6 +508,10 @@ struct Travel {
 /// `ReadTimeoutHandler(30)`.
 pub const READ_TIMEOUT_NS: u64 = 30000000000
 
+/// How many connections the game listener keeps open beyond `max-players`, for status pings and
+/// logins still waiting at the server's door.
+const EXTRA_CLIENTS: usize = 256
+
 /// How many ticks a login may take before it's closed, as vanilla's `MAX_TICKS_BEFORE_LOGIN`.
 pub const MAX_LOGIN_TICKS: i32 = 600
 
@@ -6634,6 +6638,10 @@ impl Network {
                 return
             },
         }
+        if self.open() >= self.client_limit() {
+            self.link.close(c)
+            return
+        }
         match offer {
             Offer.Client { id, token, peer } => {
                 self.link.write(c, gate_hello(id, token))
@@ -10605,8 +10613,10 @@ impl Network {
         self.note_alloc_activity()
         self.save_players()
         self.rpc_notify("server/saving", none)
+        var complete = true
         for d in self.all_levels() {
             if self.levels[d].no_save and not force {
+                complete = false
                 continue
             }
             // Its saved data first, `saveLevelData`, which a level not to save keeps marked (CAL-957).
@@ -10630,7 +10640,7 @@ impl Network {
         if flush and self.journal_every > 0 {
             self.journal_now()
         }
-        self.journal_base()
+        self.journal_base(complete)
         if flush {
             self.saved_synced()
         }
@@ -11632,7 +11642,7 @@ impl Network {
 
     // The journal starts again once what's been handed to save is written: a full save of what it
     // holds (CAL-1039).
-    fn journal_base(mut self) {
+    fn journal_base(mut self, complete: bool = true) {
         if self.journal_every <= 0 {
             return
         }
@@ -11680,7 +11690,7 @@ impl Network {
             if missing and not refused and u64.wrap(self.world.game_time) > asked {
                 self.journal_probes = some((asked, gen, probes))
                 self.saving = some(saving)
-                self.journal_probe_due_at_save()
+                if complete { self.journal_probe_due_at_save() }
                 return
             }
             // What the threads' answers cover: each write handed them before they were asked, at a
@@ -11709,7 +11719,7 @@ impl Network {
             }
         }
         self.saving = some(saving)
-        self.journal_probe_due_at_save()
+        if complete { self.journal_probe_due_at_save() }
     }
 
     // This save's chunks asked about once light's handed them on, `journal_probe_ready`, and once
@@ -12145,6 +12155,12 @@ impl Network {
         return n
     }
 
+    /// The most connections the game listener keeps open at once: `max-players` plus room for
+    /// status pings and logins waiting to join.
+    fn client_limit(self) -> usize {
+        return usize.wrap(self.world.settings.max_players.max(0)) + EXTRA_CLIENTS
+    }
+
     /// Handles one event from the `Net`'s poll, at `now` nanoseconds on the caller's clock, and
     /// says whether it was the server's: an event about any other connection is left alone, and
     /// `Woken` is everyone's, since anything with a waker may have woken the poll. What the
@@ -12156,8 +12172,13 @@ impl Network {
         return kept
     }
 
-    // A new connection `c`, from `peer`, sending through `out`, at `now`.
+    // A new connection `c`, from `peer`, sending through `out`, at `now`. A listener already at
+    // its limit closes it instead of keeping it.
     fn take_connection(mut self, c: Conn, peer: Address?, out: own Outbox, now: u64) {
+        if self.open() >= self.client_limit() {
+            self.link.close(c)
+            return
+        }
         let slot = c.slot()
         while self.connections.len() <= slot {
             self.connections.push(none)
