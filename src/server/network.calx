@@ -65,7 +65,7 @@ import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -15030,9 +15030,14 @@ impl Network {
             self.maps_to(d, bev_watery)
             self.levels[d].start_block_events()
             loop {
-                let navigation = self.begin_block_navigation(d)
-                let ran = self.levels[d].step_block_event()
-                _ = self.end_block_navigation(d, navigation)
+                let ran = if self.dry == none and self.plugins_listen(EVENT_PISTON_MOVE) {
+                    self.step_piston_events(d)
+                } else {
+                    let navigation = self.begin_block_navigation(d)
+                    let stepped = self.levels[d].step_block_event()
+                    _ = self.end_block_navigation(d, navigation)
+                    stepped
+                }
                 if not ran { break }
                 // Those near each bell rung hear it as its block entity takes the event (CAL-160):
                 // a bell there again since one went searching afresh, its state forgotten first
@@ -26897,6 +26902,63 @@ impl Network {
         }
         self.expire_player_changes(slots)
         if windowed { self.close_rules() }
+    }
+
+    fn step_piston_events(mut self, d: usize) -> bool {
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
+        let levels = LentLevels.of(self.levels)
+        let at = self.driver_at()
+        self.bind_player_inventories(directory.value)
+        let navigation = self.begin_block_navigation(d)
+        let ran = self.levels[d].step_block_event_with(true, |pos: BlockPos, extending: bool, moving_blocks: List<BlockPos>| {
+            var driver = unsafe { driver_at(at) }
+            var cancelled = false
+            if let dr = mut driver.value {
+                let world = worlds.value[d].0
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+                fields.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+                fields.insert(String("extending"), Tag.Byte(if extending { 1i8 } else { 0i8 }))
+                var moved = List<Tag>()
+                for p in moving_blocks {
+                    moved.push(Tag.IntArray([p.x, p.y, p.z]))
+                }
+                fields.insert(String("blocks"), Tag.List(moved))
+                if let ok(input) = frame_event(fields) {
+                    dr.host.bindings.worlds = some(worlds.copy())
+                    dr.host.bindings.levels = some(levels)
+                    dr.host.bindings.owners = owners.copy()
+                    dr.host.bindings.online = some(directory.copy())
+                    dr.host.bindings.profiles = some(profiles.copy())
+                    dr.host.bindings.region_world = world
+                    dr.host.bindings.region = if let o = owners { o.value.of(d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
+                    dr.host.client = 0
+                    cancelled = dr.host.dispatch_fields(EVENT_PISTON_MOVE, SCOPE_REGION, input).cancelled
+                    dr.host.clear_region()
+                    dr.host.bindings.worlds = none
+                    dr.host.bindings.levels = none
+                    dr.host.bindings.owners = none
+                    dr.host.bindings.online = none
+                    dr.host.bindings.profiles = none
+                }
+            }
+            unsafe { _ = driver.into_ptr() }
+            cancelled
+        })
+        _ = self.end_block_navigation(d, navigation)
+        var pending = List<(usize, PlayerChange)>()
+        if let dr = mut self.driver.value {
+            dr.host.bindings.inventories = none
+            pending = dr.host.player_changes.copy()
+            dr.host.player_changes.clear()
+        }
+        self.queue_plugin_writes()
+        self.apply_player_changes(pending, slots)
+        return ran
     }
 
     // Whether an enabled plugin subscribes to `event`. Where none ever did, as with no plugins,
