@@ -17,6 +17,7 @@ import plugin.net_hooks.{packet_bytes}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ClientboundPlayerChat, FilterMask, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.codec.{Codec}
 import protocol.common.{ClientboundTransfer, ServerboundCustomPayload}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -38,7 +39,8 @@ import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import std.time.{Instant}
-import test.support.hostile.{Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.hostile.{Client, Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.loopback
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
 import world.digging.{START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
@@ -621,6 +623,37 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 }
 "#
 
+const HANDSHAKE_WATCH: str = #"
+import calcite.{AbiError, CALL_KIND_PACKET, DIRECTION_SERVERBOUND, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "handshake_watch")
+pub struct HandshakeWatch {
+    handshakes: Handshakes
+}
+
+pub struct Handshakes {}
+
+impl Part for Handshakes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.packet_intercept(PROTOCOL_STATE_HANDSHAKE, DIRECTION_SERVERBOUND, 0, PRIORITY_NORMAL)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_PACKET { return none }
+        // The low byte of the port, followed by the one-byte status intention.
+        let port = data[data.len() - 2]
+        let ctx = NetCtx { token: token }
+        return match ctx.log(LOG_LEVEL_INFO, "handshake {port}") {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+"#
+
 const CENSOR: str = #"
 import calcite.{AbiError, CALL_KIND_PACKET, DIRECTION_SERVERBOUND, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_PLAY}
 import calcite.attrs.{plugin}
@@ -947,6 +980,19 @@ pub fn chat(ctx: RegionCtx, e: Event) ! AbiError {
     let ok(some(message)) = str_field(e.fields, ["message"]) else return
     if message == "block" {
         try Event.cancel(ctx, true)
+    } else if message == "exclude" {
+        var excluded = List<Tag>()
+        for player in try ctx.server_players() {
+            if player.name[..usize(player.name_len)] == String("Alex").to_bytes() {
+                let raw = Tag.Long(i64.wrap(player.player))
+                excluded.push(raw.copy())
+                excluded.push(raw)
+            }
+        }
+        excluded.push(Tag.Long(0))
+        try ctx.event_set_field("excluded_recipients", to_bytes(Tag.List(excluded)))
+    } else if message == "exclude sender" {
+        try ctx.event_set_field("excluded_recipients", to_bytes(Tag.List([Tag.Long(i64.wrap(p.raw))])))
     } else if message == "mask this" {
         var fields = LinkedMap<String, Tag>()
         fields.insert(String("type"), Tag.String(String("partially_filtered")))
@@ -1381,8 +1427,9 @@ fn replayed(dir: String) {
     var tape = ClockTape.new()
     var probe = Link.replay(log.copy())!
     let kept = probe.take_clocks() else panic("the recording kept no record of its clock")
-    assert(tape.replay(kept), "the recording's clock decisions don't read")
-    let (_, decisions) = tape.unmatched()
+    tape.replay(kept)
+    let (intact, _, decisions) = tape.summary()
+    assert(intact, "the recording's clock decisions don't read")
     assert(decisions > 0, "the recording's tape is empty")
     var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
     server.install_plugins(gate_host(dir.copy(), true))
@@ -2425,6 +2472,19 @@ fn chat_watch(dir: String) {
     say(mut rig, sam, "ordinary")
     rig.tick()
     assert(bodies(mut rig, sam, id).len() == 1 and bodies(mut rig, alex, id).len() == 1)
+    say(mut rig, sam, "exclude")
+    rig.tick()
+    assert(bodies(mut rig, sam, id).len() == 1 and bodies(mut rig, alex, id).is_empty())
+    say(mut rig, sam, "after exclusion")
+    rig.tick()
+    let after = bodies(mut rig, alex, id)
+    assert(after.len() == 1)
+    var next = Reader.new(after[0].copy())
+    assert(ClientboundPlayerChat.read(mut next)!.global_index == recipient.global_index + 2)
+    _ = bodies(mut rig, sam, id)
+    say(mut rig, sam, "exclude sender")
+    rig.tick()
+    assert(bodies(mut rig, sam, id).is_empty() and bodies(mut rig, alex, id).len() == 1)
     var raw = 0u64
     if let d = mut rig.server.driver.value {
         for notice in d.host.take_notices() {
@@ -2579,6 +2639,144 @@ fn criers(prebuilt: String?, publish: String?) {
     }
     remove_dir_all(dir)!
     println("raw packet sends ok")
+}
+
+fn handshake_watch_host(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["handshake_watch"], replays: replays, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == ["handshake_watch"], "handshake watcher not loaded: {host.load_order}")
+    return host
+}
+
+fn send_status_handshake(rig: mut Rig, at: usize) {
+    var wire = List<u8>()
+    framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: u16.wrap(at), intention: ClientIntent.Status }, State.Handshake, mut wire)
+    framed(ServerboundStatusRequest {}, State.Status, mut wire)
+    rig.write_raw(at, wire)
+    rig.settle()
+}
+
+fn accept_status_peer(rig: mut Rig) {
+    let net = rig.net
+    let at = rig.clients.len()
+    let conn = net.connect("127.0.0.1", rig.port)!
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, name: "status-{at}" })
+    let peer = loopback.accept(net, mut rig.server, rig.now, mut rig.clients)
+    rig.clients[at].server_conn = some(peer)
+}
+
+fn handshake_watched(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(handshake_watch_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.tick()
+    let cap = usize(NET_EVENTS_PER_TICK)
+    for _ in 0..cap + 3 {
+        accept_status_peer(mut rig)
+    }
+    var first = List<String>()
+    for at in 0..cap {
+        send_status_handshake(mut rig, at)
+        first.push("handshake {at}")
+    }
+    // The held packets arrived in a different order from their connections.
+    for at in [cap + 2, cap, cap + 1] { send_status_handshake(mut rig, at) }
+    assert(logged(mut rig) == first.join(", "), "only the first {cap} handshakes may call the hook")
+    for at in 0..cap + 3 {
+        assert(not rig.clients[at].closed and rig.clients[at].got == (if at < cap { 1 } else { 0 }), "unexpected first-window result for {at}")
+    }
+    rig.now += 10000000
+    rig.settle()
+    assert(logged(mut rig) == "", "polling between ticks must not reset the cap")
+    rig.tick()
+    assert(logged(mut rig) == "handshake {cap}, handshake {cap + 1}, handshake {cap + 2}", "held handshakes must run in accept order")
+    for at in 0..cap + 3 {
+        assert(not rig.clients[at].closed and rig.clients[at].got == 1, "status request for {at} did not get exactly one response")
+    }
+    var next = cap + 3
+    for round in 0..4 {
+        let arrivals = if round == 0 { 2 * cap + 1 } else { cap + 1 }
+        for _ in 0..arrivals {
+            let at = rig.clients.len()
+            accept_status_peer(mut rig)
+            send_status_handshake(mut rig, at)
+        }
+        let before_tick = if round == 0 { cap - 3 } else { 0usize }
+        var admitted = List<String>()
+        for at in next..next + before_tick { admitted.push("handshake {at}") }
+        assert(logged(mut rig) == admitted.join(", "), "new arrivals overtook queued handshakes or exceeded the cap")
+        next += before_tick
+        rig.now += if round % 2 == 0 { 20000000 } else { 80000000 }
+        rig.server.tick(rig.now)
+        rig.settle()
+        let observed = logged(mut rig)
+        var expected = List<String>()
+        for at in next..next + cap { expected.push("handshake {at}") }
+        assert(observed == expected.join(", "), "queued handshakes missed their next full tick: {observed}")
+        next += cap
+    }
+    assert(rig.clients.len() - next <= cap, "flood left more than one tick of work")
+    rig.tick()
+    var remaining = List<String>()
+    for at in next..rig.clients.len() { remaining.push("handshake {at}") }
+    assert(logged(mut rig) == remaining.join(", "), "queued handshakes did not drain in accept order")
+    for at in 0..rig.clients.len() {
+        assert(not rig.clients[at].closed and rig.clients[at].got == 1, "handshake {at} starved during the flood")
+    }
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "handshake.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn handshake_replayed(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    let log = read(join(dir.copy(), "handshake.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(handshake_watch_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    println("handshake flood on {threads} workers: {report.to_string()}")
+    if let d = mut server.driver.value { d.host.shutdown() }
+}
+
+fn handshake_watches(prebuilt: String?, publish: String?) {
+    for wasm in [false, true] {
+        let kind = if wasm { "wasm" } else { "native" }
+        let name = "handshake-{kind}"
+        if let root = prebuilt {
+            if wasm and not is_dir(join(root.copy(), name.copy())) { continue }
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+            continue
+        }
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), name.copy()), plugins.copy())!
+        } else {
+            let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+            make_dir_all(plugins.copy())!
+            copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+            build(dir.copy(), calx, "handshake_watch", HANDSHAKE_WATCH, "protocol = [778]", wasm, caps: "\"raw_packets\"")
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), name))!
+        } else {
+            run_child("plugin_events", "CALCITE_EVENT_HANDSHAKE_DIR", dir.copy(), true)
+            for threads in [1usize, 4] {
+                run_child_on("plugin_events", "CALCITE_EVENT_HANDSHAKE_REPLAY_DIR", dir.copy(), threads, true)
+            }
+            println("{kind} handshake cap and replay on 1 and 4 workers ok")
+        }
+        remove_dir_all(dir)!
+    }
 }
 
 fn censor_host(dir: String, replays: bool) -> PluginHost {
@@ -3132,6 +3330,14 @@ fn gates(prebuilt: String?, publish: String?) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_EVENT_HANDSHAKE_DIR") {
+        handshake_watched(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_HANDSHAKE_REPLAY_DIR") {
+        handshake_replayed(dir)
+        return
+    }
     if let dir = variable("CALCITE_EVENT_CHAT_DIR") {
         chat_watch(dir)
         return
@@ -3247,6 +3453,7 @@ pub fn main() {
     ushers(prebuilt.copy(), publish.copy())
     wardens(prebuilt.copy(), publish.copy())
     criers(prebuilt.copy(), publish.copy())
+    handshake_watches(prebuilt.copy(), publish.copy())
     censors(prebuilt.copy(), publish.copy())
     heralds(prebuilt.copy(), publish.copy())
     chat_watches(prebuilt.copy(), publish.copy())

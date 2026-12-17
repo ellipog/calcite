@@ -192,8 +192,8 @@ The kinds of packet-only objects.
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
 | `hologram` | 2 | Lines of text floating at a position. |
 | `boss_bar` | 3 | A boss bar. |
-| `scoreboard` | 4 | A sidebar objective or a team, shown without changing the world's scoreboard. |
-| `tab_list` | 5 | One synthetic entry in the player's tab list. |
+| `scoreboard` | 4 | A sidebar, list or below-name objective, or a team, shown without changing the world's scoreboard. |
+| `tab_list` | 5 | A synthetic entry or header and footer in the player's tab list. |
 | `dialog` | 6 | A dialog screen. |
 | `camera` | 7 | A camera position the player sees from. |
 | `world_border` | 8 | A world border shown to the player alone. |
@@ -607,7 +607,7 @@ A player's abilities, as vanilla keeps them and sends them in its player abiliti
 
 ### BlockTickCall
 
-A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 bytes, aligned to 8.
+A custom block's `tick` or `random_tick` callback payload after the 4-byte callback bit, or the provider's `random_tick` input after the op ID. 24 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -813,7 +813,7 @@ What `combat`'s `knockback` op works from: vanilla's inputs to its push, with th
 
 ### BlockRuleAnswer
 
-What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
+What the `block_rules` ops `neighbor_changed` and `random_tick` answer. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

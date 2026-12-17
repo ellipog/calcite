@@ -17,17 +17,18 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{Ask, open_io_state, step_io}
-import server.entity_io.{EntityJobs}
+import server.entity_io.{EntityDone, EntityJobs}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.status.{ServerStatus}
 import std.env.{variable}
-import std.fs.{append_text, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.fs.{append_text, is_file, make_dir_all, read, read_text, remove_file, rename, write}
 import std.net.{Event, Net}
 import std.path
 import std.process.{Command, current_exe, exit}
+import test.support.crash_child.{crash_output, with_crash_dir}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression, External, Stored, unpack}
@@ -76,6 +77,7 @@ struct Kept {
     log: String
     buffers: bool
     fails: bool
+    fails_write: bool = false
     held: Map<String, List<u8>?>
 }
 
@@ -122,6 +124,10 @@ impl StorageInstance for Kept {
         var out = List<String?>()
         for (pos, nbt) in records {
             self.note("save {kind.folder()} {pos.x},{pos.z}")
+            if self.fails_write {
+                out.push(some(String("the provider refused the write")))
+                continue
+            }
             put(file_in(self.given.copy(), kind, pos), nbt.copy())
             let file = file_in(self.dir.copy(), kind, pos)
             if self.buffers {
@@ -273,6 +279,34 @@ fn entity_probe(dir: String) {
             net.poll(20, mut events)
         }
         check(closed, "{tag}: the entity thread never closed")
+    }
+}
+
+fn entity_close(dir: String) {
+    for fails in [false, true] {
+        let case = "{dir}/entity-close-{fails}"
+        make_dir_all(case.copy())!
+        let net = Net.new()!
+        var owners = StoreOwners.new()
+        var instance = kept(case.copy(), false, false)
+        instance.fails_write = fails
+        var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, instance)!
+        let store = stores.take(RecordKind.Entities) else panic("cal_1877: no entity store")
+        check(stores.drain_rest().is_empty(), String("the other kinds drain"))
+        var jobs = EntityJobs.entities_with_store(store, Compression.Deflate, net.waker()!, false)
+        jobs.write_at(origin(), some(entities_tag(origin(), "a")), 10)
+        jobs.close()
+        var events = List<Event>()
+        var flushed: bool? = none
+        for _ in 0..500 {
+            for done in jobs.take_done() {
+                if let EntityDone.Closed(_, clean) = done { flushed = some(clean) }
+            }
+            if flushed != none { break }
+            net.poll(20, mut events)
+        }
+        check(flushed == some(not fails), "entity close, write fails={fails}: flushed {flushed}")
+        check(calls_in(case.copy()).contains(String("save entities 0,0")), String("entity close never attempted the write"))
     }
 }
 
@@ -496,7 +530,7 @@ fn cut_server(dir: String) {
         let tag = if fails { "every flush failing" } else { "a healthy instance" }
         let case = "{dir}/server-{if fails { "failing" } else { "healthy" }}"
         make_dir_all(case.copy())!
-        let out = Command.new(current_exe()).arg("cal_1877").env("CAL_1877_CHILD", "serve").env("CAL_1877_CASE", case.copy()).env("CAL_1877_FAILS", if fails { String("1") } else { String("0") }).output()!
+        let out = crash_output(Command.new(current_exe()).arg("cal_1877").env("CAL_1877_CHILD", "serve").env("CAL_1877_CASE", case.copy()).env("CAL_1877_FAILS", if fails { String("1") } else { String("0") }), case.copy())
         check(out.status.code == some(i32(KILLED)), "{tag}: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
         // The chunk as it was last handed to save, which a flush made durable; or, every flush
         // having failed, as the journal kept it, stored as a region file stores it, which
@@ -523,10 +557,11 @@ pub fn main() {
         serve_child(case, variable("CAL_1877_FAILS") == some(String("1")))
         return
     }
-    let dir = temp_dir()!
-    entity_probe(dir.copy())
-    chunk_probe(dir.copy())
-    cut_server(dir.copy())
-    remove_dir_all(dir)!
+    with_crash_dir(|dir| {
+        entity_probe(dir.copy())
+        entity_close(dir.copy())
+        chunk_probe(dir.copy())
+        cut_server(dir.copy())
+    })
     println("ok")
 }

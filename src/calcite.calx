@@ -77,7 +77,7 @@ import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
 import plugin.loader.{Notice, PluginHost, Settings, WarmPlugins}
-import plugin.wasm.{WasmConfig}
+import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped}
 import plugin.notices.{entries, ops_chat}
@@ -87,7 +87,8 @@ import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEA
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, settle_update}
+import server.i18n.{updater_restart_busy}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
@@ -141,7 +142,7 @@ import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spa
 import storage.pin.{journal_refusal}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, Recovery, recover_in, rescue_folder}
+import storage.rescue.{JournalSetup, Recovery, recover_level, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.symlinks.{AllowList, read_allow_list}
@@ -250,24 +251,6 @@ fn error(out: mut Log, message: String) {
 // A line on the server thread that Calcite's style shows as `look`.
 fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
-}
-
-// After an update swapped the Wasmtime library beside this server's own program, a WASM plugin
-// this process loads before it restarts opens the library the process started with, which the
-// update kept as `.prev`, not the new build's (CAL-1915). `CALCITE_WASMTIME` still wins. A
-// `rollback` that put the plugins back alone after an update was undone left the program there,
-// and `.prev` is the build before it, so the library beside it stays (CAL-1998).
-fn keep_old_wasmtime(network: mut Network, update_exe: String, rollback: bool) {
-    let kept = prev_library_path(update_exe.copy())
-    if not is_file(kept.copy()) or (rollback and update_undone(update_exe.copy())) or (parent_dir(update_exe) ?? String(".")) != beside_server() {
-        return
-    }
-    if let given = variable("CALCITE_WASMTIME") {
-        if not given.is_empty() {
-            return
-        }
-    }
-    network.keep_wasmtime(kept)
 }
 
 // `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
@@ -2004,6 +1987,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // One that records its inputs takes the handoff first, as without, so its recording has the
     // world as the old server left it.
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
+    let wasmtime = keep_old_wasmtime()
     // A plugin rollback waiting for this boot goes in once the old server has let go of the
     // world, so it takes the handoff first too (CAL-1732).
     let prewarming = warm_asked and not config.record_inputs and not restore_pending(String(BACKUPS))
@@ -2175,7 +2159,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var warmed_plugins: WarmPlugins? = none
     if warming_plugins {
         let control = warm_control.take() else return
-        let settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        let settings = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
         let (warm, packs) = PluginHost.prewarm(settings)
         warmed_plugins = some(warm)
         if let f = folder {
@@ -2237,7 +2221,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             var recovered = List<Entry>()
             let now = unsafe { Timestamp.now() }
             let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
-            let recovery = recover_in(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
+            let recovery = recover_level(universe.copy(), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
             for e in recovered {
                 main_log(mut out, e)
             }
@@ -2385,7 +2369,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A rollback stuck or stopped part way leaves no plugin to load, on a cold start or a hot
     // restart's new process alike: one loading now would write data the next start's finish or
     // undo moves over.
-    var plugins_held = false
+    var plugins_held = link.held_boot_plugins()
     if (not prewarming or warming_plugins) and replaying == none {
         match restore_at_boot(PluginPaths.beside(world_path.copy(), Settings {}.dir), String(BACKUPS), handoff_flag != none) {
             ok(some(r)) => {
@@ -2420,11 +2404,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             },
         }
     }
+    if plugins_held { link.keep_boot_plugins_held() }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
-        PluginHost.empty()
+        var host = PluginHost.empty()
+        if not plugins_held {
+            host.settings.wasm = some(WasmConfig { pinned: some(wasmtime.copy()) })
+        }
+        host
     } else {
-        var plugin_config = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        var plugin_config = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
@@ -3356,7 +3345,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if restarter.hang_diag >= 0 {
         let cmds = Receiver<HangDiagCmd>()
         let wrx = Receiver<Waker>()
-        hang_diag = some(cmds.sender())
+        var to = cmds.sender()
+        to.send(HangDiagCmd.Probes(network.gen_diags()))
+        hang_diag = some(to)
         let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
         hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
@@ -3384,7 +3375,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         heartbeat = some(Heartbeat.start_with_exe(update_exe.copy(), String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
-    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory(), restarting: handoff_flag != none))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if packet_dump != none {
@@ -3763,8 +3754,12 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         net.poll(wait, mut events)
         // A hot restart's program says it's running once it has run a while, and takes a stop signal
         // the old server had (CAL-909).
+        let parent_was_released = restarter.parent_released()
         let handed_input = restarter.probation(mut out)
         if restarter.parent_released() {
+            if not parent_was_released {
+                if let up = mut updater { up.end_restart() }
+            }
             if let d = mut network.driver.value { d.host.release_services() }
             // And answers the hang guard itself (CAL-1958).
             if let r = responder.take() {
@@ -3870,24 +3865,34 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             if let u = updater.take() {
                 var up = u
+                let restart_busy = not restarter.can_restart()
+                let update_loc = out.locale()
                 if let ask = network.take_update() {
                     match ask {
                         UpdateAsk.Check => up.send(UpdateMsg.CheckUpdate),
-                        UpdateAsk.Rollback => up.send(UpdateMsg.Rollback),
-                        UpdateAsk.Apply(tag, include_plugins, force) => up.send(UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }),
+                        UpdateAsk.Rollback => {
+                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
+                            else { up.send(UpdateMsg.Rollback) }
+                        },
+                        UpdateAsk.Apply(tag, include_plugins, force) => {
+                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
+                            else { up.send(UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }) }
+                        },
                     }
                 }
                 if let ask = network.take_upgrade() {
                     match ask {
                         UpgradeAsk.Check => up.send(UpdateMsg.CheckUpgrade),
-                        UpgradeAsk.Apply(ver, backup, include_plugins, force) => up.send(UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }),
+                        UpgradeAsk.Apply(ver, backup, include_plugins, force) => {
+                            if restart_busy { say(mut out, Level.Warn, updater_restart_busy(update_loc), Look.Plain) }
+                            else { up.send(UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }) }
+                        },
                     }
                 }
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
-                            keep_old_wasmtime(mut network, update_exe.copy(), tag == "previous")
                             let loc = out.locale()
                             let windows = os() == "windows"
                             // A plugin rollback restarts cold: an old process taking the server
@@ -3918,18 +3923,15 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                         },
                         UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
-                            keep_old_wasmtime(mut network, update_exe.copy(), false)
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
-                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary } => {
-                            if with_binary {
-                                keep_old_wasmtime(mut network, update_exe.copy(), tag == "previous")
-                            }
+                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary: _ } => {
                             if restarter.prewarming() {
                                 restarter.cancel_prewarm()
                                 network.preflush_clear()
                                 network.set_restarting(false)
+                                up.end_restart()
                             }
                             waiting_empty_update = none
                             waiting_restart_update = some(StagedUpdate { tag: tag, commit: commit, wait_empty: false, cold: true })
@@ -3977,9 +3979,12 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             // A `stop` typed and waiting for the next tick runs before a restart freezes the
             // server, as it'd be left behind otherwise (CAL-1756).
-            if network.stopping() or not restarter.can_restart() or network.stop_queued() {
-                // Kept asked for.
-            } else if let ask = network.take_restart() {
+            var begin_restart = not network.stopping() and restarter.can_restart() and not network.stop_queued() and network.restart_in_progress()
+            if begin_restart {
+                if let up = mut updater { begin_restart = up.begin_restart() }
+            }
+            if begin_restart {
+                let ask = network.take_restart()!
                 if let w = watch.take() {
                     var s = w
                     s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
@@ -4024,6 +4029,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 let reset_now = unsafe { Instant.now() }.nanos_since(start)
                 next = reset_now + network.tick_nanos()
                 overload.reset(next, next)
+                if not restarter.prewarming() and not network.stopping() {
+                    if let up = mut updater { up.end_restart() }
+                }
             }
             // A new process warming for a restart asked for, which ran on till it's warm: the restart
             // runs now, between ticks as one asked for does (CAL-909).
@@ -4063,6 +4071,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 let reset_now = unsafe { Instant.now() }.nanos_since(start)
                 next = reset_now + network.tick_nanos()
                 overload.reset(next, next)
+                if not network.stopping() {
+                    if let up = mut updater { up.end_restart() }
+                }
             }
             // When deep-idle (paused-when-empty with no active work) and no events woke us,
             // skip the 50ms tick and return to `net.poll`.
@@ -4111,10 +4122,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     var s = w
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
-                        let d = network.watchdog_details()
+                        let d = network.watchdog_details(true)
                         let packs = d.packs.copy() ?? String()
                         let avail = d.available.copy() ?? String()
-                        let dkey = "{d.players}\u{1F}{d.tick_speed}\u{1F}{packs}\u{1F}{avail}\u{1F}{d.suppressed.encode()}"
+                        let dkey = "{d.players}\u{1F}{d.tick_speed}\u{1F}{d.level_stats}\u{1F}{packs}\u{1F}{avail}\u{1F}{d.suppressed.encode()}"
                         if dkey != last_watch_details {
                             last_watch_details = dkey
                             s.send(Watch.Details(d))
@@ -4236,7 +4247,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 network.preflush_clear()
                 network.set_restarting(false)
             }
-            network.settle_journal()
+            network.settle_journal_to(mut out)
         }
         if network.stopping() and network.saves_away() == 0 and (network.closing() == 0 or now >= deadline) {
             if let path = tick_times {
@@ -4394,11 +4405,19 @@ pub fn held_plugins(after: String?) -> List<String> {
     return q.plugins()
 }
 
+fn keep_old_wasmtime() -> PinnedSidecar {
+    return unsafe { PinnedSidecar.at_start(beside_server(), variable("CALCITE_WASMTIME")) }
+}
+
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
 pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
+    return pinned_plugin_settings(config, dev, held, locale, none)
+}
+
+fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, wasmtime: PinnedSidecar?) -> Settings {
     var s = Settings {}
-    s.wasm = some(WasmConfig {})
+    s.wasm = some(WasmConfig { pinned: wasmtime.copy() })
     s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
     s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()

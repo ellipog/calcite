@@ -192,8 +192,8 @@ Los tipos de objetos que solo existen en paquetes.
 | `fake_entity` | 1 | Una entidad que solo existe en paquetes, incluidas las entidades de exhibición. |
 | `hologram` | 2 | Líneas de texto que flotan en una posición. |
 | `boss_bar` | 3 | Una barra de jefe. |
-| `scoreboard` | 4 | Un objetivo de la barra lateral o un equipo mostrado sin modificar el marcador del mundo. |
-| `tab_list` | 5 | Una entrada sintética en la lista de la tecla Tab del jugador. |
+| `scoreboard` | 4 | Un objetivo de barra lateral, de lista o bajo el nombre, o un equipo, sin modificar el marcador del mundo. |
+| `tab_list` | 5 | Una entrada sintética o la cabecera y el pie de la lista de jugadores. |
 | `dialog` | 6 | Una pantalla de diálogo. |
 | `camera` | 7 | Una posición de cámara desde la que ve el jugador. |
 | `world_border` | 8 | Un borde del mundo que solo ve ese jugador. |
@@ -607,7 +607,7 @@ Las habilidades de un jugador, tal como las almacena el juego original y las env
 
 ### BlockTickCall
 
-La función de retorno `tick` o `random_tick` de un bloque personalizado, después de los 4 bytes que codifican el bit de la función. 24 bytes, con alineación de 8.
+Los datos de `tick` o `random_tick` de un bloque personalizado, tras los 4 bytes del bit de la función de retorno, o la entrada de la operación `random_tick` del proveedor, tras el ID de la operación. 24 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -813,7 +813,7 @@ La entrada de la operación `knockback` de `combat`: los datos con los que el ju
 
 ### BlockRuleAnswer
 
-La respuesta de la operación `neighbor_changed` de `block_rules`. 8 bytes, con alineación de 4.
+La respuesta de las operaciones `neighbor_changed` y `random_tick` de `block_rules`. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
