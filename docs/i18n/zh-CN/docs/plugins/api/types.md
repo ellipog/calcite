@@ -192,8 +192,8 @@ description: calcite_v1 的枚举及批量记录布局。
 | `fake_entity` | 1 | 仅存在于数据包中的实体，包括展示实体。 |
 | `hologram` | 2 | 悬浮于指定位置的多行文本。 |
 | `boss_bar` | 3 | Boss 血条。 |
-| `scoreboard` | 4 | 在不更改世界计分板的情况下显示的侧栏计分项或队伍。 |
-| `tab_list` | 5 | 玩家的 Tab 列表中的一条虚拟条目。 |
+| `scoreboard` | 4 | 在不更改世界计分板的情况下显示的侧栏、列表或名称下方的计分项，或队伍。 |
+| `tab_list` | 5 | 玩家的 Tab 列表中的虚拟条目，或页眉和页脚。 |
 | `dialog` | 6 | 对话框界面。 |
 | `camera` | 7 | 玩家观察场景时所处的摄像机位置。 |
 | `world_border` | 8 | 仅向该玩家显示的世界边界。 |
@@ -607,7 +607,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### BlockTickCall
 
-自定义方块的 `tick` 或 `random_tick` 回调，位于表示回调位的 4 字节之后。 24 字节，按 8 字节对齐。
+自定义方块的 `tick` 或 `random_tick` 回调数据，位于 4 字节回调位之后；也可作为提供者 `random_tick` 操作的输入，位于操作 ID 之后。 24 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
@@ -813,7 +813,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### BlockRuleAnswer
 
-`block_rules` 的 `neighbor_changed` 操作的返回值。 8 字节，按 4 字节对齐。
+`block_rules` 的 `neighbor_changed` 和 `random_tick` 操作的返回值。 8 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
