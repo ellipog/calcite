@@ -53,7 +53,7 @@ import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
 import worldgen.beardifier.{Beardifier}
 import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
-import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
+import worldgen.generator.{BLOCK_SHIFT, CenterEvent, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
@@ -75,6 +75,11 @@ const BIOMES: i64 = 3
 const STARTS: i64 = 4
 const PEEK: i64 = 5
 const READ: i64 = 6
+pub const CENTER_PEEK: i64 = 7
+const CENTER_STARTS: i64 = 8
+const CENTER_BIOMES: i64 = 9
+const CENTER_TERRAIN: i64 = 10
+pub const CENTER_FEATURES: i64 = 11
 const KINDS: usize = 7
 const JOBS: usize = 5
 
@@ -146,6 +151,42 @@ fn forward_priority_is_between_urgent_and_background() {
     assert(sched.next_peek() == none)
 }
 
+@test
+fn center_continuations_rerank_before_claiming_features() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.by_asking = true
+    sched.ticket_level(0, 0, 31)
+    sched.ticket_level(1, 0, 32)
+    sched.want(0, 0)
+    sched.want(1, 0)
+    for x in 0..2 {
+        let k = chunk_key(x, 0)
+        sched.centers[k].layer = CENTER_TERRAIN
+        sched.centers[k].waiting = true
+        sched.center_waits.push_last((k, sched.centers[k].sequence))
+        sched.nodes.insert(node(CENTER_TERRAIN, x, 0), Node { missing: 0, state: WAITING, dependents: [] })
+    }
+    sched.complete(node(CENTER_TERRAIN, 1, 0))
+    sched.advance_centers()
+    assert(not sched.nodes.contains(node(DECORATE, 0, 0)))
+    sched.complete(node(CENTER_TERRAIN, 0, 0))
+    sched.ticket_level(0, 0, 33)
+    for x in -3..5 {
+        for z in -3..4 {
+            sched.seeds.insert(chunk_key(x, z), SAVED_NOTHING)
+        }
+    }
+    sched.advance_centers()
+    let first = sched.nodes[node(DECORATE, 0, -1)].asked
+    assert(first < sched.nodes[node(DECORATE, 0, 0)].asked, "features are claimed in x-outer, z-inner order")
+    assert(first < sched.nodes[node(DECORATE, -1, -1)].asked, "the improved ticket claims the overlapping layer first")
+    let earlier = node(DECORATE, 0, -1)
+    let later = node(DECORATE, -1, -1)
+    assert(sched.nodes[earlier].dependents.contains(later), "the overlap waits for the earlier continuation's decoration")
+    assert(not sched.nodes[later].dependents.contains(earlier), "overlapping decorations do not wait in the reverse direction")
+}
+
 /// A chunk saved before the world grew down, to be made again below zero, vanilla's
 /// `BelowZeroRetrogen` (CAL-74): what was saved of it, and whether it's to be made so past its
 /// features, so its decoration sets blocks only below zero, and to `minecraft:spawn` or past it,
@@ -215,6 +256,14 @@ struct Node {
     asked: (u64, u64) = (0, 0)
 }
 
+struct CenterTask {
+    sequence: u64
+    full: bool
+    hand: bool
+    layer: i64 = CENTER_PEEK
+    waiting: bool = false
+}
+
 // What a scheduler started again carries on with of a chunk the one before it parked, as the
 // `ProtoChunk` it stands for kept it (CAL-1322): its block entities as they were, made real or
 // not, and what was put in and taken out of its maps, `map_log` and `pending_log`, which the
@@ -237,6 +286,11 @@ struct ChangedWatch {
 pub struct Scheduler {
     structures: Structures
     nodes: Map<i64, Node>
+    ticket_levels: Map<i64, i32> = Map<i64, i32>()
+    centers: Map<i64, CenterTask> = Map<i64, CenterTask>()
+    center_waits: Deque<(i64, u64)> = Deque<(i64, u64)>()
+    next_center_sequence: u64 = 0
+    pub center_trace: Shared<Receiver<CenterEvent>>? = none
     // What's ready, by kind.
     queues: List<Deque<i64>>
     urgent_chunks: Set<i64> = Set<i64>()
@@ -455,6 +509,14 @@ impl Scheduler {
 
     /// Asks for the chunk at `x`, `z` finished, with every job it needs.
     pub fn want(mut self, x: i32, z: i32, ask_seq: u64 = 0) {
+        if self.dispatch_center(x, z) and not self.nodes.contains(node(FINISH, x, z)) {
+            self.queue_center(x, z, true, true)
+            return
+        }
+        self.want_finished(x, z, ask_seq)
+    }
+
+    fn want_finished(mut self, x: i32, z: i32, ask_seq: u64) {
         let n = node(FINISH, x, z)
         self.last_ask_seq = self.last_ask_seq.max(ask_seq)
         let seq = if ask_seq == 0 { self.last_ask_seq } else { ask_seq }
@@ -472,6 +534,14 @@ impl Scheduler {
     /// unless not `hand`, as the server has it already, and again as each decoration beside it
     /// changes it, till it's finished.
     pub fn want_decorated(mut self, x: i32, z: i32, hand: bool, ask_seq: u64 = 0) {
+        if self.dispatch_center(x, z) and not self.init_wanted.contains(chunk_key(x, z)) and not self.is_decorated(x, z) {
+            self.queue_center(x, z, false, hand)
+            return
+        }
+        self.want_features(x, z, hand, ask_seq)
+    }
+
+    fn want_features(mut self, x: i32, z: i32, hand: bool, ask_seq: u64) {
         let k = chunk_key(x, z)
         self.init_wanted.insert(k, true)
         if hand {
@@ -490,6 +560,151 @@ impl Scheduler {
         }
         if self.forward_chunks.contains(k) {
             self.prioritize_forward_node(n)
+        }
+    }
+
+    fn dispatch_center(self, x: i32, z: i32) -> bool {
+        return self.by_asking and not self.scripted and self.ticket_levels.contains(chunk_key(x, z))
+    }
+
+    fn trace_center(self, event: CenterEvent) {
+        if let trace = self.center_trace {
+            var send = trace.value.sender()
+            send.send(event)
+        }
+    }
+
+    pub fn ticket_level(mut self, x: i32, z: i32, level: i32) {
+        let k = chunk_key(x, z)
+        let next = if level <= 34 { some(level) } else { none }
+        if self.ticket_levels.get(k) == next { return }
+        self.trace_center(CenterEvent.Ticket((x, z), level))
+        if level <= 34 {
+            self.ticket_levels.insert(k, level)
+        } else {
+            _ = self.ticket_levels.remove(k)
+        }
+        if self.centers.contains(k) and not self.centers[k].waiting {
+            self.next_center_sequence += 1
+            self.centers[k].sequence = self.next_center_sequence
+            self.trace_center(CenterEvent.Enqueue((x, z), self.next_center_sequence, self.centers[k].layer))
+        }
+    }
+
+    fn queue_center(mut self, x: i32, z: i32, full: bool, hand: bool) {
+        let k = chunk_key(x, z)
+        if let active = self.centers.get(k) {
+            if not full or active.full {
+                self.centers[k].hand = active.hand or hand
+                return
+            }
+            self.drop_center(x, z)
+        }
+        self.next_center_sequence += 1
+        self.centers.insert(k, CenterTask { sequence: self.next_center_sequence, full: full, hand: hand })
+        self.trace_center(CenterEvent.Enqueue((x, z), self.next_center_sequence, CENTER_PEEK))
+    }
+
+    fn drop_center(mut self, x: i32, z: i32) {
+        let k = chunk_key(x, z)
+        if let active = self.centers.get(k) {
+            self.trace_center(CenterEvent.Cancel((x, z)))
+            let n = node(active.layer, x, z)
+            if self.nodes.contains(n) and self.nodes[n].state == DONE {
+                _ = self.nodes.remove(n)
+            } else {
+                self.drop_node(n)
+            }
+            _ = self.centers.remove(k)
+        }
+    }
+
+    pub fn advance_centers(mut self) {
+        // Publish completed waits together, in dispatch order.
+        var waiting = false
+        for (k, seq) in self.center_waits {
+            if let active = self.centers.get(k) {
+                if active.waiting and active.sequence == seq and self.nodes[node(active.layer, i32.wrap(k), i32.wrap(k >> 32))].state != DONE {
+                    waiting = true
+                    break
+                }
+            }
+        }
+        if not waiting {
+            while let head = self.center_waits.pop_first() {
+                let (k, seq) = head
+                if let active = self.centers.get(k) {
+                    if active.waiting and active.sequence == seq {
+                        let (x, z) = (i32.wrap(k), i32.wrap(k >> 32))
+                        _ = self.nodes.remove(node(active.layer, x, z))
+                        self.trace_center(CenterEvent.Complete((x, z), active.layer))
+                        self.next_center_sequence += 1
+                        self.centers[k].sequence = self.next_center_sequence
+                        self.centers[k].layer += 1
+                        self.centers[k].waiting = false
+                        self.trace_center(CenterEvent.Enqueue((x, z), self.next_center_sequence, active.layer + 1))
+                    }
+                }
+            }
+        }
+        loop {
+            var best: (i32, u64, i32, i32)? = none
+            for (k, active) in self.centers {
+                if active.waiting { continue }
+                let level = self.ticket_levels.get(k) ?? 2147483647
+                let rank = (level, active.sequence, i32.wrap(k), i32.wrap(k >> 32))
+                if best == none or rank < best! {
+                    best = some(rank)
+                }
+            }
+            let (_, _, x, z) = best else return
+            let k = chunk_key(x, z)
+            let active = self.centers[k]
+            self.trace_center(CenterEvent.Run((x, z), active.layer))
+            if active.layer > CENTER_FEATURES {
+                _ = self.centers.remove(k)
+                let rank = self.last_ask_seq + 1
+                if active.full {
+                    self.want_finished(x, z, rank)
+                } else {
+                    self.want_features(x, z, active.hand, rank)
+                }
+                continue
+            }
+            let n = node(active.layer, x, z)
+            var rank = 0u64
+            if active.layer == CENTER_FEATURES {
+                self.last_ask_seq += 1
+                rank = self.last_ask_seq
+                self.admit_center_features(n, rank)
+            }
+            if self.need(n, rank) {
+                _ = self.nodes.remove(n)
+                self.trace_center(CenterEvent.Complete((x, z), active.layer))
+                self.centers[k].layer += 1
+                continue
+            }
+            self.centers[k].waiting = true
+            self.trace_center(CenterEvent.Wait((x, z), active.layer))
+            self.center_waits.push_last((k, active.sequence))
+            if self.urgent_chunks.contains(k) { self.prioritize_node(n) }
+            if self.forward_chunks.contains(k) { self.prioritize_forward_node(n) }
+        }
+    }
+
+    fn admit_center_features(mut self, n: i64, rank: u64) {
+        var admitted = List<i64>()
+        for d in self.needs(n) {
+            if not self.nodes.contains(d) {
+                if not self.is_decorated_or_saved(x_of(d), z_of(d)) {
+                    self.trace_center(CenterEvent.Feature((x_of(n), z_of(n)), (x_of(d), z_of(d))))
+                }
+                self.reserve_node(d, rank)
+                admitted.push(d)
+            }
+        }
+        for d in admitted {
+            _ = self.expand(d)
         }
     }
 
@@ -514,6 +729,9 @@ impl Scheduler {
         self.urgent_chunks.insert(chunk_key(x, z))
         self.prioritize_node(node(FINISH, x, z))
         self.prioritize_node(node(DECORATE, x, z))
+        if let center = self.centers.get(chunk_key(x, z)) {
+            self.prioritize_node(node(center.layer, x, z))
+        }
     }
 
     fn prioritize_node(mut self, n: i64) {
@@ -551,6 +769,9 @@ impl Scheduler {
             if self.wants_decorated(x, z) {
                 self.prioritize_forward_node(node(DECORATE, x, z))
             }
+            if let center = self.centers.get(k) {
+                self.prioritize_forward_node(node(center.layer, x, z))
+            }
         }
     }
 
@@ -570,7 +791,8 @@ impl Scheduler {
 
     /// Whether the chunk at `x`, `z` is wanted decorated, `want_decorated`.
     pub fn wants_decorated(self, x: i32, z: i32) -> bool {
-        return self.init_wanted.contains(chunk_key(x, z))
+        let k = chunk_key(x, z)
+        return self.init_wanted.contains(k) or (self.centers.contains(k) and not self.centers[k].full)
     }
 
     /// Withdraws the chunk at `x`, `z` asked for decorated (CAL-901), as `unwant` withdraws a
@@ -578,6 +800,9 @@ impl Scheduler {
     /// done.
     pub fn unwant_decorated(mut self, x: i32, z: i32) {
         let k = chunk_key(x, z)
+        if self.centers.contains(k) and not self.centers[k].full {
+            self.drop_center(x, z)
+        }
         _ = self.init_wanted.remove(k)
         _ = self.init_quiet.remove(k)
         self.init_finishing.remove(k)
@@ -714,6 +939,10 @@ impl Scheduler {
     /// or done. What's out comes back and is kept as before, and what's done stays, until the
     /// scheduler starts again. Asked for again, the jobs dropped are made again.
     pub fn unwant(mut self, x: i32, z: i32) {
+        let k = chunk_key(x, z)
+        if self.centers.contains(k) and self.centers[k].full {
+            self.drop_center(x, z)
+        }
         self.drop_node(node(FINISH, x, z))
     }
 
@@ -743,7 +972,7 @@ impl Scheduler {
         while let n = pending.pop() {
             if seen.contains(n) { continue }
             seen.insert(n)
-            if kind_of(n) == FINISH or (kind_of(n) == DECORATE and self.wants_decorated(x_of(n), z_of(n))) {
+            if kind_of(n) == FINISH or kind_of(n) >= CENTER_PEEK or (kind_of(n) == DECORATE and self.init_wanted.contains(chunk_key(x_of(n), z_of(n)))) {
                 roots.push(n)
             }
             if kind_of(n) == STARTS and self.nodes[n].starts_requested {
@@ -759,7 +988,9 @@ impl Scheduler {
         }
         for root in roots {
             let (cx, cz) = (x_of(root), z_of(root))
-            if kind_of(root) == FINISH {
+            if kind_of(root) >= CENTER_PEEK {
+                self.drop_center(cx, cz)
+            } else if kind_of(root) == FINISH {
                 self.unwant(cx, cz)
             } else {
                 self.unwant_decorated(cx, cz)
@@ -783,7 +1014,7 @@ impl Scheduler {
             return
         }
         // A level-34 read is a root too, not just a dependency of nearby finishes.
-        if kind_of(n) == DECORATE and self.wants_decorated(x_of(n), z_of(n)) {
+        if kind_of(n) == DECORATE and self.init_wanted.contains(chunk_key(x_of(n), z_of(n))) {
             return
         }
         let deps = self.needs(n)
@@ -1036,7 +1267,7 @@ impl Scheduler {
 
     /// Whether it keeps anything but what its ring searches found: jobs to do, or what jobs made.
     pub fn holds_any(self) -> bool {
-        return not self.nodes.is_empty() or not self.protos.is_empty() or not self.starts.chunks.is_empty() or not self.biomes.is_empty() or not self.saved.is_empty() or not self.wholes.is_empty()
+        return not self.centers.is_empty() or not self.nodes.is_empty() or not self.protos.is_empty() or not self.starts.chunks.is_empty() or not self.biomes.is_empty() or not self.saved.is_empty() or not self.wholes.is_empty()
     }
 
     /// How many of each thing it keeps, for a look at what's using memory: nodes, starts,
@@ -1101,7 +1332,7 @@ impl Scheduler {
     /// put in and taken out of its maps back as its terrain's read again, so its block entities go
     /// in the order they would have, `carried` (CAL-1322).
     pub fn renewed(own self) -> Scheduler {
-        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, .. } = self
+        let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, report_decorations: report_decorations, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, center_trace: center_trace, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
         for (k, watch) in changed {
@@ -1137,6 +1368,8 @@ impl Scheduler {
         fresh.decorated = decorated
         fresh.by_asking = by_asking
         fresh.report_decorations = report_decorations
+        fresh.center_trace = center_trace
+        fresh.trace_center(CenterEvent.Reset)
         fresh.made_nodes = made_nodes
         fresh.carried = carried
         // How many times each chunk's references were saved and are to be read back, and those a
@@ -1767,8 +2000,7 @@ impl Scheduler {
         if self.nodes.contains(n) {
             return self.nodes[n].state == DONE
         }
-        self.made_nodes += 1
-        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: (ask_seq, self.made_nodes) })
+        self.reserve_node(n, ask_seq)
         if kind_of(n) == PEEK {
             if self.seeds.contains(chunk_key(x_of(n), z_of(n))) {
                 self.nodes[n].state = DONE
@@ -1806,6 +2038,11 @@ impl Scheduler {
         return self.expand(n)
     }
 
+    fn reserve_node(mut self, n: i64, rank: u64) {
+        self.made_nodes += 1
+        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: (rank, self.made_nodes) })
+    }
+
     // Works out what the node needs, as far as what's been looked at says, and waits for what of
     // it isn't done. With nothing to wait for it's ready, or, with no job to do, done (D334).
     // Whether it's done.
@@ -1828,6 +2065,10 @@ impl Scheduler {
         self.nodes[n].missing = missing
         if missing > 0 {
             return false
+        }
+        if kind_of(n) >= CENTER_PEEK {
+            self.complete(n)
+            return true
         }
         if self.nothing_to_do(n) {
             self.complete(n)
@@ -2036,6 +2277,28 @@ impl Scheduler {
         let x = x_of(n)
         let z = z_of(n)
         var out = List<i64>()
+        if kind >= CENTER_PEEK {
+            let center = self.centers.get(chunk_key(x, z)) else return out
+            let radius = if center.full { 1 } else { 0 }
+            if kind == CENTER_STARTS or kind == CENTER_BIOMES {
+                let reach = radius + if kind == CENTER_STARTS { 9 } else { 2 }
+                let work = if kind == CENTER_STARTS { STARTS } else { BIOMES }
+                for cx in (x - reach) >> BLOCK_SHIFT..=((x + reach) >> BLOCK_SHIFT) {
+                    for cz in (z - reach) >> BLOCK_SHIFT..=((z + reach) >> BLOCK_SHIFT) {
+                        out.push(node(work, cx, cz))
+                    }
+                }
+                return out
+            }
+            let reach = radius + if kind == CENTER_PEEK { 2 } else if kind == CENTER_TERRAIN { 1 } else { 0 }
+            let work = if kind == CENTER_PEEK { PEEK } else if kind == CENTER_TERRAIN { TERRAIN } else { DECORATE }
+            for cx in x - reach..=x + reach {
+                for cz in z - reach..=z + reach {
+                    out.push(node(work, cx, cz))
+                }
+            }
+            return out
+        }
         if kind == STARTS {
             // A look at each of its chunks, whose saved starts are their own (CAL-271).
             for cz in z << BLOCK_SHIFT..(z + 1) << BLOCK_SHIFT {
