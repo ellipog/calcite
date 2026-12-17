@@ -301,7 +301,7 @@ export function requirements(target: BuildTarget, n: Nightly | null): string {
 
 export function startCommand(target: BuildTarget, archive = target.file, folder = 'calcite'): string {
 	if (target.os === 'windows') {
-		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\n.\\calcite.exe`;
+		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\nif (Test-Path .\\start.cmd) { .\\start.cmd } else { .\\calcite.exe }`;
 	}
 	if (target.os === 'macos') {
 		return `tar -xzf ${archive}\nxattr -dr com.apple.quarantine ${folder}\ncd ${folder}\n./calcite`;
