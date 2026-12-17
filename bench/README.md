@@ -13,6 +13,16 @@ Five, each run on the server's release build:
 - [light](#light), Calcite's light engine against vanilla's;
 - [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
 
+## Calcite properties and plugins
+
+Set `BENCH_CALCITE_PROPS` to a semicolon-separated list of `key=value` properties. Benchmarks that write `calcite.properties` append them to their defaults, so later values override earlier ones. The in-process mob AI benchmark applies the same overrides to its plugin settings when run with `--plugins`.
+
+Set `BENCH_EXPECT_PLUGINS` to the plugin IDs that must load, separated by commas or spaces. Server benchmarks check Calcite's startup log before accepting results; the mob AI benchmark checks the loaded plugins directly. The list does not grant trust or install any plugins.
+
+```sh
+BENCH_CALCITE_PROPS='trusted-plugins=homes;heartbeat=false' BENCH_EXPECT_PLUGINS=homes calx bench/run.calx
+```
+
 ## Bot benchmark
 
 D34 tracks performance per commit, from the tick-loop benchmark in Phase 3 to a fixed bot scenario from Phase 4. This is that scenario (P4.10, [D154](../docs/decisions.md)): the real server, its release build, with players on it.
