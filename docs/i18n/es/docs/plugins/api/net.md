@@ -229,7 +229,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## auth_complete
 
-Decide un inicio de sesión como proveedor de autenticación asignado.
+Decide durante la llamada al proveedor de autenticación. La decisión se aplica si el callback tiene éxito; volver sin decidir rechaza el inicio de sesión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,9 +241,9 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | La conexión que inicia sesión. |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión que inicia sesión o el identificador de la conexión actual. |
 | `accept` | `bool` | Si se permite entrar. |
-| `profile` | `bytes` | Un compuesto NBT con `uuid`, `name` y `properties`, o con el componente de texto del rechazo en `reason`. |
+| `profile` | `bytes` | Compuesto NBT sin nombre: `uuid` (cuatro enteros), `name` (cadena) y `properties` (lista de compuestos con las cadenas `name`, `value` y `signature` opcional), o el componente de texto del rechazo en `reason`. |
 
 Devuelve 0 si la operación se completa correctamente.
 
