@@ -136,6 +136,8 @@ Una llamada tipada falla con los estados con los que falla `service_call`, [más
 
 ## Exportar {#exporting}
 
+Tanto con `@export_fn` como con `@export_service`, llama a un manejador que declare `RegionCtx`, `GlobalCtx` o `NetCtx` solo desde ese mismo ámbito. El autor del servicio debe indicar a los consumidores qué ámbito deben usar. El SDK no rechaza la discrepancia antes de ejecutar el manejador, pero el host sigue comprobando cada operación en el ámbito real de quien llama.
+
 `@export_service(name:, version:)` también se pone en una función con bytes de entrada y de salida, `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, que además puede fallar con `AbiError`. Exporta el servicio al cargarse el plugin y ejecuta la función en cada llamada, en el ámbito de quien llama, con el ID del plugin que llama como `caller` y los argumentos como `input`; lo que devuelve es el resultado para quien llama. `version` es `1.0.0` por defecto. Un servicio que no necesita saber quién lo llama puede omitir `caller`: `fn(ctx, input: List<u8>) -> List<u8>`.
 
 Cualquier plugin cargado puede buscar un servicio y llamarlo. El host fija `caller`, así que un plugin no puede llamar haciéndose pasar por otro, y un servicio que actúa en nombre de quien lo llama, o que se fía de lo que le dicen, comprueba `caller` primero y rechaza a los plugins que no conoce.

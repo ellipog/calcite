@@ -136,6 +136,8 @@ Uma chamada tipada falha com os status com que `service_call` falha, [abaixo](#c
 
 ## Exportar {#exporting}
 
+Tanto com `@export_fn` quanto com `@export_service`, chame um handler que declare `RegionCtx`, `GlobalCtx` ou `NetCtx` apenas desse mesmo escopo. O autor do serviço deve informar qual escopo os chamadores precisam usar. O SDK não recusa a incompatibilidade antes de executar o handler, mas o host ainda verifica cada operação no escopo real de quem chama.
+
 `@export_service(name:, version:)` também vai em uma função com bytes de entrada e de saída, `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. Ele exporta o serviço quando o plugin carrega e executa a função em cada chamada, no escopo de quem chama, com o ID do plugin que chama em `caller` e os argumentos em `input`; o que ela retorna é o resultado de quem chama. O padrão de `version` é `1.0.0`. Um serviço que não precisa saber quem chama pode omitir `caller`: `fn(ctx, input: List<u8>) -> List<u8>`.
 
 Qualquer plugin carregado pode procurar um serviço e chamá-lo. O host define `caller`, então um plugin não pode chamar como se fosse outro, e um serviço que age por quem chama, ou que confia no que recebe, verifica `caller` primeiro e recusa plugins que não conhece.
