@@ -192,8 +192,8 @@ Os tipos de objetos que só existem em pacotes.
 | `fake_entity` | 1 | Uma entidade que só existe em pacotes, incluindo entidades de exibição. |
 | `hologram` | 2 | Linhas de texto que flutuam em uma posição. |
 | `boss_bar` | 3 | Uma barra de chefe. |
-| `scoreboard` | 4 | Um objetivo na barra lateral, na lista ou abaixo do nome, ou uma equipe, sem alterar o placar do mundo. |
-| `tab_list` | 5 | Uma entrada sintética ou o cabeçalho e o rodapé da lista de jogadores. |
+| `scoreboard` | 4 | Um objetivo na barra lateral com pontuações configuráveis, na lista ou abaixo do nome, ou uma equipe com regras para quem a vê, sem alterar o placar do mundo. |
+| `tab_list` | 5 | Uma entrada sintética, o cabeçalho e o rodapé, ou uma lista de jogadores ocultos para quem a vê. |
 | `dialog` | 6 | Uma tela de diálogo. |
 | `camera` | 7 | Uma posição de câmera da qual o jogador vê a cena. |
 | `world_border` | 8 | Uma borda do mundo exibida apenas para esse jogador. |
@@ -893,3 +893,15 @@ Decisão de um tick de fluido agendado. 20 bytes, com alinhamento de 4.
 | `slope` | `i32` | 8 | Distância máxima de busca, de 1 a 4. |
 | `delay` | `i32` | 12 | Atraso base de 1 a 1200 ticks. O multiplicador de lava ainda vale. |
 | `converts` | `u32` | 16 | 0 ou 1: duas fontes vizinhas podem formar uma fonte. |
+
+### Merchant
+
+O mercador cujo menu de troca um jogador tem aberto, como estava quando a chamada foi feita. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | O identificador de entidade do mercador. |
+| `xp` | `i32` | 8 | A experiência de troca de um aldeão, 0 para um vendedor ambulante. |
+| `level` | `i32` | 12 | O nível de um aldeão, de 1 a 5, 0 para um vendedor ambulante. |
+| `flags` | `u32` | 16 | Bits: 1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho. |
+| `reserved` | `u32` | 20 | Zero. |

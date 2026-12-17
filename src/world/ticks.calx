@@ -74,11 +74,23 @@ impl Order for Due {
     }
 }
 
-// The key `UNIQUE_TICK_HASH` tells ticks apart within a chunk by local (x, z), y, and kind,
-// packed into a single u64 for compact `OpenHashSet<u64>` storage (kind: 32 bits, y: 24 bits,
-// local z: 4 bits, local x: 4 bits).
-fn place_of(kind: u32, x: i32, y: i32, z: i32) -> u64 {
-    return (u64(kind) << 32) | ((u64.wrap(y) & 0xFFFFFFu64) << 8) | u64.wrap(((z & 15) << 4) | (x & 15))
+// What `UNIQUE_TICK_HASH` tells ticks apart by: its kind and its block's full position. Saved
+// ticks can be in another chunk or at any height, so the full position is kept.
+struct Place {
+    kind: u32
+    x: i32
+    y: i32
+    z: i32
+}
+
+impl JavaHash for Place {
+    fn java_hash(self) -> i32 {
+        return i32.wrap(self.kind).wrapping_mul(31).wrapping_add(self.x).wrapping_mul(31).wrapping_add(self.y).wrapping_mul(31).wrapping_add(self.z)
+    }
+}
+
+fn place_of(kind: u32, x: i32, y: i32, z: i32) -> Place {
+    return Place { kind: kind, x: x, y: y, z: z }
 }
 
 /// A chunk's ticks of one kind, block or fluid, vanilla's `LevelChunkTicks`.
@@ -88,7 +100,7 @@ pub struct ChunkTicks {
     // Those it was saved with, until it ticks, `pendingTicks`.
     pending: List<SavedTick>? = none
     // The place and kind of each, those saved too, `ticksPerPosition`.
-    places: OpenHashSet<u64> = OpenHashSet<u64>()
+    places: OpenHashSet<Place> = OpenHashSet<Place>()
     // Whether `pending` entries have been inserted into `places`. Deferred until
     // first mutation or `unpack()` so non-ticking chunks don't allocate a hash set.
     places_indexed: bool = true
@@ -132,7 +144,7 @@ impl ChunkTicks {
         let t = self.queue.pop() else return none
         self.places.remove(place_of(t.kind, t.x, t.y, t.z))
         if self.queue.is_empty() and self.pending == none {
-            self.places = OpenHashSet<u64>()
+            self.places = OpenHashSet<Place>()
             self.queue = PriorityQueue<ScheduledTick>()
         }
         return some(t)
@@ -270,6 +282,16 @@ impl LevelTicks {
         }
         if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
             self.compact_heap()
+        }
+    }
+
+    // Records a tick's due time under its own position's chunk, as `updateContainerScheduling`
+    // does. The chunk need not have a container, so mark the fast collector stale when it doesn't.
+    fn note_tick_next(mut self, tick: ScheduledTick) {
+        let chunk = ChunkPos { x: tick.x >> 4, z: tick.z >> 4 }.pack()
+        self.note_next(chunk, tick.trigger)
+        if not self.containers.contains(chunk) {
+            self.next_tick_stale = true
         }
     }
 
@@ -642,14 +664,14 @@ impl LevelTicks {
                 if next.trigger <= time and run.len() < max {
                     queue.push(Due { priority: next.priority, sub: next.sub, chunk: k })
                 } else {
-                    self.note_next(k, next.trigger)
+                    self.note_tick_next(next)
                 }
             }
         }
         // `rescheduleLeftoverContainers`, in the queue's order.
         for due in queue {
             if let first = self.containers[due.chunk].peek() {
-                self.note_next(due.chunk, first.trigger)
+                self.note_tick_next(first)
             }
         }
         return run
@@ -710,6 +732,7 @@ impl LevelTicks {
         self.sort_queued.clear()
         self.sort_later.clear()
         var any_marked = false
+        var dead_remains = false
         for (k, at) in self.next_tick {
             self.sort_keys.push(k)
             var mark = false
@@ -732,11 +755,13 @@ impl LevelTicks {
                     mark = true
                     any_marked = true
                 }
+            } else if not self.containers.contains(k) {
+                dead_remains = true
             }
             self.sort_marks.push(mark)
             self.sort_queued.push(goes)
         }
-        self.next_tick_stale = false
+        self.next_tick_stale = dead_remains
         // `setValue` moves no key, so it's the same done before the keys come out.
         for i in 0..self.sort_later.len() {
             let (k, at) = self.sort_later[i]
@@ -827,6 +852,20 @@ impl TickShard {
 
     pub fn prepare(mut self, time: i64, recheck: bool) {
         self.due = self.ticks.due_fast(time, recheck)
+    }
+
+    pub fn needs_prepare(self, time: i64, recheck: bool) -> bool {
+        if not self.due.is_empty() {
+            return true
+        }
+        if self.ticks.next_tick.is_empty() {
+            return false
+        }
+        if recheck and not self.ticks.stalled_set.is_empty() {
+            return true
+        }
+        let head = self.ticks.due_heap.peek() else return false
+        return head.trigger <= time
     }
 
     pub fn candidates(self) -> List<i64> {

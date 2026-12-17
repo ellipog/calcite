@@ -68,7 +68,7 @@ Returns 0 on success.
 
 ## inventory_open_virtual
 
-Opens a container screen backed by no block, whose clicks come to the plugin as `inventory_click` events.
+Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click` without moving items.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
 | `title` | `bytes` | The title, as an NBT text component. |
 
-Result: [`handle:inventory`](README.md#handles). The container's inventory.
+Result: [`handle:inventory`](README.md#handles). The container's inventory, writable during the current call.
 
 ## item_make
 

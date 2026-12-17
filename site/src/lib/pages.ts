@@ -2,6 +2,8 @@
 // in under 160 characters, so a search result shows all of it, and its address. The page and its
 // card (opengraph-image.tsx beside it) both read them from here.
 
+import { PLUGIN_DOCS } from './site';
+
 export const PAGES = {
 	benchmarks: {
 		path: '/benchmarks',
@@ -9,7 +11,7 @@ export const PAGES = {
 		description: 'Worldgen, lighting, and client flight benchmarks against Vanilla, Paper, and C2ME.',
 	},
 	plugins: {
-		path: '/plugins',
+		path: PLUGIN_DOCS,
 		title: 'Plugins',
 		description: 'Native Calx and sandboxed WASM plugin API.',
 	},

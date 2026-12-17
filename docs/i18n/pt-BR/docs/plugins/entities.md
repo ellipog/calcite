@@ -70,6 +70,6 @@ Ainda não estão no host: `entity_remove`, `entity_teleport`, `entity_nbt_read`
 
 Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela ainda não se move sozinha. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
 
-Um cliente só recebe a entidade se o [remapeamento](raw-packets.md#registry-remapping) da conexão dele der um ID ao tipo, o que o de um cliente vanilla não faz. O nome dela nas mensagens, como a de `/summon`, não tem tooltip, que um cliente que não conhece o tipo não consegue ler.
+Um cliente que conhece o tipo personalizado pelo seu [remapeamento](raw-packets.md#registry-remapping) recebe esse tipo. Os demais recebem o `template` do vanilla em `add_entity`, ou não recebem a entidade se ele for omitido. Sem `modded_clients`, `width`, `height` e `eye_height` devem coincidir com os do modelo, ou o registro retorna `bad_argument`. Um slot de `data` dentro do modelo deve usar o mesmo serializador naquele índice; slots além do modelo não são enviados a clientes vanilla. Os salvamentos mantêm o ID do tipo personalizado.
 
 Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).

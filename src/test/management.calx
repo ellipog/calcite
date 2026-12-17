@@ -154,6 +154,30 @@ impl Env {
     }
 }
 
+// Every frame the server sent up to closing, each as `op:payload` like `frames`.
+fn all_frames(env: mut Env) -> List<String> {
+    var out = List<String>()
+    var turns = 0
+    loop {
+        if let (op, payload, used) = next_frame(env.buf) {
+            env.buf = env.buf[used..].copy()
+            if op == 1 {
+                out.push("{op}:{(String.from_utf8(payload.copy()) ?? String("<not UTF-8>"))}")
+            } else {
+                out.push("{op}:{payload}")
+            }
+            continue
+        }
+        if env.closed {
+            break
+        }
+        env.turn()
+        turns += 1
+        assert(turns < 50, "connection never closed")
+    }
+    return out
+}
+
 // A client's frame, masked, as RFC 6455 has a client send one.
 fn masked(op: u32, payload: List<u8>) -> List<u8> {
     return piece(true, op, payload)
@@ -279,15 +303,74 @@ fn units() {
     }
     let long = frame(1, big)
     check("{long[..4]}", "[129, 126, 1, 44]")
-    // Netty accepts tabs and repeated separators in the request line, but not trailing white space.
+    // Netty splits a request line on space, tab, VT, FF and CR, rejects a leading control
+    // except CR and LF, and rejects trailing controls or white space.
     let tabbed = read_head("GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
     assert(not tabbed.invalid, "a tab-separated request line")
     check(tabbed.method, "GET")
     check(tabbed.uri, "/")
-    let leading = read_head("\tGET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
-    assert(not leading.invalid, "a request line with a leading tab")
-    check(leading.method, "GET")
+    let separated = read_head("GET\u{b}/\u{c}HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not separated.invalid, "vertical tab and form feed separators")
+    check(separated.method, "GET")
+    check(separated.uri, "/")
+    let cr_separated = read_head("GET\r/\rHTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not cr_separated.invalid, "carriage return separators")
+    check(cr_separated.method, "GET")
+    check(cr_separated.uri, "/")
+    let leading_space = read_head(" GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not leading_space.invalid, "a request line with a leading space")
+    check(leading_space.method, "GET")
+    assert(read_head("\tGET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a leading tab")
+    assert(read_head("\u{b}GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a leading vertical tab")
+    assert(read_head("GET \u{1c}/ HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a word starting with a file separator")
     assert(read_head("GET / HTTP/1.1 \r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with trailing space")
+    // Header names are tokens and values have no control bytes but tabs, as Netty's decoder
+    // checks. A bad one ends the headers there, invalid, keeping only those before it.
+    let bad_name = read_head("GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\nAfter: yes\r\n\r\n".to_bytes())!
+    assert(bad_name.invalid, "a header name with a space")
+    check(bad_name.names(), "[Host, content-length]")
+    let bad_paren = read_head("GET / HTTP/1.1\r\nBad(Name): x\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(bad_paren.invalid, "a header name with parentheses")
+    assert(bad_paren.get("host") == none, "a header after a bad name")
+    let bad_value = read_head("GET / HTTP/1.1\r\nHost: a\r\nX-Bad: a\u{1}b\r\nAfter: yes\r\n\r\n".to_bytes())!
+    assert(bad_value.invalid, "a header value with a control byte")
+    assert(bad_value.get("after") == none, "a header after a bad value")
+    let bad_del = read_head("GET / HTTP/1.1\r\nX-Bad: a\u{7F}b\r\n\r\n".to_bytes())!
+    assert(bad_del.invalid, "a header value with DEL")
+    let ok_value = read_head("GET / HTTP/1.1\r\nX-Tab: a\tb\r\nX-High: caf\u{E9}\r\n\r\n".to_bytes())!
+    assert(not ok_value.invalid, "a tab and non-ASCII in header values")
+    check(ok_value.get("x-tab") ?? String("none"), "a\tb")
+    assert(read_head("G(E)T / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a method with a parenthesis")
+    assert(read_head("G[ET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a method with a bracket")
+    assert(read_head("G\u{1}T / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a method with a control byte")
+    let hash_method = read_head("G#ET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not hash_method.invalid, "a method with token punctuation")
+    check(hash_method.method, "G#ET")
+    assert(read_head("GET / HTTP/01.1\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a version with a leading zero")
+    assert(read_head("GET / HTTP/1.10\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a two-digit version part")
+    let lower_version = read_head("GET / http/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not lower_version.invalid, "a lower-case version")
+    // A header line starting with a space or tab continues the header before it, as Netty
+    // unfolds obsolete line folding into one value.
+    let folded = read_head("GET / HTTP/1.1\r\nHost: a\r\nX-Folded: one\r\n two\r\n\tthree\r\n\r\n".to_bytes())!
+    assert(not folded.invalid, "a folded header")
+    check(folded.get("x-folded") ?? String("none"), "one two three")
+    let fold_colon = read_head("GET / HTTP/1.1\r\nX: a\r\n b: c\r\n\r\n".to_bytes())!
+    assert(not fold_colon.invalid, "a folded header with a colon")
+    check(fold_colon.get("x") ?? String("none"), "a b: c")
+    let fold_space = read_head("GET / HTTP/1.1\r\nX: a\r\n  \r\n\r\n".to_bytes())!
+    assert(not fold_space.invalid, "an empty folded continuation")
+    check(fold_space.get("x") ?? String("none"), "a ")
+    assert(read_head("GET / HTTP/1.1\r\n two\r\n\r\n".to_bytes())!.invalid, "a folded line before any header")
+    // Content-Length follows Netty's normalizeAndGetContentLength with duplicates rejected.
+    assert(read_head("GET / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc".to_bytes())!.invalid, "two equal Content-Length headers")
+    assert(read_head("GET / HTTP/1.1\r\nContent-Length: 3, 3\r\n\r\nabc".to_bytes())!.invalid, "a comma-separated Content-Length")
+    assert(read_head("GET / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc".to_bytes())!.invalid, "a signed positive Content-Length")
+    assert(read_head("GET / HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\n".to_bytes())!.invalid, "a Content-Length past the signed long range")
+    let zero_padded = read_head("GET / HTTP/1.1\r\nContent-Length: 03\r\n\r\nabc".to_bytes())!
+    assert(not zero_padded.invalid and zero_padded.content_length == some(3usize), "a zero-padded Content-Length")
+    assert(read_head("GET / HTTP/1.1\u{b}\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a trailing vertical tab")
+    assert(read_head("GET / HTTP/1.1\u{7f}\r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with a trailing DEL")
 }
 
 // Server-initiated stop (`restart_stopping_notes` + `close_management` + `thread.join`, as a hot
@@ -914,7 +997,7 @@ fn tls_end_to_end(p12_b64: str, password: str, expected_chain_len: usize) {
     env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
     check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
     check(joined(env.ask("\{\"id\":1,\"method\":\"allowlist\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]\}\n")
-    check(joined(env.ask("\{\"id\":5,\"method\":\"minecraft:server/status\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"started\":false,\"version\":\{\"name\":\"26.4\",\"protocol\":778\}\}\}\n")
+    check(joined(env.ask("\{\"id\":5,\"method\":\"minecraft:server/status\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"started\":false,\"version\":\{\"name\":\"26.4.1\",\"protocol\":779\}\}\}\n")
     check(joined(env.ask("\{\"id\":26,\"method\":\"serversettings/view_distance/set\",\"params\":[8]\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":8\}\n")
 
     // Graceful stop flushes encrypted `server/stopping` and closes cleanly.
@@ -1310,7 +1393,7 @@ pub fn main() {
     check(joined(env.ask("\{\"id\":25,\"method\":\"serversettings/view_distance\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":25,\"result\":10\}\n")
     check(joined(env.ask("\{\"id\":26,\"method\":\"serversettings/view_distance/set\",\"params\":[6]\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":6\}\n")
     check(logged(mut env.network), "RPC Connection #2: Remove player 'NameAndId[id=8e289159-2034-3a16-96b9-9fa637848b3b, name=bob]' from allowlist\nRPC Connection #2: Kick unlisted players\nRPC Connection #2: Update view distance from 10 to 6\n")
-    check(joined(env.ask("\{\"id\":5,\"method\":\"minecraft:server/status\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"started\":false,\"version\":\{\"name\":\"26.4\",\"protocol\":778\}\}\}\n")
+    check(joined(env.ask("\{\"id\":5,\"method\":\"minecraft:server/status\"\}", 1)), "1:\{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\{\"started\":false,\"version\":\{\"name\":\"26.4.1\",\"protocol\":779\}\}\}\n")
     // A game rule, then its notification.
     check(joined(env.ask("\{\"id\":60,\"method\":\"gamerules/update\",\"params\":[\{\"key\":\"keep_inventory\",\"value\":true\}]\}", 2)), "1:\{\"jsonrpc\":\"2.0\",\"id\":60,\"result\":\{\"type\":\"boolean\",\"value\":true,\"key\":\"minecraft:keep_inventory\"\}\}\n1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/gamerules/updated\",\"params\":[\{\"type\":\"boolean\",\"value\":true,\"key\":\"minecraft:keep_inventory\"\}]\}\n")
     // A batch, with a method there's none of.
@@ -1320,6 +1403,67 @@ pub fn main() {
     check(joined(env.frames(1)), "10:[104, 101, 121]\n")
     env.send(masked(8, [3, 232]))
     check(joined(env.frames(1)), "8:[3, 232]\n")
+
+    // A bearer token after the scheme needs no space, as `AuthenticationHandler` trims it.
+    env.open()
+    env.send(upgrade("Authorization: Bearer{SECRET}\r\n"))
+    check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    // A bare "Bearer" is an empty key, not a missing one.
+    env.open()
+    env.send(upgrade("Authorization: Bearer\r\n"))
+    check(env.until_closed(), "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n\{\"error\":\"Unauthorized\",\"message\":\"Invalid API key\"\}")
+    // A protocol violation is answered with one close frame, the decoder's, and the connection
+    // closes; the protocol handler doesn't add a second normal close.
+    while not env.closed {
+        env.turn()
+    }
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    _ = env.head()
+    var rsv = masked(1, "hi".to_bytes())
+    rsv[0] = 0xC1
+    env.send(rsv)
+    var want_close: List<u8> = [3, 234]
+    want_close.extend(String("RSV != 0 and no extension negotiated, RSV:4").to_bytes())
+    check(joined(all_frames(mut env)), "8:{want_close}\n")
+    // A 64-bit frame length with its top bit set is a negative length: a protocol error, not a
+    // frame past the maximum.
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    _ = env.head()
+    let negative: List<u8> = [130, 255, 255, 255, 255, 255, 255, 255, 255, 255, 7, 41, 200, 3]
+    env.send(negative)
+    var want_negative: List<u8> = [3, 234]
+    want_negative.extend(String("invalid data frame length (negative length)").to_bytes())
+    check(joined(env.frames(1)), "8:{want_negative}\n")
+    // A close with a status code that isn't one is refused with a protocol error naming it, and
+    // one whose reason isn't UTF-8 with invalid payload data.
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    _ = env.head()
+    env.send(masked(8, [3, 231]))
+    var want_code: List<u8> = [3, 234]
+    want_code.extend(String("Invalid close frame getStatus code: 999").to_bytes())
+    check(joined(env.frames(1)), "8:{want_code}\n")
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    _ = env.head()
+    env.send(masked(8, [3, 232, 255]))
+    var want_utf8: List<u8> = [3, 239]
+    want_utf8.extend(String("bytes are not UTF-8").to_bytes())
+    check(joined(env.frames(1)), "8:{want_utf8}\n")
+    // Netty 4.2.19 `WebSocketCloseStatus.isValidStatusCode(short)` accepts >= 3000 and negative
+    // signed shorts (e.g. 5000 and 65535 / -1).
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    _ = env.head()
+    env.send(masked(8, [19, 136]))
+    check(joined(env.frames(1)), "8:[19, 136]\n")
+    env.open()
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    _ = env.head()
+    env.send(masked(8, [255, 255]))
+    check(joined(env.frames(1)), "8:[255, 255]\n")
 
     env.network.close_management()
     thread.join()

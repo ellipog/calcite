@@ -118,6 +118,8 @@ public final class Agent {
     private static final String CRITERION = "net/minecraft/advancements/CriterionProgress";
     private static final String LOOP = "net/minecraft/util/thread/BlockableEventLoop";
     private static final String DISTANCE = "net/minecraft/server/level/DistanceManager";
+    private static final String CHUNK_QUEUE = "net/minecraft/server/level/ChunkTaskPriorityQueue";
+    private static final String GENERATION_TASK = "net/minecraft/server/level/ChunkGenerationTask";
 
     private Agent() {
     }
@@ -141,6 +143,10 @@ public final class Agent {
     }
 
     public static void premain(String arguments, Instrumentation inst) {
+        if ("dispatcher".equals(arguments)) {
+            inst.addTransformer(new Transformer(true));
+            return;
+        }
         Long seed = null;
         Path tape = null;
         Path trace = null;
@@ -183,7 +189,7 @@ public final class Agent {
         Tape.start(seed, tape);
         Trace.start(trace, controls);
         Levels.reseedAt(reseed);
-        inst.addTransformer(new Transformer());
+        inst.addTransformer(new Transformer(false));
         // Turned on once the transformer's in place, as the gate's class names the server's.
         if (gate) {
             Gate.start();
@@ -194,14 +200,23 @@ public final class Agent {
     }
 
     private static final class Transformer implements ClassFileTransformer {
+        private final boolean dispatcherOnly;
+
+        Transformer(boolean dispatcherOnly) {
+            this.dispatcherOnly = dispatcherOnly;
+        }
+
         @Override
         public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain domain, byte[] bytes) {
+            boolean generationTask = dispatcherOnly && GENERATION_TASK.equals(name);
+            if (dispatcherOnly && !CHUNK_QUEUE.equals(name) && !STEPS.equals(name) && !generationTask) return null;
             if (!LEVEL.equals(name) && !LEGACY.equals(name) && !ENTITY.equals(name) && !PLAYER.equals(name)
                     && !PROVIDER.equals(name) && !SHUFFLING.equals(name) && !INSIDE.equals(name) && !LONG_JUMP.equals(name) && !ACQUIRE.equals(name) && !PILLARS.equals(name)
                     && !CHUNKS.equals(name) && !RAID.equals(name) && !LIVING.equals(name) && !REGION.equals(name)
                     && !SERVER.equals(name) && !COMMON.equals(name) && !GAME.equals(name) && !LIGHT.equals(name)
                     && !STEPS.equals(name) && !PROTO.equals(name) && !ATTRIBUTES.equals(name) && !IO.equals(name)
-                    && !TRACING.equals(name) && !CRITERION.equals(name) && !LOOP.equals(name) && !DISTANCE.equals(name)) {
+                    && !TRACING.equals(name) && !CRITERION.equals(name) && !LOOP.equals(name) && !DISTANCE.equals(name)
+                    && !(CHUNK_QUEUE.equals(name) && DispatcherTrace.enabled()) && !generationTask) {
                 return null;
             }
             try {
@@ -218,12 +233,15 @@ public final class Agent {
                         : REGION.equals(name) ? region(cf, bytes) : SERVER.equals(name) ? server(cf, bytes)
                         : COMMON.equals(name) ? common(cf, bytes) : GAME.equals(name) ? game(cf, bytes)
                         : LIGHT.equals(name) ? light(cf, bytes)
-                        : STEPS.equals(name) ? steps(cf, bytes) : PROTO.equals(name) ? proto(cf, bytes)
+                        : STEPS.equals(name) ? (dispatcherOnly ? chunkFeatures(cf, bytes) : steps(cf, bytes))
+                        : PROTO.equals(name) ? proto(cf, bytes)
                         : ATTRIBUTES.equals(name) ? attributes(cf, bytes) : IO.equals(name) ? io(cf, bytes)
                         : TRACING.equals(name) ? tracing(cf, bytes)
                         : CRITERION.equals(name) ? criterion(cf, bytes)
                         : LOOP.equals(name) ? loop(cf, bytes)
                         : DISTANCE.equals(name) ? distance(cf, bytes)
+                        : CHUNK_QUEUE.equals(name) ? chunkQueue(cf, bytes)
+                        : generationTask ? generationTask(cf, bytes)
                         : legacy(cf, bytes);
             } catch (Throwable t) {
                 // A transformer's exception is swallowed by the JVM, and the class loads unchanged,
@@ -233,6 +251,109 @@ public final class Agent {
                 return null;
             }
         }
+    }
+
+    private static byte[] generationTask(ClassFile cf, byte[] bytes) {
+        ClassDesc task = ClassDesc.ofInternalName(GENERATION_TASK);
+        ClassDesc pos = ClassDesc.of("net.minecraft.world.level.ChunkPos");
+        ClassDesc status = ClassDesc.of("net.minecraft.world.level.chunk.status.ChunkStatus");
+        ClassDesc trace = ClassDesc.of("calcite.rig.vanilla.agent.DispatcherTrace");
+        ClassDesc future = ClassDesc.of("java.util.concurrent.CompletableFuture");
+        ClassTransform layer = ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("scheduleLayer"), new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder b) {
+                        b.aload(0).getfield(task, "pos", pos).invokevirtual(pos, "pack", MethodTypeDesc.of(ConstantDescs.CD_long))
+                                .aload(1).invokevirtual(status, "getName", MethodTypeDesc.of(ConstantDescs.CD_String))
+                                .aload(0).invokestatic(trace, "layer", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_long, ConstantDescs.CD_String, ConstantDescs.CD_Object));
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder b, CodeElement e) {
+                        if (e instanceof ReturnInstruction) {
+                            b.invokestatic(trace, "endLayer", MethodTypeDesc.of(ConstantDescs.CD_void));
+                        }
+                        b.with(e);
+                    }
+                });
+        ClassTransform wait = ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("waitForScheduledLayer"), (b, e) -> {
+                    if (e instanceof ReturnInstruction) {
+                        b.aload(0).invokestatic(trace, "featureWait",
+                                MethodTypeDesc.of(future, future, ConstantDescs.CD_Object));
+                    }
+                    b.with(e);
+                });
+        return cf.transformClass(cf.parse(cf.transformClass(cf.parse(bytes), layer)), wait);
+    }
+
+    private static byte[] chunkFeatures(ClassFile cf, byte[] bytes) {
+        ClassDesc access = ClassDesc.of("net.minecraft.world.level.chunk.ChunkAccess");
+        ClassDesc pos = ClassDesc.of("net.minecraft.world.level.ChunkPos");
+        ClassDesc trace = ClassDesc.of("calcite.rig.vanilla.agent.DispatcherTrace");
+        return cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(
+                m -> m.methodName().equalsString("generateFeatures"), new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder b) {
+                        b.aload(0).aload(3).invokevirtual(access, "getPos", MethodTypeDesc.of(pos))
+                                .invokevirtual(pos, "pack", MethodTypeDesc.of(ConstantDescs.CD_long))
+                                .invokestatic(trace, "features", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_long));
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder b, CodeElement e) {
+                        b.with(e);
+                    }
+                }));
+    }
+
+    private static byte[] chunkQueue(ClassFile cf, byte[] bytes) {
+        ClassDesc queue = ClassDesc.ofInternalName(CHUNK_QUEUE);
+        ClassDesc chunk = ClassDesc.of("net.minecraft.world.level.ChunkPos");
+        ClassDesc trace = ClassDesc.of("calcite.rig.vanilla.agent.DispatcherTrace");
+        var enqueue = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_String,
+                ConstantDescs.CD_long, ConstantDescs.CD_int);
+        var resort = enqueue.insertParameterTypes(4, ConstantDescs.CD_int);
+        var pop = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object, ConstantDescs.CD_Object,
+                ConstantDescs.CD_String, ConstantDescs.CD_int);
+        return cf.transformClass(cf.parse(bytes), (cb, element) -> {
+            if (!(element instanceof MethodModel method)) {
+                cb.with(element);
+                return;
+            }
+            String name = method.methodName().stringValue();
+            if (!name.equals("submit") && !name.equals("resortChunkTasks") && !name.equals("pop")) {
+                cb.with(method);
+                return;
+            }
+            cb.transformMethod(method, MethodTransform.transformingCode(new CodeTransform() {
+                private int priority;
+
+                @Override
+                public void atStart(CodeBuilder b) {
+                    switch (name) {
+                        case "submit" -> b.aload(0).aload(0).getfield(queue, "name", ConstantDescs.CD_String)
+                                .lload(2).iload(4).invokestatic(trace, "enqueue", enqueue);
+                        case "resortChunkTasks" -> b.aload(0).aload(0).getfield(queue, "name", ConstantDescs.CD_String)
+                                .aload(2).invokevirtual(chunk, "pack", MethodTypeDesc.of(ConstantDescs.CD_long))
+                                .iload(1).iload(3).invokestatic(trace, "resort", resort);
+                        case "pop" -> {
+                            priority = b.allocateLocal(java.lang.classfile.TypeKind.INT);
+                            b.aload(0).getfield(queue, "topPriorityQueueIndex", ConstantDescs.CD_int).istore(priority);
+                        }
+                    }
+                }
+
+                @Override
+                public void accept(CodeBuilder b, CodeElement e) {
+                    if (name.equals("pop") && e instanceof ReturnInstruction) {
+                        b.dup().aload(0).aload(0).getfield(queue, "name", ConstantDescs.CD_String)
+                                .iload(priority).invokestatic(trace, "dequeue", pop);
+                    }
+                    b.with(e);
+                }
+            }));
+        });
     }
 
     // ServerLevel's constructor hands the level to Levels.made once Level's constructor, which
