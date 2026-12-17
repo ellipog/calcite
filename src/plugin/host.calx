@@ -605,7 +605,13 @@ pub enum AuthDecision {
     Refuse(Component)
 }
 
-fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
+pub struct AuthCompletion {
+    pub token: u64
+    pub accept: bool
+    pub bytes: List<u8>
+}
+
+pub fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
     if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
     let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
     if not accept {
@@ -652,7 +658,8 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
-    pub auth: AuthDecision? = none
+    pub auth: AuthCompletion? = none
+    pub auth_completion: AuthCompletion? = none
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
@@ -988,6 +995,7 @@ pub struct Bindings {
     pub region_player: u64 = 0
     pub permissions: u32? = none
     pub auth_owner: u32? = none
+    pub auth_pending: Shared<Set<u64>>? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
     /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
@@ -2007,6 +2015,14 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return got
+    }
+
+    fn async_allowed(self, ctx: CtxToken) -> bool {
+        if ctx.scope() != SCOPE_NET { return true }
+        let s = unsafe { state_at(self.state) }
+        let allowed = s.value.bindings!.net.auth and s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        unsafe { _ = s.into_ptr() }
+        return allowed
     }
 
     // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
@@ -3053,20 +3069,29 @@ impl HostV1 for CoreHost {
     }
 
     fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
-        _ = ctx
         let s = unsafe { state_at(self.state) }
         let auth_net = s.value.bindings!.net
         let owner = s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        let pending = if let tokens = s.value.bindings!.auth_pending { tokens.value.contains(connection.raw) } else { false }
+        let served = s.value.bindings!.serving
         unsafe { _ = s.into_ptr() }
-        if not auth_net.auth or not owner { return STATUS_WRONG_PHASE }
-        let checked = auth_net.check(connection)
-        if checked != STATUS_OK { return checked }
-        let ok(decision) = auth_decision(accept, profile) else return STATUS_BAD_ARGUMENT
+        if not owner or served or ctx.in_load() { return STATUS_WRONG_PHASE }
+        let now = ctx.scope() == SCOPE_NET
+        if now {
+            if not auth_net.auth { return STATUS_WRONG_PHASE }
+            let checked = auth_net.check(connection)
+            if checked != STATUS_OK { return checked }
+        } else if not pending {
+            return STATUS_STALE_HANDLE
+        }
+        if let err(code) = auth_decision(accept, profile) { return code }
         var state = unsafe { state_at(self.state) }
         if not state.value.reserve(profile.len()) { return exhausted(state) }
         var e = state.value.changes()
-        if e.value.auth != none { return leave(state, e, STATUS_CONFLICT) }
-        e.value.auth = some(decision)
+        if e.value.auth != none or e.value.auth_completion != none { return leave(state, e, STATUS_CONFLICT) }
+        let answer = AuthCompletion { token: connection.raw, accept: accept, bytes: profile.copy() }
+        if now { e.value.auth = some(answer) }
+        else { e.value.auth_completion = some(answer) }
         return leave(state, e, STATUS_OK)
     }
 
@@ -4835,7 +4860,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_http(token, request, callback, mut out)
@@ -4853,7 +4878,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_sql(token, sql, params, callback, mut out)
