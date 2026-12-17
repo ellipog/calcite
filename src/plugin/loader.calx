@@ -43,7 +43,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{PermissionSubject, StorageClaim, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, services_at}
 import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -53,7 +53,7 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
+import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -80,11 +80,11 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
-import plugin.block_rules.{RULE_OPS, RULE_RUNS, rule_handler}
+import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
-import plugin.stats.{SLOT_PHYSICS_MOVE, SLOT_TRADE_OFFERS}
+import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_TRADE_OFFERS}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, spawning_handler, spawning_targets}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
@@ -316,7 +316,7 @@ pub enum Notice {
     /// `[mob_ai]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
     InvalidMobAiOverride
     /// Plugins replaced one type's combat: the type, the plugin chosen and the others (CAL-2186).
-    CombatConflict(String, String, List<String>)
+    CombatConflict(String, u32, String, List<String>)
     /// `[combat]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
     InvalidCombatOverride
     /// A plugin, by ID, claimed combat for every type with an op that keeps mobs off the entity
@@ -324,7 +324,7 @@ pub enum Notice {
     /// thread.
     CombatEveryMob(String)
     /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
-    BlockRulesConflict(String, String, List<String>)
+    BlockRulesConflict(String, u32, String, List<String>)
     SpawningConflict(String, String, List<String>)
     FluidRulesConflict(String, String, List<String>)
     TradesConflict(String, String, List<String>)
@@ -1982,6 +1982,9 @@ impl Router {
             if end == ROUTE_OVERRAN and failed == none {
                 failed = some(if held_up and spent <= cap_ns + grace_ns { lent.value.guard.held_up(lending.handler, wall_ns, backstop) } else { lent.value.guard.overran(lending.handler, spent, cap_ns) })
             }
+            if lending.stat == SLOT_BLOCK_POWER and end == ROUTE_RAN and not out.outer and failed == none and out.status != none and out.code() >= 0 and power_answer(plugin_output(lent.value)) == none {
+                failed = some(lent.value.guard.bad_answer(lending.handler, "redstone power must be one i32 from 0 to 15"))
+            }
             // Stopping a WASM call poisons its instance: it gets a fresh one, as a pooled worker
             // does. A replay's gets one too, whether or not its own run was stopped.
             if end == ROUTE_CAPPED {
@@ -2348,6 +2351,37 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
     return JavaHashMap<String, Tag>()
 }
 
+@test
+fn provider_conflict_ops() {
+    let target = String("minecraft:stone")
+    let first = 1u32
+    let other = 1u32 << 2
+    var a = Map<String, Claim>()
+    a.insert(target.copy(), Claim { handle: AbiHandle { raw: 1 }, priority: 1, ops: first })
+    var b = Map<String, Claim>()
+    b.insert(target.copy(), Claim { handle: AbiHandle { raw: 2 }, priority: 0, ops: other })
+    var host = PluginHost.empty()
+    let claims: List<Claimant> = [
+        Claimant { index: 0, id: "a", targets: a },
+        Claimant { index: 1, id: "b", targets: b },
+    ]
+    host.combat_policy.claims = claims.copy()
+    host.rules_policy.claims = claims
+    host.resolve_combat(true)
+    host.resolve_block_rules(true)
+    assert(host.take_notices().is_empty(), "disjoint ops conflict")
+
+    let overlapping = Claim { handle: AbiHandle { raw: 2 }, priority: 0, ops: first | other }
+    host.combat_policy.claims[1].targets.insert(target.copy(), overlapping)
+    host.rules_policy.claims[1].targets.insert(target.copy(), overlapping)
+    host.resolve_combat(true)
+    host.resolve_block_rules(true)
+    assert(host.take_notices() == [
+        Notice.CombatConflict(target.copy(), first, "a", ["b"]),
+        Notice.BlockRulesConflict(target, first, "a", ["b"]),
+    ])
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -2407,6 +2441,8 @@ pub struct PluginHost {
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
+    pub auth_revision: u64 = 0
+    auth_answers: Map<u64, AuthCompletion> = Map<u64, AuthCompletion>()
     /// The client whose packet the events and net calls under way are for, which run on
     /// `Budget.Client` and `Budget.Packet` (CAL-2019): a player's handle in configuration and
     /// play, else the key of the address a connection comes from; 0 for the server's own. The
@@ -2486,20 +2522,6 @@ impl PluginHost {
 
     pub fn empty() -> PluginHost {
         return PluginHost { settings: Settings {}, plugins: [], bindings: Bindings.empty(none) }
-    }
-
-    /// Opens Wasmtime from `library` when a WASM plugin first loads, if it isn't open yet and no
-    /// library was named already: an update that swapped the library beside the server leaves
-    /// this process on the one it started with (CAL-1915).
-    pub fn keep_wasmtime(mut self, library: String) {
-        if self.wasm != none {
-            return
-        }
-        if let config = mut self.settings.wasm {
-            if config.library == none {
-                config.library = some(library.copy())
-            }
-        }
     }
 
     /// Only successfully loaded plugins contribute packs. Built-in IDs are already
@@ -3213,10 +3235,10 @@ impl PluginHost {
         }
         var claiming = Set<usize>()
         for c in self.combat_policy.claims { claiming.insert(c.index) }
-        let conflicts = self.combat_policy.op_conflicts(self.combat_targets(claiming), COMBAT_RUNS, claiming)
+        let conflicts = self.combat_policy.op_conflicts(self.combat_policy.targets(claiming), COMBAT_RUNS, claiming)
         var current = List<Notice>()
         for c in conflicts {
-            let notice = Notice.CombatConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            let notice = Notice.CombatConflict(c.target.copy(), c.ops, c.winner.copy(), c.others.copy())
             if not self.combat_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
             current.push(notice)
         }
@@ -3231,21 +3253,6 @@ impl PluginHost {
         return false
     }
 
-    // Each target the `combat` claims of the plugins `enabled` name or `[combat]` pins, `*`
-    // among them, in name order (CAL-2186).
-    fn combat_targets(self, enabled: Set<usize>) -> List<String> {
-        var keys = Set<String>()
-        for c in self.combat_policy.claims {
-            if not enabled.contains(c.index) { continue }
-            for (key, _) in c.targets { keys.insert(key.copy()) }
-        }
-        for key in self.combat_policy.pinned() { keys.insert(key.copy()) }
-        var ordered = List<String>()
-        for key in keys { ordered.push(key.copy()) }
-        ordered.sort()
-        return ordered
-    }
-
     /// Each type enabled plugins' `combat` claims name or `[combat]` pins, `*` among them, in
     /// name order, with each op's chain by its ID (CAL-2186): the claims that run for a subject
     /// of that type, each with its plugin's index, empty for an op none covers or this server
@@ -3256,7 +3263,7 @@ impl PluginHost {
             if self.plugins[i].enabled and self.plugins[i].combat { enabled.insert(i) }
         }
         var out = List<(String, List<List<(usize, AbiHandle)>>)>()
-        for key in self.combat_targets(enabled) {
+        for key in self.combat_policy.targets(enabled) {
             var ops = List<List<(usize, AbiHandle)>>()
             for op in 0u32..COMBAT_OPS {
                 if (COMBAT_RUNS >> op) & 1 == 0 {
@@ -3282,15 +3289,18 @@ impl PluginHost {
     }
 
     fn resolve_block_rules(mut self, valid: bool) {
-        let (conflicts, found) = self.rules_policy.resolve()
+        let (_, found) = self.rules_policy.resolve()
         self.rules_resolved = self.rules_policy.claims.len()
         if (not valid or not found) and not self.rules_policy.warned_invalid {
             self.notices.push(Notice.InvalidBlockRulesOverride)
             self.rules_policy.warned_invalid = true
         }
+        var claiming = Set<usize>()
+        for c in self.rules_policy.claims { claiming.insert(c.index) }
+        let conflicts = self.rules_policy.op_conflicts(self.rules_policy.targets(claiming), RULE_RUNS, claiming)
         var current = List<Notice>()
         for c in conflicts {
-            let notice = Notice.BlockRulesConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            let notice = Notice.BlockRulesConflict(c.target.copy(), c.ops, c.winner.copy(), c.others.copy())
             if not self.rules_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
             current.push(notice)
         }
@@ -3604,18 +3614,13 @@ impl PluginHost {
     }
 
     /// Has each call on the tick budget from now on, and each permission provider's time left,
-    /// decided as `clocks`, what a recording's `take_clocks` gave, says, in order: false if they
-    /// can't be read, and then none is.
-    pub fn replay_clocks(mut self, clocks: own List<u8>) -> bool {
+    /// decided as `clocks`, what a recording's `take_clocks` gave, says, in order.
+    pub fn replay_clocks(mut self, clocks: own List<u8>) {
         self.clock_tape()
-        var read = false
-        if let t = mut self.clocks { read = t.value.replay(clocks) }
-        if read {
-            self.settings.replays = true
-            self.stop_deadline_watch()
-            self.tick_times()
-        }
-        return read
+        if let t = mut self.clocks { t.value.replay(clocks) }
+        self.settings.replays = true
+        self.stop_deadline_watch()
+        self.tick_times()
     }
 
     /// Recording, what the clock decided since this was last asked, encoded, empty for none.
@@ -3630,6 +3635,16 @@ impl PluginHost {
     pub fn clocks_unmatched(self) -> (u64, usize) {
         let t = self.clocks else return (0, 0)
         return t.value.unmatched()
+    }
+
+    pub fn clocks_damaged(self) -> bool {
+        let t = self.clocks else return false
+        return t.value.damaged()
+    }
+
+    pub fn clocks_summary(self) -> (bool, u64, usize) {
+        let t = self.clocks else return (true, 0, 0)
+        return t.value.summary()
     }
 
     /// Takes over `from`'s tape, recording or replaying, as a host replacing it does.
@@ -3990,6 +4005,15 @@ impl PluginHost {
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
         }
+        if slot == SLOT_BLOCK_POWER and out.fault == none and out.status != none and out.code() >= 0 {
+            out.output = plugin_output(self.plugins[i])
+            if power_answer(out.output) == none {
+                out.fault = some(self.plugins[i].guard.bad_answer(handler, "redstone power must be one i32 from 0 to 15"))
+                self.plugins[i].stats.value.refault(slot)
+                out.effects = Effects()
+                out.output = []
+            }
+        }
         // A callback's answer its callback doesn't take fails it, as a failing status (CAL-2160).
         if kind == CALL_KIND_CALLBACK and out.fault == none and out.status != none and out.code() >= 0 and not answer_ok(subject, input, out.output) {
             out.fault = some(self.plugins[i].guard.bad_answer(handler, "answered {out.output.len()} bytes its callback doesn't take"))
@@ -4004,6 +4028,12 @@ impl PluginHost {
             if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
         }
         self.end_service_call(token, mut out)
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            if let answer = out.effects.auth_completion {
+                self.remove_auth_token(answer.token)
+                self.auth_answers.insert(answer.token, answer.copy())
+            }
+        }
         if out.fault == none and out.status != none and out.code() >= 0 {
             if not out.effects.world_unloads.is_empty() {
                 var statuses = if let active = self.bindings.world_unloads { active.value.copy() } else { Map<u64, i32>() }
@@ -4058,6 +4088,66 @@ impl PluginHost {
         if not self.plugins[i].enabled { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    pub fn defer_auth(mut self, token: u64) {
+        var pending = if let waiting = self.bindings.auth_pending { waiting.value.copy() } else { Set<u64>() }
+        pending.insert(token)
+        self.bindings.auth_pending = some(Shared(pending))
+    }
+
+    pub fn auth_replay_mark(self) -> (usize, usize, (u32, List<u64>)) {
+        let clocks = if let t = self.clocks { t.value.recorded() } else { 0 }
+        let routes = if let t = self.routes { t.value.kept.len() } else { 0 }
+        let ops = if let s = self.services { s.value.io.auth_mark() } else { (0u32, List<u64>()) }
+        return (clocks, routes, ops)
+    }
+
+    pub fn auth_replay_effects(self, before: (usize, usize, (u32, List<u64>))) -> List<u8> {
+        let (clocks, routes, ops) = before
+        var w = Writer.new()
+        w.count(if let t = self.clocks { t.value.recorded() - clocks } else { 0 })
+        w.count(if let t = self.routes { t.value.kept.len() - routes } else { 0 })
+        if let s = self.services { s.value.io.write_auth_ops(mut w, ops) }
+        return w.into_bytes()
+    }
+
+    pub fn replay_auth_effects(mut self, effects: own List<u8>) -> bool {
+        var r = Reader.new(effects)
+        let ok(clock_count) = r.varint() else return false
+        let ok(route_count) = r.varint() else return false
+        let clocks = usize.wrap(clock_count)
+        let routes = usize.wrap(route_count)
+        if clock_count < 0 or route_count < 0 or clocks > self.clocks_unmatched().1 or routes > self.routes_unmatched().1 { return false }
+        if let t = mut self.clocks {
+            if not t.value.skip(clocks) { return false }
+        }
+        if let t = mut self.routes {
+            for _ in 0..routes { _ = t.value.forced.pop_first() }
+        }
+        if let s = mut self.services {
+            if let err(_) = s.value.io.read_auth_ops(mut r) { return false }
+        }
+        return r.left() == 0
+    }
+
+    fn remove_auth_token(mut self, token: u64) {
+        if let waiting = self.bindings.auth_pending.copy() {
+            if waiting.value.contains(token) {
+                var pending = waiting.value.copy()
+                pending.remove(token)
+                self.bindings.auth_pending = if pending.is_empty() { none } else { some(Shared(pending)) }
+            }
+        }
+    }
+
+    pub fn take_auth_answer(mut self, token: u64) -> AuthCompletion? {
+        return self.auth_answers.remove(token)
+    }
+
+    pub fn drop_auth(mut self, token: u64) {
+        self.remove_auth_token(token)
+        _ = self.take_auth_answer(token)
     }
 
     // Disable only after callbacks have released the slot.
@@ -4179,8 +4269,8 @@ impl PluginHost {
 
     /// Dispatch a built-in event and return what its handlers made of it. Each handler gets the
     /// fields as the ones before it left them; a fault drops what that handler set.
-    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>) -> EventOutcome {
-        return self.dispatch(event, scope, input, none, true, none)
+    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>, entity: EventEntity? = none) -> EventOutcome {
+        return self.dispatch(event, scope, input, none, true, none, entity: entity)
     }
 
     pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>) -> EventOutcome {
@@ -4214,7 +4304,7 @@ impl PluginHost {
         return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none) -> EventOutcome {
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -4249,7 +4339,7 @@ impl PluginHost {
                     }
                     snapshot = some((h, slots.copy()))
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
@@ -6551,6 +6641,7 @@ impl PluginHost {
         }
 
         // The new version took over.
+        if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai

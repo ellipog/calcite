@@ -129,4 +129,6 @@ Answers are cached in each region for the rest of the tick, so checking the same
 | `permission_register(node, granted_to)` | Registers a node with its `PermissionDefault`. Registering it again changes its default. `@permission` calls it. Global instance, load phase only. | `bad_argument` for a node that isn't valid or a default above 5. `conflict` for a node another plugin registered. `wrong_phase` after load. |
 | `permission_check(player, node)` | Whether the player has the node: 1 for yes, 0 for no. It asks the permissions provider, if one is claimed, and otherwise goes by the default and the player's operator level. Region, global instance and net. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `denied` inside a permissions provider's own check. |
 
+At load time, call `permission_register_namespace("homes.warp", granted_to)` to set a default for warp nodes created later, such as `homes.warp.spawn`. Use your plugin ID or a dotted node under it. It does not grant the prefix itself. An explicit provider answer wins, then an exact registration, then the longest matching namespace.
+
 Reference: [command](api/command.md), [permission](api/permission.md).
