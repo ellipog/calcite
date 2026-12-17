@@ -11,6 +11,7 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
    ~~~
 
    The first run installs the dependencies and creates /var/lib/calcite-store/.env from the example. Edit it as root. Set distinct website, download and media hostnames. For public TLS, point their DNS records at Caddy, use ports 80/443 and set STORE_TLS=public and STORE_BIND=0.0.0.0. If using Cloudflare, arrange strict origin TLS and route the Store API, MCP and callback to this stack. Keep any CDN from caching directory API, OAuth and preview responses. The site still trusts the Cloudflare client IP for /api/profiles; if that endpoint is exposed to the internet, restrict origin access to Cloudflare and strip untrusted client IP headers.
+   Put the media host on a separate registrable domain from the directory so the browser treats it as a different site. A sibling subdomain is still the same site for SameSite cookies.
 2. For staging, keep STORE_BUILD=internal and STORE_PRIVATE=1. Create a throwaway root and online key:
 
    ~~~sh
