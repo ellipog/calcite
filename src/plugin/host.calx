@@ -36,7 +36,7 @@ import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.abi_v1.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -44,6 +44,7 @@ import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, valid_console_line}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
+import protocol.wire.{Reader as WireReader}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import world.chunk.{Chunk}
@@ -533,6 +534,14 @@ pub struct InventoryChange {
     pub stack: Tag?
 }
 
+pub struct VirtualInventoryOpen {
+    pub handle: AbiHandle
+    pub player: u64
+    pub menu: String
+    pub title: Component
+    pub slots: List<Tag?>
+}
+
 // The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
 // form that reads as an item stack, with the codecs where the host has them.
 fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
@@ -642,6 +651,7 @@ pub struct Effects {
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
+    pub virtual_inventories: List<VirtualInventoryOpen> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
@@ -1619,6 +1629,7 @@ fn absorb(into: mut Effects, from: Routed) {
         into.service_players.push((at, slot, change.copy()))
     }
     into.inventory.extend(from.effects.inventory)
+    into.virtual_inventories.extend(from.effects.virtual_inventories)
     into.posts.extend(from.effects.posts)
     into.blocks.extend(from.effects.blocks)
     if from.effects.invalidate { into.invalidate = true }
@@ -1959,6 +1970,23 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let (handle, slots) = snapshot else return none
         return if inventory == handle { some(slots) } else { none }
+    }
+
+    fn virtual_inventory(self, inventory: AbiHandle) -> List<Tag?>? {
+        var s = unsafe { state_at(self.state) }
+        var found: List<Tag?>? = none
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for open in e.value.virtual_inventories {
+                if open.handle == inventory {
+                    found = some(open.slots.copy())
+                    break
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return found
     }
 
     // How many block states there are, and the worlds' names where the call knows them, as a
@@ -2759,6 +2787,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
+        if let slots = self.virtual_inventory(inventory) { return i32.wrap(slots.len()) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
@@ -2767,6 +2796,9 @@ impl HostV1 for CoreHost {
         let stack = if let slots = self.inventory_snapshot(inventory) {
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
             slots.value[usize(slot)].copy()
+        } else if let slots = self.virtual_inventory(inventory) {
+            if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
+            slots[usize(slot)].copy()
         } else {
             let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
             var s = unsafe { state_at(self.state) }
@@ -2787,6 +2819,21 @@ impl HostV1 for CoreHost {
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
         if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
+        if let slots = self.virtual_inventory(inventory) {
+            if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
+            let (read, stack) = read_stack(item, self.item_codecs())
+            if read != STATUS_OK { return read }
+            var s = unsafe { state_at(self.state) }
+            if not s.value.reserve(item.len()) { return exhausted(s) }
+            var e = s.value.changes()
+            for open in mut e.value.virtual_inventories {
+                if open.handle == inventory {
+                    open.slots[usize(slot)] = stack
+                    break
+                }
+            }
+            return leave(s, e, STATUS_OK)
+        }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
@@ -2799,6 +2846,41 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(item.len()) { return exhausted(s) }
         var e = s.value.changes()
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn inventory_open_virtual(mut self, ctx: CtxToken, player: AbiHandle, menu: AbiHandle, title: List<u8>, out: mut AbiHandle) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let name = self.entry_name(menu, REGISTRY_MENU) else return STATUS_BAD_HANDLE
+        let size = match name {
+            "minecraft:generic_9x1" => 9,
+            "minecraft:generic_9x2" => 18,
+            "minecraft:generic_9x3" => 27,
+            "minecraft:generic_9x4" => 36,
+            "minecraft:generic_9x5" => 45,
+            "minecraft:generic_9x6" => 54,
+            "minecraft:anvil" => 3,
+            "minecraft:hopper" => 5,
+            _ => return STATUS_UNSUPPORTED,
+        }
+        let (wire, bytes) = match checked_wire(title, self.item_codecs()) { ok(v) => v, err(e) => return e }
+        var reader = WireReader.new(wire)
+        let ok(component) = Component.read(mut reader) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if let event = s.value.event() {
+            if event.event == EVENT_CONTAINER_OPEN {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        out = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
+        var slots = List<Tag?>()
+        for _ in 0..size { slots.push(none) }
+        var e = s.value.changes()
+        e.value.virtual_inventories.push(VirtualInventoryOpen { handle: out, player: player.raw, menu: name, title: component, slots: slots })
         return leave(s, e, STATUS_OK)
     }
 
