@@ -126,6 +126,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `from` | `vec3` | 否 | 玩家当前的位置。 |
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
 
 ## player_change_world
 

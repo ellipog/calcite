@@ -318,6 +318,16 @@ Why a player moved.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportCause
+
+Why a player is being teleported outside respawn.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A server command. |
+| `plugin` | 1 | A plugin's player teleport call. |
+| `portal` | 2 | Travel through a portal. |
+
 ### Adoption
 
 How a hot restart carried a player over.

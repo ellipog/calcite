@@ -192,7 +192,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_move"` | sí | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sí | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
 | `"player_chat"` | sí | `player`, `message`, `filter_mask`* |

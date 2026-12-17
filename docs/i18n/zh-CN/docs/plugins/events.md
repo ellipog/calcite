@@ -192,7 +192,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
 | `"tab_complete"` | 否 | `player`、`command`、`suggestions`* |
-| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`* |
+| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause` |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`* |

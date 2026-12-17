@@ -318,6 +318,16 @@ Por que um jogador se moveu.
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
 
+### TeleportCause
+
+Por que um jogador é teletransportado fora do renascimento.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Um comando do servidor. |
+| `plugin` | 1 | Uma chamada de teletransporte de jogador feita por um plugin. |
+| `portal` | 2 | Viagem por um portal. |
+
 ### Adoption
 
 Como o jogador foi transferido durante uma reinicialização a quente.
