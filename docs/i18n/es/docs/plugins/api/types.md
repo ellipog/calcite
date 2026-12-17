@@ -893,3 +893,15 @@ Decisión de un tick de fluido programado. 20 bytes, con alineación de 4.
 | `slope` | `i32` | 8 | Distancia máxima de búsqueda, de 1 a 4. |
 | `delay` | `i32` | 12 | Demora base de 1 a 1200 ticks. Se aplica el multiplicador de lava. |
 | `converts` | `u32` | 16 | 0 o 1: dos fuentes vecinas pueden formar una fuente. |
+
+### Merchant
+
+El comerciante cuyo menú de comercio tiene abierto un jugador, tal como estaba al hacerse la llamada. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | El identificador de entidad del comerciante. |
+| `xp` | `i32` | 8 | La experiencia de comercio de un aldeano, 0 para un comerciante ambulante. |
+| `level` | `i32` | 12 | El nivel de un aldeano, de 1 a 5, 0 para un comerciante ambulante. |
+| `flags` | `u32` | 16 | Bits: 1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo. |
+| `reserved` | `u32` | 20 | Cero. |
