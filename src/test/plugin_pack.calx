@@ -7,11 +7,11 @@ module test.plugin_pack
 import plugin.bundle.{Artifact, BUNDLE_MAX, ENTRY_MAX, Kind as ArtifactKind, MANIFEST_MAX, ReadError, find_clash, name_fault, name_problem, read_bundle, read_bundle_bytes}
 import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX, inspect_upload}
 import plugin.escape.{escaped}
-import plugin.pack.{OverLimit, PackError, describe, over_limits, pack_folder, pack_plugin, warning}
+import plugin.pack.{OverLimit, PackError, describe, over_limits, pack_folder, pack_plugin, read_sized, warning}
 import plugin.resource_assets.{merge, snapshot}
 import server.i18n.{Locale}
 import std.env.{os}
-import std.fs.{FsError, Kind, exists, kind, make_dir_all, make_link, open, read, remove_dir_all, temp_dir, write}
+import std.fs.{FsError, Kind, exists, kind, make_dir_all, make_link, open, open_read, read, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import std.zip.{Writer, Zip}
 
@@ -104,6 +104,26 @@ fn packed(root: String) -> List<u8> {
     }
 }
 
+fn reserved_ids(scratch: String) {
+    for id in ["minecraft", "calcite"] {
+        let root = join(scratch.copy(), "{id}-plugin")
+        let manifest = String(TOML).replace("id = \"packed\"", "id = \"{id}\"")
+        put(root.copy(), "plugin.toml", manifest.to_bytes())
+        match pack_plugin(root.copy()) {
+            err(PackError.ReservedId(got)) => check(got == id, "wrong reserved ID: {got}"),
+            err(e) => panic("wrong packing refusal: {describe(Locale.En, e)}"),
+            ok(_) => panic("packed reserved ID {id}"),
+        }
+        var bundle = Writer.new()
+        bundle.add(String("plugin.toml"), manifest.to_bytes())
+        bundle.add(String("plugin.wasm"), wasm())
+        match inspect_upload(bundle.finish()) {
+            err(why) => check(why.contains("`{id}` is a reserved plugin ID"), "wrong upload refusal: {why}"),
+            ok(_) => panic("inspected reserved ID {id}"),
+        }
+    }
+}
+
 // Why packing `root` within `limit` stops, in English.
 fn stopped(root: String, what: str, limit: u64 = BUNDLE_MAX) -> String {
     return match pack_folder(root, limit) {
@@ -115,6 +135,9 @@ fn stopped(root: String, what: str, limit: u64 = BUNDLE_MAX) -> String {
 fn packs(scratch: String) {
     let root = join(scratch.copy(), "packed")
     plugin_folder(root.copy())
+    put(root.copy(), "src/sub/.git/HEAD", String("ref\n").to_bytes())
+    put(root.copy(), "data/packed/.gitkeep", List<u8>())
+    put(root.copy(), "assets/packed/.DS_Store", List<u8>())
     let p = match pack_folder(root.copy()) {
         ok(r) => r,
         err(e) => panic("packing: {describe(Locale.En, e)}"),
@@ -179,7 +202,6 @@ fn stops(scratch: String) {
     let cases: List<(str, str)> = [
         ("data/a b.txt", "`data/a b.txt` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
         ("data/a~b.txt", "`data/a~b.txt` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
-        ("data/.hidden", "`data/.hidden` can't be a name in a .calcite archive: a part of it starts or ends with `.`"),
         ("src/café.calx", "`src/café.calx` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
         ("data/x y/z.json", "`data/x y/` can't be a name in a .calcite archive: it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
     ].to_list()
@@ -189,6 +211,13 @@ fn stops(scratch: String) {
         put(root.copy(), name, List<u8>())
         let got = stopped(root, name)
         check(got == want, "{name}: {got}")
+    }
+    if os() != "windows" {
+        let root = join(scratch.copy(), "trailing-dot")
+        put(root.copy(), "plugin.toml", String(TOML).to_bytes())
+        put(root.copy(), "data/trailing.", List<u8>())
+        let got = stopped(root, "a name ending in a dot")
+        check(got == "`data/trailing.` can't be a name in a .calcite archive: a part of it starts or ends with `.`", got)
     }
     let case = join(scratch.copy(), "case")
     put(case.copy(), "plugin.toml", String(TOML).to_bytes())
@@ -559,12 +588,26 @@ fn resource_assets(scratch: String) {
     check(base.hash == renamed.hash and base.bytes.value == renamed.bytes.value, "plugin identity doesn't change the content hash")
 }
 
+fn changing_file(scratch: String) {
+    let path = join(scratch.copy(), "changing.txt")
+    write(path.copy(), [1u8, 2u8].to_list())!
+    let file = open_read(path.copy())!
+    for size in [1u64, 3u64] {
+        let (bytes, fault) = read_sized(file, path.copy(), String("data/changing.txt"), BUNDLE_MAX, BUNDLE_MAX, size)
+        let PackError.Changed(changed) = fault else panic("expected size {size} to be rejected")
+        assert(bytes.is_empty() and changed == path, "wrong result for stale size {size}")
+    }
+    file.close()!
+}
+
 pub fn main() {
     let scratch = temp_dir()!
     packs(scratch.copy())
+    reserved_ids(scratch.copy())
     stops(scratch.copy())
     stale_parts(scratch.copy())
     sparse(scratch.copy())
+    changing_file(scratch.copy())
     caps(scratch.copy())
     loader_rules(scratch.copy())
     limits(scratch.copy())

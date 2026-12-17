@@ -96,7 +96,7 @@ O Calcite procura o caminho exato para o sistema operacional e a CPU do servidor
 
 ## Forma e nomes aceitos {#accepted-form-and-names}
 
-`--pack-plugin` empacota `plugin.toml`, `plugin.wasm` e as pastas `native/`, `src/`, `data/` e `assets/`, e deixa de fora todo o resto. Ele para diante de um link ou outro arquivo especial, de um arquivo ou uma pasta dentro delas cujo nome começa com `.`, como `.gitkeep` ou `.DS_Store`, de um arquivo em `native/` que não seja um `.so`, `.dll` ou `.dylib` diretamente nela e de um `plugin.toml` que não esteja em UTF-8. Não altere a pasta até o empacotamento terminar: um arquivo trocado por um link nesse meio-tempo pode ser empacotado como o arquivo para o qual o link aponta.
+`--pack-plugin` empacota `plugin.toml`, `plugin.wasm` e as pastas `native/`, `src/`, `data/` e `assets/`, ignorando nomes que começam com `.`, como `.gitkeep`, `.DS_Store` ou `.git/`. Ele para diante de um link ou outro arquivo especial que não tenha sido ignorado, de um arquivo em `native/` que não seja um `.so`, `.dll` ou `.dylib` diretamente nela e de um `plugin.toml` que não esteja em UTF-8. Não altere a pasta até o empacotamento terminar: um arquivo trocado por um link nesse meio-tempo pode ser empacotado como o arquivo para o qual o link aponta.
 
 O Calcite só carrega um pacote se todos os caminhos nele seguirem estas regras:
 

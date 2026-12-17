@@ -3,7 +3,7 @@
 // A listing's screenshots: a swipeable strip with thumbnails, each one opening a larger view that
 // the arrow keys step through.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
@@ -13,13 +13,13 @@ import { Icon } from './icons';
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
 
 /** The element dialogs mount in, so the store's styles reach them. */
-const layer = () => document.querySelector<HTMLElement>('.store') ?? document.body;
+export const layer = () => document.querySelector<HTMLElement>('.store') ?? document.body;
 
 /**
  * Runs a dialog's close handler only when it is really shut. Strict Mode mounts effects twice, so
  * the first cleanup's close event can arrive after the second mount has opened the dialog again.
  */
-const shut = (dialog: HTMLDialogElement, then: () => void) => {
+export const shut = (dialog: HTMLDialogElement, then: () => void) => {
 	if (!dialog.open) then();
 };
 
@@ -69,7 +69,7 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 	);
 }
 
-export function Gallery({ project }: { project: Project }) {
+export function Gallery({ project, children }: { project: Project; children?: ReactNode }) {
 	const { d } = useStore();
 	const shots = project.listing.gallery;
 	const track = useRef<HTMLDivElement>(null);
@@ -92,6 +92,7 @@ export function Gallery({ project }: { project: Project }) {
 	};
 	return (
 		<div className="shots" aria-label={fill(d.gallery.label, { name: project.name })}>
+			{children}
 			<div className="frames" ref={track} onScroll={onScroll}>
 				{shots.map((s, i) => (
 					<button key={s.url} type="button" aria-label={fill(d.gallery.enlarge, { n: i + 1 })} onClick={() => setZoom(i)}>

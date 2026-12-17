@@ -10,23 +10,30 @@
 ///
 /// Only PNG and baseline, extended or progressive JPEG are taken, which `std.image` decodes. An
 /// ICO, a lossless, hierarchical or arithmetic-coded JPEG, and anything else is refused.
+///
+/// A listing also has a trailer (CAL-2108): a WebM file, checked and kept as `directory.webm`
+/// reads it.
 module directory.media
 
 import directory.blobs.{MediaType}
+import directory.webm.{WebmLimits, WebmProblem, read_webm}
 import plugin.escape.{hidden}
-import server.i18n.{Locale, directory_media_alt, directory_media_aspect, directory_media_output, directory_media_pixels, directory_media_sides, directory_media_square, directory_media_type, directory_media_unreadable, directory_too_large}
+import server.i18n.{Locale, directory_media_alt, directory_media_aspect, directory_media_container, directory_media_frame, directory_media_length, directory_media_output, directory_media_pixels, directory_media_sides, directory_media_square, directory_media_tracks, directory_media_type, directory_media_unreadable, directory_media_video, directory_too_large}
 import std.bytes.{hex}
 import std.hash.{sha256}
 import std.image.{Image, Kind}
 import std.zlib.{crc32_range}
 
-/// What an image is for.
+/// What a listing's media file is for.
 pub enum MediaKind {
     /// The listing's icon: square, shown at most `MediaLimits.icon_size` on a side.
     Icon
     /// One of its gallery images: screenshots, shown at most 1920 by 1080, or 1080 by 1920 when
     /// it's taller than wide.
     Gallery
+    /// Its trailer: a WebM video, at most `MediaLimits.trailer_long` by `trailer_short` and
+    /// `trailer_seconds` long.
+    Trailer
 }
 
 impl MediaKind {
@@ -35,6 +42,7 @@ impl MediaKind {
         return match self {
             MediaKind.Icon => "icon",
             MediaKind.Gallery => "gallery",
+            MediaKind.Trailer => "trailer",
         }
     }
 
@@ -43,12 +51,14 @@ impl MediaKind {
         return match name {
             "icon" => some(MediaKind.Icon),
             "gallery" => some(MediaKind.Gallery),
+            "trailer" => some(MediaKind.Trailer),
             _ => none,
         }
     }
 }
 
-/// The limits on images. Tests lower them so they run fast; the service uses the defaults.
+/// The limits on images and trailers. Tests lower them so they run fast; the service uses the
+/// defaults.
 pub struct MediaLimits {
     /// The largest file taken for an icon, its smallest and largest side, and the side it's
     /// shrunk to when it's bigger.
@@ -70,6 +80,12 @@ pub struct MediaLimits {
     /// The most gallery images a listing has, and the longest alt text, in characters.
     pub gallery_images: usize = 8
     pub alt_max: usize = 200
+    /// The largest trailer file taken, the long and short side its frame may have at most, and
+    /// the longest it may play, in seconds.
+    pub trailer_bytes: u64 = 52428800
+    pub trailer_long: usize = 1920
+    pub trailer_short: usize = 1080
+    pub trailer_seconds: u64 = 60
 }
 
 impl MediaLimits {
@@ -78,11 +94,12 @@ impl MediaLimits {
         return match kind {
             MediaKind.Icon => self.icon_bytes,
             MediaKind.Gallery => self.gallery_bytes,
+            MediaKind.Trailer => self.trailer_bytes,
         }
     }
 }
 
-/// Why an image isn't taken.
+/// Why an image or trailer isn't taken.
 pub enum MediaRefusal {
     /// The file is larger than this many bytes.
     TooLarge(u64)
@@ -103,6 +120,18 @@ pub enum MediaRefusal {
     /// Alt text that's empty where it's needed, longer than this many characters, or has
     /// characters that aren't shown.
     Alt(usize)
+    /// A trailer that isn't a WebM file.
+    NotVideo
+    /// A trailer whose elements can't be read or hold one the directory doesn't take: why, in
+    /// English.
+    Container(String)
+    /// A trailer whose tracks aren't one VP8, VP9 or AV1 video track and at most one Opus or
+    /// Vorbis audio track.
+    Tracks
+    /// A trailer whose frame is larger than this long side by this short side.
+    Frame(usize, usize)
+    /// A trailer longer than this many seconds.
+    Length(u64)
 }
 
 impl MediaRefusal {
@@ -111,6 +140,11 @@ impl MediaRefusal {
         return match self {
             MediaRefusal.TooLarge(_) => "too_large",
             MediaRefusal.Alt(_) => "bad_alt",
+            MediaRefusal.NotVideo => "bad_video",
+            MediaRefusal.Container(_) => "bad_video",
+            MediaRefusal.Tracks => "bad_video",
+            MediaRefusal.Frame(_, _) => "bad_video",
+            MediaRefusal.Length(_) => "bad_video",
             _ => "bad_image",
         }
     }
@@ -127,11 +161,16 @@ impl MediaRefusal {
             MediaRefusal.Aspect => directory_media_aspect(loc),
             MediaRefusal.Output(max) => directory_media_output(loc, max),
             MediaRefusal.Alt(max) => directory_media_alt(loc, max),
+            MediaRefusal.NotVideo => directory_media_video(loc),
+            MediaRefusal.Container(why) => directory_media_container(loc, why.copy()),
+            MediaRefusal.Tracks => directory_media_tracks(loc),
+            MediaRefusal.Frame(long, short) => directory_media_frame(loc, long, short),
+            MediaRefusal.Length(seconds) => directory_media_length(loc, seconds),
         }
     }
 }
 
-/// An image the directory took, encoded again.
+/// An image the directory took, encoded again, or a trailer it took with its metadata voided.
 pub struct Intake {
     pub ty: MediaType
     pub bytes: List<u8>
@@ -163,6 +202,9 @@ pub fn alt_text(alt: String, kind: MediaKind, limits: MediaLimits) -> String ! M
 /// The image in `bytes`, uploaded as `kind`, checked against `limits` and encoded again, or why
 /// it isn't taken.
 pub fn take_image(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Intake ! MediaRefusal {
+    if kind == MediaKind.Trailer {
+        fail MediaRefusal.NotImage
+    }
     let max = limits.bytes_for(kind)
     if u64(bytes.len()) > max {
         fail MediaRefusal.TooLarge(max)
@@ -198,10 +240,12 @@ pub fn take_image(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Inta
                 ty = MediaType.Jpeg
             }
         },
+        MediaKind.Trailer => {},
     }
     let out = match ty {
         MediaType.Png => image.encode_png(),
         MediaType.Jpeg => image.encode_jpeg(90),
+        MediaType.Webm => fail MediaRefusal.NotImage,
     }
     if u64(out.len()) > limits.output_bytes {
         fail MediaRefusal.Output(limits.output_bytes)
@@ -214,6 +258,38 @@ pub fn take_image(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Inta
         height: image.height(),
         bytes: out,
     }
+}
+
+/// The trailer in `bytes`, checked against `limits` with its metadata voided (`directory.webm`),
+/// or why it isn't taken. Its frames reach browsers as they came, since Calx has no video codecs
+/// to encode them again: review, takedown and the media host's sandbox are what guard them.
+pub fn take_trailer(bytes: List<u8>, limits: MediaLimits) -> Intake ! MediaRefusal {
+    if u64(bytes.len()) > limits.trailer_bytes {
+        fail MediaRefusal.TooLarge(limits.trailer_bytes)
+    }
+    let shape = WebmLimits { long: limits.trailer_long, short: limits.trailer_short, millis: limits.trailer_seconds * 1000 }
+    let video = match read_webm(bytes, shape) {
+        ok(v) => v,
+        err(WebmProblem.NotWebm) => fail MediaRefusal.NotVideo,
+        err(WebmProblem.Unreadable(why)) => fail MediaRefusal.Container(why),
+        err(WebmProblem.Tracks) => fail MediaRefusal.Tracks,
+        err(WebmProblem.Frame) => fail MediaRefusal.Frame(limits.trailer_long, limits.trailer_short),
+        err(WebmProblem.Length) => fail MediaRefusal.Length(limits.trailer_seconds),
+    }
+    return Intake {
+        ty: MediaType.Webm,
+        sha256: hex(sha256(video.bytes)),
+        input_sha256: hex(sha256(bytes)),
+        width: video.width,
+        height: video.height,
+        bytes: video.bytes,
+    }
+}
+
+/// The file in `bytes`, uploaded as `kind`: an image as `take_image` takes it, a trailer as
+/// `take_trailer` does.
+pub fn take_media(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Intake ! MediaRefusal {
+    return if kind == MediaKind.Trailer { try take_trailer(bytes, limits) } else { try take_image(kind, bytes, limits) }
 }
 
 // Whether an image `w` by `h` may be a `kind`.
@@ -239,6 +315,7 @@ fn fits(kind: MediaKind, w: usize, h: usize, limits: MediaLimits) ! MediaRefusal
                 fail MediaRefusal.Aspect
             }
         },
+        MediaKind.Trailer => fail MediaRefusal.NotImage,
     }
 }
 

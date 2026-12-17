@@ -34,13 +34,13 @@ import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
 import worldgen.biome_manager.{CachedChunkBiomes, ChunkBiomes, SourceBiomes, Zoom}
 import worldgen.biome_source.{climate_of, holder_set, read_source}
-import worldgen.carver.{Carvers, Corners, generate_carving_mask, recycle_carving_mask}
+import worldgen.carver.{Carvers, Corners, generate_carving_mask_program, recycle_carving_mask}
 import worldgen.density.{Functions, data_json, qualified}
 import worldgen.facts.{Facts}
 import worldgen.features.{Catalog, Decoration, Gen, decorate, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Pools}
-import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused, materials_with_temps, read_rules}
+import worldgen.material.{CarvingData, Materials, Rules, build_surface_fused_program, materials_with_temps, precompile_materials, precompile_rules, read_rules}
 import worldgen.pieces.{Start}
 import worldgen.placing.{Placer, decorate_structured}
 import worldgen.pool_pieces.{ElementCache}
@@ -53,7 +53,7 @@ import worldgen.structures.{Structure, StructureSet, StructureState, Structures,
 import worldgen.survive.{Env}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Templates}
-import worldgen.terrain.{SurfaceLevels, clamped, fill_noise, read_shape}
+import worldgen.terrain.{SurfaceLevels, clamped, fill_noise_with_program, precompile_shape, read_shape}
 
 /// The most ops a case may have, as the vanilla adapter allows.
 const MAX_OPS: usize = 64
@@ -450,7 +450,13 @@ pub fn run_features_cached(input: own List<Member>, blobs: List<List<u8>>, zip: 
     mobs.dimension = String(if settings_id == "minecraft:nether" { "minecraft:the_nether" } else if settings_id == "minecraft:end" { "minecraft:the_end" } else { "minecraft:overworld" })
     let env = Env { facts: cache.facts.copy(), ctx: mat.gen, sky_light: sky_light, gen_depth: shape.height, items: some(item_codecs.copy()) }
     var g = Gen.new(env, catalog, decoration, mat.temps.copy())
-    var w = StructureWorld { functions: functions, shape: shape, facts: cache.facts.copy(), biomes: SourceBiomes.new(source, climate, seed), templates: templates, temps: mat.temps.copy(), level_min: min_y, level_height: height, seed: seed }
+    var shape_pre = shape
+    var mat_pre = mat.copy()
+    var rules_pre = rules.copy()
+    precompile_shape(mut functions, mut shape_pre)
+    precompile_materials(mut functions, mut mat_pre)
+    precompile_rules(mut functions, mut rules_pre)
+    var w = StructureWorld { functions: Shared(functions), shape: shape_pre, facts: cache.facts.copy(), biomes: SourceBiomes.new(source, climate, seed), templates: templates, temps: mat_pre.temps.copy(), level_min: min_y, level_height: height, seed: seed }
     var out = List<u8>()
     var world = Map<i64, RegionChunk>()
     var pois = List<(i32, i32, i32, i32, i32)>()
@@ -473,7 +479,7 @@ pub fn run_features_cached(input: own List<Member>, blobs: List<List<u8>>, zip: 
                 },
             }
         }
-        match run_op(g, mut w, placer, mobs, starts, mat, rules, carvers, op, feature, shared, final_only, mut world, mut pois, mut out, cache.kernel, mut cache.biome_chunks, mut cache.base_plain, mut cache.base_structured) {
+        match run_op(g, mut w, placer, mobs, starts, mat_pre, rules_pre, carvers, op, feature, shared, final_only, mut world, mut pois, mut out, cache.kernel, mut cache.biome_chunks, mut cache.base_plain, mut cache.base_structured) {
             ok => {},
             err(thrown) => {
                 result = some(if thrown.exception == "Unimplemented" {
@@ -579,7 +585,7 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
                 around.push(cached.copy())
             } else {
                 var b = List<i32>()
-                try w.biomes.chunk(w.functions.program, bx, bz, min_y, height, mut b)
+                try w.biomes.chunk(w.functions.value.program, bx, bz, min_y, height, mut b)
                 biome_cache.insert(bk, b.copy())
                 around.push(b)
             }
@@ -638,14 +644,14 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
             let zoom = zoom_of(around, op.cx, op.cz, x, z, min_y, height, w.biomes.seed)
             let upscaled = try CachedChunkBiomes.upscale_chunk(x, z, min_y, height, zoom.chunks, w.biomes.seed, states.biome_count())
             var chunk_biomes = ChunkBiomes { min_y: min_y, height: height, sections: upscaled.copy() }
-            let (made, noise_aquifer) = try fill_noise(mut w.functions, w.shape, states, mut ctx, x, z, min_y, height, SurfaceLevels.new())
+            let (made, noise_aquifer) = try fill_noise_with_program(w.functions.value.program, w.shape, states, mut ctx, x, z, min_y, height, SurfaceLevels.new(), none)
             var f = made
             var aquifer = noise_aquifer
             let (_, noise_height) = clamped(w.shape, min_y, height)
             if noise_height > 0 {
                 var corners = Corners.new()
-                let cd_opt: CarvingData? = some(try generate_carving_mask(w.functions, mat, ctx, mut w.biomes, mut corners, carvers, seed, x, z, min_y, height, false))
-                try build_surface_fused(mut f, mut w.functions, w.shape, mat, rules, states, mut ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z)
+                let cd_opt: CarvingData? = some(try generate_carving_mask_program(w.functions.value.program, mat, ctx, mut w.biomes, mut corners, carvers, seed, x, z, min_y, height, false))
+                try build_surface_fused_program(mut f, w.functions.value.program, w.shape, mat, rules, states, mut ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z)
                 if let cd = cd_opt {
                     recycle_carving_mask(mut corners, cd)
                 }
@@ -663,7 +669,7 @@ fn run_op(g: Gen, w: mut StructureWorld, placer: Placer, mobs: WorldgenMobs, sta
         }
     }
     let center = zoom_of(around, op.cx, op.cz, op.cx, op.cz, min_y, height, w.biomes.seed)
-    var region_hash = w.functions.positional().from_hash_of(String("minecraft:worldgen_region_random"))
+    var region_hash = w.functions.value.positional().from_hash_of(String("minecraft:worldgen_region_random"))
     let region_random = region_hash.fork_positional().at(op.cx * 16, 0, op.cz * 16)
     var r = Region.around(op.cx, op.cz, region_chunks, center, seed, w.shape.sea_level, region_random)
     // Its structures' mobs, made as the server's worldgen makes them, on normal at time 0, as the
