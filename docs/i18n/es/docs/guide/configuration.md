@@ -66,6 +66,20 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
 
+## Crackeo de la semilla {#seed-cracking}
+
+La semilla de un mundo decide dónde están sus minerales, estructuras y botines. Quien conoce la semilla, o la deduce a partir de lo que ve su cliente del juego, puede trazar el mapa de todo el mundo sin conectarse e ir directo a los diamantes, las fortalezas y las ciudades antiguas. Calcite es de código abierto, así que cómo convierte una semilla en un mundo tampoco es un secreto.
+
+Con `anti-seed-cracker=true` en `calcite.properties`, Calcite coloca los minerales (también las grandes vetas de hierro y cobre), los demás elementos del terreno, las estructuras, las salas y tesoros que hay dentro, y el botín que se tira sin semilla propia, como las recompensas de las bóvedas, la pesca y lo que sueltan bloques y criaturas, a partir de una clave secreta en vez de la semilla. El terreno, los biomas y las cuevas siguen la semilla, así que el mundo se ve y se juega igual y los jugadores no notan nada. Una semilla conocida o crackeada dice dónde están las colinas, pero no dónde hay nada de valor. No impide el x-ray.
+
+- La clave se crea la primera vez que el servidor arranca con el ajuste activado y se guarda enseguida en la carpeta del mundo, en `data/calcite/worldgen_secret.dat`. Nunca se envía a los jugadores, ni se escribe en el registro, ni se muestra. Haz copia de seguridad de ella junto con el mundo y no la incluyas en las copias del mundo que compartas: con ella, cualquiera puede volver a deducir dónde está todo.
+- Solo los chunks generados mientras está activado se colocan así. Si lo activas en un mundo ya jugado, lo que ya está generado se queda como está. Los chunks nuevos junto a los viejos pueden cortar una veta o un árbol en el borde, como haría cualquier cambio de semilla. `/locate` y los ojos de ender solo encuentran estructuras colocadas con la clave, así que una aldea generada antes, en terreno ya explorado, deja de aparecer con ellos.
+- Si lo vuelves a desactivar, los chunks nuevos siguen otra vez la semilla. Si lo activas de nuevo, continúa con la misma clave.
+- Si se pierde el archivo de la clave, el siguiente arranque con el ajuste activado crea una clave nueva, y los chunks nuevos se colocan de forma distinta a los viejos. Si el archivo está pero no se puede leer, el servidor no arranca y pide restaurar una copia o borrarlo.
+- El mundo sigue siendo un mundo normal: vanilla lo abre, ignora el archivo de la clave y genera los chunks nuevos a partir de la semilla.
+- `/seed` sigue mostrando la semilla a los operadores.
+- Cuesta unos pocos microsegundos por chunk, y solo al generar chunks.
+
 ## Idioma {#language}
 
 Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`) y portugués de Brasil (`pt`).

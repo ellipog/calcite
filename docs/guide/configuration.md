@@ -66,6 +66,20 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
 
+## Seed cracking
+
+A world's seed decides where its ores, structures and loot are. Anyone who knows the seed, or works it out from what their game client sees, can map the whole world offline and go straight to the diamonds, strongholds and ancient cities. Calcite is open source, so how it turns a seed into a world is no secret either.
+
+With `anti-seed-cracker=true` in `calcite.properties`, Calcite places ores (the large iron and copper veins too), other features, structures, the rooms and treasure inside them, and loot rolled without a seed of its own, such as vault rewards, fishing and drops, from a secret key instead of from the seed. Terrain, biomes and caves still follow the seed, so the world looks and plays the same and players notice nothing. A known or cracked seed then tells where the hills are, but not where anything valuable is. It doesn't stop x-ray.
+
+- The key is made the first time the server starts with the setting on and saved at once in the world folder, as `data/calcite/worldgen_secret.dat`. It's never sent to players, logged or shown. Back it up with the world, and leave it out of copies of the world you share: with it, anyone can work out the placement again.
+- Only chunks generated while it's on are placed this way. Turned on in a world that's been played, what's already generated stays as it is. New chunks beside old ones may cut an ore vein or a tree at the border, as any change of seed would. `/locate` and eyes of ender find only structures placed with the key, so a village generated before, in land already explored, isn't found by them any more.
+- Turned off again, new chunks follow the seed again. Turned on again, the same key carries on.
+- If the key file is lost, the next start with the setting on makes a new key, and new chunks are placed apart from the old ones. If the file is there but can't be read, the server doesn't start, and says to put a copy back or remove it.
+- The world stays an ordinary world: vanilla opens it, ignores the key file and generates any new chunks from the seed.
+- `/seed` still shows the seed to operators.
+- It costs a few microseconds a chunk, and only as chunks are generated.
+
 ## Language
 
 Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), and Brazilian Portuguese (`pt`).
