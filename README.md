@@ -18,8 +18,10 @@ screenshots/
   console/     terminal and dashboard captures
   site/        website screenshots
   game/        in-game screenshots
-posts/         social and release graphics from site/scripts/post.tsx
+posts/         social and release graphics, source assets and templates
 ```
+
+For Minecraft updates, use the [release disk kit and finished artwork log](posts/cal-2439-update-disks/). Read the [art direction and review checklist](posts/cal-2439-update-disks/AGENTS.md) before starting a disk.
 
 ## Naming
 

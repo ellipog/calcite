@@ -1,0 +1,140 @@
+// Thin-sheet transport in sticker coordinates. One volume unit fills one paper cell.
+import std.env.{args, script}
+import std.fs.{read_text, write_text}
+import std.image.{Image, Kind, Color}
+import std.math.{cbrt}
+import std.path.{parent_dir}
+
+const W: usize = 1070
+const H: usize = 720
+const CELL: f64 = 77.3 / 1070.0
+const CAPACITY: f64 = CELL * CELL * 0.08 * 0.56
+
+struct Reservoir {
+    initial: f64,
+    left: f64,
+    cells: List<(usize, f64)>,
+}
+
+fn bead(line: String) -> Reservoir {
+    let p = line.split_whitespace().map(|v| f64.parse(v)!)
+    let x = (p[0] + 38.65) / CELL
+    let y = (11.4075 - p[1]) / CELL
+    let r = p[2]
+    let h = p[4]
+    let volume = 3.141592653589793 * h * (3.0 * r * r + h * h) * p[3] / (6.0 * CAPACITY)
+    var cells = List<(usize, f64)>()
+    let span = r / CELL + 1.0
+    for j in i32.saturate(y - span).max(0)..i32.saturate(y + span).min(720) {
+        for i in i32.saturate(x - span).max(0)..i32.saturate(x + span).min(1070) {
+            let dx = (f64(i) + 0.5 - x) * CELL / (r * p[3])
+            let dy = (f64(j) + 0.5 - y) * CELL / r
+            let d = dx * dx + dy * dy
+            if d <= 1.0 { cells.push((usize.wrap(j) * W + usize.wrap(i), d)) }
+        }
+    }
+    return Reservoir { initial: volume, left: volume, cells: cells }
+}
+
+fn byte(v: f64) -> u8 {
+    return u8.wrap(i32.saturate(v * 255.0 + 0.5).max(0).min(255))
+}
+
+fn main() ! Error {
+    let dir = args()[0].copy()
+    let base = parent_dir(script()!)!
+    let label = try Image.open("{dir}/label.png")
+    let printmap = label.resize(W, H)
+    let fiber = try Image.open("{base}/Paper001_2K-JPG_Displacement.jpg")
+    let long = fiber.resize(240, 360)
+    let fine = fiber.resize(W, H)
+    let input = read_text("{dir}/contacts.txt")!!
+    var drops = List<Reservoir>()
+    var total = 0.0
+    for line in input.lines() {
+        let d = bead(line)
+        total += d.initial
+        drops.push(d)
+    }
+    var permeability = List<f64>()
+    var ink = List<[f64; 3]>()
+    for y in 0usize..H {
+        for x in 0usize..W {
+            let grain = (f64(fine.get(x, y).r) - 152.0) / 57.0
+            let bundle = (f64(long.get(x * 240 / W, y / 2).r) - 152.0) / 18.0
+            permeability.push((0.52 + grain + bundle).max(0.035).min(1.0))
+            let c = printmap.get(x, y)
+            ink.push([1.0 - f64(c.r) / 255.0, 1.0 - f64(c.g) / 255.0, 1.0 - f64(c.b) / 255.0])
+        }
+    }
+    var water: List<f64 >= [0.0; W * H]
+    var peak: List<f64 >= [0.0; W * H]
+    var active = List<usize>()
+    for t in 0..2100 {
+        // Feed only the shrinking contact patch. Never draw from an exhausted bead.
+        for k in 0usize..drops.len() {
+            var remaining = drops[k].left
+            if remaining <= 0.0 { continue }
+            let scale = cbrt(remaining / drops[k].initial)
+            for (i, d) in drops[k].cells {
+                if d > scale * scale { continue }
+                let take = ((1.0 - water[i]) * 0.16 * permeability[i]).min(remaining)
+                if take <= 0.0 { continue }
+                if water[i] == 0.0 { active.push(i) }
+                water[i] += take
+                remaining -= take
+            }
+            drops[k].left = remaining
+        }
+        // Exchange water down the saturation gradient. Alternate sweep direction;
+        // the fibers conduct faster along the sheet than across it.
+        let n = active.len()
+        for a in 0usize..n {
+            let i = active[if t % 2 == 0 { a } else { n - 1 - a }]
+            peak[i] = peak[i].max(water[i])
+            if water[i] < 0.0003 { continue }
+            for j in [if i % W > 0 { i - 1 } else { i }, if i % W + 1 < W { i + 1 } else { i },
+                if i >= W { i - W } else { i }, if i + W < W * H { i + W } else { i }] {
+                if water[j] >= water[i] { continue }
+                let conduct = if i / W == j / W { 0.285 } else { 0.165 }
+                let flow = conduct * (water[i] * water[i] - water[j] * water[j]) * permeability[i].min(permeability[j])
+                if flow < 0.0000001 { continue }
+                if water[j] == 0.0 { active.push(j) }
+                // Only part of the pigment is mobile. Advect it with the water
+                // and diffuse dissolved color between neighboring wet cells.
+                let mix = 0.009 * water[j] * permeability[i].min(permeability[j])
+                let mobile = 0.094 + 0.126 * permeability[i]
+                for c in 0usize..3usize {
+                    let from = ink[i][c]
+                    let to = ink[j][c]
+                    let moveInk = mobile * flow * from + mix * (from - to)
+                    ink[i][c] -= moveInk
+                    ink[j][c] += moveInk
+                }
+                water[i] -= flow
+                water[j] += flow
+            }
+        }
+    }
+    var fields = Image.new(W, H, Kind.Rgb, Color.rgb(0, 0, 0))
+    var washed = printmap.copy()
+    var absorbed = 0.0
+    for i in active {
+        absorbed += water[i]
+        assert(water[i] >= 0.0 and water[i] <= 1.00001)
+        fields.set(i % W, i / W, Color.rgb(byte(water[i]), byte(peak[i]), byte(permeability[i])))
+        washed.set(i % W, i / W, Color.rgb(byte(1.0 - ink[i][0]), byte(1.0 - ink[i][1]), byte(1.0 - ink[i][2])))
+    }
+    var left = 0.0
+    var scales = String()
+    for d in drops {
+        left += d.left
+        scales = "{scales}{cbrt(d.left/d.initial)}\n"
+    }
+    let error = total - absorbed - left
+    assert(error < 0.00001 and error > -0.00001)
+    println("Water in microliters: input {total*CAPACITY}, paper {absorbed*CAPACITY}, beads {left*CAPACITY}")
+    try fields.save("{dir}/moisture.png")
+    try washed.save("{dir}/pigment.png")
+    try write_text("{dir}/scales.txt", scales)
+}
