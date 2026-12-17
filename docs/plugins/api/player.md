@@ -536,3 +536,40 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | Their speed. |
 
 Returns 0 on success.
+
+## player_prefix
+
+Reads the effective plugin prefix from the player snapshot, with temporary layers before the base prefix. Does not include any scoreboard team formatting or look at queued writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Result: `bytes`. The prefix as an NBT text component, or an empty text component if there is no prefix.
+
+## player_set_prefix_layer
+
+Queues a temporary layer for the calling plugin. The most recently added layer is first; updating a layer keeps its position. Layers precede the base prefix and are removed on disconnect, plugin unload or successful plugin reload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `prefix` | `str` | Markup up to 256 bytes, or empty to clear only your layer. |
+
+Returns 0 on success.

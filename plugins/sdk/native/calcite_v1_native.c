@@ -1399,4 +1399,20 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
     return t->world_open_state(t->host, ctx, world, out);
 }
 
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 171u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_prefix) + sizeof(t->player_prefix) || t->player_prefix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_prefix(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 172u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_prefix_layer) + sizeof(t->player_set_prefix_layer) || t->player_set_prefix_layer == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_prefix_layer(t->host, ctx, player, prefix_ptr, prefix_len);
+}
+
 #endif

@@ -979,6 +979,8 @@ struct OpenContainer {
 struct Rank {
     owner: usize
     prefix: Component
+    base: (usize, Component)? = none
+    layers: List<(usize, u64, Component)> = []
     tab: Tag? = none
     viewers: List<i32> = []
     synced_through: u64 = 0
@@ -24556,7 +24558,8 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
+                let prefix = if let r = c.player.rank { some(r.prefix.to_nbt()) } else { none }
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins or regional { online_slots.push(slot) }
             }
         }
@@ -26818,6 +26821,12 @@ impl Network {
         } else { false }
         if assets_changed { self.refresh_plugin_resource_pack() }
         if not swapped { return }
+        for slot in self.by_joining() {
+            if self.connections[slot]!.player.rank == none { continue }
+            var con = self.connections[slot].take()!
+            self.expire_prefix_layers(mut con)
+            self.connections[slot] = some(con)
+        }
         // A swap can change the `combat` claims too, so the frames are made again, with the
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
@@ -27246,19 +27255,32 @@ impl Network {
             PlayerChange.Prefix(raw, prefix) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.connections[slot].take() else return
-                let clear = prefix.is_empty()
-                let text = rank_text(prefix)
-                let allowed = if let r = c.player.rank {
-                    if clear { r.owner == owner } else { r.owner != owner or r.prefix != text }
-                } else { not clear }
-                if allowed {
-                    self.drop_rank(mut c)
-                    if clear {
-                        self.tab_rank(mut c, none)
-                    } else {
-                        c.player.rank = some(Rank { owner: owner, prefix: text })
-                    }
+                var rank = c.player.rank.take() ?? Rank { owner: owner, prefix: Component.empty() }
+                let had = rank.base != none or not rank.layers.is_empty()
+                if not prefix.is_empty() {
+                    rank.base = some((owner, rank_text(prefix)))
+                } else if let (prior, _) = rank.base {
+                    if prior == owner { rank.base = none }
                 }
+                self.refresh_prefix(mut c, rank, had)
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.PrefixLayer(raw, prefix) => {
+                let slot = self.plugin_slot(raw) else return
+                let epoch = self.prefix_epoch(owner) else return
+                var c = self.connections[slot].take() else return
+                var rank = c.player.rank.take() ?? Rank { owner: owner, prefix: Component.empty() }
+                let had = rank.base != none or not rank.layers.is_empty()
+                var at = 0usize
+                while at < rank.layers.len() and rank.layers[at].0 != owner { at += 1 }
+                if prefix.is_empty() {
+                    if at < rank.layers.len() { _ = rank.layers.remove(at) }
+                } else {
+                    let layer = (owner, epoch, rank_text(prefix))
+                    if at < rank.layers.len() { rank.layers[at] = layer }
+                    else { rank.layers.insert(0, layer) }
+                }
+                self.refresh_prefix(mut c, rank, had)
                 self.connections[slot] = some(c)
             },
             PlayerChange.Teleport(raw, to) => self.plugin_teleport(raw, to),
@@ -27407,11 +27429,57 @@ impl Network {
             }
         }
         if self.permission_cleanup_pending { return }
-        let clear = if let r = c.player.rank { not self.plugin_enabled(r.owner) } else { false }
-        if clear {
-            self.drop_rank(mut c)
-            self.tab_rank(mut c, none)
+        self.expire_prefix_layers(mut c, true)
+    }
+
+    fn prefix_epoch(self, owner: usize) -> u64? {
+        if not self.plugin_enabled(owner) { return none }
+        return some(self.driver.value!.host.plugins[owner].reload_epoch)
+    }
+
+    fn expire_prefix_layers(mut self, c: mut Connection, drop_disabled_base: bool = false) {
+        var rank = c.player.rank.take() else return
+        var changed = false
+        if drop_disabled_base {
+            // Old rank state has no layers. Its owner is the base owner.
+            let owner = if let (owner, _) = rank.base { owner } else { rank.owner }
+            if (rank.base != none or rank.layers.is_empty()) and not self.plugin_enabled(owner) {
+                rank.base = none
+                changed = true
+            }
         }
+        let layers = rank.layers.len()
+        rank.layers.retain(|layer| self.prefix_epoch(layer.0) == some(layer.1))
+        if changed or rank.layers.len() != layers {
+            self.refresh_prefix(mut c, rank, true)
+        } else {
+            c.player.rank = some(rank)
+        }
+    }
+
+    fn refresh_prefix(mut self, c: mut Connection, rank: own Rank, had: bool) {
+        var next = rank
+        var prefixes = List<Component>()
+        for (_, _, prefix) in next.layers { prefixes.push(prefix.copy()) }
+        if let (_, prefix) = next.base { prefixes.push(prefix.copy()) }
+        if prefixes.is_empty() {
+            if had {
+                self.send_to_seen(next.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] }))
+                self.tab_rank(mut c, none)
+            }
+            return
+        }
+        let owner = if not next.layers.is_empty() { next.layers[0].0 } else { next.base!.0 }
+        let prefix = if prefixes.len() == 1 { prefixes.remove(0) } else {
+            var joined = Component.empty()
+            joined.extra = prefixes
+            joined
+        }
+        if next.prefix != prefix or next.owner != owner {
+            if had { self.send_to_seen(next.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] })) }
+            next = Rank { owner: owner, prefix: prefix, base: next.base, layers: next.layers }
+        }
+        c.player.rank = some(next)
     }
 
     fn expire_player_changes(mut self, slots: List<usize>) {
@@ -141906,6 +141974,10 @@ fn plugin_rank_and_signed_chat() {
     server.player_change(0, PlayerChange.Format("blue", 9, "[B] ", "!"))
     let before = server.world.scoreboard.team("Steve")!
     assert(before.color == some(9) and not before.friendly_fire and before.name_tags == RULE_OTHER_TEAMS and before.collision == RULE_OWN_TEAM)
+    let plain = server.connections[slot].take()!
+    assert(server.tab_entry(plain) == base_tab_entry(plain, plain.player.mode, server.clock.unix_ms))
+    assert(server.ranked_name(plain, plain.profile!) == server.player_name(plain.profile!))
+    server.connections[slot] = some(plain)
     server.player_change(0, PlayerChange.Prefix(h, "[Mod] "))
     var sender = server.connections[slot].take()!
     let listed = server.tab_entry(sender)!

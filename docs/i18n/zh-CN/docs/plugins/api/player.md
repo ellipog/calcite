@@ -536,3 +536,40 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | 粒子速度。 |
 
 成功时返回 0。
+
+## player_prefix
+
+从玩家快照读取生效的插件前缀，临时层位于基础前缀之前。不包含计分板队伍格式，也不读取尚未应用的写入。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+结果： `bytes`. NBT 文本组件形式的前缀；没有前缀时返回空文本组件。
+
+## player_set_prefix_layer
+
+为调用插件排队设置临时层。最近添加的层排在最前，更新层不会改变其顺序。临时层位于基础前缀之前，在玩家断开连接、插件卸载或成功重载时移除。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `prefix` | `str` | 最多 256 字节的标记文本；留空只移除本插件的层。 |
+
+成功时返回 0。
