@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --fluid-rules | --spawning]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --fluid-rules | --spawning]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -102,6 +102,27 @@ pub fn flow(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     return answer
 }
 
+"#
+
+const BLOCK_RULES_ID: str = "lockstep_block_rules"
+const RANDOM_TICKED: str = "lockstep block rule saw a random tick"
+const BLOCK_RULES: str = #"
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BLOCK_RULE_ACTION_SET, BlockPos, BlockRuleAnswer, BlockTickCall, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_LAYOUT, World}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "lockstep_block_rules")
+pub struct Rules {
+    leaves: Leaves
+}
+
+@override("block_rules", target: "minecraft:oak_leaves", replace: true, ops: 2)
+pub fn leaves(ctx: RegionCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let tick = BlockTickCall.decode(input) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    try ctx.log(LOG_LEVEL_INFO, "lockstep block rule saw a random tick")
+    if tick.x % 2 == 0 { return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode() }
+    let under = try ctx.block_get(World { raw: tick.world }, BlockPos { x: tick.x, y: tick.y - 1, z: tick.z })
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_SET, state: under }.encode()
+}
 "#
 
 // The terrain provider's id, which its folder, trust and grant are named by (CAL-1696).
@@ -613,6 +634,7 @@ struct Loaded {
     terrain: bool
     hooks: bool = false
     virtual: bool = false
+    block_rules: bool = false
 }
 
 fn build_dir() -> String {
@@ -793,7 +815,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?) 
         if l.terrain {
             plugin.push_str("plugin-fault-limit=5\nplugin-fault-window-seconds=3600\n")
         }
-        if l.hooks {
+        if l.hooks or l.block_rules {
             plugin.push_str("plugin-tick-budget-ms=1000\n")
         }
     }
@@ -873,7 +895,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(RANDOM_TICKED)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -891,6 +913,7 @@ fn keep(lines: mut List<String>, line: own String) {
     for id in COMBAT_IDS {
         marks.push(said(String(id)))
     }
+    marks.push(String(RANDOM_TICKED))
     if line.contains(SPAWNING_MARK) {
         for id in SPAWNING_IDS {
             for op in 0..2 { marks.push("{id}{SPAWNING_MARK}{op}") }
@@ -1004,6 +1027,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
             die("lockstep: starting the bots: {e}")
         }
     }
+    var planted = false
     var spread = false
     var spawning_ready = false
     loop {
@@ -1011,6 +1035,10 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
             break
         }
         if let line = p.read_line(100) {
+            if args.block_rules and not planted and line.contains("bot0") and line.contains(JOINED) {
+                planted = true
+                p.write_text("execute at bot0 run fill ~-3 ~4 ~-3 ~3 ~4 ~3 minecraft:gold_block\nexecute at bot0 run fill ~-3 ~5 ~-3 ~3 ~5 ~3 minecraft:oak_leaves[distance=7,persistent=false]\ngamerule random_tick_speed 16\n")!
+            }
             if args.spawning and not spawning_ready and line.contains(JOINED) {
                 if let err(e) = p.write_text("gamerule spawn_mobs true\ngamerule spawn_monsters false\ngamerule spawn_monsters true\n") {
                     p.kill()
@@ -1188,6 +1216,8 @@ struct Args {
     /// wrap of every type handing each op on, one handing it to vanilla, and a wrap and a
     /// replacement of a few types.
     combat: bool = false
+    /// Runs a random-tick-only block rule that keeps or replaces decaying leaves.
+    block_rules: bool = false
     /// Runs natural and due special provider callbacks, recording on one worker and comparing raw packet streams.
     spawning: bool = false
     /// Runs a scheduled water source and its spread through a plugin on the tick thread.
@@ -1241,11 +1271,11 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.fluid_rules, args.spawning] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.fluid_rules, args.spawning] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --fluid-rules and --spawning are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --fluid-rules and --spawning are separate checks; run them one at a time")
     }
     if modes == 0 {
         let command = if let bin = variable("CALCITE_SAVE_REPLAY_BIN") {
@@ -1318,6 +1348,14 @@ pub fn main() {
         println("same: combat wraps of every type handing each op on and handing it to vanilla, and a wrap and a replacement of a few types, replayed as recorded on {args.workers} chunk workers")
         return
     }
+    if args.block_rules {
+        fresh(world.copy(), args)
+        let loaded = Loaded { calx: find_calx(), ids: [String(BLOCK_RULES_ID)], terrain: false, block_rules: true }
+        plugin_world(world.copy(), args.bots, loaded.ids, BLOCK_RULES)
+        check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
+        println("same: random tick block rules replayed as recorded on {args.workers} chunk workers")
+        return
+    }
     if args.spawning {
         var spawning = args.copy()
         spawning.raw = true
@@ -1365,13 +1403,15 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     var terrain = false
     var hooks = false
     var virtual = false
+    var block_rules = false
     var layers = List<String>()
     var calx: String? = none
     if let l = loaded {
         terrain = l.terrain
         hooks = l.hooks
         virtual = l.virtual
-        if not l.terrain and not l.hooks and not l.virtual and not args.fluid_rules and not args.spawning { layers = l.ids.copy() }
+        block_rules = l.block_rules
+        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1503,6 +1543,14 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
         println("session {session}: the interceptions plugin turned {heard} heads")
     }
+    if block_rules {
+        if server_lines.any(|line| line.contains(DISABLED)) {
+            die("lockstep: session {session}: the block rule was disabled:\n{last(server_lines, 40)}")
+        }
+        if not server_lines.any(|line| line.contains(RANDOM_TICKED)) {
+            die("lockstep: session {session}: no random tick reached the block rule:\n{last(server_lines, 40)}")
+        }
+    }
     began = unsafe { Instant.now() }
     let (same, tail, replay_disabled) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors)
     let replayed = unsafe { Instant.now() }.secs_since(began)
@@ -1510,7 +1558,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         ok(m) => f64.nearest(m.size) / 1048576.0,
         err(e) => die("lockstep: {e}"),
     }
-    let with = if terrain { String(" and the terrain provider") } else if hooks { String(" and the interceptions plugin") } else if virtual { String(" and the fake entity plugin") } else if layers.is_empty() { String() } else { " and the {kind} layers {layers.join(", ")}" }
+    let with = if terrain { String(" and the terrain provider") } else if hooks { String(" and the interceptions plugin") } else if virtual { String(" and the fake entity plugin") } else if block_rules { String(" and a random tick block rule") } else if layers.is_empty() { String() } else { " and the {kind} layers {layers.join(", ")}" }
     println("session {session}: recorded {path.file_name(log) ?? ""}, {size:.1} MiB, with {workers} chunk workers{with} and {args.bots} bots seeing {view} chunks in {recorded:.0} s")
     println("bots: {bots}")
     let worker = if args.raw { "pool" } else { "chunk" }

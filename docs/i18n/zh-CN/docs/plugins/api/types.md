@@ -607,7 +607,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### BlockTickCall
 
-自定义方块的 `tick` 或 `random_tick` 回调，位于表示回调位的 4 字节之后。 24 字节，按 8 字节对齐。
+自定义方块的 `tick` 或 `random_tick` 回调数据，位于 4 字节回调位之后；也可作为提供者 `random_tick` 操作的输入，位于操作 ID 之后。 24 字节，按 8 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |
@@ -813,7 +813,7 @@ UUID 的两个半部，与 Java 的 `UUID` 存储方式相同。 16 字节，按
 
 ### BlockRuleAnswer
 
-`block_rules` 的 `neighbor_changed` 操作的返回值。 8 字节，按 4 字节对齐。
+`block_rules` 的 `neighbor_changed` 和 `random_tick` 操作的返回值。 8 字节，按 4 字节对齐。
 
 | 字段 | 类型 | 偏移量 | 含义 |
 | --- | --- | --- | --- |

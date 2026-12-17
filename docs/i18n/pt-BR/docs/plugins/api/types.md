@@ -607,7 +607,7 @@ As habilidades de um jogador, como o vanilla as armazena e envia no pacote de ha
 
 ### BlockTickCall
 
-O callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes que codificam o bit do callback. 24 bytes, com alinhamento de 8.
+Os dados do callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes do bit do callback, ou a entrada da operação `random_tick` do provedor, após o ID da operação. 24 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -813,7 +813,7 @@ A entrada da operação `knockback` de `combat`: os dados que o vanilla usa para
 
 ### BlockRuleAnswer
 
-A resposta da operação `neighbor_changed` de `block_rules`. 8 bytes, com alinhamento de 4.
+A resposta das operações `neighbor_changed` e `random_tick` de `block_rules`. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |

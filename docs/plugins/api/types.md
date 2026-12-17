@@ -607,7 +607,7 @@ A player's abilities, as vanilla keeps them and sends them in its player abiliti
 
 ### BlockTickCall
 
-A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 bytes, aligned to 8.
+A custom block's `tick` or `random_tick` callback payload after the 4-byte callback bit, or the provider's `random_tick` input after the op ID. 24 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -813,7 +813,7 @@ What `combat`'s `knockback` op works from: vanilla's inputs to its push, with th
 
 ### BlockRuleAnswer
 
-What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
+What the `block_rules` ops `neighbor_changed` and `random_tick` answer. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
