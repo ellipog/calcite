@@ -78,6 +78,7 @@ import worldgen.predicates.{Readers}
 import worldgen.references.{Refs, StartMap, chunk_key, registry_order}
 import worldgen.region.{Placing, PoiChange, Region, RegionChunk, packed_heights}
 import worldgen.sampler.{Context, CornerFaces, sample}
+import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
 import worldgen.structures.{Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search}
@@ -179,6 +180,10 @@ pub struct GenSetup {
     /// `level-random-seed`, which a chunk's decoration seeds its mobs from, as the rig's agent
     /// seeds vanilla's, or none, where the world's seed does (CAL-1299).
     pub entity_base: i64? = none
+    /// With `anti-seed-cracker`, the dimension's keyed draws from the world's secret, which its
+    /// features, structure placements and starts are seeded from in place of the seed; none where
+    /// it's off, and they're vanilla's (D2491).
+    pub keyed: Keyed? = none
 }
 
 pub struct RegistryGenTables {
@@ -308,6 +313,7 @@ pub fn source_of(zip: Data, setup: GenSetup) -> BiomeSource ! String {
 /// `createForFlat` makes it (CAL-500); none where the world doesn't generate structures.
 pub fn structure_state(zip: Data, structures: Structures, possible: List<i32>, setup: GenSetup) -> StructureState {
     var state = StructureState.new(structures, possible, setup.seed)
+    state.keyed = setup.keyed
     if let f = setup.flat {
         let allowed = f.sets(zip, structures)
         var kept = List<usize>()
@@ -964,6 +970,7 @@ impl Terrain {
         let (members, legacy) = try noise_settings(zip, setup)
         let source = try source_of(zip, setup)
         var functions = Functions.new(legacy, setup.seed)
+        functions.keyed = setup.keyed
         let rule_value = get(members, "material_rule") else fail "the noise settings {setup.settings} have no `material_rule`"
         var rules = try read_rules(mut functions, zip, setup.biomes, facts.codec, rule_value)
         let possible = source.possible()
@@ -1227,6 +1234,7 @@ impl Worker {
         let source = try source_of(shared_zip.value, setup)
         let possible = source.possible()
         var functions = Functions.new(legacy, setup.seed)
+        functions.keyed = setup.keyed
         let rule_value = get(members, "material_rule") else fail "the noise settings {setup.settings} have no `material_rule`"
         var rules = try read_rules(mut functions, shared_zip.value, setup.biomes, facts.codec, rule_value)
         let carvers = try Carvers.of_biomes(shared_zip.value, setup.biomes, possible, facts.codec, setup.uncarvable)
@@ -1309,7 +1317,7 @@ impl Worker {
         let g = Gen.new(env, catalog, decoration, terrain.mat.value.temps.copy())
         var templates = Templates.in_folder(setup.generated.copy())
         templates.data = setup.templates.copy()
-        let w = StructureWorld { functions: shared_functions, shape: shape, facts: world_facts, biomes: SourceBiomes.new(source, climate, setup.seed), templates: templates, temps: terrain.mat.value.temps.copy(), level_min: setup.min_y, level_height: setup.height, seed: setup.seed, flat: flat_layers.copy(), debug: setup.debug }
+        let w = StructureWorld { functions: shared_functions, shape: shape, facts: world_facts, biomes: SourceBiomes.new(source, climate, setup.seed), templates: templates, temps: terrain.mat.value.temps.copy(), level_min: setup.min_y, level_height: setup.height, seed: setup.seed, keyed: setup.keyed, flat: flat_layers.copy(), debug: setup.debug }
         let mob_generation = match get(members, "disable_mob_generation") {
             some(Json.Bool(b)) => not b,
             _ => fail "the noise settings {setup.settings} have no `disable_mob_generation`",
@@ -2032,7 +2040,11 @@ impl Worker {
             err(t) => problems.push(Entry.warn("Couldn't load the structures of chunk [{x}, {z}]: {t.exception}: {t.message}")),
         }
         let zoom = Zoom { chunk_x: x, chunk_z: z, min_y: self.w.level_min, height: self.w.level_height, seed: self.w.biomes.seed, chunks: biomes }
-        let region_random = if let rp = self.region_positional {
+        // The region's random, `worldgen_region_random`'s at the chunk, or with
+        // `anti-seed-cracker` the chunk's own from the key (D2491).
+        let region_random = if let k = self.w.keyed {
+            AnyRandom.of(self.legacy, k.region(x, z))
+        } else if let rp = self.region_positional {
             rp.at(x * 16, 0, z * 16)
         } else {
             var region_hash = self.w.functions.value.positional().from_hash_of(String("minecraft:worldgen_region_random"))
@@ -2042,6 +2054,7 @@ impl Worker {
             rr
         }
         var r = Region.around(x, z, chunks, zoom, self.seed, self.w.sea_level(), region_random)
+        r.keyed = self.w.keyed
         r.below_zero_only = below_zero
         var mobs = self.mobs.copy()
         if let t = time {
@@ -2478,7 +2491,8 @@ impl Worker {
     // `OceanMonumentStructure.regeneratePiecesAfterLoad` of a monument's start (CAL-1198): its
     // pieces put back to one building, at its first piece's west and north, 39 up, 58 by 23 by
     // 58, facing its first piece's way, or, where that's none, the way a random from the world's
-    // seed and the start's chunk draws, `setLargeFeatureSeed`; any pieces after the first gone.
+    // seed and the start's chunk draws, `setLargeFeatureSeed`, or with `anti-seed-cracker` the
+    // start's keyed seed (D2491); any pieces after the first gone.
     // A start the generator made comes out the same, as `generatePieces` made it so.
     fn monument_again(self, start: mut Start) {
         if start.pieces.is_empty() {
@@ -2488,7 +2502,7 @@ impl Worker {
         let StructureConfig.Monument(_) = self.placer.structures.value.structures[st].config else return
         let first = start.pieces[0].copy()
         var random = WorldgenRandom.new(LegacyRandom.new(0))
-        random.set_large_feature_seed(self.w.seed, start.chunk_x, start.chunk_z)
+        self.w.seed_start(mut random, start.chunk_x, start.chunk_z, 0)
         let drawn = random_horizontal(mut random)
         let d = if first.orientation == -1 { drawn } else { first.orientation }
         start.pieces = [Piece { kind: String("minecraft:omb"), bb: make_box(first.bb.min_x, 39, first.bb.min_z, d, 58, 23, 58), orientation: d, gen_depth: 0, data: PieceData.Plain }]
