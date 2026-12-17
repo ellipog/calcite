@@ -89,6 +89,7 @@ import plugin.virtual_dialog.{Dialog, action_path, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
 import protocol.common.{ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
+import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
@@ -11711,26 +11712,36 @@ impl Network {
     /// Once a stopping server has written all it was handed, its rescue journal removed: the world
     /// is whole (CAL-1040). Called as the loop runs.
     pub fn settle_journal(mut self) {
+        if let warning = self.settle_journal_warning() { self.logs.push(warning) }
+    }
+
+    fn settle_journal_warning(mut self) -> Entry? {
         if self.journal_clean_due and self.saves_away() == 1 {
             self.journal_clean_due = false
-            self.journal_clean()
+            return self.journal_clean()
         }
+        return none
+    }
+
+    pub fn settle_journal_to(mut self, out: mut Log) {
+        // A replay has no journal or live store flush to report.
+        if let warning = self.settle_journal_warning() { out.entry("Server thread", warning) }
     }
 
     // A clean stop's saves handed over: the journal's removed once they're written (CAL-1039).
     // Where a store's last flush failed, what it was handed is lost, and the journal's kept with
     // a warning naming it, for the next start to recover (CAL-1882).
-    fn journal_clean(mut self) {
+    fn journal_clean(mut self) -> Entry? {
         self.journal_prune_logs = none
         if not self.journal_unflushed.is_empty() {
             let en = restart_stores(Locale.En, self.journal_unflushed.copy())
             let words = journal_kept_unflushed(self.locale, restart_stores(self.locale, self.journal_unflushed.copy()))
-            self.logs.push(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
-            return
+            return some(Entry.warn("The rescue journal is kept, as these stores couldn't make the world's last saves durable; the next start recovers them from it: {en}").calcite(Look.Words(words)))
         }
-        var saving = self.saving.take() else return
+        var saving = self.saving.take() else return none
         saving.clean()
         self.saving = some(saving)
+        return none
     }
 
     // That the store of `kind`, `region`, `poi` or `entities`, in dimension `d` failed its last
@@ -57135,9 +57146,9 @@ impl Network {
     // next to none; else each entity in the box twice its radius and a block more about its
     // middle, `getEntities`, but what it came from, the players, no spectators, among the rest by
     // the sections they're in (CAL-291), each that doesn't ignore it, `ignoreExplosion`, and is
-    // within twice its radius, how much of each it sees worked out first, `getSeenPercent`, as
-    // nothing's blocks change till all are hurt; then each hurt in that order, `blast_entity`,
-    // `blast_player`. The ender dragons' parts it finds after them, but those of what it
+    // within twice its radius. Each victim's exposure, `getSeenPercent`, is read immediately
+    // before it is hurt, so damage callbacks can change the blocks the next victim sees.
+    // The ender dragons' parts it finds after them, but those of what it
     // came from, `parts_reached`, each hurt after the players, its dragon through it (D667). What
     // it came from doesn't hurt one on its team where that allows no friendly fire, only pushes it,
     // `doTeamsAllowDamage` (CAL-1370). The players it pushed but a spectator or one in
@@ -57149,150 +57160,31 @@ impl Network {
         let reach = f64(e.reach())
         let area = Aabb { min_x: f64(mth_floor(e.x - reach - 1.0)), min_y: f64(mth_floor(e.y - reach - 1.0)), min_z: f64(mth_floor(e.z - reach - 1.0)), max_x: f64(mth_floor(e.x + reach + 1.0)), max_y: f64(mth_floor(e.y + reach + 1.0)), max_z: f64(mth_floor(e.z + reach + 1.0)) }
         let resistance = attribute_id(String("explosion_knockback_resistance")) ?? 0u32
-        var blasted = List<Blasted>()
         if self.movement == none {
             self.movement = some(MovementStates.new(f))
         }
-        var m = self.movement.take() else return
         var all = self.take_entities(d)
         var remote = Map<i32, ((i64, i64), Reached)>()
         let cands = all.list.blast_candidates(area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
-        // Each one's clips that are wholly in the explosion's L1 cube are left for the level to make
-        // with the rest at once, `seen_take`; any other read of the level makes those left first.
-        var deferred = List<usize>()
-        for r in cands {
-            var tried: (Blasted?, usize)? = none
-            if not r.is_player {
-                let before = self.levels[d].reads_waiting()
-                let (got, later) = blasted_defer_at_level(f, m, mut self.levels[d], e, r, r.flying)
-                if self.levels[d].first_unloaded_read(before) == none {
-                    if let b = got {
-                        if later {
-                            deferred.push(blasted.len())
-                        }
-                        blasted.push(b)
-                    }
-                    continue
-                }
-                var have = got
-                if later {
-                    let vals = self.levels[d].seen_take(f, m)
-                    let start = vals.len() - deferred.len() - 1
-                    for i in 0usize..deferred.len() {
-                        blasted[deferred[i]].exposure = vals[start + i]
-                    }
-                    deferred.clear()
-                    if let b = mut have {
-                        b.exposure = vals[vals.len() - 1]
-                    }
-                }
-                tried = some((have, before))
-            }
-            if not deferred.is_empty() {
-                let vals = self.levels[d].seen_take(f, m)
-                for i in 0usize..deferred.len() {
-                    blasted[deferred[i]].exposure = vals[i]
-                }
-                deferred.clear()
-            }
-            // `getSeenPercent`'s clips read a chunk that isn't full there and then, `getChunk`
-            // waiting for it, `managedBlock`: where one's read, the entities and states are put
-            // back for a main-thread pass, `read_now`, and the clips go again once it's full
-            // (CAL-904). Where it can't be, it's read as nothing, as before.
-            loop {
-                var before: usize = 0
-                var got: Blasted? = none
-                if let (have, at) = tried.take() {
-                    got = have
-                    before = at
-                } else {
-                    before = self.levels[d].reads_waiting()
-                    if r.is_player {
-                        let slot = self.player_slot(d, r.id) else break
-                        got = self.blasted_player(f, m, d, e, slot, area, resistance)
-                    } else {
-                        got = blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
-                    }
-                }
-                let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
-                    if let b = got {
-                        blasted.push(b)
-                    }
-                    break
-                }
-                self.put_entities(d, all)
-                self.movement = some(m)
-                let loaded = self.seen_read_now(d, at, waiting)
-                all = self.take_entities(d)
-                m = self.movement.take() ?? panic("the movement states are taken already")
-                if not loaded {
-                    if let b = got {
-                        blasted.push(b)
-                    }
-                    break
-                }
-            }
-        }
-        if not deferred.is_empty() {
-            let vals = self.levels[d].seen_take(f, m)
-            for i in 0usize..deferred.len() {
-                blasted[deferred[i]].exposure = vals[i]
-            }
-        }
         let parts = all.list.parts_reached(area, e.source ?? -1)
-        var parts_blasted = List<(Blasted, (i32, (i64, i64))?)>()
-        var kept_all: LevelEntities? = none
-        if parts.is_empty() {
-            kept_all = some(all)
-        } else {
-            self.put_entities(d, all)
-            for r in parts {
-                loop {
-                    let before = self.levels[d].reads_waiting()
-                    let got = blasted_at_level(f, m, mut self.levels[d], e, r, false)
-                    let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
-                        if let b = got {
-                            parts_blasted.push((b, r.remote_dragon))
-                        }
-                        break
-                    }
-                    self.movement = some(m)
-                    let loaded = self.seen_read_now(d, at, waiting)
-                    m = self.movement.take() ?? panic("the movement states are taken already")
-                    if not loaded {
-                        if let b = got {
-                            parts_blasted.push((b, r.remote_dragon))
-                        }
-                        break
-                    }
-                }
-            }
-        }
-        self.movement = some(m)
-        if blasted.is_empty() and parts_blasted.is_empty() {
-            if let es = kept_all.take() {
-                self.put_entities(d, es)
-            }
-            return
-        }
-        // What it came from hurts only what its team allows, `doTeamsAllowDamage` (CAL-1370): none on
-        // its team where that doesn't allow friendly fire, as a team is allied only to itself.
-        let teamed = kept_all.take() ?? self.take_entities(d)
-        if not remote.is_empty() or parts_blasted.any(|hit| hit.1 != none) {
-            self.observe_mob_gear(d, d, teamed.list, source.cause)
+        if not remote.is_empty() or parts.any(|r| r.remote_dragon != none) {
+            self.observe_mob_gear(d, d, all.list, source.cause)
         }
         let from_team = match e.source {
-            some(s) => self.entity_team_serial(teamed.list, s),
+            some(s) => self.entity_team_serial(all.list, s),
             none => none,
         }
-        if from_team != none and not teamed.list.friendly_fire(from_team) {
-            for i in 0..blasted.len() {
-                blasted[i].spared = self.entity_team_serial(teamed.list, blasted[i].id) == from_team
-            }
-        }
-        var taken: LevelEntities? = some(teamed)
         let kb_mult = knockback_multiplier(e, false)
-        for b in blasted {
+        var taken: LevelEntities? = some(all)
+        for r in cands {
+            var b = self.blast_exposure(d, f, e, r, area, resistance, mut taken) else continue
+            if from_team != none {
+                if taken != none {
+                    b.spared = not taken!.list.friendly_fire(from_team) and self.entity_team_serial(taken!.list, b.id) == from_team
+                } else if let es = self.entities[d] {
+                    b.spared = not es.list.friendly_fire(from_team) and self.entity_team_serial(es.list, b.id) == from_team
+                }
+            }
             if let slot = b.slot {
                 if let es = taken.take() {
                     self.put_entities(d, es)
@@ -57334,18 +57226,46 @@ impl Network {
                 }
             }
         }
-        if not parts_blasted.is_empty() {
-            var later = taken.take() ?? self.take_entities(d)
-            for (b, dragon) in parts_blasted {
-                if let (id, uuid) = dragon {
-                    later.list.mail(EntityMail.Area(id, uuid, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
-                } else {
-                    later = self.blast_entity(later, d, e, source, b)
-                }
+        for r in parts {
+            let b = self.blast_exposure(d, f, e, r, area, resistance, mut taken) else continue
+            var es = taken.take() ?? self.take_entities(d)
+            if let (id, uuid) = r.remote_dragon {
+                es.list.mail(EntityMail.Area(id, uuid, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
+            } else {
+                es = self.blast_entity(es, d, e, source, b)
             }
-            self.put_entities(d, later)
-        } else if let es = taken.take() {
+            taken = some(es)
+        }
+        if let es = taken.take() {
             self.put_entities(d, es)
+        }
+    }
+
+    // `getSeenPercent` finishes before hurting this victim. If its clips ask for a chunk that
+    // isn't full, put back the entity and movement state for the main-thread pass, then retry
+    // just this victim (CAL-904).
+    fn blast_exposure(mut self, d: usize, f: Facts, e: Explosion, r: Reached, area: Aabb, resistance: u32, taken: mut LevelEntities?) -> Blasted? {
+        loop {
+            let before = self.levels[d].reads_waiting()
+            let m = self.movement.take() ?? panic("the movement states are taken already")
+            let got = if r.is_player {
+                if let slot = self.player_slot(d, r.id) { self.blasted_player(f, m, d, e, slot, area, resistance) } else { none }
+            } else {
+                blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
+            }
+            self.movement = some(m)
+            let (at, waiting) = self.levels[d].first_unloaded_read(before) else return got
+            let had_entities = taken != none
+            if let es = taken.take() {
+                self.put_entities(d, es)
+            }
+            let loaded = self.seen_read_now(d, at, waiting)
+            if had_entities {
+                taken = some(self.take_entities(d))
+            }
+            if not loaded {
+                return got
+            }
         }
     }
 
@@ -132056,6 +131976,7 @@ impl Network {
             con.carried.captured.push(packet)
             return
         }
+        var reset_holder: String? = none
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
             if not virtual_view {
@@ -132063,9 +131984,12 @@ impl Network {
                 if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
             }
             if not hud and not con.virtual_hud.is_empty() {
-                if pid == ClientboundSetDisplayObjective.id(State.Play) and hud_sidebar(con.virtual_hud) != none {
-                    if second_varint(packet) != 0 and second_varint(packet) != 2 { return }
+                if pid == ClientboundSetDisplayObjective.id(State.Play) {
+                    let slot = second_varint(packet)
+                    let overlay = if slot >= 3 { 1 } else { slot }
+                    if hud_objective(con.virtual_hud, usize.wrap(overlay)) != none { return }
                 }
+                if pid == ClientboundTabList.id(State.Play) and hud_tab_text(con.virtual_hud) != none { return }
                 if pid == ClientboundSetPlayerTeam.id(State.Play) {
                     var r = Reader.new(packet.copy())
                     _ = r.varint()!
@@ -132215,6 +132139,13 @@ impl Network {
         } else {
             hooked
         }
+        if not con.virtual_hud.is_empty() and sent_now == (State.Play, ClientboundResetScore.id(State.Play)) {
+            var r = Reader.new(outgoing.copy())
+            _ = r.varint()!
+            if let ok(reset) = ClientboundResetScore.read(mut r) {
+                if reset.objective == none { reset_holder = some(reset.owner) }
+            }
+        }
         if not unreplayed {
             self.link.sent(con.conn, outgoing)
         }
@@ -132227,6 +132158,15 @@ impl Network {
         // What an interception sent, after the packet (CAL-2072).
         if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
             self.flush_hooks(mut con)
+        }
+        if let who = reset_holder {
+            for (id, view) in con.virtual_hud.copy() {
+                if let HudView.Scores(s) = view {
+                    if let score = s.scores.get(who.copy()) {
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: hud_key(id), value: ScoreValue { value: score } }, State.Play)
+                    }
+                }
+            }
         }
     }
 
@@ -132429,10 +132369,12 @@ impl Network {
     }
 
     fn change_hud(mut self, con: mut Connection, id: u64, view: HudView?) {
-        let before = hud_sidebar(con.virtual_hud)
+        let sidebar = hud_objective(con.virtual_hud, 1)
+        let list = hud_objective(con.virtual_hud, 0)
+        let below = hud_objective(con.virtual_hud, 2)
+        let tab = hud_tab_text(con.virtual_hud)
         let old = con.virtual_hud.remove(id)
         if let v = view { con.virtual_hud.insert(id, v.copy()) }
-        let after = hud_sidebar(con.virtual_hud)
         var old_members = List<String>()
         if let previous = old {
             match previous {
@@ -132466,6 +132408,21 @@ impl Network {
                         self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
                     }
                 },
+                HudView.Scores(s) => {
+                    let name = hud_key(id)
+                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt() }
+                    self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play)
+                    if let HudView.Scores(prior) = old {
+                        for (who, _) in prior.scores {
+                            if not s.scores.contains(who.copy()) {
+                                self.send(mut con, ClientboundResetScore { owner: who.copy(), objective: some(name.copy()) }, State.Play)
+                            }
+                        }
+                    }
+                    for (who, score) in s.scores {
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: name.copy(), value: ScoreValue { value: score } }, State.Play)
+                    }
+                },
                 HudView.Team(t) => {
                     let name = hud_key(id)
                     let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: 0, collision: 0, color: t.color, options: 0 }
@@ -132492,6 +132449,7 @@ impl Network {
                     let actions = (if old == none { ADD_PLAYER | UPDATE_LISTED } else { 0u8 }) | UPDATE_LATENCY | UPDATE_DISPLAY_NAME | UPDATE_LIST_ORDER
                     self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: actions, entries: [entry] } }, State.Play)
                 },
+                HudView.TabText(_) => {},
             }
         } else if let previous = old {
             self.remove_hud_packet(mut con, id, previous)
@@ -132505,16 +132463,44 @@ impl Network {
                 self.send(mut con, ClientboundSetPlayerTeam { name: team, body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
             }
         }
-        if before != after { self.show_hud_sidebar(mut con, before, after) }
+        let after = hud_objective(con.virtual_hud, 1)
+        if sidebar != after { self.show_hud_sidebar(mut con, sidebar, after) }
+        for (slot, before) in [(0usize, list), (2usize, below)] {
+            let next = hud_objective(con.virtual_hud, slot)
+            if next != before {
+                let name = if let winner = next {
+                    hud_key(winner)
+                } else if slot < self.world.scoreboard.display.len() {
+                    self.world.scoreboard.display[slot].copy() ?? String()
+                } else { String() }
+                self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: name }, State.Play, hud: true)
+            }
+        }
+        let tab_after = hud_tab_text(con.virtual_hud)
+        if tab != tab_after or tab_after == some(id) {
+            let shown = if let winner = tab_after {
+                let HudView.TabText(t) = con.virtual_hud.find(winner) else return
+                ClientboundTabList { header: t.header.copy(), footer: t.footer.copy() }
+            } else {
+                ClientboundTabList { header: Component.literal(""), footer: Component.literal("") }
+            }
+            self.send(mut con, shown, State.Play, hud: true)
+        }
     }
 
     fn remove_hud_packet(mut self, con: mut Connection, id: u64, view: HudView) {
         match view {
             HudView.Boss(_) => self.send(mut con, ClientboundBossEvent { bar: hud_uuid(id, false), operation: BossOperation.Remove }, State.Play),
-            HudView.Sidebar(_) => self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play),
+            HudView.Sidebar(_) => self.remove_hud_objective(mut con, id),
+            HudView.Scores(_) => self.remove_hud_objective(mut con, id),
             HudView.Team(_) => self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(id), body: TeamBody { method: 1 } }, State.Play, hud: true),
             HudView.Tab(_) => self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [hud_uuid(id, true)] }, State.Play),
+            HudView.TabText(_) => {},
         }
+    }
+
+    fn remove_hud_objective(mut self, con: mut Connection, id: u64) {
+        self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play)
     }
 
     fn show_hud_sidebar(mut self, con: mut Connection, before: u64?, after: u64?) {
@@ -136967,27 +136953,6 @@ fn blasted_at<B: CollisionBlocks>(f: Facts, m: MovementStates, ground: B, e: Exp
     return some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
 }
 
-// `blasted_at_level`, its exposure left to `seen_take` where the second is true.
-fn blasted_defer_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> (Blasted?, bool) {
-    let (dx, dy, dz) = (r.x - e.x, r.y - e.y, r.z - e.z)
-    let dist_sqr = dx * dx + dy * dy + dz * dz
-    let dist = reach_part(e, dist_sqr)
-    if dist > 1.0 {
-        return (none, false)
-    }
-    let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
-    let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
-    var exposure = 0.0f32
-    var later = false
-    if sees {
-        match ground.seen_percent_defer(f, m, r.mover, (e.x, e.y, e.z), r.bounds) {
-            some(v) => exposure = v,
-            none => later = true,
-        }
-    }
-    return (some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying }), later)
-}
-
 fn blasted_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> Blasted? {
     let (dx, dy, dz) = (r.x - e.x, r.y - e.y, r.z - e.z)
     let dist_sqr = dx * dx + dy * dy + dz * dz
@@ -140461,7 +140426,7 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
-    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play)) { return true }
+    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
@@ -140564,10 +140529,22 @@ fn hud_uuid(id: u64, tab: bool) -> Uuid {
     return Uuid.new(if tab { 0x43616c6369748001 } else { 0x43616c6369748000 }, i64.wrap(id | (1u64 << 63)))
 }
 
-fn hud_sidebar(objects: SortedMap<u64, HudView>) -> u64? {
+fn hud_objective(objects: SortedMap<u64, HudView>, slot: usize) -> u64? {
     var found: u64? = none
     for (id, view) in objects {
-        if let HudView.Sidebar(_) = view { found = some(id) }
+        match view {
+            HudView.Sidebar(_) => if slot == 1 { found = some(id) },
+            HudView.Scores(s) => if slot == s.slot { found = some(id) },
+            _ => {},
+        }
+    }
+    return found
+}
+
+fn hud_tab_text(objects: SortedMap<u64, HudView>) -> u64? {
+    var found: u64? = none
+    for (id, view) in objects {
+        if let HudView.TabText(_) = view { found = some(id) }
     }
     return found
 }

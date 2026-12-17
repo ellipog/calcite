@@ -192,8 +192,8 @@ Los tipos de objetos que solo existen en paquetes.
 | `fake_entity` | 1 | Una entidad que solo existe en paquetes, incluidas las entidades de exhibición. |
 | `hologram` | 2 | Líneas de texto que flotan en una posición. |
 | `boss_bar` | 3 | Una barra de jefe. |
-| `scoreboard` | 4 | Un objetivo de la barra lateral o un equipo mostrado sin modificar el marcador del mundo. |
-| `tab_list` | 5 | Una entrada sintética en la lista de la tecla Tab del jugador. |
+| `scoreboard` | 4 | Un objetivo de barra lateral, de lista o bajo el nombre, o un equipo, sin modificar el marcador del mundo. |
+| `tab_list` | 5 | Una entrada sintética o la cabecera y el pie de la lista de jugadores. |
 | `dialog` | 6 | Una pantalla de diálogo. |
 | `camera` | 7 | Una posición de cámara desde la que ve el jugador. |
 | `world_border` | 8 | Un borde del mundo que solo ve ese jugador. |
