@@ -132,7 +132,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `dynamic_worlds` | 2 | 1.0 | Crea y descarga mundos en tiempo de ejecución, con generadores y almacenamiento de chunks personalizados. |
 | `custom_registries` | 3 | 1.0 | Registra bloques, estados de bloque, objetos, componentes de datos, entidades, entidades de bloque, fluidos, menús, recetas, partículas y sonidos personalizados antes de cargar el mundo. |
 | `providers` | 4 | 1.0 | Reclama sistemas de juego reemplazables: IA de criaturas, rutas, generación, combate, física, reglas de bloques, botín, recetas, intercambios, almacenamiento de chunks, autenticación, permisos y vistas por jugador. |
-| `virtual` | 5 | 1.0 | Objetos visibles solo mediante paquetes para los jugadores elegidos: bloques y entidades ficticios, hologramas, barras de jefe, marcadores laterales, equipos, entradas de la lista de la tecla Tab, cámaras y bordes del mundo individuales. Los demás tipos y `inventory_open_virtual` devuelven `unsupported`. |
+| `virtual` | 5 | 1.0 | Objetos visibles solo mediante paquetes para los jugadores elegidos: bloques y entidades ficticios, hologramas, barras de jefe, marcadores laterales, equipos, entradas de la lista de la tecla Tab, cámaras y bordes del mundo individuales. Los demás tipos devuelven `unsupported`. |
 | `async_io` | 6 | 1.0 | HTTP fuera del tick, archivos en la carpeta del plugin, una base de datos SQLite por plugin y sockets. Sus resultados llegan al tick como entradas registradas (D21). |
 | `raw_packets` | 7 | 1.0 | Acceso a paquetes sin procesar y al saludo, ligado a la versión del protocolo. El plugin que lo usa declara su intervalo de `protocol` en `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Tareas de configuración, canales de cargas personalizadas y reasignación de registros por conexión para portar al servidor mods del cliente. |
@@ -163,7 +163,7 @@ El plugin solicita capacidades en `plugin.toml`. Las que se conceden al solicita
 | `sockets` | 14 | no | Abre conexiones TCP, UDP y WebSocket. |
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación. |
-| `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods y registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor. |
+| `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
 | `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Requiere un permiso explícito, incluso para plugins de confianza. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 

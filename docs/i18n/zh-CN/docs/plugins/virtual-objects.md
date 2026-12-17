@@ -27,7 +27,7 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 所有插件的对象共用一个 128 MiB 的总量，因此一个插件的对象可能让其他插件没有空间。对象按热重启携带它的内容计算：每个假方块 16 字节，假实体或全息图的字段（与其 256 KiB 上限计的字节相同），每个能看到它的玩家 16 字节，再加 32 字节以及它的世界名和插件 ID。创建、显示，或让对象占用更多的更新，若超过总量都以 `denied` 失败，服务器会记录一条点名该插件的警告，每个插件每分钟最多一条。销毁、隐藏，或让对象占用更少的更新，会归还空间。
 
-宿主尚未实现：`inventory_open_virtual`。它返回 `unsupported`。
+支持箱子菜单（`minecraft:generic_9x1` 至 `minecraft:generic_9x6`）、`minecraft:anvil` 和 `minecraft:hopper`。使用返回的句柄在打开菜单的调用中填充槽位。`inventory_click` 提供只读快照。点击不会移动菜单或玩家的物品；关闭时会还原光标。
 
 调用返回时其更改生效，并在本 tick 结束时发送给玩家。同一次调用中后续的调用已经能看到这些更改，因此可以在一条命令中创建、显示并销毁一个对象。如果这次调用出错，它的所有更改都不会保留。
 
@@ -64,6 +64,12 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 - `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0～6、0～4、0～7。
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0～15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
 - `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
+
+`mode: sidebar` 也可用最多 15 个 `entries` 代替 `lines`。每个复合标签包含文本 `label`、NBT 整数 `score`（可以为负数）和可选的 `number_format`：`{mode:"blank"}` 隐藏数字，`{mode:"styled",style:{bold:1b}}` 为数字设置样式，`{mode:"fixed",text:"积分"}` 则用文本替代数字。省略格式时直接显示整数。更新时设置 `entries` 会替换 `lines`，反之亦然。
+
+`mode: team` 也接受 `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`），以及 NBT 字节布尔值 `friendly_fire` 和 `see_friendly_invisibles`（`0b` 或 `1b`）。两项规则默认为 `always`，两个标志默认为 `0b`。这些设置只发送给观看者，不改变服务器上的碰撞或战斗规则。
+
+`mode: hidden_players` 的 `players` 是一个列表，最多包含 64 个不重复的玩家 UUID 字符串。只要还有一个显示中的对象隐藏某个 UUID，该玩家就不会出现在此观看者的列表中，即使重新加入也一样。这不会移除玩家资料，也不会影响实体或皮肤。隐藏或销毁最后一个相关对象，或重载其插件后，条目会恢复。热重启会保留已加载插件的隐藏设置，并恢复仅由未加载插件隐藏的条目。
 
 ## 假方块 {#fake-blocks}
 
