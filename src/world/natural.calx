@@ -32,7 +32,7 @@
 /// the biome's `minecraft:gameplay/natural_mob_spawns` over the dimension type's.
 module world.natural
 
-import plugin.spawning.{SpawnChoice}
+import plugin.spawning.{SpawnCaps, SpawnChoice}
 
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
@@ -651,6 +651,7 @@ struct SplitSpawnCharges {
 pub struct SpawnState {
     pub chunks: i32
     pub counts: List<i32>
+    caps: List<SpawnCaps> = []
     cat_count: usize
     // Non-spectator players as `(index_in_level_players, x, z)`.
     active_players: List<(usize, f64, f64)>
@@ -989,7 +990,7 @@ impl SpawnState {
     fn add_mob<L: SpawnLevel>(mut self, level: mut L, category: i32, x: f64, z: f64) {
         let c = usize.wrap(category)
         self.counts[c] += 1
-        let cap = max_per_chunk(category)
+        let cap = self.local_limit(category)
         let (start, end) = self.players_near_span(mut level, i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
         let stride = self.cat_count
         var idx = start
@@ -1015,7 +1016,48 @@ impl SpawnState {
     /// Whether `category` may spawn at all this tick, `canSpawnForCategoryGlobal`: fewer of it
     /// than its most a chunk over the chunks counted.
     pub fn can_spawn_global(self, category: i32) -> bool {
-        return self.counts[usize.wrap(category)] < max_per_chunk(category) * self.chunks / 289
+        return self.counts[usize.wrap(category)] < self.global_limit(category)
+    }
+
+    pub fn global_limit(self, category: i32) -> i32 {
+        return self.cap_for(category).global_limit ?? (max_per_chunk(category) * self.chunks / 289)
+    }
+
+    fn local_limit(self, category: i32) -> i32 {
+        return self.cap_for(category).local_limit ?? max_per_chunk(category)
+    }
+
+    fn cap_for(self, category: i32) -> SpawnCaps {
+        let i = usize.wrap(category)
+        return if i < self.caps.len() { self.caps[i] } else { SpawnCaps {} }
+    }
+
+    pub fn has_region_limit(self, category: i32) -> bool {
+        return self.cap_for(category).region_limit != none
+    }
+
+    pub fn apply_caps(mut self, caps: own List<SpawnCaps>) {
+        for (c, cap) in caps.enumerate() {
+            let limit = cap.local_limit else continue
+            let bit = 1u32 << u32.wrap(c)
+            var under = 0usize
+            for (p, _, _) in self.active_players {
+                if self.local[p * self.cat_count + c] < limit {
+                    self.player_under_mask[p] |= bit
+                    under += 1
+                } else {
+                    self.player_under_mask[p] = self.player_under_mask[p] & ~bit
+                }
+            }
+            self.under_cap[c] = under
+            if under > 0 {
+                self.under_cap_mask |= bit
+            } else {
+                self.under_cap_mask = self.under_cap_mask & ~bit
+            }
+            self.cap_gen += 1
+        }
+        self.caps = caps
     }
 
     pub fn can_spawn_any_local(self, category: i32) -> bool {
@@ -1220,7 +1262,8 @@ impl SpawnState {
     /// Whether `category` may spawn in the chunk, `canSpawnForCategoryLocal`: a player near it
     /// has none counted, or fewer of it than its most a chunk.
     pub fn can_spawn_local<L: SpawnLevel>(mut self, level: mut L, category: i32, chunk_x: i32, chunk_z: i32) -> bool {
-        let cap = max_per_chunk(category)
+        let cap = self.local_limit(category)
+        if cap == 0 { return false }
         if cap > 0 and not self.can_spawn_any_local(category) {
             return false
         }
@@ -2832,7 +2875,10 @@ pub fn spawn_for_chunk_with<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
     var player_hint = 0usize
     for c in spawning {
         if state.can_spawn_local(mut level, c, chunk_x, chunk_z) {
-            if ROUTED == 2 and try spawn_category_with(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut r, mut chooser, regional_counts) { continue }
+            if ROUTED == 2 {
+                try spawn_category_routed(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r, mut chooser, regional_counts)
+                continue
+            }
             try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
         }
     }
@@ -2891,17 +2937,37 @@ pub fn spawn_for_chunk_span_with<L: SpawnLevel + CollisionBlocks, M: MobMaker + 
             }
         }
         if c >= 0 and c < 32 and (mask & (1u32 << u32.wrap(c))) != 0u32 {
-            if ROUTED == 2 and try spawn_category_with(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut r, mut chooser, regional_counts) { continue }
+            if ROUTED == 2 {
+                try spawn_category_routed(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r, mut chooser, regional_counts)
+                continue
+            }
             try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
         }
     }
 }
 
-fn spawn_category_with<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource, R: SpawnChooser>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, cx: i32, cz: i32, category: i32, r: mut T, chooser: mut R, regional_counts: List<i32>?) -> bool ! Thrown {
+fn spawn_category_routed<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource, R: SpawnChooser>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, cx: i32, cz: i32, category: i32, player_hint: mut usize, r: mut T, chooser: mut R, regional_counts: List<i32>?) ! Thrown {
     let at = usize.wrap(category)
     let count = if let counts = regional_counts { counts[at] } else { state.counts[at] }
-    let limit = max_per_chunk(category) * state.chunks / 289
-    let choices = chooser.natural(cx, cz, category, count, limit, regional_counts != none) else return false
+    let default = max_per_chunk(category) * state.chunks / 289
+    let caps = state.cap_for(category)
+    let limit = if regional_counts != none { caps.region_limit ?? default } else { caps.global_limit ?? default }
+    var remaining = i32.MAX
+    if let global = caps.global_limit { remaining = remaining.min(global - state.counts[at]) }
+    if regional_counts != none {
+        if let region = caps.region_limit { remaining = remaining.min(region - count) }
+    }
+    if remaining <= 0 { return }
+    if try spawn_category_choices(n, mobs, place, mut level, mut maker, mut state, cx, cz, category, mut r, mut chooser, count, limit, regional_counts != none, remaining) { return }
+    if remaining != i32.MAX or caps.local_limit != none {
+        try spawn_category_for_chunk_limited<L, M, T, 1>(n, mobs, place, mut level, mut maker, mut state, cx, cz, category, mut player_hint, mut r, remaining)
+    } else {
+        try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, cx, cz, category, mut player_hint, mut r)
+    }
+}
+
+fn spawn_category_choices<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource, R: SpawnChooser>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, cx: i32, cz: i32, category: i32, r: mut T, chooser: mut R, count: i32, limit: i32, regional: bool, remaining: i32) -> bool ! Thrown {
+    let choices = chooser.natural(cx, cz, category, count, limit, regional) else return false
     var kinds = List<i32>()
     for choice in choices {
         let kind = maker.choice_kind(choice) else return false
@@ -2911,7 +2977,7 @@ fn spawn_category_with<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSo
     var made = 0
     var hint = 0usize
     for (i, choice) in choices.enumerate() {
-        if count + made >= limit { break }
+        if count + made >= limit or made >= remaining { break }
         let (x, y, z) = (i32.saturate(choice.x.floor()), i32.saturate(choice.y.floor()), i32.saturate(choice.z.floor()))
         let kind = kinds[i]
         if (x >> 4) != cx or (z >> 4) != cz or y <= place.min_y or y > level.surface(WORLD_SURFACE, x, z) { continue }
@@ -2939,6 +3005,10 @@ fn spawn_category_with<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSo
 // a height from the world's bottom up to one above the column's top. One at the bottom spawns
 // nothing.
 fn spawn_category_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, player_hint: mut usize, r: mut T) ! Thrown {
+    try spawn_category_for_chunk_limited<L, M, T, 2>(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, category, mut player_hint, mut r, 0)
+}
+
+fn spawn_category_for_chunk_limited<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource, const LIMITED: usize>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, player_hint: mut usize, r: mut T, remaining: i32) ! Thrown {
     let x = chunk_x * 16 + r.next_int_below(16)
     let z = chunk_z * 16 + r.next_int_below(16)
     let surface = level.surface(WORLD_SURFACE, x, z)
@@ -2946,7 +3016,7 @@ fn spawn_category_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
     if y < place.min_y + 1 {
         return
     }
-    try spawn_category_for_position(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, category, x, y, z, mut player_hint, mut r)
+    try spawn_category_for_position<L, M, T, LIMITED>(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, category, x, y, z, mut player_hint, mut r, remaining)
 }
 
 // `spawnCategoryForPosition`: nothing in a block that conducts redstone, read of the chunk
@@ -2955,7 +3025,7 @@ fn spawn_category_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
 // first step's place picking the pack's mob and its size, which bounds the pack's steps from
 // there. At each step whose place passes, its mob is made, turned, checked and finalized with
 // the pack's group, and added; at the fourth from the place, that's all.
-fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, x: i32, y: i32, z: i32, player_hint: mut usize, r: mut T) ! Thrown {
+fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource, const LIMITED: usize>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, x: i32, y: i32, z: i32, player_hint: mut usize, r: mut T, remaining: i32) ! Thrown {
     if n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
         return
     }
@@ -3087,6 +3157,9 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             state.after_spawn(mut level, mobs, kind, spawner.type_id, mx, my, mz)
             if cluster >= most {
                 return
+            }
+            if LIMITED == 1 {
+                if cluster >= remaining or not state.can_spawn_local(mut level, category, chunk_x, chunk_z) { return }
             }
             if full {
                 break
