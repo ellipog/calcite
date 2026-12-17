@@ -62,10 +62,10 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{TicketAnchor}
-import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
+import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
@@ -155,9 +155,9 @@ import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
-import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
+import world.light.{CompactLayer, CompactLight, LightStates, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, PowerAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
@@ -183,7 +183,7 @@ import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, horizontal, opposite, step_x, step_y, step_z}
-import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, TerrainHook, setup_data}
+import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
@@ -1732,6 +1732,29 @@ fn same_ask(a: ExploreAsk, b: ExploreAsk) -> bool {
     return a.destination == b.destination and a.listed == b.listed and a.x == b.x and a.y == b.y and a.z == b.z and a.radius == b.radius and a.skip == b.skip and a.zoom == b.zoom
 }
 
+pub struct LevelRegistryFence {
+    context: ChunkContext
+    tables: Shared<RegistryGenTables>
+    generator: Worker?
+    placer: Worker?
+    chunks: ChunkWorkerBarrier?
+    light: LightRegistryFence?
+}
+
+impl LevelRegistryFence {
+    pub fn wait(mut self, timeout_ns: u64) -> bool {
+        let began = unsafe { Instant.now() }
+        if let chunks = mut self.chunks {
+            if not chunks.wait(timeout_ns) { return false }
+        }
+        if let light = mut self.light {
+            let spent = unsafe { Instant.now() }.nanos_since(began)
+            return spent < timeout_ns and light.wait(timeout_ns - spent)
+        }
+        return true
+    }
+}
+
 struct RegionReadCaches {
     owners: Shared<Owners>
     dim: usize
@@ -2723,13 +2746,15 @@ pub struct Level {
     pub plugin_physics: dyn TravelCalls? = none
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view and a dry run's have the live level's (CAL-2201).
-    pub block_rules: BlockRules = BlockRules {}
+    pub rule_claims: BlockRules = BlockRules {}
+    power_claimed: bool = false
     /// What calls the claimed ops, which the network sets on a live level with claims while a
     /// phase of the tick runs; none otherwise, and always on a worker's or a dry run's view of it
     /// (CAL-2203).
     pub rule_calls: dyn BlockRuleCalls? = none
     /// The claimed ops reached where no plugin could be asked, each answering vanilla.
     pub rule_skips: RuleSkips = RuleSkips {}
+    power_skips: Box<RuleSkips>? = none
     /// Whether a claimed op reached with no caller, or through a caller pointing at a driver a
     /// mob's turn has, panics, rather than answering vanilla and counting it. Tests set it; it's
     /// no setting of the server's.
@@ -2945,7 +2970,7 @@ impl Level {
         v.env = self.env.copy()
         // The claims, never their caller: an op of a claimed block stops the run, `dry_ruled`
         // (CAL-2203). The facts above have the claimed blocks hooked.
-        v.block_rules = self.block_rules.copy()
+        v.set_rule_claims(self.rule_claims.copy())
         v.void_air_state = self.void_air_state
         v.place = self.place.copy()
         v.game_time = self.game_time
@@ -3842,8 +3867,8 @@ impl Level {
         // The claims, never their caller, so a claimed op a view reaches is counted, and the
         // facts with the claimed blocks hooked, which change with the claims and not the
         // terrain (CAL-2203).
-        if self.block_rules.on or v.value.block_rules.on {
-            v.value.block_rules = self.block_rules.copy()
+        if self.rule_claims.on or v.value.rule_claims.on {
+            if not v.value.rule_claims.same(self.rule_claims) { v.value.set_rule_claims(self.rule_claims.copy()) }
             v.value.env = self.env.copy()
             // A view is made with no caller and nothing gives it one: a worker never calls a
             // plugin through the network's driver.
@@ -3888,12 +3913,31 @@ impl Level {
     /// Takes the claimed ops a worker's view `view` reached with no plugin to ask into the
     /// level's own counts, which stay 0 (CAL-2203).
     pub fn accept_rule_skips(mut self, view: mut Level) {
+        if let skips = mut view.power_skips {
+            self.rule_skips.no_caller += skips.value.no_caller
+            self.rule_skips.mid_call += skips.value.mid_call
+            self.rule_skips.lent += skips.value.lent
+            skips.value = RuleSkips {}
+        }
         if not view.rule_skips.is_empty() {
             self.rule_skips.no_caller += view.rule_skips.no_caller
             self.rule_skips.mid_call += view.rule_skips.mid_call
             self.rule_skips.lent += view.rule_skips.lent
             view.rule_skips = RuleSkips {}
         }
+    }
+
+    pub fn set_rule_claims(mut self, rules: own BlockRules) {
+        self.power_claimed = rules.has_power()
+        if self.power_claimed {
+            if self.power_skips == none { self.power_skips = some(Box(RuleSkips {})) }
+        }
+        self.rule_claims = rules
+    }
+
+    pub fn power_rule_skips(self) -> RuleSkips {
+        if let counted = self.power_skips { return counted.value }
+        return RuleSkips {}
     }
 
     /// Gives the level `random` as its own, as the server seeds it.
@@ -7021,11 +7065,12 @@ impl Level {
     fn random_tick_hit(mut self, ticks: RandomTicks, env: Env, state: u32, flags: u32, x: i32, y: i32, z: i32, p: i64) {
         push_context_values("random_tick", [p])
         var vanilla_block = true
-        if self.block_rules.on and flags & RANDOMLY_TICKING != 0 {
+        if self.rule_claims.on and flags & RANDOMLY_TICKING != 0 {
             let block = env.facts.block(state)
-            if self.block_rules.claims(block, RULE_RANDOM_TICK) {
+            if self.rule_claims.claims(block, RULE_RANDOM_TICK) {
                 match self.call_block_rule(RuleAsk.RandomTick(RandomTickAsk { state: state, block: block, x: x, y: y, z: z })) {
                     RuleAction.Vanilla => {},
+                    RuleAction.Power(_) => panic("a random tick rule answered power"),
                     RuleAction.Keep => vanilla_block = false,
                     RuleAction.Set(s) => {
                         vanilla_block = false
@@ -12698,8 +12743,8 @@ impl Level {
                     self.prime_read_cache(x, z)
                     let Env { facts: f, .. } = shared.value
                     if let s = self.state_or_report(f, x, y, z) {
-                        if self.block_rules.on or not f.is_plain_neighbour(f.block(s)) {
-                            if not self.block_rules.on and s < STATE_COUNT {
+                        if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
+                            if not self.rule_claims.on and s < STATE_COUNT {
                                 match on_neighbour_changed(shared.value, mut self, s, x, y, z, source, false, o) {
                                     ok => {},
                                     err(t) => self.report(t.message),
@@ -12715,9 +12760,9 @@ impl Level {
             Update.Full { state, x, y, z, source, moved, o } => {
                 if let shared = some_env {
                     let Env { facts: f, .. } = shared.value
-                    if self.block_rules.on or not f.is_plain_neighbour(f.block(state)) {
+                    if self.rule_claims.on or not f.is_plain_neighbour(f.block(state)) {
                         self.prime_read_cache(x, z)
-                        if not self.block_rules.on and state < STATE_COUNT {
+                        if not self.rule_claims.on and state < STATE_COUNT {
                             match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o) {
                                 ok => {},
                                 err(t) => self.report(t.message),
@@ -12755,12 +12800,12 @@ impl Level {
                                 self.state_or_report(f, nx, ny, nz)
                             }
                             if let s = s_opt {
-                                if self.block_rules.on or not f.is_plain_neighbour(f.block(s)) {
+                                if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
                                     self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: o }
                                     if not same_chunk {
                                         self.prime_read_cache(nx, nz)
                                     }
-                                    if not self.block_rules.on and s < STATE_COUNT {
+                                    if not self.rule_claims.on and s < STATE_COUNT {
                                         match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, false, none) {
                                             ok => {},
                                             err(t) => self.report(t.message),
@@ -12792,9 +12837,9 @@ impl Level {
                     let told = with_front_of(kept, d)
                     self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: kept }
                     if let s = state {
-                        if self.block_rules.on or not f.is_plain_neighbour(f.block(s)) {
+                        if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
                             self.prime_read_cache(nx, nz)
-                            if not self.block_rules.on and s < STATE_COUNT {
+                            if not self.rule_claims.on and s < STATE_COUNT {
                                 match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, false, told) {
                                     ok => {},
                                     err(t) => self.report(t.message),
@@ -12841,9 +12886,10 @@ impl Level {
 
     fn neighbour_update_with(mut self, e: Env, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let block = e.facts.block(state)
-        if self.block_rules.on and self.block_rules.claims(block, RULE_NEIGHBOR) {
+        if self.rule_claims.on and self.rule_claims.claims(block, RULE_NEIGHBOR) {
             match self.call_block_rule(RuleAsk.Neighbor(NeighborAsk { state: state, block: block, x: x, y: y, z: z, source: source, moved: moved, o: o })) {
                 RuleAction.Vanilla => {},
+                RuleAction.Power(_) => panic("a neighbor rule answered power"),
                 RuleAction.Keep => return,
                 RuleAction.Set(s) => {
                     _ = self.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
@@ -12885,10 +12931,10 @@ impl Level {
             return RuleAction.Vanilla
         }
         // The call's block reads go through this view of the level, not a pointer saved before it.
-        let here = unsafe { u64(addr_of(mut self).addr()) }
+        let here = unsafe { u64(addr_of(self).addr()) }
         let time = self.game_time
         var made: RuleCall? = none
-        if let calls = mut self.rule_calls { made = some(calls.call_rule(ask, here, time)) }
+        if let calls = self.rule_calls { made = some(calls.call_rule(ask, here, time)) }
         let call = made else {
             if self.strict_rules {
                 let (_, x, y, z) = ask.target()
@@ -12899,6 +12945,7 @@ impl Level {
         }
         match call {
             RuleCall.Answered(answer) => return answer,
+            RuleCall.NoCaller => panic("the block rule caller did not call"),
             RuleCall.MidCall => self.rule_skips.mid_call += 1,
             RuleCall.Lent => {
                 if self.strict_rules {
@@ -12926,7 +12973,7 @@ impl Level {
                     while i < 6 {
                         let d = update_order(i)
                         let s = self.columns.live_chunks[li].block((x + step_x(d)) & 15, y + step_y(d), (z + step_z(d)) & 15)
-                        if self.block_rules.on or not f.is_plain_neighbour(f.block(s)) {
+                        if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
                             self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none })
                             return
                         }
@@ -12955,7 +13002,7 @@ impl Level {
                     self.state_or_report(f, nx, ny, nz)
                 }
                 if let s = s_opt {
-                    if self.block_rules.on or not f.is_plain_neighbour(f.block(s)) {
+                    if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
                         self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none })
                         return
                     }
@@ -13039,7 +13086,7 @@ impl Level {
                 let bu = f.block(su)
                 let bn = f.block(sn)
                 let bs = f.block(ss)
-                if not self.block_rules.on and f.is_plain_neighbour(bw) and f.is_plain_neighbour(be) and f.is_plain_neighbour(bd) and f.is_plain_neighbour(bu) and f.is_plain_neighbour(bn) and f.is_plain_neighbour(bs) {
+                if not self.rule_claims.on and f.is_plain_neighbour(bw) and f.is_plain_neighbour(be) and f.is_plain_neighbour(bd) and f.is_plain_neighbour(bu) and f.is_plain_neighbour(bn) and f.is_plain_neighbour(bs) {
                     if f.is_plain_shape(bw) and f.is_plain_shape(be) and f.is_plain_shape(bn) and f.is_plain_shape(bs) and f.is_plain_shape(bd) and f.is_plain_shape(bu) {
                         return
                     }
@@ -15916,6 +15963,12 @@ impl Level {
         self.jobs = some(jobs)
     }
 
+    pub fn set_pregen_order(mut self, active: bool) {
+        if let jobs = mut self.jobs {
+            jobs.set_pregen_order(active)
+        }
+    }
+
     /// Has the chunk and POI IO threads write every chunk they've been handed and force their
     /// region files to the disk, and waits till they have, as `saveAllChunks(true)` ends with
     /// `synchronize(true).join()` (CAL-1130, CAL-1418).
@@ -18787,7 +18840,8 @@ impl Level {
             return 0
         }
         let li = self.columns.live_idx[k]
-        let n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes)
+        let count = if let table = self.table { table.biome_count() } else { 0u32 }
+        let n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes, registry_size: count)
         _ = self.packets.remove(k)
         if n > 0 {
             self.touched(k)
@@ -20419,6 +20473,74 @@ impl Level {
             }
         }
         self.light_to = some(to)
+    }
+
+    pub fn fence_registries(mut self, context: own ChunkContext, tables: own Shared<RegistryGenTables>) -> LevelRegistryFence ! String {
+        let generator = if let gen = self.generator { some(try gen.prepare_registry(tables.value)) } else { none }
+        let placer = if let gen = self.placer { some(try gen.prepare_registry(tables.value)) } else { none }
+        let chunks = if let jobs = mut self.jobs { some(jobs.fence_registry_workers(some(tables.copy()))) } else { none }
+        let light = self.fence_registry_light()
+        return LevelRegistryFence { context: context, tables: tables, generator: generator, placer: placer, chunks: chunks, light: light }
+    }
+
+    /// After all levels are ready, each worker has promised to wait for its install message.
+    /// The caller must not dispatch ordinary level work between readiness and installation.
+    pub fn install_registries(mut self, fence: own LevelRegistryFence) {
+        let LevelRegistryFence { context: context, tables: tables, generator: generator, placer: placer, chunks: chunks, light: light } = fence
+        if let barrier = chunks {
+            let jobs = mut self.jobs else panic("fenced chunk workers disappeared")
+            assert(jobs.refresh_registry_workers(context.copy(), barrier, some(tables.copy())))
+        }
+        let states = context.light.copy() ?? LightStates.with_table(some(context.table.copy()))
+        assert(self.refresh_registry_light(context.table, states, light))
+        if let worker = generator {
+            let gen = mut self.generator else panic("prepared generator disappeared")
+            gen.install_registry(worker)
+        }
+        if let worker = placer {
+            let gen = mut self.placer else panic("prepared placer disappeared")
+            gen.install_registry(worker)
+        }
+        if let gen = self.gen.take() {
+            self.gen = some(gen.registry_tables(tables.value))
+        }
+        if let gen = self.place_gen.take() {
+            self.place_gen = some(gen.registry_tables(tables.value))
+        }
+        self.table = some(context.table.copy())
+        self.context = some(context)
+        self.columns.invalidate_rtick()
+        self.terrain_revision += 1
+    }
+
+    pub fn fence_registry_light(mut self) -> LightRegistryFence? {
+        if self.light_to == none {
+            if self.light_eager { _ = self.step_here() }
+            return none
+        }
+        let (fence, ask) = LightRegistryFence.new()
+        var asks = self.light_asks.take() ?? Deque<LightAsk>()
+        asks.push_last(ask)
+        self.light_asks = some(asks)
+        self.wake_light()
+        return some(fence)
+    }
+
+    pub fn refresh_registry_light(mut self, table: BlockStates, states: LightStates, fence: own LightRegistryFence?) -> bool {
+        if let held = fence {
+            if not held.install(table.copy(), states.copy()) { return false }
+        }
+        if let s = mut self.light_here {
+            s.refresh_tables(table.copy(), states.copy())
+        }
+        if let s = mut self.light_setup {
+            s.table = table.copy()
+            s.flat.states = states.copy()
+        }
+        if let flat = mut self.columns.flat {
+            flat.states = states.copy()
+        }
+        return true
     }
 
     // Tells light the holder at `k` came to be full, or that it stopped being, and its light isn't
@@ -26946,6 +27068,49 @@ fn mask_set(bits: mut List<u8>, i: i32) {
 // What a block's shape and its survival read and change in the level (D324): its blocks, where
 // their chunks are full; its ticks, each due in the delay vanilla gives it; and its light.
 impl BlockAccess for Level {
+    fn has_power_rule(self) -> bool {
+        return self.power_claimed
+    }
+
+    fn block_rules(self) -> BlockRules? {
+        return if self.rule_claims.on { some(self.rule_claims.copy()) } else { none }
+    }
+
+    fn redstone_power(self, ask: PowerAsk) -> i32? {
+        var made = RuleCall.NoCaller
+        if let calls = self.rule_calls {
+            let here = unsafe { u64(addr_of(self).addr()) }
+            made = calls.call_rule(RuleAsk.Power(ask), here, self.game_time)
+        }
+        match made {
+            RuleCall.Answered(RuleAction.Power(power)) => return some(power),
+            RuleCall.Answered(_) => return none,
+            _ => {},
+        }
+        let no_live_caller = match made {
+            RuleCall.NoCaller => true,
+            RuleCall.Lent => true,
+            _ => false,
+        }
+        if self.strict_rules and not self.mining_view and no_live_caller {
+            panic("a claimed block's redstone_power at {ask.x}, {ask.y}, {ask.z} has no live caller")
+        }
+        if let skips = self.power_skips {
+            // Signal reads borrow the level, but this boxed diagnostic state belongs to its
+            // thread alone. No other reference to its value is held across a signal read.
+            let cell = [unsafe { u64(addr_of(skips.value).addr()) }]
+            var write = unsafe { cell.as_ptr().cast<*RuleSkips>().read().to_box() }
+            match made {
+                RuleCall.NoCaller => write.value.no_caller += 1,
+                RuleCall.MidCall => write.value.mid_call += 1,
+                RuleCall.Lent => write.value.lent += 1,
+                _ => {},
+            }
+            unsafe { _ = write.into_ptr() }
+        }
+        return none
+    }
+
     // `Level.getBlockState`: void air outside the world's height and its chunks' reach,
     // `isInValidBounds` (CAL-1108). A chunk that isn't full, which vanilla would load and wait for,
     // throws, so what asked keeps what it had.

@@ -126,6 +126,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `from` | `vec3` | いいえ | プレイヤーの現在位置。 |
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
 
 ## player_change_world
 

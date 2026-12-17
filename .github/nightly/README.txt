@@ -18,9 +18,12 @@ quarantine before starting it: xattr -dr com.apple.quarantine .
 
 To run it, start the server in the folder you want its files in:
 
-    Windows:  calcite.exe
+    Windows:  start.cmd
     Linux:    ./calcite
     macOS:    ./calcite
+
+On Windows, point your service or panel at start.cmd (or run it with cmd.exe /c).
+It can restore calcite.exe if an update is interrupted. Keep it beside calcite.exe.
 
 The first time, it writes server.properties and eula.txt and stops, as vanilla does. Set eula=true
 in eula.txt to agree to Minecraft's EULA (https://aka.ms/MinecraftEULA), and start it again. Then

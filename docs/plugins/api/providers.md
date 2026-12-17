@@ -116,7 +116,7 @@ Block behavior, for vanilla and custom blocks. A claim's target is one block's I
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | A block's neighbor changed: vanilla's `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after `keep` or `set`, neither runs. | The op ID as a little-endian `u32`, then a `BlockNeighborCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
 | `random_tick` | 1 | A state that already ticks randomly got a random tick. A claim does not make a state tick. `set` sets the block with flags 3. A custom block's template and its `random_tick` callback run only for `vanilla`. The fluid still gets its separate random tick, based on the state at the hit. | The op ID as a little-endian `u32`, then a `BlockTickCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
-| `redstone_power` | 2 | The power a block gives on a face. | The op ID, then an NBT compound: `pos`, `state` and `face`. | The power as a little-endian `i32`. |
+| `redstone_power` | 2 | The weak or direct power a block gives on a face. A claim does not change whether the block is a signal source or conducts redstone, and never runs during world generation. | The op ID as a little-endian `u32`, then a `BlockPowerCall`. | One little-endian `i32` from 0 to 15. Vanilla's answer reads the block's own power without entering the chain again. |
 
 ## loot
 

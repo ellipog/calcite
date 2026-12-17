@@ -116,7 +116,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | 方块的相邻方块发生变化，对应原版每次邻居更新时的 `neighborChanged`。`set` 像使用标志 3 的 `setBlock` 一样设置方块。自定义方块的模板及其后的 `neighbor` 回调只在返回 `vanilla` 时执行；`keep` 或 `set` 时均不执行。 | 小端序 `u32` 操作 ID，后跟 `BlockNeighborCall`。 | 一个 `BlockRuleAnswer`。原版答案为 `vanilla`。未知动作或用 `set` 设置服务器不存在的状态均超出有效范围。 |
 | `random_tick` | 1 | 原本就会收到随机刻的状态收到一个随机刻。声明不会让其他状态收到随机刻。`set` 以标志 3 设置方块。对于自定义方块，只有 `vanilla` 会执行模板和 `random_tick` 回调。流体仍会根据随机刻命中时的状态单独执行随机刻。 | 小端序 `u32` 操作 ID，后跟 `BlockTickCall`。 | 一个 `BlockRuleAnswer`。原版答案是 `vanilla`。未知动作或 `set` 使用服务器没有的状态均视为超出范围。 |
-| `redstone_power` | 2 | 方块在某一面的输出信号强度。 | 操作 ID，后跟包含 `pos`、`state` 和 `face` 的 NBT 复合标签。 | 小端序 `i32` 信号强度。 |
+| `redstone_power` | 2 | 方块在某个面上发出的弱信号或直接信号。声明不会改变方块是否为信号源或是否传导红石，且不会在世界生成期间运行。 | 小端序的 `u32` 操作 ID，后接 `BlockPowerCall`。 | 一个 0 至 15 的小端序 `i32`。原版应答直接读取方块自身的信号，不会再次进入调用链。 |
 
 ## loot
 
