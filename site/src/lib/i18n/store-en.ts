@@ -292,6 +292,7 @@ export interface StudioDict {
 	fields: Record<DraftField | 'kind', string>;
 	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
 	chooseCategory: string;
+	translations: string;
 	tagsPlaceholder: string;
 	authors: string;
 	description: string;
@@ -728,6 +729,7 @@ export const STORE_EN: StoreDict = {
 			commands: 'At most {n} commands',
 		},
 		chooseCategory: 'Choose category',
+		translations: 'Translations',
 		tagsPlaceholder: 'Up to {n}, comma separated',
 		authors: 'Original authors',
 		description: 'Description',

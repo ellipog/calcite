@@ -385,6 +385,7 @@ export const STORE_ES: StoreDict = {
 		chooseCategory: 'Elegir categoría',
 		tagsPlaceholder: 'Hasta {n}, separadas por comas',
 		authors: 'Autores originales',
+		translations: 'Traducciones',
 		description: 'Descripción',
 		createDraft: 'Crear borrador',
 		saveDraft: 'Guardar borrador',
