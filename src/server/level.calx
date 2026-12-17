@@ -1751,6 +1751,10 @@ impl RegionReadCaches {
 
 pub struct Level {
     region_reads: RegionReadCaches? = none
+    spawn_inputs: Shared<SpawnInputs>? = none
+    spawn_ordinal: usize = 0
+    spawn_biome: (i32, i32, i32, i32)? = none
+    spawn_actor: u32 = GLOBAL
     /// The tickets and players, and the chunks' holders.
     pub dm: DistanceManager
     /// The chunks the server's thread last asked for, `lastChunkPos`, and the `UNKNOWN` tickets
@@ -21515,8 +21519,61 @@ impl Level {
     }
 }
 
+pub struct SpawnInputs {
+    nearby: OpenHashSet<i64>
+    inhabited: OpenHashMap<i64, i64>
+    order: OpenHashMap<i64, usize>
+    ticking: OpenHashSet<i64>
+    referenced: OpenHashSet<i64>
+    owners: Shared<Owners>
+    dim: usize
+}
+
+impl Level {
+    pub fn snapshot_spawn_inputs(mut self, chunks: List<ChunkPos>) -> Shared<SpawnInputs> {
+        var order = OpenHashMap<i64, usize>()
+        for (i, pos) in chunks.enumerate() {
+            order.insert(pos.pack(), i)
+        }
+        var referenced = OpenHashSet<i64>()
+        for (key, index) in self.columns.rests.index {
+            if not index.references.is_empty() {
+                referenced.insert(key)
+            }
+        }
+        let nearby = self.dm.spawn_nearby_chunks()
+        let reads = self.region_reads else panic("missing region read owners")
+        return Shared(SpawnInputs { nearby: nearby, inhabited: self.inhabited.copy(), order: order, ticking: self.entity_listed.copy(), referenced: referenced, owners: reads.owners.copy(), dim: reads.dim })
+    }
+
+    pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
+        self.mob_view(mut view, terrain)
+        view.value.spawn_inputs = some(inputs.copy())
+        view.value.zoom_seed = self.zoom_seed
+        view.value.spawn_actor = actor
+    }
+
+    pub fn set_spawn_ordinal(mut self, ordinal: usize) {
+        self.spawn_ordinal = ordinal
+    }
+}
+
 // Collisions see the full chunks, as `getChunkForCollisions` gives them.
 impl SpawnLevel for Level {
+    fn spawn_charge_biome(mut self, x: i32, y: i32, z: i32) -> i32 {
+        return self.biome_unasked(x, y, z)
+    }
+
+    fn spawn_owner(self, x: i32, z: i32) -> u32 {
+        if let inputs = self.spawn_inputs {
+            return inputs.value.owners.value.of(inputs.value.dim, x >> 4, z >> 4)
+        }
+        if let reads = self.region_reads {
+            return reads.owners.value.of(reads.dim, x >> 4, z >> 4)
+        }
+        return GLOBAL
+    }
+
     fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.collision_state(x, y, z) ?? AIR_STATE
     }
@@ -21571,7 +21628,31 @@ impl SpawnLevel for Level {
 
     fn biome(mut self, x: i32, y: i32, z: i32) -> i32 {
         self.ask_biomes(x >> 2, z >> 2)
+        if let (bx, by, bz, biome) = self.spawn_biome {
+            if (x, y, z) == (bx, by, bz) {
+                return biome
+            }
+        }
         return self.biome_unasked(x, y, z)
+    }
+
+    fn spawn_biome_pending(self, x: i32, y: i32, z: i32) -> bool {
+        if self.spawn_inputs == none or self.block_biome_loaded(x, y, z) >= 0 {
+            return false
+        }
+        let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
+        return self.noise_biome(qx, qy, qz) < 0
+    }
+
+    fn spawn_biome_answer(mut self, x: i32, y: i32, z: i32, biome: i32) {
+        self.spawn_biome = some((x, y, z, biome))
+    }
+
+    fn spawn_structure_local(self, x: i32, z: i32) -> bool {
+        if let inputs = self.spawn_inputs {
+            return self.spawn_owner(x, z) == self.spawn_actor and not inputs.value.referenced.contains(ChunkPos.containing(f64(x), f64(z)).pack())
+        }
+        return false
     }
 
     fn biome_loaded(self, x: i32, y: i32, z: i32) -> i32 {
@@ -21591,6 +21672,30 @@ impl SpawnLevel for Level {
     // `getUncachedNoiseBiome`, as `quart_sourced` does.
     fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32 {
         let pos = ChunkPos { x: qx >> 2, z: qz >> 2 }
+        if let t = self.terrain {
+            if let ct = t.value.columns.chunk(pos.pack()) {
+                if ct.value.full or ct.value.biomes {
+                    if let c = ct.value.live {
+                        return i32.wrap(c.value.noise_biome(qx & 3, qy, qz & 3))
+                    }
+                    if let SlotView.Saved(c) = ct.value.slot {
+                        return i32.wrap(c.value.noise_biome(qx & 3, qy, qz & 3))
+                    }
+                    if let SlotView.Flat = ct.value.slot {
+                        if let f = t.value.columns.flat {
+                            return i32.wrap(f.value.noise_biome(qx & 3, qy, qz & 3))
+                        }
+                    }
+                    return -1
+                }
+            }
+            if not self.makes_terrain {
+                if let f = t.value.columns.flat {
+                    return i32.wrap(f.value.noise_biome(qx & 3, qy, qz & 3))
+                }
+            }
+            return -1
+        }
         if not self.full(pos) and not self.in_region(pos) and not self.init_bodies.contains(pos.pack()) and not self.border_body(pos.pack()) {
             // A flat world's chunks all have its fixed source's biome, which a chunk not held
             // gives too, `getUncachedNoiseBiome`. A level that generates has its flat body only
@@ -21625,18 +21730,36 @@ impl SpawnLevel for Level {
     // A chunk whose entities are in the tick list, `canSpawnEntitiesInChunk`, as the entity
     // manager's sections tick once the chunk's full status comes to `ENTITY_TICKING` (D452).
     fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool {
-        return self.entity_listed.contains(ChunkPos { x: chunk_x, z: chunk_z }.pack())
+        let k = ChunkPos { x: chunk_x, z: chunk_z }.pack()
+        if let inputs = self.spawn_inputs {
+            return inputs.value.ticking.contains(k)
+        }
+        return self.entity_listed.contains(k)
     }
 
     // `hasPlayersNearby(...).toBoolean(true)`: unless no player's within 8 chunks (CAL-156).
     fn players_near(mut self, chunk_x: i32, chunk_z: i32) -> bool {
-        return self.dm.players_nearby(ChunkPos { x: chunk_x, z: chunk_z }.pack()) != Nearby.No
+        let k = ChunkPos { x: chunk_x, z: chunk_z }.pack()
+        if let inputs = self.spawn_inputs {
+            return inputs.value.nearby.contains(k)
+        }
+        return self.dm.players_nearby(k) != Nearby.No
     }
 
     fn inhabited_at(self, chunk_x: i32, chunk_z: i32) -> i64? {
         let pos = ChunkPos { x: chunk_x, z: chunk_z }
         if not self.full(pos) {
             return none
+        }
+        if let inputs = self.spawn_inputs {
+            let k = pos.pack()
+            let before = inputs.value.inhabited.get(k) ?? 0
+            if let i = inputs.value.order.get(k) {
+                if i <= self.spawn_ordinal {
+                    return some(before + 1)
+                }
+            }
+            return some(before)
         }
         return some(self.inhabited_time(pos))
     }
