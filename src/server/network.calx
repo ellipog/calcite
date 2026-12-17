@@ -188,7 +188,7 @@ import server.play.{environment_with, World, WorldState, block_states, component
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
-import server.i18n.{StoreEvent, journal_kept_unflushed, log_rescue_prune_light_ready, log_rescue_prune_waiting_for_light, plugin_pack_source, restart_stores}
+import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, restart_stores}
 import server.i18n.{log_queue_too_deep, log_sets_too_deep}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
@@ -5991,12 +5991,13 @@ pub struct Network {
     // remove the journal once everything's written (CAL-1040). Each with the save's number among
     // the saver's bases, `Saving.bases` (CAL-1976).
     journal_probe_due: (u64, u64)? = none
-    journal_light_wait_logged: bool = false
+    journal_prune_wait_since: u64? = none
+    journal_prune_wait_warned: bool = false
     journal_probes: (u64, u64, List<Receiver<bool>>)? = none
     // The tick and number of the full save whose base the entity threads' logs are to let go of
     // the records taken before (CAL-1976), and the saver's reply to come saying whether its
     // journal let go of its own (CAL-1945).
-    journal_prune_logs: (u64, u64, Receiver<bool>)? = none
+    journal_prune_logs: (u64, u64, Receiver<bool>, bool)? = none
     // Both writers stamp entity records here at capture, before their IO can run out of order.
     // The log uses the next tick after a snapshot. The next snapshot wins a tie with a log
     // record, as it is captured later.
@@ -11284,6 +11285,8 @@ impl Network {
     pub fn open_journal(mut self, setup: own JournalSetup, every: i32) {
         self.journal_setup = some(setup.copy())
         self.journal_prune_logs = none
+        self.journal_prune_wait_since = none
+        self.journal_prune_wait_warned = false
         var saving = self.saving.take() else return
         let entity_setups = self.entity_journal_setups(setup)
         saving.open_journal(setup)
@@ -11515,6 +11518,7 @@ impl Network {
             return
         }
         self.prune_entity_logs()
+        self.check_journal_prune_wait()
         if self.journal_in > 0 {
             self.journal_in -= 1
             if self.journal_in > 0 {
@@ -11664,6 +11668,7 @@ impl Network {
                 self.put_entities(d, es)
             }
             self.journal_probes = some((at, gen, probes))
+            self.start_journal_prune_wait()
         }
     }
 
@@ -11715,20 +11720,49 @@ impl Network {
         if let (_, _, _) = self.journal_probes {
             return none
         }
-        for d in self.all_levels() {
-            if not self.levels[d].journal_saves_lit() {
-                if not self.journal_light_wait_logged {
-                    self.logs.push(Entry.warn(log_rescue_prune_waiting_for_light(self.locale)))
-                    self.journal_light_wait_logged = true
-                }
-                return none
-            }
-        }
-        if self.journal_light_wait_logged {
-            self.logs.push(Entry.info(log_rescue_prune_light_ready(self.locale)))
-            self.journal_light_wait_logged = false
+        if self.journal_waiting_for_light() {
+            return none
         }
         return self.journal_probe_due.take()
+    }
+
+    fn journal_waiting_for_light(self) -> bool {
+        if self.journal_probe_due == none { return false }
+        for d in self.all_levels() {
+            if not self.levels[d].journal_saves_lit() { return true }
+        }
+        return false
+    }
+
+    fn start_journal_prune_wait(mut self) {
+        if self.journal_prune_wait_since == none {
+            self.journal_prune_wait_since = some(self.journal_server_tick)
+        }
+    }
+
+    fn check_journal_prune_wait(mut self) {
+        if self.journal_prune_wait_warned { return }
+        let probing = if let (_, _, _) = self.journal_probes { true } else { false }
+        let lighting = not probing and self.journal_waiting_for_light()
+        if not probing and not lighting {
+            self.journal_prune_wait_since = none
+            return
+        }
+        if lighting { self.start_journal_prune_wait() }
+        let since = self.journal_prune_wait_since else return
+        if self.journal_server_tick - since < 2 * u64.wrap(self.autosave_interval()) { return }
+        let reason = if lighting {
+            RescuePruneWait.Light
+        } else {
+            let (_, missing) = self.journal_probes_left() else return
+            if missing == 0 {
+                self.journal_prune_wait_since = none
+                return
+            }
+            RescuePruneWait.Probe
+        }
+        self.logs.push(Entry.warn(log_rescue_prune_waiting(Locale.En, reason)).calcite(Look.Words(log_rescue_prune_waiting(self.locale, reason))))
+        self.journal_prune_wait_warned = true
     }
 
     // The entity chunks of the level `d` for the journal's batch (CAL-1040), each as
@@ -11958,6 +11992,7 @@ impl Network {
                 if complete { self.journal_probe_due_at_save() }
                 return
             }
+            self.journal_prune_wait_since = none
             // What the threads' answers cover: each write handed them before they were asked, at a
             // batch once light's handed on what the full save of the tick `asked` gave it
             // (CAL-1975), so each handed before that save's base, numbered `gen`, whatever its
@@ -11979,7 +12014,7 @@ impl Network {
                 // newer than the saver's snapshot of it, which a recovery reading the snapshot
                 // without the write would put back.
                 if let reply = saving.prune(gen) {
-                    self.journal_prune_logs = some((asked, gen, reply))
+                    self.journal_prune_logs = some((asked, gen, reply, self.journal_prune_wait_warned))
                 }
             }
         }
@@ -12001,6 +12036,9 @@ impl Network {
                 self.levels[d].mark_journal_light_target()
             }
         }
+        if self.journal_probes == none and self.journal_waiting_for_light() {
+            self.start_journal_prune_wait()
+        }
     }
 
     // The entity threads' logs let go of the records of the full save before, once the saver
@@ -12009,15 +12047,19 @@ impl Network {
     // restart's seal or the journal opened again drops what's waited for.
     fn prune_entity_logs(mut self) {
         let held = self.journal_prune_logs.take() else return
-        let (asked, gen, reply) = held
+        let (asked, gen, reply, resumes) = held
         var r = reply
         match r.next() {
             none => {
-                self.journal_prune_logs = some((asked, gen, r))
+                self.journal_prune_logs = some((asked, gen, r, resumes))
                 return
             },
             some(false) => return,
             some(true) => {},
+        }
+        if resumes {
+            self.logs.push(Entry.info(log_rescue_prune_resumed(Locale.En)).calcite(Look.Words(log_rescue_prune_resumed(self.locale))))
+            self.journal_prune_wait_warned = false
         }
         self.tell_entity_logs(LogTell.Prune(gen))
     }
@@ -12045,7 +12087,7 @@ impl Network {
     /// taken before till the saver says its journal has, none where they wait for nothing: for
     /// tests (CAL-1945, CAL-1976).
     pub fn journal_logs_waiting(self) -> u64? {
-        if let (asked, _, _) = self.journal_prune_logs {
+        if let (asked, _, _, _) = self.journal_prune_logs {
             return some(asked)
         }
         return none
