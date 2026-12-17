@@ -8565,6 +8565,7 @@ impl Network {
             for bar in p.bars {
                 self.send(mut con, ClientboundBossEvent { bar: bar, operation: BossOperation.Remove }, State.Play)
             }
+            self.adopt_tab_hides(mut con)
             let captured = con.carried.captured.copy()
             con.carried.captured.clear()
             for packet in captured {
@@ -134512,6 +134513,26 @@ impl Network {
                     if hud_objective(con.virtual_hud, usize.wrap(overlay)) != none { return }
                 }
                 if pid == ClientboundTabList.id(State.Play) and hud_tab_text(con.virtual_hud) != none { return }
+                if pid == ClientboundPlayerInfoUpdate.id(State.Play) and hud_hides_players(con.virtual_hud) {
+                    var r = Reader.new(packet.copy())
+                    _ = r.varint()!
+                    if let ok(p) = ClientboundPlayerInfoUpdate.read(mut r) {
+                        if p.info.actions & UPDATE_LISTED != 0 {
+                            var filtered = p.copy()
+                            var changes = false
+                            for e in mut filtered.info.entries {
+                                if e.listed and hud_hides_player(con.virtual_hud, e.id) {
+                                    e.listed = false
+                                    changes = true
+                                }
+                            }
+                            if changes {
+                                self.send(mut con, filtered, State.Play, hud: true)
+                                return
+                            }
+                        }
+                    }
+                }
                 if pid == ClientboundSetPlayerTeam.id(State.Play) {
                     var r = Reader.new(packet.copy())
                     _ = r.varint()!
@@ -134918,15 +134939,15 @@ impl Network {
                 },
                 HudView.Sidebar(s) => {
                     let name = hud_key(id)
-                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt(), format: some(NumberFormat { kind: 0 }) }
+                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt(), format: if s.explicit { none } else { some(NumberFormat { kind: 0 }) } }
                     self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play)
                     if let HudView.Sidebar(prior) = old {
                         for i in s.lines.len()..prior.lines.len() {
                             self.send(mut con, ClientboundResetScore { owner: hud_line(id, i), objective: some(name.copy()) }, State.Play)
                         }
                     }
-                    for i in 0..s.lines.len() {
-                        let score = ScoreValue { value: 15 - i32.wrap(i), display: some(s.lines[i].to_nbt()) }
+                    for (i, line) in s.lines.enumerate() {
+                        let score = ScoreValue { value: line.score, display: some(line.label.to_nbt()), format: line.format.copy() }
                         self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
                     }
                 },
@@ -134947,7 +134968,7 @@ impl Network {
                 },
                 HudView.Team(t) => {
                     let name = hud_key(id)
-                    let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: 0, collision: 0, color: t.color, options: 0 }
+                    let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: t.name_tags, collision: t.collision, color: t.color, options: t.options }
                     var members = List<String>()
                     for who in t.members {
                         if hud_team(con.virtual_hud, who) == some(id) { members.push(who.copy()) }
@@ -134972,9 +134993,24 @@ impl Network {
                     self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: actions, entries: [entry] } }, State.Play)
                 },
                 HudView.TabText(_) => {},
+                HudView.TabHidden(players) => {
+                    let prior = if let HudView.TabHidden(p) = old { p.copy() } else { List<Uuid>() }
+                    for who in players {
+                        if not prior.contains(who) and not hud_hides_player(con.virtual_hud, who, except: some(id)) {
+                            self.set_hud_player_listed(mut con, who, false)
+                        }
+                    }
+                },
             }
         } else if let previous = old {
             self.remove_hud_packet(mut con, id, previous)
+        }
+        if let HudView.TabHidden(prior) = old {
+            for who in prior {
+                if not hud_hides_player(con.virtual_hud, who) {
+                    self.set_hud_player_listed(mut con, who, true)
+                }
+            }
         }
         for who in old_members {
             if let team_id = hud_team(con.virtual_hud, who) {
@@ -135018,7 +135054,13 @@ impl Network {
             HudView.Team(_) => self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(id), body: TeamBody { method: 1 } }, State.Play, hud: true),
             HudView.Tab(_) => self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [hud_uuid(id, true)] }, State.Play),
             HudView.TabText(_) => {},
+            HudView.TabHidden(_) => {},
         }
+    }
+
+    fn set_hud_player_listed(mut self, con: mut Connection, who: Uuid, listed: bool) {
+        if player_id(con) != who and self.player_with(who) == none { return }
+        self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_LISTED, entries: [PlayerEntry { id: who, listed: listed }] } }, State.Play, hud: true)
     }
 
     fn remove_hud_objective(mut self, con: mut Connection, id: u64) {
@@ -135045,6 +135087,18 @@ impl Network {
         }
     }
 
+    fn adopt_tab_hides(self, con: mut Connection) {
+        let profile = con.profile.copy() else return
+        let (kept, stale, _) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
+        for views in [kept, stale] {
+            for (id, spec) in views {
+                if let h = spec.hud {
+                    if let HudView.TabHidden(_) = h.display { con.virtual_hud.insert(id, h.display.copy()) }
+                }
+            }
+        }
+    }
+
     fn adopt_hud(mut self, con: mut Connection, kept_play: bool) {
         let profile = con.profile.copy() else return
         let (kept, stale, _) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
@@ -135057,7 +135111,14 @@ impl Network {
                 if let h = spec.hud { previous.insert(id, h.display.copy()) }
             }
             con.virtual_hud = previous
+            var hide_kept = List<u64>()
+            for (id, spec) in kept {
+                if let h = spec.hud {
+                    if let HudView.TabHidden(_) = h.display { hide_kept.push(id) }
+                }
+            }
             for (id, old) in con.virtual_hud.copy() {
+                if hide_kept.contains(id) { continue }
                 if let HudView.Boss(_) = old {
                     // The handoff already removes all the boss bars the client knew.
                     _ = con.virtual_hud.remove(id)
@@ -135067,7 +135128,12 @@ impl Network {
             }
         }
         for (id, spec) in kept {
-            if let h = spec.hud { self.change_hud(mut con, id, some(h.display.copy())) }
+            if let h = spec.hud {
+                if kept_play {
+                    if let HudView.TabHidden(_) = h.display { continue }
+                }
+                self.change_hud(mut con, id, some(h.display.copy()))
+            }
         }
     }
     // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
@@ -142984,6 +143050,7 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
     if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
+    if pid == ClientboundPlayerInfoUpdate.id(State.Play) and hud_hides_players(con.virtual_hud) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
@@ -143104,6 +143171,25 @@ fn hud_tab_text(objects: SortedMap<u64, HudView>) -> u64? {
         if let HudView.TabText(_) = view { found = some(id) }
     }
     return found
+}
+
+fn hud_hides_players(objects: SortedMap<u64, HudView>) -> bool {
+    for (_, view) in objects {
+        if let HudView.TabHidden(players) = view {
+            if not players.is_empty() { return true }
+        }
+    }
+    return false
+}
+
+fn hud_hides_player(objects: SortedMap<u64, HudView>, who: Uuid, except: u64? = none) -> bool {
+    for (id, view) in objects {
+        if except == some(id) { continue }
+        if let HudView.TabHidden(players) = view {
+            if players.contains(who) { return true }
+        }
+    }
+    return false
 }
 
 fn hud_team(objects: SortedMap<u64, HudView>, member: String) -> u64? {
