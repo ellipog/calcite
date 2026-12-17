@@ -823,6 +823,20 @@ A entrada da operação `knockback` de `combat`: os dados que o vanilla usa para
 | `kind` | `u32` | 40 | O valor de `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 indica que o vanilla sorteou a direção usando o gerador aleatório da vítima. Isso ocorre quando `x * x + z * z` da direção recebida é menor que 1.0E-5 e ainda há impulso após aplicar a resistência. |
 
+### BlockPowerCall
+
+Entrada de `redstone_power` de um bloco, após o ID da operação de 4 bytes. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | O ID de execução do estado do bloco. |
+| `face` | `u32` | 24 | Índice de direção do vanilla, de quem lê até o bloco: baixo, cima, norte, sul, oeste e leste. |
+| `direct` | `u32` | 28 | 0 para sinal fraco (`getSignal`), 1 para sinal direto (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
 A resposta das operações `neighbor_changed` e `random_tick` de `block_rules`. 8 bytes, com alinhamento de 4.
