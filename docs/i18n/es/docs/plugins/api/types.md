@@ -823,6 +823,20 @@ La entrada de la operación `knockback` de `combat`: los datos con los que el ju
 | `kind` | `u32` | 40 | El valor de `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 indica que el juego original sorteó la dirección con el generador aleatorio de la víctima. Lo hace si `x * x + z * z` de la dirección recibida es menor que 1.0E-5 y queda empuje tras aplicar la resistencia. |
 
+### BlockPowerCall
+
+Entrada de `redstone_power` de un bloque, después del ID de operación de 4 bytes. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | El ID de ejecución del estado del bloque. |
+| `face` | `u32` | 24 | Índice de dirección de vanilla, desde quien lee hacia el bloque: abajo, arriba, norte, sur, oeste y este. |
+| `direct` | `u32` | 28 | 0 para señal débil (`getSignal`), 1 para señal directa (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
 La respuesta de las operaciones `neighbor_changed` y `random_tick` de `block_rules`. 8 bytes, con alineación de 4.

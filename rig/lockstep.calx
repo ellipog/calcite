@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --physics | --fluid-rules | --spawning | --trades]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --fluid-rules | --spawning | --trades]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -126,6 +126,31 @@ pub fn leaves(ctx: RegionCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 // The terrain provider's id, which its folder, trust and grant are named by (CAL-1696).
 const PROVIDER_ID: str = "lockstep_terrain"
+const POWER_ID: str = "lockstep_power"
+const POWER_MARK: str = "lever returned 7"
+
+const POWER_RULE: str = #"
+import calcite.abi
+import calcite.{LOG_LEVEL_INFO, PROVIDER_BLOCK_RULES, PROVIDER_MODE_REPLACE, STATUS_OK}
+import std.bytes.{put_i32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_BLOCK_RULES, String("minecraft:lever"), PROVIDER_MODE_REPLACE, 0, mut claim)
+    if status != STATUS_OK { return status }
+    return abi.provider_claim_ops(ctx, claim, 4)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    var out = List<u8>()
+    put_i32_le(mut out, 7)
+    let status = abi.invocation_output(ctx, out)
+    if status != STATUS_OK { return status }
+    return abi.log(ctx, LOG_LEVEL_INFO, String("lever returned 7"))
+}
+"#
 
 // What the server logs as its host disables a plugin of the check's, and as a player joins.
 const DISABLED: str = "PLUGIN DISABLED: lockstep_"
@@ -918,7 +943,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn")
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -937,6 +962,7 @@ fn keep(lines: mut List<String>, line: own String) {
         marks.push(said(String(id)))
     }
     marks.push(String(RANDOM_TICKED))
+    marks.push(String(POWER_MARK))
     if line.contains(SPAWNING_MARK) {
         for id in SPAWNING_IDS {
             for op in 0..2 { marks.push("{id}{SPAWNING_MARK}{op}") }
@@ -1039,6 +1065,9 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
             die("lockstep: placing the water source: {e}")
         }
     }
+    if args.redstone_power {
+        p.write_text("forceload add 8 8\n")!
+    }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
     var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed=4", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
     if ci_role {
@@ -1053,6 +1082,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     }
     var planted = false
     var spread = false
+    var wired = false
     var spawning_ready = false
     var mob_ready = false
     var trade_setup = false
@@ -1071,6 +1101,10 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
             if args.block_rules and not planted and line.contains("bot0") and line.contains(JOINED) {
                 planted = true
                 p.write_text("execute at bot0 run fill ~-3 ~4 ~-3 ~3 ~4 ~3 minecraft:gold_block\nexecute at bot0 run fill ~-3 ~5 ~-3 ~3 ~5 ~3 minecraft:oak_leaves[distance=7,persistent=false]\ngamerule random_tick_speed 16\n")!
+            }
+            if args.redstone_power and not wired and line.contains("bot0") and line.contains(JOINED) {
+                wired = true
+                p.write_text("fill 6 199 8 10 199 8 minecraft:stone\nsetblock 7 200 8 minecraft:comparator[facing=east,mode=subtract]\nsetblock 9 200 8 minecraft:redstone_wire\nsetblock 10 200 8 minecraft:redstone_lamp\nsetblock 8 200 8 minecraft:lever[face=floor,facing=east,powered=false]\n")!
             }
             if args.spawning and not spawning_ready and line.contains(JOINED) {
                 if let err(e) = p.write_text("gamerule spawn_mobs true\ngamerule spawn_monsters false\ngamerule spawn_monsters true\n") {
@@ -1296,6 +1330,8 @@ struct Args {
     combat: bool = false
     /// Runs a random-tick-only block rule that keeps or replaces decaying leaves.
     block_rules: bool = false
+    /// Records a redstone circuit with a power provider and replays it on one worker.
+    redstone_power: bool = false
     /// Runs natural and due special provider callbacks, recording on one worker and comparing raw packet streams.
     spawning: bool = false
     /// Runs a session with a physics provider replacing claimed mobs' travel.
@@ -1353,11 +1389,11 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.physics, args.fluid_rules, args.spawning, args.trades] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.fluid_rules, args.spawning, args.trades] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --physics, --fluid-rules, --spawning and --trades are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --fluid-rules, --spawning and --trades are separate checks; run them one at a time")
     }
     if args.physics {
         fresh(world.copy(), args)
@@ -1444,6 +1480,13 @@ pub fn main() {
         plugin_world(world.copy(), args.bots, loaded.ids, BLOCK_RULES)
         check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
         println("same: random tick block rules replayed as recorded on {args.workers} chunk workers")
+        return
+    }
+    if args.redstone_power {
+        fresh(world.copy(), args)
+        let loaded = Loaded { calx: find_calx(), ids: [String(POWER_ID)], terrain: false, block_rules: true }
+        plugin_world(world.copy(), args.bots, loaded.ids, POWER_RULE)
+        check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
         return
     }
     if args.spawning {
@@ -1670,12 +1713,17 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
         println("session {session}: the interceptions plugin turned {heard} heads")
     }
-    if block_rules {
+    if block_rules and not args.redstone_power {
         if server_lines.any(|line| line.contains(DISABLED)) {
             die("lockstep: session {session}: the block rule was disabled:\n{last(server_lines, 40)}")
         }
         if not server_lines.any(|line| line.contains(RANDOM_TICKED)) {
             die("lockstep: session {session}: no random tick reached the block rule:\n{last(server_lines, 40)}")
+        }
+    }
+    if args.redstone_power {
+        if server_lines.any(|line| line.contains(DISABLED)) or not server_lines.any(|line| line.contains(POWER_MARK)) {
+            die("lockstep: the redstone rule did not stay active:\n{last(server_lines, 40)}")
         }
     }
     began = unsafe { Instant.now() }

@@ -88,6 +88,8 @@ cd server
 ./calcite
 ```
 
+En Windows, ejecuta `.\start.cmd` del archivo en vez de `calcite.exe`. Mantén ambos archivos juntos para que el script pueda restaurar el ejecutable tras una actualización interrumpida. Si tu servicio o panel requiere un ejecutable, inicia el script con `cmd.exe /c`. Para una instalación existente, copia el script de un archivo de Windows más reciente: el actualizador del servidor no lo instala.
+
 La primera vez escribe `server.properties` con cada ajuste que tiene vanilla, en su valor predeterminado, y `eula.txt`, y se detiene, igual que vanilla. Para aceptar el [EULA de Minecraft](https://aka.ms/MinecraftEULA), establece `eula=true` en `eula.txt` e inícialo de nuevo. Entonces:
 
 - escribe `calcite.properties` con los ajustes propios de Calcite ([Configuración](configuration.md));

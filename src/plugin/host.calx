@@ -25,7 +25,8 @@ import plugin.abi_v1.{PROVIDER_TRADES}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
-import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
+import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.block_rules.{RULE_NAMED, encode_power, power_call, vanilla_rule_answer}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, SPECIAL_TARGETS, spawn_choices, vanilla_spawning}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
@@ -42,7 +43,7 @@ import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSet
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
-import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, valid_console_line}
+import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, field_fits, valid_console_line}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.wire.{Reader as WireReader}
@@ -359,6 +360,7 @@ pub struct MobCall {
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
     pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
+    pub wires: bool = true
 }
 
 /// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
@@ -437,6 +439,11 @@ pub interface LentWorlds {
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
 /// mob's turn begins (CAL-1832).
 pub interface MobBlocks {
+    fn vanilla_power(self, call: BlockPowerCall, wires: bool) -> i32? {
+        _ = call
+        _ = wires
+        return none
+    }
     /// The block state at `x`, `y`, `z`, none where its chunk isn't full.
     fn state(self, x: i32, y: i32, z: i32) -> u32?
     /// The block states of `box`, pushed onto `out` as little-endian `u32`s in Y, then Z, then X
@@ -479,6 +486,7 @@ pub enum PlayerChange {
     Format(String, i32, String, String)
     Membership(u64, String)
     Prefix(u64, String)
+    PrefixLayer(u64, String)
     Level(u64, i32?)
     Abilities(u64, Abilities)
     Heal(u64, f32)
@@ -779,13 +787,12 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
 // A plugin event's fields once a handler sets `name` to `value`, or leaves it out where `value` is
 // empty (CAL-2085): only a field its plugin made mutable, and to a value of the tag type it has.
 fn changed_plugin_event(call: EventCall, name: String, value: List<u8>, input: List<u8>) -> List<u8> ! i32 {
-    var mutable: bool? = none
+    var declared: EventField? = none
     for f in call.fields {
-        if f.name == name { mutable = some(f.mutable) }
+        if f.name == name { declared = some(f.copy()) }
     }
-    let settable = mutable else fail STATUS_NOT_FOUND
-    if not settable or not call.mutable { fail STATUS_DENIED }
-    // A plugin event has each of its fields, and each keeps the NBT tag the firer gave it.
+    let field = declared else fail STATUS_NOT_FOUND
+    if not field.mutable or not call.mutable { fail STATUS_DENIED }
     if value.is_empty() or value.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
     var fields = JavaHashMap<String, Tag>()
     if not input.is_empty() {
@@ -793,6 +800,7 @@ fn changed_plugin_event(call: EventCall, name: String, value: List<u8>, input: L
         fields = m
     }
     let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+    if not field_fits(field.ty, tag, opaque: true) { fail STATUS_BAD_ARGUMENT }
     if let was = fields.find(name.copy()) {
         if was.id() != tag.id() { fail STATUS_BAD_ARGUMENT }
     }
@@ -825,30 +833,6 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
     return answer
 }
 
-// Whether `tag` is what a field of type `ty` holds, as the schema maps types to NBT.
-fn field_fits(ty: String, tag: Tag) -> bool {
-    if ty.starts_with("handle:") { return tag.id() == 4 }
-    if ty.starts_with("enum:") { return tag.id() == 3 }
-    if ty.starts_with("list:") {
-        let Tag.List(items) = tag else return false
-        let element = ty["list:".len()..].copy()
-        return items.all(|item| field_fits(element, item))
-    }
-    return match ty {
-        "bool" | "i8" | "u8" => tag.id() == 1,
-        "i16" | "u16" => tag.id() == 2,
-        "i32" | "u32" => tag.id() == 3,
-        "i64" | "u64" => tag.id() == 4,
-        "f32" => tag.id() == 5,
-        "f64" => tag.id() == 6,
-        "str" => tag.id() == 8,
-        "item" | "nbt" => tag.id() == 10,
-        "block_pos" => if let Tag.IntArray(v) = tag { v.len() == 3 } else { false },
-        "vec3" => if let Tag.List(v) = tag { v.len() == 3 and v.all(|d| d.id() == 6) } else { false },
-        _ => false,
-    }
-}
-
 pub struct OnlinePlayer {
     pub abilities: Abilities = Abilities()
     pub snapshot: EntitySnapshot = EntitySnapshot {}
@@ -856,6 +840,7 @@ pub struct OnlinePlayer {
     pub info: PlayerInfo
     pub name: String
     pub locale: String = String()
+    pub prefix: Tag? = none
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
     // Only the quit callback sees this session. It can still change saved state.
@@ -933,8 +918,7 @@ pub interface ServiceRouter {
     /// priorities, one bit each (CAL-2085).
     fn subscribers(self, event: u32) -> List<(String, u32)>
 
-    /// Refuses every later call in this outermost call with `budget_exceeded`, as one that came
-    /// back with it does.
+    /// Refuses every later routed call in this outermost call with `budget_exceeded`.
     fn refuse_rest(mut self)
 }
 
@@ -1038,6 +1022,7 @@ pub struct Bindings {
     pub permission_version: u64 = 0
     pub before_packs: bool = false
     pub check_reload: bool = false
+    pub append_reload: bool = false
     pub vanilla: Shared<Registries>?
     text_codecs: Shared<ItemCodecs>? = none
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
@@ -1393,7 +1378,7 @@ impl CoreState {
             let b = self.bindings else panic("registration outside plugin dispatch")
             var reg = Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() }
             if b.check_reload {
-                reg.custom.check_reload()
+                reg.custom.check_reload(append: b.append_reload)
                 reg.hooks.check_reload()
             }
             e.value.load = some(reg)
@@ -2338,6 +2323,11 @@ impl CoreHost {
                 out = answer
                 return STATUS_OK
             }
+        } else if call.provider == PROVIDER_BLOCK_RULES and call.op == PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER {
+            let power = power_call(input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                return self.chain_vanilla_power(call, power, mut out)
+            }
         } else if call.provider == PROVIDER_BLOCK_RULES {
             // So does a `block_rules` op: vanilla's answer runs nothing in the call, and the block's
             // own code runs once the chain returns (CAL-2203, D2377).
@@ -2398,6 +2388,21 @@ impl CoreHost {
             }
         }
         return taken
+    }
+
+    fn chain_vanilla_power(self, call: MobCall, power: BlockPowerCall, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else return STATUS_WRONG_PHASE
+        let world = AbiHandle { raw: power.world }
+        let box = BlockBox { min_x: power.x, min_y: power.y, min_z: power.z, max_x: power.x, max_y: power.y, max_z: power.z }
+        let status = block_status(b, world, box)
+        if status != STATUS_OK { return status }
+        let blocks = b.blocks else return STATUS_WRONG_PHASE
+        let answer = blocks.vanilla_power(power, call.wires) else return STATUS_BAD_ARGUMENT
+        out = encode_power(answer)
+        return STATUS_OK
     }
 
     // What a service's or layer's call that came back `routed` comes to in the call whose token
@@ -3084,6 +3089,19 @@ impl HostV1 for CoreHost {
     fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
         if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Prefix(player.raw, prefix.copy()), prefix.len(), some(player))
+    }
+
+    fn player_prefix(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        let prefix = p.prefix ?? Tag.Str(String())
+        if let err(_) = prefix.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_prefix_layer(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
+        if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.PrefixLayer(player.raw, prefix.copy()), prefix.len(), some(player))
     }
 
     fn player_set_op_level(mut self, ctx: CtxToken, player: AbiHandle, level: i32) -> i32 {
@@ -4793,7 +4811,7 @@ impl HostV1 for CoreHost {
     // (CAL-2085): in this scope, capped by what this call has left, and kept only if it is. Each
     // gets the fields as the ones before it left them; one that fails or is refused changes
     // nothing. Unless one set a field, the payload, once checked, comes back as it was given, and
-    // with nobody subscribed nothing but the answer is allocated. Where no plugin is lent, as in
+    // with nobody subscribed no handler is routed. Where no plugin is lent, as in
     // `on_unload`, a fire is refused as a service call is.
     fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }

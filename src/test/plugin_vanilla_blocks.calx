@@ -11,18 +11,23 @@
 module test.plugin_vanilla_blocks
 
 import java.uuid.{Uuid}
+import pack.resources.{KnownPack}
 import plugin.abi_v1.{REGISTRY_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.block_views.{BlockView}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{Def, PluginRegistries, state_values}
 import plugin.virtual.{FAKE_FIRST, read_spec}
 import plugin.wasm.{WasmConfig}
-import protocol.configuration.{ServerboundFinishConfiguration}
+import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundLevelChunkWithLight}
+import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
+import resources.identifier.{Identifier}
 import nbt.snbt.{parse}
+import server.commands.{tree}
+import server.network.{encode_play}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
@@ -84,9 +89,10 @@ impl Part for Content {
 "#
 
 const BRIGHT: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, REGISTRY_BLOCK}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import std.bytes.{put_i32_le}
 import std.nbt.{encode_any, parse_snbt}
 
 @plugin(id: "bright")
@@ -117,7 +123,30 @@ impl Part for Content {
         let lamp = status(ctx, "lamp", "\{template: 'minecraft:redstone_lamp', properties: \{lit: ['false', 'true']\}, states: [\{when: \{lit: 'true'\}, light: 12\}]\}")
         let nowhere = status(ctx, "nowhere", "\{template: 'minecraft:stone', shown: 'minecraft:nope'\}")
         try ctx.log(LOG_LEVEL_INFO, "modded {lamp} {nowhere}")
+        _ = try ctx.config_task_register(String("remap"))
     }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK { return none }
+        return match remap(NetCtx { token: token }, ConfigTask { raw: target }, data) {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+
+fn remap(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
+    let current = Connection { raw: 0x0900000000000000 }
+    if channels == "bright:remap".to_bytes() {
+        let glow = try ctx.id_resolve(REGISTRY_BLOCK, String("glow:lamp"))
+        let bright = try ctx.id_resolve(REGISTRY_BLOCK, String("bright:lamp"))
+        var mapping = List<u8>()
+        for entry in [glow, bright, bright, glow] {
+            put_i32_le(mut mapping, i32.wrap(entry.raw))
+        }
+        try ctx.registry_remap(current, REGISTRY_BLOCK, mapping)
+    }
+    try ctx.config_task_finish(current, task, true, [])
 }
 "#
 
@@ -131,7 +160,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<S
     } else {
         settings.trusted = ["glow", "bright"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
     let data = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(data.registries.copy()))
     let startup = host.take_notices()
@@ -387,7 +416,7 @@ fn exercise(dir: String, runtime: String) {
     }
 
     // Blocks set while one player watches are sent to them as their shown states, one a tick, so
-    // each is a block update. `/setblock` reads vanilla's block names only, so they're set by ID.
+    // each is a block update.
     let names = packet_names(State.Play, Bound.Clientbound)
     let first = rig.configure(String("Steve"))
     rig.clients[first].play_bytes = some([])
@@ -397,10 +426,27 @@ fn exercise(dir: String, runtime: String) {
     let lit_lamp = vanilla(codec, "minecraft:redstone_lamp", "lit: \"true\"")
     let top_slab = vanilla(codec, "minecraft:oak_slab", "type: \"top\", waterlogged: \"false\"")
     let door = vanilla(codec, "minecraft:oak_door", "facing: \"east\", half: \"upper\", hinge: \"right\", open: \"true\", powered: \"false\"")
-    let placed: List<(i32, i32, u32)> = [(1, 1, lit), (9, 9, bright), (5, 5, custom(regs, "glow:slab", "type=top,waterlogged=false")), (2, 2, custom(regs, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false"))]
-    for (x, z, state) in placed {
-        assert(rig.server.set_block_pending_for_test(0, x, 200, z, state), "{runtime}: setting {state} at {x} 200 {z}")
+    let placed = [(1, 1, "glow:lamp", "lit=true", lit), (9, 9, "bright:lamp", "lit=true", bright), (5, 5, "glow:slab", "type=top,waterlogged=false", custom(regs, "glow:slab", "type=top,waterlogged=false")), (2, 2, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false", custom(regs, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false"))]
+    for (x, z, name, props, state) in placed {
+        rig.console("setblock {x} 200 {z} {name}[{props}]")
+        assert(rig.server.block_state_for_test(0, x, 200, z) == state, "{runtime}: setblock {name}[{props}]: {rig.server.rcon_reply()}")
         rig.tick()
+    }
+    rig.console("execute if block 1 200 1 glow:lamp[lit=true]")
+    assert(rig.server.rcon_reply().contains("Test passed"), "{runtime}: {rig.server.rcon_reply()}")
+    rig.console("setblock 1 200 1 glow:missing")
+    assert(rig.server.rcon_reply().contains("Unknown block type 'glow:missing'"), "{runtime}: {rig.server.rcon_reply()}")
+    let before_op = kept_count(rig, first)
+    rig.console("op Steve")
+    var vanilla_commands = Reader.new(encode_play(tree(4, 0)))
+    let command_id = vanilla_commands.varint()!
+    let packets = rig.clients[first].play_bytes.copy()!
+    let sent_tree = packets[before_op..].filter(|p| p.0 == command_id).map(|p| p.1.copy())
+    assert(sent_tree == [vanilla_commands.rest()], "{runtime}: the operator command tree changed")
+    let suggested: List<(str, List<String>)> = [("glow:la", [String("glow:lamp")]), ("glow:lamp[li", [String("lit=")]), ("glow:missing", [])]
+    for (typed, expected) in suggested {
+        let got = block_suggestions(mut rig, first, "/setblock 1 200 1 {typed}")
+        assert(got == expected, "{runtime}: suggestions for {typed}: {got}")
     }
     for _ in 0..5 {
         rig.tick()
@@ -452,6 +498,7 @@ fn exercise(dir: String, runtime: String) {
     let first_got = updates(rig, first, first_from, names.copy())
     let second_got = updates(rig, second, second_from, names.copy())
     assert(first_got == [lit_lamp] and second_got == [lit_lamp], "{runtime}: the block set while both watch was sent as {first_got} and {second_got}, not {lit_lamp}")
+    mixed_updates(mut rig, [first, second], lit, lit_lamp, bright, names)
 
     // A plugin's fake falling block of a custom state is sent as its shown state, as a real one is.
     let shown_from = kept_count(rig, first)
@@ -571,6 +618,39 @@ fn exercise(dir: String, runtime: String) {
     stopped(mut rig)
 }
 
+fn mixed_updates(rig: mut Rig, vanilla_clients: List<usize>, lit: u32, shown: u32, mapped_lit: u32, names: List<String>) {
+    let mapped = rig.begin_configuration(String("Mapped"))
+    rig.send(mapped, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+    rig.send(mapped, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "bright:remap".to_bytes() }, State.Configuration))
+    rig.send(mapped, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4" }] }, State.Configuration))
+    rig.until_finished(mapped)
+    rig.clients[mapped].play_bytes = some([])
+    rig.finish_join(mapped)
+    for _ in 0..5 {
+        if spawn_chunk(rig, mapped, 0, names) != none { break }
+        rig.tick()
+    }
+    if rig.clients[mapped].closed {
+        for e in rig.server.take_logs() {
+            println("server: {e.message}")
+        }
+    }
+    assert(not rig.clients[mapped].closed and spawn_chunk(rig, mapped, 0, names) != none, "Mapped did not receive the watched chunk: closed={rig.clients[mapped].closed}, position={rig.clients[mapped].at}")
+    var watchers = List<(usize, usize, u32)>()
+    for at in vanilla_clients {
+        watchers.push((at, kept_count(rig, at), shown))
+    }
+    watchers.push((mapped, kept_count(rig, mapped), mapped_lit))
+    assert(rig.server.set_block_pending_for_test(0, 4, 200, 3, lit), "setting the mixed-audience lamp")
+    for _ in 0..3 {
+        rig.tick()
+    }
+    for (at, from, want) in watchers {
+        let got = updates(rig, at, from, names)
+        assert(got == [want], "mixed fanout to {rig.clients[at].name}: {got}, expected {want}")
+    }
+}
+
 // The states the block updates the client `at` was sent from its packet `from` on have.
 fn updates(rig: Rig, at: usize, from: usize, names: List<String>) -> List<u32> {
     let watched = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
@@ -679,9 +759,23 @@ fn kept_count(rig: Rig, at: usize) -> usize {
     return 0
 }
 
+fn block_suggestions(rig: mut Rig, at: usize, command: String) -> List<String> {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 1, command: command.copy() }, State.Play))
+    rig.tick()
+    let packets = rig.clients[at].command_packets.take()!
+    for (name, payload) in packets {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(payload.copy())
+        let reply = ClientboundCommandSuggestions.read(mut r)!
+        if reply.request == 1 { return reply.suggestions.map(|s| s.text.copy()) }
+    }
+    panic("no suggestions reply for {command}")
+}
+
 fn build(dir: String, wasm: bool) {
     assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\"", wasm), "glow: building the fixture needs calx")
-    assert(build_plugin(dir, "bright", String(BRIGHT), "\"registries\", \"modded_clients\"", wasm), "bright: building the fixture needs calx")
+    assert(build_plugin(dir, "bright", String(BRIGHT), "\"registries\", \"modded_clients\", \"raw_packets\"", wasm), "bright: building the fixture needs calx")
 }
 
 pub fn main() {
