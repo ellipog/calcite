@@ -14,7 +14,6 @@ import chat.language.{Language}
 import java.uuid.{Uuid}
 import pack.resources.{KnownPack}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -38,9 +37,10 @@ import server.play.{World}
 import server.pregen.{Pattern, Selection, Shape, duration_in}
 import server.quarantine.{Held, describe_in}
 import server.status.{ServerStatus}
-import std.env.{os}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Net}
 import std.time.{Timestamp}
+import test.support.loopback
+import test.support.loopback.{BufferedPeer, Peer}
 import storage.level.{Spawn}
 import world.pos.{BlockPos}
 
@@ -224,21 +224,29 @@ fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
 }
 
 struct Client {
-    conn: Conn
-    codec: Codec
-    closed: bool
+    io: BufferedPeer
     state: State
+}
+
+impl Peer for Client {
+    fn ends(self) -> (Conn, Conn?) { return self.io.ends() }
+    fn bytes_sent(self) -> u64 { return self.io.bytes_sent() }
+    fn is_closed(self) -> bool { return self.io.is_closed() }
+    fn receive(mut self, net: Net) -> bool { return self.io.receive(net) }
+    fn disconnected(mut self) { self.io.disconnected() }
+    fn server_closed(mut self) { self.io.server_closed() }
+    fn compressing(self) -> bool { return self.io.compressing() }
 }
 
 impl Client {
     fn send(mut self, net: Net, p: own List<u8>) {
-        net.write(self.conn, self.codec.encode(p)!)
+        self.io.send(net, p)
     }
 
     fn next(mut self) -> (String, List<u8>) {
-        let body = match self.codec.next()! {
+        let body = match self.io.next() {
             some(b) => b,
-            none => return (if self.closed { String("closed") } else { String("nothing") }, []),
+            none => return (if self.io.closed { String("closed") } else { String("nothing") }, []),
         }
         var r = Reader.new(body)
         let id = usize.wrap(r.varint()!)
@@ -294,41 +302,7 @@ struct Rig {
 
 impl Rig {
     fn settle(mut self) {
-        let windows = os() == "windows"
-        let slow_ms = if windows { 10i64 } else { 5i64 }
-        var quiet = 0
-        loop {
-            var events = List<Event>()
-            self.net.poll(if quiet == 0 and not windows { 2i64 } else { slow_ms }, mut events)
-            if events.is_empty() {
-                quiet += 1
-                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 2000 {
-                    return
-                }
-            } else {
-                quiet = 0
-            }
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                for i in 0..self.clients.len() {
-                    match e {
-                        Event.Received(c) => {
-                            if c == self.clients[i].conn {
-                                _ = self.clients[i].codec.read_from(self.net, c)
-                            }
-                        },
-                        Event.Closed(c) => {
-                            if c == self.clients[i].conn {
-                                self.clients[i].closed = true
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            }
-        }
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
     fn send(mut self, client: usize, p: own List<u8>) {
@@ -345,9 +319,9 @@ impl Rig {
 
     fn join(mut self, name: String, client_lang: str) -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login })
+        self.clients.push(Client { io: BufferedPeer.new(conn), state: State.Login })
         let at = self.clients.len() - 1
-        self.settle()
+        self.clients[at].io.server_conn = some(loopback.accept(self.net, mut self.server, self.now, mut self.clients))
         let intention = ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
@@ -520,7 +494,7 @@ fn check_live_ingame_multilang() {
     rig2.settle()
 
     for c in rig.clients {
-        rig.net.close(c.conn)
+        rig.net.close(c.io.conn)
     }
 }
 

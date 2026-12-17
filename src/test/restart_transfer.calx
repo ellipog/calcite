@@ -22,7 +22,6 @@ import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
 import plugin.loader.{Notice, PluginHost}
-import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -42,10 +41,12 @@ import server.status.{ServerStatus}
 import std.crypto.{X25519Key}
 import std.fs.{make_dir_all, metadata, remove_dir_all, separator, set_mode, write}
 import std.net.{Conn, Event, Net}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.world.{read_compressed}
+import test.support.loopback
+import test.support.loopback.{BufferedPeer, Peer, Service}
 import world.pos.{BlockPos}
 
 fn check(got: String, want: String) {
@@ -159,6 +160,12 @@ impl Web {
     }
 }
 
+impl Service for Web {
+    fn poll(mut self) {
+        self.serve(0)
+    }
+}
+
 // What a server's made with, which its replay is made with too.
 struct Made {
     accepts_transfers: bool
@@ -197,9 +204,7 @@ fn new_server(link: own Link, m: Made, discovery: String, replay: bool) -> Netwo
 
 // A client: its connection, codec and state, and what it keeps of what it's sent.
 struct Client {
-    conn: Conn
-    codec: Codec
-    closed: bool
+    io: BufferedPeer
     state: State
     name: String
     pending_keys: SessionKeys?
@@ -220,17 +225,27 @@ struct Client {
     chat: usize
 }
 
+impl Peer for Client {
+    fn ends(self) -> (Conn, Conn?) { return self.io.ends() }
+    fn bytes_sent(self) -> u64 { return self.io.bytes_sent() }
+    fn is_closed(self) -> bool { return self.io.is_closed() }
+    fn receive(mut self, net: Net) -> bool { return self.io.receive(net) }
+    fn disconnected(mut self) { self.io.disconnected() }
+    fn server_closed(mut self) { self.io.server_closed() }
+    fn compressing(self) -> bool { return self.io.compressing() }
+}
+
 impl Client {
     fn send(mut self, net: Net, p: own List<u8>) {
-        net.write(self.conn, self.codec.encode(p)!)
+        self.io.send(net, p)
     }
 
     // The next packet it was sent, by name with its body; `nothing` or `closed` when there's
     // none.
     fn next(mut self) -> (String, List<u8>) {
-        let body = match self.codec.next()! {
+        let body = match self.io.next() {
             some(b) => b,
-            none => return (if self.closed { String("closed") } else { String("nothing") }, List<u8>()),
+            none => return (if self.io.closed { String("closed") } else { String("nothing") }, List<u8>()),
         }
         var r = Reader.new(body)
         let id = usize.wrap(r.varint()!)
@@ -325,43 +340,8 @@ impl Side {
         return Side { net: net, server: server, port: port, made: m.copy(), clients: List<Client>(), now: 0 }
     }
 
-    // Polls, and serves the web server, until nothing comes for 50 ms and the server's threads
-    // have handed back all they were asked for.
     fn settle(mut self, web: mut Web) {
-        var quiet = 0
-        loop {
-            web.serve(0)
-            var events = List<Event>()
-            self.net.poll(5, mut events)
-            if events.is_empty() {
-                quiet += 1
-                if (quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0) or quiet >= 12000 {
-                    return
-                }
-                continue
-            }
-            quiet = 0
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                for i in 0..self.clients.len() {
-                    match e {
-                        Event.Received(c) => {
-                            if c == self.clients[i].conn {
-                                _ = self.clients[i].codec.read_from(self.net, c)
-                            }
-                        },
-                        Event.Closed(c) => {
-                            if c == self.clients[i].conn {
-                                self.clients[i].closed = true
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            }
-        }
+        loopback.settle_with(self.net, mut self.server, self.now, mut self.clients, mut web)
     }
 
     fn tick(mut self, web: mut Web, ms: u64) {
@@ -387,9 +367,9 @@ impl Side {
     // A client that connects and sends its handshake, with `intent`, and its hello as `name`.
     fn connect(mut self, web: mut Web, name: String, intent: ClientIntent) -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: name.copy(), pending_keys: none, cookies: List<(String, List<u8>)>(), transfer: none, entity: -1, seen: String(), riding: List<i32>(), teleport: String(), chat: 0 })
+        self.clients.push(Client { io: BufferedPeer.new(conn), state: State.Login, name: name.copy(), pending_keys: none, cookies: List<(String, List<u8>)>(), transfer: none, entity: -1, seen: String(), riding: List<i32>(), teleport: String(), chat: 0 })
         let at = self.clients.len() - 1
-        self.settle(mut web)
+        self.clients[at].io.server_conn = some(loopback.accept(self.net, mut self.server, self.now, mut self.clients))
         let intention = ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: intent }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
@@ -426,7 +406,7 @@ impl Side {
                 self.clients[at].send(net, packet(ServerboundOptionsApplied {}, State.Login))
                 if let keys = self.clients[at].pending_keys.take() {
                     let ivs = iv_pair(keys.integrity_digest())
-                    self.clients[at].codec.start_encryption(keys.stream_a_to_b.copy(), ivs.server_to_client, keys.stream_b_to_a.copy(), ivs.client_to_server)
+                    self.clients[at].io.start_encryption(keys.stream_a_to_b.copy(), ivs.server_to_client, keys.stream_b_to_a.copy(), ivs.client_to_server)
                 }
                 self.settle(mut web)
                 continue
@@ -461,7 +441,7 @@ impl Side {
         check(finished, "login_finished")
         let net = self.net
         self.clients[at].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
-        self.clients[at].codec.start_compression(256)
+        self.clients[at].io.start_compression(256)
         self.settle(mut web)
         self.clients[at].state = State.Configuration
         self.send(mut web, at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
@@ -492,7 +472,7 @@ impl Side {
 
     // A player who leaves, their client closing the connection.
     fn leave(mut self, web: mut Web, at: usize) {
-        self.net.close(self.clients[at].conn)
+        self.clients[at].io.close(self.net)
         self.settle(mut web)
         self.tick(mut web, 50)
         _ = self.logs()
@@ -500,13 +480,13 @@ impl Side {
 
     // Settles till everything the saver was handed is written.
     fn saved(mut self, web: mut Web) {
-        for _ in 0..2000 {
-            if self.server.saves_away() == 0 {
-                return
-            }
-            self.settle(mut web)
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the saves never finished")
+            web.serve(0)
+            _ = loopback.step(self.net, mut self.server, self.now, mut self.clients, 50)
         }
-        panic("the saves never finished")
+        self.settle(mut web)
     }
 
     // Replays what the server was handed into another made the same way, without its world or
@@ -640,7 +620,7 @@ pub fn quiet_closing_join(root: String, host: own PluginHost) -> List<String> {
     var log = String()
     for _ in 0..20 {
         log.push_str(side.logs())
-        if side.clients[notch].closed { break }
+        if side.clients[notch].io.closed { break }
         side.tick(mut web, 50)
     }
     // No team yet: Notch is refused alone, not also closed by the scoreboard.
@@ -655,7 +635,7 @@ pub fn quiet_closing_join(root: String, host: own PluginHost) -> List<String> {
     let steve = side.come_back(mut web, "Steve", some(cookie), true)
     for _ in 0..20 {
         log.push_str(side.logs())
-        if side.clients[steve].closed { break }
+        if side.clients[steve].io.closed { break }
         side.tick(mut web, 50)
     }
     // The ticks after the close take Steve out.
@@ -663,7 +643,7 @@ pub fn quiet_closing_join(root: String, host: own PluginHost) -> List<String> {
     side.tick(mut web, 50)
     log.push_str(side.logs())
     let shown = log.replace(prefix, "<prefix>")
-    assert(side.clients[steve].closed, "the prefix didn't close Steve: {replies} {shown}")
+    assert(side.clients[steve].io.closed, "the prefix didn't close Steve: {replies} {shown}")
     assert(log.contains("Steve is back after the restart|"), "not a quiet transfer: {shown}")
     assert(not log.contains("joined the game") and not log.contains(" arrived|"), "a quiet transfer was announced: {shown}")
     var lines = List<String>()
@@ -721,7 +701,7 @@ fn fallback(web: mut Web) {
         // which can drop the transfer before the client reads it.
         let seen = a.clients[at].seen.copy()
         assert(seen.ends_with(" store_cookie transfer"), "{a.clients[at].name} was sent{seen}")
-        assert(not a.clients[at].closed, "{a.clients[at].name} was closed before it had the transfer in")
+        assert(not a.clients[at].io.closed, "{a.clients[at].name} was closed before it had the transfer in")
         let (host, port) = a.clients[at].transfer.copy() ?? panic("no transfer")
         check("{host}:{port}", "127.0.0.1:{b.port}")
         assert(a.clients[at].cookie(String("calcite:restart")) != none, "no cookie")
@@ -732,7 +712,7 @@ fn fallback(web: mut Web) {
     // with it.
     check("{a.server.seeing_off()}", "2")
     for at in [steve, alex] {
-        a.net.close(a.clients[at].conn)
+        a.clients[at].io.close(a.net)
     }
     a.settle(mut web)
     check("{a.server.seeing_off()}", "0")
@@ -963,7 +943,7 @@ fn told_instead(web: mut Web) {
     check(c2, "login_finished")
     let hot_net = hot.net
     hot.clients[configuring].send(hot_net, packet(ServerboundLoginAcknowledged {}, State.Login))
-    hot.clients[configuring].codec.start_compression(256)
+    hot.clients[configuring].io.start_compression(256)
     hot.settle(mut web)
     hot.clients[configuring].state = State.Configuration
     hot.clients[configuring].drain()
