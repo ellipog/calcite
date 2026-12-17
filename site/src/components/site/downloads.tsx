@@ -14,7 +14,7 @@ import {
 	DEFAULT_RELEASE_LINE,
 	detectTarget,
 	mb,
-	offersTarget,
+	targetAvailability,
 	RELEASE_LINES,
 	releaseDownloadBase,
 	startCommand,
@@ -47,6 +47,7 @@ export function Downloads({
 	setupTitle,
 	nightly,
 	archives,
+	releaseKnown,
 	release = DEFAULT_RELEASE_LINE,
 	releaseLines = RELEASE_LINES,
 	onReleaseChange,
@@ -56,6 +57,7 @@ export function Downloads({
 	setupTitle: string;
 	nightly: Nightly | null;
 	archives: ReadonlySet<string> | null;
+	releaseKnown: boolean;
 	release?: ReleaseLine;
 	releaseLines?: readonly ReleaseLine[];
 	onReleaseChange?: (tag: string) => void;
@@ -87,8 +89,9 @@ export function Downloads({
 
 	const target = TARGETS[selected];
 	const asset = nightly?.assets.find((a) => a.name === target.file) ?? null;
-	const missing = !offersTarget(target, archives);
-	const missingNote = target.cpu === 'legacy' ? d.legacyUnavailable : d.publishedNextNightly;
+	const availability = targetAvailability(target, archives);
+	const missing = availability !== 'available';
+	const missingNote = availability === 'unknown' ? d.availabilityUnknown : target.cpu === 'legacy' ? d.legacyUnavailable : d.publishedNextNightly;
 	const downloadBase = releaseDownloadBase(release.tag);
 
 	const copyHash = async (hash: string, file: string) => {
@@ -132,7 +135,7 @@ export function Downloads({
 				</div>
 			</div>
 			<Disclosure big className="rule-t" summary={`${d.allBuilds} · SHA-256`}>
-				<a className="link mb-4 inline-block text-sm" href={releasePageUrl(release.tag)}>{d.releaseNotes} ↗</a>
+				{releaseKnown && <a className="link mb-4 inline-block text-sm" href={releasePageUrl(release.tag)}>{d.releaseNotes} ↗</a>}
 				{asset && <p className="mb-4 break-all font-mono text-xs">{target.file} · {asset.sha256}</p>}
 				<Table
 					stack
@@ -140,7 +143,7 @@ export function Downloads({
 					columns={[{ label: d.colSystem }, { label: d.colArch }, { label: d.colArchive }, { label: d.colSize, num: true }, { label: d.colSha }]}
 					rows={TARGET_LIST.map((t) => {
 						const a = nightly?.assets.find((x) => x.name === t.file) ?? null;
-						const unavailable = !offersTarget(t, archives);
+						const status = targetAvailability(t, archives);
 						return [
 							<button key="sys" type="button" onClick={() => choose(t.id)} className="text-left text-ink hover:underline hover:decoration-2 hover:underline-offset-4">
 								{t.osLabel}
@@ -149,9 +152,9 @@ export function Downloads({
 							<span key="arch" className="font-mono text-sm">
 								{t.archLabel}
 							</span>,
-							unavailable ? (
+							status !== 'available' ? (
 								<span key="file" className="font-mono text-sm text-soft">
-									{t.file} <span className="text-xs">{t.cpu === 'legacy' ? d.legacyUnavailableTag : d.nextNightlyTag}</span>
+									{t.file} <span className="text-xs">{status === 'unknown' ? d.availabilityUnknown : t.cpu === 'legacy' ? d.legacyUnavailableTag : d.nextNightlyTag}</span>
 								</span>
 							) : (
 								<a key="file" href={downloadBase + t.file} className="link font-mono text-sm">

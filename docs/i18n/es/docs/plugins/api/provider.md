@@ -188,7 +188,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## provider_claim_ops
 
-Limita una reclamación `combat` o `block_rules` de este plugin a ciertas operaciones del proveedor. Para las demás no se llama al plugin y se ejecuta el resto de la cadena como si no existiera. Sin límite cubre todas las operaciones. Una reclamación de otro proveedor devuelve `unsupported`; si no es de este plugin, devuelve `stale_handle`.
+Limita una reclamación `combat`, `block_rules` o `fluid_rules` de este plugin a ciertas operaciones del proveedor. Para las demás no se llama al plugin y se ejecuta el resto de la cadena como si no existiera. Sin límite cubre todas las operaciones. Una reclamación de otro proveedor devuelve `unsupported`; si no es de este plugin, devuelve `stale_handle`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -230,7 +230,7 @@ Lee un archivo regular del almacén actual. Si no existe, devuelve `not_found`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 174 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -249,7 +249,7 @@ Reemplaza atómicamente un archivo regular del almacén actual.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 175 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
@@ -269,7 +269,7 @@ Mueve atómicamente un archivo regular dentro del almacén actual.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 176 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -289,7 +289,7 @@ Elimina un archivo regular del almacén actual.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 177 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
@@ -308,7 +308,7 @@ Hace persistente un archivo o directorio del almacén.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 178 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);

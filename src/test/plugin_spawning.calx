@@ -1,0 +1,187 @@
+module test.plugin_spawning
+
+import nbt.tag.{Tag}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.spawning.{spawn_choices, spawning_input}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build, mob_server}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.support.plugin_spawning_fixture.{SPAWNING_FIXTURE}
+import world.mob.{PHANTOM}
+
+fn fixtures(dir: String, calx: String, wasm: bool) {
+    let mode = if wasm { "wasm" } else { "native" }
+    let dest = join(dir.copy(), String(mode))
+    let source = if wasm { "wasm-src" } else { "native-src" }
+    build(dir, calx, source, "spawning_test", String(SPAWNING_FIXTURE), dest.copy(), wasm: wasm)
+    let extension = if wasm { "wasm" } else { native_ext() }
+    copy(join(dest.copy(), "spawning_test.{extension}"), join(dest.copy(), "spawning_wrap.{extension}"))!
+    write_text(join(dest, "spawning_wrap.toml"), "id = \"spawning_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+}
+
+fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    var s = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
+        universe: join(dir, "universe-{name}"), trusted: ["spawning_test", "spawning_wrap"], replays: replaying,
+    }
+    s.budgets.tick_ms = 5000
+    if mode == "wasm" { s.wasm = some(WasmConfig { library: variable("CALCITE_TEST_WASMTIME"), allow_download: true }) }
+    var h = PluginHost.start(s, [])
+    assert(h.plugins.len() == 2, "expected both {mode} plugins: {h.take_notices()}")
+    for p in h.plugins { assert(p.runtime == mode, "expected {mode}, got {p.runtime}") }
+    h.bind_registries(v.registries.copy())
+    _ = h.take_notices()
+    return h
+}
+
+fn traces(notices: List<Notice>) -> List<String> {
+    var rows = List<String>()
+    for n in notices {
+        if let Notice.Log(id, _, line) = n { rows.push("{id} {line}") }
+        if let Notice.Faulted(f) = n { panic("{f}") }
+    }
+    return rows
+}
+
+fn scene(v: Vanilla, dir: String, mode: str, record: bool, unhoisted: bool, split: bool = false) -> (List<String>, List<u8>) {
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    let name = if split { "split" } else { mode }
+    var server = mob_server(v, link, join(dir.copy(), "world-{name}"))
+    server.set_force_unhoisted_spawning_for_test(unhoisted)
+    if split { server.enable_live_actors() }
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(v, dir, name, mode, false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "difficulty hard", "gamerule spawn_monsters true", "gamerule advance_time false", "time set 18000", "gamerule random_tick_speed 0"] {
+        rig.console(String(c))
+    }
+    rig.console(String("forceload add -32 -32 47 47"))
+    _ = rig.join(String("Spawning"), some(160))
+    if split {
+        let east = rig.join(String("East"), some(200))
+        rig.console(String("tp East 1024 -60 0"))
+        rig.accept_pending(east)
+    }
+    rig.tick_n(40)
+    if split {
+        let (owners, actors) = rig.server.lockstep_region_counts()
+        assert(owners == 2 and actors == 2, "expected two live spawning regions, got {owners} owners and {actors} actors")
+    }
+    rig.console(String("gamerule spawn_mobs true"))
+    rig.console(String("gamerule spawn_monsters false"))
+    rig.console(String("gamerule spawn_monsters true"))
+    rig.tick_n(10)
+    rig.console(String("gamerule spawn_mobs false"))
+    var rows = List<String>()
+    if let dr = mut rig.server.driver.value { rows = traces(dr.host.take_notices()) }
+    for id in ["spawning_test", "spawning_wrap"] {
+        assert(rows.contains("{id} spawning op 0"), "missing natural call for {id}: {rows}")
+    }
+    if split {
+        stopped(mut rig)
+        return (rows, [])
+    }
+    for id in ["spawning_test", "spawning_wrap"] {
+        assert(rows.filter(|line| line == "{id} spawning op 1").len() == 1, "expected one due phantom call for {id}: {rows}")
+    }
+    let mobs = rig.server.mob_snapshot_for_test(0)
+    assert(mobs.filter(|mob| mob.contains(":{PHANTOM}:")).len() == 1, "expected the replacement phantom: {mobs}")
+    if not record {
+        rig.console(String("fill 12 -41 2 36 -41 14 minecraft:grass_block"))
+        rig.server.special_setup_for_test(0)
+        for query in [
+            #"@e[type=minecraft:pillager,nbt={PatrolLeader:1b,Patrolling:1b}]"#,
+            #"@e[type=minecraft:wandering_trader,nbt={home_radius:16,DespawnDelay:48000}]"#,
+        ] {
+            rig.server.rcon("execute if entity {query}")
+            let reply = rig.server.rcon_reply()
+            assert(reply.contains("Test passed"), "missing source setup for {query}: {reply}")
+        }
+        rig.server.rcon(String("data get entity @e[type=minecraft:trader_llama,limit=1] leash"))
+        let leash = rig.server.rcon_reply()
+        assert(leash.contains("following entity data"), "the trader did not get a leashed llama: {leash}")
+    }
+    let log = if record {
+        _ = rig.server.take_logs()
+        rig.server.take_log()
+    } else { [] }
+    stopped(mut rig)
+    return (rows, log)
+}
+
+fn wire() {
+    assert(spawning_input(1, JavaHashMap<String, Tag>()) == [1u8, 0, 0, 0, 10, 0])
+    let empty: List<u8> = [9, 0, 0, 0, 0, 0]
+    assert(spawn_choices(empty) != none and spawn_choices([0]) == none)
+    var bad = empty.copy()
+    bad.push(0)
+    assert(spawn_choices(bad) == none)
+    var entity = JavaHashMap<String, Tag>()
+    entity.insert(String("type"), Tag.Str(String("minecraft:zombie")))
+    entity.insert(String("pos"), Tag.List([Tag.Double(25.5), Tag.Double(64.0), Tag.Double(-12.5)]))
+    entity.insert(String("nbt"), Tag.Compound(JavaHashMap<String, Tag>()))
+    var bytes = List<u8>()
+    Tag.List([Tag.Compound(entity.copy())]).write_any(mut bytes)!
+    let choices = spawn_choices(bytes) else panic("valid spawn list rejected")
+    assert(choices.len() == 1 and choices[0].kind == "minecraft:zombie" and choices[0].z == -12.5)
+    var reserved = JavaHashMap<String, Tag>()
+    reserved.insert(String("RaidId"), Tag.Int(1))
+    entity.insert(String("nbt"), Tag.Compound(reserved))
+    bytes.clear()
+    Tag.List([Tag.Compound(entity)]).write_any(mut bytes)!
+    assert(spawn_choices(bytes) == none, "spawning must not attach a mob to a raid")
+}
+
+fn exercise(dir: String) {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let (recorded, log) = scene(v, dir.copy(), "native", true, false)
+    set_workers(4)
+    var replay = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-replay"))
+    replay.install_plugins(host(v, dir.copy(), "replay", "native", true))
+    let result = replay.replay_all()
+    assert(result.same(), "spawning replay differs: {result.to_string()}")
+    let dr = mut replay.driver.value else panic("no host after replay")
+    assert(traces(dr.host.take_notices()) == recorded, "provider call order differs on replay")
+    _ = scene(v, dir.copy(), "native", false, false, split: true)
+    println("ok natural spawning providers with two live regions")
+    set_workers(1)
+    if is_dir(join(dir.copy(), String("wasm"))) {
+        _ = scene(v, dir, "wasm", false, true)
+        println("ok spawning on native and Wasmtime, replay 1 to 4 workers")
+    } else {
+        assert(variable("CI") == none, "spawning Wasmtime fixtures are required on CI")
+    }
+    set_workers(original)
+}
+
+pub fn main() {
+    wire()
+    if let dir = variable("CALCITE_SPAWNING_FIXTURES") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? which("calx") else panic("spawning fixtures need calx")
+    make_dir_all(dir.copy())!
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    fixtures(dir.copy(), calx.copy(), false)
+    if which("wasm-ld") != none { fixtures(dir.copy(), calx, true) }
+    let child = Command.new(current_exe()).arg("plugin_spawning").env("CALCITE_SPAWNING_FIXTURES", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print("{child.text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

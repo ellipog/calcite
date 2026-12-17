@@ -596,6 +596,7 @@ struct Tables {
     waterlogged_blocks: BlockSet
     containers: BlockSet
     dynamic: BlockSet
+    lid_blocks: List<bool>
     parents: List<u32>
     poi_types: Map<u32, i32>
     // Each block's block entity type, as an index into `entity_names`.
@@ -645,7 +646,37 @@ struct Tables {
     plain_class: u32
     exp_flags: List<u16>
     loot_tables: List<String?>
+    wire_power_of: List<u8>
+    wire_mask_of: List<u8>
+    wire_power_prop: Prop?
+    facing_of_state: List<i8>
+    state_bits: List<u8>
+    powered_flip: List<u32>
+    lit_flip: List<u32>
+    enabled_flip: List<u32>
+    delay_of_state: List<u8>
+    tick_kind_of: List<u8>
+    neighbour_kind_of: List<u8>
+    block_fast_bits: List<u8>
 }
+
+pub const TICK_OTHER: u8 = 0
+pub const TICK_NONE: u8 = 1
+pub const TICK_OBSERVER: u8 = 2
+pub const TICK_DIODE: u8 = 3
+pub const TICK_COMPARATOR: u8 = 4
+pub const TICK_LAMP: u8 = 5
+pub const TICK_TORCH: u8 = 6
+
+pub const NEIGH_OTHER: u8 = 0
+pub const NEIGH_NONE: u8 = 1
+pub const NEIGH_DIODE: u8 = 2
+pub const NEIGH_LAMP: u8 = 3
+pub const NEIGH_TORCH: u8 = 4
+pub const NEIGH_PISTON: u8 = 5
+pub const NEIGH_HOPPER: u8 = 6
+pub const NEIGH_DISPENSER: u8 = 7
+pub const NEIGH_WIRE: u8 = 8
 
 // The block and fluid tags as a registry binds them, which every copy of the facts made with them
 // shares, and which `/reload` binds again (CAL-880).
@@ -1125,6 +1156,196 @@ impl Facts {
                 multiface_faces[st] = mask
             }
         }
+        // Flat per-state property tables for redstone, hoppers, pistons, and furnaces so hot
+        // tick paths read common properties in O(1) without String allocations or codec scans.
+        let state_total = block.len()
+        var wire_power_of = List<u8>()
+        var wire_mask_of = List<u8>()
+        var facing_of_state = List<i8>()
+        var state_bits = List<u8>()
+        var powered_flip = List<u32>()
+        var lit_flip = List<u32>()
+        var enabled_flip = List<u32>()
+        var delay_of_state = List<u8>()
+        wire_power_of.reserve(state_total)
+        wire_mask_of.reserve(state_total)
+        facing_of_state.reserve(state_total)
+        state_bits.reserve(state_total)
+        powered_flip.reserve(state_total)
+        lit_flip.reserve(state_total)
+        enabled_flip.reserve(state_total)
+        delay_of_state.reserve(state_total)
+        for st in 0..state_total {
+            wire_power_of.push(0u8)
+            wire_mask_of.push(0u8)
+            facing_of_state.push(-1i8)
+            state_bits.push(0u8)
+            powered_flip.push(u32.wrap(st))
+            lit_flip.push(u32.wrap(st))
+            enabled_flip.push(u32.wrap(st))
+            delay_of_state.push(0u8)
+        }
+        let wire_block = known.redstone_wire
+        let wire_power_prop = codec.prop(wire_block, String("power"))
+        let wire_n_prop = codec.prop(wire_block, String("north"))
+        let wire_s_prop = codec.prop(wire_block, String("south"))
+        let wire_w_prop = codec.prop(wire_block, String("west"))
+        let wire_e_prop = codec.prop(wire_block, String("east"))
+        var prev_b: u32 = u32.MAX
+        var p_facing: Prop? = none
+        var p_enabled: Prop? = none
+        var p_powered: Prop? = none
+        var p_lit: Prop? = none
+        var p_extended: Prop? = none
+        var p_locked: Prop? = none
+        var p_mode: Prop? = none
+        var p_delay: Prop? = none
+        for st in 0..state_total {
+            let b = u32(block[st])
+            if b != prev_b {
+                prev_b = b
+                p_facing = codec.prop(b, String("facing"))
+                p_enabled = codec.prop(b, String("enabled"))
+                p_powered = codec.prop(b, String("powered"))
+                p_lit = codec.prop(b, String("lit"))
+                p_extended = codec.prop(b, String("extended"))
+                p_locked = codec.prop(b, String("locked"))
+                p_mode = codec.prop(b, String("mode"))
+                p_delay = codec.prop(b, String("delay"))
+            }
+            let stu = u32.wrap(st)
+            if b == wire_block {
+                if let pp = wire_power_prop {
+                    wire_power_of[st] = u8.wrap(pp.get(stu))
+                }
+                var wm: u8 = 0u8
+                if let pn = wire_n_prop {
+                    if codec.value_name(pn, pn.get(stu)) != "none" { wm = wm | 1u8 }
+                }
+                if let ps = wire_s_prop {
+                    if codec.value_name(ps, ps.get(stu)) != "none" { wm = wm | 2u8 }
+                }
+                if let pw = wire_w_prop {
+                    if codec.value_name(pw, pw.get(stu)) != "none" { wm = wm | 4u8 }
+                }
+                if let pe = wire_e_prop {
+                    if codec.value_name(pe, pe.get(stu)) != "none" { wm = wm | 8u8 }
+                }
+                if wm == 0u8 { wm = wm | 16u8 }
+                if (wm & 15u8) == 15u8 { wm = wm | 32u8 }
+                wire_mask_of[st] = wm
+            }
+            if let pf = p_facing {
+                if let dir = direction_named(codec.value_name(pf, pf.get(stu))) {
+                    facing_of_state[st] = i8.wrap(dir)
+                }
+            }
+            var bits: u8 = 0u8
+            if let pe = p_enabled {
+                let v = pe.get(stu)
+                if v == 0 {
+                    bits = bits | 1u8
+                    enabled_flip[st] = pe.set(stu, 1)
+                } else {
+                    enabled_flip[st] = pe.set(stu, 0)
+                }
+            }
+            if let pp = p_powered {
+                let v = pp.get(stu)
+                if v == 0 {
+                    bits = bits | 2u8
+                    powered_flip[st] = pp.set(stu, 1)
+                } else {
+                    powered_flip[st] = pp.set(stu, 0)
+                }
+            }
+            if let pl = p_lit {
+                let v = pl.get(stu)
+                if v == 0 {
+                    bits = bits | 4u8
+                    lit_flip[st] = pl.set(stu, 1)
+                } else {
+                    lit_flip[st] = pl.set(stu, 0)
+                }
+            }
+            if let px = p_extended {
+                if px.get(stu) == 0 { bits = bits | 8u8 }
+            }
+            if let pk = p_locked {
+                if pk.get(stu) == 0 { bits = bits | 16u8 }
+            }
+            if let pm = p_mode {
+                if codec.value_name(pm, pm.get(stu)) == "subtract" { bits = bits | 32u8 }
+            }
+            if let pd = p_delay {
+                delay_of_state[st] = u8.wrap(pd.get(stu) + 1)
+            }
+            state_bits[st] = bits
+        }
+        let ticks_arr = tick_classes()
+        let neigh_arr = neighbour_classes()
+        let place_arr = place_classes()
+        var tick_kind_of = List<u8>()
+        var neighbour_kind_of = List<u8>()
+        var block_fast_bits = List<u8>()
+        let block_total = usize(count)
+        let dynamic = BlockSet.of(block_ids(dynamic_shape_blocks()), count)
+        var lid_blocks = List<bool>()
+        tick_kind_of.reserve(block_total)
+        neighbour_kind_of.reserve(block_total)
+        block_fast_bits.reserve(block_total)
+        lid_blocks.reserve(block_total)
+        for bi in 0..block_total {
+            let tk: u8 = match names[usize(ticks_arr[bi])].copy() {
+                "BlockBehaviour" => TICK_NONE,
+                "ObserverBlock" => TICK_OBSERVER,
+                "DiodeBlock" => TICK_DIODE,
+                "ComparatorBlock" => TICK_COMPARATOR,
+                "RedstoneLampBlock" => TICK_LAMP,
+                "RedstoneTorchBlock" => TICK_TORCH,
+                _ => TICK_OTHER,
+            }
+            tick_kind_of.push(tk)
+            let nk: u8 = match names[usize(neigh_arr[bi])].copy() {
+                "BlockBehaviour" => NEIGH_NONE,
+                "DiodeBlock" => NEIGH_DIODE,
+                "RedstoneLampBlock" => NEIGH_LAMP,
+                "RedstoneTorchBlock" => NEIGH_TORCH,
+                "PistonBaseBlock" => NEIGH_PISTON,
+                "HopperBlock" => NEIGH_HOPPER,
+                "DispenserBlock" => NEIGH_DISPENSER,
+                "RedstoneWireBlock" => NEIGH_WIRE,
+                _ => NEIGH_OTHER,
+            }
+            neighbour_kind_of.push(nk)
+            var fb: u8 = 0u8
+            let pc = names[usize(place_arr[bi])].copy()
+            if pc == "RedstoneWireBlock" or pc == "ObserverBlock" or pc == "HopperBlock" or pc == "PistonBaseBlock" or pc == "CopperBulbBlock" {
+                fb = fb | 8u8
+            }
+            var has_lid = false
+            if dynamic.contains(u32.wrap(bi)) {
+                var lid_class = usize(classes[bi])
+                while lid_class < names.len() {
+                    if names[lid_class] == "ShulkerBoxBlock" {
+                        has_lid = true
+                        break
+                    }
+                    lid_class = usize(parents[lid_class])
+                }
+            }
+            lid_blocks.push(has_lid)
+            var cls = classes[bi]
+            while usize(cls) < names.len() {
+                if names[usize(cls)] == "BaseRailBlock" { fb = fb | 1u8 }
+                if names[usize(cls)] == "ObserverBlock" { fb = fb | 2u8 }
+                if names[usize(cls)] == "RedstoneWallTorchBlock" { fb = fb | 4u8 }
+                let next_cls = parents[usize(cls)]
+                if next_cls == cls { break }
+                cls = next_cls
+            }
+            block_fast_bits.push(fb)
+        }
         return Facts {
             codec: codec,
             table: table,
@@ -1168,7 +1389,8 @@ impl Facts {
                 burn: burn,
                 waterlogged_blocks: BlockSet.of(block_ids(waterloggable_blocks()), count),
                 containers: BlockSet.of(block_ids(liquid_containers()), count),
-                dynamic: BlockSet.of(block_ids(dynamic_shape_blocks()), count),
+                dynamic: dynamic,
+                lid_blocks: lid_blocks,
                 names: names,
                 parents: parents,
                 poi_types: poi,
@@ -1205,6 +1427,18 @@ impl Facts {
                 plain_class: plain_class,
                 exp_flags: exp_flags,
                 loot_tables: loot_tables,
+                wire_power_of: wire_power_of,
+                wire_mask_of: wire_mask_of,
+                wire_power_prop: wire_power_prop,
+                facing_of_state: facing_of_state,
+                state_bits: state_bits,
+                powered_flip: powered_flip,
+                lit_flip: lit_flip,
+                enabled_flip: enabled_flip,
+                delay_of_state: delay_of_state,
+                tick_kind_of: tick_kind_of,
+                neighbour_kind_of: neighbour_kind_of,
+                block_fast_bits: block_fast_bits,
             }),
             tags: Shared(TagTables.of(blocks, fluids, count)),
         }
@@ -1272,11 +1506,15 @@ impl Facts {
             t.shapes.push(t.shapes[from])
             t.neighbours.push(t.neighbours[from])
             t.plain_neighbours.push(t.plain_neighbours[from] and b.callbacks & BLOCK_NEIGHBOR == 0)
+            t.lid_blocks.push(t.lid_blocks[from])
             t.places.push(t.places[from])
             t.removals.push(t.removals[from])
             t.ticks.push(t.ticks[from])
             t.random_ticks.push(t.random_ticks[from])
             t.precipitation.push(t.precipitation[from])
+            t.tick_kind_of.push(t.tick_kind_of[from])
+            t.neighbour_kind_of.push(t.neighbour_kind_of[from])
+            t.block_fast_bits.push(t.block_fast_bits[from])
             t.signal_kinds.push(t.signal_kinds[from])
             t.analogs.push(t.analogs[from])
             t.push_reactions.push(t.push_reactions[from])
@@ -1731,6 +1969,11 @@ impl Facts {
         return some(self.t.value.entity_names[usize(i)].copy())
     }
 
+    pub fn block_entity_kind_is(self, block: u32, name: String) -> bool {
+        let i = self.t.value.entity_kinds.get(block) else return false
+        return self.t.value.entity_names[usize(i)] == name
+    }
+
     /// The type of the block's block entity, by its place among the types, or -1 if it has none:
     /// what `BlockEntityType.isValid` holds a block entity's block to, without its name made
     /// (CAL-130).
@@ -1892,8 +2135,7 @@ impl Facts {
     /// `ShulkerBoxBlock.getBlockSupportShape`, which its dynamic shape has `isFaceSturdy` read
     /// every time rather than the state's cache (CAL-747).
     pub fn lidded(self, state: u32) -> bool {
-        let block = self.block(state)
-        return self.dynamic_shape(block) and self.is_a(block, "ShulkerBoxBlock") and not self.table.overrides_collision(state)
+        return self.t.value.lid_blocks[usize(self.block(state))] and not self.table.overrides_collision(state)
     }
 
     /// `isFaceSturdy` toward `d` of the shulker box `state` while its lid isn't closed, any
@@ -2085,7 +2327,7 @@ impl Facts {
             return state
         }
         if let p = self.t.value.multiface_dir_props[usize(slot) * 6 + usize.wrap(d)] {
-            return p.set(state, if value { 0 } else { 1 })
+            return self.set_bool_value(state, p, value)
         }
         return state
     }
@@ -2097,7 +2339,7 @@ impl Facts {
             return state
         }
         if let p = self.t.value.multiface_wl_props[usize(slot)] {
-            return p.set(state, if value { 0 } else { 1 })
+            return self.set_bool_value(state, p, value)
         }
         return state
     }
@@ -2372,6 +2614,17 @@ impl Facts {
         return false
     }
 
+    pub fn is_a_str(self, block: u32, name: str) -> bool {
+        var c = usize(self.t.value.classes[usize(block)])
+        while c < self.t.value.names.len() {
+            if self.t.value.names[c] == name {
+                return true
+            }
+            c = usize(self.t.value.parents[c])
+        }
+        return false
+    }
+
     /// Whether the state's collision shape covers its face toward `d` whole: `Block.isFaceFull`.
     pub fn collision_face_full(self, state: u32, d: i32) -> bool {
         return self.t.value.facts[usize(state)] & (1u32 << (COLLISION_FACE_SHIFT + u32.wrap(d))) != 0
@@ -2452,7 +2705,8 @@ impl Facts {
     /// The state's value of its boolean property `name`, false if it has none.
     pub fn get_bool(self, state: u32, name: String) -> bool {
         let p = self.prop(state, name) else return false
-        return p.get(state) == 0
+        if usize(state) < self.t.value.state_bits.len() { return p.get(state) == 0 }
+        return self.codec.index_of(p, "true") == some(p.get(state))
     }
 
     /// The state's value of its integer property `name`.
@@ -2473,17 +2727,24 @@ impl Facts {
         return self.prop(state, name) != none
     }
 
-    /// The state with its boolean property `name` set to `value`: `setValue`, which vanilla
-    /// throws on for a block without it.
+    /// The state with its boolean property `name` set to `value`. On a custom block, an
+    /// inherited operation leaves the state unchanged if it lacks the property or value.
     pub fn with_bool(self, state: u32, name: String, value: bool) -> u32 ! Thrown {
+        if usize(state) >= self.t.value.state_bits.len() { return self.try_bool(state, name, value) }
         let p = self.prop(state, name) else fail self.no_property(name, state)
         return p.set(state, if value { 0 } else { 1 })
     }
 
-    /// `trySetValue`: the state unchanged if its block has no such property.
+    /// `trySetValue`: the state unchanged if its block has no such property or value.
     pub fn try_bool(self, state: u32, name: String, value: bool) -> u32 {
         let p = self.prop(state, name) else return state
-        return p.set(state, if value { 0 } else { 1 })
+        return self.set_bool_value(state, p, value)
+    }
+
+    fn set_bool_value(self, state: u32, p: Prop, value: bool) -> u32 {
+        if usize(state) < self.t.value.state_bits.len() { return p.set(state, if value { 0 } else { 1 }) }
+        let index = self.codec.index_of(p, if value { "true" } else { "false" }) else return state
+        return p.set(state, index)
     }
 
     /// The state with its integer property `name` set to `value`.
@@ -2509,6 +2770,242 @@ impl Facts {
         let p = self.prop(state, name) else return state
         let i = self.codec.index_of(p, value) else return state
         return p.set(state, i)
+    }
+
+    pub fn wire_power(self, state: u32) -> i32 {
+        let i = usize(state)
+        if i < self.t.value.wire_power_of.len() {
+            return i32(self.t.value.wire_power_of[i])
+        }
+        return self.wire_power_custom(state)
+    }
+
+    fn wire_power_custom(self, state: u32) -> i32 {
+        let block = self.block(state)
+        return if self.signal_kind(block) == SIGNAL_WIRE { self.get_int(state, String("power")) ?? 0 } else { 0 }
+    }
+
+    pub fn wire_side_mask(self, state: u32) -> u8 {
+        let i = usize(state)
+        if i < self.t.value.wire_mask_of.len() {
+            return self.t.value.wire_mask_of[i]
+        }
+        return self.wire_side_mask_custom(state)
+    }
+
+    fn wire_side_mask_custom(self, state: u32) -> u8 {
+        let block = self.block(state)
+        if self.signal_kind(block) != SIGNAL_WIRE {
+            return 0u8
+        }
+        var mask: u8 = 0u8
+        if let name = self.get_name(state, String("north")) {
+            if name != "none" { mask = mask | 1u8 }
+        }
+        if let name = self.get_name(state, String("south")) {
+            if name != "none" { mask = mask | 2u8 }
+        }
+        if let name = self.get_name(state, String("west")) {
+            if name != "none" { mask = mask | 4u8 }
+        }
+        if let name = self.get_name(state, String("east")) {
+            if name != "none" { mask = mask | 8u8 }
+        }
+        if mask == 0u8 { mask = mask | 16u8 }
+        if (mask & 15u8) == 15u8 { mask = mask | 32u8 }
+        return mask
+    }
+
+    pub fn wire_is_dot(self, state: u32) -> bool {
+        return (self.wire_side_mask(state) & 16u8) != 0u8
+    }
+
+    pub fn wire_is_cross(self, state: u32) -> bool {
+        return (self.wire_side_mask(state) & 32u8) != 0u8
+    }
+
+    pub fn wire_with_power(self, state: u32, power: i32) -> u32 {
+        if usize(state) < self.t.value.wire_power_of.len() {
+            if let p = self.t.value.wire_power_prop {
+                return p.set(state, u32.wrap(power))
+            }
+        }
+        return self.wire_with_power_custom(state, power)
+    }
+
+    fn wire_with_power_custom(self, state: u32, power: i32) -> u32 {
+        let p = self.prop(state, String("power")) else return state
+        let low = self.codec.int_start(p) else return state
+        let value = power - low
+        if value < 0 or u32.wrap(value) >= p.count {
+            return state
+        }
+        return p.set(state, u32.wrap(value))
+    }
+
+    pub fn state_facing(self, state: u32) -> i32 {
+        let i = usize(state)
+        if i < self.t.value.facing_of_state.len() {
+            return i32(self.t.value.facing_of_state[i])
+        }
+        return self.state_facing_custom(state)
+    }
+
+    fn state_facing_custom(self, state: u32) -> i32 {
+        return facing_in(self.codec, self.block(state), state)
+    }
+
+    pub fn state_enabled(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.t.value.state_bits.len() {
+            return (self.t.value.state_bits[i] & 1u8) != 0u8
+        }
+        return self.state_enabled_custom(state)
+    }
+
+    fn state_enabled_custom(self, state: u32) -> bool {
+        return self.get_bool(state, String("enabled"))
+    }
+
+    pub fn state_powered(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.t.value.state_bits.len() {
+            return (self.t.value.state_bits[i] & 2u8) != 0u8
+        }
+        return self.state_powered_custom(state)
+    }
+
+    fn state_powered_custom(self, state: u32) -> bool {
+        return self.get_bool(state, String("powered"))
+    }
+
+    pub fn state_lit(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.t.value.state_bits.len() {
+            return (self.t.value.state_bits[i] & 4u8) != 0u8
+        }
+        return self.state_lit_custom(state)
+    }
+
+    fn state_lit_custom(self, state: u32) -> bool {
+        return self.get_bool(state, String("lit"))
+    }
+
+    pub fn state_extended(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.t.value.state_bits.len() {
+            return (self.t.value.state_bits[i] & 8u8) != 0u8
+        }
+        return self.state_extended_custom(state)
+    }
+
+    fn state_extended_custom(self, state: u32) -> bool {
+        return self.get_bool(state, String("extended"))
+    }
+
+    pub fn state_locked(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.t.value.state_bits.len() {
+            return (self.t.value.state_bits[i] & 16u8) != 0u8
+        }
+        return self.state_locked_custom(state)
+    }
+
+    fn state_locked_custom(self, state: u32) -> bool {
+        return self.get_bool(state, String("locked"))
+    }
+
+    pub fn state_subtract(self, state: u32) -> bool {
+        let i = usize(state)
+        if i < self.t.value.state_bits.len() {
+            return (self.t.value.state_bits[i] & 32u8) != 0u8
+        }
+        return self.state_subtract_custom(state)
+    }
+
+    fn state_subtract_custom(self, state: u32) -> bool {
+        return self.get_name(state, String("mode")) == some(String("subtract"))
+    }
+
+    pub fn with_powered_fast(self, state: u32, on: bool) -> u32 {
+        let i = usize(state)
+        if i < self.t.value.powered_flip.len() {
+            let cur = (self.t.value.state_bits[i] & 2u8) != 0u8
+            return if cur == on { state } else { self.t.value.powered_flip[i] }
+        }
+        return self.with_powered_fast_custom(state, on)
+    }
+
+    fn with_powered_fast_custom(self, state: u32, on: bool) -> u32 {
+        return self.try_bool(state, String("powered"), on)
+    }
+
+    pub fn with_lit_fast(self, state: u32, on: bool) -> u32 {
+        let i = usize(state)
+        if i < self.t.value.lit_flip.len() {
+            let cur = (self.t.value.state_bits[i] & 4u8) != 0u8
+            return if cur == on { state } else { self.t.value.lit_flip[i] }
+        }
+        return self.with_lit_fast_custom(state, on)
+    }
+
+    fn with_lit_fast_custom(self, state: u32, on: bool) -> u32 {
+        return self.try_bool(state, String("lit"), on)
+    }
+
+    pub fn with_enabled_fast(self, state: u32, on: bool) -> u32 {
+        let i = usize(state)
+        if i < self.t.value.enabled_flip.len() {
+            let cur = (self.t.value.state_bits[i] & 1u8) != 0u8
+            return if cur == on { state } else { self.t.value.enabled_flip[i] }
+        }
+        return self.with_enabled_fast_custom(state, on)
+    }
+
+    fn with_enabled_fast_custom(self, state: u32, on: bool) -> u32 {
+        return self.try_bool(state, String("enabled"), on)
+    }
+
+    pub fn state_delay(self, state: u32) -> i32 {
+        let i = usize(state)
+        if i < self.t.value.delay_of_state.len() {
+            return i32(self.t.value.delay_of_state[i])
+        }
+        return self.state_delay_custom(state)
+    }
+
+    fn state_delay_custom(self, state: u32) -> i32 {
+        return self.get_int(state, String("delay")) ?? 1
+    }
+
+    pub fn tick_kind(self, block: u32) -> u8 {
+        let i = usize(block)
+        return if i < self.t.value.tick_kind_of.len() { self.t.value.tick_kind_of[i] } else { TICK_OTHER }
+    }
+
+    pub fn neighbour_kind(self, block: u32) -> u8 {
+        let i = usize(block)
+        return if i < self.t.value.neighbour_kind_of.len() { self.t.value.neighbour_kind_of[i] } else { NEIGH_OTHER }
+    }
+
+    pub fn is_rail(self, block: u32) -> bool {
+        let i = usize(block)
+        return i < self.t.value.block_fast_bits.len() and (self.t.value.block_fast_bits[i] & 1u8) != 0u8
+    }
+
+    pub fn is_observer(self, block: u32) -> bool {
+        let i = usize(block)
+        return i < self.t.value.block_fast_bits.len() and (self.t.value.block_fast_bits[i] & 2u8) != 0u8
+    }
+
+    pub fn is_wall_torch(self, block: u32) -> bool {
+        let i = usize(block)
+        return i < self.t.value.block_fast_bits.len() and (self.t.value.block_fast_bits[i] & 4u8) != 0u8
+    }
+
+    pub fn place_ignores_same_block(self, block: u32) -> bool {
+        let i = usize(block)
+        return i < self.t.value.block_fast_bits.len() and (self.t.value.block_fast_bits[i] & 8u8) != 0u8
     }
 
     // What `setValue` throws for a property the state doesn't have.

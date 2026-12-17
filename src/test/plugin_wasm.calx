@@ -16,7 +16,7 @@ import plugin.abi_v1.{
     STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, status_name,
 }
 import plugin.host.{HostBox}
-import plugin.isolation.{LOAD_BUDGET_MS, native_heap}
+import plugin.isolation.{LOAD_BUDGET_MS, native_heap, routed_clock, set_clock, stalled_clock}
 import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, WasmStores, event_call, wasmtime_version}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, pin_for, pins}
@@ -28,7 +28,7 @@ import std.fs.{current_dir, is_file, read, read_text, remove_dir_all, temp_dir, 
 import std.path
 import std.plugin.{Heap}
 import std.process.{Command, Output, which}
-import std.thread.{Task}
+import std.thread.{Task, sleep}
 import std.time.{Instant}
 
 fn check(good: bool, what: String) {
@@ -56,6 +56,7 @@ struct MockHost {
     output: List<u8>?
     kept: List<u8>?
     peer: (dyn PluginEndpoint)?
+    nested_wait: (u64, bool)? = none
 }
 
 fn mock(live: own List<CtxToken>) -> MockHost {
@@ -91,6 +92,17 @@ impl HostV1 for MockHost {
     }
 
     fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        if let (clock, stalled) = self.nested_wait.take() {
+            let began = unsafe { Instant.now() }
+            unsafe { sleep(500000000) }
+            let waited = unsafe { Instant.now() }.nanos_since(began)
+            set_clock(clock, waited)
+            set_clock(routed_clock(clock), waited)
+            if stalled { set_clock(stalled_clock(clock), waited) }
+            self.tick = 0
+            out = 1
+            return STATUS_OK
+        }
         out = self.tick
         return STATUS_OK
     }
@@ -844,6 +856,31 @@ fn faults_and_budgets(rt: WasmRuntime, bytes: List<u8>) {
     same(ok_call(mut hfresh, mut slot, 9, 0, "a fresh worker after a host panic"), 1234, "a fresh worker works after a host panic")
 }
 
+fn nested_backstop(rt: WasmRuntime, bytes: List<u8>) {
+    for (cap, stalled) in [(100000000u64, false), (100000000u64, true), (200000000u64, true)] {
+        var clocks: [u64; 4] = [0, 0, 0, 0]
+        let at = unsafe { u64(clocks.as_mut_ptr().addr()) }
+        var p = load(rt, "nested-backstop", bytes.copy(), CAPS_GRANTED, WasmLimits { tick_ms: 200, fuel_per_ms: 1000000000000 })
+        var slot: (dyn HostV1)? = some(mock(tokens()))
+        same(p.on_load(mut slot, load_ctx())!, 0, "nested backstop fixture loads")
+        p.limits.cap_ns = cap
+        p.limits.cap_clock = at
+        p.limits.clock = routed_clock(at)
+        p.limits.backstop_ns = 250000000
+        var waiting = mock(tokens())
+        waiting.nested_wait = some((at, stalled))
+        slot = some(waiting)
+        if stalled {
+            match p.on_call(mut slot, region_call(17, 0)) {
+                err(f) => check(f.kind == FaultKind.Time(200), "nested stall at cap {cap}: {f.alert(Locale.En)}"),
+                ok(v) => panic("nested stall did not trip the epoch at cap {cap}: {v}"),
+            }
+        } else {
+            same(p.on_call(mut slot, region_call(17, 0))!, 1, "nested fault time does not count against the backstop")
+        }
+    }
+}
+
 struct Job {
     inst: WasmInstance
     host: (dyn HostV1)?
@@ -1233,6 +1270,7 @@ fn with_wasmtime(calx: String, root: String) {
     let basic = build(calx.copy(), dir.copy(), "basic", plugin_source(1, 0x10000))
     imports_and_results(rt, basic.copy())
     faults_and_budgets(rt, basic.copy())
+    nested_backstop(rt, basic.copy())
     guest_stack(rt, basic.copy())
     worker_pools(rt, basic.copy())
     worker_stores(rt, basic.copy())

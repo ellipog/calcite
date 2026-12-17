@@ -12,12 +12,12 @@ module registry.load
 
 import chat.language.{Language}
 import json.strict.{Unread, parse_strict}
-import json.tree.{Json, as_i32, as_string, get}
+import json.tree.{Json, as_i32, as_string, get, write as write_json}
 import nbt.tag.{Accounter, Tag, read_any}
-import pack.resources.{Resource, Resources, order}
+import pack.resources.{Pack, Resource, Resources, order}
 import plugin.registries.{PluginRegistries}
 import registry.advancements.{advancement}
-import registry.codec.{Codecs, RELOADING, Refs, json_text}
+import registry.codec.{Codec, Codecs, RELOADING, Read, Refs, json_text}
 import registry.codecs.{full_codec}
 import registry.components.{bind_item_views, component_patch}
 import registry.network.{network_codec}
@@ -33,6 +33,7 @@ import registry.validation.{check_loot}
 import registry.variants.{variant_full}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
+import std.fs.{make_dir_all, remove_dir_all, remove_file, temp_dir, write}
 import std.text.utf8.{decode_lossy}
 import world.states.{StateCodec}
 
@@ -656,8 +657,8 @@ fn freeze(r: Registry, at: usize, unbound: List<Identifier>, refs: Refs, problem
 // Each synchronized registry's entries read with its network codec, in NBT as `writeAnyTag`
 // writes it, by registry and then entry. An entry that can't be read is a problem, and has none.
 // Where the server reads a registry's entries in full (`full_codec`), each entry's full contents
-// go in `fulls`, by registry and then entry, each read again with that codec, which can't fail
-// where the network codec read it; the other registries have none.
+// go in `fulls`, by registry and then entry, each read again with that codec; the other registries
+// have none.
 fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Resource>>, resources: Resources, refs: mut Refs, problems: mut List<Problem>, fulls: mut List<List<List<u8>>>, read_ok: mut bool) -> List<List<List<u8>?>> {
     var out = List<List<List<u8>?>>()
     for i in 0..registries.synced.len() {
@@ -667,8 +668,9 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
         let codec = found else panic("no network codec for {registries.synced[i].name.to_string()}")
         let full_with = full_codec(codecs, registries.synced[i].name.path) ?? variant_full(codecs, registries.synced[i].name.path)
         for k in 0..files[i].len() {
+            let file = files[i][k].copy()
             let logged_before = refs.logged.len()
-            match read_entry(codecs, codec, resources, files[i][k], registries, mut refs, mut read_ok, true) {
+            match read_entry(codecs, codec, resources, file, registries, mut refs, mut read_ok, true) {
                 ok(bytes) => {
                     mine.push(some(bytes))
                     // Only entries with ordered maps need a separate server copy when the
@@ -681,16 +683,18 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
                         // What `promotePartial` logged once, as vanilla reads the entry with its
                         // full codec alone: the full read's (CAL-1101).
                         refs.logged.truncate(logged_before)
-                        full.push(match read_entry(codecs, f, resources, files[i][k], registries, mut refs, mut read_ok) {
+                        full.push(match read_entry(codecs, f, resources, file, registries, mut refs, mut read_ok) {
                             ok(b) => b,
-                            err(_) => List<u8>(),
+                            err(cause) => {
+                                entry_problem(mut problems, registries.synced[i], k, resources.pack_id(file.pack), cause)
+                                mine[k] = none
+                                List<u8>()
+                            },
                         })
                     }
                 },
                 err(cause) => {
-                    let id = registries.synced[i].entries[k].copy()
-                    let pack = resources.pack_id(files[i][k].pack)
-                    add(mut problems, Problem { registry: registries.synced[i].name.copy(), element: id.copy(), exception: "java.lang.IllegalStateException: Failed to parse {id.to_string()} from pack {pack}\nCaused by: {cause}" })
+                    entry_problem(mut problems, registries.synced[i], k, resources.pack_id(file.pack), cause)
                     mine.push(none)
                     if full_with != none {
                         full.push(List<u8>())
@@ -702,6 +706,46 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
         fulls.push(full)
     }
     return out
+}
+
+fn entry_problem(problems: mut List<Problem>, r: Registry, at: usize, pack: String, cause: String) {
+    let id = r.entries[at].copy()
+    add(mut problems, Problem { registry: r.name.copy(), element: id.copy(), exception: "java.lang.IllegalStateException: Failed to parse {id.to_string()} from pack {pack}\nCaused by: {cause}" })
+}
+
+@test
+fn failed_full_entry_reread() {
+    let dir = temp_dir()!
+    let folder = "{dir}/data/minecraft/timeline"
+    let path = "{folder}/test.json"
+    make_dir_all(folder)!
+    var input = List<u8>()
+    write_json(mut input, Json.Str(path.copy()))
+    write(path.copy(), input)!
+    var logs = List<Entry>()
+    let resources = Resources.new([], [Pack.folder(String("file/test"), [dir.copy()], none, [])], mut logs)
+    let files = resources.list(String("timeline"), String(".json"), mut logs)!
+    let element = Identifier.parse(String("minecraft:test"))!
+    var timeline = Registry.new(Identifier.parse(String("minecraft:timeline"))!, true)
+    timeline.add(element.copy(), some(0))
+    let registries = Registries { synced: [timeline], builtin: [] }
+    var codecs = Codecs.new()
+    _ = codecs.shared(String("timeline_direct"), Codec.Nested(remove_entry_on_decode))
+    var refs = Refs.new()
+    var problems = List<Problem>()
+    var fulls = List<List<List<u8>>>()
+    var read_ok = true
+    let contents = read_contents(mut codecs, registries, [files], resources, mut refs, mut problems, mut fulls, mut read_ok)
+    remove_dir_all(dir)!
+    assert(not read_ok and contents == [[none]] and problems.len() == 1)
+    assert(problems[0].element == element and problems[0].exception.contains("Failed to parse minecraft:test from pack file/test\nCaused by: java.io.IOException:"))
+}
+
+fn remove_entry_on_decode(_c: Codecs, value: Json, _r: Registries, refs: mut Refs) -> Read {
+    assert(refs.syncing)
+    remove_file(as_string(value)!)!
+    refs.needs_order = true
+    return Read.ok(Tag.Compound(JavaHashMap<String, Tag>()))
 }
 
 // JSON read through `Resource.openAsReader`, whose UTF-8 decoder replaces bytes that aren't

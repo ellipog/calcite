@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 家园传送、聊天过滤器、传送请求和僵尸之心可通过 SDK（API 1.0）构建。空投补给仍是草案。
+description: 家园传送、聊天过滤器、传送请求、僵尸之心和空投补给可通过 SDK（API 1.0）构建。
 ---
 
 # 示例扩展
 
-这五个插件最初以设想中的 Calx 语法编写（`P0.1`）。家园传送、聊天过滤器、传送请求和僵尸之心可以构建为原生库或 WebAssembly，Calcite 会测试两种构建。空投补给仍是草案。
+这五个插件最初以设想中的 Calx 语法编写（`P0.1`）。现在都可以构建为原生库或 WebAssembly，Calcite 会测试两种构建。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ description: 家园传送、聊天过滤器、传送请求和僵尸之心可通�
 [清单](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 僵尸之心会给玩家击杀的僵尸添加一种可食用的掉落物。僵尸死亡时玩家手持武器上的抢夺附魔会提高掉落概率。在 `zombieheart/` 中运行 `calx build --plugin zombieheart.calx` 或 `calx build --target wasm32 zombieheart.calx`。将二进制文件与 `zombieheart.toml` 一同安装，授予 `registries` 和 `world_write`，并在 `plugins/zombieheart/config.toml` 中设置 `chance`、`looting_bonus` 和 `heal`。
+
+空投补给在在线玩家附近放置战利品箱，移除到期仍未打开的箱子。在 `supplydrop/` 中运行 `calx build --plugin supplydrop.calx` 或 `calx build --target wasm32 supplydrop.calx`，然后将二进制文件与改名为 `plugin.toml` 的 `supplydrop.toml` 一起打包。将 `data/` 放入受信任的原生包，或复制到 `plugins/supplydrop/data/` 供两种运行时使用。授予 `persistence` 和 `world_write`。
 
 ## 模组客户端示例 {#modded-client-showcase}
 

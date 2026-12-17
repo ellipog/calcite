@@ -7,6 +7,8 @@ description: Reinícios sem queda, recuperação de crashes, o diário de resgat
 
 O Calcite é código aberto sob a [Licença MIT](../LICENSE). Qualquer pessoa pode rodar ou oferecer o Calcite, inclusive empresas de hospedagem e painéis de controle, sem licença separada nem cadastro. Mantenha o `LICENSE` e o `NOTICE` junto com as cópias que você distribuir, como a Licença MIT exige.
 
+Para o diretório de plugins e o site de publicação, consulte o [guia de operações da Store](../../../store-operations.md) (em inglês).
+
 ## Reinícios sem queda {#hot-restarts}
 
 Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.
@@ -329,6 +331,10 @@ Se uma inicialização anterior começou a aplicar o diário, então pode ter mu
 Qualquer diário de um conjunto pode ter o registro mais recente de algum chunk, então os diários são liberados juntos. Antes de mover o primeiro, o servidor grava `rescue/<level-name>/retiring.bin`, que nomeia cada diário com seu tamanho e seu SHA-256 e para onde vão, e remove o arquivo quando o último foi movido. Uma inicialização que o encontra termina de mover esses diários antes de qualquer outra coisa e diz isso no log; um diário alterado desde então é mantido e recuperado como qualquer outro. Um diário que não pode ser movido é removido, e o log diz isso. Se `retiring.bin` não puder ser lido ou for de outro mundo, o servidor não inicia e não move nada. Se um diário que ele nomeia não puder ser lido, ou não puder ser movido nem removido, o servidor não inicia: os diários já movidos continuam onde estão, `retiring.bin` é mantido e a próxima inicialização termina o resto. Nos dois casos, o log diz o que fazer.
 
 Para qualquer mundo, com ou sem um plugin assim, o servidor não inicia e não muda nada enquanto `rescue/<level-name>/` existir mas não puder ser lida, para que um diário nunca seja tomado como perdido: faça dela uma pasta que o servidor consiga ler e inicie-o de novo. Ele também não inicia enquanto essa pasta tiver um `recovering-<id>/` começado para outro mundo, como quando dois `level-name` usam a mesma pasta de resgate (`world:2` e `world_2` usam ambos `rescue/world_2/`) ou a pasta foi copiada de outro servidor: inicie antes esse mundo para que a recuperação dele termine, ou restaure juntas, de um mesmo backup, a pasta deste mundo, com seu armazenamento, e `rescue/<level-name>/`.
+
+Procure por “Não foi possível aplicar por completo o diário de resgate em …” no log de inicialização. Antes de tentar de novo, confira se `level-name` e a versão do servidor são os mesmos de quando o diário foi gravado.
+
+Se o armazenamento original foi perdido de vez, restaure um backup correspondente, se houver. Como último recurso, com o servidor parado, faça um backup do mundo e do que restar do armazenamento do plugin, depois mova para outro lugar toda a pasta de resgate indicada no log (normalmente `rescue/<level-name>/`). Isso pula a recuperação, mas não faz um provedor ausente carregar. Se o mundo puder abrir sem o diário, ele pode iniciar em um estado intermediário entre o último salvamento e o que o diário guardou. Depois de começar a jogar nesse estado, recolocar a pasta não desfaz o que aconteceu.
 
 | Configuração (calcite.properties) | Padrão | O que faz |
 | --- | --- | --- |
