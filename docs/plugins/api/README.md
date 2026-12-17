@@ -132,7 +132,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `dynamic_worlds` | 2 | 1.0 | Creating and unloading worlds at run time, with custom generators and chunk storage. |
 | `custom_registries` | 3 | 1.0 | Registering custom blocks, block states, items, data components, entities, block entities, fluids, menus, recipes, particles and sounds before the world loads. |
 | `providers` | 4 | 1.0 | Claiming replaceable game systems: mob AI, pathfinding, spawning, combat, physics, block rules, loot, recipes, trades, chunk storage, authentication, permissions and per-player views. |
-| `virtual` | 5 | 1.0 | Packet-only objects shown to chosen players: fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams, tab list entries, cameras and player-only world borders. Other kinds and `inventory_open_virtual` return `unsupported`. |
+| `virtual` | 5 | 1.0 | Packet-only objects shown to chosen players: fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams, tab list entries, cameras and player-only world borders. Other kinds return `unsupported`. |
 | `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
@@ -163,7 +163,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
 | `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, and register blocks a vanilla client would be shown otherwise than the server has them. |
+| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, register blocks a vanilla client would be shown otherwise than the server has them, and register entities whose dimensions differ from their vanilla `template`. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 

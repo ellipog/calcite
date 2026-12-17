@@ -1221,6 +1221,7 @@ enum Ask {
     Spawn
     Chunk(ChunkPos)
     Drop(ChunkPos)
+    TicketLevel(ChunkPos, i32)
     // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
     Proto(ChunkPos, bool)
     // What the generator's to make of a chunk short of full, as `GenIn.InitOnly` says (CAL-901).
@@ -1756,7 +1757,7 @@ impl LevelRegistryFence {
     }
 }
 
-const READ_OWNER_SLOTS: usize = 64
+const READ_OWNER_SLOTS: usize = 256
 
 struct ReadOwnerSlot {
     key: i64 = 0
@@ -1783,17 +1784,18 @@ impl RegionReadCaches {
     }
 
     fn index(self, k: i64) -> usize {
-        let p = unpacked(k)
         // Path searches share this level with the cache set aside.
         if self.caches[0].aside() {
-            return self.owner_index(p)
+            return self.owner_index(unpacked(k))
         }
-        let slot = usize.wrap(i64(p.x) ^ (i64(p.z) * 7)) & (READ_OWNER_SLOTS - 1)
+        let x = u32.wrap(k)
+        let z = u32.wrap(k >> 32)
+        let slot = usize(x ^ (x >> 6) ^ (z * 7) ^ (z >> 6)) & (READ_OWNER_SLOTS - 1)
         let last = unsafe { self.owner_slot_ptr.add(slot).read() }
         if last.valid and last.key == k {
             return last.index
         }
-        let index = self.owner_index(p)
+        let index = self.owner_index(unpacked(k))
         unsafe { self.owner_slot_ptr.add(slot).write(ReadOwnerSlot { key: k, index: index, valid: true }) }
         return index
     }
@@ -2067,6 +2069,7 @@ pub struct Level {
     full_hidden: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks whose holders were at full or lower when their levels last changed.
     full_level: OpenHashSet<i64> = OpenHashSet<i64>()
+    generation_tickets: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks that came to be full while their holders have been there, as vanilla's holder
     // keeps its `LevelChunk` till it unloads (CAL-1193).
     been_full: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -15737,6 +15740,13 @@ impl Level {
                             control.push(a)
                         }
                     },
+                    Ask.TicketLevel(p, _) => {
+                        if queued_for(batch, p) {
+                            batch.push(a)
+                        } else if not self.queue_control(p, a) {
+                            control.push(a)
+                        }
+                    },
                     _ => control.push(a),
                 }
             }
@@ -15763,6 +15773,7 @@ impl Level {
                 Ask.Spawn => jobs.ask_spawn(),
                 Ask.Chunk(p) => jobs.ask_chunk(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
+                Ask.TicketLevel(p, level) => jobs.ticket_level(p, level),
                 Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
                 Ask.Init(p, what) => jobs.init_only(p, what),
                 Ask.RefsSaved(p) => jobs.refs_saved(p),
@@ -18192,6 +18203,15 @@ impl Level {
         self.mark_terrain_dirty(k)
         self.columns.invalidate_rtick_at(k)
         let level = self.dm.chunk_level(k, false)
+        if self.opened and self.gen != none {
+            if level <= LIGHT_BORDER {
+                self.generation_tickets.insert(k)
+                self.asks.push(Ask.TicketLevel(unpacked(k), level))
+            } else if self.generation_tickets.contains(k) {
+                self.generation_tickets.remove(k)
+                self.asks.push(Ask.TicketLevel(unpacked(k), level))
+            }
+        }
         let was_full = self.full_level.contains(k)
         if level <= TICKING or was_full or self.columns.slots.contains(k) {
             self.ticks_to_check.insert(k)
