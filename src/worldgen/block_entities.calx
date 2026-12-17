@@ -627,11 +627,47 @@ pub fn loaded(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCo
     return try loaded_reporting(kind, data, items, across, mut problems)
 }
 
+/// `BlockEntity.loadWithComponents`'s `components` field, decoded after the type's own fields with
+/// `DataComponentMap.CODEC`: the components that read and, where it doesn't read whole, the
+/// problem its `TagValueInput` reports; without item codecs, a compound left as it is (CAL-1424).
+pub fn components_loaded(data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?) -> (JavaHashMap<String, Tag>, String?) {
+    var components = JavaHashMap<String, Tag>()
+    var error: String? = none
+    if not data.contains("components") {
+        return (components, error)
+    }
+    let raw = data["components"].copy()
+    if let codecs = items {
+        let (parsed, comp_err) = codecs.value.component_map_reporting(raw.copy())
+        if let e = comp_err {
+            error = some("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
+        }
+        if let Tag.Compound(m) = parsed ?? Tag.End {
+            components = m
+        }
+    } else if let Tag.Compound(m) = raw {
+        components = m.copy()
+    }
+    return (components, error)
+}
+
 /// `loaded`, with the problems its `TagValueInput` reports put in `problems`, each as its
 /// `description` gives it (CAL-844): so far an item of a container's `Items`, or of a field that's
 /// one stack, that doesn't read whole, and `Items` that isn't a list; each getter's and codec
 /// field's (CAL-894, CAL-906), in the order `loadAdditional` reads them.
 pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, across: bool?, problems: mut List<String>) -> JavaHashMap<String, Tag> ! String {
+    return try loaded_reporting_with(kind, data, items, across, keep_trial_config, mut problems)
+}
+
+// A trial spawner config ID that is kept where the caller has no registry to look it up in.
+fn keep_trial_config(_id: String) -> bool {
+    return true
+}
+
+/// `loaded_reporting`, with whether a trial spawner config ID is one the registry has, `known`,
+/// deciding whether it's kept: one it hasn't is left out and reported, as `RegistryFileCodec`
+/// fails to look it up and `TagValueInput.read` takes the partial value.
+pub fn loaded_reporting_with<F: Fn(String) -> bool>(kind: String, data: JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?, across: bool?, known_trial_config: F, problems: mut List<String>) -> JavaHashMap<String, Tag> ! String {
     var t = fresh(kind) else fail "a {kind} loaded from data"
     let crafter = kind == "minecraft:crafter"
     // A container reads its lock and name first, `BaseContainerBlockEntity.loadAdditional`, so
@@ -691,6 +727,14 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
             // A pot's or a brushable block's one item, `ItemStack.CODEC`.
             if let stack = try field_stack(data, "item", items, mut problems) {
                 t.insert("item", stack)
+            }
+        }
+        // A brushable block's side it was first brushed from, `Direction.LEGACY_ID_CODEC`, read
+        // last, after its loot table and item; it isn't saved, and a value that isn't a number is
+        // reported.
+        if kind == "minecraft:brushable_block" and data.contains("hit_direction") {
+            if data["hit_direction"].number_int() == none {
+                failed_field(mut problems, data, "hit_direction", String("Not a number"))
             }
         }
         if kind == "minecraft:hopper" {
@@ -771,8 +815,8 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         // the earlier ones', as `apply2stable` joins them (CAL-906).
         var cursors = List<Tag>()
         if data.contains("cursors") {
-            match data["cursors"] {
-                Tag.List(l) => {
+            match tag_list(data["cursors"]) {
+                some(l) => {
                     var errors = List<String>()
                     for c in l {
                         if cursors.len() < 32 {
@@ -790,7 +834,7 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                         failed_field(mut problems, data, "cursors", joined_errors(errors))
                     }
                 },
-                other => failed_field(mut problems, data, "cursors", "Not a list: {other.to_snbt()}"),
+                none => failed_field(mut problems, data, "cursors", "Not a list: {data["cursors"].to_snbt()}"),
             }
         }
         t.insert("cursors", Tag.List(cursors))
@@ -813,30 +857,39 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         // The record `ItemStack.CODEC` reads, and how long its song has played, kept only for a
         // record with a song the world has, `JukeboxSong.fromStack`, that hasn't finished,
         // `setSongWithoutPlaying`, as `saveAdditional` writes it only while there's a song
-        // (CAL-1021).
+        // (CAL-1021). The ticks and playlist position are read with `getLongOr` and `getIntOr`,
+        // each reporting a field that isn't a number, in that order after the record.
+        var record: Tag? = none
         if data.contains("RecordItem") {
-            if let record = try field_stack(data, "RecordItem", items, mut problems) {
-                var kept: i64? = none
-                if data.contains("ticks_since_song_started") {
-                    if let ticks = data["ticks_since_song_started"].long_value() {
-                        if let c = items {
-                            if let song = c.value.songs().of(record.copy()) {
-                                if not song.finished(ticks) {
-                                    kept = some(ticks)
-                                }
-                            }
+            record = try field_stack(data, "RecordItem", items, mut problems)
+        }
+        var ticks: i64? = none
+        if data.contains("ticks_since_song_started") {
+            if numeric_at(data, "ticks_since_song_started", mut problems) {
+                ticks = data["ticks_since_song_started"].long_value()
+            }
+        }
+        if let r = record {
+            var kept: i64? = none
+            if let given = ticks {
+                if let c = items {
+                    if let song = c.value.songs().of(r.copy()) {
+                        if not song.finished(given) {
+                            kept = some(given)
                         }
                     }
                 }
-                t.insert("RecordItem", record)
-                if let ticks = kept {
-                    t.insert("ticks_since_song_started", Tag.Long(ticks))
-                }
+            }
+            t.insert("RecordItem", r)
+            if let kept_ticks = kept {
+                t.insert("ticks_since_song_started", Tag.Long(kept_ticks))
             }
         }
         if data.contains("playlist_position") {
-            if let pp = data["playlist_position"].int_value() {
-                t.insert("playlist_position", Tag.Int(pp))
+            if numeric_at(data, "playlist_position", mut problems) {
+                if let pp = data["playlist_position"].int_value() {
+                    t.insert("playlist_position", Tag.Int(pp))
+                }
             }
         }
         return t
@@ -863,9 +916,12 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
             t.insert("blockState", read ?? Tag.Str("minecraft:air"))
         }
         if data.contains("facing") {
-            if let n = data["facing"].number_int() {
-                let b = i32(i8.wrap(n))
-                t.insert("facing", Tag.Byte(i8.wrap((b % 6).abs())))
+            match data["facing"].number_int() {
+                some(n) => {
+                    let b = i32(i8.wrap(n))
+                    t.insert("facing", Tag.Byte(i8.wrap((b % 6).abs())))
+                },
+                none => failed_field(mut problems, data, "facing", String("Not a number")),
             }
         }
         t.insert("progress", Tag.Float(float_in(mut problems, data, "progress", 0.0f32)))
@@ -1071,19 +1127,31 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
     if kind == "minecraft:lectern" {
         // The book `ItemStack.CODEC` reads, written back, which `resolveBook` leaves as it is in a
         // chunk that's generating, with no level; and the page `Mth.clamp`ed to the book's
-        // pages, which is -1 for a book with none.
+        // pages, which is -1 for a book with none. The page is read with `getIntOr` even where
+        // the book doesn't read, so its problem follows the book's.
+        var book: Tag? = none
         if data.contains("Book") {
-            let read = try field_stack(data, "Book", items, mut problems)
-            let book = read else return t
-            let pages = page_count(book, items)
-            t.insert("Book", book)
-            t.insert("Page", Tag.Int(int_in(mut problems, data, "Page", 0).max(0).min((pages - 1).max(0))))
+            book = try field_stack(data, "Book", items, mut problems)
+        }
+        let page = int_in(mut problems, data, "Page", 0)
+        if let b = book {
+            let pages = page_count(b, items)
+            t.insert("Book", b)
+            t.insert("Page", Tag.Int(page.max(0).min((pages - 1).max(0))))
         }
         return t
     }
     if kind == "minecraft:vault" {
         // The config read back through its codec, or the default; the shared and server data
-        // read back through theirs, each field left out at its default (CAL-458).
+        // read back through theirs, each field left out at its default (CAL-458). The server
+        // data, config and shared data are read in that order, so their failed decodes are
+        // reported in that order.
+        if data.contains("server_data") {
+            match data["server_data"] {
+                Tag.Compound(_) => t.insert("server_data", Tag.Compound(try vault_server(data["server_data"], items))),
+                other => failed_field(mut problems, data, "server_data", "Not a map: {other.to_snbt()}"),
+            }
+        }
         if data.contains("config") {
             match data["config"] {
                 // One whose activation range is past its deactivation range fails
@@ -1097,16 +1165,20 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                     }
                     t.insert("config", Tag.Compound(config))
                 },
+                Tag.Compound(c) => {
+                    let (activation, deactivation) = vault_ranges(c)
+                    failed_field(mut problems, data, "config", "Activation range must ({activation}) be less or equal to deactivation range ({deactivation})")
+                },
                 // A config that doesn't read is the default, `orElse(VaultConfig.DEFAULT)`, which a
                 // fresh one has (CAL-627).
-                _ => {},
+                other => failed_field(mut problems, data, "config", "Not a map: {other.to_snbt()}"),
             }
         }
         if data.contains("shared_data") {
-            t.insert("shared_data", Tag.Compound(try vault_shared(data["shared_data"], items)))
-        }
-        if data.contains("server_data") {
-            t.insert("server_data", Tag.Compound(try vault_server(data["server_data"], items)))
+            match data["shared_data"] {
+                Tag.Compound(_) => t.insert("shared_data", Tag.Compound(try vault_shared(data["shared_data"], items))),
+                other => failed_field(mut problems, data, "shared_data", "Not a map: {other.to_snbt()}"),
+            }
         }
         return t
     }
@@ -1149,11 +1221,12 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         // in `minecraft`'s, or given in full and written back, `trial_config`, left out where it's
         // the default (CAL-458). `TagValueInput.read` takes a failed decode's partial value, which
         // has each field that doesn't read at its default, `optionalFieldOf`, and the rest as
-        // read: a config that isn't an ID nor a compound, or whose ID isn't one, is the default
-        // config, and a cooldown or range that isn't a number in its range is its default
-        // (CAL-747). Whether an ID names a config the registry has is the level's to say,
-        // `drop_unnamed_trial_configs`, as this has no registries.
-        for key in ["normal_config", "ominous_config"] {
+        // read: a config that isn't an ID nor a compound, whose ID isn't one, or whose ID isn't
+        // in the registry is the default config, and a cooldown or range that isn't a number in
+        // its range is its default (CAL-747). Its fields' failures are one problem, in the map
+        // codec's order, the ominous config before the normal one, their messages joined by `; `.
+        var config_errors = List<String>()
+        for key in ["ominous_config", "normal_config"] {
             if not data.contains(key) {
                 continue
             }
@@ -1171,11 +1244,21 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                 },
                 Tag.Str(name) => {
                     if let ok(i) = Identifier.parse(name.copy()) {
-                        t.insert(String(key), Tag.Str(i.to_string()))
+                        let id = i.to_string()
+                        if known_trial_config(id.copy()) {
+                            t.insert(String(key), Tag.Str(id))
+                        } else {
+                            config_errors.push("Failed to get element {id} from registry minecraft:trial_spawner")
+                        }
+                    } else {
+                        config_errors.push("Not a map: {data[key].to_snbt()}")
                     }
                 },
-                _ => {},
+                other => config_errors.push("Not a map: {other.to_snbt()}"),
             }
+        }
+        if not config_errors.is_empty() {
+            problems.push("Failed to decode from map: {config_errors.join("; ")}")
         }
         let (cooldown, range) = full_numbers(data)
         if cooldown != 36000 {
@@ -1188,10 +1271,15 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
     }
     if kind == "minecraft:creaking_heart" {
         // Its creaking's UUID where `UUIDUtil.CODEC` reads it, four ints, else none,
-        // `clearCreakingInfo` (CAL-627).
+        // `clearCreakingInfo` (CAL-627); a value that doesn't read is reported, keeping the
+        // first four ints where there are more.
         if data.contains("creaking") {
-            if let u = block_uuid(data["creaking"]) {
-                t.insert("creaking", u)
+            var error: String? = none
+            if let u = data["creaking"].fixed_ints(4, mut error) {
+                t.insert("creaking", Tag.IntArray(u))
+            }
+            if let e = error {
+                failed_field(mut problems, data, "creaking", e)
             }
         }
         return t
@@ -1993,7 +2081,8 @@ pub fn light_limit(tag: Tag) -> (i32, i32)? {
 // takes the list's partial value, which is empty where none do (CAL-870); `none` where it isn't a
 // list, which `WeightedList.of` the next spawn then takes.
 fn weighted_spawns(tag: Tag) -> Tag? {
-    let spawns = trial_spawns(tag) else return none
+    let entries = tag_list(tag) else return none
+    let spawns = trial_spawns(Tag.List(entries)) else return none
     return some(Tag.List(spawns))
 }
 
@@ -2184,6 +2273,36 @@ fn float_or(data: JavaHashMap<String, Tag>, key: str, default: f32) -> f32 {
     return data[key].number_float() ?? default
 }
 
+// A list tag's entries, or an int, byte or long array's as tags of its type, as DFU's
+// `ListCodec` reads an NBT array as a list; none for anything else.
+fn tag_list(tag: Tag) -> List<Tag>? {
+    return match tag {
+        Tag.List(l) => some(l.copy()),
+        Tag.IntArray(a) => {
+            var out = List<Tag>()
+            for v in a {
+                out.push(Tag.Int(v))
+            }
+            some(out)
+        },
+        Tag.ByteArray(a) => {
+            var out = List<Tag>()
+            for v in a {
+                out.push(Tag.Byte(v))
+            }
+            some(out)
+        },
+        Tag.LongArray(a) => {
+            var out = List<Tag>()
+            for v in a {
+                out.push(Tag.Long(v))
+            }
+            some(out)
+        },
+        _ => none,
+    }
+}
+
 // `getNumericTag`'s problem where the field holds something that isn't a number,
 // `UnexpectedNonNumberProblem`, into `problems` (CAL-894); whether it's a number, or missing.
 fn numeric_at(data: JavaHashMap<String, Tag>, key: str, problems: mut List<String>) -> bool {
@@ -2320,12 +2439,6 @@ fn test_instance_data(tag: Tag, items: Shared<ItemCodecs>?) -> Tag? {
 
 // A UUID as `UUIDUtil.CODEC` reads it, four ints, written back as an int array; none where it
 // isn't (CAL-627).
-fn block_uuid(tag: Tag) -> Tag? {
-    var error: String? = none
-    let ints = tag.fixed_ints(4, mut error) else return none
-    return some(Tag.IntArray(ints))
-}
-
 // A furnace's recipes used, `RECIPES_USED_CODEC`, `unboundedMap(Recipe.KEY_CODEC, Codec.INT)`, as
 // `TagValueInput.read` takes its partial value (CAL-869): each entry whose key is an ID, written in
 // full, and whose value is a number, the first of those its key names in the map's order kept
