@@ -94,7 +94,7 @@ Damage, armor, enchantment, knockback, sweep, shield and invulnerability formula
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+Travel displacement for claimed server-controlled mobs. Gravity, drag, fluid pushing and projectile flight are not separate hooks here.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Entity movement, gravity, drag, fluid pushing and projectile flight.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | Runs before collision during a claimed mob's own travel. Vanilla returns the wanted motion. The host retains collision and fall effects. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The displacement to try as a finite `Vec3`, at most 10 blocks per axis unless unchanged. |
 
 ## block_rules
 
@@ -152,7 +152,7 @@ Villager and wandering trader offers.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Makes a trader's new offers. | The op ID, then an NBT compound: `trader`, `profession` and `level`. | An NBT list of offers. |
+| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. |
 
 ## auth
 
@@ -164,7 +164,7 @@ Custom identity for direct offline-mode logins only, with both the providers and
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` (long), `name` and `address` (strings). | Nothing. Decide with `auth_complete` in this call. |
+| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). | Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. |
 
 ## permissions
 

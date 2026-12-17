@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 176
+pub const FN_COUNT: u32 = 177
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 53
 /// How many providers the ABI defines.
@@ -983,9 +983,11 @@ pub const PROVIDER_COMBAT_OP_INVULNERABILITY: u32 = 2
 /// pushes, players an explosion doesn't push (riding, spectating, or flying in creative), and
 /// pushes that aren't knockback, such as a mace smash's push of those around it.
 pub const PROVIDER_COMBAT_OP_KNOCKBACK: u32 = 3
-/// The `physics` provider. Entity movement, gravity, drag, fluid pushing and projectile flight.
+/// The `physics` provider. Travel displacement for claimed server-controlled mobs. Gravity, drag,
+/// fluid pushing and projectile flight are not separate hooks here.
 pub const PROVIDER_PHYSICS: u32 = 6
-/// The `physics` provider's `move` op. Moves an entity for a tick.
+/// The `physics` provider's `move` op. Runs before collision during a claimed mob's own travel.
+/// Vanilla returns the wanted motion. The host retains collision and fall effects.
 pub const PROVIDER_PHYSICS_OP_MOVE: u32 = 0
 /// The `block_rules` provider. Block behavior, for vanilla and custom blocks. A claim's target is
 /// one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a
@@ -1022,7 +1024,8 @@ pub const PROVIDER_RECIPES: u32 = 9
 pub const PROVIDER_RECIPES_OP_MATCH: u32 = 0
 /// The `trades` provider. Villager and wandering trader offers.
 pub const PROVIDER_TRADES: u32 = 10
-/// The `trades` provider's `offers` op. Makes a trader's new offers.
+/// The `trades` provider's `offers` op. Generates a batch when the trader needs new offers. On
+/// failure the host uses vanilla.
 pub const PROVIDER_TRADES_OP_OFFERS: u32 = 0
 /// The `auth` provider. Custom identity for direct offline-mode logins only, with both the
 /// providers and auth capabilities. One plugin may claim the whole provider in replace mode; a
@@ -4987,6 +4990,13 @@ fn do_world_open_state(token: u64, world: World) -> u32 ! AbiError {
     return out
 }
 
+fn do_permission_register_namespace(token: u64, prefix: String, granted_to: u32) ! AbiError {
+    let status = abi.permission_register_namespace(token, prefix, granted_to)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 fn do_storage_file_read(token: u64, store: u64, name: String) -> List<u8> ! AbiError {
     var out: List<u8> = []
     let status = abi.storage_file_read(token, store, name, mut out)
@@ -5591,7 +5601,8 @@ impl RegionCtx {
         try do_virtual_destroy(self.token, object)
     }
 
-    /// Starts an HTTP or HTTPS request off the tick.
+    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
+    /// login callback may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -5601,7 +5612,8 @@ impl RegionCtx {
         return try do_async_file(self.token, op, path, data, callback)
     }
 
-    /// Runs a statement on the plugin's own SQLite database, off the tick.
+    /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
+    /// offline auth provider's login callback may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -6192,7 +6204,8 @@ impl GlobalCtx {
         try do_virtual_destroy(self.token, object)
     }
 
-    /// Starts an HTTP or HTTPS request off the tick.
+    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
+    /// login callback may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -6202,7 +6215,8 @@ impl GlobalCtx {
         return try do_async_file(self.token, op, path, data, callback)
     }
 
-    /// Runs a statement on the plugin's own SQLite database, off the tick.
+    /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
+    /// offline auth provider's login callback may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -6258,6 +6272,13 @@ impl GlobalCtx {
     /// mod detection, version gating or registry sync.
     pub fn config_task_register(self, name: String) -> ConfigTask ! AbiError {
         return try do_config_task_register(self.token, name)
+    }
+
+    /// Decides an offline login. In the provider call, use the connection handle. In a later global
+    /// callback, use the login token from the provider call. A decision only applies if the
+    /// callback succeeds.
+    pub fn auth_complete(self, connection: Connection, accept: bool, profile: List<u8>) ! AbiError {
+        try do_auth_complete(self.token, connection, accept, profile)
     }
 
     /// The whole result of this invocation's last call whose `str`, `bytes` or layout result was
@@ -6441,6 +6462,13 @@ impl GlobalCtx {
     /// world cannot be looked up by name.
     pub fn world_open_state(self, world: World) -> u32 ! AbiError {
         return try do_world_open_state(self.token, world)
+    }
+
+    /// Sets a default for valid descendant permission nodes, including ones first used after load.
+    /// Explicit nodes take precedence, then the most specific registered namespace. A permission
+    /// provider's grant or denial still wins. The namespace is removed when the plugin unloads.
+    pub fn permission_register_namespace(self, prefix: String, granted_to: u32) ! AbiError {
+        try do_permission_register_namespace(self.token, prefix, granted_to)
     }
 }
 
@@ -6870,6 +6898,18 @@ impl NetCtx {
         return try do_provider_call_vanilla(self.token, provider, input)
     }
 
+    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
+    /// login callback may start one.
+    pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
+        return try do_async_http(self.token, request, callback)
+    }
+
+    /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
+    /// offline auth provider's login callback may start one.
+    pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
+        return try do_async_sql(self.token, sql, params, callback)
+    }
+
     /// The intercepted packet's body, without its length and ID.
     pub fn packet_read(self) -> List<u8> ! AbiError {
         return try do_packet_read(self.token)
@@ -6924,8 +6964,9 @@ impl NetCtx {
         try do_registry_remap(self.token, connection, registry, mapping)
     }
 
-    /// Decides a login during its auth provider call. The decision applies only if the callback
-    /// succeeds; returning without a decision refuses the login.
+    /// Decides an offline login. In the provider call, use the connection handle. In a later global
+    /// callback, use the login token from the provider call. A decision only applies if the
+    /// callback succeeds.
     pub fn auth_complete(self, connection: Connection, accept: bool, profile: List<u8>) ! AbiError {
         try do_auth_complete(self.token, connection, accept, profile)
     }

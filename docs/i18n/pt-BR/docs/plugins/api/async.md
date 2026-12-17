@@ -11,11 +11,11 @@ E/S fora do tick. As conclusões entram no tick como entradas registradas, entã
 
 ## async_http
 
-Inicia uma requisição HTTP ou HTTPS fora do tick.
+Inicia uma solicitação HTTP ou HTTPS fora do tick. No escopo net, somente o callback de login do provedor de autenticação offline pode iniciá-la.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global | `net_http` | `async_io` | independente da versão do protocolo |
+| 115 | 1.0 | region, global, net | `net_http` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -51,11 +51,11 @@ Resultado: [`handle:async_op`](README.md#handles). A operação.
 
 ## async_sql
 
-Executa uma instrução no banco de dados SQLite do plugin fora do tick.
+Executa uma instrução no banco SQLite do plugin fora do tick. No escopo net, somente o callback de login do provedor de autenticação offline pode iniciá-la.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global | `sqlite` | `async_io` | independente da versão do protocolo |
+| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);

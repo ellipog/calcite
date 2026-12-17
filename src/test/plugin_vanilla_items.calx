@@ -47,7 +47,7 @@ import world.states.{StateCodec}
 import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_STALE_HANDLE, Vec3, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, from_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -197,7 +197,19 @@ pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
     if pos[0] != 1 { return }
     let Tag.Int(face) = e.fields["face"] else fail AbiError { code: -1 }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
-    if pos[2] == 2 { try Event.cancel(ctx, true) }
+    if pos[2] == 2 {
+        try Event.cancel(ctx, true)
+        let previous = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousEntity")
+        if not previous.is_empty() {
+            let Tag.Compound(saved) = try from_bytes(previous) else fail AbiError { code: -1 }
+            let Tag.Long(raw) = saved["handle"] else fail AbiError { code: -1 }
+            let result = match ctx.entity_snapshot(Entity { raw: u64.wrap(raw) }) {
+                ok(_) => String("ok"),
+                err(failure) => String(failure.name()),
+            }
+            try ctx.log(LOG_LEVEL_INFO, "previous entity {result}")
+        }
+    }
     if pos[2] == 4 {
         var to = try ctx.player_location(player)
         to.x += 0.5
@@ -216,10 +228,24 @@ pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
     if raw == 0 { fail AbiError { code: -1 } }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
     let snapshot = match ctx.entity_snapshot(Entity { raw: u64.wrap(raw) }) {
-        ok(_) => String("ok"),
+        ok(s) => {
+            if s.entity != u64.wrap(raw) { fail AbiError { code: -1 } }
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:chest_minecart"))
+            if s.kind == kind.raw {
+                if s.uuid_most != 4294967298u64 or s.uuid_least != 12884901892u64 or
+                    (hand == 0 and (s.x != 1.5 or s.y != -60.0 or s.z != 1.5)) or s.health != 0.0f32 or s.flags & 224u32 != 32u32 {
+                    try ctx.log(LOG_LEVEL_INFO, "unexpected minecart snapshot {s.uuid_most} {s.uuid_least} {s.x} {s.y} {s.z} {s.health} {s.flags}")
+                    fail AbiError { code: -1 }
+                }
+                String("chest_minecart")
+            } else {
+                try ctx.id_name(RegistryEntry { raw: s.kind })
+            }
+        },
         err(failure) => String(failure.name()),
     }
     if hand == 1 {
+        try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousEntity", nbt("\{handle:{raw}L\}"))
         var to = try ctx.player_location(player)
         to.x += 0.5
         try ctx.player_teleport(player, to)
@@ -909,14 +935,14 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     rig.accept_pending(at)
 
     let seen_before = rig.clients[at].seen.len()
-    _ = answer(mut rig, String("summon chest_minecart 1.5 -60 1.5"))
+    _ = answer(mut rig, String(#"summon chest_minecart 1.5 -60 1.5 {UUID:[I;1,2,3,4],NoGravity:1b,Glowing:1b}"#))
     rig.tick()
     let ids = rig.clients[at].seen.copy()
     assert(ids.len() > seen_before, "chest minecart not tracked")
     let from_entity = kept_count(rig, at)
     rig.send(at, packet(ServerboundInteract { entity_id: ids[ids.len() - 1], hand: 0, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    expected_client_event(mut rig, String("use entity 0 unsupported"))
+    expected_client_event(mut rig, String("use entity 0 chest_minecart"))
     let names = packet_names(State.Play, Bound.Clientbound)
     let packets = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
     for i in from_entity..packets.len() {
@@ -926,7 +952,7 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     let from_teleport = kept_count(rig, at)
     rig.send(at, packet(ServerboundInteract { entity_id: ids[ids.len() - 1], hand: 1, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    expected_client_event(mut rig, String("use entity 1 unsupported"))
+    expected_client_event(mut rig, String("use entity 1 chest_minecart"))
     assert(rig.server.player_awaiting_teleport(String("Steve")) != none, "entity handler did not teleport")
     let after_teleport = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
     for i in from_teleport..after_teleport.len() {
@@ -934,6 +960,10 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
         assert(names[usize.wrap(kind)] != "open_screen", "teleported entity user opened the minecart")
     }
     rig.accept_pending(at)
+
+    rig.send(at, use_block_at(2, 14))
+    rig.tick()
+    assert(lines(mut rig) == ["previous entity unsupported", "use block 1 -60 2 1 0 false"], "entity snapshot survived its callback")
 
     _ = answer(mut rig, String(#"summon ender_dragon 2.5 -57 2.5 {DragonPhase:10,Tags:["interact_dragon"]}"#))
     rig.tick()
@@ -943,7 +973,7 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     let body = dragon.id + 1 + i32.wrap(DRAGON_BODY)
     rig.send(at, packet(ServerboundInteract { entity_id: body, hand: 0, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    expected_client_event(mut rig, String("use entity 0 unsupported"))
+    expected_client_event(mut rig, String("use entity 0 minecraft:ender_dragon"))
 }
 
 // Item tags hold no custom item shown as its base, even where a pack puts it in one.
