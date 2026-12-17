@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
+import chat.component.{Component}
 import command.block_state.{parse_for_block}
 import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
@@ -16,7 +18,7 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
@@ -222,6 +224,7 @@ pub struct Registration {
     /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
     pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
+    pub auth_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -266,6 +269,7 @@ pub struct NetCall {
     pub state: u32 = 0
     pub kind: u32 = 0
     pub target: u64 = 0
+    pub auth: bool = false
     /// A packet call for a packet the server sends, and whether `packet_cancel` or
     /// `packet_replace` gives `denied` for it (CAL-2072).
     pub outbound: bool = false
@@ -582,6 +586,40 @@ pub struct SpawnOrder {
     pub parts: List<(i32, i64)>
 }
 
+pub enum AuthDecision {
+    Accept(GameProfile)
+    Refuse(Component)
+}
+
+fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
+    if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
+    if not accept {
+        let reason = fields.find("reason") else fail STATUS_BAD_ARGUMENT
+        let ok(text) = Component.from_nbt(reason) else fail STATUS_BAD_ARGUMENT
+        return AuthDecision.Refuse(text)
+    }
+    let Tag.IntArray(id) = fields.find("uuid") else fail STATUS_BAD_ARGUMENT
+    let Tag.Str(name) = fields.find("name") else fail STATUS_BAD_ARGUMENT
+    let Tag.List(given) = fields.find("properties") else fail STATUS_BAD_ARGUMENT
+    if id.len() != 4 or name.is_empty() or not is_valid_name(name) or given.len() > 16 { fail STATUS_BAD_ARGUMENT }
+    var properties = List<ProfileProperty>()
+    for property in given {
+        let Tag.Compound(p) = property else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = p.find("name") else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(value) = p.find("value") else fail STATUS_BAD_ARGUMENT
+        if key.utf16_len() > 64 or value.utf16_len() > 32767 { fail STATUS_BAD_ARGUMENT }
+        var signature: String? = none
+        if let raw = p.find("signature") {
+            let Tag.Str(text) = raw else fail STATUS_BAD_ARGUMENT
+            if text.utf16_len() > 1024 { fail STATUS_BAD_ARGUMENT }
+            signature = some(text.copy())
+        }
+        properties.push(ProfileProperty { name: key.copy(), value: value.copy(), signature: signature })
+    }
+    return AuthDecision.Accept(GameProfile { id: ProfileId.from_ints(id), name: name.copy(), properties: properties })
+}
+
 pub struct Effects {
     pub world_opens: List<OpenRequest> = []
     pub world_unloads: List<(u64, bool)> = []
@@ -600,6 +638,7 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
+    pub auth: AuthDecision? = none
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
@@ -933,6 +972,7 @@ pub struct Bindings {
     pub region_world: u64 = 0
     pub region_player: u64 = 0
     pub permissions: u32? = none
+    pub auth_owner: u32? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
     /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
@@ -1119,6 +1159,7 @@ impl Bindings {
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
         self.path_edits = Shared(registration.paths)
+        if registration.auth_claimed { self.auth_owner = some(self.plugin) }
     }
 
     /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
@@ -1577,6 +1618,7 @@ fn absorb(into: mut Effects, from: Routed) {
 const WORLDGEN_STAGE_CLAIMS: u32 = 0x300000
 
 // The first generation of `mob_ai` claims' handles, apart from worldgen's from 2 (CAL-1568).
+pub const AUTH_CLAIM: u32 = 0x800000
 const MOB_AI_CLAIMS: u32 = 0x400000
 
 // The first generation of `combat` claims' handles, apart from `mob_ai`'s (CAL-2186).
@@ -2956,6 +2998,24 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
+        _ = ctx
+        let s = unsafe { state_at(self.state) }
+        let auth_net = s.value.bindings!.net
+        let owner = s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        unsafe { _ = s.into_ptr() }
+        if not auth_net.auth or not owner { return STATUS_WRONG_PHASE }
+        let checked = auth_net.check(connection)
+        if checked != STATUS_OK { return checked }
+        let ok(decision) = auth_decision(accept, profile) else return STATUS_BAD_ARGUMENT
+        var state = unsafe { state_at(self.state) }
+        if not state.value.reserve(profile.len()) { return exhausted(state) }
+        var e = state.value.changes()
+        if e.value.auth != none { return leave(state, e, STATUS_CONFLICT) }
+        e.value.auth = some(decision)
+        return leave(state, e, STATUS_OK)
+    }
+
     fn worldgen_sections_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
@@ -3067,7 +3127,9 @@ impl HostV1 for CoreHost {
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning { return STATUS_UNSUPPORTED }
+        let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not auth { return STATUS_UNSUPPORTED }
+        if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         var spawn_ops = 0u32
         if spawning {
@@ -3119,6 +3181,17 @@ impl HostV1 for CoreHost {
             if e.value.load!.fluid_rules.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, FLUID_CLAIMS + u32.wrap(e.value.load!.fluid_rules.len()))
             if let reg = mut e.value.load { reg.fluid_rules.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if auth {
+            let owner = s.value.bindings!.auth_owner
+            let reload = s.value.bindings!.check_reload
+            if e.value.load!.auth_claimed or (owner != none and (not reload or owner != some(plugin))) {
+                return leave(s, e, STATUS_CONFLICT)
+            }
+            if reload and owner == none { return leave(s, e, STATUS_WRONG_PHASE) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
+            if let reg = mut e.value.load { reg.auth_claimed = true }
             return leave(s, e, STATUS_OK)
         }
         if rules {

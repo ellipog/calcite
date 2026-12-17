@@ -229,7 +229,7 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 ## auth_complete
 
-認証を受け持つプロバイダーとしてログインを判定します。
+認証プロバイダーの呼び出し中に判定します。コールバックが成功したときのみ適用されます。判定せずに戻るとログインは拒否されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,9 +241,9 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | ログイン中の接続。 |
+| `connection` | [`handle:connection`](README.md#handles) | ログイン中の接続、または現在の接続ハンドル。 |
 | `accept` | `bool` | ログインを許可するか。 |
-| `profile` | `bytes` | NBT コンパウンド: `uuid`、`name`、`properties`、または拒否理由のテキストコンポーネントを入れた `reason`。 |
+| `profile` | `bytes` | 名前なし NBT コンパウンド: `uuid` (整数 4 個の配列)、`name` (文字列)、`properties` (文字列 `name`、`value` と任意の `signature` を持つコンパウンドのリスト)、または拒否理由のテキストコンポーネントを入れた `reason`。 |
 
 成功時は 0 を返します。
 

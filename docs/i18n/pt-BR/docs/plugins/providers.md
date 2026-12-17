@@ -59,7 +59,7 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `provider_claim(provider, target, mode, priority)` | A reivindicação. `@override` a faz por você enquanto o plugin carrega. | `missing_capability` sem `providers`. `unsupported` para um provedor que o host não roteia, `"worldgen"` sem o recurso `worldgen`, uma reivindicação de `"mob_ai"` em `*` ou em um tipo que não seja um mob guiado por metas, uma reivindicação de `"combat"` em um alvo que não seja `*`, `minecraft:player` nem um tipo de mob, ou uma reivindicação de `"block_rules"` em `*`. `bad_argument` para um encapsulamento de `"permissions"` ou `"worldgen"`, um alvo de `"permissions"` diferente de tudo, um alvo de `"worldgen"` ou `"combat"` que não é `*` nem um ID com namespace, ou um alvo de `"mob_ai"` ou `"block_rules"` que não é um ID com namespace. `conflict` para uma segunda reivindicação no mesmo alvo. `wrong_phase` depois do carregamento. |
 | `provider_call_next(provider, input)` | A saída da próxima camada para a operação atual, rodada com `input`. `provider` é a reivindicação para a qual a chamada veio. Veja [Encapsulamentos](#wraps). | `wrong_phase` fora das chamadas da própria reivindicação, o `sense` e o `act` dela ou uma op de `"combat"` ou `"block_rules"`, ou para uma segunda chamada dentro de uma delas, o que numa op de `"combat"` inclui um `provider_call_vanilla` depois dela. `stale_handle` em uma chamada para qualquer reivindicação que não seja a dela, ou para uma próxima camada cujo plugin foi desativado. `unsupported` fora de uma chamada de `"mob_ai"`, `"combat"` ou `"block_rules"`, para a reivindicação de outro provedor. `bad_layout` em uma op de `"combat"` ou `"block_rules"` para uma entrada que não seja uma entrada inteira dessa op. `denied` além do limite de profundidade. `budget_exceeded` ou `service_failed` como diz [Encapsulamentos](#wraps), e o próprio erro da próxima camada. |
 | `provider_call_vanilla(provider, input)` | A saída do vanilla para a operação atual, pulando o resto da cadeia. | Como `provider_call_next`, sem os erros de uma próxima camada. |
-| `provider_claim_ops(provider, ops)` | Nada. Limita uma reivindicação de `"combat"`, `"block_rules"` ou `"fluid_rules"` às ops que `ops` nomeia, `1 << op` para cada uma, como diz [Combate](#combat). Para uma reivindicação de `"combat"`, `ops:` em `@override` faz a chamada por você. | `unsupported` para a reivindicação de outro provedor. `bad_handle` para um handle que não seja uma reivindicação. `bad_argument` para 0 ou para um bit de uma op que o provedor não tem. `stale_handle` para a reivindicação de outro plugin. `wrong_phase` depois do carregamento. |
+| `provider_claim_ops(provider, ops)` | Nada. Limita uma reivindicação de `"combat"`, `"block_rules"` ou `"fluid_rules"` às ops que `ops` nomeia, `1 << op` para cada uma, como diz [Combate](#combat). Para `"combat"` e `"block_rules"`, `ops:` em `@override` faz a chamada por você. | `unsupported` para a reivindicação de outro provedor. `bad_handle` para um handle que não seja uma reivindicação. `bad_argument` para 0 ou para um bit de uma op que o provedor não tem. `stale_handle` para a reivindicação de outro plugin. `wrong_phase` depois do carregamento. |
 | `permission_invalidate()` | Nada. Todas as respostas de permissão em cache expiram e os jogadores online recebem árvores de comandos novas. Chame-a depois que os cargos de um jogador mudarem. | `denied` a menos que este plugin seja o provedor de permissões em uso, ou quando chamada durante uma verificação de permissão. |
 | `goal_remove(target, selector, goal, priority)` | Nada. Tira uma meta das metas de um tipo de mob, como diz [Metas de mobs](#mob-goals). | `missing_capability` sem `providers`. `not_found` para um nome que nenhuma meta do vanilla tem. `unsupported` para um tipo que não seja um mob guiado por metas, como um aldeão. `bad_argument` para um seletor diferente de 0 ou 1, `*` ou um alvo que não seja um ID com namespace, ou uma prioridade menor que -1. `conflict` para uma meta que uma mudança anterior cobre. `wrong_phase` depois da carga. |
 | `goal_move(target, selector, goal, priority, to)` | Nada. Dá à meta a prioridade `to`. | Como `goal_remove`, e `bad_argument` para um `to` menor que 0. |
@@ -67,7 +67,7 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `path_malus_set(target, path_type, malus)` | Nada. Define o malus de um tipo de mob para um tipo de caminho, como diz [Custos de caminhos](#path-costs). | `missing_capability` sem `providers`. `unsupported` para um tipo que não seja um mob. `bad_argument` para `*` ou um alvo que não seja um ID com namespace, um tipo de caminho que não exista, ou um malus que não seja finito ou seja menor que -1. `conflict` para um malus que uma mudança anterior definiu. `wrong_phase` depois da carga. |
 | `path_block_type_set(state, path_type)` | Nada. Dá um tipo de caminho a um estado de bloco. | `missing_capability` sem `providers`. `bad_argument` para um estado que nenhum bloco tenha, ou um tipo de caminho que um bloco não possa ter por si mesmo. `conflict` para um estado a que uma mudança anterior deu tipo. `wrong_phase` depois da carga. |
 
-Ainda não estão no host: `auth_complete`. Ela retorna `unsupported`.
+Um plugin com `providers` e `auth` pode reivindicar `auth` no modo de substituição com o alvo vazio. A operação `login` só é chamada em conexões diretas no modo offline, não na autenticação da Mojang nem no encaminhamento do Velocity. Chame `auth_complete` antes de retornar. Uma recusa envia o motivo fornecido; sem decisão ou em caso de falha do plugin, a entrada é negada. Um perfil aceito ainda passa pelas verificações de banimento, lista de permissões, lotação e duplicidade. Não é possível concluir a decisão depois.
 
 ## Verificações de permissão {#permission-checks}
 
@@ -349,7 +349,7 @@ pub struct Steady {
 }
 
 // Redstone lamps stay as they are when a block beside them changes.
-@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true, ops: 1)
 pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
     return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
 }
@@ -361,7 +361,9 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - `keep`: nada roda, e o bloco fica como está. O callback `neighbor` de um bloco personalizado também não roda.
 - `set`: o bloco passa para o estado da resposta, como o `setBlock` faz com as flags 3, e nada mais roda, nem o callback.
 
-`random_tick`, a op 1, e `redstone_power`, a op 2, podem ser reivindicadas, mas ainda não são chamadas. A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
+`random_tick`, a op 1, recebe um `BlockTickCall` e devolve o mesmo `BlockRuleAnswer`. Só roda para estados que já recebem ticks aleatórios. Para um bloco personalizado, só `vanilla` roda o modelo e depois o callback `random_tick`. O fluido ainda recebe seu tick aleatório separado, com base no estado que recebeu o tick.
+
+`redstone_power`, a op 2, pode ser reivindicada, mas ainda não é chamada. A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
 
 Cada op roda a cadeia do bloco: os encapsulamentos dele, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[block_rules]` em `plugins/overrides.toml` fixa a substituição para um bloco, como `"minecraft:redstone_lamp" = "steady"`. Uma camada pode chamar `call_next` e `call_vanilla` da parte dela no máximo uma vez cada. A resposta do vanilla é sempre `vanilla`, e o código do vanilla roda quando a cadeia retorna, então uma cadeia que passa todas as ops adiante não muda nada. Um tick roda as reivindicações dos plugins ativados quando ele começa.
 
@@ -395,13 +397,13 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
 | `"recipes"` | `providers` | 0 `match` | Correspondência e resultados de receitas. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de aldeões e do vendedor ambulante. |
-| `"auth"` | `providers` | 0 `login` | Decisões de login no lugar dos servidores de sessão da Mojang. O provedor decide com `auth_complete`. |
+| `"auth"` | `providers`, `auth` | 0 `login` | Identidade personalizada para conexões diretas no modo offline. |
 | `"permissions"` | `providers` | 0 `check` | Verificações de permissão. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | O que é enviado a cada jogador, para blocos e disfarces por jogador. |
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` e `random_tick` são chamadas.
 
 Reivindique `spawning` para uma categoria com namespace, como `minecraft:monster`, em `natural`, ou para `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` em `special`. Somente categorias elegíveis e tentativas especiais no momento previsto são chamadas. Os limites são somente leitura. Ambas retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para o comportamento original. Delegar retorna o marcador sem gerar entidades na chamada. Blocos geradores, geradores de desafio, carrinhos, invasões e a geração inicial de criaturas de chunks ficam de fora.
 

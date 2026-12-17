@@ -106,7 +106,7 @@ Movimiento de entidades, gravedad, resistencia, empuje de fluidos y vuelo de pro
 
 ## block_rules
 
-Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de un solo bloque, nunca `*`. Se puede reclamar un bloque personalizado antes de que su plugin lo registre; si el objetivo no es un bloque cuando terminan todos los registros, la reclamación no surte efecto. Cada operación ejecuta la cadena donde se ejecutaría el código de vanilla: primero las envolturas por prioridad descendente y, en caso de empate, por orden de carga; luego el reemplazo que `[block_rules]` en `plugins/overrides.toml` elige entre plugins; por último, vanilla. Se usan las reclamaciones de los plugins habilitados al comenzar el tick o, entre ticks, al comenzar la tarea. El servidor ejecuta `neighbor_changed`; las demás reclamaciones se conservan pero no se invocan. La respuesta de vanilla no ejecuta nada dentro de la llamada. El código del bloque se ejecuta al volver de la cadena, por lo que delegar todas las operaciones no cambia nada. Un fallo, un tiempo agotado, un error o un resultado fuera de rango usa la respuesta de vanilla.
+Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de un solo bloque, nunca `*`. Se puede reclamar un bloque personalizado antes de que su plugin lo registre; si el objetivo no es un bloque cuando terminan todos los registros, la reclamación no surte efecto. Cada operación ejecuta la cadena donde se ejecutaría el código de vanilla: primero las envolturas por prioridad descendente y, en caso de empate, por orden de carga; luego el reemplazo que `[block_rules]` en `plugins/overrides.toml` elige entre plugins; por último, vanilla. Se usan las reclamaciones de los plugins habilitados al comenzar el tick o, entre ticks, al comenzar la tarea. El servidor ejecuta `neighbor_changed` y `random_tick`; conserva las reclamaciones de `redstone_power` pero no las invoca. La respuesta de vanilla no ejecuta nada dentro de la llamada. El código del bloque se ejecuta al volver de la cadena, por lo que delegar todas las operaciones no cambia nada. Un fallo, un tiempo agotado, un error o un resultado fuera de rango usa la respuesta de vanilla.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de u
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | Cambió un vecino del bloque: el `neighborChanged` de vanilla, para cada actualización de vecinos. `set` coloca el bloque como `setBlock` con los indicadores 3. La plantilla del bloque personalizado y luego su callback `neighbor` solo se ejecutan con `vanilla`; con `keep` o `set` no se ejecuta ninguno. | El ID de la operación como `u32` little-endian, seguido de un `BlockNeighborCall`. | Un `BlockRuleAnswer`. La respuesta de vanilla es `vanilla`. Una acción desconocida o un `set` a un estado inexistente en el servidor queda fuera de rango. |
-| `random_tick` | 1 | Un bloque recibió un tick aleatorio. | El ID de la operación, seguido de un compuesto NBT con `pos` y `state`. | Nada. |
+| `random_tick` | 1 | Un estado que ya recibe ticks aleatorios recibió uno. Una reclamación no hace que un estado reciba ticks. `set` coloca el bloque con los indicadores 3. En un bloque personalizado, la plantilla y la función de retorno `random_tick` solo se ejecutan con `vanilla`. El fluido conserva su tick aleatorio independiente, según el estado seleccionado para el tick. | El ID de la operación como `u32` little-endian, seguido de un `BlockTickCall`. | Un `BlockRuleAnswer`. La respuesta de vanilla es `vanilla`. Una acción desconocida o un `set` a un estado inexistente en el servidor queda fuera de rango. |
 | `redstone_power` | 2 | La potencia que emite el bloque por una cara. | El ID de la operación, seguido de un compuesto NBT con `pos`, `state` y `face`. | La potencia como `i32` little-endian. |
 
 ## loot
@@ -156,7 +156,7 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 ## auth
 
-Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reenvío por proxy y permite entrar mediante puentes en modo sin conexión o cuentas personalizadas.
+Identidad personalizada solo para inicios de sesión directos en modo sin conexión, con las capacidades `providers` y `auth`. Un solo complemento puede reclamar todo el proveedor en modo de sustitución. La autenticación de Mojang y el reenvío de Velocity no lo invocan. El perfil pasa por las comprobaciones de admisión habituales.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reen
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente está iniciando sesión. | El ID de la operación, seguido de un compuesto NBT con `name`, `address` y los datos de `forwarded`. | Nada. Decide con `auth_complete` en esta llamada o en una posterior. |
+| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` (long), `name` y `address` (cadenas). | Nada. Decide con `auth_complete` en esta llamada. |
 
 ## permissions
 

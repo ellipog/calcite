@@ -229,7 +229,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## auth_complete
 
-Decide um login como provedor de autenticação responsável.
+Decide durante a chamada ao provedor de autenticação. A decisão só vale se o callback tiver sucesso; retornar sem decidir recusa o login.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,9 +241,9 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | A conexão que está entrando. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão que está entrando ou o identificador da conexão atual. |
 | `accept` | `bool` | Se permite a entrada. |
-| `profile` | `bytes` | Um composto NBT com `uuid`, `name` e `properties`, ou com o componente de texto da recusa em `reason`. |
+| `profile` | `bytes` | Composto NBT sem nome: `uuid` (array de quatro inteiros), `name` (string) e `properties` (lista de compostos com as strings `name`, `value` e `signature` opcional), ou o componente de texto da recusa em `reason`. |
 
 Retorna 0 se a operação for bem-sucedida.
 
