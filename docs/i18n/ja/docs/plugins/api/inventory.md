@@ -68,7 +68,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_open_virtual
 
-ブロックと結び付かないコンテナー画面を開きます。クリックは `inventory_click` イベントとしてプラグインに届きます。
+ブロックに結び付かないチェスト、金床、ホッパーの画面を開くようキューに登録します。クリックはアイテムを移動せず、`inventory_click` を発行します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | メニューの種類。 |
 | `title` | `bytes` | NBT テキストコンポーネントで表したタイトル。 |
 
-結果: [`handle:inventory`](README.md#handles). コンテナーのインベントリ。
+結果: [`handle:inventory`](README.md#handles). 現在の呼び出し中に書き込めるコンテナーのインベントリ。
 
 ## item_make
 

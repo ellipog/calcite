@@ -105,6 +105,8 @@ These work in a region and the global instance, and need `persistence`.
 | `data_write(owner, key, lifetime, name, nbt)` | Stores the record. | As `data_read`, and `bad_argument` for a name that's empty or over 256 bytes, a record over 1 MiB or an unknown lifetime. `bad_layout` if `nbt` isn't one NBT compound, if writing it out again would make a key or string over 65535 bytes or the record over 1 MiB, or if a saved one nests too deep to save. `io_error` if the owner's saved file is there but can't be read. |
 | `data_remove(owner, key, lifetime, name)` | Removes the record. | As `data_read`, and `bad_argument` for an unknown lifetime. `io_error` as for `data_write`. From the global instance, `not_found` if there's no record. In a region, removing a missing record succeeds. |
 
+In a global context with `persistence`, `player_data_read(uuid, name)` and `player_data_write(uuid, name, nbt)` access your plugin's saved records by UUID, even while the player is offline. An absent record reads as empty bytes. Writing for a player who has never joined does not create a profile or session.
+
 ## Config
 
 `@config` goes on a struct whose fields are the plugin's settings, each with its default. A field's `///` comment is written above its key. Fields can be `bool`, integers, `f32`, `f64`, `String`, `List<String>` and `List<i64>`. A field marked `@derived` isn't in the file, and the struct's own `derive(mut self)` sets it after the rest are read.

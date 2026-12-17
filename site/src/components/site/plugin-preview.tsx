@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Switch } from '@/components/ui/form';
 import { t } from '@/lib/i18n/client-en';
-import { SITE } from '@/lib/site';
+import { PLUGIN_DOCS, SITE } from '@/lib/site';
 
 const source = `${SITE.github}/blob/3604bd668a3e6b7f7119ebe07a2fa1fecc19ad67/src/test/plugin_sdk.calx#L161-L175`;
 const handler = `@command("sethome", requires: "homes.use")
@@ -63,7 +63,7 @@ export function PluginPreview({ full = false }: { full?: boolean }) {
 				<p role="status" className="my-4 font-mono text-sm [overflow-wrap:anywhere]">{reply}</p>
 				<div className="flex flex-wrap gap-5">
 					<a href={source} className="link">{d.source} ↗</a>
-					<Link href={href(full ? '/docs/host-api' : '/plugins')} className="link">{full ? 'Host API' : dict.nav.plugins}</Link>
+					<Link href={href(full ? '/docs/host-api' : PLUGIN_DOCS)} className="link">{full ? 'Host API' : dict.nav.plugins}</Link>
 				</div>
 			</div>
 			<div className="min-w-0 self-center">
