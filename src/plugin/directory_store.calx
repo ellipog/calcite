@@ -13,7 +13,7 @@
 /// verified. A call that signs takes the online key and refuses at or past its `not_after`.
 module plugin.directory_store
 
-import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, read_checked, temp_suffix, write_whole}
+import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, media_key, read_checked, temp_suffix, write_whole}
 import directory.media.{Intake, MediaKind}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
@@ -30,6 +30,7 @@ import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEAS
 import plugin.escape.{clipped, escaped}
 import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_taken_down, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
+import std.fs
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
 import std.json.{Json}
@@ -910,7 +911,12 @@ impl DirectoryStore {
                 fail e
             },
         }
-        return DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
+        let store = DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
+        if let err(e) = store.sweep_staged_media() {
+            if let err(_) = store.close() {}
+            fail e
+        }
+        return store
     }
 
     pub fn close(own self) ! StoreError {
@@ -2446,11 +2452,25 @@ pub enum MediaStaged {
     NotOwner
     /// It was taken down before.
     Blocked
+    /// The ID already has these bytes staged or approved as another kind.
+    OtherKind
     /// The plugin ID's gallery has this many images already.
     Full(usize)
 }
 
 const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason,focus"
+
+fn media_temp(name: String) -> bool {
+    let dot = name.find(".") else return false
+    let end = name[dot + 1..].find(".") else return false
+    let key_end = dot + 1 + end
+    if media_key(name[..key_end].copy()) == none { return false }
+    let rest = name[key_end + 1..].copy()
+    let suffix = rest.find(".") else return false
+    if lower_hex(rest[..suffix].copy(), 8) == none { return false }
+    let ext = rest[suffix + 1..].copy()
+    return ext == "part" or ext == "take" or ext == "take.part"
+}
 
 fn media_row(row: List<Value>) -> MediaRow ! StoreError {
     let id = row[0].as_text() else fail StoreError.InvalidRecord
@@ -2491,6 +2511,21 @@ impl DirectoryStore {
         return "{self.root}/staging/media/{digest}.{ty.ext()}"
     }
 
+    fn sweep_staged_media(self) ! StoreError {
+        let dir = "{self.root}/staging/media"
+        for name in try fs.list(dir.copy()) {
+            let path = "{dir}/{name}"
+            if try kind(path.copy()) != some(Kind.File) { continue }
+            if let (digest, ty) = media_key(name.copy()) {
+                if try self.db.query_one("SELECT 1 FROM listing_media WHERE sha256=? AND type=? AND state='pending'",
+                    [Value.Text(digest), Value.Text(String(ty.ext()))]) != none { continue }
+            } else if not media_temp(name) {
+                continue
+            }
+            try remove_file(path)
+        }
+    }
+
     fn blocked(self, digest: String) -> bool ! StoreError {
         return try self.db.query_one("SELECT 1 FROM media_blocklist WHERE sha256=?", [Value.Text(digest.copy())]) != none
     }
@@ -2502,7 +2537,8 @@ impl DirectoryStore {
 
     /// Stages the image `intake`, uploaded by `uploader` as the plugin ID `id`'s `what` with
     /// `alt`, for review at `now`, with `token` for its preview address. An image of the ID that's
-    /// pending or approved already is accepted as it is, and one rejected before is staged again.
+    /// pending or approved already is accepted as it is if the kind matches, and one rejected
+    /// before is staged again.
     /// A new icon or trailer takes the place of one still pending; the approved one stays until the
     /// new one is approved.
     ///
@@ -2518,6 +2554,7 @@ impl DirectoryStore {
         }
         if let row = try self.media_at(id.copy(), intake.sha256.copy()) {
             if row.state == "pending" or row.state == "approved" {
+                if row.kind != what { return MediaStaged.OtherKind }
                 if row.state == "pending" and row.uploader != uploader {
                     // The new owner takes over a pending image the old owner staged of the same bytes.
                     _ = try self.db.execute("UPDATE listing_media SET provider=?,account=?,token=?,alt=?,staged_at=? WHERE id=? AND sha256=? AND state='pending'", [

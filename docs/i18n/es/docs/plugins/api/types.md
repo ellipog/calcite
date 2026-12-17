@@ -318,6 +318,18 @@ Por qué se movió un jugador.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportCause
+
+Por qué se teletransporta a un jugador fuera de la reaparición.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Un comando del servidor. |
+| `plugin` | 1 | Una llamada de teletransporte de un plugin. |
+| `portal` | 2 | Viaje por un portal. |
+| `ender_pearl` | 3 | El aterrizaje de una perla de ender. |
+| `chorus_fruit` | 4 | Comer una fruta coral. |
+
 ### Adoption
 
 Cómo se transfirió al jugador durante un reinicio en caliente.
@@ -607,7 +619,7 @@ Las habilidades de un jugador, tal como las almacena el juego original y las env
 
 ### BlockTickCall
 
-La función de retorno `tick` o `random_tick` de un bloque personalizado, después de los 4 bytes que codifican el bit de la función. 24 bytes, con alineación de 8.
+Los datos de `tick` o `random_tick` de un bloque personalizado, tras los 4 bytes del bit de la función de retorno, o la entrada de la operación `random_tick` del proveedor, tras el ID de la operación. 24 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -811,9 +823,23 @@ La entrada de la operación `knockback` de `combat`: los datos con los que el ju
 | `kind` | `u32` | 40 | El valor de `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 indica que el juego original sorteó la dirección con el generador aleatorio de la víctima. Lo hace si `x * x + z * z` de la dirección recibida es menor que 1.0E-5 y queda empuje tras aplicar la resistencia. |
 
+### BlockPowerCall
+
+Entrada de `redstone_power` de un bloque, después del ID de operación de 4 bytes. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | El ID de ejecución del estado del bloque. |
+| `face` | `u32` | 24 | Índice de dirección de vanilla, desde quien lee hacia el bloque: abajo, arriba, norte, sur, oeste y este. |
+| `direct` | `u32` | 28 | 0 para señal débil (`getSignal`), 1 para señal directa (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
-La respuesta de la operación `neighbor_changed` de `block_rules`. 8 bytes, con alineación de 4.
+La respuesta de las operaciones `neighbor_changed` y `random_tick` de `block_rules`. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |

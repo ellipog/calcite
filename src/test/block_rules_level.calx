@@ -12,6 +12,7 @@ module test.block_rules_level
 import nbt.snbt.{parse}
 import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_OK}
 import plugin.registries.{PluginRegistries}
+import random.any.{AnyRandom}
 import random.taped.{TapedRandom}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries, builtin_registries}
@@ -22,16 +23,22 @@ import server.level.{Level, SPAWN_RADIUS}
 import std.env.{variable}
 import std.process.{Command, current_exe}
 import storage.chunk.{ChunkFormat}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RuleAction, RuleCall, RuleSkips}
-import world.callbacks.{BLOCK_NEIGHBOR}
+import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_RANDOM_TICK}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.level_queue.{QueueEntry}
 import world.level_writer.{UPDATE_ALL}
 import world.pos.{ChunkPos}
-import worldgen.facts.{Facts}
+import world.random_ticks.{RandomTicks}
+import worldgen.biome_manager.{Zoom}
+import worldgen.facts.{EAST, Facts, WEST}
 import worldgen.providers.{GenContext}
+import worldgen.region.{Region}
+import worldgen.signals.{best_neighbour_signal, has_neighbour_signal, strong_of, strongly_powered, weak_of}
 import worldgen.survive.{Env}
+import worldgen.terrain.{air_filled}
 
 // The level random's seed in each test.
 const SEED: i64 = 2203
@@ -119,10 +126,7 @@ fn flat_level(f: Facts, on: bool) -> Level {
 }
 
 fn block_of(f: Facts, name: str) -> u32 {
-    return match f.named_block(String(name)) {
-        ok(b) => b,
-        err(_) => panic("no block {name}"),
-    }
+    return f.block_named(String(name)) ?? panic("no block {name}")
 }
 
 fn named(f: Facts, name: str) -> u32 {
@@ -176,7 +180,7 @@ fn claiming(f: Facts, names: List<str>, op: u8) -> BlockRules {
 // hooked.
 fn rule(level: mut Level, f: Facts, rules: BlockRules) {
     level.rehooked(f.with_hooked_neighbours(rules.hooked()))
-    level.block_rules = rules.copy()
+    level.set_rule_claims(rules.copy())
 }
 
 // Whether the level's facts let the fast neighbour updates skip the block `block`.
@@ -193,12 +197,24 @@ struct Calls {
     busy: bool = false
     lent: bool = false
     out: Sender<NeighborAsk>
+    random: Sender<RandomTickAsk>? = none
 }
 
 impl BlockRuleCalls for Calls {
-    fn neighbor_changed(mut self, ask: NeighborAsk, here: u64, time: i64) -> RuleCall {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
         check(here != 0 and time >= 0, "the level asked from no address, or at a time before 0")
-        self.out.send(ask)
+        match ask {
+            RuleAsk.Neighbor(a) => {
+                var out = self.out.share()
+                out.send(a)
+            },
+            RuleAsk.RandomTick(a) => {
+                let out = self.random else panic("unexpected random tick")
+                var sender = out.share()
+                sender.send(a)
+            },
+            RuleAsk.Power(_) => panic("unexpected power read"),
+        }
         if self.busy {
             return RuleCall.MidCall
         }
@@ -446,7 +462,7 @@ fn worker_view(f: Facts) {
     let terrain = level.mob_terrain(none)
     var view = Box(Level.new(0, 0))
     level.mob_view(mut view, terrain)
-    check(view.value.block_rules.on and view.value.block_rules.claims(stone, RULE_NEIGHBOR), "a worker's view didn't get the claims")
+    check(view.value.rule_claims.on and view.value.rule_claims.claims(stone, RULE_NEIGHBOR), "a worker's view didn't get the claims")
     check(not skippable(view.value, stone), "a worker's view didn't get the claimed stone hooked")
     check(view.value.strict_rules, "a worker's view didn't get strict_rules")
     match view.value.rule_calls {
@@ -461,7 +477,7 @@ fn worker_view(f: Facts) {
     rule(mut level, f, BlockRules {})
     let again = level.mob_terrain(some(terrain))
     level.mob_view(mut view, again)
-    check(not view.value.block_rules.on, "a worker's view kept claims the level dropped")
+    check(not view.value.rule_claims.on, "a worker's view kept claims the level dropped")
     check(skippable(view.value, stone), "a worker's view kept the stone hooked after the claims went")
     println("ok worker view")
 }
@@ -485,7 +501,7 @@ fn dry_view(f: Facts) {
         }
     }
     var view = level.mining_level(keys.copy(), [])
-    check(view.block_rules.on and view.block_rules.claims(lamp, RULE_NEIGHBOR), "a dry run's view didn't get the claims")
+    check(view.rule_claims.on and view.rule_claims.claims(lamp, RULE_NEIGHBOR), "a dry run's view didn't get the claims")
     check(not skippable(view, lamp), "a dry run's view didn't get the claimed lamp hooked")
     match view.rule_calls {
         some(_) => panic("a dry run's view got the level's caller"),
@@ -504,18 +520,25 @@ fn dry_view(f: Facts) {
     println("ok dry view")
 }
 
-// `v` with custom blocks after vanilla's: `testmod:glow`, a redstone lamp whose plugin handles its
-// `neighbor` callback, and `testmod:quiet`, a plain stone template.
-fn with_glow(v: Facts) -> Facts {
+// `v` with one custom block after vanilla's: `testmod:glow`, a redstone lamp, lit or not, whose
+// plugin handles its callback. It also has `testmod:quiet`, a plain stone template. The random tick tests add a fluid-only block.
+fn with_glow(v: Facts, callbacks: str = "neighbor", fluid_only: bool = false) -> Facts {
     var plugins = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, v.table.len())
     var bytes = List<u8>()
-    parse(String(#"{template: "minecraft:redstone_lamp", callbacks: ["neighbor"], properties: {lit: ["false", "true"]}, default: {lit: "false"}}"#))!.write_any(mut bytes)!
+    let spec = String(#"{template: "minecraft:redstone_lamp", callbacks: ["CALLBACKS"], properties: {lit: ["false", "true"]}, default: {lit: "false"}}"#).replace("CALLBACKS", callbacks)
+    parse(spec)!.write_any(mut bytes)!
     let (status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("glow"), bytes)
     check(status == STATUS_OK, "the glow wasn't registered: {status}")
     var quiet_bytes = List<u8>()
     parse(String(#"{template: "minecraft:stone"}"#))!.write_any(mut quiet_bytes)!
     let (quiet_status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("quiet"), quiet_bytes)
     check(quiet_status == STATUS_OK, "the quiet block wasn't registered: {quiet_status}")
+    if fluid_only {
+        var fluid = List<u8>()
+        parse(String(#"{template: "minecraft:lava", random_ticks: false}"#))!.write_any(mut fluid)!
+        let (fluid_status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("fluid"), fluid)
+        check(fluid_status == STATUS_OK, "the fluid wasn't registered: {fluid_status}")
+    }
     plugins.freeze()
     let codec = plugins.states_codec(v.codec)
     return plugins.world_facts(v, codec, plugins.states_table(v.table, codec))
@@ -579,6 +602,7 @@ fn callback_block(v: Facts) {
         run(mut level, 4)
         let later = level.spawn_state(6, Y, 6)
         match answer {
+            RuleAction.Power(_) => panic("expected a neighbor answer"),
             RuleAction.Vanilla => {
                 check(queued.len() == 1 and queued[0] == on, "vanilla: the callback was queued {queued.len()} times, not once with the lit glow")
                 check(now == on, "vanilla: the glow changed before its callback was made")
@@ -599,13 +623,54 @@ fn callback_block(v: Facts) {
     println("ok callback block")
 }
 
+struct PowerCalls {
+    state: u32
+}
+
+impl BlockRuleCalls for PowerCalls {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
+        let RuleAsk.Power(power) = ask else panic("expected a power rule")
+        check(power.state == self.state and power.x == 5 and power.y == Y and power.z == 2, "power read has the wrong target")
+        check(here != 0 and time >= 0, "power read has no level or has negative time")
+        check(if power.direct { power.face == EAST } else { power.face == WEST }, "power read has the wrong face")
+        return RuleCall.Answered(RuleAction.Power(if power.direct { 15 } else { 7 }))
+    }
+}
+
+fn power_reads(f: Facts) {
+    let lever = f.with_name(named(f, "lever"), "face", "floor")!
+    var level = flat_level(f, false)
+    set(mut level, 5, Y, 2, lever, "the lever wasn't set")
+    check(weak_of(f, level, lever, 5, Y, 2, WEST, true)! == 0, "vanilla weak power changed")
+    check(strong_of(f, level, lever, 5, Y, 2, EAST, true)! == 0, "vanilla direct power changed")
+    check(not has_neighbour_signal(f, level, 6, Y, 2, true)!, "the vanilla scan found power")
+    rule(mut level, f, claiming(f, ["lever"], RULE_POWER))
+    check(strong_of(f, level, lever, 5, Y, 2, EAST, true)! == 0, "a missing caller did not fall back")
+    check(level.power_rule_skips().no_caller == 1, "the power skip was not counted")
+    let caller: dyn BlockRuleCalls = PowerCalls { state: lever }
+    level.rule_calls = some(caller)
+    check(weak_of(f, level, lever, 5, Y, 2, WEST, true)! == 7, "the weak read did not use the rule")
+    check(strong_of(f, level, lever, 5, Y, 2, EAST, true)! == 15, "the direct read did not use the rule")
+    check(has_neighbour_signal(f, level, 6, Y, 2, true)!, "the neighbour scan missed routed power")
+    check(best_neighbour_signal(f, level, 6, Y, 2, true)! == 7, "the neighbour scan got the wrong maximum")
+    check(strongly_powered(f, level, 4, Y, 2, true)! == 15, "the direct scan missed routed power")
+    rule(mut level, f, claiming(f, ["lever"], RULE_NEIGHBOR))
+    check(not level.has_power_rule(), "a neighbor-only claim enabled the power path")
+    check(strong_of(f, level, lever, 5, Y, 2, EAST, true)! == 0, "removing the power claim did not restore vanilla")
+    check(best_neighbour_signal(f, level, 6, Y, 2, true)! == 0, "the scan kept routing after removing the power claim")
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: -64, height: 16, seed: 0, chunks: [] }
+    let region = Region.new(f, 0, 0, [air_filled(-64, 16)], zoom, 0, 63, AnyRandom.of(true, 0))
+    check(region.block_rules() == none, "world generation received block rules")
+    check(weak_of(f, region, lever, 5, Y, 2, WEST, true)! == 0, "world generation did not use vanilla power")
+}
+
 fn plain_custom_near_redstone(v: Facts) {
     let f = with_glow(v)
     let block = f.block_named(String("testmod:quiet")) else panic("no quiet block")
     let quiet_state = f.default_state(block)
     check(f.is_plain_neighbour(block), "the plain custom block isn't plain")
     var level = flat_level(f, false)
-    level.block_rules = claiming(f, ["testmod:quiet"], RULE_NEIGHBOR)
+    rule(mut level, f, claiming(f, ["testmod:quiet"], RULE_NEIGHBOR))
     var r = Receiver<NeighborAsk>()
     level.rule_calls = some(Calls { answer: RuleAction.Keep, out: r.sender() })
     let dust = named(f, "redstone_wire")
@@ -645,6 +710,64 @@ fn callback_block_near_redstone(v: Facts) {
     quiet(mut level, "the custom callback block beside dust and a hopper")
 }
 
+fn random_ticks(v: Facts) {
+    let f = with_glow(v, "random_tick", fluid_only: true)
+    let glow = f.block_named(String("testmod:glow")) else panic("no glow block")
+    let state = f.default_state(glow)
+    let lava = named(f, "lava")
+    let fluid = named(f, "testmod:fluid")
+    let gold = named(f, "gold_block")
+    let stone = named(f, "stone")
+    let ticks = RandomTicks.new(f)!
+    check(f.flags(lava) & (FLUID_RANDOMLY_TICKING | RANDOMLY_TICKING) == (FLUID_RANDOMLY_TICKING | RANDOMLY_TICKING), "lava must tick as a fluid and a block")
+    check(f.flags(fluid) & (FLUID_RANDOMLY_TICKING | RANDOMLY_TICKING) == FLUID_RANDOMLY_TICKING, "the custom fluid must tick only as a fluid")
+    for answer in [RuleAction.Vanilla, RuleAction.Keep, RuleAction.Set(gold)] {
+        var level = flat_level(f, false)
+        let neighbours = Receiver<NeighborAsk>()
+        var random = Receiver<RandomTickAsk>()
+        rule(mut level, f, claiming(f, ["testmod:glow", "testmod:fluid", "stone", "lava"], RULE_RANDOM_TICK))
+        check(skippable(level, block_of(f, "stone")), "a random tick claim hooked stone's neighbor updates")
+        level.rule_calls = some(Calls { answer: answer, out: neighbours.sender(), random: some(random.sender()) })
+        set(mut level, 6, Y, 6, state, "the glow wasn't set")
+        set(mut level, 8, Y, 6, stone, "the stone wasn't set")
+        set(mut level, 10, Y, 6, lava, "the lava wasn't set")
+        set(mut level, 12, Y, 6, fluid, "the fluid wasn't set")
+        check(not level.random_tick_active(ticks, 8, Y, 6), "a claim made stone tick randomly")
+        check(level.random_tick_active(ticks, 12, Y, 6), "the fluid didn't tick")
+        check(random.next() == none, "a fluid-only tick reached the block rule")
+        check(level.random_tick_active(ticks, 6, Y, 6), "the glow didn't tick")
+        let hit = random.next() else panic("the glow's random tick wasn't dispatched")
+        check(hit.block == glow and hit.state == state and hit.x == 6 and hit.y == Y and hit.z == 6, "the glow's random tick input")
+        check(random.next() == none, "more than one random tick was dispatched")
+        var callbacks = 0
+        while let q = level.queue.pop() {
+            if let QueueEntry.Callback(a) = q.entry {
+                if a.bit == BLOCK_RANDOM_TICK and a.state == state and a.x == 6 { callbacks += 1 }
+            }
+        }
+        let expected_state = if let RuleAction.Set(s) = answer { s } else { state }
+        let expected_callbacks = if let RuleAction.Vanilla = answer { 1 } else { 0 }
+        check(level.spawn_state(6, Y, 6) == expected_state and callbacks == expected_callbacks, "the random tick answer didn't control the custom block and callback")
+        level.place.unspectating = [(10.5, f64(Y), 6.5)]
+        level.set_random(TapedRandom.new(SEED))
+        level.tape_random("lava")
+        check(level.random_tick_active(ticks, 10, Y, 6), "lava didn't tick")
+        let liquid_hit = random.next() else panic("lava's block tick wasn't dispatched")
+        check(liquid_hit.state == lava, "the random tick did not see lava")
+        let actual_draws = level.take_random_lines()
+        if let RuleAction.Set(_) = answer {
+            check(level.spawn_state(10, Y, 6) == gold, "lava's block tick didn't set gold")
+            let env = level.shared_env()!
+            level.set_random(TapedRandom.new(SEED))
+            level.tape_random("lava")
+            ticks.tick_flagged(env.value, mut level, lava, FLUID_RANDOMLY_TICKING, 10, Y, 6)!
+            check(not actual_draws.is_empty() and actual_draws == level.take_random_lines(), "the replacement didn't run exactly lava's original fluid tick")
+        }
+        no_skips(level, "random ticks")
+    }
+    println("ok random ticks")
+}
+
 pub fn main() {
     let f = facts()
     if let how = variable("CALCITE_STRICT_SKIP") {
@@ -659,6 +782,8 @@ pub fn main() {
     worker_view(f)
     dry_view(f)
     callback_block(f)
+    random_ticks(f)
+    power_reads(f)
     plain_custom_near_redstone(f)
     callback_block_near_redstone(f)
     println("ok")

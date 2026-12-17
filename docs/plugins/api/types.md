@@ -318,6 +318,18 @@ Why a player moved.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportCause
+
+Why a player is being teleported outside respawn.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A server command. |
+| `plugin` | 1 | A plugin's player teleport call. |
+| `portal` | 2 | Travel through a portal. |
+| `ender_pearl` | 3 | An ender pearl landing. |
+| `chorus_fruit` | 4 | Eating chorus fruit. |
+
 ### Adoption
 
 How a hot restart carried a player over.
@@ -607,7 +619,7 @@ A player's abilities, as vanilla keeps them and sends them in its player abiliti
 
 ### BlockTickCall
 
-A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 bytes, aligned to 8.
+A custom block's `tick` or `random_tick` callback payload after the 4-byte callback bit, or the provider's `random_tick` input after the op ID. 24 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -811,9 +823,23 @@ What `combat`'s `knockback` op works from: vanilla's inputs to its push, with th
 | `kind` | `u32` | 40 | The `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 vanilla drew the way from the victim's random, as it does where the way it was given has `x * x + z * z` under 1.0E-5 and resistance leaves a push. |
 
+### BlockPowerCall
+
+A block's `redstone_power` input, after the 4-byte op ID. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `face` | `u32` | 24 | Vanilla's Direction index, from the reader toward the block: down, up, north, south, west, east. |
+| `direct` | `u32` | 28 | 0 for weak power (`getSignal`), 1 for direct power (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
-What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
+What the `block_rules` ops `neighbor_changed` and `random_tick` answer. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

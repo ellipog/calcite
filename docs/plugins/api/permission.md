@@ -46,3 +46,22 @@ int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t
 | `node` | `str` | The node. |
 
 Returns 1 for yes and 0 for no.
+
+## permission_register_namespace
+
+Sets a default for valid descendant permission nodes, including ones first used after load. Explicit nodes take precedence, then the most specific registered namespace. A permission provider's grant or denial still wins. The namespace is removed when the plugin unloads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, load phase only | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `prefix` | `str` | The plugin's own ID or a dot-separated node under it, such as `homes.warps` for `homes.warps.spawn`. Does not include the prefix itself, a trailing dot, or a wildcard. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has descendant nodes by default. |
+
+Returns 0 on success.

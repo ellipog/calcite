@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Los manejadores se ejecutan en el ámbito de quien dispara el evento, y solo los que tienen un contexto que encaja: `RegionCtx` en una región, `GlobalCtx` en la fase global y `u64` en cualquiera de los dos. Cada uno se ejecuta como una llamada a un servicio, con lo que le queda a la llamada de quien dispara, y junto con los servicios a los que llaman llegan como mucho a 4 llamadas de profundidad. Un manejador que falla no cambia nada, y el siguiente se ejecuta. Uno detenido por falta de tiempo tampoco cambia nada y, como tras el `budget_exceeded` de una llamada a un servicio, ningún manejador posterior se ejecuta en ese disparo; su siguiente llamada se ejecuta como antes. Un plugin no recibe sus propios eventos. El host comprueba los nombres de los campos de un disparo, no sus tipos, así que un manejador que lee un campo como otro tipo obtiene none de `e.get`. Si ningún manejador asigna un campo, quien dispara recibe los mismos bytes que envió.
+Los manejadores se ejecutan en el ámbito de quien dispara el evento, y solo los que tienen un contexto que encaja: `RegionCtx` en una región, `GlobalCtx` en la fase global y `u64` en cualquiera de los dos. Cada uno se ejecuta como una llamada a un servicio, con lo que le queda a la llamada de quien dispara, y junto con los servicios a los que llaman llegan como mucho a 4 llamadas de profundidad. Un manejador que falla no cambia nada, y el siguiente se ejecuta. Uno detenido por falta de tiempo tampoco cambia nada y, como cuando una llamada a un servicio agota el presupuesto de enrutamiento, ningún manejador posterior se ejecuta en ese disparo; su siguiente llamada se ejecuta como antes. Un plugin no recibe sus propios eventos. El host comprueba los nombres de los campos de un disparo, no sus tipos, así que un manejador que lee un campo como otro tipo obtiene none de `e.get`. Si ningún manejador asigna un campo, quien dispara recibe los mismos bytes que envió.
 
 Una recarga en vivo mantiene el ID del evento y sus suscriptores. La nueva versión puede añadir campos, pero una que quita un campo o cambia su tipo o si es modificable no se recarga.
 
@@ -192,7 +192,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_move"` | sí | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sí | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
 | `"player_chat"` | sí | `player`, `message`, `filter_mask`* |
@@ -277,6 +277,6 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
 
 El evento `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. Su `inventory` es una instantánea de solo lectura válida durante ese manejador. Se lee con `inventory_size` e `inventory_get`. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.

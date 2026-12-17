@@ -94,7 +94,7 @@ Damage, armor, enchantment, knockback, sweep, shield and invulnerability formula
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+Travel displacement for claimed server-controlled mobs. Gravity, drag, fluid pushing and projectile flight are not separate hooks here.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -102,11 +102,11 @@ Entity movement, gravity, drag, fluid pushing and projectile flight.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | Runs before collision during a claimed mob's own travel. Vanilla returns the wanted motion. The host retains collision and fall effects. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The displacement to try as a finite `Vec3`, at most 10 blocks per axis unless unchanged. |
 
 ## block_rules
 
-Block behavior, for vanilla and custom blocks. A claim's target is one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a target that is no block once every plugin's registries are in claims nothing. Each op runs the block's chain where vanilla's own code for it would run: its wraps, the highest priority first, then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml` picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed`; claims of the other ops are kept and not called. Vanilla's answer runs nothing in the call, and the block's own code runs once the chain returns, so a chain that hands every op on changes nothing. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer.
+Block behavior, for vanilla and custom blocks. A claim's target is one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a target that is no block once every plugin's registries are in claims nothing. Each op runs the block's chain where vanilla's own code for it would run: its wraps, the highest priority first, then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml` picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed` and `random_tick`; claims of `redstone_power` are kept and not called. Vanilla's answer runs nothing in the call, and the block's own code runs once the chain returns, so a chain that hands every op on changes nothing. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -115,8 +115,8 @@ Block behavior, for vanilla and custom blocks. A claim's target is one block's I
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | A block's neighbor changed: vanilla's `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after `keep` or `set`, neither runs. | The op ID as a little-endian `u32`, then a `BlockNeighborCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
-| `random_tick` | 1 | A block got a random tick. | The op ID, then an NBT compound: `pos` and `state`. | Nothing. |
-| `redstone_power` | 2 | The power a block gives on a face. | The op ID, then an NBT compound: `pos`, `state` and `face`. | The power as a little-endian `i32`. |
+| `random_tick` | 1 | A state that already ticks randomly got a random tick. A claim does not make a state tick. `set` sets the block with flags 3. A custom block's template and its `random_tick` callback run only for `vanilla`. The fluid still gets its separate random tick, based on the state at the hit. | The op ID as a little-endian `u32`, then a `BlockTickCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
+| `redstone_power` | 2 | The weak or direct power a block gives on a face. A claim does not change whether the block is a signal source or conducts redstone, and never runs during world generation. | The op ID as a little-endian `u32`, then a `BlockPowerCall`. | One little-endian `i32` from 0 to 15. Vanilla's answer reads the block's own power without entering the chain again. |
 
 ## loot
 
@@ -152,11 +152,11 @@ Villager and wandering trader offers.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Makes a trader's new offers. | The op ID, then an NBT compound: `trader`, `profession` and `level`. | An NBT list of offers. |
+| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. |
 
 ## auth
 
-Login decisions in place of Mojang's session servers, compatible with proxy forwarding, so offline-mode bridges or custom accounts can log players in.
+Custom identity for direct offline-mode logins only, with both the providers and auth capabilities. One plugin may claim the whole provider in replace mode; a second claim conflicts. Mojang authentication and Velocity forwarding never call it. The resulting profile goes through the normal server admission checks.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Login decisions in place of Mojang's session servers, compatible with proxy forw
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A client is logging in. | The op ID, then an NBT compound: `name`, `address` and `forwarded` data. | Nothing. Decide with `auth_complete`, in this call or a later one. |
+| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). | Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. |
 
 ## permissions
 

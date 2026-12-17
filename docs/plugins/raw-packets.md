@@ -110,6 +110,8 @@ For the handshake, Calcite then splits the host name at NUL bytes, where Forge a
 
 Interceptions of what a client sends run on the plugin's budget for clients, as every net call for a client does. Their time counts toward what their client may take in the tick, so a slow interception makes that client's later packets wait for a later tick, still in the order it sent them, and leaves other clients' packets alone.
 
+If a plugin intercepts handshakes, Calcite runs the interception chain for at most 16 handshakes per gameplay tick, across all peers. Once the limit is reached, remaining handshakes and their following packets wait. On later ticks, waiting handshakes run in the order their connections were accepted. With no handshake interception, this limit does not apply.
+
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` in login. `bad_argument` for a state or direction that doesn't exist, an ID past the state's packets going that way, or a priority past `PRIORITY_OBSERVE`. `denied` for the packets above, and the packets the server sends that [stay Calcite's](#what-an-interception-may-change). `wrong_phase` after load. |

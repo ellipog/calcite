@@ -80,12 +80,14 @@ export function Setup({
 	defaults,
 	sizes,
 	available,
+	availabilityUnknown,
 	release,
 	target,
 }: {
 	defaults: string;
 	sizes: Partial<Record<TargetId, number>>;
 	available?: TargetId[];
+	availabilityUnknown: boolean;
 	release: ReleaseLine;
 	target: TargetId;
 }) {
@@ -242,7 +244,7 @@ export function Setup({
 			<Button busy={busy} disabled={busy || unavailable} onClick={() => build(target)}>
 				{tpl(sd.preview.configured, { label: current.label })}
 			</Button>
-			{unavailable && <p className="font-mono text-xs text-soft">{current.cpu === 'legacy' ? dl.legacyUnavailable : dl.publishedNextNightly}</p>}
+			{unavailable && <p className="font-mono text-xs text-soft">{availabilityUnknown ? dl.availabilityUnknown : current.cpu === 'legacy' ? dl.legacyUnavailable : dl.publishedNextNightly}</p>}
 		</div>
 	);
 

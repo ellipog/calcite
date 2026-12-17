@@ -318,6 +318,18 @@ Por que um jogador se moveu.
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
 
+### TeleportCause
+
+Por que um jogador é teletransportado fora do renascimento.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Um comando do servidor. |
+| `plugin` | 1 | Uma chamada de teletransporte de jogador feita por um plugin. |
+| `portal` | 2 | Viagem por um portal. |
+| `ender_pearl` | 3 | A aterrissagem de uma pérola de ender. |
+| `chorus_fruit` | 4 | Comer uma fruta do coro. |
+
 ### Adoption
 
 Como o jogador foi transferido durante uma reinicialização a quente.
@@ -607,7 +619,7 @@ As habilidades de um jogador, como o vanilla as armazena e envia no pacote de ha
 
 ### BlockTickCall
 
-O callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes que codificam o bit do callback. 24 bytes, com alinhamento de 8.
+Os dados do callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes do bit do callback, ou a entrada da operação `random_tick` do provedor, após o ID da operação. 24 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -811,9 +823,23 @@ A entrada da operação `knockback` de `combat`: os dados que o vanilla usa para
 | `kind` | `u32` | 40 | O valor de `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 indica que o vanilla sorteou a direção usando o gerador aleatório da vítima. Isso ocorre quando `x * x + z * z` da direção recebida é menor que 1.0E-5 e ainda há impulso após aplicar a resistência. |
 
+### BlockPowerCall
+
+Entrada de `redstone_power` de um bloco, após o ID da operação de 4 bytes. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | O ID de execução do estado do bloco. |
+| `face` | `u32` | 24 | Índice de direção do vanilla, de quem lê até o bloco: baixo, cima, norte, sul, oeste e leste. |
+| `direct` | `u32` | 28 | 0 para sinal fraco (`getSignal`), 1 para sinal direto (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
-A resposta da operação `neighbor_changed` de `block_rules`. 8 bytes, com alinhamento de 4.
+A resposta das operações `neighbor_changed` e `random_tick` de `block_rules`. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |

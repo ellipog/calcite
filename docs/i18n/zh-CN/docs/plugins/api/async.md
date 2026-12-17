@@ -11,11 +11,11 @@ description: calcite_v1 异步组中的函数。
 
 ## async_http
 
-在刻主流程之外启动 HTTP 或 HTTPS 请求。
+在 tick 之外发起 HTTP 或 HTTPS 请求。在 net 作用域中，只有离线认证提供程序的登录回调可以发起请求。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global | `net_http` | `async_io` | 不绑定协议版本 |
+| 115 | 1.0 | region, global, net | `net_http` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -51,11 +51,11 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 ## async_sql
 
-在刻主流程之外对插件自己的 SQLite 数据库执行语句。
+在 tick 之外对插件自己的 SQLite 数据库执行语句。在 net 作用域中，只有离线认证提供程序的登录回调可以发起操作。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global | `sqlite` | `async_io` | 不绑定协议版本 |
+| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
