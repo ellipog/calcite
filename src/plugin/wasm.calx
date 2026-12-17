@@ -35,7 +35,7 @@ import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
     Wasmtime, null, words,
 }
-import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate}
+import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate, startup_library}
 import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
 import server.i18n.{
     Locale, wasm_export_missing, wasm_export_shape, wasm_import_foreign, wasm_import_shape, wasm_plugin_abi,
@@ -145,6 +145,26 @@ pub struct WasmConfig {
     pub cache: String = "cache"
     /// The default limits.
     pub limits: WasmLimits = WasmLimits {}
+    /// The running server's startup selection, including a missing or unusable library.
+    pub pinned: PinnedSidecar? = none
+}
+
+/// Keeps an opened library mapped across binary swaps, or remembers why none could open.
+pub enum PinnedSidecar {
+    Open(Shared<Wasmtime>)
+    Failed(WasmError)
+}
+
+impl PinnedSidecar {
+    pub unsafe fn at_start(beside: String, override: String?) -> PinnedSidecar {
+        return match startup_library(beside, override) {
+            ok(path) => match unsafe { Wasmtime.open(path.copy()) } {
+                ok(library) => PinnedSidecar.Open(Shared(library)),
+                err(why) => PinnedSidecar.Failed(WasmError.Library(path, why)),
+            },
+            err(e) => PinnedSidecar.Failed(WasmError.Sidecar(e)),
+        }
+    }
 }
 
 /// Why the runtime, or a plugin, couldn't load.
@@ -750,7 +770,7 @@ impl WasmModule {
 /// outlive the `WasmRuntime` value safely.
 @handle
 pub struct WasmRuntime {
-    wasmtime: Wasmtime
+    wasmtime: Shared<Wasmtime>
     engine: Raw
     ticker: Thread?
     /// How it was set up.
@@ -767,15 +787,23 @@ impl WasmRuntime {
     /// it's `unsafe`, as `CLibrary.open` and `Thread.spawn` are.
     pub unsafe fn open(config: own WasmConfig) -> WasmRuntime ! WasmError {
         var downloads = List<String>()
-        let path = match locate(config.library.copy(), config.allow_download, config.cache.copy(), mut downloads) {
-            ok(p) => p,
-            err(e) => fail WasmError.Sidecar(e),
+        let wasmtime = if let pinned = config.pinned {
+            match pinned {
+                PinnedSidecar.Open(library) => library.copy(),
+                PinnedSidecar.Failed(e) => fail e.copy(),
+            }
+        } else {
+            let path = match locate(config.library.copy(), config.allow_download, config.cache.copy(), mut downloads) {
+                ok(p) => p,
+                err(e) => fail WasmError.Sidecar(e),
+            }
+            match unsafe { Wasmtime.open(path.copy()) } {
+                ok(w) => Shared(w),
+                err(why) => fail WasmError.Library(path, why),
+            }
         }
-        let wasmtime = match unsafe { Wasmtime.open(path.copy()) } {
-            ok(w) => w,
-            err(why) => fail WasmError.Library(path, why),
-        }
-        let api = wasmtime.api
+        let path = wasmtime.value.path.copy()
+        let api = wasmtime.value.api
         let engine = unsafe { api.engine_new() }
         let ticker = unsafe { Thread.spawn(Ticker { api: api, engine: engine }) }
         return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads }
@@ -783,7 +811,7 @@ impl WasmRuntime {
 
     /// What compiles modules for this runtime on another thread.
     pub fn compiler(self) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.api, engine: self.engine }
+        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
@@ -800,7 +828,7 @@ impl WasmRuntime {
     /// `load` from a module this runtime's `compiler` compiled, so only the linking and the
     /// global instance are left to do.
     pub fn load_compiled(self, id: String, precompiled: own WasmModule, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
-        let api = self.wasmtime.api
+        let api = self.wasmtime.value.api
         var held = precompiled
         let compiled = held.take()
         var plugin = WasmPlugin {

@@ -94,7 +94,7 @@ Fórmulas de dano, armadura, encantamento, repulsão, varredura, escudo e invuln
 
 ## physics
 
-Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projéteis.
+Deslocamento de criaturas reivindicadas e controladas pelo servidor. Gravidade, arrasto, empuxo de fluidos e voo de projéteis não têm pontos de extensão separados aqui.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projétei
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Move uma entidade por um tick. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O movimento a aplicar, como `Vec3`. |
+| `move` | 0 | Executa antes da colisão durante o deslocamento próprio de uma criatura reivindicada. O vanilla retorna o movimento pretendido e o host mantém as colisões e os efeitos da queda. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O deslocamento a tentar como um `Vec3` finito de até 10 blocos por eixo, salvo se não for alterado. |
 
 ## block_rules
 
@@ -152,7 +152,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Gera novas ofertas para um comerciante. | ID da operação, seguido de um composto NBT com `trader`, `profession` e `level`. | Lista NBT de ofertas. |
+| `offers` | 0 | Gera um lote quando o comerciante precisa de novas ofertas. Em caso de falha, usa as ofertas vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `trader` e `profession` são textos e `level` é um inteiro. | Uma lista NBT sem campo de nome de ofertas salvas. Uma lista vazia omite o lote. |
 
 ## auth
 

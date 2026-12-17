@@ -25,13 +25,14 @@ import server.i18n.{Locale, plugin_fault_fuel}
 import server.link.{Link}
 import server.network.{Network}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.json.{Json, parse}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
 import std.time.{Instant}
+import test.plugin_loader.{fake_runtime}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
 import test.support.plugin_fixture.{fixture_runtimes}
 
@@ -458,7 +459,7 @@ fn replayed(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?,
     var server = open_server_on(v, link, join(run.copy(), "world-{name}"), true, false)
     server.install_plugins(scene_host(run.copy(), fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true, wall))
     if let d = server.driver.value {
-        for p in d.host.plugins { assert(p.guard.call_clock.walled() == wall, "{name}: {p.manifest.id} on the wall clock {not wall}") }
+        for p in d.host.plugins { assert(p.guard.call_on_wall() == wall, "{name}: {p.manifest.id} on the wall clock {not wall}") }
     }
     walled_floors(server, name, wall)
     server.start_cli_profile(join(run, "profile-{name}.json"))
@@ -655,9 +656,11 @@ fn forced_gates(run: String, fixtures: String, wasm: String?) {
     host.begin_services(1, 50, Snapshot { players: [(subject.player, PlayerId.new(0, 7), 0)] })
     // No plugin's ever granted more on the tick, so a log that says one was is damaged.
     let over: List<Decision> = [Decision.Call(Clocked { ms: MOST_TICK_BUDGET_MS + 1, fault: CLOCK_NONE })]
-    assert(not host.replay_clocks(encode(over)), "a call given {MOST_TICK_BUDGET_MS + 1} ms read")
+    host.replay_clocks(encode(over))
+    assert(not host.clocks_damaged(), "the over-budget decision was read during installation")
+    assert(not host.clocks_summary().0, "a call given {MOST_TICK_BUDGET_MS + 1} ms was counted as valid")
     let tape: List<Decision> = [Decision.Gate(false), Decision.Gate(false), Decision.Gate(true), Decision.Call(Clocked { ms: 5000, fault: CLOCK_NONE })]
-    assert(host.replay_clocks(encode(tape)), "the gates' tape doesn't read")
+    host.replay_clocks(encode(tape))
     assert(host.command_answer(subject.copy(), String("clocks.second"), true) == none, "polling, a gate the recording's clock closed")
     assert(host.command_answer(subject.copy(), String("clocks.second")) == none, "a gate the recording's clock closed")
     assert(host.command_answer(subject, String("clocks.second")) == some(Answer.Granted), "a gate the recording's clock opened")
@@ -668,7 +671,7 @@ fn forced_gates(run: String, fixtures: String, wasm: String?) {
 fn spin_host(run: String, fixtures: String, name: str, wasm: String, tape: List<Decision>) -> PluginHost {
     var host = scene_host(run, fixtures, String("spin"), name, some(wasm.copy()), 5000, 1000, 60, true)
     host.begin_services(1, 50, Snapshot { players: [(AbiHandle.make(HANDLE_PLAYER, 7, 1).raw, PlayerId.new(0, 7), 0)] })
-    assert(host.replay_clocks(encode(tape)), "{name}: the tape doesn't read")
+    host.replay_clocks(encode(tape))
     return host
 }
 
@@ -739,7 +742,7 @@ fn mob_ai_calls_stop_where_recorded(run: String, fixtures: String, wasm: String)
 
     var back = scene_host(run, fixtures, String("spin"), "spin-mob-back", some(wasm.copy()), 5000, 1000, 60, true)
     back.begin_services(1, 50, Snapshot { players: [(player, PlayerId.new(0, 7), 0)] })
-    assert(back.replay_clocks(tape), "the mob AI call's tape doesn't read")
+    back.replay_clocks(tape)
     let again = back.find("spinner")!
     back.bindings.mob = some(mob_call())
     back.force_clock(again, some(Clocked { ms: kept.ms, fault: kept.fault }))
@@ -781,7 +784,7 @@ fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
 
     var back = scene_host(run.copy(), fixtures.copy(), "stall", "import-back", some(wasm.copy()), 10, 1000, 60, false)
     let j = back.find("staller")!
-    assert(back.replay_clocks(tape))
+    back.replay_clocks(tape)
     back.new_tick()
     let omitted = back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
     assert(not omitted.ran and omitted.fault == none)
@@ -795,7 +798,7 @@ fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
 
     var old = scene_host(run, fixtures, "spin", "legacy-wasm-fuel", some(wasm.copy()), 10, 1000, 60, false)
     // CPU mark, call, 1 ms, old fuel verdict, 128 fuel.
-    assert(old.replay_clocks([2, 0, 1, 2, 128, 1]))
+    old.replay_clocks([2, 0, 1, 2, 128, 1])
     let spinner = old.find("spinner")!
     let legacy = old.call(spinner, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
     assert(legacy.fault!.kind == FaultKind.OutOfFuel and old.take_clock(spinner).fuel == 128)
@@ -830,7 +833,7 @@ fn clocks_across_host_swap(run: String, fixtures: String) {
 
     var replay = scene_host(run.copy(), fixtures.copy(), "stall", "swap-replay-before", none, 100, 1000, 60, true)
     var next = scene_host(run, fixtures, "stall", "swap-replay-after", none, 100, 1000, 60, true)
-    assert(replay.replay_clocks(tape))
+    replay.replay_clocks(tape)
     let i = replay.find("staller")!
     let j = next.find("staller")!
     assert(replay.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, []).status == some(0))
@@ -902,7 +905,7 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
             marked.extend(encode(want))
             assert(tape == marked, "{name}: the tape doesn't keep each call's own verdict")
             var back = scene_host(run.copy(), fixtures.copy(), String("stall"), "stall-stop-replay", none, 5000, 1000, 60, true)
-            assert(back.replay_clocks(encode([Decision.Call(first), Decision.Call(second)])))
+            back.replay_clocks(encode([Decision.Call(first), Decision.Call(second)]))
             let plugin = back.find("staller")!
             for expected in [first, second] {
                 back.new_tick()
@@ -931,31 +934,63 @@ fn native_poll_replay(run: String, fixtures: String) {
     var rec = scene_host(run.copy(), fixtures.copy(), String("poll"), "poll-record", none, 500, 1000, 60, false)
     rec.record_clocks()
     let staller = rec.find("staller")!
-    rec.plugins[staller].guard.native_timing = some(NativeTiming.new())
+    rec.plugins[staller].guard.native_timing = some(NativeTiming.with_watch_trace())
     rec.new_tick(tick_cutoff_ns(50000000, 50000000))
     let live = rec.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
+    let timing = rec.plugins[staller].guard.native_timing.copy()!
     let kind = if let fault = live.fault { some(fault.kind) } else { none }
     if kind != some(FaultKind.OverBudget) {
         let name = if let fault = kind { fault.name() } else { "none" }
-        let timing = rec.plugins[staller].guard.native_timing!.stop_description()
-        eprintln("native poll recording: fault={name}; {timing}")
+        eprintln("native poll recording: fault={name}; {timing.stop_description()}")
     }
     assert(live.fault!.kind == FaultKind.OverBudget)
+    assert(timing.post_trip_wall() != none, "missing live native timing: {timing.stop_description()}")
+    println("native poll timing: {timing.stop_description()}")
     let stop = rec.take_clock(staller)
     assert(stop.fault == CLOCK_OVER and stop.fuel < -1, "missing recorded native poll stop")
     let tape = rec.take_clocks()
     rec.shutdown()
 
     var back = scene_host(run, fixtures, String("poll"), "poll-replay", none, 5000, 1000, 60, true)
-    assert(back.replay_clocks(tape))
+    back.replay_clocks(tape)
     back.new_tick()
     let plugin = back.find("staller")!
+    back.plugins[plugin].guard.native_timing = some(NativeTiming.new())
     let replay = back.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
     assert(replay.fault!.kind == FaultKind.OverBudget)
     let played = back.take_clock(plugin)
     assert(played.fuel == stop.fuel, "replay stopped at {played.fuel}, expected {stop.fuel}")
+    assert(back.plugins[plugin].guard.native_timing!.post_trip_wall() == none, "replay shouldn't have live native timing")
     assert(back.clocks_unmatched() == (0u64, 0usize))
     back.shutdown()
+}
+
+fn set_times_across_reload(run: String, fixtures: String) {
+    var host = scene_host(run, fixtures, "stall", "set-time-reload", none, 100, 1000, 60, false)
+    host.use_set_clock()
+    assert(host.set_call_time("staller", 7000000, 13000000))
+    assert(host.set_call_stall("staller", 3000000))
+    let before = host.find("staller")!
+    host.new_tick()
+    let first = host.call(before, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    assert(first.status == some(0) and first.micros == 23000)
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("staller")]), false) else panic("staller wasn't made ready to reload")
+    let start = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "staller never finished reloading")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    var reloaded = false
+    for notice in host.take_notices() {
+        if let Notice.Reloaded(id, _, _, _, _) = notice { reloaded = id == "staller" }
+    }
+    assert(reloaded, "staller wasn't reloaded")
+    let after = host.find("staller")!
+    host.new_tick()
+    let next = host.call(after, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    assert(next.status == some(0) and next.micros == first.micros, "reload lost a plugin's set call time: {next.micros} us")
+    host.shutdown()
 }
 
 // The host's thread held up inside the staller's calls, as a loaded machine's waits to run, on a
@@ -1023,6 +1058,39 @@ fn mob_once(host: mut PluginHost, plugin: usize) -> Clocked {
     return host.take_clock(plugin)
 }
 
+fn verdicts_clear_after_return(host: mut PluginHost, plugin: usize, name: str, status: i32) {
+    host.new_tick()
+    // An over-budget verdict on a call that returns normally leaves the WASM instance usable.
+    host.force_clock(plugin, some(Clocked { ms: 50, fault: CLOCK_OVER }))
+    let slow = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    assert(slow.ran and slow.status == some(status) and slow.fault!.kind == FaultKind.OverBudget, "{name}: the first call must return but go over budget")
+    assert(host.plugins[plugin].guard.clock().fault == CLOCK_OVER)
+
+    // Do not take the first verdict: the skipped call must clear it itself.
+    let skipped = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    assert(not skipped.ran and skipped.fault == none, "{name}: expected the spent budget to skip the call")
+    let clock = host.plugins[plugin].guard.clock()
+    assert(clock.ms == 0 and clock.fault == CLOCK_NONE and clock.fuel == -1, "{name}: the skipped call kept the previous verdict")
+
+    host.new_tick()
+    let clean = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    assert(clean.ran and clean.status == some(status) and clean.fault == none, "{name}: the next tick's call must run cleanly")
+    assert(host.take_clock(plugin).fault == CLOCK_NONE)
+}
+
+fn foreign_verdicts(run: String) {
+    let dir = "{run}/plugins-foreign"
+    make_dir_all(dir.copy())!
+    write("{dir}/foreign.wasm", [0u8, 97, 115, 109])!
+    write_text("{dir}/foreign.toml", String("id = \"foreign\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    let rx = Receiver<String>()
+    var host = PluginHost.start(Settings { dir: dir, cache: "{run}/cache-foreign", reports: "{run}/reports-foreign" }, [fake_runtime(rx.sender())])
+    let i = host.find("foreign")!
+    assert(host.plugins[i].runtime == "fake")
+    verdicts_clear_after_return(mut host, i, "foreign", 1)
+    host.shutdown()
+}
+
 // Whether a WASM call's fault report says its 1 ms budget's fuel stopped it, not its deadline.
 fn by_fuel(report: String?) -> bool {
     let path = report else return false
@@ -1063,11 +1131,18 @@ fn exercise(dir: String, runtime: String) {
     forced_gates(run.copy(), fixtures.copy(), wasm)
     held_up(run.copy(), fixtures.copy(), wasm)
     if let lib = wasm {
+        var host = scene_host(run.copy(), fixtures.copy(), "stall", "wasm-verdict", some(lib.copy()), 50, 1000, 60, false)
+        let i = host.find("staller")!
+        assert(host.plugins[i].runtime == "wasm")
+        verdicts_clear_after_return(mut host, i, "wasm", 0)
+        host.shutdown()
         wasm_import_deadline(run.copy(), fixtures.copy(), lib.copy())
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         wasm_clock_after_reload(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {
+        foreign_verdicts(run.copy())
+        set_times_across_reload(run.copy(), fixtures.copy())
         clocks_across_host_swap(run.copy(), fixtures.copy())
         verdicts_never_carry_over(run.copy(), fixtures.copy())
         native_poll_replay(run.copy(), fixtures.copy())

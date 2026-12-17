@@ -2208,6 +2208,20 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
     rig.server.install_plugins(host)
+    rig.server.command("policy:console")
+    rig.tick(50)
+    let before_console = rig.logs()
+    assert(not before_console.contains("plugin-console-first"), "plugin command ran recursively")
+    rig.tick(50)
+    let console = rig.logs()
+    let first = console.find("plugin-console-first") else panic("first queued command did not run: {before_console}{console}")
+    let second = console.find("plugin-console-second") else panic("second queued command did not run: {console}")
+    assert(first < second, "console commands ran out of order: {console}")
+    rig.server.command("policy:reject")
+    rig.tick(50)
+    rig.tick(50)
+    let after_console = rig.logs()
+    assert(not after_console.contains("multiline command accepted") and not after_console.contains("invalid status:") and not after_console.contains("plugin-console-"), "invalid line accepted or commands repeated: {after_console}")
     let steve = rig.join("Steve")
     let admin = permission_tree(mut rig, steve)
     check("{literal_child(admin, admin.root, "give") == none}", "true")
@@ -2225,6 +2239,16 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     check("{literal_child(player, player.root, "stop") == none}", "true")
     rig.clients[steve].drain()
     assert(not chat_sent(mut rig, alex).contains("policy"), "provider conflict sent to non-operator")
+    rig.server.command("policy:announce")
+    rig.tick(50)
+    rig.tick(50)
+    for client in [steve, alex] {
+        let delivered = chat_sent(mut rig, client)
+        assert(delivered.contains("plugin-broadcast-all"), "broadcast missing for client {client}: {delivered}")
+        assert(delivered.contains("plugin-broadcast-filtered") == (client == steve), "wrong recipients for filtered broadcast: {delivered}")
+    }
+    let broadcast_log = rig.logs()
+    assert(broadcast_log.contains("System chat: plugin-broadcast-all") and broadcast_log.contains("System chat: plugin-broadcast-filtered"), "broadcast missing from console: {broadcast_log}")
     rig.send(steve, command("help"))
     let admin_help = chat_sent(mut rig, steve)
     assert(admin_help.contains("/stop") and not admin_help.contains("/give") and not admin_help.contains("/gamemode survival"), "operator help: {admin_help}")
@@ -2714,6 +2738,47 @@ fn io_cli(dir: String, dump: str, wasmtime: String?) -> Command {
     let cmd = server.env("CALCITE_LOCKSTEP_PACKETS", String(dump)).env("CALCITE_LOCKSTEP_POOL", "1")
     if let library = wasmtime { return cmd.env("CALCITE_WASMTIME", library) }
     return cmd
+}
+
+pub fn plugin_held_cli(dir: String) {
+    write_text("{dir}/eula.txt", "eula=true\n")!
+    write_text("{dir}/server.properties", "online-mode=false\nserver-ip=127.0.0.1\nserver-port=0\nlevel-type=minecraft:flat\nlevel-seed=12345\nview-distance=2\nsimulation-distance=2\n")!
+    write_text("{dir}/calcite.properties", "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers=1\ntrusted-plugins=io_lockstep\n")!
+    make_dir_all("{dir}/backups")!
+    let pending = "{dir}/backups/plugin-restore-pending.txt"
+    write_text(pending.copy(), "calcite plugin restore 1\nfrom\tbackups/original\nreplaced\tbackups/missing\n")!
+    var recorder = io_cli(dir.copy(), "recorded.packets", none).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    let started = unsafe { Instant.now() }
+    var ready = false
+    var lines = List<String>()
+    while unsafe { Instant.now() }.secs_since(started) < 60.0 {
+        if let line = recorder.read_line(1000) {
+            ready = line.contains("Done (")
+            lines.push(line)
+            if ready { break }
+        } else if recorder.ended() {
+            break
+        }
+    }
+    if ready { recorder.write_text("stop\n")! }
+    if not ready or recorder.wait_timeout(30000) == none { recorder.kill_tree() }
+    let stopped = recorder.wait()
+    lines.extend(stopped.text().lines())
+    let recorded = lines.join("\n")
+    assert(ready and stopped.status.success() and recorded.contains("No plugin loads until a start finishes or undoes it"), recorded)
+    assert(not recorded.contains("Loaded plugin io_lockstep"), recorded)
+    let logs = glob("{dir}/recordings/*.inputs")!
+    assert(logs.len() == 1, "expected one input recording: {logs}")
+    assert(Link.replay(read(logs[0].copy())!)!.held_boot_plugins())
+
+    write_text(pending, "no rollback pending\n")!
+    var replay = io_cli(dir, "replayed.packets", none).args(["--replay", logs[0].copy()]).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    if replay.wait_timeout(60000) == none { replay.kill_tree() }
+    let result = replay.wait()
+    let output = result.text()
+    assert(result.status.success() and output.contains("Replayed ") and output.contains("0 different"), output)
+    assert(not output.contains("Loaded plugin io_lockstep"), output)
+    println("ok CLI replay with plugins held at boot")
 }
 
 pub fn plugin_io_cli(dir: String, wasm: bool) {

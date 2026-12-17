@@ -1,0 +1,126 @@
+module test.plugin_physics
+
+import plugin.abi_v1.{EntitySnapshot, Vec3}
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.physics.{move_answer, move_input, vanilla_move}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build, mob_server}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.support.plugin_physics_fixture.{PHYSICS_FIXTURE}
+import world.mob.{CHICKEN, PIG}
+
+fn build_fixtures(dir: String, calx: String, wasm: bool) {
+    let mode = if wasm { "wasm" } else { "native" }
+    let dest = join(dir.copy(), String(mode))
+    build(dir, calx, mode, "physics_test", String(PHYSICS_FIXTURE), dest.copy(), wasm: wasm)
+    let ext = if wasm { "wasm" } else { native_ext() }
+    copy(join(dest.copy(), "physics_test.{ext}"), join(dest.copy(), "physics_wrap.{ext}"))!
+    write_text(join(dest, "physics_wrap.toml"), "id = \"physics_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+}
+
+fn host(v: Vanilla, dir: String, name: String, mode: str, replaying: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    var s = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
+        universe: join(dir, "universe-{name}"), trusted: ["physics_test", "physics_wrap"], replays: replaying,
+    }
+    s.budgets.tick_ms = 5000
+    if mode == "wasm" { s.wasm = some(WasmConfig { library: variable("CALCITE_TEST_WASMTIME"), allow_download: true }) }
+    var h = PluginHost.start(s, [])
+    assert(h.plugins.len() == 2, "expected both {mode} plugins: {h.take_notices()}")
+    for p in h.plugins { assert(p.enabled and p.runtime == mode, "expected enabled {mode} plugin") }
+    h.bind_registries(v.registries.copy())
+    assert(h.physics_chains().len() == 1 and h.physics_chains()[0].1.len() == 2, "expected a single two-layer physics chain")
+    return h
+}
+
+fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> List<u8> {
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{mode}"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(v, dir, String(mode), mode, false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("forceload add 0 0"))
+    _ = rig.join(String("Physics"), some(160))
+    rig.tick_n(40)
+    rig.console(String("fill 0 -61 0 10 -61 12 stone"))
+    rig.console(String("fill 5 -60 0 5 -57 3 stone"))
+    rig.console(String("summon pig 2.5 -59 2.5"))
+    rig.console(String("summon pig 2.5 -55 6.5"))
+    rig.console(String("summon pig 2.5 -55 10.5"))
+    rig.console(String("summon chicken 2.5 -59 2.5"))
+    rig.tick_n(32)
+    var replacement = false
+    var malformed = false
+    var delegated = false
+    var unclaimed = false
+    for (_, species, x, y, z, _, _) in rig.server.mob_rows_for_test(0) {
+        if species == PIG and z < 4.0 { replacement = x > 4.5 and x < 5.0 and y == -60.0 }
+        if species == PIG and z >= 4.0 and z < 8.0 { malformed = x < 4.0 and y == -60.0 }
+        if species == PIG and z >= 8.0 { delegated = x < 4.0 and y == -60.0 }
+        if species == CHICKEN { unclaimed = x < 4.0 }
+    }
+    assert(replacement and malformed and delegated and unclaimed, "replacement, fallback, delegation or unclaimed motion differed: {rig.server.mob_rows_for_test(0)}")
+    let log = if record {
+        _ = rig.server.take_logs()
+        rig.server.take_log()
+    } else { [] }
+    stopped(mut rig)
+    return log
+}
+
+fn exercise(dir: String) {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let log = scene(v, dir.copy(), "native", true)
+    for count in [1usize, 4usize] {
+        set_workers(count)
+        var replay = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-replay-{count}"))
+        replay.install_plugins(host(v, dir.copy(), "replay-{count}", "native", true))
+        let result = replay.replay_all()
+        assert(result.same(), "physics replay at {count} workers differs: {result.to_string()}")
+    }
+    set_workers(1)
+    if is_dir(join(dir.copy(), String("wasm"))) {
+        _ = scene(v, dir, "wasm", false)
+        println("ok physics on native and Wasmtime, replay at 1 and 4 workers")
+    } else {
+        assert(variable("CI") == none, "physics Wasmtime fixtures are required on CI")
+    }
+    set_workers(original)
+}
+
+pub fn main() {
+    let input = move_input(EntitySnapshot {}, (0.0, 0.0, 0.0))
+    let vanilla = vanilla_move(input)!
+    assert(input.len() == 124 and vanilla.len() == 24)
+    assert(move_answer(vanilla.copy(), vanilla.copy()) == some((0.0, 0.0, 0.0)))
+    assert(move_answer(Vec3 { x: 11.0 }.encode(), vanilla.copy()) == none)
+    assert(move_answer([0], vanilla) == none)
+    if let dir = variable("CALCITE_PHYSICS_FIXTURES") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? which("calx") else panic("physics fixtures need calx")
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    build_fixtures(dir.copy(), calx.copy(), false)
+    if which("wasm-ld") != none { build_fixtures(dir.copy(), calx, true) }
+    let child = Command.new(current_exe()).arg("plugin_physics").env("CALCITE_PHYSICS_FIXTURES", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print("{child.text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
