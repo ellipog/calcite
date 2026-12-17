@@ -48,6 +48,7 @@ module rig.hot_restart
 // having the players, and the gap the players saw.
 
 import auth.profile.{GameProfile}
+import plugin.wasm_sidecar.{locate}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
@@ -65,11 +66,12 @@ import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.chat.{MessageBody, key_payload, signed_payload}
 import server.rcon.{int_le, packet as rcon_packet}
-import std.bytes.{base64}
+import server.updater.{library_path, prev_library_path, staging_binary_path, staging_library_path, swap_in_release}
+import std.bytes.{base64, hex}
 import std.cli.{cli}
 import std.crypto.{RsaKey, X25519Key, random_bytes}
 import std.env.{os, variable}
-import std.fs.{Kind, absolute, exists, make_dir_all, metadata, read, read_text, remove_dir_all, set_mode, walk, write_text}
+import std.fs.{Kind, absolute, append_text, copy, exists, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_mode, walk, write, write_text}
 import std.hash.{Algorithm}
 import std.net.{Conn, Event, Net}
 import std.palette.{BitStorage}
@@ -216,6 +218,7 @@ fn prepare(world: String, props: Props) {
 struct Props {
     ip: str = "127.0.0.1"
     port: u16
+    online_mode: bool = true
     view: i32 = 4
     simulation: i32 = 4
     difficulty: str = "easy"
@@ -231,7 +234,7 @@ struct Props {
 
 // server.properties as `p` says.
 fn properties(world: String, p: Props) {
-    var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip={p.ip}\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type={p.level_type}\nspawn-protection=0\nmotd=Calcite hot restart check\n"
+    var text = "online-mode={p.online_mode}\nwhite-list=false\nenforce-secure-profile={p.online_mode}\nnetwork-compression-threshold={p.compression}\nserver-ip={p.ip}\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type={p.level_type}\nspawn-protection=0\nmotd=Calcite hot restart check\n"
     if let s = p.secret {
         let mp = if p.mgmt_port != 0 { p.mgmt_port } else { management_port() }
         text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={mp}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
@@ -1843,7 +1846,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `crash`, `hops`, `plugins`, `rcon`, `server-ip` or `stop-hang`.
+    /// Only one phase: `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `stop-hang` or `update-wasm`.
     only: String?
     /// A build from before the console channel (CAL-1756), which the stop-hang phase restarts
     /// into and back from before its hang.
@@ -1955,6 +1958,10 @@ pub fn main() {
     let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
     let discovery = services.url("/discovery")
     _ = unsafe { Thread.spawn(services) }
+    if args.only == some(String("update-wasm")) {
+        updated_wasm_server(program, dir)
+        return
+    }
     if args.only == some(String("plugins")) {
         plugin_restart_server(program, discovery, dir)
         return
@@ -1989,6 +1996,7 @@ pub fn main() {
         server_ip_server(program.copy(), discovery.copy(), dir.copy())
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
+        updated_wasm_server(program.copy(), dir.copy())
     }
     stop_hang_server(program.copy(), discovery.copy(), dir.copy(), older)
     crash_server(program, discovery, dir)
@@ -2058,6 +2066,63 @@ fn plugin_lines(lines: List<String>, from: usize, id: str, message: str) -> List
         if lines[i].ends_with("[{id}] {message}") { found.push(i) }
     }
     return found
+}
+
+fn updated_wasm_server(program: String, dir: String) {
+    let world = path.join(dir, "update-wasm-{hex(random_bytes(6))}")
+    prepare(world.copy(), Props { port: port6(), online_mode: false })
+    calcite_properties(world.copy(), 30, "auto-update=off\nwasm-plugins=warm_wasm\n")
+    assert(build_plugin(world.copy(), "warm_wasm", String(RESTART_PLUGIN), "\"events\", \"persistence\", \"messaging\"", true))
+    let install = path.join(world.copy(), "install")
+    make_dir_all(install.copy())!
+    let exe = path.join(install, "calcite")
+    copy(program.copy(), exe.copy())!
+    set_mode(exe.copy(), 0o755)!
+    var notes = List<String>()
+    let source = locate(none, true, path.join(root(), "cache"), mut notes)!
+    let wasmtime = read(source)!
+    let lib = library_path(exe.copy())
+    write(lib.copy(), wasmtime.copy())!
+    let server = Command.new(exe.copy()).dir(world.copy()).env_remove("CALCITE_WASMTIME").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+    var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port6(), server: server, start: unsafe { Instant.now() } }
+    check.expect_since(0, "Done (")
+    check.expect_since(0, "Loaded plugin warm_wasm 1.0.0 (wasm)")
+
+    // The staged program is distinguishable without requiring a second release build.
+    let updated = path.join(world.copy(), "install/calcite-updated")
+    copy(program, updated.copy())!
+    set_mode(updated.copy(), 0o755)!
+    let staged = staging_binary_path(exe.copy())
+    put(staged.copy(), "#!/bin/sh\nprintf 'Running the updated program\\n'\nexec {shell_arg(updated)} \"$@\"\n")
+    set_mode(staged, 0o755)!
+    let staged_lib = staging_library_path(exe.copy())
+    write(staged_lib.copy(), wasmtime)!
+    append_text(staged_lib, String("replacement Wasmtime"))!
+    let swap = swap_in_release(exe.copy(), true)!
+    if not swap.library or swap.unsettled != none { check.abort("the release pair did not swap cleanly") }
+
+    // A replacement copy at the standard path must load even when the old path is unusable.
+    // Replacing the saved file by rename leaves the parent's mapped library intact.
+    let old = prev_library_path(exe)
+    let stub = path.join(world.copy(), "unusable-wasmtime")
+    put(stub.copy(), String("not a Wasmtime library"))
+    rename(stub, old)!
+    let player = check.connect("Frank", false)
+    check.expect_since(0, "[warm_wasm] join")
+    let restart = check.lines.len()
+    check.enter(String("restart"))
+    check.expect_since(restart, "Running the updated program")
+    check.expect_since(restart, "Loaded plugin warm_wasm 1.0.0 (wasm)")
+    check.expect_since(restart, "Took over 1 players")
+    check.expect_since(restart, "is running, so this one lets go")
+    check.expect_since(restart, "[warm_wasm] adopt kept true")
+    check.all_in("after restarting into the update")
+    if check.players[player].logins.len() != 1 { check.abort("Frank rejoined instead of being handed over") }
+    check.enter(String("stop"))
+    let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("the updated server did not stop")
+    if not ended.success() { check.abort("the updated server ended with {ended}") }
+    remove_dir_all(world)!
+    println("update-wasm: the parent kept its open Wasmtime and the updated child discovered the replacement and loaded a WASM plugin")
 }
 
 fn plugin_restart_server(program: String, discovery: String, dir: String) {
@@ -4391,6 +4456,9 @@ fn typed_stop_ends(k: mut Check, world: String, from: usize, before: List<String
     }
     if not report.contains("calx.Hang: no tick for 4 seconds") {
         k.abort("the crash report after `stop` during a hang, {when}, isn't the hang guard's:\n{report}")
+    }
+    if when.starts_with("after ") and not report.contains("minecraft:overworld: oldest=") {
+        k.abort("the hang responder did not answer after a hot restart, {when}:\n{report}")
     }
     println("stop during a hang, {when}: the hang guard killed the server, and the supervisor ended with status 1 instead of starting it again")
 }

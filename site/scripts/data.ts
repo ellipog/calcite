@@ -2,8 +2,9 @@
 // light table in bench/README.md, so a new benchmark run reaches the site with `bun run data`. The
 // build runs it first, so a deploy always shows what the repo has recorded.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { defaultCalciteProperties } from '../src/lib/calx-text';
+import { SCENARIO_DATA, SESSION_SOURCE, scenarioDetails } from '../src/lib/scenario-source';
 
 const read = (f: string) => JSON.parse(readFileSync(`../bench/results/${f}`, 'utf8'));
 const r1 = (v: number) => Math.round(v * 10) / 10;
@@ -111,3 +112,9 @@ writeFileSync(
 		`export const DATA = ${JSON.stringify(data)} as const;\n`,
 );
 console.log('data.ts:', Object.keys(flights).join(', '), 'flights;', gen.runs.length, 'worldgen runs;', light.length, 'light workloads');
+
+const scenarios = scenarioDetails(readFileSync(`../${SESSION_SOURCE}`, 'utf8'));
+const scenarioDir = `public${SCENARIO_DATA}`;
+mkdirSync(scenarioDir, { recursive: true });
+for (const [id, detail] of scenarios) writeFileSync(`${scenarioDir}/${id}.json`, JSON.stringify(detail));
+console.log('Scenario details:', scenarios.size);
