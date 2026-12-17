@@ -67,7 +67,7 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | なし。[経路のコスト](#path-costs)のとおり、モブの種類の経路タイプに対するマルスを設定します。 | `providers` がなければ `missing_capability`。モブでない種類は `unsupported`。`*` や名前空間付き ID でない対象、存在しない経路タイプ、有限でないか -1 より小さいマルスは `bad_argument`。以前の変更が設定したマルスは `conflict`。読み込み後は `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | なし。ブロックステートに経路タイプを与えます。 | `providers` がなければ `missing_capability`。どのブロックにもないステートや、ブロックがそれ自体では持てない経路タイプは `bad_argument`。以前の変更がタイプを与えたステートは `conflict`。読み込み後は `wrong_phase`。 |
 
-まだホストにないもの：`auth_complete`。これは `unsupported` を返します。
+`providers` と `auth` を持つプラグインは、対象を空にして置き換えモードで `auth` を取得できます。`login` はオフラインモードの直接接続にのみ適用され、Mojang 認証や Velocity 転送には適用されません。コールバックから戻る前に `auth_complete` を呼び出してください。拒否時は指定した理由が送られ、判定がない場合やプラグインが異常終了した場合も拒否されます。承認されたプロフィールも、BAN、ホワイトリスト、定員、重複ログインのチェックを通ります。後から判定することはできません。
 
 ## パーミッションチェック {#permission-checks}
 
@@ -397,13 +397,13 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。 |
 | `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。 |
 | `"trades"` | `providers` | 0 `offers` | 村人と行商人の取引内容。 |
-| `"auth"` | `providers` | 0 `login` | Mojang のセッションサーバーの代わりに行うログインの判定。プロバイダーは `auth_complete` で判定します。 |
+| `"auth"` | `providers`, `auth` | 0 `login` | オフラインモードの直接接続用のカスタム認証。 |
 | `"permissions"` | `providers` | 0 `check` | パーミッションチェック。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 各プレイヤーに送る内容。プレイヤーごとのブロックや変装に使います。 |
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` と `random_tick` だけです。
+現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` と `random_tick` だけです。
 
 `spawning` の `natural` は `minecraft:monster` などの名前空間付きモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。条件を満たした分類や実行時期を迎えた特殊スポーンだけが呼び出されます。上限は読み取り専用です。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。委譲は呼び出し中にスポーンせず、このマーカーを返します。スポナーブロック、試練のスポナー、トロッコ、襲撃、チャンク生成時のスポーンは対象外です。
 

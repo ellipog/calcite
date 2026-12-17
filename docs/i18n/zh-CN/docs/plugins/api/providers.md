@@ -156,7 +156,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 ## auth
 
-替代 Mojang 会话服务器作出登录决定，与代理转发兼容，可让离线模式桥接或自定义账号登录。
+仅为直接离线模式登录提供自定义身份，需要同时具备 `providers` 和 `auth` 能力。只有一个插件可以在替换模式下认领整个提供程序。Mojang 认证和 Velocity 转发均不会调用它。所得资料仍须通过常规准入检查。
 
 | ID | 引入版本 | 作用域 | 特性 | 独占 |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | 客户端正在登录。 | 操作 ID，后跟 NBT 复合标签：`name`、`address` 和 `forwarded` 数据。 | 无。可在本次或后续调用中通过 `auth_complete` 作出决定。 |
+| `login` | 0 | 客户端正在直接以离线模式登录。 | 小端序 `u32` 操作 ID，后跟无名 NBT 复合标签：`connection`（long）、`name` 和 `address`（字符串）。 | 无。在本次调用中使用 `auth_complete` 作出决定。 |
 
 ## permissions
 

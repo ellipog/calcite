@@ -11,15 +11,18 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import plugin.abi_v1.{PROTOCOL_STATE_LOGIN, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{STATUS_CONFLICT}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{NetHooks, connection_handle}
 import protocol.codec.{Codec}
-import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries}
+import server.access.{Access, Ban, Named}
 import server.configuration.{Configuration}
 import server.gate.{GATE_GIVE_UP_NS}
 import server.link.{Link, run_http_helper}
@@ -28,9 +31,11 @@ import server.play.{World}
 import server.status.{ServerStatus}
 import std.crypto.{X25519Key}
 import std.env.{args}
+import std.fs.{copy_dir_all}
 import std.hash.{hmac_sha256}
 import std.http.{Error as HttpError, Header}
 import std.net.{Net, Conn, Event}
+import std.path.{join}
 import std.process.{current_exe, exit}
 
 fn check(got: String, want: String) {
@@ -1207,4 +1212,90 @@ pub fn main() {
     gate(net)
     allowed_ids(net)
     println("ok")
+}
+
+fn with_provider(link: own Link, login: own LoginSettings, plugins: Settings, fixture: String, limit: i32, access: own Access) -> Network {
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Auth fixture"), 20, none), motd: "Auth fixture" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var world = World.defaults()
+    world.settings.max_players = limit
+    var s = Network.new(link, status, login, Language.empty(), Services.offline(), configuration, world)
+    s.set_access(access)
+    var fresh = plugins.copy()
+    fresh.dir = join(plugins.universe.copy(), fixture)
+    copy_dir_all(plugins.dir.copy(), fresh.dir.copy())!
+    var host = PluginHost.before_packs(fresh)
+    var conflict = false
+    for notice in host.take_notices() {
+        if let Notice.Refused(_, Problem.OnLoad(code)) = notice {
+            if code == STATUS_CONFLICT { conflict = true }
+        }
+    }
+    assert(conflict, "a second auth provider must conflict")
+    s.install_plugins(host)
+    return s
+}
+
+pub fn auth_provider(plugins: Settings) {
+    let net = Net.new()!
+    let login = offline_settings(-1, false)
+    let id = Uuid.new(1, 2)
+    var listed = Access.empty(true)
+    listed.add_to_whitelist(Named { id: id, name: "Verified" })
+    var s = with_provider(Link.record(net), login.copy(), plugins, "auth-live", 10, listed.copy())
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let a = start(net, mut s, port, mut clients, "Original")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (profile, _) = clients[a].finished()
+    check(profile, "00000000-0000-0001-0000-000000000002 Verified 1 textures=abc/sig")
+    clients[a].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    settle(net, mut s, mut clients)
+    clients[a].send(net, packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    settle(net, mut s, mut clients)
+    var configuring = true
+    for _ in 0..40 {
+        s.tick(0)
+        settle(net, mut s, mut clients)
+        while let body = clients[a].codec.next()! {
+            var r = Reader.new(body)
+            if r.varint()! == ClientboundFinishConfiguration.id(State.Configuration) { configuring = false }
+        }
+        if not configuring { break }
+    }
+    assert(not configuring, "the first verified profile must finish configuration")
+    clients[a].send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(s.players_online() == 1, "the first verified profile must be online")
+    let duplicate = start(net, mut s, port, mut clients, "Different")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(clients[a].closed, "a login with the same verified UUID must kick the existing player")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (again, _) = clients[duplicate].finished()
+    check(again, profile)
+    for (name, reason) in [(String("Refused"), String("Refused by auth fixture")), (String("Missing"), String("multiplayer.disconnect.unverified_username")), (String("Crash"), String("multiplayer.disconnect.unverified_username"))] {
+        let b = start(net, mut s, port, mut clients, name.copy())
+        assert(clients[b].reason().contains(reason.copy()), "auth denial for {name}: expected {reason}")
+    }
+    _ = s.take_logs()
+    var replay = with_provider(Link.replay(s.take_log())!, login.copy(), plugins, "auth-replay", 10, listed.copy())
+    let report = replay.replay_all()
+    assert(report.same(), "auth replay differs: {report.to_string()}")
+
+    var banned = listed.copy()
+    banned.ban(id, Ban { name: "Verified", created: 0, source: "test", expires: none, reason: some(String("Verified profile is banned")) })
+    for (access, capacity, reason) in [(Access.empty(true), 10, String("multiplayer.disconnect.not_whitelisted")), (banned, 10, String("Verified profile is banned")), (listed, 0, String("multiplayer.disconnect.server_full"))] {
+        var checked = with_provider(Link.record(net), login.copy(), plugins, "auth-{reason}", capacity, access.copy())
+        let bound = checked.listen("127.0.0.1", 0)!
+        var peers = List<Client>()
+        let peer = start(net, mut checked, bound, mut peers, "Original")
+        checked.tick(0)
+        settle(net, mut checked, mut peers)
+        assert(peers[peer].reason().contains(reason.copy()), "admission did not deny with {reason}")
+    }
 }

@@ -156,7 +156,7 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 ## auth
 
-Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reenvío por proxy y permite entrar mediante puentes en modo sin conexión o cuentas personalizadas.
+Identidad personalizada solo para inicios de sesión directos en modo sin conexión, con las capacidades `providers` y `auth`. Un solo complemento puede reclamar todo el proveedor en modo de sustitución. La autenticación de Mojang y el reenvío de Velocity no lo invocan. El perfil pasa por las comprobaciones de admisión habituales.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reen
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente está iniciando sesión. | El ID de la operación, seguido de un compuesto NBT con `name`, `address` y los datos de `forwarded`. | Nada. Decide con `auth_complete` en esta llamada o en una posterior. |
+| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` (long), `name` y `address` (cadenas). | Nada. Decide con `auth_complete` en esta llamada. |
 
 ## permissions
 

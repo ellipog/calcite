@@ -79,7 +79,7 @@ import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItem
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
-import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
+import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, tick_cutoff_ns}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
@@ -96,7 +96,7 @@ import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
+import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
@@ -528,6 +528,7 @@ pub const MAX_LOGIN_TICKS: i32 = 600
 /// levels are prepared, a sprint's, catching up) add at most one more count in a tick's time,
 /// a tick run a little late or early on its schedule still starts one, and a replay, handed the
 /// same times, starts them at the same ticks.
+/// Handshake interceptions have their own count (CAL-1988).
 pub const NET_EVENTS_PER_TICK: u32 = 16
 
 /// How often a player is sent a keep-alive, in milliseconds, as vanilla's
@@ -758,6 +759,7 @@ struct Connection {
     // Whether anything has arrived yet, since only the first read can be an old ping.
     started: bool
     status_requested: bool
+    pending_handshake: ClientIntention? = none
     // The protocol version a status connection's handshake gave, for `status_ping` (D2315).
     status_protocol: i32 = 0
     // When the connection last sent something, in the caller's nanoseconds.
@@ -5395,6 +5397,8 @@ pub struct Network {
     // whether a login waits for its turn at `pre_auth` (D2315).
     net_pings: u32 = 0
     net_logins: u32 = 0
+    net_handshakes: u32 = 0
+    handshakes_waiting: bool = false
     net_count_until: u64 = 0
     logins_waiting: bool = false
     // The addresses a login waits from, each `origin_key`'s, at most one login each (D2315).
@@ -7753,7 +7757,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
+                players.push(HandedPlayer { socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
             }
             self.connections[slot] = some(con)
         }
@@ -8121,6 +8125,7 @@ impl Network {
             con.last_read = now
             // A connection kept what it was told of secure chat as it logged in.
             con.carried.secure = some(p.secure)
+            con.waived = p.waived
             if reconfigure {
                 // Asked back to configuration on the stream it has, which then runs as a login's
                 // does, with what this process tells clients; then it joins again, without a word,
@@ -12517,6 +12522,7 @@ impl Network {
             d.host.new_tick(cutoff)
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
+        self.net_handshakes = 0
         if now >= self.net_count_until {
             self.net_pings = 0
             self.net_logins = 0
@@ -12715,7 +12721,7 @@ impl Network {
             return false
         }
         if c.phase == Phase.Handshake {
-            return true
+            return c.pending_handshake == none
         }
         if c.phase == Phase.Login {
             return c.login == LoginState.Hello or c.login == LoginState.Key or c.login == LoginState.Forwarding or c.login == LoginState.ApplyingEncryption or c.login == LoginState.Cookie or c.login == LoginState.ProtocolSwitching
@@ -12813,6 +12819,7 @@ impl Network {
         // The frame callbacks read is made afresh in each tick (CAL-2160).
         self.tick_callbacks = none
         self.link.tick(now)
+        if self.handshakes_waiting { self.resume_handshakes(now) }
         self.cut_world_opens()
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
@@ -22883,7 +22890,7 @@ impl Network {
     // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
-            if con.held or self.deferred(con) {
+            if con.held or con.pending_handshake != none or self.deferred(con) {
                 return true
             }
             let body = match con.codec.next() {
@@ -22917,22 +22924,12 @@ impl Network {
                 }
                 let HandshakeIn.Intention(intention) = decoded.got else return false
                 con.received += 1
-                // Plugins see and may change the handshake before it's read (CAL-1565).
-                if self.net_hooks.active() {
-                    // Installation precedes usercache.json and the first clock reading.
-                    // Until gameplay starts, expire profiles at each handshake's time.
-                    if not self.net_tick_started {
-                        if let d = mut self.driver.value {
-                            d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
-                        }
-                    }
-                    con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-                    self.plugins_client(plugin_client(con, 0))
-                    let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, intention)
-                    self.plugins_client(0)
-                    return self.intention(mut con, changed, now)
+                if self.net_hooks.has_handshake() and self.net_handshakes >= NET_EVENTS_PER_TICK {
+                    con.pending_handshake = some(intention.copy())
+                    self.handshakes_waiting = true
+                    return true
                 }
-                return self.intention(mut con, intention, now)
+                return self.handshake(mut con, intention, now)
             },
             Phase.Status => {
                 if self.net_hooks.intercepted(PROTOCOL_STATE_STATUS, first) and not self.intercept(mut con, PROTOCOL_STATE_STATUS, mut r) {
@@ -23138,6 +23135,47 @@ impl Network {
         let details = ConnectionDetails.from_intent(raw, 0)
         let id = details.connection_id() else return false
         return allowed.contains(id)
+    }
+
+    fn resume_handshakes(mut self, now: u64) {
+        if self.net_hooks.has_handshake() and self.net_handshakes >= NET_EVENTS_PER_TICK {
+            return
+        }
+        self.handshakes_waiting = false
+        for slot in self.by_accepting() {
+            let waiting = if let c = self.connections[slot] { c.pending_handshake != none and not c.closing and not c.gone } else { false }
+            if not waiting { continue }
+            if self.net_hooks.has_handshake() and self.net_handshakes >= NET_EVENTS_PER_TICK {
+                self.handshakes_waiting = true
+                break
+            }
+            var con = self.connections[slot].take()!
+            let p = con.pending_handshake.take()!
+            if not self.handshake(mut con, p, now) or not self.decode(mut con, now) {
+                self.close(mut con)
+            }
+            self.connections[slot] = some(con)
+            self.expire_network_changes()
+            self.run_queued()
+        }
+    }
+
+    // Plugins see and may change the handshake before it's read (CAL-1565).
+    fn handshake(mut self, con: mut Connection, p: ClientIntention, now: u64) -> bool {
+        if not self.net_hooks.active() { return self.intention(mut con, p, now) }
+        if self.net_hooks.has_handshake() { self.net_handshakes += 1 }
+        // Installation precedes usercache.json and the first clock reading.
+        // Until gameplay starts, expire profiles at each handshake's time.
+        if not self.net_tick_started {
+            if let d = mut self.driver.value {
+                d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            }
+        }
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.plugins_client(plugin_client(con, 0))
+        let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, p)
+        self.plugins_client(0)
+        return self.intention(mut con, changed, now)
     }
 
     // The handshake, as `ServerHandshakePacketListenerImpl.handleIntention`.
@@ -23531,8 +23569,51 @@ impl Network {
             self.send(mut con, key_pkt, State.Login)
             return
         }
+        let owner = if let d = self.driver.value { d.host.bindings.auth_owner } else { none }
+        if let plugin = owner {
+            self.offline_auth(mut con, plugin)
+            return
+        }
         con.profile = some(GameProfile.offline(con.name.copy() ?? String()))
         con.login = LoginState.Verifying
+    }
+
+    fn offline_auth(mut self, con: mut Connection, plugin: u32) {
+        let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(handle)))
+        fields.insert(String("name"), Tag.Str(con.name.copy() ?? String()))
+        fields.insert(String("address"), Tag.Str(con.ip.copy()))
+        var decision: AuthDecision? = none
+        if let ok(bytes) = frame_event(fields) {
+            var input = List<u8>()
+            put_u32_le(mut input, PROVIDER_AUTH_OP_LOGIN)
+            input.extend(bytes)
+            let client = plugin_client(con, PROTOCOL_STATE_LOGIN)
+            if let d = mut self.driver.value {
+                let claim = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
+                d.host.bindings.net = NetCall { connection: handle, state: PROTOCOL_STATE_LOGIN, kind: CALL_KIND_PROVIDER, target: claim.raw, auth: true }
+                d.host.client = client
+                let out = d.host.call(usize(plugin), "auth.login", SCOPE_NET, PluginBudget.Client, CALL_KIND_PROVIDER, claim.raw, input)
+                d.host.client = 0
+                d.host.bindings.net = NetCall()
+                if let fault = out.fault {
+                    if fault.disabled { d.disabled_during_dispatch = true }
+                } else if out.status != none and out.code() >= 0 {
+                    decision = out.effects.auth.copy()
+                }
+            }
+        }
+        match decision {
+            some(AuthDecision.Accept(profile)) => {
+                con.profile = some(profile)
+                con.login = LoginState.Verifying
+                return
+            },
+            some(AuthDecision.Refuse(reason)) => self.disconnect(mut con, reason),
+            none => self.disconnect(mut con, Component.translatable("multiplayer.disconnect.unverified_username", [])),
+        }
+        self.close(mut con)
     }
 
     // The client's X25519 public key and integrity HMAC signature, as `handleKey`. Encryption is
