@@ -1655,6 +1655,28 @@ struct LiveMobAi {
     held_brain: Box<HeldBrain>? = none
 }
 
+struct SelfHurt {
+    source: Damage
+    amount: f32
+    ward: Ward
+    missing: List<String>
+}
+
+enum AirHit {
+    Fire
+    Void
+    Wall
+    Drown
+}
+
+pub type WakeBedWriter<B, C> = fn(mut B, mut C, mut Mob, mut PathTypeCache, LivingFacts, MovementStates, BlockPos, bool)
+
+pub struct WakeCtx<B, C> {
+    pub cache: PathTypeCache
+    pub destroy_on_leave: bool
+    pub leave_bed: WakeBedWriter<B, C>?
+}
+
 /// A mob.
 pub struct Mob {
     /// What every living entity has; its kind, and its type's category.
@@ -6097,7 +6119,7 @@ impl Mob {
     // `Bee.customServerAiStep` (CAL-177): its ticks under water counted, drowning past 20; stung,
     // its ticks since, and every 5th, its death one time in 1200 less them, drawn; without nectar,
     // its ticks so; then its anger kept, `updatePersistentAnger`, not kept up for a target it has.
-    fn bee_ai<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn bee_ai<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         let stung = self.bee_flag(BEE_STUNG)
         if self.living.body.in_water {
             self.bee.under_water += 1
@@ -6105,13 +6127,13 @@ impl Mob {
             self.bee.under_water = 0
         }
         if self.bee.under_water > 20 {
-            self.hurt_self(lf, f, m, blocks, items, "drown", 1.0f32, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "drown", 1.0f32, mut sounds, mut rows, mut wake_ctx)
         }
         if stung {
             self.bee.since_sting += 1
             if self.bee.since_sting % 5 == 0 and self.living.body.random.next_int_below((1200 - self.bee.since_sting).max(1).min(1200)) == 0 {
                 let all = self.living.health()
-                self.hurt_self(lf, f, m, blocks, items, "generic", all, mut sounds)
+                self.hurt_self(lf, f, m, mut blocks, items, "generic", all, mut sounds, mut rows, mut wake_ctx)
             }
         }
         if not self.bee_flag(BEE_NECTAR) {
@@ -7919,7 +7941,7 @@ impl Mob {
     // the rain wholly moist, 2400; out of them a tick drier, and dry, hurt by 1 of `dry_out`; on
     // the ground it hops, up 0.5 and up to 0.2 either way across, drawn, turned anywhere, drawn,
     // off the ground, synced. Its trail's particles only clients make.
-    fn dolphin_tick_end<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+    fn dolphin_tick_end<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if self.no_ai() {
             let most = self.living.max_air
             self.living.set_air(most)
@@ -7932,7 +7954,7 @@ impl Mob {
         let drier = self.living.data.number(MOISTNESS) - 1
         self.living.data.set(MOISTNESS, Value.Number(drier))
         if drier <= 0 {
-            self.hurt_self(lf, f, m, blocks, items, "dry_out", 1.0f32, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "dry_out", 1.0f32, mut sounds, mut rows, mut wake_ctx)
         }
         if self.living.body.on_ground {
             let ax = (self.living.body.random.next_float() * 2.0f32 - 1.0f32) * 0.2f32
@@ -9554,7 +9576,11 @@ impl Mob {
         }
         self.living.rider_motion = self.steering_motion(players)
         let entered = self.tick_thinking(lf, f, m, t, blocks, items, mut cache, players, min_y, fast_lava, mut sounds)
-        while self.tick_rest(entered, lf, f, m, t, blocks, items, mut cache, players, min_y, fast_lava, mut sounds) {}
+        var local_blocks = blocks.copy()
+        var rows = false
+        var wake_ctx = WakeCtx<B, bool> { cache: cache.copy(), destroy_on_leave: false, leave_bed: none }
+        while self.tick_rest(entered, lf, f, m, t, mut local_blocks, items, players, min_y, fast_lava, mut sounds, mut rows, mut wake_ctx) {}
+        cache = wake_ctx.cache
         self.tick_end(sounds.len())
     }
 
@@ -9601,11 +9627,16 @@ impl Mob {
         _ = self.tick_start(lf, f, m, blocks, min_y, mut sounds)
         // Its getting off what it rides under water, which only its list does, goes on as it is
         // where it ticks on its own (CAL-1230).
-        _ = self.tick_using_to_air(lf, f, m, t, blocks, items, mut cache, players, min_y, fast_lava, mut sounds)
-        self.tick_using_on(lf, f, m, blocks, items, players, min_y, mut sounds)
+        var local_blocks = blocks.copy()
+        var rows = false
+        var wake_ctx = WakeCtx<B, bool> { cache: cache.copy(), destroy_on_leave: false, leave_bed: none }
+        _ = self.tick_using_to_air(lf, f, m, t, mut local_blocks, items, players, min_y, fast_lava, mut sounds, mut rows, mut wake_ctx)
+        self.tick_using_on(lf, f, m, mut local_blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         // A spear's hits, which only its level deals, aren't dealt where it ticks on its own.
         self.stab_due = none
-        return self.tick_thinking_on(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+        let entered = self.tick_thinking_on(lf, f, m, mut local_blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
+        cache = wake_ctx.cache
+        return entered
     }
 
     /// Its own tick's start, before `Entity.tick`, as its kind's `tick` has it: an endermite's body
@@ -9733,31 +9764,33 @@ impl Mob {
     /// `base_tick_rest`), returning `(was_alive, gets_off)` so its list can dismount it underwater
     /// and run `onChangedBlock` at its post-`baseTick` position before `tick_using_on` (CAL-1230,
     /// CAL-1437).
-    pub fn tick_using_to_air<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> (bool, bool) {
+    pub fn tick_using_to_air<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, players: List<Follower>, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> (bool, bool) {
         if self.species == STRIDER {
             self.strider_tick_start(lf, f, t, blocks, mut sounds)
         }
         self.swim_wish(players)
         self.air_before = self.living.air()
-        return self.base_tick_to_air(lf, f, m, t, blocks, items, mut cache, min_y, fast_lava, mut sounds)
+        return self.base_tick_to_air(lf, f, m, t, mut blocks, items, min_y, fast_lava, mut sounds, mut rows, mut wake_ctx)
     }
 
     /// Its tick after `tick_using_to_air` (and any underwater dismount and `onChangedBlock`):
     /// the rest of its `baseTick`, then through its use of what it holds (CAL-1230, CAL-1437).
-    pub fn tick_using_on<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, passenger_depth: i32 = 0) {
-        self.base_tick_rest(lf, f, m, blocks, items, players, mut sounds)
-        self.tick_used(lf, f, m, blocks, items, min_y, mut sounds, passenger_depth)
+    pub fn tick_using_on<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>, passenger_depth: i32 = 0) {
+        self.base_tick_rest(lf, f, blocks, players, mut sounds)
+        self.tick_effects(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
+        self.living.turns_end()
+        self.tick_used(lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx, passenger_depth)
     }
 
     // Its tick after `baseTick`'s own part, `base_tick`: its end, `base_tick_end`, then its use of
     // what it holds.
-    fn tick_used<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, sounds: mut List<EntitySound>, passenger_depth: i32) {
-        self.base_tick_end(lf, f, m, blocks, items, mut sounds)
+    fn tick_used<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>, passenger_depth: i32) {
+        self.base_tick_end(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
         if let left = self.living.updating_using(sounds.len()) {
             self.equipment_limit = if let limit = items.equipment_limit() { some(limit - passenger_depth) } else { none }
             self.kinetic_tick(left)
             self.crossbow_use_tick(lf, blocks, left, mut sounds)
-            self.trader_drink_tick(lf, f, m, blocks, items, min_y, left, mut sounds)
+            self.trader_drink_tick(lf, f, m, mut blocks, items, min_y, left, mut sounds, mut rows, mut wake_ctx)
         }
     }
 
@@ -9768,7 +9801,7 @@ impl Mob {
     // effects, `PotionContents.onConsume`, and what its `on_consume_effects` do, milk's taking
     // every effect off; one of it used and what it leaves, its `use_remainder`, in its hand, and
     // its use stopped.
-    fn trader_drink_tick<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, left: i32, sounds: mut List<EntitySound>) {
+    fn trader_drink_tick<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, left: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if self.species != WANDERING_TRADER {
             return
         }
@@ -9782,7 +9815,7 @@ impl Mob {
             return
         }
         self.trader_drink_sound(c.drinks(), stack.copy(), mut sounds)
-        _ = self.mob_consumed(lf, f, m, blocks, items, min_y, stack.copy(), c, false, mut sounds)
+        _ = self.mob_consumed(lf, f, m, mut blocks, items, min_y, stack.copy(), c, false, mut sounds, mut rows, mut wake_ctx)
         let have = count_of(some(stack.copy()))
         if have > 1 {
             self.living.equipment[0] = some(stack_of_count(stack, have - 1))
@@ -9984,7 +10017,7 @@ impl Mob {
     // The end of its `baseTick`, after `base_tick` and before its use of what it holds, as
     // `Mob.baseTick` and `WaterAnimal.baseTick` end it (CAL-200): its ambient sound, by a draw under
     // 1000 against how long it's been quiet, `ambientSoundTime`; and a water animal's air.
-    fn base_tick_end<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+    fn base_tick_end<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         // A mannequin's no mob, so has no ambient sound to draw for, `Mob.baseTick` (CAL-485).
         if self.living.alive() and self.species != MANNEQUIN {
             let drawn = self.living.body.random.next_int_below(1000)
@@ -9998,12 +10031,12 @@ impl Mob {
         // A water animal's air, `WaterAnimal.handleAirSupply`, the last of its `baseTick`: out of
         // water it runs out and it drowns, hurt by 2, no entity event with it (CAL-178).
         if water_kind(self.species) and self.species != DOLPHIN and self.living.water_animal_air(self.air_before) {
-            self.hurt_self(lf, f, m, blocks, items, "drown", 2.0f32, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "drown", 2.0f32, mut sounds, mut rows, mut wake_ctx)
         }
         // A nautilus's, `Nautilus.handleAirSupply`, with its AI, hurt by 2 of `dry_out` as it runs
         // out (CAL-316).
         if self.species == NAUTILUS and not self.no_ai() and self.living.water_animal_air(self.air_before) {
-            self.hurt_self(lf, f, m, blocks, items, "dry_out", 2.0f32, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "dry_out", 2.0f32, mut sounds, mut rows, mut wake_ctx)
         }
         // An axolotl's, `Axolotl.handleAirSupply`, with its AI (CAL-207): in water or the rain
         // full, 6000; out of them a tick less than before its tick, and at -20 none, hurt by 2 of
@@ -10013,7 +10046,7 @@ impl Mob {
                 self.living.set_air(self.air_before - 1)
                 if self.living.air() <= -20 {
                     self.living.set_air(0)
-                    self.hurt_self(lf, f, m, blocks, items, "dry_out", 2.0f32, mut sounds)
+                    self.hurt_self(lf, f, m, mut blocks, items, "dry_out", 2.0f32, mut sounds, mut rows, mut wake_ctx)
                 }
             } else {
                 self.living.set_air(6000)
@@ -10106,12 +10139,12 @@ impl Mob {
 
     /// The rest of its tick up to and through its AI's goals, after `tick_using` (CAL-159), as
     /// `tick_thinking` has it.
-    pub fn tick_thinking_on<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    pub fn tick_thinking_on<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         self.living.arrows_tick()
         if self.species == SULFUR_CUBE {
             let previous = self.living.last_worn(BODY_SLOT)
             if not same_stack(previous.copy(), self.living.equipment[BODY_SLOT].copy()) {
-                self.sulfur_body_changed(previous, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+                self.sulfur_body_changed(previous, lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds)
             }
         }
         self.living.detect_equipment(items, sounds.len())
@@ -10130,7 +10163,7 @@ impl Mob {
         if let at = self.living.sleeping {
             let (bx, by, bz) = at
             if not self.living.alive() or self.living.body.removed or bed_sleep_height(f, m, blocks, bx, by, bz) == none {
-                self.wake_now(f, m, blocks, sounds)
+                self.wake_now(lf, f, m, mut blocks, sounds, mut rows, mut wake_ctx)
             }
         }
         // A fox's sleep is that check's too, `Fox.isSleeping`, and never has a bed, so each tick it
@@ -10204,11 +10237,11 @@ impl Mob {
             _ = self.living.body.random.next_int_below(200)
         }
         if self.species == FOX {
-            if self.fox_ai_start(lf, f, m, blocks, items, min_y, players, mut sounds) {
+            if self.fox_ai_start(lf, f, m, mut blocks, items, min_y, players, mut sounds, mut rows, mut wake_ctx) {
                 return false
             }
         }
-        return self.tick_thinking_after_fox(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+        return self.tick_thinking_after_fox(lf, f, m, blocks, items, mut wake_ctx.cache, players, min_y, mut sounds)
     }
 
     /// The rest of `tick_thinking_on` after `fox_ai_start` (CAL-1498): called inline for normal
@@ -10934,14 +10967,15 @@ impl Mob {
     /// goals' tick stopped for its level, a silverfish's waking of a friend, it goes on with them
     /// first, stopping again at another friend, or for an attack among them, which its level deals
     /// before the rest (CAL-172).
-    pub fn tick_rest<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, entered: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> bool {
+
+    pub fn tick_rest<C, B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, entered: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, players: List<Follower>, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         self.require_live_ai("tick_rest")
         if self.thought {
             // Its level dealt the hit its orders gave before it went on here, so that hit's mark is
             // cleared; a hit its orders give as it goes on marks it again (CAL-2147).
             self.struck_by_order = false
             if self.goals_stopped() {
-                if self.goals_on(lf, f, m, blocks, mut cache, players, min_y, mut sounds) or self.attacked() {
+                if self.goals_on(lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds) or self.attacked() {
                     return true
                 }
             }
@@ -10950,19 +10984,19 @@ impl Mob {
             if let after = self.ai_after.take() {
                 var rest = after
                 if not rest.is_empty() and rest[0] == MobOrder.Goals {
-                    self.goals_step(lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+                    self.goals_step(lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds)
                     if self.goals_stopped() or self.attacked() {
                         self.ai_after = some(rest[1..])
                         return true
                     }
                     rest = rest[1..]
                 }
-                self.follow_given(rest, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+                self.follow_given(rest, lf, f, m, blocks, mut wake_ctx.cache, players, min_y, mut sounds)
                 if self.attacked() {
                     return true
                 }
             }
-            if self.think_after(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.think_after(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             self.thought = false
@@ -11014,29 +11048,29 @@ impl Mob {
                     self.tick_ridden(p)
                 }
             }
-            self.glided(lf, f, m, blocks, items, mut sounds)
-            self.stepped_on(lf, f, m, t, blocks, items, steered, mut sounds)
+            self.glided(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
+            self.stepped_on(lf, f, m, t, mut blocks, items, steered, mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
-            self.inside_walk(lf, f, m, t, blocks, items, steered == none, mut sounds)
+            self.inside_walk(lf, f, m, t, mut blocks, items, steered == none, mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
             if self.living.ai_end(lf, f, t, blocks) {
                 let dmg = if self.living.has_effect(FREEZING) { 1.5f32 } else { 1.0f32 }
-                self.hurt_self(lf, f, m, blocks, items, "freeze", dmg, mut sounds)
+                self.hurt_self(lf, f, m, mut blocks, items, "freeze", dmg, mut sounds, mut rows, mut wake_ctx)
             }
             if self.species == ENDERMAN and (self.living.body.in_water or self.living.body.in_rain(blocks)) {
                 // `aiStep`'s last, after its pushes: water hurts it, `isSensitiveToWater`, in it
                 // or the rain, `drown` (CAL-159).
                 self.push_place = some((self.living.body.x, self.living.body.y, self.living.body.z))
-                self.hurt_self(lf, f, m, blocks, items, "drown", 1.0f32, mut sounds)
+                self.hurt_self(lf, f, m, mut blocks, items, "drown", 1.0f32, mut sounds, mut rows, mut wake_ctx)
                 self.hurt_teleport(lf, f, m, blocks, mut sounds)
             }
             if (self.species == BLAZE or self.species == STRIDER) and (self.living.body.in_water or self.living.body.in_rain(blocks)) {
                 // A blaze's too, `Blaze.isSensitiveToWater` (CAL-200), and a strider's,
                 // `Strider.isSensitiveToWater` (CAL-392).
-                self.hurt_self(lf, f, m, blocks, items, "drown", 1.0f32, mut sounds)
+                self.hurt_self(lf, f, m, mut blocks, items, "drown", 1.0f32, mut sounds, mut rows, mut wake_ctx)
             }
             if self.species == SNOW_GOLEM {
-                self.snow_golem_step(lf, f, m, blocks, items, mut sounds)
+                self.snow_golem_step(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
             }
             if self.species == PUFFERFISH {
                 self.puffer_stings(sounds.len())
@@ -11169,7 +11203,7 @@ impl Mob {
                 }
             }
             if horse {
-                self.horse_step(lf, f, m, blocks, mut cache, min_y)
+                self.horse_step(lf, f, m, blocks, mut wake_ctx.cache, min_y)
             }
             if self.species == TRADER_LLAMA {
                 self.trader_llama_step(sounds.len())
@@ -11302,7 +11336,7 @@ impl Mob {
         } else if self.species == PANDA {
             self.panda_tick_end(lf, blocks, players, mut sounds)
         } else if self.species == DOLPHIN {
-            self.dolphin_tick_end(lf, f, m, blocks, items, mut sounds)
+            self.dolphin_tick_end(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
         } else if self.species == POLAR_BEAR {
             // `PolarBear.tick`'s, after the rest (CAL-201): a tick less till it may warn again, then
             // its anger kept up, `updatePersistentAnger`, staying angry while it has a target.
@@ -11335,7 +11369,7 @@ impl Mob {
             if let left = self.vex_life {
                 if left - 1 <= 0 {
                     self.vex_life = some(20)
-                    self.hurt_self(lf, f, m, blocks, items, "starve", 1.0f32, mut sounds)
+                    self.hurt_self(lf, f, m, mut blocks, items, "starve", 1.0f32, mut sounds, mut rows, mut wake_ctx)
                 } else {
                     self.vex_life = some(left - 1)
                 }
@@ -12058,13 +12092,13 @@ impl Mob {
     // in it or the rain, `drown`; where it melts, `SNOW_GOLEM_MELTS` where it is, fire hurts it by
     // 1, `onFire`; then the blocks a quarter of a block off it each way across where it stands,
     // for its level to cover with snow where mob griefing lets it, `Shown.SnowTrail`.
-    fn snow_golem_step<B: CollisionBlocks + MobLight + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+    fn snow_golem_step<C, B: CollisionBlocks + MobLight + Rain + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if self.living.body.in_water or self.living.body.in_rain(blocks) {
-            self.hurt_self(lf, f, m, blocks, items, "drown", 1.0f32, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "drown", 1.0f32, mut sounds, mut rows, mut wake_ctx)
         }
         let (bx, by, bz) = self.block_position()
         if blocks.snow_golem_melts(bx, by, bz) {
-            self.hurt_self(lf, f, m, blocks, items, "on_fire", 1.0f32, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "on_fire", 1.0f32, mut sounds, mut rows, mut wake_ctx)
         }
         var spots = List<(i32, i32, i32)>()
         for i in 0..4 {
@@ -12103,14 +12137,14 @@ impl Mob {
     // `Living.effect_act`, a hurt it gives dealt as its own, `hurt_self`, an enderman's teleport
     // after, as `Enderman.hurtServer` has it; then its count down, `Living.effect_end`. Undead
     // mobs are harmed by healing and healed by harming, `#inverted_healing_and_harm`.
-    fn tick_effects<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+    fn tick_effects<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         let inverted = self.living.inverted(lf)
         var i: usize = 0
         while i < self.living.effects.len() {
             let (kept, hurt, amount) = self.living.effect_act(lf, i, inverted)
             if hurt == MAGIC_HURT or hurt == WITHER_HURT {
                 let mod_before = self.living.effects_mod
-                self.hurt_self(lf, f, m, blocks, items, if hurt == MAGIC_HURT { "magic" } else { "wither" }, amount, mut sounds)
+                self.hurt_self(lf, f, m, mut blocks, items, if hurt == MAGIC_HURT { "magic" } else { "wither" }, amount, mut sounds, mut rows, mut wake_ctx)
                 self.hurt_teleport(lf, f, m, blocks, mut sounds)
                 // If the hurt mutated the active effects (e.g. a totem pop's `ClearAll` +
                 // `Apply`), exit cleanly as vanilla's `ConcurrentModificationException` catch does
@@ -14720,7 +14754,7 @@ impl Mob {
     // the door as vanilla's sets it then and there, and finding the paths it's on again, before
     // it goes on with the next behavior, and one whose tick broke a block stops it for its level
     // to break it, before the next running behavior ticks: whether it stopped (CAL-160).
-    fn tick_brain<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    fn tick_brain<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         // Its behaviors steer what it rides, where it does, with that one's navigation and move
         // control, `getNavigation` and `getMoveControl`, as its goals do (D710, CAL-713); its own
         // back after, for its own controls' tick.
@@ -14733,7 +14767,7 @@ impl Mob {
             }
         }
         self.steer(true)
-        let stopped = self.brain_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+        let stopped = self.brain_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         self.steer(false)
         if not self.near_idx.is_empty() {
             self.near_idx.clear()
@@ -14742,7 +14776,7 @@ impl Mob {
     }
 
     // `tick_brain`'s tick, with what it steers' navigation and move control where it steers.
-    fn brain_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    fn brain_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         var brain = self.live_ai[0].brain.take() else return false
         let lent = self.level_random.take()
         let had = lent != none
@@ -14752,7 +14786,7 @@ impl Mob {
         var random = lent ?? TapedRandom.new(0i64)
         let now = self.game_time
         // A stop of its sleep since its last tick, where the blocks around it weren't there.
-        self.wake_if_due(mut brain, f, m, blocks, now, sounds)
+        self.wake_if_due(mut brain, lf, f, m, mut blocks, now, sounds, mut rows, mut wake_ctx)
         var runs = List<Run>()
         // The brain its behaviors were taken from, once a behavior's made it again, `refreshBrain`:
         // as vanilla's `Brain.tick` goes on over its own behaviors by its own activities, which
@@ -14776,7 +14810,7 @@ impl Mob {
                         // `Sensor.tick`'s `updateTargetingConditionRanges` before its `doTick`, a
                         // grown villager's too, whose scan does nothing (CAL-1331).
                         self.sensor_range = self.living.cached_follow_range_val(lf)
-                        self.sense_bed(mut brain, i, now, mut random, lf, f, m, blocks, mut cache, min_y)
+                        self.sense_bed(mut brain, i, now, mut random, lf, f, m, blocks, mut wake_ctx.cache, min_y)
                     } else {
                         self.sense(mut brain, kind, lf, f, m, blocks, players, sounds)
                     }
@@ -14789,7 +14823,7 @@ impl Mob {
             if not runs[i].deed.running and on {
                 // Its target as the behaviors before left it, `getTargetFromBrain` (CAL-1136).
                 self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
-                _ = self.try_start(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
+                _ = self.try_start(mut brain, mut runs[i].deed, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx)
                 if self.refresh_due {
                     self.refresh_due = false
                     // `refreshBrain`: its behaviors running stopped, `stopAll`, and a brain made
@@ -14799,7 +14833,7 @@ impl Mob {
                             self.do_stop(mut brain, mut runs[j].deed, mut random, mut sounds)
                         }
                     }
-                    self.wake_if_due(mut brain, f, m, blocks, now, sounds)
+                    self.wake_if_due(mut brain, lf, f, m, mut blocks, now, sounds, mut rows, mut wake_ctx)
                     var made = self.villager_brain()
                     made.unpack(brain.packed())
                     let scheduled = made.scheduled(self.villager_activity, self.baby_activity)
@@ -14835,8 +14869,8 @@ impl Mob {
         for k in tick_from..running.len() {
             let i = running[k]
             self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
-            self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
-            self.wake_if_due(mut brain, f, m, blocks, now, sounds)
+            self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut wake_ctx.cache, min_y, mut sounds)
+            self.wake_if_due(mut brain, lf, f, m, mut blocks, now, sounds, mut rows, mut wake_ctx)
             if self.stop_due {
                 // A behavior's tick broke a block, which its level breaks then and there, its
                 // drops drawn, before the next running behavior ticks (CAL-160).
@@ -15503,7 +15537,7 @@ impl Mob {
     // has its memories, shuffled, the first of its behaviors not running that starts, or a
     // `TriggerGate`'s first that has its memories and does what it does; any other where it has its
     // memories and its kind's conditions hold, its duration drawn and its start.
-    fn try_start<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, d: mut Deed, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    fn try_start<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, d: mut Deed, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         if let Behavior.Gate(_) = d.kind {
             var g = d.gate.take() else return false
             if not brain.meets(g.needs) {
@@ -15532,7 +15566,7 @@ impl Mob {
             if g.trigger {
                 for i in 0..g.entries.len() {
                     let kind = g.entries[i].deed.kind
-                    if brain.meets(entry_of(g.entries[i].deed)) and self.may_start(mut brain, kind, mut g.entries[i].deed.keep, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds) {
+                    if brain.meets(entry_of(g.entries[i].deed)) and self.may_start(mut brain, kind, mut g.entries[i].deed.keep, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx) {
                         break
                     }
                 }
@@ -15540,7 +15574,7 @@ impl Mob {
                 return true
             }
             for i in 0..g.entries.len() {
-                if not g.entries[i].deed.running and self.try_start(mut brain, mut g.entries[i].deed, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds) and not g.try_all {
+                if not g.entries[i].deed.running and self.try_start(mut brain, mut g.entries[i].deed, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx) and not g.try_all {
                     break
                 }
             }
@@ -15551,7 +15585,7 @@ impl Mob {
             return false
         }
         let kind = d.kind
-        if not self.may_start(mut brain, kind, mut d.keep, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds) {
+        if not self.may_start(mut brain, kind, mut d.keep, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx) {
             return false
         }
         d.running = true
@@ -15564,7 +15598,7 @@ impl Mob {
 
     // Whether the behavior of the kind `kind` may start, `checkExtraStartConditions`, or a
     // one-shot's trigger, which does what it does then and there.
-    fn may_start<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, kind: Behavior, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    fn may_start<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, brain: mut Brain, kind: Behavior, keep: mut Keep, now: i64, random: mut TapedRandom, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         match kind {
             // Not a creaking's where it may not move (CAL-412).
             Behavior.Swim(_) => return self.floats(f) and not self.creaking_frozen(),
@@ -15594,7 +15628,7 @@ impl Mob {
                 }
                 let walk = brain.walk(MEMORY_WALK_TARGET) else return false
                 let reached = self.reached(walk)
-                if not reached and self.compute_path(mut brain, walk, mut keep, now, lf, f, m, blocks, mut cache, min_y) {
+                if not reached and self.compute_path(mut brain, walk, mut keep, now, lf, f, m, blocks, mut wake_ctx.cache, min_y) {
                     keep.last_target = self.tracked_block(walk.target)
                     return true
                 }
@@ -15684,7 +15718,7 @@ impl Mob {
                 if self.species == AXOLOTL and self.living.body.in_water {
                     return false
                 }
-                let place = if self.species == HAPPY_GHAST or self.species == ALLAY { self.air_place(lf, f, blocks, mut cache, min_y, 10, 7, -2) } else if nautilus_kind(self.species) { self.swim_place(lf, f, blocks, mut cache, min_y) } else { self.random_place(true, 10, 7, lf, f, blocks, mut cache, min_y) }
+                let place = if self.species == HAPPY_GHAST or self.species == ALLAY { self.air_place(lf, f, blocks, mut wake_ctx.cache, min_y, 10, 7, -2) } else if nautilus_kind(self.species) { self.swim_place(lf, f, blocks, mut wake_ctx.cache, min_y) } else { self.random_place(true, 10, 7, lf, f, blocks, mut wake_ctx.cache, min_y) }
                 match place {
                     some(p) => {
                         let (x, y, z) = p
@@ -15885,7 +15919,7 @@ impl Mob {
                 brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Entity(Follow { id: id, eyes: false }), speed: speed, close_enough: 0 }))
                 return true
             },
-            Behavior.AcquirePoi(a) => return self.acquire_poi(mut brain, a, mut keep, now, mut random, lf, f, m, blocks, mut cache, min_y, sounds),
+            Behavior.AcquirePoi(a) => return self.acquire_poi(mut brain, a, mut keep, now, mut random, lf, f, m, blocks, mut wake_ctx.cache, min_y, sounds),
             Behavior.GoToJobSite(_) => {
                 // `GoToPotentialJobSite.checkExtraStartConditions`: its activity other than its
                 // core one idle, work or play, or none.
@@ -15928,7 +15962,7 @@ impl Mob {
             },
             Behavior.VillageStroll(s) => {
                 let (speed, h, v) = s
-                match self.village_stroll_place(h, v, lf, f, blocks, mut cache, min_y) {
+                match self.village_stroll_place(h, v, lf, f, blocks, mut wake_ctx.cache, min_y) {
                     some(p) => {
                         let (x, y, z) = p
                         brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk.to_place(x, y, z, speed, 0)))
@@ -16021,7 +16055,7 @@ impl Mob {
                     return false
                 }
                 for _ in 0..10 {
-                    if let p = self.pos_away(lf, f, blocks, mut cache, min_y, 0.0, 16.0, (n.x, n.y, n.z)) {
+                    if let p = self.pos_away(lf, f, blocks, mut wake_ctx.cache, min_y, 0.0, 16.0, (n.x, n.y, n.z)) {
                         let (x, y, z) = p
                         brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk.to_place(x, y, z, speed, 0)))
                         break
@@ -16040,7 +16074,7 @@ impl Mob {
             Behavior.AwayFromBlock(a) => {
                 let (memory, speed, dist, interrupt) = a
                 let p = brain.block(memory) else return false
-                return self.walk_away(mut brain, (f64(p.x) + 0.5, f64(p.y), f64(p.z) + 0.5), speed, dist, interrupt, lf, f, blocks, mut cache, min_y)
+                return self.walk_away(mut brain, (f64(p.x) + 0.5, f64(p.y), f64(p.z) + 0.5), speed, dist, interrupt, lf, f, blocks, mut wake_ctx.cache, min_y)
             },
             Behavior.AdultAwayFrom(a) => {
                 // `triggerIf(Hoglin::isAdult, ...)`: grown, then the walk away (CAL-200).
@@ -16050,7 +16084,7 @@ impl Mob {
                 let (memory, speed, dist) = a
                 let id = brain.entity(memory) else return false
                 let n = self.near_of(id) else return false
-                return self.walk_away(mut brain, (n.x, n.y, n.z), speed, dist, false, lf, f, blocks, mut cache, min_y)
+                return self.walk_away(mut brain, (n.x, n.y, n.z), speed, dist, false, lf, f, blocks, mut wake_ctx.cache, min_y)
             },
             // `TransportItemsBetweenContainers.checkExtraStartConditions` (CAL-317): not leashed.
             Behavior.TransportItems(_) => return not self.leashed(),
@@ -16395,7 +16429,7 @@ impl Mob {
                 let nf = nav_facts(lf, blocks, min_y)
                 let w = self.walker(lf)
                 let (tx, ty, tz) = (i32.saturate(n.x.floor()), i32.saturate(n.y.floor()), i32.saturate(n.z.floor()))
-                let found = self.live_ai[0].navigation.create_path(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, tx, ty, tz, 0)
+                let found = self.live_ai[0].navigation.create_path(lf, f, nf, m, blocks, mut wake_ctx.cache, mut self.living.body.random, w, tx, ty, tz, 0)
                 let can = if let p = found { p.dist_to_target < 1.75f32 } else { false }
                 if not can {
                     brain.erase(MEMORY_ATTACK_TARGET)
@@ -16520,7 +16554,7 @@ impl Mob {
                 if not (self.living.body.on_ground and not self.living.body.in_water and self.pose_now() == STANDING) {
                     return false
                 }
-                self.breeze_slide(mut brain, lf, f, m, blocks, mut cache, min_y)
+                self.breeze_slide(mut brain, lf, f, m, blocks, mut wake_ctx.cache, min_y)
                 return true
             },
             // `GoAndGiveItemsToTarget` and `StayCloseToTarget`, an allay's (CAL-207).
@@ -16545,7 +16579,7 @@ impl Mob {
                 if not self.living.body.in_water {
                     return false
                 }
-                match self.swim_place(lf, f, blocks, mut cache, min_y) {
+                match self.swim_place(lf, f, blocks, mut wake_ctx.cache, min_y) {
                     some(p) => {
                         let (x, y, z) = p
                         brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk.to_place(x, y, z, speed, 0)))
@@ -16578,7 +16612,7 @@ impl Mob {
                 let (thrown, barter, then) = self.give_up_off_hand(true, lf, f, items, mut sounds)
                 self.throw_scattered(lf, f, blocks, min_y, sounds)
                 if barter or not thrown.is_empty() {
-                    let (tx, ty, tz) = self.throw_toward(brain, lf, f, blocks, mut cache, min_y)
+                    let (tx, ty, tz) = self.throw_toward(brain, lf, f, blocks, mut wake_ctx.cache, min_y)
                     if not barter {
                         self.swing_off_hand(sounds.len())
                     }
@@ -16615,7 +16649,7 @@ impl Mob {
                 if not self.not_holding_loved(lf) {
                     return false
                 }
-                return self.may_start(mut brain, Behavior.GoToItem(g), mut keep, now, mut random, lf, f, m, blocks, items, mut cache, min_y, mut sounds)
+                return self.may_start(mut brain, Behavior.GoToItem(g), mut keep, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx)
             },
             Behavior.StopAdmiringFar(within) => {
                 // `StopAdmiringIfItemTooFarAway` (CAL-200): holding nothing in its off hand, no
@@ -16715,7 +16749,7 @@ impl Mob {
                 }
                 let distance = self.distance_sqr_to(n.x, n.y, n.z).sqrt()
                 let mount = if self.living.body.vehicle != none { 2.0 } else { 0.0 }
-                let away = self.pos_away(lf, f, blocks, mut cache, min_y, (9.0 + mount - distance).max(0.0), (11.0 + mount - distance).max(1.0), (n.x, n.y, n.z)) else return false
+                let away = self.pos_away(lf, f, blocks, mut wake_ctx.cache, min_y, (9.0 + mount - distance).max(0.0), (11.0 + mount - distance).max(1.0), (n.x, n.y, n.z)) else return false
                 brain.set(MEMORY_SPEAR_FLEEING_POSITION, Memo.Point(away))
                 return true
             },
@@ -16769,7 +16803,7 @@ impl Mob {
             Behavior.StrollNear(s) => {
                 // `RandomStroll.stroll(speed, maxHorizontalDistance, maxVerticalDistance)` (CAL-200).
                 let (speed, across, up) = s
-                match self.random_place(true, across, up, lf, f, blocks, mut cache, min_y) {
+                match self.random_place(true, across, up, lf, f, blocks, mut wake_ctx.cache, min_y) {
                     some(p) => {
                         let (x, y, z) = p
                         brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk.to_place(x, y, z, speed, 0)))
@@ -16783,7 +16817,7 @@ impl Mob {
                 let (memory, speed, dist) = a
                 let id = brain.entity(memory) else return false
                 let n = self.near_of(id) else return false
-                return self.walk_away(mut brain, (n.x, n.y, n.z), speed, dist, true, lf, f, blocks, mut cache, min_y)
+                return self.walk_away(mut brain, (n.x, n.y, n.z), speed, dist, true, lf, f, blocks, mut wake_ctx.cache, min_y)
             },
             Behavior.HoglinKilled(_) => {
                 // `RememberIfHoglinWasKilled` (CAL-200): its target a hoglin dead or dying, not
@@ -16834,7 +16868,7 @@ impl Mob {
                 if now <= keep.next_start {
                     return true
                 }
-                match self.random_place(true, 8, 6, lf, f, blocks, mut cache, min_y) {
+                match self.random_place(true, 8, 6, lf, f, blocks, mut wake_ctx.cache, min_y) {
                     some(p) => {
                         let (x, y, z) = p
                         brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk.to_place(x, y, z, speed, 1)))
@@ -16844,13 +16878,13 @@ impl Mob {
                 keep.next_start = now + 180
                 return true
             },
-            Behavior.HomeWalk(speed) => return self.home_walk(mut brain, speed, mut keep, now, mut random, lf, f, m, blocks, mut cache, min_y, sounds.len()),
+            Behavior.HomeWalk(speed) => return self.home_walk(mut brain, speed, mut keep, now, mut random, lf, f, m, blocks, mut wake_ctx.cache, min_y, sounds.len()),
             Behavior.BrownianWalk(speed) => return self.brownian_walk(mut brain, speed, f, m, blocks),
             Behavior.ToVillage(v) => {
                 let (speed, close) = v
-                return self.to_village(mut brain, speed, close, lf, f, blocks, mut cache, min_y)
+                return self.to_village(mut brain, speed, close, lf, f, blocks, mut wake_ctx.cache, min_y)
             },
-            Behavior.PlayTag(_) => return self.play_tag(mut brain, mut random, lf, f, blocks, mut cache, min_y),
+            Behavior.PlayTag(_) => return self.play_tag(mut brain, mut random, lf, f, blocks, mut wake_ctx.cache, min_y),
             Behavior.SocializeAtBell(_) => {
                 // `SocializeAtBell`: one time in 100, from the level's random, where its meeting
                 // point's in its dimension within 4 of its middle and it sees a villager, the
@@ -16908,7 +16942,7 @@ impl Mob {
                 }
                 return true
             },
-            Behavior.WalkToPoi(w) => return self.walk_to_poi(mut brain, w, now, lf, f, blocks, mut cache, min_y, sounds.len()),
+            Behavior.WalkToPoi(w) => return self.walk_to_poi(mut brain, w, now, lf, f, blocks, mut wake_ctx.cache, min_y, sounds.len()),
             Behavior.Harvest(_) => {
                 // `HarvestFarmland.checkExtraStartConditions`: where mob griefing's on, a farmer's
                 // blocks around it, 1 each way from where it is, x, then y, then z, that are ripe
@@ -16974,7 +17008,7 @@ impl Mob {
                 if brain.is_active(ACTIVITY_REST) or self.living.sleeping == none {
                     return false
                 }
-                self.stop_sleeping(mut brain, f, m, blocks, now, sounds)
+                self.stop_sleeping(mut brain, lf, f, m, mut blocks, now, sounds.len(), mut rows, mut wake_ctx)
                 return true
             },
             Behavior.LongJump(_) => {
@@ -20776,9 +20810,9 @@ impl Mob {
     // rolled for it, `dropFromGiftLootTable`. Its level rolls the table after its tick, so the rest
     // is done there, `laid_after`: its sound and `ENTITY_PLACE` where the table dropped something,
     // and its time drawn again (CAL-275, CAL-877).
-    fn armadillo_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
+    fn armadillo_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         // Its brain swings no doors, so its tick never stops.
-        _ = self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+        _ = self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         if let held = self.live_ai[0].brain.take() {
             var brain = held
             let order: List<i32> = [ACTIVITY_PANIC, ACTIVITY_IDLE]
@@ -21484,8 +21518,8 @@ impl Mob {
     // `Goat.customServerAiStep` (CAL-207): its brain's tick, which stops for its level to deal a
     // ram's hit then and there, `RamTarget.tick`; then its activity, `GoatAi.updateActivity`, ram,
     // else long jump, else idle; then `Animal`'s. Whether its brain's tick stopped.
-    fn goat_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+    fn goat_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21505,8 +21539,8 @@ impl Mob {
     // conversion's sound and its conversion, `finishConversion`, into a zoglin, which its level
     // makes once its tick's done, of it as it is now, `converted_living`; else those back to 0.
     // Whether its brain's tick stopped.
-    fn hoglin_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+    fn hoglin_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21545,8 +21579,8 @@ impl Mob {
     // attack, `doHurtTarget`, then and there; then its activity, `updateActivity`, fight where it
     // has a target, else idle, its angry sound made where it's come to fight, `playAngrySound`, and
     // aggressive while it has a target. Whether its brain's tick stopped.
-    fn zoglin_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+    fn zoglin_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21572,8 +21606,8 @@ impl Mob {
     // aggressive while it has a target; its activity's sound again by a draw under 0.0125 from the
     // level's random, `maybePlayActivitySound`; then `AbstractPiglin`'s, `piglin_converting_step`.
     // Whether its brain's tick stopped.
-    fn brute_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+    fn brute_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21687,14 +21721,14 @@ impl Mob {
     // to celebrate, and dancing while it remembers one, `setDancing`; then `AbstractPiglin`'s,
     // `piglin_converting_step`. Whether its brain's tick stopped, or its tick did for its level to
     // have it get off what it rides.
-    fn piglin_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    fn piglin_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         if self.rode_off {
             // Off what it rode, its level having done it, its tick goes on (CAL-1061).
             self.rode_off = false
             self.piglin_converting_step(blocks, mut sounds)
             return false
         }
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -22982,8 +23016,8 @@ impl Mob {
     // traded with gets for it; then its own random's 1 in 100, its sweat, entity event 42, where
     // a raid there is on; and its trading stopped where it has no offers, `stopTrading`.
     // Whether its brain's tick stopped for its level to swing a door, to go on from there.
-    fn villager_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+    fn villager_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let who = self.last_traded.take() {
@@ -23069,11 +23103,11 @@ impl Mob {
 
     /// Wakes a villager asleep, as `kickVillagerOutOfBed` has it `stopSleeping` (D574): it gets
     /// up now, what that does to its bed kept in what it shows. Whether it was a villager asleep.
-    pub fn kicked_out<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) -> bool {
+    pub fn kicked_out<C, B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         if self.species != VILLAGER or not self.sleeping() {
             return false
         }
-        self.wake_now(f, m, blocks, List<EntitySound>())
+        self.wake_now(lf, f, m, mut blocks, List<EntitySound>(), mut rows, mut wake_ctx)
         return true
     }
 
@@ -23109,53 +23143,46 @@ impl Mob {
     }
 
     // Where a stop of its sleep has it get up, `wake_due`, it gets up (CAL-160).
-    fn wake_if_due<B: CollisionBlocks>(mut self, brain: mut Brain, f: Facts, m: MovementStates, blocks: B, now: i64, sounds: List<EntitySound>) {
+    fn wake_if_due<C, B: CollisionBlocks>(mut self, brain: mut Brain, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, now: i64, sounds: List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if not self.wake_due {
             return
         }
         self.wake_due = false
-        self.stop_sleeping(mut brain, f, m, blocks, now, sounds)
+        self.stop_sleeping(mut brain, lf, f, m, mut blocks, now, sounds.len(), mut rows, mut wake_ctx)
     }
 
     /// `hurtServer`'s waking, before `hurt` (CAL-205): where it sleeps and the damage `d` gets past
     /// its first checks, not invulnerable to it, not dead or dying, nor fire while it resists
     /// fire, it gets up, `stopSleeping`, where `blocks` have room about its bed, at the game time
     /// `now`.
-    pub fn wake_for_hurt<B: CollisionBlocks>(mut self, types: DamageTypes, d: Damage, immune: bool, f: Facts, m: MovementStates, blocks: B, now: i64, sounds: List<EntitySound>) {
-        self.require_live_ai("wake_for_hurt")
-        if self.living.sleeping == none {
-            return
-        }
-        if self.living.invulnerable_to(types, d, self.living.fire_immune, immune) or self.living.dead_or_dying() or (types.is(d.kind, IS_FIRE) and self.living.has_effect(FIRE_RESISTANCE)) {
-            return
-        }
+
+    pub fn wakes_for_hurt(self, types: DamageTypes, d: Damage, immune: bool) -> bool {
+        return self.living.sleeping != none and not self.living.invulnerable_to(types, d, self.living.fire_immune, immune) and not self.living.dead_or_dying() and not (types.is(d.kind, IS_FIRE) and self.living.has_effect(FIRE_RESISTANCE))
+    }
+
+    pub fn finish_hurt_wake_in<B: CollisionBlocks, C>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, rows: mut C, wake: mut WakeCtx<B, C>, now: i64, heard: usize) {
+        self.wake_with_brain(mut blocks, mut rows, mut wake, lf, f, m, now, heard)
+    }
+
+    fn wake_with_brain<C, B: CollisionBlocks>(mut self, blocks: mut B, rows: mut C, wake_ctx: mut WakeCtx<B, C>, lf: LivingFacts, f: Facts, m: MovementStates, now: i64, heard: usize) {
+        self.require_live_ai("wake_with_brain")
         match self.live_ai[0].brain.take() {
             some(b) => {
                 var brain = b
-                self.stop_sleeping(mut brain, f, m, blocks, now, sounds)
+                self.stop_sleeping(mut brain, lf, f, m, mut blocks, now, heard, mut rows, mut wake_ctx)
                 self.live_ai[0].brain = some(brain)
             },
             none => {
                 var brain = Brain.empty()
-                self.stop_sleeping(mut brain, f, m, blocks, now, sounds)
+                self.stop_sleeping(mut brain, lf, f, m, mut blocks, now, heard, mut rows, mut wake_ctx)
             },
         }
     }
 
     // It gets up now, out of its brain's tick, its brain's memory of it kept (CAL-160).
-    fn wake_now<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, sounds: List<EntitySound>) {
+    fn wake_now<C, B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, sounds: List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         let now = self.game_time
-        match self.live_ai[0].brain.take() {
-            some(b) => {
-                var brain = b
-                self.stop_sleeping(mut brain, f, m, blocks, now, sounds)
-                self.live_ai[0].brain = some(brain)
-            },
-            none => {
-                var brain = Brain.empty()
-                self.stop_sleeping(mut brain, f, m, blocks, now, sounds)
-            },
-        }
+        self.wake_with_brain(mut blocks, mut rows, mut wake_ctx, lf, f, m, now, sounds.len())
     }
 
     // `LivingEntity.stopSleeping` (CAL-160): where it sleeps in a bed still, in a chunk that's
@@ -23164,19 +23191,29 @@ impl Mob {
     // tenth up, turned to the bed's floor's middle, `atan2` of the way there, its pitch level;
     // then standing, its size its own again, where it sleeps forgotten, and its ambient sound
     // again; a villager's time woken remembered, `Villager.stopSleeping`.
-    fn stop_sleeping<B: CollisionBlocks>(mut self, brain: mut Brain, f: Facts, m: MovementStates, blocks: B, now: i64, sounds: List<EntitySound>) {
+    fn stop_sleeping<C, B: CollisionBlocks>(mut self, brain: mut Brain, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, now: i64, heard: usize, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         var wake = Wake.NoBed
+        var show_bed = true
         if let (bx, by, bz) = self.living.sleeping {
-            wake = bed_wake(f, m, blocks, bx, by, bz, self.living.body.y_rot, self.width, self.height, self.border ?? widest_border())
+            if let dir = bed_facing(f, blocks, bx, by, bz) {
+                if let leave = wake_ctx.leave_bed {
+                    leave(mut blocks, mut rows, mut self, mut wake_ctx.cache, lf, m, BlockPos { x: bx, y: by, z: bz }, wake_ctx.destroy_on_leave)
+                    show_bed = false
+                }
+                let up = stand_up_position(f, m, blocks, self.border ?? widest_border(), bx, by, bz, dir, self.living.body.y_rot, self.width, self.height, false)
+                wake = Wake.Bed(up ?? (f64(bx) + 0.5, f64(by + 1) + 0.1, f64(bz) + 0.5))
+            }
         }
-        self.got_up(mut brain, wake, now, sounds.len())
+        self.got_up(mut brain, wake, now, heard, show_bed)
     }
 
     // `stop_sleeping` as `wake` has it get up, at the game time `now`.
-    fn got_up(mut self, brain: mut Brain, wake: Wake, now: i64, heard: usize) {
+    fn got_up(mut self, brain: mut Brain, wake: Wake, now: i64, heard: usize, show_bed: bool = true) {
         if let Wake.Bed((sx, sy, sz)) = wake {
             if let (bx, by, bz) = self.living.sleeping {
-                self.living.show(Shown.Bed((bx, by, bz, false)), heard)
+                if show_bed {
+                    self.living.show(Shown.Bed((bx, by, bz, false)), heard)
+                }
                 let yaw = bed_yaw(bx, by, bz, sx, sy, sz)
                 self.living.body.x = sx
                 self.living.body.y = sy
@@ -24272,7 +24309,7 @@ impl Mob {
     // cube mob's its own way, looking, its head kept within its reach, `getMaxHeadYRot`, and
     // jumping, `JumpControl.tick`. Whether a villager's brain's tick stopped for its level to swing
     // a door, to go on from there, past its navigation's tick, which it's had (CAL-160).
-    fn think_after<B: CollisionBlocks + MobLight + NavLevel + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+    fn think_after<C, B: CollisionBlocks + MobLight + NavLevel + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         // Its own navigation and controls tick, `this.navigation` and `this.moveControl`, not what
         // it steers (D710).
         self.steer(false)
@@ -24286,7 +24323,7 @@ impl Mob {
         // Nor a creaking's while it may not move, `CreakingPathNavigation.tick` (CAL-412).
         let paused = (self.species == BEE and self.bee.pollinating) or self.creaking_frozen()
         if not resuming and not paused {
-            let wanted = self.live_ai[0].navigation.tick(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w)
+            let wanted = self.live_ai[0].navigation.tick(lf, f, nf, m, blocks, mut wake_ctx.cache, mut self.living.body.random, w)
             if let q = wanted {
                 let (x, y, z, speed) = q
                 // Its own path, where a goal that keeps its own navigation gave it one as it steers
@@ -24303,7 +24340,7 @@ impl Mob {
         if self.species == ENDERMAN {
             self.daylight_step(lf, f, m, blocks, min_y, mut sounds)
         } else if self.species == BEE {
-            self.bee_ai(lf, f, m, blocks, items, players, mut sounds)
+            self.bee_ai(lf, f, m, mut blocks, items, players, mut sounds, mut rows, mut wake_ctx)
         } else if self.species == ELDER_GUARDIAN {
             // `ElderGuardian.customServerAiStep` (CAL-200): every 1,200 ticks by its ticks and ID,
             // its mining fatigue on the players around it, which its level gives; and its home
@@ -24350,7 +24387,7 @@ impl Mob {
         } else if self.species == CREAKING {
             // `Creaking.customServerAiStep` (CAL-412): its brain's tick, then, where it may not move,
             // its default activity, idle, else fighting, else idle, `CreakingAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24366,7 +24403,7 @@ impl Mob {
         } else if self.species == COPPER_GOLEM {
             // `CopperGolem.customServerAiStep` (CAL-317): its brain's tick, then idle,
             // `CopperGolemAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24378,7 +24415,7 @@ impl Mob {
         } else if self.species == BREEZE {
             // `Breeze.customServerAiStep` (CAL-207): its brain's tick, then fighting, else idle,
             // `BreezeAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24392,7 +24429,7 @@ impl Mob {
             // within 20 every 120 ticks, by its ID, `applyDarknessAround`; its anger a tick calmer
             // every 20, its client's anger synced, `syncClientAngerLevel`; then its activity,
             // `WardenAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if (self.living.body.tick_count + self.living.body.id) % 120 == 0 {
@@ -24412,7 +24449,7 @@ impl Mob {
             }
         } else if self.species == ALLAY {
             // `Allay.customServerAiStep` (CAL-207): its brain's tick, then idle, `updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24422,21 +24459,21 @@ impl Mob {
                 self.live_ai[0].brain = some(brain)
             }
         } else if self.species == HAPPY_GHAST {
-            self.happy_ghast_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+            self.happy_ghast_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         } else if nautilus_kind(self.species) {
-            if self.nautilus_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.nautilus_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if self.species == ARMADILLO {
-            self.armadillo_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+            self.armadillo_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         } else if self.species == GOAT {
-            if self.goat_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.goat_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if camel_kind(self.species) {
             // `Camel.customServerAiStep` (CAL-207): its brain's tick, which swings no doors, then
             // its activity, idle, `CamelAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24448,7 +24485,7 @@ impl Mob {
         } else if self.species == FROG {
             // `Frog.customServerAiStep` (CAL-207): its brain's tick, then its activity, its tongue,
             // else laying spawn, else a long jump, else swimming, else idle, `FrogAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24462,7 +24499,7 @@ impl Mob {
             // plays dead, playing dead, else fighting, else idle, off hunting for 2400 ticks where
             // it stops fighting, `AxolotlAi.updateActivity`; then, with its AI, playing dead while
             // it has ticks of it left.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24484,7 +24521,7 @@ impl Mob {
         } else if self.species == TADPOLE {
             // `Tadpole.customServerAiStep` (CAL-207): its brain's tick, then its activity, idle,
             // `TadpoleAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24496,7 +24533,7 @@ impl Mob {
         } else if self.species == SNIFFER {
             // `Sniffer.customServerAiStep` (CAL-207): its brain's tick, then its activity, dig, else
             // sniff, else idle, `SnifferAi.updateActivity`.
-            if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24506,23 +24543,23 @@ impl Mob {
                 self.live_ai[0].brain = some(brain)
             }
         } else if self.species == HOGLIN {
-            if self.hoglin_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.hoglin_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if self.species == ZOGLIN {
-            if self.zoglin_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.zoglin_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if self.species == PIGLIN_BRUTE {
-            if self.brute_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.brute_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if self.species == PIGLIN {
-            if self.piglin_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.piglin_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if self.species == VILLAGER {
-            if self.villager_step(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+            if self.villager_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
         } else if self.species == CAT or self.species == OCELOT {
@@ -24577,7 +24614,7 @@ impl Mob {
                 self.living.play(mut sounds, String(sound), self.sound_volume, pitch)
             }
         } else if self.species == DROWNED {
-            if self.drowned_moves(lf, f, nf, m, blocks, mut cache, players, moving) {
+            if self.drowned_moves(lf, f, nf, m, blocks, mut wake_ctx.cache, players, moving) {
                 self.jump = true
             }
         } else if self.species == TURTLE {
@@ -24615,7 +24652,7 @@ impl Mob {
                 self.dolphin_moves(moving, 0.1f32, 0.5f32, false)
             }
         } else if self.species == RABBIT {
-            if self.rabbit_moves(lf, f, nf, m, blocks, mut cache, moving) {
+            if self.rabbit_moves(lf, f, nf, m, blocks, mut wake_ctx.cache, moving) {
                 self.jump = true
             }
         } else if fish_kind(self.species) {
@@ -24627,7 +24664,7 @@ impl Mob {
             // `PandaMoveControl` (CAL-201): nothing while it isn't free to act.
         } else if self.creaking_frozen() {
             // `CreakingMoveControl.tick` (CAL-412): nothing while it may not move.
-        } else if self.moves.tick(lf, f, nf, m, blocks, mut cache, mut self.living, moving) {
+        } else if self.moves.tick(lf, f, nf, m, blocks, mut wake_ctx.cache, mut self.living, moving) {
             self.jump = true
         }
         // Its look reads the navigation of what it steers, where it does, `getNavigation` (D710).
@@ -25079,11 +25116,11 @@ impl Mob {
     // `checkRestriction`: neither leashed, its holder found, `isLeashed` (CAL-1076), nor ridden,
     // its home where it is, 64 about a grown one with no harness, else 32,
     // where it had none, it's 16 or more past that from it, or its radius isn't that.
-    fn happy_ghast_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
+    fn happy_ghast_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if self.baby() {
             // Its brain swings no doors, so its tick never stops; then panic where it panics, else
             // idle, `HappyGhastAi.updateActivity`.
-            _ = self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds)
+            _ = self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
             if let held = self.live_ai[0].brain.take() {
                 var brain = held
                 let order: List<i32> = [ACTIVITY_PANIC, ACTIVITY_IDLE]
@@ -25162,8 +25199,8 @@ impl Mob {
     // then its home kept, `checkRestriction`: tame, neither leashed nor ridden, its home where it is,
     // 32 about a grown one with no saddle, else 16, where it had none, it's 8 or more past that
     // from it, or its radius isn't that. Whether its brain's tick stopped.
-    fn nautilus_step<B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        if self.tick_brain(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
+    fn nautilus_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -31371,7 +31408,7 @@ impl Mob {
     // is and does as it's used up, `mob_consumed`. Then one of it gone, `consume`, and where none's
     // left, what it leaves, `use_remainder`, in its mouth, `applyAfterUseComponentSideEffects`;
     // where some's left the remainder is lost, as a mob's `handleExtraItemsCreatedOnUse` keeps none.
-    fn fox_eats<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, held: Tag, sounds: mut List<EntitySound>) -> bool {
+    fn fox_eats<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, held: Tag, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         let tag = items.worn_component(held.copy(), String("minecraft:consumable")) ?? Tag.End
         let c = read_consumable(tag) else return false
         if c.particles {
@@ -31392,7 +31429,7 @@ impl Mob {
             }
             self.living.play_consumed(mut sounds, sound, volume, pitch)
         }
-        if self.mob_consumed(lf, f, m, blocks, items, min_y, held.copy(), c, true, mut sounds) {
+        if self.mob_consumed(lf, f, m, mut blocks, items, min_y, held.copy(), c, true, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         self.fox_eats_finish(items, held, mut sounds)
@@ -31423,7 +31460,7 @@ impl Mob {
     // `ConsumableListener.onConsume` in the order `getAllOfType` meets them, `listener_order`,
     // `mob_consume_as`; what its consume effects do, `mob_consume_effects`; then its `DRINK` or
     // `EAT` (CAL-465). Returns true when paused for a synchronous dismount before random teleport.
-    fn mob_consumed<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, stack: Tag, c: Consumable, defer_dismount: bool, sounds: mut List<EntitySound>) -> bool {
+    fn mob_consumed<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, stack: Tag, c: Consumable, defer_dismount: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         var has = List<String>()
         for n in CONSUME_LISTENERS {
             if items.worn_component(stack.copy(), String(n)) != none {
@@ -31432,7 +31469,7 @@ impl Mob {
         }
         for name in listener_order(stack.copy(), has) {
             if let value = items.worn_component(stack.copy(), name.copy()) {
-                self.mob_consume_as(lf, f, m, blocks, items, stack.copy(), name, value, c, mut sounds)
+                self.mob_consume_as(lf, f, m, mut blocks, items, stack.copy(), name, value, c, mut sounds, mut rows, mut wake_ctx)
             }
         }
         if self.mob_consume_effects(lf, f, m, blocks, min_y, stack, c.copy(), 0, defer_dismount, mut sounds) {
@@ -31450,7 +31487,7 @@ impl Mob {
     // stack's `potion_duration_scale`, each instant one done now with no source,
     // `mob_drink_instant`, the rest added; a suspicious stew's effects added; and an ominous
     // bottle's bad omen added.
-    fn mob_consume_as<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, stack: Tag, name: String, value: Tag, c: Consumable, sounds: mut List<EntitySound>) {
+    fn mob_consume_as<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, stack: Tag, name: String, value: Tag, c: Consumable, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if name == "minecraft:food" {
             if let sound = c.sound.copy() {
                 let a = self.living.body.random.next_float()
@@ -31466,7 +31503,7 @@ impl Mob {
             }
             for e in contents_effects(value, scale) {
                 if lf.effects[usize.wrap(e.id)].instantaneous() {
-                    self.mob_drink_instant(lf, f, m, blocks, items, e, mut sounds)
+                    self.mob_drink_instant(lf, f, m, mut blocks, items, e, mut sounds, mut rows, mut wake_ctx)
                 } else {
                     _ = self.add_effect(lf, e, mut sounds)
                 }
@@ -31489,7 +31526,7 @@ impl Mob {
     // number, or instant damage's hurt, 6 doubled each level and a half, cut so, `magic`, its own,
     // `hurt_self`; the other way round for the undead, `isInvertedHealAndHarm`. Saturation feeds
     // only a player.
-    fn mob_drink_instant<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, e: ActiveEffect, sounds: mut List<EntitySound>) {
+    fn mob_drink_instant<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, e: ActiveEffect, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if e.id != INSTANT_HEALTH and e.id != INSTANT_DAMAGE {
             return
         }
@@ -31500,7 +31537,7 @@ impl Mob {
             return
         }
         let amount = i32.saturate(f64(6 << amplifier) + 0.5)
-        self.hurt_self(lf, f, m, blocks, items, "magic", f32.nearest(amount), mut sounds)
+        self.hurt_self(lf, f, m, mut blocks, items, "magic", f32.nearest(amount), mut sounds, mut rows, mut wake_ctx)
     }
 
     // What the consume effects `c.effects[from..]` do to a mob in its own tick, in their order
@@ -31735,7 +31772,7 @@ impl Mob {
     // ticks it's eaten, `fox_eats`, and its count 0, else past 560 one in 10, drawn, its eating heard and shown, entity event 45; without a target alive,
     // neither crouching nor interested. Asleep or dying, not jumping nor told to walk.
     // Returns true when paused for a synchronous dismount before chorus-fruit teleport (CAL-1498).
-    fn fox_ai_start<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
+    fn fox_ai_start<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, min_y: i32, players: List<Follower>, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         if self.living.alive() and not self.no_ai() {
             self.fox.since_eaten += 1
             let held = self.living.equipment[0].copy()
@@ -31743,7 +31780,7 @@ impl Mob {
                 let food = items.worn_component(h.copy(), String("minecraft:food")) != none and items.worn_component(h.copy(), String("minecraft:consumable")) != none
                 if food and self.without_target(players) and self.living.body.on_ground and not self.fox_flag(FOX_SLEEPING) {
                     if self.fox.since_eaten > 600 {
-                        if self.fox_eats(lf, f, m, blocks, items, min_y, h.copy(), mut sounds) {
+                        if self.fox_eats(lf, f, m, mut blocks, items, min_y, h.copy(), mut sounds, mut rows, mut wake_ctx) {
                             return true
                         }
                         self.fox.since_eaten = 0
@@ -39334,7 +39371,7 @@ impl Mob {
     // (CAL-159). Where it gets off what it rides under water as its air's done, it stops there,
     // for its list to get it off and put it where it gets off, `stopRiding`, then go on with it,
     // `base_tick_rest` (CAL-1230); whether it did.
-    fn base_tick_to_air<B: CollisionBlocks + NavLevel + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, cache: mut PathTypeCache, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> (bool, bool) {
+    fn base_tick_before_damage<C, B: CollisionBlocks + NavLevel + Warding + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, fast_lava: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         // `SwingState.tick` (CAL-159): its swing's ticks counted, gone once past its length.
         if self.swing_duration >= 0 {
             let was = self.swing_ticks
@@ -39350,7 +39387,7 @@ impl Mob {
                 let (bx, by, bz) = at
                 match bed_sleep_height(f, m, blocks, bx, by, bz) {
                     some(h) => self.put_on_bed(bx, by, bz, h),
-                    none => self.wake_now(f, m, blocks, sounds),
+                    none => self.wake_now(lf, f, m, mut blocks, sounds, mut rows, mut wake_ctx),
                 }
             }
         }
@@ -39409,29 +39446,28 @@ impl Mob {
         // `#can_float_while_ridden`) (D698, CAL-487, CAL-489, CAL-1441).
         self.living.snow_walker = self.species == RABBIT or self.species == ENDERMITE or self.species == SILVERFISH or self.species == FOX or self.species == FROSTBITE
         self.living.sync_tags(lf)
-        if self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds) {
-            self.hurt_self(lf, f, m, blocks, items, "on_fire", 1.0f32, mut sounds)
-            self.hurt_teleport(lf, f, m, blocks, mut sounds)
+        return self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds)
+    }
+
+    fn base_tick_to_air<C, B: CollisionBlocks + NavLevel + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> (bool, bool) {
+        if self.base_tick_before_damage(lf, f, m, t, mut blocks, fast_lava, mut sounds, mut rows, mut wake_ctx) {
+            self.tick_air_hit(lf, f, m, mut blocks, items, AirHit.Fire, mut sounds, mut rows, mut wake_ctx)
         }
         if self.living.body.y < f64(min_y - 64) {
-            self.hurt_self(lf, f, m, blocks, items, "out_of_world", 4.0f32, mut sounds)
-            self.hurt_teleport(lf, f, m, blocks, mut sounds)
+            self.tick_air_hit(lf, f, m, mut blocks, items, AirHit.Void, mut sounds, mut rows, mut wake_ctx)
         }
         self.living.entity_tick_end()
         // Its leash, at the end of `Entity.baseTick` (CAL-179).
-        self.leash_tick(lf, f, m, t, blocks, mut cache, min_y, mut sounds)
+        self.leash_tick(lf, f, m, t, blocks, mut wake_ctx.cache, min_y, mut sounds)
         let was_alive = self.living.alive()
         if was_alive {
-            // Not a fox asleep, `LivingEntity.isInWall` (CAL-201).
             if not self.fox_flag(FOX_SLEEPING) and self.living.in_wall(f, m, lf, blocks) {
-                self.hurt_self(lf, f, m, blocks, items, "in_wall", 1.0f32, mut sounds)
-                self.hurt_teleport(lf, f, m, blocks, mut sounds)
+                self.tick_air_hit(lf, f, m, mut blocks, items, AirHit.Wall, mut sounds, mut rows, mut wake_ctx)
             }
             let breathing = self.living.has_effect(WATER_BREATHING) or self.living.has_effect(CONDUIT_POWER)
             let nautilus = self.living.has_effect(BREATH_OF_THE_NAUTILUS)
             if self.living.breathe(f, t, blocks, lf, breathing or nautilus, not nautilus or breathing, sounds.len()) {
-                self.hurt_self(lf, f, m, blocks, items, "drown", 2.0f32, mut sounds)
-                self.hurt_teleport(lf, f, m, blocks, mut sounds)
+                self.tick_air_hit(lf, f, m, mut blocks, items, AirHit.Drown, mut sounds, mut rows, mut wake_ctx)
             }
             // Off what it rides under water, `stopRiding`, before the rest (CAL-1230).
             if self.living.gets_off_underwater(f, t, blocks) {
@@ -39441,9 +39477,20 @@ impl Mob {
         return (was_alive, false)
     }
 
+    fn tick_air_hit<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, hit: AirHit, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
+        let (name, amount) = match hit {
+            AirHit.Fire => ("on_fire", 1.0f32),
+            AirHit.Void => ("out_of_world", 4.0f32),
+            AirHit.Wall => ("in_wall", 1.0f32),
+            AirHit.Drown => ("drown", 2.0f32),
+        }
+        self.hurt_self(lf, f, m, mut blocks, items, name, amount, mut sounds, mut rows, mut wake_ctx)
+        self.hurt_teleport(lf, f, m, blocks, mut sounds)
+    }
+
     // The rest of its `baseTick` after its air, `base_tick` (CAL-1230): `LivingEntity.baseTick`'s
     // end, its effects and its turns.
-    fn base_tick_rest<B: CollisionBlocks + NavLevel + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn base_tick_rest<B: CollisionBlocks + NavLevel + Warding + Gateways>(mut self, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         let removing = not self.living.body.removed
         // A creaking bound to a heart and tearing down dies its own way, `Creaking.tickDeath`
         // (CAL-412).
@@ -39489,8 +39536,6 @@ impl Mob {
                 self.living.show(Shown.Removed(gone), sounds.len())
             }
         }
-        self.tick_effects(lf, f, m, blocks, items, mut sounds)
-        self.living.turns_end()
     }
 
     // `AbstractCubeMob.remove` of a slime taken out dying, `heard` the sounds of its tick so far
@@ -39788,13 +39833,16 @@ impl Mob {
     // those who see it, before its sound; where it dies, `die_here`; then what its kind does
     // after, `after_hurt`. What its enchanted equipment does against it is its level's, `ward`
     // (D439). What's missing is said after its tick.
-    fn hurt_self<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, name: str, amount: f32, sounds: mut List<EntitySound>) {
-        _ = self.hurt_self_was(lf, f, m, blocks, items, name, amount, mut sounds)
+    pub fn hurt_self<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, name: str, amount: f32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
+        _ = self.hurt_self_was(lf, f, m, mut blocks, items, name, amount, mut sounds, mut rows, mut wake_ctx)
     }
 
     /// Its hurt by cramming, `pushEntities`' 6 of `cramming`, as `hurt_self` has it (CAL-189).
     pub fn cram<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
-        self.hurt_self(lf, f, m, blocks, items, "cramming", 6.0f32, mut sounds)
+        var local_blocks = blocks.copy()
+        var rows = false
+        var wake_ctx = WakeCtx<B, bool> { cache: PathTypeCache(), destroy_on_leave: false, leave_bed: none }
+        self.hurt_self(lf, f, m, mut local_blocks, items, "cramming", 6.0f32, mut sounds, mut rows, mut wake_ctx)
     }
 
     /// `causeFallDamage` of a fall `fell` passed on to it by what it rides, with `modifier`, a
@@ -39803,8 +39851,15 @@ impl Mob {
     /// hurt dealt at once, `fall_hurt`; then, for a creeper, its swell grown by half again the
     /// fall, to 5 short of bursting at most, `Creeper.causeFallDamage`.
     pub fn passed_fall<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: B, items: W, fell: f64, modifier: f32, stalagmite: bool, sounds: mut List<EntitySound>) {
+        var local_blocks = blocks.copy()
+        var rows = false
+        var wake_ctx = WakeCtx<B, bool> { cache: PathTypeCache(), destroy_on_leave: false, leave_bed: none }
+        self.passed_fall_in(lf, f, mut local_blocks, items, fell, modifier, stalagmite, mut sounds, mut rows, mut wake_ctx)
+    }
+
+    pub fn passed_fall_in<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: mut B, items: W, fell: f64, modifier: f32, stalagmite: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         _ = self.living.passed_fall(lf, f, blocks, fell, modifier, stalagmite, mut sounds)
-        self.fall_hurt(lf, f, MovementStates.new(f), blocks, items, mut sounds)
+        self.fall_hurt(lf, f, MovementStates.new(f), mut blocks, items, mut sounds, mut rows, mut wake_ctx)
         if let landed = self.living.fell_on.take() {
             if self.species == CREEPER {
                 self.swell = (self.swell + i32.saturate(landed * 1.5)).min(self.max_swell - 5)
@@ -39815,7 +39870,7 @@ impl Mob {
     /// The hurt of a fall its move found, `causeFallDamage`'s `hurt` (CAL-159): `hurt_self`'s, its
     /// sounds and what it shows put where vanilla deals it, after the fall's sounds, before what
     /// the rest of its move heard and showed.
-    pub fn fall_hurt<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+    pub fn fall_hurt<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         let fall = self.living.fall_hurt.take() else return
         var later = List<EntitySound>()
         while sounds.len() > fall.heard {
@@ -39835,7 +39890,7 @@ impl Mob {
         }
         let start = sounds.len()
         self.living.hurt_fall = some(fall.fell)
-        self.hurt_self(lf, f, m, blocks, items, if fall.stalagmite { "stalagmite" } else { "fall" }, fall.amount, mut sounds)
+        self.hurt_self(lf, f, m, mut blocks, items, if fall.stalagmite { "stalagmite" } else { "fall" }, fall.amount, mut sounds, mut rows, mut wake_ctx)
         self.living.hurt_fall = none
         let added = sounds.len() - start
         while let s = later.pop() {
@@ -39848,23 +39903,34 @@ impl Mob {
     }
 
     // `hurt_self`, and whether it was hurt, as `hurtServer` says (D434).
-    fn hurt_self_was<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, name: str, amount: f32, sounds: mut List<EntitySound>) -> bool {
-        let d = Damage.of(lf.damage, name)
+    fn hurt_self_was<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, name: str, amount: f32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
         let before = sounds.len()
-        let now = self.game_time
-        let hard = self.hard
+        let damage = self.begin_self_hurt(lf, blocks, items, name, amount, before)
+        if self.wakes_for_hurt(lf.damage, damage.source, damage.ward.immune) {
+            self.wake_now(lf, f, m, mut blocks, sounds, mut rows, mut wake_ctx)
+        }
+        return self.finish_self_hurt(lf, blocks, items, damage, before, mut sounds)
+    }
+
+    fn begin_self_hurt<B: Warding, W: Wearing>(mut self, lf: LivingFacts, blocks: B, items: W, name: str, amount: f32, before: usize) -> SelfHurt {
+        let source = Damage.of(lf.damage, name)
         var missing = List<String>()
-        let ward = self.ward(blocks, items, lf.damage, d, none, mut missing)
+        let this = self.loot_entity()
+        let ward = self.ward_damage(blocks, items, lf.damage, source, this, none, none, mut missing)
         if let raid = self.raid {
             // `Raider.hurtServer`: its raid's bar first (CAL-397).
             let health = self.living.health()
             self.living.show(Shown.RaidHurt((raid, health)), before)
         }
-        // `LivingEntity.hurtServer` wakes it where it sleeps and the hurt gets past its first
-        // checks, getting it up where the blocks about its bed have room, `stopSleeping`, as
-        // a player's hurt and a shot's do (CAL-681).
-        self.wake_for_hurt(lf.damage, d, ward.immune, f, m, blocks, now, sounds)
+        return SelfHurt { source, amount, ward, missing }
+    }
+
+    fn finish_self_hurt<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, blocks: B, items: W, damage: own SelfHurt, before: usize, sounds: mut List<EntitySound>) -> bool {
+        let SelfHurt { source: d, amount, ward, missing: gaps } = damage
+        var missing = gaps
         let shown_before = self.living.shown.len()
+        let now = self.game_time
+        let hard = self.hard
         let h = self.hurt(lf, lf.damage, d, amount, now, ward, blocks, mut sounds, mut missing)
         if h.hurt and h.full {
             self.living.show_in_order(Shown.Damaged(d.kind), before + h.early, shown_before)
@@ -39896,16 +39962,16 @@ impl Mob {
     // and lava's hurts its own, lava's heard where it hurt, `generic.burn`, its pitch drawn, unless
     // it's silent; then the rain, and its fire's end, `after_inside`. What it meets is told as it
     // meets it, `Told`, among what the blocks do, and nothing once it isn't alive (CAL-613).
-    fn inside_walk<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, simulate: bool, sounds: mut List<EntitySound>) {
+    fn inside_walk<C, B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, simulate: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         let moves = self.living.final_moves()
-        self.inside_walk_along(lf, f, m, t, blocks, items, moves, simulate, mut sounds)
+        self.inside_walk_along(lf, f, m, t, mut blocks, items, moves, simulate, mut sounds, mut rows, mut wake_ctx)
     }
 
     // What the block it's on does to it, `stepOn`, magma's burn its own hurt (D431); a sculk
     // shrieker's for the player steering it, `steered`.
-    fn stepped_on<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, steered: Follower?, sounds: mut List<EntitySound>) {
+    fn stepped_on<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, steered: Follower?, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         match self.living.step_on_block_fast(lf, f, t, blocks) {
-            Stepped.Magma => self.hurt_self(lf, f, m, blocks, items, "hot_floor", 1.0f32, mut sounds),
+            Stepped.Magma => self.hurt_self(lf, f, m, mut blocks, items, "hot_floor", 1.0f32, mut sounds, mut rows, mut wake_ctx),
             Stepped.Ore(at) => self.living.show(Shown.Lit(at), sounds.len()),
             Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
             // `SculkSensorBlock.stepOn` leaves a warden's step out, `entity.is(WARDEN)`
@@ -39935,20 +40001,20 @@ impl Mob {
     /// the player of `players` steering it, then what it's inside along the push alone, each as
     /// its own tick has them, an enderman hurt teleporting as it does there; then the push's move
     /// forgotten, `removeLatestMovementRecording`, so its own tick doesn't go along it again.
-    pub fn piston_effects<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, players: List<Follower>, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
+    pub fn piston_effects<C, B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, players: List<Follower>, from: (f64, f64, f64), sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         let moves: List<Movement> = [Movement { from: from, to: (self.living.body.x, self.living.body.y, self.living.body.z) }]
         if self.living.body.affected_by_blocks() {
             let steered = self.player_controller(players)
-            self.stepped_on(lf, f, m, t, blocks, items, steered, mut sounds)
+            self.stepped_on(lf, f, m, t, mut blocks, items, steered, mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
-            self.inside_walk_along(lf, f, m, t, blocks, items, moves, steered == none, mut sounds)
+            self.inside_walk_along(lf, f, m, t, mut blocks, items, moves, steered == none, mut sounds, mut rows, mut wake_ctx)
             self.hurt_teleport(lf, f, m, blocks, mut sounds)
         }
         self.living.body.forget_move()
     }
 
     // `inside_walk` along `moves`.
-    fn inside_walk_along<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, moves: List<Movement>, simulate: bool, sounds: mut List<EntitySound>) {
+    fn inside_walk_along<C, B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, moves: List<Movement>, simulate: bool, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if not self.living.body.affected_by_blocks() {
             return
         }
@@ -39969,8 +40035,8 @@ impl Mob {
                     self.living.body.reset_fall()
                 }
                 match self.living.touch(f, i, mut c) {
-                    Touched.Campfire(amount) => self.hurt_self(lf, f, m, blocks, items, "campfire", amount, mut sounds),
-                    Touched.Cactus => self.hurt_self(lf, f, m, blocks, items, "cactus", 1.0f32, mut sounds),
+                    Touched.Campfire(amount) => self.hurt_self(lf, f, m, mut blocks, items, "campfire", amount, mut sounds, mut rows, mut wake_ctx),
+                    Touched.Cactus => self.hurt_self(lf, f, m, mut blocks, items, "cactus", 1.0f32, mut sounds, mut rows, mut wake_ctx),
                     Touched.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
                     Touched.Plate(at) => {
                         let by = EventSource { id: self.living.body.id, uuid: some(self.living.body.uuid) }
@@ -40029,7 +40095,7 @@ impl Mob {
                                 self.living.berry_bush()
                             }
                             if age != 0 and self.living.body.moved_across() {
-                                self.hurt_self(lf, f, m, blocks, items, "sweet_berry_bush", 1.0f32, mut sounds)
+                                self.hurt_self(lf, f, m, mut blocks, items, "sweet_berry_bush", 1.0f32, mut sounds, mut rows, mut wake_ctx)
                             }
                         }
                     },
@@ -40081,9 +40147,9 @@ impl Mob {
             }
             match e {
                 BlockEffect.Apply(kind) => self.living.apply_effect(lf, kind, 0),
-                BlockEffect.InFire(amount) => self.hurt_self(lf, f, m, blocks, items, "in_fire", amount, mut sounds),
+                BlockEffect.InFire(amount) => self.hurt_self(lf, f, m, mut blocks, items, "in_fire", amount, mut sounds, mut rows, mut wake_ctx),
                 BlockEffect.LavaHurt => {
-                    if not self.living.fire_immune and self.hurt_self_was(lf, f, m, blocks, items, "lava", 4.0f32, mut sounds) and not self.living.silent() {
+                    if not self.living.fire_immune and self.hurt_self_was(lf, f, m, mut blocks, items, "lava", 4.0f32, mut sounds, mut rows, mut wake_ctx) and not self.living.silent() {
                         let pitch = 2.0f32 + self.living.body.random.next_float() * 0.4f32
                         self.living.play(mut sounds, String("entity.generic.burn"), 0.4f32, pitch)
                     }
@@ -40102,7 +40168,7 @@ impl Mob {
         }
         if simulate {
             self.living.check_fall_along(lf, f, m, t, blocks, moves, mut sounds)
-            self.fall_hurt(lf, f, m, blocks, items, mut sounds)
+            self.fall_hurt(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
             if let fell = self.living.fell_on.take() {
                 if self.species == CREEPER {
                     self.swell = (self.swell + i32.saturate(fell * 1.5)).min(self.max_swell - 5)
@@ -41809,19 +41875,23 @@ impl Mob {
         if let (bx, by, bz) = self.living.sleeping {
             wake = blocks.wake_from(bx, by, bz, self.living.body.y_rot, self.width, self.height, self.border ?? widest_border())
         }
+        var out = self.ward_damage(blocks, items, types, d, this, attacker, direct_attacker, mut missing)
+        out.wake = wake
+        return out
+    }
+
+    fn ward_damage<B: Warding, W: Wearing>(mut self, blocks: B, items: W, types: DamageTypes, d: Damage, this: LootEntity, attacker: LootEntity?, direct_attacker: LootEntity?, missing: mut List<String>) -> Ward {
         if let lent = self.level_random.take() {
             var random = lent
-            var out = self.living.ward(blocks, items, types, d, this, attacker, direct_attacker, mut random, mut missing)
+            let out = self.living.ward(blocks, items, types, d, this, attacker, direct_attacker, mut random, mut missing)
             self.level_random = some(random)
-            out.wake = wake
             return out
         }
         var random = Drawless()
-        var out = self.living.ward(blocks, items, types, d, this, attacker, direct_attacker, mut random, mut missing)
+        let out = self.living.ward(blocks, items, types, d, this, attacker, direct_attacker, mut random, mut missing)
         if random.drawn {
             missing.push(String("Enchantments' protection or immunity that draws, against a hurt with no level's random"))
         }
-        out.wake = wake
         return out
     }
 
@@ -42661,7 +42731,7 @@ impl Mob {
     // `stopFallFlying`, its flag cleared; and a wall it flew into, `handleFallFlyingCollisions`,
     // its fall's sound heard, big past 4 of it as a whole number, `getFallDamageSound`, then hurt
     // by it, `fly_into_wall`.
-    fn glided<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, sounds: mut List<EntitySound>) {
+    fn glided<C, B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         if self.living.glide_stopped {
             self.living.glide_stopped = false
             self.living.data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, false)
@@ -42671,7 +42741,7 @@ impl Mob {
         if wall > 0.0f32 {
             let sound = if i32.saturate(f64(wall)) > 4 { self.living.big_fall.copy() } else { self.living.small_fall.copy() }
             self.living.play(mut sounds, sound, 1.0f32, 1.0f32)
-            self.hurt_self(lf, f, m, blocks, items, "fly_into_wall", wall, mut sounds)
+            self.hurt_self(lf, f, m, mut blocks, items, "fly_into_wall", wall, mut sounds, mut rows, mut wake_ctx)
         }
     }
 
@@ -47385,16 +47455,20 @@ pub fn villager_food_of(t: Tag) -> i32? {
 /// there in a chunk that's there, to where it stands up for its type's size, `findStandUpPosition`,
 /// else on the block over the bed, a tenth up; else where it is.
 pub fn bed_wake<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, bx: i32, by: i32, bz: i32, yaw: f32, width: f32, height: f32, border: (f64, f64, f64, f64)) -> Wake {
-    let state = blocks.collision_state(bx, by, bz) else return Wake.NoBed
-    if not f.is_a(f.block(state), "AbstractBedBlock") {
-        return Wake.NoBed
-    }
-    let facing = match facing_of(f, state) {
-        ok(d) => d,
-        err(_) => 2,
-    }
+    let facing = bed_facing(f, blocks, bx, by, bz) else return Wake.NoBed
     let up = stand_up_position(f, m, blocks, border, bx, by, bz, facing, yaw, width, height, false)
     return Wake.Bed(up ?? (f64(bx) + 0.5, f64(by + 1) + 0.1, f64(bz) + 0.5))
+}
+
+fn bed_facing<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> i32? {
+    let state = blocks.collision_state(x, y, z) else return none
+    if not f.is_a(f.block(state), "AbstractBedBlock") {
+        return none
+    }
+    return some(match facing_of(f, state) {
+        ok(d) => d,
+        err(_) => 2,
+    })
 }
 
 /// The yaw of what gets up from the bed at bx, by, bz to sx, sy, sz, `stopSleeping`'s: turned to

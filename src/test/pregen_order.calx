@@ -1,0 +1,96 @@
+module test.pregen_order
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import rig.forced_sections.{calcite_regions, chunk_tag}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.nbt.{Tag, encode_any}
+import std.time.{Instant}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+
+const SEED: i64 = 114862964781274189
+const RADIUS: i32 = 128
+const PREGEN_TIMEOUT: f64 = 180.0
+
+fn generate(data: Vanilla, workers: i32, run: i32) -> List<List<u8>> {
+    var v = data.copy()
+    var props = ServerProperties.defaults()
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let settings = WorldGenSettings.new_world(SEED, true, String("minecraft:normal"))
+    let packs = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.jar"))!))
+    var world = World.load(props, SEED, v.registries.copy(), v.chat_types.copy(), settings.dimensions, some(packs.copy()), v.lang.copy())!
+    world.set_data(packs)
+    world.settings.chunk_workers = workers
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    v.world = world
+    let folder = temp_dir()!
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder.copy(), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    let began = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 120.0, "level not ready")
+        rig.tick()
+    }
+    rig.console(String("tick freeze"))
+    rig.console(String("pregen center 0 0"))
+    rig.console("pregen radius {RADIUS}")
+    rig.console(String("pregen start"))
+    assert(rig.server.pregen_shown() != none, "pregen did not start: {rig.server.rcon_reply()}")
+    while rig.server.pregen_shown() != none {
+        assert(unsafe { Instant.now() }.secs_since(began) < PREGEN_TIMEOUT, "pregen run {run} did not finish")
+        rig.tick(some((began, PREGEN_TIMEOUT)))
+    }
+    stopped(mut rig)
+    let regions = calcite_regions(folder, String("minecraft:overworld"))
+    var saved = List<List<u8>>()
+    for z in -RADIUS / 16..RADIUS / 16 {
+        for x in -RADIUS / 16..RADIUS / 16 {
+            let tag = chunk_tag(regions, x, z)! ?? panic("chunk {x}, {z} not saved")
+            let status = tag.get(String("status")) ?? panic("chunk {x}, {z} has no status")
+            assert(status.as_str() == some(String("minecraft:full")), "chunk {x}, {z} is not full")
+            let Tag.List(sections) = tag.get(String("sections")) else panic("chunk {x}, {z} has no sections")
+            var bytes = List<u8>()
+            for section in sections {
+                let y = section.get(String("Y")) ?? panic("missing section Y")
+                encode_any(y, mut bytes)
+                if let blocks = section.get(String("block_states")) {
+                    encode_any(blocks, mut bytes)
+                }
+                if let biome = section.get(String("biomes")) {
+                    encode_any(biome, mut bytes)
+                }
+            }
+            if let structures = tag.get(String("structures")) {
+                encode_any(structures, mut bytes)
+            }
+            saved.push(bytes)
+        }
+    }
+    remove_dir_all(folder)!
+    return saved
+}
+
+pub fn main() {
+    let data = load_vanilla_data()
+    let original = generate(data, 1, 0)
+    for (workers, run) in [(1, 1), (4, 2), (4, 3)] {
+        let next = generate(data, workers, run)
+        var differing = 0
+        for i in 0..original.len() {
+            if next[i] != original[i] {
+                differing += 1
+            }
+        }
+        assert(differing == 0, "{differing} of {original.len()} chunks differ with {workers} workers in run {run}")
+        println("{original.len()} chunks match with {workers} workers in run {run}")
+    }
+    println("ok")
+}

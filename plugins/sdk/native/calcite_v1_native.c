@@ -1407,4 +1407,20 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
     return t->permission_register_namespace(t->host, ctx, prefix_ptr, prefix_len, granted_to);
 }
 
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 172u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_prefix) + sizeof(t->player_prefix) || t->player_prefix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_prefix(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 173u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_prefix_layer) + sizeof(t->player_set_prefix_layer) || t->player_set_prefix_layer == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_prefix_layer(t->host, ctx, player, prefix_ptr, prefix_len);
+}
+
 #endif

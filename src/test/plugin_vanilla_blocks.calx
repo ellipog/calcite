@@ -21,11 +21,13 @@ import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundLevelChunkWithLight}
+import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
 import nbt.snbt.{parse}
+import server.commands.{tree}
+import server.network.{encode_play}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
@@ -33,7 +35,7 @@ import std.nbt.{encode_any, parse_snbt}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, chunks_received, load_vanilla_data, named, open_server, packet, stopped, with_plugin_blocks, with_registries}
+import test.support.hostile.{Rig, VanillaBoot, chunks_received, named, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.blocks.{STATE_COUNT}
@@ -150,7 +152,7 @@ fn remap(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
 
 // The server, with the plugins' blocks, and the plugins' registries and what they logged as they
 // loaded.
-fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
+fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" {
@@ -159,16 +161,15 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<S
         settings.trusted = ["glow", "bright"]
     }
     write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
-    let data = load_vanilla_data()
-    var host = PluginHost.boot(settings, [], some(data.registries.copy()))
+    var host = PluginHost.boot(settings, [], some(boot.registries.copy()))
     let startup = host.take_notices()
     assert(host.load_order.len() == 2, "{runtime}: {startup}")
     for p in host.plugins {
         assert(p.runtime == runtime, "{runtime}: a plugin on {p.runtime}")
     }
     let plugins = host.bindings.custom.copy()
-    let extended = plugins.value.with_items(data.registries.copy())!
-    let v = with_plugin_blocks(with_registries(data, extended.value.copy()), plugins.copy())
+    let extended = plugins.value.with_items(boot.registries.copy())!
+    let v = boot.world_with(extended, some(plugins.copy()))
     let net = Net.new()!
     // Compressed, as a real server is, so a chunk kept for several clients keeps the body a codec
     // thread compressed it to.
@@ -389,14 +390,14 @@ fn same_as_server(runtime: String, view: BlockView, sent: ClientboundLevelChunkW
 }
 
 fn exercise(dir: String, runtime: String) {
-    let (started, r, boot) = start(dir, runtime)
+    let inputs = VanillaBoot.load()
+    let (started, r, boot) = start(inputs, dir, runtime)
     var rig = started
     assert(line(boot, "accepted") == "ok ok ok", "{runtime}: {boot}")
     assert(line(boot, "refused") == "bad_argument bad_argument bad_argument bad_argument", "{runtime}: {boot}")
     assert(line(boot, "modded") == "ok bad_argument", "{runtime}: {boot}")
-    let v = load_vanilla_data()
-    let at_block = v.registries.value.find_builtin(String("block")) ?? panic("no block registry")
-    let codec = StateCodec.new(v.registries.value.builtin[at_block].copy())
+    let at_block = inputs.registries.value.find_builtin(String("block")) ?? panic("no block registry")
+    let codec = StateCodec.new(inputs.registries.value.builtin[at_block].copy())
 
     // The custom states' facts as the server has them.
     let regs = r.value.copy()
@@ -414,7 +415,7 @@ fn exercise(dir: String, runtime: String) {
     }
 
     // Blocks set while one player watches are sent to them as their shown states, one a tick, so
-    // each is a block update. `/setblock` reads vanilla's block names only, so they're set by ID.
+    // each is a block update.
     let names = packet_names(State.Play, Bound.Clientbound)
     let first = rig.configure(String("Steve"))
     rig.clients[first].play_bytes = some([])
@@ -424,10 +425,27 @@ fn exercise(dir: String, runtime: String) {
     let lit_lamp = vanilla(codec, "minecraft:redstone_lamp", "lit: \"true\"")
     let top_slab = vanilla(codec, "minecraft:oak_slab", "type: \"top\", waterlogged: \"false\"")
     let door = vanilla(codec, "minecraft:oak_door", "facing: \"east\", half: \"upper\", hinge: \"right\", open: \"true\", powered: \"false\"")
-    let placed: List<(i32, i32, u32)> = [(1, 1, lit), (9, 9, bright), (5, 5, custom(regs, "glow:slab", "type=top,waterlogged=false")), (2, 2, custom(regs, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false"))]
-    for (x, z, state) in placed {
-        assert(rig.server.set_block_pending_for_test(0, x, 200, z, state), "{runtime}: setting {state} at {x} 200 {z}")
+    let placed = [(1, 1, "glow:lamp", "lit=true", lit), (9, 9, "bright:lamp", "lit=true", bright), (5, 5, "glow:slab", "type=top,waterlogged=false", custom(regs, "glow:slab", "type=top,waterlogged=false")), (2, 2, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false", custom(regs, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false"))]
+    for (x, z, name, props, state) in placed {
+        rig.console("setblock {x} 200 {z} {name}[{props}]")
+        assert(rig.server.block_state_for_test(0, x, 200, z) == state, "{runtime}: setblock {name}[{props}]: {rig.server.rcon_reply()}")
         rig.tick()
+    }
+    rig.console("execute if block 1 200 1 glow:lamp[lit=true]")
+    assert(rig.server.rcon_reply().contains("Test passed"), "{runtime}: {rig.server.rcon_reply()}")
+    rig.console("setblock 1 200 1 glow:missing")
+    assert(rig.server.rcon_reply().contains("Unknown block type 'glow:missing'"), "{runtime}: {rig.server.rcon_reply()}")
+    let before_op = kept_count(rig, first)
+    rig.console("op Steve")
+    var vanilla_commands = Reader.new(encode_play(tree(4, 0)))
+    let command_id = vanilla_commands.varint()!
+    let packets = rig.clients[first].play_bytes.copy()!
+    let sent_tree = packets[before_op..].filter(|p| p.0 == command_id).map(|p| p.1.copy())
+    assert(sent_tree == [vanilla_commands.rest()], "{runtime}: the operator command tree changed")
+    let suggested: List<(str, List<String>)> = [("glow:la", [String("glow:lamp")]), ("glow:lamp[li", [String("lit=")]), ("glow:missing", [])]
+    for (typed, expected) in suggested {
+        let got = block_suggestions(mut rig, first, "/setblock 1 200 1 {typed}")
+        assert(got == expected, "{runtime}: suggestions for {typed}: {got}")
     }
     for _ in 0..5 {
         rig.tick()
@@ -738,6 +756,20 @@ fn kept_count(rig: Rig, at: usize) -> usize {
         return raw.len()
     }
     return 0
+}
+
+fn block_suggestions(rig: mut Rig, at: usize, command: String) -> List<String> {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 1, command: command.copy() }, State.Play))
+    rig.tick()
+    let packets = rig.clients[at].command_packets.take()!
+    for (name, payload) in packets {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(payload.copy())
+        let reply = ClientboundCommandSuggestions.read(mut r)!
+        if reply.request == 1 { return reply.suggestions.map(|s| s.text.copy()) }
+    }
+    panic("no suggestions reply for {command}")
 }
 
 fn build(dir: String, wasm: bool) {
