@@ -1,11 +1,11 @@
 import type { MetadataRoute } from 'next';
 import { HREFLANG, localePath, LOCALES } from '@/lib/i18n/config';
 import { changed, docs, GUIDE } from '@/lib/repo';
-import { SITE } from '@/lib/site';
+import { PLUGIN_DOCS, SITE } from '@/lib/site';
 
 // Every public page, in every supported locale, with hreflang alternates.
 export default function sitemap(): MetadataRoute.Sitemap {
-	const pages: [string, string?][] = [['/'], ['/docs', GUIDE], ['/benchmarks'], ['/plugins'], ['/profile'], ['/download'], ...docs().map((d): [string, string] => [`/docs/${d.slug}`, d.path])];
+	const pages: [string, string?][] = [['/'], ['/docs', GUIDE], ['/benchmarks'], [PLUGIN_DOCS], ['/profile'], ['/download'], ...docs().map((d): [string, string] => [`/docs/${d.slug}`, d.path])];
 	const abs = (p: string) => SITE.url + (p === '/' ? '' : p);
 	const out: MetadataRoute.Sitemap = [];
 	for (const [p, file] of pages) {

@@ -1,0 +1,210 @@
+/// Build the pinned upstream Calcentials plugin and exercise it through a loopback server.
+module test.plugin_calcentials
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{entries}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.log.{Level}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, make_dir_all, read, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, Output, which}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{published, run_child}
+
+const REV: str = "5a7c17dcb05e76bfca05e7e15add66e6791ce756"
+const TEST_DIR: str = "CALCITE_CALCENTIALS_SMOKE_DIR"
+const PUBLISH: str = "CALCITE_BUILD_CALCENTIALS_FIXTURES"
+
+fn checked(result: Output, step: str) -> String {
+    assert(result.status.success(), "{step}: {result.text()}{result.error_text()}")
+    return result.text()
+}
+
+fn build(dir: String, plugins: String) {
+    let git = which("git") ?? panic("Calcentials needs git or prebuilt fixtures")
+    let calx = variable("CALX") ?? which("calx") ?? panic("Calcentials needs calx or prebuilt fixtures")
+    let source = join(dir, "calcentials")
+    make_dir_all(source.copy())!
+    _ = checked(Command.new(git.copy()).dir(source.copy()).args(["init", "--quiet"]).output()!, "git init")
+    _ = checked(Command.new(git.copy()).dir(source.copy()).args(["fetch", "--quiet", "--depth=1", "https://github.com/TrygveDev/calcentials.git", String(REV)]).output()!, "git fetch Calcentials")
+    _ = checked(Command.new(git.copy()).dir(source.copy()).args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]).output()!, "git checkout Calcentials")
+    let revision = checked(Command.new(git).dir(source.copy()).args(["rev-parse", "HEAD"]).output()!, "Calcentials revision")
+    assert(revision.trim() == REV, "unexpected Calcentials revision: {revision}")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "calcentials.toml"), read(join(source.copy(), "plugin.toml"))!)!
+    let library = join(plugins, "calcentials.{native_ext()}")
+    let built = Command.new(calx).dir(source).args(["build", "--release", "--plugin", "calcentials.calx", "-o", library]).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    _ = checked(built, "build Calcentials")
+}
+
+fn warnings(rig: mut Rig) {
+    for line in rig.server.take_logs() {
+        assert(line.level == Level.Info, "{line.level}: {line.message}")
+    }
+}
+
+fn check_notices(notices: List<Notice>) {
+    for notice in notices {
+        for line in entries(notice.copy(), Locale.En, 5, 60) {
+            assert(line.level == Level.Info, "{line.level}: {line.message}")
+        }
+    }
+}
+
+fn expect(rig: mut Rig, player: usize, want: str) {
+    var heard = List<String>()
+    for _ in 0..200 {
+        if let packets = mut rig.clients[player].command_packets {
+            while let (name, bytes) = packets.pop() {
+                if name != "system_chat" { continue }
+                var reader = Reader.new(bytes.copy())
+                let message = ClientboundSystemChat.read(mut reader)!.content.to_json()
+                if message.contains(want) { return }
+                heard.push(message)
+            }
+        }
+        rig.wait_step()
+    }
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    panic("Calcentials: missing {want} for {rig.clients[player].name}; chat: {heard}; notices: {notices}")
+}
+
+fn command(rig: mut Rig, player: usize, line: str, reply: str) {
+    rig.clients[player].command_packets = some([])
+    rig.send(player, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    rig.tick()
+    expect(mut rig, player, reply)
+    for at in 0..rig.clients.len() {
+        rig.accept_pending(at)
+    }
+}
+
+fn reload(rig: mut Rig) {
+    let reply = answer(mut rig, "calcite plugin reload calcentials")
+    assert(reply.contains("ready to reload"), reply)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "Calcentials reload timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    var reloaded = false
+    if let d = mut rig.server.driver.value {
+        let notices = d.host.take_notices()
+        check_notices(notices)
+        for notice in notices {
+            match notice {
+                Notice.Reloaded(id, _, _, runtime, _) => reloaded = id == "calcentials" and runtime == "native",
+                Notice.NotReloaded(_, _, _) => panic("{notice}"),
+                _ => {},
+            }
+        }
+    }
+    assert(reloaded, "Calcentials did not reload")
+}
+
+fn smoke(dir: String) {
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(join(plugins.copy(), "calcentials"))!
+    write_text(join(plugins.copy(), "calcentials/config.toml"), "motd = [\"Calcentials smoke %player%\"]\nfirst_join_kit = \"\"\nafk_after_minutes = 0\n")!
+    var settings = Settings { dir: plugins, universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["calcentials"] }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    let notices = host.take_notices()
+    check_notices(notices)
+    assert(host.load_order == [String("calcentials")] and host.plugins[0].runtime == "native", "{notices}")
+    let vanilla = load_vanilla_data()
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    warnings(mut rig)
+
+    let alex = rig.join("Alex")
+    let steve = rig.join("Steve")
+    rig.console("op Alex")
+    command(mut rig, alex, "motd", "Calcentials smoke Alex")
+    rig.console("tp Alex 4.5 -60 4.5")
+    rig.accept_pending(alex)
+    command(mut rig, alex, "setwarp hub", "hub")
+    rig.console("tp Alex 8.5 -60 8.5")
+    rig.accept_pending(alex)
+    command(mut rig, alex, "warp hub", "Warping to")
+    assert(rig.clients[alex].at == (4.5, -60.0, 4.5), "warp: {rig.clients[alex].at}")
+    command(mut rig, alex, "back", "Going back.")
+    assert(rig.clients[alex].at == (8.5, -60.0, 8.5), "back: {rig.clients[alex].at}")
+
+    command(mut rig, alex, "kit starter", "Here's your")
+    let inventory = answer(mut rig, "clear Alex minecraft:bread 0")
+    assert(inventory.contains("16"), inventory)
+
+    command(mut rig, alex, "setjail cell", "cell")
+    rig.console("tp Steve 4.5 -60 4.5")
+    rig.accept_pending(steve)
+    command(mut rig, alex, "jail Steve cell", "Jailed")
+    assert(rig.clients[steve].at == (8.5, -60.0, 8.5), "jail: {rig.clients[steve].at}")
+    command(mut rig, alex, "unjail Steve", "Released")
+    assert(rig.clients[steve].at == (4.5, -60.0, 4.5), "unjail: {rig.clients[steve].at}")
+
+    command(mut rig, alex, "settpr center", "/tpr now sends players around")
+    command(mut rig, alex, "settpr maxrange 1", "at most")
+    rig.console("tp Alex 8.5 -59 8.5")
+    rig.accept_pending(alex)
+    command(mut rig, alex, "tpr", "Teleporting")
+    let (x, y, z) = rig.clients[alex].at
+    assert(y == -60.0 and (x - 8.5).abs() <= 1.0 and (z - 8.5).abs() <= 1.0, "tpr: {x}, {y}, {z}")
+
+    rig.clients[steve].command_packets = some([])
+    command(mut rig, alex, "broadcast calcentials-smoke-marker", "calcentials-smoke-marker")
+    expect(mut rig, steve, "calcentials-smoke-marker")
+    reload(mut rig)
+    command(mut rig, alex, "warps", "hub")
+    command(mut rig, alex, "motd", "Calcentials smoke Alex")
+    assert(not rig.clients[steve].closed and not rig.clients[alex].closed)
+    if let d = mut rig.server.driver.value {
+        check_notices(d.host.take_notices())
+    }
+    warnings(mut rig)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable(TEST_DIR) {
+        smoke(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_CALCENTIALS_FIXTURES") {
+        copy_dir_all(join(root, "native"), plugins.copy())!
+    } else {
+        build(dir.copy(), plugins.copy())
+    }
+    assert(is_file(join(plugins.copy(), "calcentials.toml")) and is_file(join(plugins, "calcentials.{native_ext()}")), "missing Calcentials native fixture")
+    if not published(dir.copy(), PUBLISH, "native") {
+        run_child("plugin_calcentials", TEST_DIR, dir)
+        println("skipped CAL-2381: /heal, /feed, /suicide, /lightning, /tempban, /kickall and AFK kick")
+        println("skipped CAL-2382: native broadcast; /broadcast fallback is tested")
+        println("skipped CAL-2383: /back after vanilla teleport, jail escape prevention and vanilla whisper interception")
+        println("skipped CAL-1566: /back after player death")
+        println("skipped CAL-2384: held-item /sell, /worth and /repair")
+        println("skipped CAL-2385: native loading from a deeply nested Windows path")
+        println("skipped CAL-2388: /tpr and /jump across regions or into unloaded terrain")
+        println("skipped CAL-2389: offline homes")
+        println("skipped CAL-2390: AFK prefix composition and chat prefix lookup")
+        println("skipped CAL-2391: defaults for dynamic warp and kit permissions")
+        println("skipped CAL-2392: /ignore preserving signed chat for other recipients")
+    }
+    println("ok")
+}

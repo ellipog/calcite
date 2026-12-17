@@ -380,6 +380,7 @@ export const STORE_ZH: StoreDict = {
 		chooseCategory: '选择分类',
 		tagsPlaceholder: '最多 {n} 个，用逗号分隔',
 		authors: '原作者',
+		translations: '翻译',
 		description: '描述',
 		createDraft: '创建草稿',
 		saveDraft: '保存草稿',
