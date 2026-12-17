@@ -16,11 +16,11 @@ module rig.forced_gen
 
 import std.cli.{cli}
 import std.env.{variable}
-import std.fs.{absolute, exists, make_dir_all, remove_dir_all, write_text}
+import std.fs.{absolute, exists, make_dir_all, read_text, remove_dir_all, write_text}
 import std.path
 import std.process.{Child, Command, Stdio, exit}
 import std.time.{Instant}
-import rig.forced_sections.{Expected, Fixture, FIXTURE, SEED, areas, calcite_regions, chunk_blocks, chunk_tag, chunks, digest, forceload, sections, vanilla_regions}
+import rig.forced_sections.{Expected, Fixture, ForcedCapture, ForcedCaptures, FIXTURE, SEED, areas, calcite_regions, capture_digest, chunk_blocks, chunk_tag, chunks, digest, forceload, sections, vanilla_regions}
 
 // Where the vanilla worlds are made.
 const WORLDS: str = "build/forced_gen"
@@ -48,6 +48,19 @@ struct Args {
     java: String?
     /// Reads the vanilla worlds a run before made, where they're there.
     keep: bool
+    capture_only: bool
+    captures: usize = 2
+    /// Write the feature order and unmasked block digest of each traced capture.
+    capture_set: String?
+    /// Compare an existing Calcite save against whole Vanilla captures.
+    verify_capture_set: String?
+    single_worker_check: bool
+    dispatcher_agent: String?
+    dispatcher_classpath: String?
+    /// Gate Vanilla's feature layers to the exported Calcite order.
+    replay_order: String?
+    verify_calcite: String?
+    worlds: String?
     /// The folder test.forced_generation saved its world in.
     calcite: String?
     /// The card that takes out the places Calcite differs at.
@@ -73,7 +86,7 @@ fn ask(server: Child, command: String, answer: String) -> String {
 }
 
 // Makes a new vanilla world in `folder`: its ticks frozen, the test's force-loads, then saved.
-fn make_world(java: String, folder: String) {
+fn make_world(java: String, folder: String, dispatcher_agent: String?, dispatcher_classpath: String?, single_worker: bool, replay_order: String?) {
     if let err(e) = make_dir_all(folder.copy()) {
         die("{folder}: {e}")
     }
@@ -84,7 +97,28 @@ fn make_world(java: String, folder: String) {
         err(e) => die("{JAR}: {e}"),
     }
     let began = unsafe { Instant.now() }
-    let server = match Command.new(java.copy()).args(["-Xms256m", "-Xmx1050m", "-XX:ActiveProcessorCount=2", "-XX:+UnlockDiagnosticVMOptions", "-XX:-UseLibmIntrinsic", "-jar", jar, "nogui"]).dir(folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().ends_with_this().spawn() {
+    var jvm: List<String> = ["-Xms256m", "-Xmx1050m", "-XX:ActiveProcessorCount=2", "-XX:+UnlockDiagnosticVMOptions", "-XX:-UseLibmIntrinsic"]
+    if single_worker {
+        jvm.push(String("-Dmax.bg.threads=1"))
+    }
+    if let agent = dispatcher_agent {
+        let full = absolute(agent)!
+        jvm.push("-javaagent:{full}=dispatcher")
+        jvm.push(String("-Dcalcite.dispatch.trace=dispatcher.log"))
+        if let replay = replay_order {
+            let trace = absolute(replay)!
+            jvm.push("-Dcalcite.dispatch.replay={trace}")
+        }
+        if dispatcher_classpath == none {
+            die(String("dispatcher agent needs --dispatcher-classpath"))
+        }
+    }
+    if let cp = dispatcher_classpath.copy() {
+        jvm.extend(["-cp", cp, "net.minecraft.server.Main", "nogui"])
+    } else {
+        jvm.extend(["-jar", jar, "nogui"])
+    }
+    let server = match Command.new(java.copy()).args(jvm).dir(folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().ends_with_this().spawn() {
         ok(c) => c,
         err(e) => die("starting {java}: {e}"),
     }
@@ -138,14 +172,121 @@ fn blocks(regions: String, x: i32, z: i32, lo: i32, hi: i32) -> List<List<String
     return chunk_blocks(tag, lo, hi)
 }
 
+fn feature_order(folder: String) -> List<String> {
+    let trace = read_text(path.join(folder.copy(), "dispatcher.log"))! ?? die("no dispatcher trace in {folder}")
+    var features = List<String>()
+    for line in trace.split("\n") {
+        if line.starts_with("minecraft:") and line.contains(" features ") {
+            features.push(line.copy())
+        }
+    }
+    if features.is_empty() {
+        die("no features traced in {folder}")
+    }
+    return features
+}
+
+fn compare_captures(worlds: List<String>, traced: bool) {
+    var different = false
+    for (a, b) in [(0usize, 1usize), (0usize, 2usize), (1usize, 2usize)] {
+        var total = 0usize
+        for area in areas() {
+            let first = vanilla_regions(worlds[a].copy(), area.dimension.copy())
+            let second = vanilla_regions(worlds[b].copy(), area.dimension.copy())
+            let (lo, hi) = sections(area.dimension.copy())
+            for (x, z) in chunks(area) {
+                let left = blocks(first.copy(), x, z, lo, hi)
+                let right = blocks(second.copy(), x, z, lo, hi)
+                var count = 0usize
+                for s in 0..left.len() {
+                    for i in 0..left[s].len() {
+                        if left[s][i] != right[s][i] {
+                            count += 1
+                        }
+                    }
+                }
+                if count > 0 {
+                    println("forced_gen: captures {a + 1}/{b + 1} {area.dimension} {x},{z}: {count} block positions differ")
+                }
+                total += count
+            }
+        }
+        println("forced_gen: captures {a + 1}/{b + 1}: {total} block positions differ")
+        different = different or total != 0
+        if traced {
+            let left = feature_order(worlds[a].copy())
+            let right = feature_order(worlds[b].copy())
+            if left != right {
+                different = true
+                var i = 0usize
+                while i < left.len() and i < right.len() and left[i] == right[i] {
+                    i += 1
+                }
+                let l = if i < left.len() { left[i].copy() } else { String("<end>") }
+                let r = if i < right.len() { right[i].copy() } else { String("<end>") }
+                println("forced_gen: captures {a + 1}/{b + 1}: feature record {i + 1} differs ({l} vs {r})")
+            } else {
+                println("forced_gen: captures {a + 1}/{b + 1}: all {left.len()} feature records match")
+            }
+        }
+    }
+    if different {
+        die(String("single-background-worker Vanilla was not repeatable"))
+    }
+}
+
 pub fn main() {
     let args = Args.parse()
+    if let file = args.verify_capture_set {
+        let folder = args.verify_calcite.copy() ?? die(String("--verify-capture-set requires --verify-calcite"))
+        let references = ForcedCaptures.from_json_text(read_text(file.copy())! ?? die("no capture set at {file}"))!
+        if references.seed != SEED or references.captures.is_empty() {
+            die("invalid capture set at {file}")
+        }
+        let got = match capture_digest(folder, false) {
+            ok(value) => value,
+            err(e) => die(e),
+        }
+        for capture in references.captures {
+            if capture.blocks == got {
+                println("forced_gen: all blocks match a traced Vanilla capture ({got})")
+                return
+            }
+        }
+        die("no traced Vanilla capture matches all blocks ({got})")
+    }
     if (args.calcite == none) != (args.known_for == none) {
         die(String("--calcite and --known-for go together"))
     }
     let java = java_of(args.java.copy())
-    let worlds = [path.join(String(WORLDS), "1"), path.join(String(WORLDS), "2")]
-    for folder in worlds {
+    if args.single_worker_check {
+        let root = args.worlds.copy() ?? die(String("--single-worker-check needs a fresh --worlds directory"))
+        var captured = List<String>()
+        for i in 1..4 {
+            let folder = path.join(root.copy(), "{i}")
+            if exists(folder.copy()) {
+                die("{folder} already exists")
+            }
+            make_world(java.copy(), folder.copy(), args.dispatcher_agent.copy(), args.dispatcher_classpath.copy(), true, none)
+            captured.push(folder)
+        }
+        compare_captures(captured, args.dispatcher_agent != none)
+        return
+    }
+    let root = args.worlds.copy() ?? String(WORLDS)
+    if args.captures == 0 or (args.captures != 2 and not args.capture_only) {
+        die(String("--captures requires --capture-only for counts other than two"))
+    }
+    if args.capture_set != none and (not args.capture_only or (args.dispatcher_agent == none and not args.keep)) {
+        die(String("--capture-set requires --capture-only and dispatcher traces"))
+    }
+    if args.replay_order != none and (args.dispatcher_agent == none or args.capture_set == none or args.keep or args.single_worker_check) {
+        die(String("--replay-order needs a fresh traced --capture-set"))
+    }
+    var worlds = List<String>()
+    for i in 1usize..args.captures + 1 {
+        let folder = path.join(root.copy(), "{i}")
+        worlds.push(folder.copy())
         if args.keep and exists(path.join(folder.copy(), "world")) {
             continue
         }
@@ -154,19 +295,53 @@ pub fn main() {
                 die("{folder}: {e}")
             }
         }
-        make_world(java.copy(), folder.copy())
+        make_world(java.copy(), folder.copy(), args.dispatcher_agent.copy(), args.dispatcher_classpath.copy(), false, args.replay_order.copy())
     }
 
+    if args.capture_only {
+        if let file = args.capture_set {
+            var captures = List<ForcedCapture>()
+            for folder in worlds {
+                let features = feature_order(folder.copy())
+                for feature in features {
+                    if feature.ends_with(" unknown") {
+                        die("{folder}: feature without a center: {feature}")
+                    }
+                }
+                if let order_path = args.replay_order {
+                    let requested = read_text(order_path.copy())! ?? die("no replay order at {order_path}")
+                    for a in areas() {
+                        let expected = requested.split("\n").filter(|line| line.starts_with(a.dimension))
+                        let actual = features.filter(|line| line.starts_with(a.dimension))
+                        if expected != actual {
+                            die("{folder}: replay did not reproduce the {a.dimension} feature order")
+                        }
+                    }
+                }
+                let block_digest = match capture_digest(folder.copy(), true) {
+                    ok(value) => value,
+                    err(e) => die(e),
+                }
+                captures.push(ForcedCapture { features: features, blocks: block_digest })
+            }
+            let count = captures.len()
+            let references = ForcedCaptures { seed: SEED, captures: captures }
+            put(file.copy(), "{references.to_json_text()}\n")
+            println("forced_gen: wrote {count} traced references to {file}")
+        }
+        return
+    }
     var out = List<Expected>()
     var unstable_total = 0usize
     var known_total = 0usize
+    var strict_total = 0usize
     for a in areas() {
         let (lo, hi) = sections(a.dimension.copy())
         for (x, z) in chunks(a) {
             let first = blocks(vanilla_regions(worlds[0].copy(), a.dimension.copy()), x, z, lo, hi)
             let second = blocks(vanilla_regions(worlds[1].copy(), a.dimension.copy()), x, z, lo, hi)
             var calcite = List<List<String>>()
-            if let c = args.calcite {
+            if let c = args.verify_calcite.copy() ?? args.calcite.copy() {
                 calcite = blocks(calcite_regions(c.copy(), a.dimension.copy()), x, z, lo, hi)
             }
             var chunk_unstable = 0usize
@@ -186,9 +361,17 @@ pub fn main() {
                 out.push(e)
             }
             println("forced_gen: {a.dimension} chunk {x}, {z}: {chunk_unstable} places differ between vanilla's worlds, {chunk_known} known")
+            strict_total += chunk_known
             unstable_total += chunk_unstable
             known_total += chunk_known
         }
+    }
+    if args.verify_calcite != none {
+        if strict_total != 0 {
+            die("{strict_total} stable block positions differ")
+        }
+        println("forced_gen: all stable block positions match")
+        return
     }
     let fixture = Fixture { seed: SEED, known_for: args.known_for ?? String(), sections: out }
     put(String(FIXTURE), "{fixture.to_json_text()}\n")
