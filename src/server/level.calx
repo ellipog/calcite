@@ -156,7 +156,7 @@ import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RuleAction, RuleCall, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
@@ -7005,14 +7005,32 @@ impl Level {
         }
         let some_env = self.env.copy()
         let shared = some_env else return false
+        self.random_tick_hit(ticks, shared.value, state, flags, x, y, z, p)
+        return true
+    }
+
+    fn random_tick_hit(mut self, ticks: RandomTicks, env: Env, state: u32, flags: u32, x: i32, y: i32, z: i32, p: i64) {
         push_context_values("random_tick", [p])
-        match ticks.tick_flagged(shared.value, mut self, state, flags, x, y, z) {
+        var vanilla_block = true
+        if self.block_rules.on and flags & RANDOMLY_TICKING != 0 {
+            let block = env.facts.block(state)
+            if self.block_rules.claims(block, RULE_RANDOM_TICK) {
+                match self.call_block_rule(RuleAsk.RandomTick(RandomTickAsk { state: state, block: block, x: x, y: y, z: z })) {
+                    RuleAction.Vanilla => {},
+                    RuleAction.Keep => vanilla_block = false,
+                    RuleAction.Set(s) => {
+                        vanilla_block = false
+                        _ = self.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
+                    },
+                }
+            }
+        }
+        match ticks.tick_flagged(env, mut self, state, flags, x, y, z, vanilla_block: vanilla_block) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
         pop_context()
-        if flags & RANDOMLY_TICKING != 0 { self.ask_block(shared.value.facts, BLOCK_RANDOM_TICK, state, x, y, z, 0, false) }
-        return true
+        if vanilla_block and flags & RANDOMLY_TICKING != 0 { self.ask_block(env.facts, BLOCK_RANDOM_TICK, state, x, y, z, 0, false) }
     }
 
     /// Precipitation in the column at `x`, `z`, as `tickPrecipitation` brings it, `p`'s own,
@@ -7240,13 +7258,7 @@ impl Level {
             }
             if let t = ticks {
                 if let shared = env {
-                    push_context_values("random_tick", [p])
-                    match t.tick_flagged(shared.value, mut self, state, flags, wx, wy, wz) {
-                        ok => {},
-                        err(thrown) => self.report(thrown.message),
-                    }
-                    pop_context()
-                    if flags & RANDOMLY_TICKING != 0 { self.ask_block(shared.value.facts, BLOCK_RANDOM_TICK, state, wx, wy, wz, 0, false) }
+                    self.random_tick_hit(t, shared.value, state, flags, wx, wy, wz, p)
                 }
             }
             if self.has_drops() or self.has_events() or self.portal_spawned != none or not self.queue.is_empty() {
@@ -12821,7 +12833,7 @@ impl Level {
     fn neighbour_update_with(mut self, e: Env, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let block = e.facts.block(state)
         if self.block_rules.on and self.block_rules.claims(block, RULE_NEIGHBOR) {
-            match self.rule_neighbor(NeighborAsk { state: state, block: block, x: x, y: y, z: z, source: source, moved: moved, o: o }) {
+            match self.call_block_rule(RuleAsk.Neighbor(NeighborAsk { state: state, block: block, x: x, y: y, z: z, source: source, moved: moved, o: o })) {
                 RuleAction.Vanilla => {},
                 RuleAction.Keep => return,
                 RuleAction.Set(s) => {
@@ -12852,13 +12864,13 @@ impl Level {
         self.queue.push(QueueEntry.Callback(BlockAsk { bit: bit, x: x, y: y, z: z, state: state, other: other, moved: moved, orientation: orientation }))
     }
 
-    // What the chain for `ask`'s claimed block answers to `neighbor_changed`: vanilla where no
+    // What the chain for `ask`'s claimed block answers: vanilla where no
     // plugin can be asked, each counted: with no caller, as on a worker's view or outside a phase;
     // while the host is in another plugin's call; or through a caller still pointing where the
     // network's driver was before a mob's turn took it or gave it back. The first and last panic
     // with `strict_rules`. A dry run's view asks none and counts nothing: the live level would ask,
     // so the run stops, `dry_ruled`, and what it was for goes ahead live (CAL-1685).
-    fn rule_neighbor(mut self, ask: NeighborAsk) -> RuleAction {
+    fn call_block_rule(mut self, ask: RuleAsk) -> RuleAction {
         if self.mining_view {
             self.dry_ruled = true
             return RuleAction.Vanilla
@@ -12867,10 +12879,11 @@ impl Level {
         let here = unsafe { u64(addr_of(mut self).addr()) }
         let time = self.game_time
         var made: RuleCall? = none
-        if let calls = mut self.rule_calls { made = some(calls.neighbor_changed(ask, here, time)) }
+        if let calls = mut self.rule_calls { made = some(calls.call_rule(ask, here, time)) }
         let call = made else {
             if self.strict_rules {
-                panic("a claimed block's neighbor_changed was reached at {ask.x}, {ask.y}, {ask.z} with no plugin caller")
+                let (_, x, y, z) = ask.target()
+                panic("a claimed block's rule was reached at {x}, {y}, {z} with no plugin caller")
             }
             self.rule_skips.no_caller += 1
             return RuleAction.Vanilla
@@ -12880,7 +12893,8 @@ impl Level {
             RuleCall.MidCall => self.rule_skips.mid_call += 1,
             RuleCall.Lent => {
                 if self.strict_rules {
-                    panic("a claimed block's neighbor_changed at {ask.x}, {ask.y}, {ask.z} was called through a caller pointing where the network's driver was before a mob's turn took it or gave it back")
+                    let (_, x, y, z) = ask.target()
+                    panic("a claimed block's rule at {x}, {y}, {z} was called through a caller pointing where the network's driver was before a mob's turn took it or gave it back")
                 }
                 self.rule_skips.lent += 1
             },
