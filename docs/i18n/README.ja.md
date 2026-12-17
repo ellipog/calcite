@@ -8,7 +8,7 @@
   <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
 </p>
 
-[Calx](https://calxlang.com) でゼロから書かれた Minecraft Java Edition 26.4 サーバーです。
+[Calx](https://calxlang.com) でゼロから書かれた Minecraft Java Edition 26.4.1 サーバーです。
 
 ## 開発状況
 

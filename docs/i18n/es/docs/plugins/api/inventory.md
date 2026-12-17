@@ -68,7 +68,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## inventory_open_virtual
 
-Abre una pantalla de contenedor sin bloque asociado. Los clics llegan al plugin como eventos `inventory_click`.
+Pone en cola una pantalla de cofre, yunque o tolva sin bloque asociado. Los clics emiten `inventory_click` sin mover objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | El tipo de menú. |
 | `title` | `bytes` | El título como componente de texto NBT. |
 
-Resultado: [`handle:inventory`](README.md#handles). El inventario del contenedor.
+Resultado: [`handle:inventory`](README.md#handles). El inventario del contenedor, modificable durante la llamada actual.
 
 ## item_make
 
