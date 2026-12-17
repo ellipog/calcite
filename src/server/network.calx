@@ -95615,7 +95615,7 @@ impl Network {
         if self.plugins_listen(EVENT_PLAYER_CHAT) {
             self.broadcast_plugin_chat(mut con, message)
         } else {
-            self.broadcast_chat(mut con, message)
+            self.broadcast_chat(mut con, message, false, Set<u64>())
         }
         // Sending it may have ended the sender's connection, with too many messages unseen.
         if con.closing {
@@ -95635,17 +95635,23 @@ impl Network {
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHAT, fields, true)
         self.take_lent(mut con, lent)
         if outcome.cancelled or con.closing or con.gone { return }
+        var excluded = Set<u64>()
+        if let Tag.List(players) = outcome.field("excluded_recipients") {
+            for player in players {
+                if let Tag.Long(raw) = player { excluded.insert(u64.wrap(raw)) }
+            }
+        }
         if outcome.changed("filter_mask") {
             if let tag = outcome.field("filter_mask") {
                 if let mask = plugin_chat_mask(tag, message.body.content.utf16_len()) {
                     var filtered = message.copy()
                     filtered.filter_mask = mask
-                    self.broadcast_chat(mut con, filtered, true)
+                    self.broadcast_chat(mut con, filtered, true, excluded)
                     return
                 }
             }
         }
-        self.broadcast_chat(mut con, message)
+        self.broadcast_chat(mut con, message, false, excluded)
     }
 
     // `handleEditBook` (CAL-446): for a hotbar slot or the offhand, 40, its title, where it's
@@ -116507,7 +116513,7 @@ impl Network {
     // it: logged, as not secure unless it's signed and hasn't expired, then sent as
     // `minecraft:chat`, from the player's name, to each player who shows all chat, the sender
     // too.
-    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool = false) {
+    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool, excluded: Set<u64>) {
         var found: GameProfile? = none
         if let p = con.profile {
             found = some(p.copy())
@@ -116527,6 +116533,7 @@ impl Network {
         // `shouldFilterMessageTo`; and the sender told, where the filter hid it all from any
         // (CAL-506).
         let filtering = force_mask or con.information.text_filtering_enabled
+        let skip_sender = not excluded.is_empty() and excluded.contains(plugin_player(con))
         var fully = false
         if message.signature == none and message.body.last_seen.is_empty() {
             let pid = ClientboundPlayerChat.id(State.Play)
@@ -116551,7 +116558,7 @@ impl Network {
                 if let other = mut self.connections[i] {
                     let filtered = filtering or other.information.text_filtering_enabled
                     fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
-                    if other.information.chat_visibility == ChatVisibility.Full {
+                    if other.information.chat_visibility == ChatVisibility.Full and (excluded.is_empty() or not excluded.contains(plugin_player(other))) {
                         if not (filtered and message.filter_mask == FilterMask.FullyFiltered) {
                             chat_index = other.player.next_chat_index
                             other.player.next_chat_index += 1
@@ -116629,7 +116636,7 @@ impl Network {
                     }
                 }
             }
-            if con.information.chat_visibility == ChatVisibility.Full {
+            if not skip_sender and con.information.chat_visibility == ChatVisibility.Full {
                 let index = con.player.next_chat_index
                 con.player.next_chat_index += 1
                 var cached_idx: usize? = none
@@ -116652,11 +116659,13 @@ impl Network {
                 }
                 var other = self.connections[i].take() else continue
                 let filtered = filtering or other.information.text_filtering_enabled
-                self.player_chat_filtered(mut other, message, none, chat, filtered)
+                if excluded.is_empty() or not excluded.contains(plugin_player(other)) {
+                    self.player_chat_filtered(mut other, message, none, chat, filtered)
+                }
                 self.connections[i] = some(other)
                 fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
             }
-            self.player_chat(mut con, message, chat)
+            if not skip_sender { self.player_chat(mut con, message, chat) }
         }
         if fully {
             self.system_message(mut con, Component.translatable("chat.filtered_full", []))
@@ -142366,6 +142375,63 @@ fn plugin_team_format_filters_hover() {
 }
 
 @test
+fn plugin_chat_exclusions_preserve_signed_bytes() {
+    var baseline = List<List<u8>>()
+    for exclude in [false, true] {
+        let net = Net.new()!
+        let (network, slot) = ticking_server(net)
+        var server = network
+        var sender = server.connections[slot].take()!
+        let id = Uuid.new(1, 2)
+        sender.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+        sender.carried.adopting = true
+        var excluded = Set<u64>()
+        let old = MessageSignature { bytes: String("a").repeat(256).to_bytes() }
+        let signature = MessageSignature { bytes: String("b").repeat(256).to_bytes() }
+        var viewers = List<usize>()
+        for name in ["Alex", "Sam"] {
+            let (other, at) = ticking_server(net)
+            var spare = other
+            var viewer = spare.connections[at].take()!
+            viewer.accepted = u64(viewers.len()) + 100
+            viewer.profile = some(GameProfile { id: Uuid.new(3, i64.wrap(viewer.accepted)), name: String(name), properties: [] })
+            viewer.carried.adopting = true
+            viewer.information.text_filtering_enabled = true
+            viewer.player.signatures.push([], some(old.copy()))
+            viewer.player.next_chat_index = 5
+            if name == "Alex" and exclude { excluded.insert(plugin_player(viewer)) }
+            viewers.push(server.connections.len())
+            server.connections.push(some(viewer))
+        }
+        var message = ChatMessage.unsigned(id, "original", 1234)
+        message.body.salt = 918
+        message.body.last_seen = [old.copy()]
+        message.index = 7
+        message.signature = some(signature.copy())
+        message.filter_mask = FilterMask.PartiallyFiltered([15])
+        let pending = server.connections[viewers[0]]!.player.last_seen.tracked_count()
+        server.broadcast_chat(mut sender, message, false, excluded)
+        let kept = server.connections[viewers[1]].take()!
+        let skipped = server.connections[viewers[0]].take()!
+        assert(kept.player.next_chat_index == 6 and kept.player.last_seen.tracked_count() == pending + 1)
+        assert(kept.player.signatures.find(signature) == 0)
+        let packets: List<List<u8>> = [sender.carried.captured[0].copy(), kept.carried.captured[0].copy()]
+        if not exclude {
+            baseline = packets
+            continue
+        }
+        assert(packets == baseline, "exclusion changed the sender or kept recipient's signed bytes")
+        assert(skipped.carried.captured.is_empty() and skipped.player.next_chat_index == 5)
+        assert(skipped.player.last_seen.tracked_count() == pending and skipped.player.signatures.find(signature) == -1)
+        var reader = Reader.new(packets[1].copy())
+        assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
+        let chat = ClientboundPlayerChat.read(mut reader)!
+        assert(chat.signature == some(signature.copy()) and chat.unsigned_content == none)
+        assert(chat.body.last_seen == [PackedSignature { id: 0, full: none }] and chat.filter_mask == FilterMask.PartiallyFiltered([15]))
+    }
+}
+
+@test
 fn plugin_rank_and_signed_chat() {
     let net = Net.new()!
     let (network, slot) = ticking_server(net)
@@ -142432,7 +142498,7 @@ fn plugin_rank_and_signed_chat() {
     message.index = 7
     message.signature = some(MessageSignature { bytes: String("a").repeat(256).to_bytes() })
     sender.carried.captured.clear()
-    server.broadcast_chat(mut sender, message)
+    server.broadcast_chat(mut sender, message, false, Set<u64>())
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
     let chat = ClientboundPlayerChat.read(mut reader)!
