@@ -410,4 +410,11 @@ Reclama `spawning` sobre una categoría con espacio de nombres, como `minecraft:
 Al reemplazar una patrulla, el primer saqueador aceptado la lidera y el servidor aplica a los saqueadores la configuración original de la patrulla. Por cada vendedor ambulante aceptado en un reemplazo de vendedor, el servidor fija su hogar, busca lugares para sus dos llamas atadas y restablece la probabilidad de aparición del vendedor.
 
 `"physics"` llama a `move` antes de la colisión durante el desplazamiento propio de una criatura controlada por el servidor cuyo tipo se haya reclamado. Reclama un tipo concreto de criatura de vanilla. Las capas se ejecutan por prioridad y orden de carga, seguidas por el reemplazo elegido. La llamada de solo lectura recibe el estado actual de la criatura y su desplazamiento previsto. Devuelve un vector finito de hasta 10 bloques por eje o delega sin cambiar el movimiento original. Las respuestas no válidas usan vanilla. Las colisiones, el daño por caída, los efectos de los bloques y el movimiento de jugadores, vehículos y proyectiles no cambian.
+
+## Comercio {#trades}
+
+El proveedor 10, operación 0 (`offers`), solo se ejecuta al generar ofertas. Reclama `minecraft:villager` o `minecraft:wandering_trader`. Las capas se ejecutan por prioridad descendente y orden de carga, antes del reemplazo elegido. Delega una sola vez con la entrada original: `provider_call_next` llama a la siguiente capa o devuelve las ofertas de vanilla; `provider_call_vanilla` devuelve ese mismo lote sin volver a generarlo.
+
+Tras el ID `u32` en little-endian viene un compuesto NBT sin nombre con `trader` y `profession` como cadenas y `level` como entero. El comerciante ambulante usa `minecraft:none` y nivel 1. Devuelve una lista NBT sin nombre de ofertas guardadas (`buy`, `sell`, `buyB` opcional y los campos de precio, existencias y XP). Una lista vacía suprime el lote; un fallo o una lista inválida conserva vanilla. La reposición, los precios, el pago y la XP siguen a cargo del servidor.
+
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).
