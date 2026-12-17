@@ -45,14 +45,30 @@ import world.light.{LightStates}
 import world.states.{StateCodec}
 
 const GLOW: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK}
-import calcite.attrs.{plugin}
-import calcite.kit.{Part}
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part}
 import std.nbt.{encode_any, parse_snbt}
 
 @plugin(id: "glow")
 pub struct Glow {
     content: Content
+    redstone: Redstone
+}
+
+@on("redstone_change")
+pub fn redstone(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(p) = e.fields["pos"] else fail AbiError { code: -1 }
+    if p[1] != 210 or (p[2] != 10 and p[2] != 13) or p[0] < 5 or p[0] > 7 { return }
+    let Tag.Long(world) = e.fields["world"] else fail AbiError { code: -1 }
+    let old = e.get<i32>("old_power") else fail AbiError { code: -1 }
+    let proposed = e.get<i32>("new_power") else fail AbiError { code: -1 }
+    let state = try ctx.block_get(World { raw: u64.wrap(world) }, BlockPos { x: p[0], y: p[1], z: p[2] })
+    if p[0] == 5 and proposed == 15 {
+        var edited = e.copy()
+        try edited.set(ctx, "new_power", 6i32)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "dust {p[0]} {old} {proposed} {state}")
 }
 
 pub struct Content {}
@@ -160,7 +176,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<S
     } else {
         settings.trusted = ["glow", "bright"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\", \"events\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
     let data = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(data.registries.copy()))
     let startup = host.take_notices()
@@ -203,6 +219,36 @@ fn line(all: List<String>, head: str) -> String {
 // The vanilla state of `name` with `values`.
 fn vanilla(codec: StateCodec, name: str, values: str) -> u32 {
     return codec.decode(parse("\{id: \"{name}\", properties: \{{values}\}\}")!)!
+}
+
+fn redstone_change(rig: mut Rig, codec: StateCodec, runtime: String) {
+    for experimental in [false, true] {
+        let label = "{runtime}, experimental={experimental}"
+        let z = if experimental { 13 } else { 10 }
+        rig.server.set_experimental_redstone_for_test(0, experimental)
+        rig.console("fill 5 209 {z} 7 209 {z} minecraft:stone")
+        rig.console("fill 5 210 {z} 7 210 {z} minecraft:redstone_wire")
+        var before = List<u32>()
+        for x in 5..8 { before.push(rig.server.block_state_for_test(0, x, 210, z)) }
+        if let d = mut rig.server.driver.value { _ = d.host.take_notices() }
+        rig.console("setblock 4 210 {z} minecraft:redstone_block")
+        let notices = if let d = mut rig.server.driver.value {
+            let glow = d.host.find("glow")!
+            assert(d.host.plugins[glow].guard.client == 0, "{label}: dust used the client budget")
+            texts(d.host.take_notices())
+        } else { panic("no plugin driver") }
+        assert(notices.contains("dust 5 0 15 {before[0]}"), "{label}: upstream notices {notices}")
+        assert(notices.contains("dust 6 0 5 {before[1]}"), "{label}: downstream notices {notices}")
+        for x in 5..8 {
+            let state = codec.java_text(rig.server.block_state_for_test(0, x, 210, z))
+            assert(state.contains("power={11 - x}"), "{label}: wire {x}: {state}")
+        }
+        rig.console("setblock 4 210 {z} minecraft:air")
+        for x in 5..8 {
+            let state = codec.java_text(rig.server.block_state_for_test(0, x, 210, z))
+            assert(state.contains("power=0"), "{label}: wire {x} did not turn off: {state}")
+        }
+    }
 }
 
 // The custom block `name`'s state with `values`, `a=b,c=d` in property name order.
@@ -615,6 +661,7 @@ fn exercise(dir: String, runtime: String) {
     }
     assert(told, "{runtime}: the client wasn't told the chunk couldn't be encoded")
     assert(rig.clients[third].closed, "{runtime}: the connection wasn't closed")
+    redstone_change(mut rig, codec, runtime)
     stopped(mut rig)
 }
 
@@ -774,7 +821,7 @@ fn block_suggestions(rig: mut Rig, at: usize, command: String) -> List<String> {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\"", wasm), "glow: building the fixture needs calx")
+    assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\", \"events\"", wasm), "glow: building the fixture needs calx")
     assert(build_plugin(dir, "bright", String(BRIGHT), "\"registries\", \"modded_clients\", \"raw_packets\"", wasm), "bright: building the fixture needs calx")
 }
 

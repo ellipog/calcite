@@ -65,7 +65,7 @@ import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -1680,6 +1680,7 @@ unsafe fn level_at(addr: u64) -> Box<Level> {
 struct LentLevels {
     at: u64
     count: usize
+    first: usize = 0
 }
 
 impl LentLevels {
@@ -1690,9 +1691,9 @@ impl LentLevels {
 
     // World `dim`'s level, none for no such world.
     fn level(self, dim: usize) -> LentLevel? {
-        if dim >= self.count { return none }
+        if dim < self.first or dim - self.first >= self.count { return none }
         let cell: [u64; 1] = [self.at]
-        return some(LentLevel { at: unsafe { u64(cell.as_ptr().cast<*const Level>().read().add(dim).addr()) } })
+        return some(LentLevel { at: unsafe { u64(cell.as_ptr().cast<*const Level>().read().add(dim - self.first).addr()) } })
     }
 }
 
@@ -2012,6 +2013,49 @@ impl BlockRuleCalls for RuleCaller {
         unsafe { _ = slot.into_ptr() }
         return made
     }
+
+    fn edit_wire_power(self, here: u64, x: i32, y: i32, z: i32, old: i32, proposed: i32) -> i32 {
+        if unsafe { count_at(self.loans) } != self.loan { return proposed }
+        let pos = BlockPos { x: x, y: y, z: z }
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let power = dispatch_redstone_change(mut turn.value.driver, self, here, pos, old, proposed)
+            unsafe { _ = turn.into_ptr() }
+            return power
+        }
+        var slot = unsafe { driver_at(self.at) }
+        var power = proposed
+        if let dr = mut slot.value { power = dispatch_redstone_change(mut dr, self, here, pos, old, proposed) }
+        unsafe { _ = slot.into_ptr() }
+        return power
+    }
+}
+
+fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, old: i32, proposed: i32) -> i32 {
+    if dr.host.bindings.service_ctx != 0 { return proposed }
+    let world = c.frame.worlds.value[c.d].0
+    if world == 0 { return proposed }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+    fields.insert(String("old_power"), Tag.Int(old))
+    fields.insert(String("new_power"), Tag.Int(proposed))
+    let ok(input) = frame_event(fields) else return proposed
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
+    dr.host.bindings.region_world = world
+    dr.host.bindings.worlds = some(c.frame.worlds.copy())
+    dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
+    dr.host.bindings.owners = c.frame.owners.copy()
+    dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    let client = dr.host.client
+    dr.host.client = 0
+    let outcome = dr.host.dispatch_fields(EVENT_REDSTONE_CHANGE, SCOPE_REGION, input)
+    dr.host.client = client
+    unbind_mob_ai(mut dr.host)
+    let edited = outcome.fields else return proposed
+    let Tag.Int(power) = edited["new_power"] else return proposed
+    return power.max(0).min(15)
 }
 
 // The network's plugin driver, the value of its box at `addr`, borrowed where it is, which the
@@ -25972,6 +26016,7 @@ impl Network {
     // them, so a tick before any level has its facts frames them too. `combat_framed` is whether
     // `frame_combat` just framed the levels' entities, which the frames then share.
     fn frame_block_rules(mut self, combat_framed: bool) {
+        let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
         if let driver = self.driver.value {
             if driver.host.has_block_rules() { listed = driver.host.block_rule_chains() }
@@ -26000,15 +26045,17 @@ impl Network {
                 }
             }
         }
-        if ops.is_empty() {
+        if ops.is_empty() and not wire_power {
             for d in 0..self.levels.len() {
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
+                if self.levels[d].wire_power_events { self.levels[d].set_wire_power_events(false) }
             }
             if not self.rule_hooked.is_empty() { self.rehook(List<u32>()) }
             return
         }
-        let rules = BlockRules.of(ops)
+        let rules = if ops.is_empty() { BlockRules {} } else { BlockRules.of(ops) }
         for d in 0..self.levels.len() {
+            self.levels[d].set_wire_power_events(wire_power)
             if self.levels[d].rule_claims.same(rules) { continue }
             self.levels[d].set_rule_claims(rules.copy())
         }
@@ -26086,7 +26133,7 @@ impl Network {
         let loan = self.rule_loans.value
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].wire_power_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
@@ -27892,9 +27939,9 @@ impl Network {
         // A swap can change the `combat` claims too, so the frames are made again, with the
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
+        self.hooks = self.driver.value!.host.hooks
         // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
         self.reframe_rules()
-        self.hooks = self.driver.value!.host.hooks
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
         for c in mut self.connections {
