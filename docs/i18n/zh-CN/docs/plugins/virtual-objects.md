@@ -65,6 +65,12 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0～15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
 - `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
 
+`mode: sidebar` 也可用最多 15 个 `entries` 代替 `lines`。每个复合标签包含文本 `label`、NBT 整数 `score`（可以为负数）和可选的 `number_format`：`{mode:"blank"}` 隐藏数字，`{mode:"styled",style:{bold:1b}}` 为数字设置样式，`{mode:"fixed",text:"积分"}` 则用文本替代数字。省略格式时直接显示整数。更新时设置 `entries` 会替换 `lines`，反之亦然。
+
+`mode: team` 也接受 `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`），以及 NBT 字节布尔值 `friendly_fire` 和 `see_friendly_invisibles`（`0b` 或 `1b`）。两项规则默认为 `always`，两个标志默认为 `0b`。这些设置只发送给观看者，不改变服务器上的碰撞或战斗规则。
+
+`mode: hidden_players` 的 `players` 是一个列表，最多包含 64 个不重复的玩家 UUID 字符串。只要还有一个显示中的对象隐藏某个 UUID，该玩家就不会出现在此观看者的列表中，即使重新加入也一样。这不会移除玩家资料，也不会影响实体或皮肤。隐藏或销毁最后一个相关对象，或重载其插件后，条目会恢复。热重启会保留已加载插件的隐藏设置，并恢复仅由未加载插件隐藏的条目。
+
 ## 假方块 {#fake-blocks}
 
 一个假方块对象是同一世界中的一组方块状态：

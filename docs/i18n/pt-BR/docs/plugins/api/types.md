@@ -192,8 +192,8 @@ Os tipos de objetos que só existem em pacotes.
 | `fake_entity` | 1 | Uma entidade que só existe em pacotes, incluindo entidades de exibição. |
 | `hologram` | 2 | Linhas de texto que flutuam em uma posição. |
 | `boss_bar` | 3 | Uma barra de chefe. |
-| `scoreboard` | 4 | Um objetivo na barra lateral, na lista ou abaixo do nome, ou uma equipe, sem alterar o placar do mundo. |
-| `tab_list` | 5 | Uma entrada sintética ou o cabeçalho e o rodapé da lista de jogadores. |
+| `scoreboard` | 4 | Um objetivo na barra lateral com pontuações configuráveis, na lista ou abaixo do nome, ou uma equipe com regras para quem a vê, sem alterar o placar do mundo. |
+| `tab_list` | 5 | Uma entrada sintética, o cabeçalho e o rodapé, ou uma lista de jogadores ocultos para quem a vê. |
 | `dialog` | 6 | Uma tela de diálogo. |
 | `camera` | 7 | Uma posição de câmera da qual o jogador vê a cena. |
 | `world_border` | 8 | Uma borda do mundo exibida apenas para esse jogador. |
