@@ -136,6 +136,8 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 ## 导出 {#exporting}
 
+无论使用 `@export_fn` 还是 `@export_service`，声明 `RegionCtx`、`GlobalCtx` 或 `NetCtx` 的处理函数都只能从相同的作用域调用。服务作者应告知调用者应使用哪个作用域。SDK 不会在执行处理函数前拒绝作用域不匹配的调用，但主机仍会根据调用方的实际作用域检查每项操作。
+
 `@export_service(name:, version:)` 也可用于输入和输出都是字节的函数 `fn(ctx, caller: String, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。它在插件加载时导出服务，并在每次调用时运行该函数，在调用方的作用域中运行，调用方插件的 ID 作为 `caller` 传入，参数作为 `input` 传入；函数的返回值即调用方得到的结果。`version` 默认为 `1.0.0`。不需要知道调用方的服务可以省略 `caller`：`fn(ctx, input: List<u8>) -> List<u8>`。
 
 任何已加载的插件都可以查找并调用服务。`caller` 由主机设置，因此插件无法冒充另一个插件调用。代表调用方行事、或信任收到内容的服务，要先检查 `caller`，并拒绝它不认识的插件。

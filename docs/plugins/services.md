@@ -136,6 +136,8 @@ A typed call fails with the statuses `service_call` does, [below](#calls), and w
 
 ## Exporting
 
+For both `@export_fn` and `@export_service`, call a handler that declares `RegionCtx`, `GlobalCtx`, or `NetCtx` only from that same scope. The service author must tell callers which scope to use. The SDK does not reject the mismatch before calling the handler, but the host still checks each operation against the caller's actual scope.
+
 `@export_service(name:, version:)` also goes on a function with bytes in and out, `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the calling plugin's ID as `caller` and the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`. A service that doesn't need its caller can leave `caller` out: `fn(ctx, input: List<u8>) -> List<u8>`.
 
 Any loaded plugin can look a service up and call it. The host sets `caller`, so a plugin can't call as another, and a service that acts for its caller, or trusts what it's told, checks `caller` first and refuses plugins it doesn't know.
