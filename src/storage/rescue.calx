@@ -116,9 +116,11 @@ import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
-import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
+import std.env.{os}
+import std.fs.{File, FsError, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
+import std.thread.{sleep}
 import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
@@ -1945,6 +1947,14 @@ pub interface RecoveryStores {
     /// the rescue folder, and before each journal any recovery lets go of: the points a crash can
     /// come between.
     fn before_change(mut self)
+    /// Whether to retry a blocked rename of restartable recovery files.
+    fn retry_recovery_renames(self) -> bool {
+        return os() == "windows"
+    }
+    /// Moves a recovery file or directory into place and syncs the rename.
+    fn rename_recovery(mut self, from: String, to: String) ! FsError {
+        try rename_synced(from, to)
+    }
     /// Logs `line` at once, not with the lines recovery returns: the line before its first call
     /// to a provider's store, which may take up to the store's bound to answer (CAL-1886).
     fn tell(mut self, line: Entry)
@@ -2076,7 +2086,8 @@ fn migrate_rescue(universe: String, legacy: String, rescue: String, level: Strin
     if let name = state { journals.push(name) }
     if journals.is_empty() { return }
     let leaf = path.file_name(rescue.copy())!
-    if let why = make_dirs_synced(universe, "rescue-paths/{leaf}", PART) { fail why }
+    var anvil = AnvilRecovery {}
+    if let why = make_dirs_synced(universe, "rescue-paths/{leaf}", PART, mut anvil, false) { fail why }
     for name in journals {
         let from = join(legacy.copy(), name.copy())
         let to = join(rescue.copy(), name.copy())
@@ -2797,25 +2808,25 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         }
         if failed == none {
             stores.before_change()
-            failed = write_synced(join(part.copy(), String(ATTEMPT)), attempt.bytes(), PART)
+            failed = write_synced(join(part.copy(), String(ATTEMPT)), attempt.bytes(), PART, mut stores, true)
         }
         if failed == none {
             stores.before_change()
-            if let err(e) = rename_synced(part, recovering.copy()) {
+            if let err(e) = rename_recovering(part, recovering.copy(), mut stores, true) {
                 failed = some("{recovering} can't be made: {e}")
             }
         }
     }
     if failed == none {
         stores.before_change()
-        failed = make_dirs_synced(recovering.copy(), String("replaced"), PART)
+        failed = make_dirs_synced(recovering.copy(), String("replaced"), PART, mut stores, true)
     }
     // On a resumed attempt too, over the one there: the rename that put it there may have failed
     // after the move, before its folder was synced, so it's synced again before anything changes,
     // and `replaced/` with it.
     if failed == none {
         stores.before_change()
-        failed = write_synced(join(recovering.copy(), String(CHANGING)), List<u8>(), PART)
+        failed = write_synced(join(recovering.copy(), String(CHANGING)), List<u8>(), PART, mut stores, true)
     }
     // Then the marker says so too, written over the one there the same way, so a start that finds
     // the flag gone still knows the world may be changed (CAL-1939). A resumed attempt writes it
@@ -2824,7 +2835,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         var marked = attempt.copy()
         marked.changing = true
         stores.before_change()
-        failed = write_synced(join(recovering.copy(), String(ATTEMPT)), marked.bytes(), PART)
+        failed = write_synced(join(recovering.copy(), String(ATTEMPT)), marked.bytes(), PART, mut stores, true)
     }
     // The files, each that differs from its record written, what it held copied first.
     if failed == none {
@@ -2835,7 +2846,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             let file = file_in(world, p.key)
             if let o = p.old {
                 stores.before_change()
-                if let e = keep_once(replaced, p.key, o) {
+                if let e = keep_once(replaced, p.key, o, mut stores) {
                     failed = some(e)
                     break
                 }
@@ -2876,7 +2887,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
             if let o = p.old {
                 stores.before_change()
-                if let e = keep_once(replaced, "{p.key[..p.key.len() - 6]}.nbt", o) {
+                if let e = keep_once(replaced, "{p.key[..p.key.len() - 6]}.nbt", o, mut stores) {
                     failed = some(e)
                     break
                 }
@@ -2937,7 +2948,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
                 continue
             }
             stores.before_change()
-            if let err(e) = rename_synced(file.copy(), to) {
+            if let err(e) = rename_recovering(file.copy(), to, mut stores, true) {
                 failed = some("{file} can't be moved to {recovering}: {e}")
                 break
             }
@@ -2945,7 +2956,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     }
     if failed == none {
         stores.before_change()
-        if let err(e) = rename_synced(recovering.copy(), kept.copy()) {
+        if let err(e) = rename_recovering(recovering.copy(), kept.copy(), mut stores, true) {
             failed = some("{recovering} can't be moved to {kept}: {e}")
         }
     }
@@ -3216,23 +3227,48 @@ fn close_all(folders: mut List<FolderStore>) {
 // what's there now may be what that one wrote. Written beside it, then moved into place, so a
 // crash never leaves half a copy: why not, if it can't be. Beside it as `<name>#part`, as a key
 // such as `data/x.dat.part/y.dat` beside `data/x.dat` may name `<name>.part` itself.
-fn keep_once(replaced: String, key: String, bytes: List<u8>) -> String? {
+fn keep_once<S: RecoveryStores>(replaced: String, key: String, bytes: List<u8>, stores: mut S) -> String? {
     let to = join(replaced.copy(), key.copy())
     if exists(to.copy()) {
         return none
     }
     if let slash = key.find_last("/") {
-        if let e = make_dirs_synced(replaced.copy(), key[..slash].copy(), KEPT_PART) {
+        if let e = make_dirs_synced(replaced.copy(), key[..slash].copy(), KEPT_PART, mut stores, true) {
             return some(e)
         }
     }
-    return write_synced(to, bytes, KEPT_PART)
+    return write_synced(to, bytes, KEPT_PART, mut stores, true)
+}
+
+fn rename_recovering<S: RecoveryStores>(from: String, to: String, stores: mut S, restartable: bool) ! FsError {
+    if not restartable {
+        try rename_synced(from, to)
+        return
+    }
+    var left = if stores.retry_recovery_renames() { 4 } else { 0 }
+    loop {
+        match stores.rename_recovery(from.copy(), to.copy()) {
+            ok => return,
+            err(e) => {
+                // Win32 sharing and lock violations, or access denied when a directory is held.
+                let blocked = match e {
+                    FsError.Denied | FsError.Os(32) | FsError.Os(33) => true,
+                    _ => false,
+                }
+                if left == 0 or not blocked {
+                    fail e
+                }
+                left -= 1
+                unsafe { sleep(250000000) }
+            },
+        }
+    }
 }
 
 // `bytes` written to `file`: beside it as `<file><temp>`, synced, then moved into place with its
 // folder synced, so a crash leaves the old file or the new one, and the new one's on the disk once
 // this returns. Why not, if it can't be.
-fn write_synced(file: String, bytes: List<u8>, temp: str) -> String? {
+fn write_synced<S: RecoveryStores>(file: String, bytes: List<u8>, temp: str, stores: mut S, restartable: bool) -> String? {
     let part = "{file}{temp}"
     // One a cut-off attempt left may be longer than these bytes, which `write_parts` writes over
     // without cutting it short.
@@ -3244,7 +3280,7 @@ fn write_synced(file: String, bytes: List<u8>, temp: str) -> String? {
     if let err(e) = write_parts(part.copy(), [(0u64, bytes.copy())], true) {
         return some("{part} can't be written: {e}")
     }
-    if let err(e) = rename_synced(part, file.copy()) {
+    if let err(e) = rename_recovering(part, file.copy(), mut stores, restartable) {
         return some("{file} can't be written: {e}")
     }
     return none
@@ -3254,7 +3290,7 @@ fn write_synced(file: String, bytes: List<u8>, temp: str) -> String? {
 // place as `<name><temp>`, then moved into it, which syncs the folder it's in, so it's on the disk
 // before anything's written in it. Calx syncs no folder by itself yet (CLX-678). Why not, if it
 // can't be.
-fn make_dirs_synced(base: String, rel: String, temp: str) -> String? {
+fn make_dirs_synced<S: RecoveryStores>(base: String, rel: String, temp: str, stores: mut S, restartable: bool) -> String? {
     var at = base.copy()
     for name in rel.split("/") {
         if name.is_empty() {
@@ -3282,7 +3318,7 @@ fn make_dirs_synced(base: String, rel: String, temp: str) -> String? {
             if let err(e) = make_dir(part.copy()) {
                 return some("{part} can't be made: {e}")
             }
-            if let err(e) = rename_synced(part, dir.copy()) {
+            if let err(e) = rename_recovering(part, dir.copy(), mut stores, restartable) {
                 return some("{dir} can't be made: {e}")
             }
         }
@@ -3425,7 +3461,7 @@ fn retire<S: RecoveryStores>(rescue: String, level: String, to: String?, files: 
         record.journals.push((name, size, sum))
     }
     stores.before_change()
-    if let why = write_synced(join(rescue.copy(), String(RETIRING)), record.bytes(), PART) {
+    if let why = write_synced(join(rescue.copy(), String(RETIRING)), record.bytes(), PART, mut stores, false) {
         return some(why)
     }
     if let t = to {
