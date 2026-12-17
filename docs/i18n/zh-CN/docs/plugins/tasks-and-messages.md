@@ -73,7 +73,7 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `message_send(target, key, channel, payload, flags)` | 在某个通道上向插件自己的某个实例发送负载。`target` 是一个 `MESSAGE_TARGET_*`，`key` 是其句柄，全局实例为 0。`flags` 即 `Delivery` 的标志：1 表示为离线玩家保留，2 表示加载区块。`send(ctx, to, channel, payload, how)` 和 `@message` 结构体的 `send` 对其进行了封装。区域或全局实例。 | 目标未知、`flags` 大于 3 或负载超过 1 MiB 时返回 `bad_argument`。`bad_handle` 和 `stale_handle` 与 `task_schedule` 相同。 |
+| `message_send(target, key, channel, payload, flags)` | 在某个通道上向插件自己的某个实例发送负载。`target` 是一个 `MESSAGE_TARGET_*`，`key` 是其句柄，全局实例为 0。`flags` 即 `Delivery` 的标志：1 表示为离线玩家保留，2 表示加载区块。`send(ctx, to, channel, payload, how)` 和 `@message` 结构体的 `send` 对其进行了封装。区域、全局实例或网络调用。从网络调用中发送时，只有在调用成功返回后才会发出。 | 目标未知、`flags` 大于 3 或负载超过 1 MiB 时返回 `bad_argument`。`bad_handle` 和 `stale_handle` 与 `task_schedule` 相同。 |
 | `message_send_plugin(plugin, channel, payload)` | 按插件 ID，在某个通道上向另一个插件的全局实例发送负载。需要 `messaging`，该能力在申请后即授予。`send_plugin(ctx, plugin, channel, payload)` 对其进行了封装。区域或全局实例。 | 没有 `messaging` 时返回 `missing_capability`。插件未加载时返回 `not_found`。负载超过 1 MiB 时返回 `bad_argument`。 |
 
 接收方插件在其全局实例中、在该通道上收到负载，与收到自己的消息相同。接收方中带有显式 `channel:` 和 `global` 处理函数的 `@message` 结构体会读取它，因此发送方传入该通道，以及一个字段相同的结构体的 NBT：`send_plugin(ctx, String("other"), 7, to_bytes(m.to_nbt()))`。
