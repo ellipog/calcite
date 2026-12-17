@@ -14,6 +14,8 @@ export const TAGS_MAX = 5;
 export const TAG = /^[a-z0-9-]{1,24}$/;
 /** Cap on a description's length, in characters. */
 export const DESCRIPTION_MAX = 20000;
+export const TRANSLATED_NAME_MAX = 256;
+export type Translations = Partial<Record<Locale, Partial<Record<'name' | 'summary' | 'description', string>>>>;
 export const COMMANDS_MAX = 16;
 /** Cap on a command's length, in characters. */
 export const COMMAND_MAX = 128;
@@ -78,6 +80,7 @@ export interface ApiListing {
 	video: Image | null;
 	/** The release's Markdown description: only /api/v1/listings/<id> sends it. */
 	description: string | null;
+	translations?: Translations;
 	/** How its commands are used, each starting with `/`. */
 	commands: string[];
 	/** An https page with a video of the plugin. */
@@ -155,6 +158,22 @@ const count = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 const integer = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) ? v : 0);
 const isCommand = (c: unknown): c is string => typeof c === 'string' && c.startsWith('/') && [...c].length <= COMMAND_MAX;
 
+export function translationsOf(value: unknown): Translations {
+	const translations: Translations = {};
+	if (!isObject(value)) return translations;
+	for (const locale of LOCALES) {
+		const fields = value[locale];
+		if (!isObject(fields)) continue;
+		const name = text(fields.name)?.trim();
+		const summary = text(fields.summary)?.trim();
+		const description = text(fields.description);
+		if (name || summary || description?.trim()) {
+			translations[locale] = { ...(name ? { name } : {}), ...(summary ? { summary } : {}), ...(description?.trim() ? { description } : {}) };
+		}
+	}
+	return translations;
+}
+
 /** An image the service sent, or null when it isn't one a page may show. */
 export function imageOf(v: unknown): Image | null {
 	if (!isObject(v) || !count(v.width) || !count(v.height)) return null;
@@ -186,6 +205,7 @@ export function apiListingOf(v: unknown): ApiListing | null {
 		gallery: Array.isArray(v.gallery) ? v.gallery.map(imageOf).filter((g): g is Image => g !== null) : [],
 		video: imageOf(v.video),
 		description: text(v.description) ?? null,
+		translations: translationsOf(v.translations),
 		commands: Array.isArray(v.commands) ? [...new Set(v.commands.filter(isCommand))].slice(0, COMMANDS_MAX) : [],
 		trailer: httpsUrl(text(v.trailer)),
 		downloads: Math.max(0, integer(v.downloads)),
@@ -235,14 +255,16 @@ export function eventOf(v: unknown): StoreEvent | null {
 const linkOf = (v: unknown) => httpsUrl(text(v)) ?? undefined;
 
 /** What a project's page shows from its newest release. */
-export function listingOf(l: ApiListing): Listing {
+export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 	const e = l.entry;
+	const translation = l.translations?.[locale];
+	const description = translation?.description ?? l.description;
 	const links = isObject(e.links) ? e.links : {};
 	const tags = Array.isArray(e.tags) ? e.tags.filter((t): t is string => typeof t === 'string') : [];
 	return {
 		id: l.id,
 		directory: {
-			summary: e.summary,
+			summary: translation?.summary ?? e.summary,
 			category: CATEGORIES.some((c) => c.id === e.category) ? e.category : 'other',
 			...(tags.length ? { tags } : {}),
 			...(linkOf(links.homepage) ? { homepage: linkOf(links.homepage) } : {}),
@@ -255,7 +277,7 @@ export function listingOf(l: ApiListing): Listing {
 		...(l.video ? { video: l.video } : {}),
 		banner: bannerOf(l.id),
 		...(e.license ? { license: e.license } : {}),
-		...(l.description ? { description: l.description } : {}),
+		...(description ? { description } : {}),
 		...(l.commands.length ? { commands: l.commands } : {}),
 		...(l.trailer ? { trailer: l.trailer } : {}),
 	};

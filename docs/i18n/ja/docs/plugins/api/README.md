@@ -132,7 +132,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `dynamic_worlds` | 2 | 1.0 | 実行時にワールドを作成、アンロードします。カスタムの生成器とチャンクストレージが使えます。 |
 | `custom_registries` | 3 | 1.0 | ワールドの読み込み前に、カスタムのブロック、ブロック状態、アイテム、データコンポーネント、エンティティ、ブロックエンティティ、流体、メニュー、レシピ、パーティクル、サウンドを登録します。 |
 | `providers` | 4 | 1.0 | 置き換え可能なゲームシステムを登録します。モブ AI、経路探索、スポーン、戦闘、物理、ブロックルール、戦利品、レシピ、取引、チャンクストレージ、認証、権限、プレイヤー別の表示が含まれます。 |
-| `virtual` | 5 | 1.0 | 指定したプレイヤーにパケットだけで表示するオブジェクトです。仮想ブロックとエンティティ、ホログラム、ボスバー、サイドバーのスコアボード、チーム、Tab リストのエントリ、カメラ、プレイヤー個別のワールド境界に対応します。他の種類と `inventory_open_virtual` は `unsupported` を返します。 |
+| `virtual` | 5 | 1.0 | 指定したプレイヤーにパケットだけで表示するオブジェクトです。仮想ブロックとエンティティ、ホログラム、ボスバー、サイドバーのスコアボード、チーム、Tab リストのエントリ、カメラ、プレイヤー個別のワールド境界に対応します。他の種類は `unsupported` を返します。 |
 | `async_io` | 6 | 1.0 | ティック外の HTTP、プラグインのフォルダー内のファイル、プラグインごとの SQLite データベース、ソケットです。結果は記録対象の入力としてティックに入ります（D21）。 |
 | `raw_packets` | 7 | 1.0 | プロトコルバージョンに依存する生パケットとハンドシェイクへのアクセスです。使用するプラグインは `plugin.toml` に `protocol` 範囲を宣言します。 |
 | `modded_clients` | 8 | 1.0 | クライアント MOD のサーバー側移植向けの設定タスク、カスタムペイロードチャンネル、接続単位のレジストリ再割り当てです。 |
@@ -177,7 +177,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
-| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer` |
 | `files` | `async_file` |

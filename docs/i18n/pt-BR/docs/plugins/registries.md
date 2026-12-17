@@ -176,6 +176,8 @@ Um cliente vanilla prevê parte do que um bloco faz: as formas de colisão e de 
 
 As tags de blocos e as estatísticas enviadas a um cliente vanilla deixam de fora os blocos personalizados. Uma conexão com o próprio remapeamento de blocos, e toda conexão enquanto um plugin remapeia blocos para o servidor, recebe os IDs remapeados no lugar. Um mundo salva os blocos personalizados por ID, e um servidor sem o plugin os lê como ar.
 
+Defina `display` no bloco ou na entidade com um ID de modelo de item como `lamps:lamp`. Use `display: "lamps:lamp"` em `@block`; em `@entity`, use um campo `display` e um `template`. Inclua `assets/lamps/items/lamp.json` no pacote de recursos do plugin. Só os clientes vanilla que carregarem o pacote verão a exibição extra, centralizada no bloco ou acompanhando a entidade. O modelo vanilla ainda determina a colisão e as caixas de acerto. A exibição não é salva nem aceita interações.
+
 ### Itens em clientes vanilla {#items-on-vanilla-clients}
 
 A `base` de um item é um item do vanilla que não é ar, e todo cliente recebe uma pilha do item como uma pilha da base dele: os componentes do próprio item sobre os da base, com `custom_data` contendo `"calcite:item"` com o ID do item. Assim a pilha tem o nome, o tamanho de pilha e os outros componentes do item, e tem a aparência da base. Um item sem `item_name` próprio recebe o nome pela chave de tradução, `item.<namespace>.<path>`, que um pacote de recursos pode dar, e senão pelo caminho com cada palavra em maiúscula: `lamps:lamp` é `Lamp`. As receitas, o livro de receitas e os componentes que listam itens, como `repairable`, dão a base onde dariam o item. As tags de itens deixam o item de fora, e as estatísticas dele não são enviadas.

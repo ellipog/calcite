@@ -17,7 +17,7 @@ export interface ReleaseLine {
 }
 
 export const RELEASE_LINES: readonly ReleaseLine[] = [
-	{ version: '26.4', tag: 'nightly', latest: true, kind: 'nightly' },
+	{ version: '26.4.1', tag: 'nightly', latest: true, kind: 'nightly' },
 	{ version: '26.3', tag: 'nightly-26.3', kind: 'maintenance' },
 ] as const;
 

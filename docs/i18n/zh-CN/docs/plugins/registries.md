@@ -176,6 +176,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 发送给原版客户端的方块标签和统计信息不包含自定义方块。拥有自己的方块重映射的连接，以及在插件为服务器重映射方块期间的所有连接，会改为收到重映射后的 ID。世界按 ID 保存自定义方块，没有该插件的服务器会把它们读作空气。
 
+可将方块或实体定义中的 `display` 设为物品模型 ID，例如 `lamps:lamp`。在 `@block` 中使用 `display: "lamps:lamp"`；在 `@entity` 中使用 `display` 字段并指定 `template`。在该插件的资源包中包含 `assets/lamps/items/lamp.json`。只有成功加载资源包的原版客户端才会看到额外的展示，它位于方块中央或随实体移动。碰撞和命中箱仍由模板决定。展示不会保存，也无法与之交互。
+
 ### 原版客户端上的物品 {#items-on-vanilla-clients}
 
 物品的 `base` 是除空气以外的原版物品，每个客户端收到的该物品的堆叠都是其基础物品的堆叠：物品自己的组件叠加在基础物品的组件之上，并在 `custom_data` 中把 `"calcite:item"` 设为物品的 ID。因此堆叠带有该物品的名称、最大堆叠数量和其他组件，外观则是基础物品的外观。没有自己 `item_name` 的物品以翻译键 `item.<namespace>.<path>` 命名，资源包可以提供该翻译；否则使用各单词首字母大写的路径：`lamps:lamp` 显示为 `Lamp`。配方、配方书以及列出物品的组件（如 `repairable`）在本应给出该物品的地方给出基础物品。物品标签不包含该物品，其统计信息也不会发送。

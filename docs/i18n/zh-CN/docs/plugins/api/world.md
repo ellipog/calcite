@@ -47,7 +47,7 @@ int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 ## world_create
 
-在运行时创建或加载世界。返回的句柄初始状态为等待中，可用 `world_open_state` 查询。打开成功后，世界在下一次 tick 屏障处发布。
+在运行时创建或加载世界。返回的句柄初始状态为等待中，可用 `world_open_state` 查询。打开成功后，世界在下一次 tick 屏障处发布。如果打开操作仍在准备，世界可能在下一个 tick 后仍处于等待状态。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
