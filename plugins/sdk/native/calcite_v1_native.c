@@ -1431,4 +1431,12 @@ int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory) {
     return t->inventory_close(t->host, ctx, inventory);
 }
 
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 175u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_give_experience) + sizeof(t->player_give_experience) || t->player_give_experience == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_give_experience(t->host, ctx, player, points);
+}
+
 #endif

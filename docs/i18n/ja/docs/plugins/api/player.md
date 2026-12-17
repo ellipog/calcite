@@ -590,3 +590,22 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | プレイヤー（このリージョン内）。 |
 
 成功時は 0 を返します。
+
+## player_give_experience
+
+呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <プレイヤー> <ポイント> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `points` | `i32` | 加える経験値。負の値なら 0 を下限として減らします。 |
+
+成功時は 0 を返します。

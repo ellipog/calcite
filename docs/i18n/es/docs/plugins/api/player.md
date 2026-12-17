@@ -590,3 +590,22 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_give_experience
+
+Tras una llamada exitosa, da puntos de experiencia a un jugador vivo de esta región, como hace `/xp add <jugador> <puntos> points`: se actualizan su nivel, su barra y su total, y se le vuelven a enviar al cliente.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `points` | `i32` | Puntos de experiencia que se añaden. Una cantidad negativa quita puntos, sin bajar de 0. |
+
+Devuelve 0 si la operación se completa correctamente.

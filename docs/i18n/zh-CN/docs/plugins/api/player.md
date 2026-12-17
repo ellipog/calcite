@@ -590,3 +590,22 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | 玩家，在此区域中。 |
 
 成功时返回 0。
+
+## player_give_experience
+
+调用成功后为本区域内仍存活的玩家增加经验值，效果与 `/xp add <玩家> <点数> points` 相同：等级、经验条和总量会更新并重新发送给客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内的玩家。 |
+| `points` | `i32` | 要增加的经验值。负数会扣除经验值，最低到 0。 |
+
+成功时返回 0。
