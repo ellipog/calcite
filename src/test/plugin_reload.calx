@@ -48,7 +48,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{External, Stored}
 import storage.regions.{unpack_root}
 import storage.rescue.{JournalSetup, journal_files, read_journal, spatial_key}
-import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, VanillaBoot, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
 import world.pos.{ChunkPos}
 import worldgen.generator.{RegistryGenTables}
@@ -482,8 +482,8 @@ fn put_plugin(id: str, stage: String, plugins: String, runtime: str, n: mut u32)
 
 // A server on a flat world in `dir` with the plugin in its plugins folder loaded, which one
 // fault disables.
-fn server(dir: String, runtime: str, bind_registries: bool = false) -> Rig {
-    let rig = started(dir, [String(ID)], runtime == "wasm", none, bind_registries)
+fn server(boot: VanillaBoot, dir: String, runtime: str, bind_registries: bool = false) -> Rig {
+    let rig = started(boot, dir, [String(ID)], runtime == "wasm", none, bind_registries)
     let order = rig.server.driver.value!.host.load_order.copy()
     assert(order == [String(ID)] and rig.server.driver.value!.host.plugins[0].runtime == runtime, "{runtime}: {order}")
     return rig
@@ -491,7 +491,7 @@ fn server(dir: String, runtime: str, bind_registries: bool = false) -> Rig {
 
 // A server on a flat world in `dir` with the plugins in its plugins folder loaded, `trusted`
 // among them, which one fault disables, and Wasmtime on where `wasm`.
-fn started(dir: String, trusted: own List<String>, wasm: bool, restart_blob: String? = none, bind_registries: bool = false) -> Rig {
+fn started(boot: VanillaBoot, dir: String, trusted: own List<String>, wasm: bool, restart_blob: String? = none, bind_registries: bool = false) -> Rig {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: 1 }
     let handed = if let blob = restart_blob {
         let Received.Handed(handoff) = from_blob(read(blob)!) else panic("bad service handoff")
@@ -508,7 +508,7 @@ fn started(dir: String, trusted: own List<String>, wasm: bool, restart_blob: Str
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
     let net = Net.new()!
-    let (vanilla, bound) = if bind_registries { load_vanilla_data_for(host) } else { (load_vanilla_data(), host) }
+    let (vanilla, bound) = if bind_registries { boot.for_host(host) } else { (boot.world(), host) }
     var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
     if let h = handed { srv.continue_counts(h) }
     srv.install_plugins(bound)
@@ -663,9 +663,9 @@ impl ReloadRegistries for FenceInstall {
     }
 }
 
-fn failed_registry_fence(rig: mut Rig, folder: String) {
+fn failed_registry_fence(boot: VanillaBoot, rig: mut Rig, folder: String) {
     let net = Net.new()!
-    let vanilla = load_vanilla_data()
+    let vanilla = boot.world()
     let context = vanilla.world.dims[0].context.copy()!
     var jobs = ChunkJobs.new(folder, context.copy(), none, net.waker()!, 2, false)
     jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
@@ -693,7 +693,7 @@ fn reload_loose(rig: mut Rig) -> List<Notice> {
     return settled(mut rig)
 }
 
-fn loose_reload(dir: String, fixtures: String) {
+fn loose_reload(boot: VanillaBoot, dir: String, fixtures: String) {
     let home = join(dir, "loose")
     let plugins = join(home.copy(), "plugins")
     let config_dir = join(plugins.copy(), String(ID))
@@ -702,7 +702,7 @@ fn loose_reload(dir: String, fixtures: String) {
     copy(join(fixtures, "native/loose/{library}"), join(plugins, library))!
     let config = join(config_dir, "config.toml")
     write_text(config.copy(), String("n = 1\n"))!
-    var rig = server(home, "native")
+    var rig = server(boot, home, "native")
     let version = "{rig.server.driver.value!.host.plugins[0].manifest.version}"
     assert(version == "1.0.0", "the loose library's initial version: {version}")
     write_text(config.copy(), String("n = ["))!
@@ -718,13 +718,13 @@ fn loose_reload(dir: String, fixtures: String) {
     println("ok loose native reload")
 }
 
-fn synced_reload(dir: String, fixtures: String, runtime: str) {
+fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     let home = join(dir, "synced-{runtime}")
     let plugins = join(home.copy(), "plugins")
     let stages = join(fixtures, String(runtime))
     var moved = 0u32
     put(join(stages.copy(), "synced-old"), plugins.copy(), runtime, mut moved)
-    var rig = server(home.copy(), runtime, true)
+    var rig = server(boot, home.copy(), runtime, true)
     let world = join(home.copy(), "world")
     let rescue = join(home, "rescue")
     rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
@@ -748,7 +748,7 @@ fn synced_reload(dir: String, fixtures: String, runtime: str) {
     assert(b.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test")) == some(block))
     assert(b.hooks.value.channel(String("keeper:test"))!.states == 1u32 << PROTOCOL_STATE_PLAY)
     put(join(stages, "synced-added"), plugins, runtime, mut moved)
-    failed_registry_fence(mut rig, join(dir, "failed-registry-fence-{runtime}"))
+    failed_registry_fence(boot, mut rig, join(dir, "failed-registry-fence-{runtime}"))
     assert(reload_notices(mut rig) == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadBusy)])
     runs_method(mut rig, "synced-same")
     _ = answer(mut rig, String("forceload add 0 0"))
@@ -873,13 +873,13 @@ fn journal_has_added_block(rescue: String) -> bool {
 }
 
 // One runtime's reloads, with Alex online.
-fn live(dir: String, fixtures: String, runtime: str) {
+fn live(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     let stages = join(fixtures, String(runtime))
     let home = join(dir, String(runtime))
     let plugins = join(home.copy(), "plugins")
     var moved = 0u32
     put(join(stages.copy(), "v1"), plugins.copy(), runtime, mut moved)
-    var rig = server(home.copy(), runtime)
+    var rig = server(boot, home.copy(), runtime)
     let alex = rig.join("Alex")
     _ = tally(mut rig, alex, "v1 1 from - migrated 0 ticks 0")
     let first = claim(rig)
@@ -1049,7 +1049,7 @@ fn live(dir: String, fixtures: String, runtime: str) {
 // swapped: a version that exports it again where the shop's lookup takes it keeps its handle, one
 // that breaks the lookup is refused, and `--cascade` reloads the shop after the bank, its new
 // version looking the service up again.
-fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str) {
+fn services(boot: VanillaBoot, dir: String, fixtures: String, bank_runtime: str, shop_runtime: str) {
     let home = join(dir, "services-{bank_runtime}-{shop_runtime}")
     let plugins = join(home.copy(), "plugins")
     let banks = join(fixtures.copy(), String(bank_runtime))
@@ -1058,7 +1058,7 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     put_plugin("bank", join(banks.copy(), "bank1"), plugins.copy(), bank_runtime, mut moved)
     put_plugin("shop", join(shops.copy(), "shop1"), plugins.copy(), shop_runtime, mut moved)
     let wasm = bank_runtime == "wasm" or shop_runtime == "wasm"
-    var rig = started(home.copy(), [String("bank"), String("shop")], wasm)
+    var rig = started(boot, home.copy(), [String("bank"), String("shop")], wasm)
     let order = rig.server.driver.value!.host.load_order.copy()
     assert(order == [String("bank"), String("shop")], "{order}")
     let runtimes = [rig.server.driver.value!.host.plugins[0].runtime.copy(), rig.server.driver.value!.host.plugins[1].runtime.copy()]
@@ -1192,13 +1192,21 @@ fn service_restart(rig: mut Rig, home: String, plugins: String, wasm: bool) {
 
 fn resumed_services(home: String) {
     let blob = join(home.copy(), "services.blob")
-    var rig = started(home, [String("bank"), String("shop")], variable("CALCITE_SERVICE_RESTART_WASM") == some(String("1")), some(blob))
+    var rig = started(VanillaBoot.load(), home, [String("bank"), String("shop")], variable("CALCITE_SERVICE_RESTART_WASM") == some(String("1")), some(blob))
     if let d = mut rig.server.driver.value { d.host.release_services() }
     _ = called(first_service_calls(mut rig), ["v2"], "the shop's fresh lookup after restart")
     stopped(mut rig)
 }
 
-fn two_service_callers(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str) {
+fn isolated_worlds(boot: VanillaBoot) {
+    var first = boot.world()
+    first.world.game_time = 20
+    first.world.clocks.clocks.clear()
+    let second = boot.world()
+    assert(second.world.game_time == 0 and not second.world.clocks.clocks.is_empty())
+}
+
+fn two_service_callers(boot: VanillaBoot, dir: String, fixtures: String, bank_runtime: str, shop_runtime: str) {
     let home = join(dir, "two-callers-{bank_runtime}-{shop_runtime}")
     let plugins = join(home.copy(), "plugins")
     let banks = join(fixtures.copy(), String(bank_runtime))
@@ -1207,7 +1215,7 @@ fn two_service_callers(dir: String, fixtures: String, bank_runtime: str, shop_ru
     put_plugin("bank", join(banks.copy(), "bank1"), plugins.copy(), bank_runtime, mut moved)
     put_plugin("shop", join(shops.copy(), "shop1"), plugins.copy(), shop_runtime, mut moved)
     put_plugin("kiosk", join(shops.copy(), "kiosk"), plugins.copy(), shop_runtime, mut moved)
-    var rig = started(home, [String("bank"), String("shop"), String("kiosk")], bank_runtime == "wasm" or shop_runtime == "wasm")
+    var rig = started(boot, home, [String("bank"), String("shop"), String("kiosk")], bank_runtime == "wasm" or shop_runtime == "wasm")
     let calls = first_service_calls(mut rig)
     let old = called(calls_from(calls.copy(), "shop"), ["v1"], "initial shop call")[0].copy()
     assert(called(calls_from(calls, "kiosk"), ["v1"], "initial kiosk call", caller: "kiosk")[0] == old)
@@ -1455,18 +1463,20 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_RELOAD_DIR") {
         let fixtures = join(dir.copy(), "fixtures")
-        loose_reload(dir.copy(), fixtures.copy())
+        let boot = VanillaBoot.load()
+        isolated_worlds(boot)
+        loose_reload(boot, dir.copy(), fixtures.copy())
         for runtime in RUNTIMES {
             if is_dir(join(fixtures.copy(), String(runtime))) {
-                live(dir.copy(), fixtures.copy(), runtime)
-                synced_reload(dir.copy(), fixtures.copy(), runtime)
+                live(boot, dir.copy(), fixtures.copy(), runtime)
+                synced_reload(boot, dir.copy(), fixtures.copy(), runtime)
             }
         }
         let runtimes: List<str> = if is_dir(join(fixtures.copy(), "wasm")) { RUNTIMES.to_list() } else { ["native"] }
         for bank in runtimes {
             for shop in runtimes {
-                services(dir.copy(), fixtures.copy(), bank, shop)
-                two_service_callers(dir.copy(), fixtures.copy(), bank, shop)
+                services(boot, dir.copy(), fixtures.copy(), bank, shop)
+                two_service_callers(boot, dir.copy(), fixtures.copy(), bank, shop)
             }
         }
         copies(dir)
