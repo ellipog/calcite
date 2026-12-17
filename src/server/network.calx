@@ -24,6 +24,7 @@ import server.tick_rate.{Sprinting, TickRate}
 import server.properties.{parse_connection_ids}
 import java.properties.{Properties}
 import java.long_set.{LongOpenHashSet}
+import java.object_set.{StringOpenHashSet}
 import java.uuid.{Uuid}
 import json.gson.{pretty_plain}
 import json.tree.{Json, Member, parse as parse_json}
@@ -100,6 +101,8 @@ import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
 import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
+import plugin.spawning.{NATURAL_TARGETS, SPECIAL_TARGETS, SpawnChoice, spawn_choices, spawning_handler, spawning_input}
 import plugin.block_rules.{neighbor_input, rule_answer}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
@@ -377,6 +380,7 @@ import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
+import world.natural.{SpawnChooser, spawn_for_chunk_with, spawn_for_chunk_span_with}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -1044,7 +1048,6 @@ struct Projected {
 // handed over its writes.
 enum LogTell {
     Prune(u64)
-    Repeat(u64)
     Base(u64)
 }
 
@@ -1937,6 +1940,80 @@ fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: Str
         all.push(MobLayer { slot: i, claim: claim, seed: mixed })
     }
     return (first, some(Shared(all)))
+}
+
+struct SpawningCaller {
+    driver_addr: u64
+    d: usize
+    world: u64
+    seed: u64
+    time: i64
+    calls: u64 = 0
+    chains: Shared<List<List<(usize, u64)>>>
+}
+
+impl SpawningCaller {
+    fn ask(mut self, op: u32, chain: List<(usize, u64)>, fields: JavaHashMap<String, Tag>) -> List<SpawnChoice>? {
+        var driver = unsafe { driver_at(self.driver_addr) }
+        var answer: List<SpawnChoice>? = none
+        if let dr = mut driver.value {
+            let key = "{self.d} {self.time} {self.calls}"
+            self.calls += 1
+            let (i, claim) = chain[0]
+            let (first, layers) = spawning_layers(dr.host, chain, self.seed, key)
+            dr.host.bindings.mob = some(MobCall {
+                provider: PROVIDER_SPAWNING, op: op, entity: 0, acting: false, seed: first,
+                mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: layers,
+            })
+            let (handler, slot) = spawning_handler(op)
+            let out = dr.host.call(i, String(handler), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, spawning_input(op, fields.copy()), slot: slot)
+            _ = dr.host.take_clock(i)
+            dr.host.bindings.mob = none
+            if out.fault == none and out.status != none and out.code() >= 0 { answer = spawn_choices(dr.host.output(i)) }
+        }
+        unsafe { _ = driver.into_ptr() }
+        return answer
+    }
+
+    fn special(mut self, at: usize, origin: (f64, f64, f64)?) -> List<SpawnChoice>? {
+        let chain = self.chains.value[NATURAL_TARGETS.len() + at].copy()
+        if chain.is_empty() { return none }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.world)))
+        fields.insert(String("spawner"), Tag.Str(String(SPECIAL_TARGETS[at])))
+        if let (x, y, z) = origin {
+            fields.insert(String("origin"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        }
+        return self.ask(PROVIDER_SPAWNING_OP_SPECIAL, chain, fields)
+    }
+}
+
+impl SpawnChooser for SpawningCaller {
+    fn natural(mut self, chunk_x: i32, chunk_z: i32, category: i32, count: i32, limit: i32, regional: bool) -> List<SpawnChoice>? {
+        let at = usize.wrap(category)
+        let chain = self.chains.value[at].copy()
+        if chain.is_empty() { return none }
+        var fields = JavaHashMap<String, Tag>()
+        var caps = JavaHashMap<String, Tag>()
+        caps.insert(String("count"), Tag.Int(count))
+        caps.insert(String("limit"), Tag.Int(limit))
+        caps.insert(String("regional"), Tag.Byte(if regional { 1 } else { 0 }))
+        caps.insert(String("local_eligible"), Tag.Byte(1))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.world)))
+        fields.insert(String("chunk"), Tag.IntArray([chunk_x, chunk_z]))
+        fields.insert(String("category"), Tag.Str(String(NATURAL_TARGETS[at])))
+        fields.insert(String("caps"), Tag.Compound(caps))
+        return self.ask(PROVIDER_SPAWNING_OP_NATURAL, chain, fields)
+    }
+}
+
+fn spawning_layers(host: PluginHost, chain: List<(usize, u64)>, seed: u64, key: String) -> (u64, Shared<List<MobLayer>>?) {
+    var layers = List<MobLayer>()
+    for (slot, claim) in chain {
+        let mixed = seed_mix(seed, "{host.plugins[slot].manifest.id}\0spawning {key}")
+        layers.push(MobLayer { slot: slot, claim: claim, seed: mixed })
+    }
+    return (layers[0].seed, if layers.len() > 1 { some(Shared(layers)) } else { none })
 }
 
 struct FluidCaller {
@@ -3758,6 +3835,28 @@ impl MobMaking {
 }
 
 impl MobMaker for MobMaking {
+    fn choice_kind(self, choice: SpawnChoice) -> i32? {
+        let species = species_named(choice.kind) else return none
+        for (kind, named) in self.kinds {
+            if named == species and type_name(named) == choice.kind and type_facts()[usize.wrap(kind)].flags & SUMMON != 0 { return some(kind) }
+        }
+        return none
+    }
+
+    fn make_choice(mut self, kind: i32, choice: SpawnChoice) -> Mob? {
+        var mob = self.make(kind, choice.x, choice.y, choice.z) else return none
+        if not choice.nbt.is_empty() {
+            let lf = self.lf else return none
+            var lines = List<Entry>()
+            if not mob.load_onto(lf, choice.nbt, mut lines) { return none }
+            mob.living.shown.clear()
+            mob.living.shown_after.clear()
+        }
+        let (yaw, pitch) = (mob.living.body.y_rot, mob.living.body.x_rot)
+        mob.living.snap_to(choice.x, choice.y, choice.z, yaw, pitch)
+        return some(mob)
+    }
+
     fn make(mut self, type_id: i32, x: f64, y: f64, z: f64) -> Mob? {
         if self.peaceful and type_id >= 0 and usize.wrap(type_id) < type_facts().len() and type_facts()[usize.wrap(type_id)].flags & PEACEFUL == 0 {
             return none
@@ -5570,6 +5669,7 @@ pub struct Network {
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
+    read_owners_revision: u64? = none
     rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
@@ -5593,6 +5693,10 @@ pub struct Network {
     // the records taken before (CAL-1976), and the saver's reply to come saying whether its
     // journal let go of its own (CAL-1945).
     journal_prune_logs: (u64, u64, Receiver<bool>)? = none
+    // Both writers stamp entity records here at capture, before their IO can run out of order.
+    // The log uses the next tick after a snapshot. The next snapshot wins a tie with a log
+    // record, as it is captured later.
+    journal_entity_tick: u64? = none
     journal_clean_due: bool = false
     // The stores whose last flush failed as the server stopped, by their folder and dimension,
     // which lost what they were handed: the stop keeps the journal for them (CAL-1882).
@@ -9653,6 +9757,18 @@ impl Network {
         self.console_lines.push(line.copy())
     }
 
+    pub fn take_console_lines(mut self) -> List<String> {
+        let lines = self.console_lines.copy()
+        self.console_lines.clear()
+        return lines
+    }
+
+    pub fn restore_console_lines(mut self, lines: own List<String>) {
+        var queued = lines
+        queued.extend(self.take_console_lines())
+        self.console_lines = queued
+    }
+
     // `handleConsoleInputs`, after the tick's connections, as the dedicated server's
     // `tickConnection` runs it (D432): each line typed into the console since, in the order it
     // came, as a command from the console, which may run any, as `Commands.performPrefixedCommand`
@@ -9775,9 +9891,10 @@ impl Network {
     /// the `Performance stats`' `Random tick rate`, the game rule; and its `Active Data Packs`,
     /// once a reload has changed them (CAL-958); its `Available Data Packs`, once they've been
     /// found again, and the errors it caught and carried on from (CAL-1131).
-    pub fn watchdog_details(self) -> ServerNow {
+    pub fn watchdog_details(self, level_stats: bool = false) -> ServerNow {
         var players_shown = String()
         var n = 0
+        var by_level = Map<usize, usize>()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -9788,13 +9905,44 @@ impl Network {
                 }
                 players_shown.push_str("ServerPlayer['{player_name(con)}'/{con.player.entity_id}, l='ServerLevel[{self.level_name}]', x={format_fixed(con.player.x, 2)}, y={format_fixed(con.player.y, 2)}, z={format_fixed(con.player.z, 2)}]")
                 n += 1
+                if level_stats {
+                    let d = con.player.dim
+                    by_level.insert(d, (by_level.get(d) ?? 0) + 1)
+                }
             }
         }
         var available: String? = none
         if let known = self.packs_known {
             available = some(pack_list(known))
         }
-        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
+        var stats = List<String>()
+        if level_stats {
+            for d in self.all_levels() {
+                let players = by_level.get(d) ?? 0
+                var types = List<String>()
+                var manager = String("0,0,0,0,0,0,0")
+                if let es = self.entities[d] {
+                    let (known, sections) = es.list.watchdog_counts(mut types)
+                    for (id, tag) in es.kept {
+                        if not es.list.hidden(id) {
+                            if let Tag.Compound(data) = tag {
+                                if data.contains("id") {
+                                    if let Tag.Str(name) = data["id"] {
+                                        types.push(name.copy())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    manager = "{known + es.kept.len()},{types.len()},{sections},{es.loads.len()},{es.visible.len()},{es.inbox.len()},{es.to_unload.len()}"
+                }
+                let block_types = self.levels[d].watchdog_block_entity_types()
+                let (block_ticks, fluid_ticks) = self.levels[d].tick_count()
+                let chunks = self.levels[d].dm.visible_chunk_count()
+                stats.push("{self.world.dims[d].id}: players: {players}, entities: {manager} [{watchdog_type_counts(types)}], block_entities: {block_types.len()} [{watchdog_type_counts(block_types)}], block_ticks: {block_ticks}, fluid_ticks: {fluid_ticks}, chunk_source: {chunks}")
+            }
+        }
+        return ServerNow { players: "{n} / {self.max_players()}; [{players_shown}]", tick_speed: "{self.world.random_tick_speed}", level_stats: stats.join(",\n"), packs: self.packs_line.copy(), available: available, suppressed: self.suppressed.copy() }
     }
 
     /// What asks each started dimension's generator what it's working on, by the dimension's
@@ -10822,7 +10970,7 @@ impl Network {
             }
             let id = self.world.dims[d].id.copy()
             let slug = "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")
-            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}" }))
+            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
         }
         return out
     }
@@ -11109,7 +11257,9 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.tick = tick
-        saving.snapshot(tick, saves, live, batch_seq)
+        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
+        self.journal_entity_tick = some(snapshot_tick + 1)
+        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
         self.saving = some(saving)
         // A batch after an autosave, once light's handed the chunk savers what the autosave gave
         // it, the chunk and entity threads asked to say once they've written what it handed them
@@ -11277,6 +11427,10 @@ impl Network {
                         tags.push(es.list.saved(id))
                     }
                 }
+            }
+            if not tags.is_empty() {
+                // A later empty write must clear this snapshot even if the region is already empty.
+                es.empty.remove(k)
             }
             out.push(Save.Entities(folder.copy(), pos, if tags.is_empty() { none } else { write_entities(pos, some(tags)) }))
         }
@@ -11451,12 +11605,7 @@ impl Network {
                 // The saver's journal first, the entity threads' logs only once it says no file
                 // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
                 // newer than the saver's snapshot of it, which a recovery reading the snapshot
-                // without the write would put back. Till then, from here, each log writes a
-                // repeat of a record of `asked` or before again, as it would with that record let
-                // go of, so the repeat's tick is never behind a snapshot taken since. Neither
-                // journal leaves a record out as the same as one taken before its last base
-                // anyway, which covers it (CAL-1976).
-                self.tell_entity_logs(LogTell.Repeat(asked))
+                // without the write would put back.
                 if let reply = saving.prune(gen) {
                     self.journal_prune_logs = some((asked, gen, reply))
                 }
@@ -11512,7 +11661,6 @@ impl Network {
                 var jobs = j
                 match tell {
                     LogTell.Prune(gen) => jobs.prune(gen),
-                    LogTell.Repeat(tick) => jobs.repeat_through(tick),
                     LogTell.Base(gen) => jobs.base(gen),
                 }
                 es.jobs = some(jobs)
@@ -12591,11 +12739,32 @@ impl Network {
         actors.reconcile(self.regions.layout)
         self.live_actors = some(actors)
         self.reconcile_tick_owners()
+        self.reconcile_read_owners()
     }
 
     fn reconcile_tick_owners(mut self) {
         for d in 0..self.levels.len() {
             self.levels[d].reconcile_tick_owners(d, self.regions.entity_owners)
+        }
+    }
+
+    fn reconcile_read_owners(mut self) {
+        let revision = self.regions.entity_owners_revision()
+        if self.read_owners_revision == some(revision) {
+            return
+        }
+        self.read_owners_revision = some(revision)
+        var owners: Shared<Owners>? = none
+        for d in 0..self.levels.len() {
+            let ids = self.regions.entity_owners.regions_in(d)
+            if ids.len() <= 1 {
+                self.levels[d].use_whole_reads()
+                continue
+            }
+            if owners == none {
+                owners = some(Shared(self.regions.entity_owners.copy()))
+            }
+            self.levels[d].reconcile_read_owners(d, owners!.copy(), ids)
         }
     }
 
@@ -19163,6 +19332,31 @@ impl Network {
     // then each chunk whose blocks tick, its own tick, `tickChunk` (D318); then the custom
     // spawners, which only the Overworld's level has, while `spawn_mobs` is on (D314).
     fn tick_chunks(mut self, d: usize) {
+        var caller = self.spawning_caller(d)
+        let natural = if let active = caller {
+            var claimed = false
+            for i in 0..NATURAL_TARGETS.len() { claimed = claimed or not active.chains.value[i].is_empty() }
+            claimed
+        } else { false }
+        if natural {
+            self.tick_chunks_with<2>(d, mut caller)
+        } else if caller != none {
+            self.tick_chunks_with<1>(d, mut caller)
+        } else {
+            self.tick_chunks_with<3>(d, mut caller)
+        }
+    }
+
+    fn spawning_caller(mut self, d: usize) -> SpawningCaller? {
+        let cached = if let dr = mut self.driver.value { dr.host.spawning_claim_chains() } else { none }
+        let chains = cached else return none
+        return some(SpawningCaller {
+            driver_addr: self.driver_at(), d: d, world: self.plugin_world_handle(d),
+            seed: u64.wrap(self.world.seed), time: self.levels[d].game_time, chains: chains,
+        })
+    }
+
+    fn tick_chunks_with<const ROUTED: usize>(mut self, d: usize, caller: mut SpawningCaller?) {
         let players = self.level_players(d)
         var near = List<(f64, f64)>()
         for p in players {
@@ -19332,7 +19526,27 @@ impl Network {
                                     }
                                     self.levels[d].cache_chunk_for_reads(pos.pack())
                                     var thrown: String? = none
-                                    if active_masks.is_empty() {
+                                    if ROUTED == 2 {
+                                        let cats = if active_masks.is_empty() { active_spawning.copy() } else { active_masks[mk_idx].copy() }
+                                        var regional: List<i32>? = none
+                                        if let es = maker.entities {
+                                            if let group = es.regions { regional = some(group.value.spawning_counts(d, mk_idx)) }
+                                        }
+                                        if let rules = mut caller {
+                                            let before = if regional != none { state.counts.copy() } else { [] }
+                                            match spawn_for_chunk_span_with<Level, MobMaking, TapedRandom, SpawningCaller, 2>(natural, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, start, end, cats, chunk_local, mut random, mut rules, regional) {
+                                                ok => {},
+                                                err(e) => thrown = some("{e.exception}: {e.message}"),
+                                            }
+                                            if not before.is_empty() {
+                                                if let es = mut maker.entities {
+                                                    if let regions = mut es.regions {
+                                                        regions.value.record_spawning(mk_idx, before, state.counts)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if active_masks.is_empty() {
                                         match spawn_for_chunk_span(natural, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, start, end, active_spawning, chunk_local, mut random) {
                                             ok => {},
                                             err(e) => thrown = some("{e.exception}: {e.message}"),
@@ -19408,11 +19622,19 @@ impl Network {
             for pos in chunks {
                 let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                 if masks.is_empty() {
-                    self.tick_spawning_chunk(d, pos, spawning, place)
+                    if ROUTED == 2 {
+                        self.tick_spawning_chunk_with(d, pos, spawning, place, mut caller, none)
+                    } else {
+                        self.tick_spawning_chunk(d, pos, spawning, place)
+                    }
                 } else {
                     let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
                     let k = self.entities[d]!.regions!.value.slot(actor)
-                    self.tick_spawning_chunk(d, pos, masks[k], place)
+                    if ROUTED == 2 {
+                        self.tick_spawning_chunk_with(d, pos, masks[k], place, mut caller, some(k))
+                    } else {
+                        self.tick_spawning_chunk(d, pos, masks[k], place)
+                    }
                 }
                 if self.profiler.active {
                     self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
@@ -19463,13 +19685,17 @@ impl Network {
         let view = SpawnerView { rules: self.world.spawn_rules, sky_darken: self.world.dims[d].sky_darken, sky_light: self.world.dims[d].sky_light, bright: self.world.dims[d].bright_outside(), siege_roll: self.world.at_marker(d, siege), players: players.copy() }
         var random = self.levels[d].lend_random()
         if self.world.spawners.phantoms_due(view, mut random) {
-            self.spawn_phantoms(d, players.copy(), mut random)
+            if ROUTED == 3 or self.special_spawning(d, mut caller, 0, none, mut random) == none { self.spawn_phantoms(d, players.copy(), mut random) }
         }
         if let i = self.world.spawners.patrols(view, mut random) {
-            self.spawn_patrol(d, players.copy(), i, mut random)
+            let replaced = if ROUTED == 3 { false } else {
+                let p = players[i]
+                self.special_spawning(d, mut caller, 1, some((p.x, p.y, p.z)), mut random) != none
+            }
+            if not replaced { self.spawn_patrol(d, players.copy(), i, mut random) }
         }
         if let (x, y, z) = self.world.spawners.cat_due(view, mut random) {
-            self.spawn_cat(d, x, y, z, players.copy(), mut random)
+            if ROUTED == 3 or self.special_spawning(d, mut caller, 2, some((f64(x), f64(y), f64(z))), mut random) == none { self.spawn_cat(d, x, y, z, players.copy(), mut random) }
         }
         if self.world.spawners.siege_rolled(view, mut random) {
             var set_up = self.world.spawners.siege_is_set_up()
@@ -19477,7 +19703,11 @@ impl Network {
                 set_up = self.set_up_siege(d, players.copy(), mut random)
             }
             if set_up and self.world.spawners.siege_spawn_due() {
-                self.siege_zombie(d, players.copy(), mut random)
+                let replaced = if ROUTED == 3 { false } else {
+                    let (x, y, z) = self.world.spawners.siege_place()
+                    self.special_spawning(d, mut caller, 3, some((f64(x), f64(y), f64(z))), mut random) != none
+                }
+                if not replaced { self.siege_zombie(d, players.copy(), mut random) }
             }
         }
         let trader = self.world.spawners.traders(view, mut random)
@@ -19487,11 +19717,86 @@ impl Network {
         }
         self.levels[d].give_back_random(random)
         if let i = trader {
-            self.spawn_trader(d, players.copy(), i)
+            if ROUTED == 3 or not self.special_trader(d, mut caller, players, i) {
+                self.spawn_trader(d, players.copy(), i)
+            }
         }
         if self.profiler.active {
             self.profiler.add_chunk_sub_since(d, CHUNK_SUB_SPAWNERS, p_cs_0)
         }
+    }
+
+    fn special_trader(mut self, d: usize, caller: mut SpawningCaller?, players: List<SpawnerPlayer>, i: usize) -> bool {
+        let p = players[i]
+        var random = self.levels[d].lend_random()
+        let spawned = self.special_spawning(d, mut caller, 4, some((p.x, p.y, p.z)), mut random)
+        self.levels[d].give_back_random(random)
+        let traders = spawned else return false
+        if not traders.is_empty() {
+            let home = self.trader_home(d, p)
+            for (holder, tx, tz) in traders { self.finish_trader(d, players, holder, tx, tz, home) }
+        }
+        return true
+    }
+
+    fn special_spawning(mut self, d: usize, caller: mut SpawningCaller?, at: usize, origin: (f64, f64, f64)?, random: mut TapedRandom) -> List<(Held, i32, i32)>? {
+        let rules = mut caller else return none
+        let choices = rules.special(at, origin) else return none
+        if choices.is_empty() { return some([]) }
+        let n = self.world.natural.copy() else return none
+        let players = self.level_players(d)
+        let place = self.spawn_place(d, players, List<i32>())
+        var maker = self.level_making(d)
+        var kinds = List<i32>()
+        for choice in choices {
+            let kind = maker.choice_kind(choice) else return none
+            kinds.push(kind)
+        }
+        maker.ids = self.lend_ids()
+        maker.seeds = self.lend_seeds()
+        maker.lf = self.living_facts.take()
+        _ = self.mob_facts_ready()
+        maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
+        let (_, max_y) = self.levels[d].build_height()
+        var patrol_leader = false
+        var traders = List<(Held, i32, i32)>()
+        for (i, choice) in choices.enumerate() {
+            let (x, y, z) = (mth_floor(choice.x), mth_floor(choice.y), mth_floor(choice.z))
+            if y < place.min_y or y >= max_y { continue }
+            if not spawns_in(place, self.levels[d], x >> 4, z >> 4) { continue }
+            let kind = kinds[i]
+            if not spawn_position_ok(n, place, self.levels[d], kind, x, y, z) { continue }
+            var mob = maker.make_choice(kind, choice) else continue
+            let box = mob.living.body.bounding_box()
+            if not spawn_box_free(n, self.levels[d], box) or not maker.no_entity_collision(box) or not maker.unobstructed(box) { continue }
+            if at == 1 and mob.species == PILLAGER {
+                mob.patrol_leader = not patrol_leader
+                if mob.patrol_leader { mob.find_patrol_target() }
+                patrol_leader = true
+                let o = Occasion { local: self.difficulty_at(d, x, y, z), halloween: place.halloween, monsters: place.monsters, ominous_layers: place.ominous_layers, natural: false, patrol: true }
+                _ = mob.finalize_spawn(none, o, mut maker, mut random)
+            }
+            if at == 4 and mob.species == WANDERING_TRADER {
+                traders.push((Held { id: mob.living.body.id, uuid: mob.living.body.uuid }, x, z))
+            }
+            maker.add(mob)
+        }
+        self.give_back_ids(maker.ids)
+        self.give_back_seeds(maker.seeds)
+        self.living_facts = maker.lf.take()
+        self.mob_facts = maker.facts.take()
+        self.put_entities(d, maker.entities.take()!)
+        for mob in maker.made { self.add_mob(d, mob.copy()) }
+        return some(traders)
+    }
+
+    fn trader_home(mut self, d: usize, p: SpawnerPlayer) -> (i32, i32, i32) {
+        let (bx, by, bz) = (i32.saturate(p.x.floor()), i32.saturate(p.y.floor()), i32.saturate(p.z.floor()))
+        var pois = self.levels[d].lend_pois()
+        let meeting = pois.in_range(types_of(1u32 << u32.wrap(MEETING)), BlockPos { x: bx, y: by, z: bz }, 48, Occupancy.Any)
+        self.levels[d].give_back_pois(pois)
+        return if meeting.is_empty() { (bx, by, bz) } else { (meeting[0].pos.x, meeting[0].pos.y, meeting[0].pos.z) }
     }
 
     // `WanderingTraderSpawner.spawn` past its player and its draw (CAL-319), by the player `i` of
@@ -19502,12 +19807,8 @@ impl Network {
     // 48000 ticks, wandering to where it heads and kept within 16 of it, `setHomeTo`; and the
     // spawner's chance starts again.
     fn spawn_trader(mut self, d: usize, players: own List<SpawnerPlayer>, i: usize) {
-        let p = players[i]
-        let (bx, by, bz) = (i32.saturate(p.x.floor()), i32.saturate(p.y.floor()), i32.saturate(p.z.floor()))
-        var pois = self.levels[d].lend_pois()
-        let meeting = pois.in_range(types_of(1u32 << u32.wrap(MEETING)), BlockPos { x: bx, y: by, z: bz }, 48, Occupancy.Any)
-        self.levels[d].give_back_pois(pois)
-        let (rx, ry, rz) = if meeting.is_empty() { (bx, by, bz) } else { (meeting[0].pos.x, meeting[0].pos.y, meeting[0].pos.z) }
+        let home = self.trader_home(d, players[i])
+        let (rx, _, rz) = home
         let kind = self.entity_type("minecraft:wandering_trader")
         let at = self.trader_place(d, players.copy(), rx, rz, 48) else return
         let (x, y, z) = at
@@ -19528,6 +19829,10 @@ impl Network {
         for s in sounds {
             self.play_item_sound(d, s)
         }
+        self.finish_trader(d, players, holder, tx, tz, home)
+    }
+
+    fn finish_trader(mut self, d: usize, players: List<SpawnerPlayer>, holder: Held, tx: i32, tz: i32, home: (i32, i32, i32)) {
         // Its two llamas, `tryToSpawnLlamaFor`: each at a place within 4 of it, spawned there for
         // the event, `EntityType.spawn`, added and its ambient sound played; then leashed to it,
         // `setLeashedTo`, its link sent to those who see it (CAL-1071).
@@ -19553,8 +19858,8 @@ impl Network {
         if let lent = es.list.lend_mob(holder.id) {
             var back = lent
             back.despawn_delay = 48000
-            back.wander_target = some((rx, ry, rz))
-            back.home = some(((rx, ry, rz), 16))
+            back.wander_target = some(home)
+            back.home = some((home, 16))
             es.list.give_back_mob(back)
         }
         self.put_entities(d, es)
@@ -20042,6 +20347,85 @@ impl Network {
         }
     }
 
+    fn tick_spawning_chunk_with(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?, caller: mut SpawningCaller?, owner: usize?) {
+        self.levels[d].inhabit(pos)
+        if self.levels[d].entity_ticking(pos) and self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering() {
+            if self.levels[d].next_int_below(100000) == 0 {
+                self.thunder_strike(d, pos)
+                self.flush_level_work(d)
+            }
+        }
+        if spawning.is_empty() {
+            return
+        }
+        let p = place else return
+        if not spawns_in(p, self.levels[d], pos.x, pos.z) {
+            return
+        }
+        self.levels[d].cache_chunk_for_reads(pos.pack())
+        // Taken out while it runs, as it reads the world while the level and the random change;
+        // with the count of the level's mobs, and the maker, given the server's counters and the
+        // living facts while it makes mobs.
+        var state = self.spawn_state.take() else return
+        var maker = self.making.take() else {
+            self.spawn_state = some(state)
+            return
+        }
+        let n = self.world.natural.take() else {
+            self.spawn_state = some(state)
+            self.making = some(maker)
+            return
+        }
+        maker.ids = self.lend_ids()
+        maker.seeds = self.lend_seeds()
+        maker.lf = self.living_facts.take()
+        _ = self.mob_facts_ready()
+        maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
+        var thrown: String? = none
+        var random = self.levels[d].lend_random()
+        var regional: List<i32>? = none
+        if let es = maker.entities {
+            if let group = es.regions {
+                if let k = owner { regional = some(group.value.spawning_counts(d, k)) }
+            }
+        }
+        if let rules = mut caller {
+            let before = if regional != none { state.counts.copy() } else { [] }
+            match spawn_for_chunk_with<Level, MobMaking, TapedRandom, SpawningCaller, 2>(n, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random, mut rules, regional) {
+                ok => {},
+                err(e) => thrown = some("{e.exception}: {e.message}"),
+            }
+            if not before.is_empty() {
+                if let es = mut maker.entities {
+                    if let regions = mut es.regions {
+                        regions.value.record_spawning(owner!, before, state.counts)
+                    }
+                }
+            }
+        }
+        self.levels[d].give_back_random(random)
+        self.world.natural = some(n)
+        if let es = maker.entities.take() {
+            self.put_entities(d, es)
+        }
+        self.give_back_ids(maker.ids)
+        self.give_back_seeds(maker.seeds)
+        self.living_facts = maker.lf.take()
+        self.mob_facts = maker.facts.take()
+        let made = maker.made
+        maker.made = List<Mob>()
+        self.seat_boarded(d, mut maker)
+        self.spawn_state = some(state)
+        self.making = some(maker)
+        if let e = thrown {
+            self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
+        }
+        for m in made {
+            self.add_mob(d, m.copy())
+        }
+    }
+
     fn lend_spawning_state(mut self, d: usize, maker: mut MobMaking) -> (Natural, TapedRandom) {
         let natural = self.world.natural.take()!
         maker.ids = self.lend_ids()
@@ -20086,6 +20470,16 @@ impl Network {
 
     pub fn tick_chunks_for_test(mut self, d: usize) {
         self.tick_chunks(d)
+    }
+
+    pub fn special_setup_for_test(mut self, d: usize) {
+        let players = self.level_players(d)
+        let p = players[0]
+        var caller = self.spawning_caller(d)
+        var random = self.levels[d].lend_random()
+        assert(self.special_spawning(d, mut caller, 1, some((p.x, p.y, p.z)), mut random) != none)
+        self.levels[d].give_back_random(random)
+        assert(self.special_trader(d, mut caller, players, 0))
     }
 
     pub fn set_level_random_for_test(mut self, d: usize, seed: i64) {
@@ -21573,6 +21967,11 @@ impl Network {
         return some(regions.value.ids[k])
     }
 
+    /// How many sources have a pregen choice, for tests.
+    pub fn pregen_choices_len(self) -> usize {
+        return self.choices.len()
+    }
+
     /// The level `d`'s `mined_answers`, for tests (CAL-1685).
     pub fn mined_answers(self, d: usize) -> usize {
         return self.levels[d].mined_answers()
@@ -22001,6 +22400,7 @@ impl Network {
         }
         if self.live_actors != none {
             self.reconcile_tick_owners()
+            self.reconcile_read_owners()
         }
         if let prior = self.lockstep_topology {
             let (logical, actors) = self.lockstep_region_counts()
@@ -37881,7 +38281,7 @@ impl Network {
                 _ = stand.living.body.random.next_float()
                 es.list.give_back_stand(stand)
             }
-            let by = StandHurter { mob_without_griefing: not source.stand_cause and not self.world.mob_griefing }
+            let by = stand_hurter_of(source, self.world.mob_griefing)
             let (back, _) = self.shoot_stand(es, d, id, source, by, false, false)
             self.put_entities(d, back)
         } else if self.entities[d]!.list.is_crystal(id) or self.entities[d]!.list.is_boat(id) or self.entities[d]!.list.is_cart(id) {
@@ -57251,7 +57651,7 @@ impl Network {
             return if gone { self.gone_now(all, d, id) } else { all }
         }
         if kind == 4 {
-            let stander = StandHurter { mob_without_griefing: source.mob_cause() and not self.world.mob_griefing, player_without_building: false }
+            let stander = stand_hurter_of(source, self.world.mob_griefing)
             let (back, _) = self.shoot_stand(all, d, id, source, stander, false, false)
             return back
         }
@@ -68209,6 +68609,8 @@ impl Network {
             }
         }
         let need_seq = if self.journal_every > 0 { if self.halted { self.journal_batches } else { self.journal_batches + 1 } } else { 0u64 }
+        let tick = u64.wrap(self.world.game_time)
+        let entity_tick = tick.max(self.journal_entity_tick ?? tick)
         if counted == 0 {
             if not fresh {
                 if unloading and self.journal_every > 0 {
@@ -68219,7 +68621,7 @@ impl Network {
                     es.empty.insert(k)
                     if let held = es.jobs.take() {
                         var jobs = held
-                        jobs.write_gated(pos, none, u64.wrap(self.world.game_time), need_seq)
+                        jobs.write_gated(pos, none, entity_tick, need_seq)
                         es.jobs = some(jobs)
                     }
                 }
@@ -68237,7 +68639,7 @@ impl Network {
         }
         if let held = es.jobs.take() {
             var jobs = held
-            jobs.write_gated(pos, encoded, u64.wrap(self.world.game_time), need_seq)
+            jobs.write_gated(pos, encoded, entity_tick, need_seq)
             es.jobs = some(jobs)
         }
         return (some(ids), none)
@@ -80757,7 +81159,7 @@ impl Network {
             let ((low, high), _) = self.test_boxes(b, (x, y, z))
             for cz in (low.2 >> 4)..(high.2 >> 4) + 1 {
                 for cx in (low.0 >> 4)..(high.0 >> 4) + 1 {
-                    if not self.levels[d].entities_ticking_status(ChunkPos { x: cx, z: cz }) {
+                    if not self.levels[d].chunk_loaded(ChunkPos { x: cx, z: cz }) {
                         return
                     }
                 }
@@ -86099,9 +86501,7 @@ impl Network {
                 }
                 let dropping = self.drop_tables(d, adjusted, x, y, z)
                 self.lend_breaking_player(con, d, dropping)
-                // Where its roll may be refused, the world's maps are lent for it too, as they were
-                // where it was rolled ahead of the break (CAL-1685); elsewhere as before.
-                let lent_drops = self.cancellable_loot() and self.maps_acquire(d)
+                let lent_drops = self.maps_acquire(d)
                 self.levels[d].refusing_drops = refusing
                 self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
                 self.levels[d].refusing_drops = false
@@ -99650,7 +100050,7 @@ impl Network {
                 self.plugins_at_profile_start()
                 self.profile_source = some((source, self.source_owner(source)))
                 self.perf_profile_owned = false
-                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, opts.local_only, opts.share)
+                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
                 return 1
             },
@@ -99740,6 +100140,10 @@ impl Network {
         }
     }
 
+    fn profile_will_upload(self, local_only: bool) -> bool {
+        return self.profiler.upload_enabled and not local_only and not self.link.replaying()
+    }
+
     fn finish_user_profile(mut self, source: Source, override_share: bool?, override_local: bool?) {
         let loc = self.source_locale(source)
         self.profile_source = none
@@ -99750,7 +100154,7 @@ impl Network {
         if let p = saved.copy() {
             self.profiler.last_path = some(p)
         }
-        let will_upload = self.profiler.upload_enabled and not res.local_only and not self.link.replaying()
+        let will_upload = self.profile_will_upload(res.local_only)
         for msg in format_profile_summary_in(res.copy(), saved.copy(), will_upload, res.share, self.profiler.upload_url.copy(), loc) {
             self.success(source, msg.copy(), false)
         }
@@ -108065,6 +108469,9 @@ impl Network {
         }
         // A quit handler changes the save, not the live entity or anyone's tab list.
         if departing { return true }
+        if was_spectator != (mode == GameType.Spectator) {
+            self.clear_waypoint_defaults()
+        }
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         var who: Uuid? = none
@@ -131343,6 +131750,7 @@ impl Network {
             profile = some(p.copy())
         }
         let p = profile else return fresh
+        _ = self.choices.remove(p.id.to_string())
         let d = con.player.dim
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
@@ -135031,6 +135439,28 @@ fn min(a: i32, b: i32) -> i32 {
 
 fn max(a: i32, b: i32) -> i32 {
     return if a > b { a } else { b }
+}
+
+fn watchdog_type_counts(types: List<String>) -> String {
+    var order = StringOpenHashSet.new()
+    var counts = Map<String, usize>()
+    for name in types {
+        _ = order.add(name.copy())
+        counts.insert(name.copy(), (counts.get(name) ?? 0) + 1)
+    }
+    var rows = List<(String, usize, usize)>()
+    var names = order.values()
+    names.reverse()
+    for name in names {
+        rows.push((name.copy(), counts[name], rows.len()))
+    }
+    rows.sort_by(|a, b| if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) })
+    var top = List<String>()
+    for i in 0..rows.len().min(5) {
+        let (name, count, _) = rows[i]
+        top.push("{name}:{count}")
+    }
+    return top.join(",")
 }
 
 // The player as the login listener's `getUserName` gives them: the name they gave and the
@@ -140209,6 +140639,32 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
 }
 
 @test
+fn profile_command_reports_uploads_off() {
+    for replay in [false, true] {
+        let net = Net.new()!
+        let (network, _, _) = connected_server(net)
+        var server = network
+        let dir = temp_dir()!
+        var logs = List<Entry>()
+        server.set_access(Access.load(dir.copy(), false, mut logs))
+        server.profiler.upload_enabled = replay
+        if replay {
+            var recording = Link.record(net)
+            server.link = Link.replay(recording.take_log())!
+        }
+        let source = server.console_source()
+        _ = server.profile_command(source, ProfileAction.Start(String("--share")))!
+        let started = server.take_logs()
+        assert(started.any(|entry| entry.message.contains("[uploads off]")))
+        _ = server.profile_command(source, ProfileAction.Stop(String()))!
+        let stopped = server.take_logs()
+        remove_dir_all(dir)!
+        assert(stopped.any(|entry| entry.message.contains("Profile uploads are off")))
+        assert(server.profiler.last_path != none and server.profile_uploads.is_empty())
+    }
+}
+
+@test
 fn loopback_work_reports_dimensions_without_entity_stores() {
     let net = Net.new()!
     let (server, _, _) = connected_server(net)
@@ -140307,6 +140763,35 @@ fn ticking_server(net: Net) -> (Network, usize) {
     server.connections[conn.slot()] = some(con)
     server.set_entity_slot(2, conn.slot())
     return (server, conn.slot())
+}
+
+@test
+fn game_test_waits_for_chunk_entities() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    let pos = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(pos, true)
+    server.levels[0].pump()
+    assert(server.levels[0].peek_chunk(pos))
+    server.levels[0].put_block_entity_tag(4, 64, 4, parse_snbt(#"{id:"minecraft:test_instance_block",data:{size:[I;1,1,1]}}"#)!)
+    assert(server.test_block_at(0, 4, 64, 4) != none)
+    server.levels[0].entities_load = true
+    server.levels[0].entities_loaded(pos.pack(), false)
+    server.tests.runs.push(TestRun {
+        def: TestDef { id: "minecraft:always_pass", kind: "minecraft:function", function: "minecraft:always_pass" },
+        pos: some((4, 64, 4)),
+        placed: true,
+        tick: -2,
+    })
+
+    assert(server.levels[0].entities_ticking_status(pos) and not server.levels[0].chunk_loaded(pos))
+    server.tick_test_run(0)
+    assert(not server.tests.runs[0].chunks_loaded and server.tests.runs[0].tick == -2)
+
+    server.levels[0].entities_loaded(pos.pack(), true)
+    server.tick_test_run(0)
+    assert(server.tests.runs[0].chunks_loaded and server.tests.runs[0].tick == -1)
 }
 
 // A real entity's spawn with network ID `id`, as `send_bytes` and the paths around it read one.
@@ -141183,6 +141668,37 @@ fn plugin_entity_removed_before_respawn() {
 }
 
 @test
+fn plugin_spectator_change_clears_waypoint_cache() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var mover = server.connections[slot].take()!
+    let (other, at) = ticking_server(net)
+    var second = other
+    var nearby = second.connections[at].take()!
+    nearby.player.entity_id = 3
+    nearby.profile = some(GameProfile.offline("Alex"))
+    nearby.carried.adopting = true
+    let raw = plugin_player(nearby)
+    while server.connections.len() <= at { server.connections.push(none) }
+    server.connections[at] = some(nearby)
+    server.set_entity_slot(3, at)
+    for mode in [GameType.Spectator, GameType.Survival] {
+        server.waypoint_defaults_valid = true
+        let (before, bounds) = server.waypoint_dim_state(0, mover)
+        assert(before == (mode == GameType.Spectator) and before == (bounds != none))
+        assert(server.waypoint_defaults_dim.len() == 1 and server.waypoint_bounds_dim.len() == 1)
+        if let d = mut server.driver.value { d.host.player_changes.push((0, PlayerChange.Mode(raw, mode))) }
+        server.finish_walk(mut mover)
+        assert(mover.player.mode == GameType.Survival and server.connections[at]!.player.mode == mode)
+        assert(not server.waypoint_defaults_valid and server.waypoint_defaults_dim.is_empty() and server.waypoint_bounds_dim.is_empty())
+        let (after, new_bounds) = server.waypoint_dim_state(0, mover)
+        assert(after != before and after == (new_bounds != none))
+    }
+}
+
+@test
 fn plugin_spectator_visibility() {
     for invisible in [false, true] {
         let net = Net.new()!
@@ -141577,6 +142093,23 @@ fn followers_across_player_turn() {
     assert(cached_after[0].vx == 0.25 and cached_after[0].vz == -0.5)
     assert(server.entities[0]!.list.players_now[0].vx == 0.25 and server.entities[0]!.list.players_now[0].vz == -0.5)
     server.end_items(0)
+}
+
+// Who's behind damage `source` against an armor stand, `StandHurter`: a mob, where
+// `mob_griefing` is off, which the armor stand ignores.
+fn stand_hurter_of(source: Damage, mob_griefing: bool) -> StandHurter {
+    return StandHurter { mob_without_griefing: source.mob_cause() and not mob_griefing }
+}
+
+@test
+fn stand_hurter_of_damage() {
+    let player = Damage { kind: 0, player: some((1i64, 2i64)) }
+    let mob = Damage { kind: 0, living_cause: true }
+    let stand = Damage { kind: 0, living_cause: true, stand_cause: true }
+    assert(not stand_hurter_of(player, false).mob_without_griefing)
+    assert(stand_hurter_of(mob, false).mob_without_griefing)
+    assert(not stand_hurter_of(mob, true).mob_without_griefing)
+    assert(not stand_hurter_of(stand, false).mob_without_griefing)
 }
 
 // The player's motion as the push `k` leaves it, `knock_motion`, or as `answer` has it where that's

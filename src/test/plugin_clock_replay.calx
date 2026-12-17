@@ -14,7 +14,7 @@ import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{CPU_MARK, Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
 import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, NativeTiming, tick_cutoff_ns}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
 import plugin.permissions.{Answer}
 import plugin.service_host.{Snapshot}
@@ -30,6 +30,8 @@ import std.json.{Json, parse}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
 import test.support.plugin_fixture.{fixture_runtimes}
 
@@ -804,6 +806,69 @@ fn mob_call() -> MobCall {
     return MobCall { entity: 0, acting: false, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) }
 }
 
+fn clocks_across_host_swap(run: String, fixtures: String) {
+    var before = scene_host(run.copy(), fixtures.copy(), "stall", "swap-record-before", none, 100, 1000, 60, false)
+    var after = scene_host(run.copy(), fixtures.copy(), "stall", "swap-record-after", none, 100, 1000, 60, false)
+    before.use_set_clock()
+    after.use_set_clock()
+    assert(before.set_call_time("staller", 0, 0) and after.set_call_time("staller", 0, 0))
+    before.record_clocks()
+    let first = before.find("staller")!
+    let second = after.find("staller")!
+    assert(before.call(first, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, []).status == some(0))
+    let first_call = before.take_clock(first)
+    after.adopt_clocks(mut before)
+    assert(before.take_clocks().is_empty())
+    assert(after.call(second, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, []).status == some(0))
+    let second_call = after.take_clock(second)
+    let tape = after.take_clocks()
+    var want: List<u8> = [CPU_MARK]
+    want.extend(encode([Decision.Call(first_call), Decision.Call(second_call)]))
+    assert(tape == want, "a host swap lost part of the recording")
+    before.shutdown()
+    after.shutdown()
+
+    var replay = scene_host(run.copy(), fixtures.copy(), "stall", "swap-replay-before", none, 100, 1000, 60, true)
+    var next = scene_host(run, fixtures, "stall", "swap-replay-after", none, 100, 1000, 60, true)
+    assert(replay.replay_clocks(tape))
+    let i = replay.find("staller")!
+    let j = next.find("staller")!
+    assert(replay.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, []).status == some(0))
+    assert(replay.clocks_unmatched() == (0u64, 1usize))
+    next.adopt_clocks(mut replay)
+    assert(replay.clocks_unmatched() == (0u64, 0usize))
+    assert(next.clocks_unmatched() == (0u64, 1usize))
+    assert(next.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, []).status == some(0))
+    assert(next.clocks_unmatched() == (0u64, 0usize))
+    replay.shutdown()
+    next.shutdown()
+}
+
+fn wasm_clock_after_reload(run: String, fixtures: String, wasm: String) {
+    var host = scene_host(run, fixtures, "stall", "wasm-clock-reload", some(wasm.copy()), 100, 1000, 60, false)
+    let i = host.find("staller")!
+    host.force_clock(i, some(Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 128 }))
+    let forced = host.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
+    assert(forced.fault!.kind == FaultKind.OutOfFuel and host.take_clock(i).fuel == 128)
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("staller")]), false) else panic("the clock fixture wasn't made ready for reload")
+    let start = unsafe { Instant.now() }
+    while host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the clock fixture never finished reloading")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    var reloaded = false
+    for notice in host.take_notices() {
+        if let Notice.Reloaded(id, _, _, runtime, _) = notice { reloaded = id == "staller" and runtime == "wasm" }
+    }
+    assert(reloaded, "the clock fixture wasn't reloaded on WASM")
+    host.new_tick()
+    let fresh = host.find("staller")!
+    let clean = host.call(fresh, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 100, [])
+    assert(clean.status == some(0) and clean.fault == none, "the reloaded WASM instance kept the last call's forced limit")
+    host.shutdown()
+}
+
 // What the clock decided of one call never carries over to the next, though after a taped call
 // the verdict stays on its guard for a `mob_ai` call's own record to take: each call clears it
 // before it runs or is skipped. A task runs over its 5 ms, and in the same tick a `mob_ai` call
@@ -1004,8 +1069,10 @@ fn exercise(dir: String, runtime: String) {
     if let lib = wasm {
         wasm_import_deadline(run.copy(), fixtures.copy(), lib.copy())
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
+        wasm_clock_after_reload(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {
+        clocks_across_host_swap(run.copy(), fixtures.copy())
         verdicts_never_carry_over(run.copy(), fixtures.copy())
         native_poll_replay(run.copy(), fixtures.copy())
         profiled_live(v, run.copy(), fixtures.copy())

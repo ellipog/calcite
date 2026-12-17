@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
 import { ReleaseRow } from '@/components/store/studio/project';
+import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
@@ -32,6 +33,8 @@ import {
 	withEdit,
 	isPageLink,
 	linesOf,
+	cropAxis,
+	dragged,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -43,8 +46,11 @@ import {
 	profileProblems,
 	projectsOf,
 	removeDraft,
+	runCropSave,
 	saveDraft,
+	saveCrop,
 	saveProfile,
+	setFocus,
 	STATUSES,
 	tomlString,
 	uploadBundle,
@@ -52,7 +58,11 @@ import {
 	type Draft,
 	type MediaItem,
 	type Upload,
+	TRAILER_MB,
+	trailerOf,
+	trailerProblem,
 } from './studio';
+import { clock, nextRate, RATES, seekStep } from './player';
 import { studioPath } from './config';
 import { CATEGORIES } from './listing';
 
@@ -99,7 +109,7 @@ function upload(over: Partial<Upload> = {}): Upload {
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
 
 function media(over: Partial<MediaItem>): MediaItem {
-	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
+	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, focus: 50, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
 }
 
 test('uploads follows the pages to the end', async () => {
@@ -176,6 +186,125 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('a banner crop counts as saved only once the directory takes it', async () => {
+	const kept: number[] = [];
+	const digest = 'b'.repeat(64);
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	await assert.rejects(
+		saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)),
+		(e: unknown) => e instanceof ApiError && e.status === 400,
+	);
+	assert.equal(kept.length, 0);
+	globalThis.fetch = (async () => {
+		throw new TypeError('offline');
+	}) as unknown as typeof fetch;
+	await assert.rejects(saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)), TypeError);
+	assert.equal(kept.length, 0);
+	const sent = fake([{ changed: true }]);
+	await saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f));
+	assert.deepEqual(kept, [30]);
+	assert.equal(sent[0].url, `/api/v1/ids/teacup/media/${digest}`);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 30 }));
+	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('a busy crop save does not send the discarded value and can save the latest value when free', async () => {
+	const sent = fake([{ changed: true }]);
+	const saved: number[] = [];
+	let reloads = 0;
+	const save = (focus: number) => () => saveCrop('tok', 'teacup', 'b'.repeat(64), focus, (f) => saved.push(f));
+	const reload = async () => { reloads++; };
+	assert.equal(await runCropSave(async () => false, save(30), reload), 'busy');
+	assert.deepEqual(saved, []);
+	assert.equal(sent.length, 0);
+	assert.equal(reloads, 0);
+	assert.equal(await runCropSave(async (action) => { await action(); return true; }, save(40), reload), 'saved');
+	assert.deepEqual(saved, [40]);
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 40 }));
+	assert.equal(reloads, 1);
+});
+
+test('a rejected crop save stays unsaved and the same value can be retried', async () => {
+	const saved: number[] = [];
+	const save = () => saveCrop('tok', 'teacup', 'b'.repeat(64), 30, (f) => saved.push(f));
+	const reload = async () => {};
+	const run = async (action: () => Promise<void>) => {
+		try {
+			await action();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	assert.equal(await runCropSave(run, save, reload), 'failed');
+	assert.deepEqual(saved, []);
+	fake([{ changed: true }]);
+	assert.equal(await runCropSave(run, save, reload), 'saved');
+	assert.deepEqual(saved, [30]);
+});
+
+test('the banner is cropped on the side its frame cuts, and a drag moves the crop across what is cut', async () => {
+	assert.equal(cropAxis(1920, 1080), 'y');
+	assert.equal(cropAxis(3000, 1000), 'x');
+	assert.equal(cropAxis(2000, 1000), null);
+	assert.equal(dragged(50, 0, 200), 50);
+	assert.equal(dragged(50, 100, 200), 0);
+	assert.equal(dragged(50, -40, 200), 70);
+	assert.equal(dragged(10, 100, 200), 0);
+	assert.equal(dragged(90, -100, 200), 100);
+	assert.equal(dragged(50, 1, 3), 17);
+	const sha = 'b'.repeat(64);
+	const sent = fake([{ changed: true }]);
+	await setFocus('t', 'teacup', sha, 30);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.ok(sent[0].url.endsWith(`/ids/teacup/media/${sha}`), sent[0].url);
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { focus: 30 });
+});
+
+test('the trailer in review plays first, and a file the directory would refuse is caught first', () => {
+	const list = [media({ sha256: 't1', kind: 'trailer', type: 'webm', state: 'approved' }), media({ sha256: 't2', kind: 'trailer', type: 'webm', state: 'pending' })];
+	assert.equal(trailerOf(list)?.sha256, 't2');
+	assert.equal(trailerOf(list.slice(0, 1))?.sha256, 't1');
+	assert.equal(trailerOf([media({ sha256: 'i', kind: 'icon' })]), null);
+	assert.equal(galleryOf(list).length, 0);
+
+	const file = (type: string, name = 'clip.webm', size = 1024) => ({ type, name, size });
+	assert.equal(trailerProblem(file('video/webm')), null);
+	assert.equal(trailerProblem(file('', 'CLIP.WEBM')), null, 'a WebM the browser has no type for');
+	assert.equal(trailerProblem(file('video/mp4', 'clip.mp4')), 'type');
+	assert.equal(trailerProblem(file('', 'clip.mkv')), 'type');
+	assert.equal(trailerProblem(file('video/webm', 'clip.webm', TRAILER_MB * 1024 * 1024)), null);
+	assert.equal(trailerProblem(file('video/webm', 'clip.webm', TRAILER_MB * 1024 * 1024 + 1)), 'size');
+	const read = (duration: number, width = 1920, height = 1080) => trailerProblem(file('video/webm'), { duration, width, height });
+	assert.equal(read(60), null);
+	assert.equal(read(60.5), 'length');
+	assert.equal(read(Infinity), null, 'a length the browser cannot tell is left to the directory');
+	assert.equal(read(10, 1080, 1920), null, 'portrait');
+	assert.equal(read(10, 1921, 1080), 'frame');
+	assert.equal(read(10, 1440, 1440), 'frame');
+});
+
+test('the player counts time in minutes and steps through its speeds', () => {
+	assert.equal(clock(0), '0:00');
+	assert.equal(clock(9.9), '0:09');
+	assert.equal(clock(75), '1:15');
+	assert.equal(clock(NaN), '0:00');
+	assert.equal(clock(-3), '0:00');
+	assert.deepEqual(
+		RATES.map((r) => nextRate(r)),
+		[0.75, 1, 1.25, 1.5, 2, 0.5],
+	);
+	assert.equal(nextRate(3), 0.5, 'an unknown speed starts over');
+	assert.equal(seekStep(60), 5);
+	assert.equal(seekStep(20), 2);
+	const closed = renderToStaticMarkup(createElement(TrailerButton, { name: 'Pillow Ferry', src: 'https://media.example.invalid/t.webm', label: STORE_EN.page.play }));
+	assert.match(closed, /<button type="button" class="play">/);
+	assert.ok(closed.includes(STORE_EN.page.play));
+	assert.ok(!closed.includes('<video'), 'the video loads only once opened');
 });
 
 test('projects group uploads by ID and take their state from them', () => {
