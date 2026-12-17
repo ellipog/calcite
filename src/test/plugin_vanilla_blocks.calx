@@ -14,30 +14,33 @@ import java.uuid.{Uuid}
 import pack.resources.{KnownPack}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.block_views.{BlockView}
+import plugin.bundle.{native_ext, target}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{Def, PluginRegistries, state_values}
 import plugin.virtual.{FAKE_FIRST, read_spec}
 import plugin.wasm.{WasmConfig}
-import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.common.{ClientInformation, ClientboundResourcePackPush, ResourcePackAction, ServerboundClientInformation, ServerboundCustomPayload, ServerboundResourcePack}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundSetEntityData, ServerboundCommandSuggestion}
+import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSetEntityData, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
-import nbt.snbt.{parse}
 import server.commands.{tree}
 import server.link.{Link}
 import server.network.{encode_play}
+import server.plugin_resource_pack.{Settings as PackSettings, settings as pack_settings}
+import nbt.snbt.{parse}
 import std.bytes.{from_hex}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, read, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.nbt.{encode_any, parse_snbt}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
+import std.zip.{Writer as ZipWriter}
 import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, chunks_received, named, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
@@ -78,7 +81,7 @@ fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
 
 impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        let lamp = status(ctx, "lamp", "\{template: 'minecraft:redstone_lamp', properties: \{lit: ['false', 'true']\}, default: \{lit: 'false'\}\}")
+        let lamp = status(ctx, "lamp", "\{template: 'minecraft:redstone_lamp', display: 'glow:lamp', properties: \{lit: ['false', 'true']\}, default: \{lit: 'false'\}\}")
         let slab = status(ctx, "slab", "\{template: 'minecraft:oak_slab', properties: \{type: ['bottom', 'top', 'double'], waterlogged: ['true', 'false']\}, default: \{type: 'bottom', waterlogged: 'false'\}\}")
         let door = status(ctx, "door", "\{template: 'minecraft:oak_door', properties: \{facing: ['north', 'south', 'west', 'east'], half: ['upper', 'lower'], hinge: ['left', 'right'], open: ['true', 'false'], powered: ['true', 'false']\}\}")
         let bright = status(ctx, "bright", "\{template: 'minecraft:redstone_lamp', properties: \{lit: ['false', 'true']\}, states: [\{when: \{lit: 'true'\}, light: 12\}]\}")
@@ -87,7 +90,7 @@ impl Part for Content {
         let facing = status(ctx, "facing", "\{template: 'minecraft:stone', shown: 'minecraft:stone[facing=up]'\}")
         try ctx.log(LOG_LEVEL_INFO, "accepted {lamp} {slab} {door}")
         try ctx.log(LOG_LEVEL_INFO, "refused {bright} {pane} {nowhere} {facing}")
-        _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "zone", nbt("\{template: 'minecraft:interaction', width: 0f, height: 0f, data: [\{name: 'private', index: 11, serializer: 1, codec: 'varint', default: 9\}, \{name: 'response', index: 10, serializer: 8, codec: 'bool', default: 1b\}, \{name: 'width', index: 8, serializer: 3, codec: 'float', default: 2.0f\}]\}"))
+        _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "zone", nbt("\{template: 'minecraft:interaction', display: 'glow:lamp', width: 0f, height: 0f, data: [\{name: 'private', index: 11, serializer: 1, codec: 'varint', default: 9\}, \{name: 'response', index: 10, serializer: 8, codec: 'bool', default: 1b\}, \{name: 'width', index: 8, serializer: 3, codec: 'float', default: 2.0f\}]\}"))
     }
 }
 "#
@@ -154,11 +157,24 @@ fn remap(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
 }
 "#
 
+// The server, with the plugins' blocks, and the plugins' registries and what they logged as they
+// loaded.
 fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, replay: bool = false) -> PluginHost {
     let source = join(dir.copy(), "plugins")
     let plugins = join(dir.copy(), "plugins-{instance}")
     copy_dir_all(source, plugins.copy())!
-    var settings = Settings { dir: plugins.copy(), universe: dir.copy(), cache: join(dir.copy(), "cache-{instance}"), reports: join(dir.copy(), "reports"), replays: replay }
+    let manifest = join(plugins.copy(), "glow.toml")
+    let ext = if runtime == "wasm" { "wasm" } else { native_ext() }
+    let binary = join(plugins.copy(), "glow.{ext}")
+    let entry = if runtime == "wasm" { String("plugin.wasm") } else { "native/{target()}.{ext}" }
+    var zip = ZipWriter.new()
+    zip.add("plugin.toml", read(manifest.copy())!)
+    zip.add(entry, read(binary.copy())!)
+    zip.add("assets/glow/items/lamp.json", "\{\"model\":\{\"type\":\"minecraft:model\",\"model\":\"minecraft:block/redstone_lamp\"\}\}".to_bytes())
+    write(join(plugins.copy(), "glow.calcite"), zip.finish())!
+    remove_file(manifest)!
+    remove_file(binary)!
+    var settings = Settings { dir: plugins.copy(), universe: dir.copy(), cache: join(dir.copy(), "cache-{instance}"), reports: join(dir.copy(), "reports"), replays: replay, resource_assets: true }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" {
         settings.wasm = some(WasmConfig { allow_download: true })
@@ -174,8 +190,6 @@ fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, 
     return host
 }
 
-// The server, with the plugins' blocks, and the plugins' registries and what they logged as they
-// loaded.
 fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
     var host = load_host(boot, dir.copy(), runtime.copy(), String("blocks"))
     let startup = host.take_notices()
@@ -186,9 +200,17 @@ fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<Plugin
     // thread compressed it to.
     var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true, 256)
     server.install_plugins(host)
+    server.start_plugin_resource_pack(local_pack())
     let port = server.listen("127.0.0.1", 0)!
     let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     return (rig, plugins, texts(startup))
+}
+
+fn local_pack() -> PackSettings {
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    reserved.free()
+    return pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!
 }
 
 fn plugin_data(boot: VanillaBoot, plugins: own Shared<PluginRegistries>) -> Vanilla {
@@ -206,6 +228,8 @@ fn entity_views(dir: String, runtime: String) {
     var server = open_server_on(plugin_data(boot, plugins.bindings.custom.copy()), Link.record(net), world.copy(), true)
     server.install_plugins(plugins)
     let port = server.listen("127.0.0.1", 0)!
+    let pack = local_pack()
+    server.start_plugin_resource_pack(pack.copy())
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     rig.console("gamerule spawn_mobs false")
     let viewer = rig.configure("Steve")
@@ -217,6 +241,21 @@ fn entity_views(dir: String, runtime: String) {
     rig.tick()
     let kind = rig.server.entity_type_for_test("minecraft:interaction")
     let id = zone_packets(rig, viewer, since, kind)
+    let display = rig.server.entity_type_for_test("minecraft:item_display")
+    assert(display_ids(rig, viewer, 0, display).is_empty(), "display before the viewer loaded its pack")
+    let offer = display_offer(rig, viewer)
+    rig.send(viewer, packet(ServerboundResourcePack { pack: offer, action: ResourcePackAction.Accepted }, State.Play))
+    rig.tick()
+    assert(display_ids(rig, viewer, 0, display).is_empty(), "accepted isn't loaded")
+    rig.send(viewer, packet(ServerboundResourcePack { pack: offer, action: ResourcePackAction.SuccessfullyLoaded }, State.Play))
+    rig.tick()
+    let shown = display_ids(rig, viewer, 0, display)
+    assert(shown.len() == 1 and shown[0] != id, "expected one separate item display: {shown}")
+    exact_display_packets(rig, viewer, shown[0], "8080fcff0b0000000000000000ffffffffbfff00004b3ff0000000000000c04e0000000000003ff00000000000000000000000")
+    rig.send(viewer, packet(ServerboundResourcePack { pack: offer, action: ResourcePackAction.Discarded }, State.Play))
+    rig.tick()
+    assert(display_removed(rig, viewer, shown[0]), "discarding the pack left the display behind")
+    rig.server.stop_plugin_resource_pack()
     stopped(mut rig)
     _ = rig.server.take_logs()
     let tape = rig.server.take_log()
@@ -225,9 +264,10 @@ fn entity_views(dir: String, runtime: String) {
     let replay_host = load_host(boot, dir.copy(), runtime.copy(), "entity-replay-{workers}", true)
     var replay = open_server_on(plugin_data(boot, replay_host.bindings.custom.copy()), Link.replay(tape)!, join(dir.copy(), "entity-replay-{workers}"), true, false)
     replay.install_plugins(replay_host)
+    replay.start_plugin_resource_pack(pack.copy())
     let report = replay.replay_all()
     assert(report.same(), report.to_string())
-    println("{runtime} entity template on {workers} workers: {report.to_string()}")
+    println("{runtime} entity display on {workers} workers: {report.to_string()}")
     if let driver = mut replay.driver.value { driver.host.shutdown() }
 
     let resumed_net = Net.new()!
@@ -236,18 +276,29 @@ fn entity_views(dir: String, runtime: String) {
     var resumed = open_server_on(plugin_data(boot, resumed_host.bindings.custom.copy()), Link.live(resumed_net), world.copy(), false)
     resumed.install_plugins(resumed_host)
     let resumed_port = resumed.listen("127.0.0.1", 0)!
+    resumed.start_plugin_resource_pack(pack)
     var again = Rig { net: resumed_net, server: resumed, port: resumed_port, clients: [], now: 0, loud: false }
     let who = again.configure("Steve")
     again.clients[who].play_bytes = some([])
     again.finish_join(who)
     again.tick()
     _ = zone_packets(again, who, 0, kind)
+    assert(display_ids(again, who, 0, display).is_empty(), "display was saved with the zone")
+    let renewed = display_offer(again, who)
+    again.send(who, packet(ServerboundResourcePack { pack: renewed, action: ResourcePackAction.SuccessfullyLoaded }, State.Play))
+    again.tick()
+    assert(display_ids(again, who, 0, display).len() == 1, "loading the pack didn't restore the zone's display")
     let modded = again.configure("Alex")
     again.clients[modded].play_bytes = some([])
     let mapped = 240u8
     assert(again.server.remap_entity_types(String("Alex"), [u8.wrap(custom_type), u8.wrap(custom_type >> 8), u8.wrap(custom_type >> 16), u8.wrap(custom_type >> 24), mapped, 0, 0, 0]) == 0, "Alex's entity remap failed")
     again.finish_join(modded)
     _ = zone_packets(again, modded, 0, i32(mapped), true)
+    let modded_offer = display_offer(again, modded)
+    again.send(modded, packet(ServerboundResourcePack { pack: modded_offer, action: ResourcePackAction.SuccessfullyLoaded }, State.Play))
+    again.tick()
+    assert(display_ids(again, modded, 0, display).is_empty(), "a remapped client was sent the zone's display")
+    again.server.stop_plugin_resource_pack()
     stopped(mut again)
     if let driver = mut again.server.driver.value { driver.host.shutdown() }
 
@@ -260,6 +311,62 @@ fn entity_views(dir: String, runtime: String) {
     let logs = bare.server.take_logs()
     assert(logs.any(|entry| entry.message == "Skipping Entity with id glow:zone"), "entity {id} didn't log the vanilla skip: {logs}")
     stopped(mut bare)
+}
+
+fn display_offer(rig: Rig, at: usize) -> Uuid {
+    for (pid, bytes) in rig.clients[at].play_bytes! {
+        if pid == ClientboundResourcePackPush.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            return ClientboundResourcePackPush.read(mut r)!.pack
+        }
+    }
+    panic("no plugin pack offered")
+}
+
+fn display_ids(rig: Rig, at: usize, since: usize, kind: i32) -> List<i32> {
+    var ids = List<i32>()
+    let raw = rig.clients[at].play_bytes else panic("no packets kept")
+    for i in since..raw.len() {
+        let (pid, bytes) = raw[i].copy()
+        if pid != ClientboundAddEntity.id(State.Play) { continue }
+        var r = Reader.new(bytes)
+        let add = ClientboundAddEntity.read(mut r)!
+        var body = Reader.new(add.body)
+        _ = body.uuid()!
+        if body.varint()! == kind { ids.push(add.entity_id) }
+    }
+    return ids
+}
+
+fn display_removed(rig: Rig, at: usize, wire: i32) -> bool {
+    for (pid, bytes) in rig.clients[at].play_bytes! {
+        if pid != ClientboundRemoveEntities.id(State.Play) { continue }
+        var r = Reader.new(bytes.copy())
+        let removed = ClientboundRemoveEntities.read(mut r)!
+        if removed.entity_ids.contains(wire) { return true }
+    }
+    return false
+}
+
+// Payloads from the Vanilla 26.4 play codecs, without the packet ID.
+fn exact_display_packets(rig: Rig, at: usize, wire: i32, spawn: str) {
+    let expected_spawn = from_hex(String(spawn))!
+    let expected_data = from_hex(String("8080fcff0b170701910901000a09676c6f773a6c616d70ff"))!
+    var spawned = false
+    var populated = false
+    for (pid, bytes) in rig.clients[at].play_bytes! {
+        if pid != ClientboundAddEntity.id(State.Play) and pid != ClientboundSetEntityData.id(State.Play) { continue }
+        var r = Reader.new(bytes.copy())
+        if r.varint()! != wire { continue }
+        if pid == ClientboundAddEntity.id(State.Play) {
+            assert(bytes == expected_spawn, "display add_entity: {bytes}")
+            spawned = true
+        } else {
+            assert(bytes == expected_data, "display set_entity_data: {bytes}")
+            populated = true
+        }
+    }
+    assert(spawned and populated, "missing display spawn or metadata")
 }
 
 fn zone_packets(rig: Rig, viewer: usize, since: usize, kind: i32, modded: bool = false) -> i32 {
@@ -602,6 +709,14 @@ fn exercise(dir: String, runtime: String) {
     let sections = section_states(p.chunk.sections.copy())
     assert(sections[16].contains(lit_lamp) and sections[16].contains(top_slab) and sections[16].contains(door), "{runtime}: the blocks are sent in the chunk as {sections[16]}")
     assert(block_light(p, 1, 200, 1) == 15 and block_light(p, 9, 200, 9) == 12, "{runtime}: the lamps' light is {block_light(p, 1, 200, 1)} {block_light(p, 9, 200, 9)}")
+    let display = rig.server.entity_type_for_test("minecraft:item_display")
+    let second_offer = display_offer(rig, second)
+    rig.send(second, packet(ServerboundResourcePack { pack: second_offer, action: ResourcePackAction.SuccessfullyLoaded }, State.Play))
+    rig.tick()
+    let lamps = display_ids(rig, second, 0, display)
+    assert(lamps.len() == 1, "{runtime}: expected only the modeled lamp, got {lamps}")
+    exact_display_packets(rig, second, lamps[0], "8080fcff0b0000000000000000ffffffffbfff00004b3ff800000000000040691000000000003ff80000000000000000000000")
+    assert(display_ids(rig, first, 0, display).is_empty(), "{runtime}: sent a display to a viewer without the pack")
 
     // A block set while both watch is sent to each as its shown state, from the one copy
     // translated for every such client.
@@ -614,6 +729,7 @@ fn exercise(dir: String, runtime: String) {
     let first_got = updates(rig, first, first_from, names.copy())
     let second_got = updates(rig, second, second_from, names.copy())
     assert(first_got == [lit_lamp] and second_got == [lit_lamp], "{runtime}: the block set while both watch was sent as {first_got} and {second_got}, not {lit_lamp}")
+    assert(display_ids(rig, second, second_from, display).len() == 1, "{runtime}: no display for the newly placed lamp")
     mixed_updates(mut rig, [first, second], lit, lit_lamp, bright, names)
 
     // A plugin's fake falling block of a custom state is sent as its shown state, as a real one is.
@@ -660,6 +776,9 @@ fn exercise(dir: String, runtime: String) {
     }
     let alex_got = spawn_chunk(rig, second, alex_from, names.copy()) ?? panic("{runtime}: Alex wasn't sent chunk 0 0 after the door shut")
     assert(state_at(alex_got, 2, 200, 2) == shut_door and state_at(alex_got, 1, 200, 1) == lit_lamp, "{runtime}: Alex was sent {state_at(alex_got, 2, 200, 2)} {state_at(alex_got, 1, 200, 1)} after the door shut, not {shut_door} {lit_lamp}")
+    assert(display_removed(rig, second, lamps[0]), "{runtime}: leaving the chunk kept its display")
+    let returned_lamps = display_ids(rig, second, alex_from, display)
+    assert(returned_lamps.len() == 2, "{runtime}: returning to the chunk didn't restore both displays")
     same_as_server(runtime.copy(), view.copy(), alex_got, server_chunk(mut rig))
     // `/fill` sets its blocks its own way, and lets the body Alex was sent go as a block set
     // does: Alex, back again after glass is filled in, is sent the glass.
@@ -675,6 +794,8 @@ fn exercise(dir: String, runtime: String) {
     }
     let filled = spawn_chunk(rig, second, alex_again, names.copy()) ?? panic("{runtime}: Alex wasn't sent chunk 0 0 after the fill")
     assert(state_at(filled, 7, 200, 7) == glass and state_at(filled, 2, 200, 2) == shut_door, "{runtime}: Alex was sent {state_at(filled, 7, 200, 7)} {state_at(filled, 2, 200, 2)} after the fill, not {glass} {shut_door}")
+    let filled_lamps = display_ids(rig, second, alex_again, display)
+    assert(filled_lamps.len() == 2, "{runtime}: expected both displays after the next chunk send")
     same_as_server(runtime.copy(), view.copy(), filled, server_chunk(mut rig))
     // A custom block taken away and one placed, then Steve back again, whose translated body's
     // kept: Wes, sent the rest at last, is sent that body, with the blocks as they are now.
@@ -685,6 +806,7 @@ fn exercise(dir: String, runtime: String) {
     for _ in 0..3 {
         rig.tick()
     }
+    assert(display_removed(rig, second, filled_lamps[0]) and not display_removed(rig, second, filled_lamps[1]), "{runtime}: removed the wrong lamp display")
     let steve_again = kept_count(rig, first)
     away_and_back(mut rig, first, true)
     for _ in 0..3 {
@@ -731,14 +853,37 @@ fn exercise(dir: String, runtime: String) {
     }
     assert(told, "{runtime}: the client wasn't told the chunk couldn't be encoded")
     assert(rig.clients[third].closed, "{runtime}: the connection wasn't closed")
+    rig.server.stop_plugin_resource_pack()
     stopped(mut rig)
+    if let driver = mut rig.server.driver.value { driver.host.shutdown() }
+
+    let resumed_host = load_host(inputs, dir.copy(), runtime.copy(), "blocks-resume")
+    let resumed_net = Net.new()!
+    var resumed = open_server_on(plugin_data(inputs, resumed_host.bindings.custom.copy()), Link.live(resumed_net), join(dir, "world"), false)
+    resumed.install_plugins(resumed_host)
+    resumed.start_plugin_resource_pack(local_pack())
+    let resumed_port = resumed.listen("127.0.0.1", 0)!
+    var again = Rig { net: resumed_net, server: resumed, port: resumed_port, clients: [], now: 0, loud: false }
+    let who = again.configure("Wes")
+    again.clients[who].play_bytes = some([])
+    again.finish_join(who)
+    again.tick()
+    assert(again.server.block_state_for_test(0, 6, 200, 6) == unlit, "{runtime}: saving changed the custom lamp's state")
+    assert(display_ids(again, who, 0, display).is_empty(), "{runtime}: displays were saved with the blocks")
+    let offer = display_offer(again, who)
+    again.send(who, packet(ServerboundResourcePack { pack: offer, action: ResourcePackAction.SuccessfullyLoaded }, State.Play))
+    again.tick()
+    assert(display_ids(again, who, 0, display).len() == 2, "{runtime}: loading the pack didn't restore the block displays")
+    again.server.stop_plugin_resource_pack()
+    stopped(mut again)
+    if let driver = mut again.server.driver.value { driver.host.shutdown() }
 }
 
 fn mixed_updates(rig: mut Rig, vanilla_clients: List<usize>, lit: u32, shown: u32, mapped_lit: u32, names: List<String>) {
     let mapped = rig.begin_configuration(String("Mapped"))
     rig.send(mapped, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
     rig.send(mapped, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "bright:remap".to_bytes() }, State.Configuration))
-    rig.send(mapped, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4" }] }, State.Configuration))
+    rig.send(mapped, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
     rig.until_finished(mapped)
     rig.clients[mapped].play_bytes = some([])
     rig.finish_join(mapped)
@@ -752,11 +897,16 @@ fn mixed_updates(rig: mut Rig, vanilla_clients: List<usize>, lit: u32, shown: u3
         }
     }
     assert(not rig.clients[mapped].closed and spawn_chunk(rig, mapped, 0, names) != none, "Mapped did not receive the watched chunk: closed={rig.clients[mapped].closed}, position={rig.clients[mapped].at}")
+    let chunk = spawn_chunk(rig, mapped, 0, names)!
+    let glow = state_at(chunk, 1, 200, 1)
+    let bright = state_at(chunk, 9, 200, 9)
+    assert(glow == mapped_lit and bright == lit, "mixed chunk for Mapped: {glow} and {bright}, expected {mapped_lit} and {lit}")
     var watchers = List<(usize, usize, u32)>()
     for at in vanilla_clients {
         watchers.push((at, kept_count(rig, at), shown))
     }
     watchers.push((mapped, kept_count(rig, mapped), mapped_lit))
+    let previous = rig.server.block_state_for_test(0, 4, 200, 3)
     assert(rig.server.set_block_pending_for_test(0, 4, 200, 3, lit), "setting the mixed-audience lamp")
     for _ in 0..3 {
         rig.tick()
@@ -765,6 +915,8 @@ fn mixed_updates(rig: mut Rig, vanilla_clients: List<usize>, lit: u32, shown: u3
         let got = updates(rig, at, from, names)
         assert(got == [want], "mixed fanout to {rig.clients[at].name}: {got}, expected {want}")
     }
+    assert(rig.server.set_block_pending_for_test(0, 4, 200, 3, previous), "restoring the mixed-audience lamp position")
+    rig.tick()
 }
 
 // The states the block updates the client `at` was sent from its packet `from` on have.

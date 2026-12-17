@@ -65,6 +65,12 @@ Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos,
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada). `mode: list` e `mode: below_name` aceitam `title` e um composto `scores` com até 64 nomes (até 40 bytes cada) associados a inteiros NBT. O maior identificador prevalece em cada posição de exibição. Ao removê-lo, volta a próxima sobreposição ou o objetivo atual do mundo.
 - `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
 
+`mode: sidebar` também aceita até 15 `entries` no lugar de `lines`. Cada composto tem um `label` de texto, um `score` inteiro NBT (que pode ser negativo) e um `number_format` opcional: `{mode:"blank"}` oculta o número, `{mode:"styled",style:{bold:1b}}` aplica um estilo e `{mode:"fixed",text:"Pontos"}` substitui o número por texto. Sem formato, o inteiro aparece sem estilo. Uma atualização que define `entries` substitui `lines`, e vice-versa.
+
+`mode: team` também aceita `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) e os booleanos do tipo byte NBT `friendly_fire` e `see_friendly_invisibles` (`0b` ou `1b`). O padrão é `always` para as regras e `0b` para os dois sinalizadores. Essas opções só são enviadas ao jogador que vê a sobreposição e não mudam as colisões nem o combate no servidor.
+
+`mode: hidden_players` recebe `players`, uma lista de até 64 UUIDs distintos de jogadores em formato de texto. Cada UUID fica fora da lista desse jogador enquanto algum objeto visível o ocultar, mesmo se o jogador ocultado se reconectar. Isso não remove o perfil nem afeta a entidade ou a skin. A entrada volta ao ocultar ou destruir o último objeto que a esconde, ou ao recarregar seu plugin. Uma reinicialização a quente mantém as ocultações dos plugins carregados e restaura as entradas ocultas apenas por plugins que não foram carregados.
+
 ## Blocos falsos {#fake-blocks}
 
 Um objeto de blocos falsos é um conjunto de estados de bloco num mundo:
