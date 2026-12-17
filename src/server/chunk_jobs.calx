@@ -47,7 +47,7 @@ import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report, panic_exception}
 import server.crash.{Category, CrashReport, ReportKind, chunk_file, sanitize_name}
-import server.i18n.{Locale, ParkEvent, ParkLine}
+import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
 import server.threads.{MAX_IO_WORKERS, MAX_IO_WORKERS_BULK, here}
 import std.net.{Waker}
@@ -2257,7 +2257,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.Park(pos, s.asked_saves, gen, parked))
             } else {
-                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
             }
         },
         Ask.ParkStarts(pos, gen, structures) => {
@@ -2272,7 +2272,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.ParkStarts(pos, s.asked_saves, gen, structures))
             } else {
-                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
             }
         },
         Ask.ParkBiomes(pos, gen, biomes, structures) => {
@@ -2287,7 +2287,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 s.latest_park.insert(key, (s.asked_saves, gen))
                 s.saves.send(Work.ParkBiomes(pos, s.asked_saves, gen, biomes, structures))
             } else {
-                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+                s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Closed)], []))
             }
         },
         Ask.Saved(pos, n, gen, bytes) => {
@@ -2330,7 +2330,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                 // saves (and drops stale full_unwritten/init_saved for gen == 0) while older held
                 // writes carry their own generation and never falsely ack newer saves (CAL-1879).
                 if gen != 0 or n >= (s.latest_save.get(key) ?? 0) {
-                    s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+                    s.gen.send(GenIn.Written([], [(key, gen, ParkFailure.Encode)], []))
                 }
             } else if gen > 0 and (s.written_gen.get(key) ?? 0) == 0 {
                 if let (pn, _) = s.latest_park.get(key) {
@@ -2742,7 +2742,7 @@ impl IoState {
         // (CAL-1046).
         if self.kept.contains(key) {
             _ = self.latest_park.remove(key)
-            self.gen.send(GenIn.Written([(key, HELD_GEN)], List<(i64, u64)>(), List<Entry>()))
+            self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
             return
         }
         let prev_gen = self.writes.gen_of(key)
@@ -2841,7 +2841,7 @@ impl IoState {
         self.parking.remove(key)
         _ = self.latest_park.remove(key)
         self.writes.remove(key, self.now_ns())
-        self.gen.send(GenIn.Written([(key, HELD_GEN)], List<(i64, u64)>(), List<Entry>()))
+        self.gen.send(GenIn.Written([(key, HELD_GEN)], [], []))
     }
 
     // An instance may keep the saves it accepted in memory till it's flushed, so a flush waiting
@@ -2858,7 +2858,7 @@ impl IoState {
                     self.tell_late(mut logged)
                     logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
                     on(logged, io_thread(), mut lines)
-                    self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
+                    self.gen.send(GenIn.Written([], [], lines))
                 },
             }
         }
@@ -2954,7 +2954,7 @@ impl IoState {
                 self.tell_late(mut logged)
                 logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
                 on(logged, io_thread(), mut lines)
-                self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
+                self.gen.send(GenIn.Written([], [], lines))
             },
         }
         let good = self.failed_writes.is_empty() and not self.sync_failed and (not self.writes.gated() or (self.gate_failed_from == 0 and self.writes.is_empty()))
@@ -2988,7 +2988,7 @@ impl IoState {
                     self.tell_late(mut logged)
                     logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
                     on(logged, io_thread(), mut lines)
-                    self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
+                    self.gen.send(GenIn.Written([], [], lines))
                 },
             }
         }
@@ -3400,7 +3400,7 @@ impl IoState {
             // Logged as a failed write's lines are.
             var lines = List<Entry>()
             on(logged, io_thread(), mut lines)
-            self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
+            self.gen.send(GenIn.Written([], [], lines))
         }
         self.sealed = true
         var reply = to
@@ -3545,7 +3545,7 @@ impl IoGenReader {
                     ks.push(k)
                 }
                 var fs = List<i64>()
-                for (f, _) in failed {
+                for (f, _, _) in failed {
                     fs.push(f)
                 }
                 some((ks, fs))
@@ -3557,7 +3557,7 @@ impl IoGenReader {
     pub fn next_written_gens(mut self) -> (List<(i64, u64)>, List<(i64, u64)>)? {
         let ev = self.rx.next() else return none
         return match ev {
-            GenIn.Written(keys, failed, _) => some((keys, failed)),
+            GenIn.Written(keys, failed, _) => some((keys, failed.map(|f| (f.0, f.1)))),
             _ => none,
         }
     }
@@ -3604,7 +3604,7 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     if not late.is_empty() {
         var lines = List<Entry>()
         on(late, io_thread(), mut lines)
-        gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
+        gen.send(GenIn.Written([], [], lines))
     }
 }
 
@@ -3622,10 +3622,10 @@ fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u
         let ig = if i < io_gens.len() { io_gens[i] } else { 0u64 }
         key_io_gen.insert(key, ig)
     }
-    var failed_set = Set<i64>()
+    var failed_reasons = Map<i64, String>()
     for (pos, e) in result.failed {
         let key = chunk_key(pos.x, pos.z)
-        failed_set.insert(key)
+        failed_reasons.insert(key, "{e}")
         let fg = key_io_gen.get(key) ?? 0
         let g = if fg == 0 { 1u64 } else { fg }
         if (failed_writes.get(key) ?? 0) < g {
@@ -3636,12 +3636,12 @@ fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u
         logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
         report_chunk_io(report, "Chunk save failure", "java.io.IOException: {e}", [], pos, mut logged)
     }
-    var failed = List<(i64, u64)>()
+    var failed = List<(i64, u64, ParkFailure)>()
     for i in 0..writes.len() {
         let key = chunk_key(writes[i].0.x, writes[i].0.z)
         let g = if i < gens.len() { gens[i] } else { 0u64 }
-        if failed_set.contains(key) {
-            failed.push((key, g))
+        if let why = failed_reasons.find(key) {
+            failed.push((key, g, ParkFailure.Store(why.copy())))
         } else {
             let wg = if i < io_gens.len() { io_gens[i] } else { 0u64 }
             if let fg = failed_writes.get(key) {
@@ -4556,7 +4556,7 @@ enum GenIn {
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
-    Written(List<(i64, u64)>, List<(i64, u64)>, List<Entry>)
+    Written(List<(i64, u64)>, List<(i64, u64, ParkFailure)>, List<Entry>)
     // A pending partial save `(key, gen)` was replaced or superseded by a newer level write
     // (`gen == 0`); `flushed` is true if the newer write already left `PendingWrites` (CAL-1879).
     Superseded(i64, u64, bool)
@@ -5047,6 +5047,7 @@ struct PendingPark {
     save: ParkedSave
     retries: u8 = 0
     retry_at: u64 = 0
+    failure: ParkFailure? = none
 }
 
 fn send_parked(to_io: mut Sender<Ask>, gen: u64, save: ParkedSave) {
@@ -5058,11 +5059,8 @@ fn send_parked(to_io: mut Sender<Ask>, gen: u64, save: ParkedSave) {
 }
 
 fn give_up_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) {
-    let attempts = if let prev = s.parked_pending.remove(key) {
-        u32(prev.retries) + 1
-    } else {
-        u32(PARK_RETRY_MAX) + 1
-    }
+    let pending = s.parked_pending.remove(key)!
+    let attempts = u32(pending.retries) + 1
     _ = s.parking.remove(key)
     s.parked_failed.remove(key)
     s.retried_on_close.remove(key)
@@ -5071,6 +5069,7 @@ fn give_up_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) {
     let z = i32.wrap(key >> 32)
     let line = ParkLine {
         event: if on_close { ParkEvent.CloseLost } else { ParkEvent.GaveUp(attempts) },
+        failure: pending.failure!,
         x: x,
         z: z,
     }
@@ -5866,9 +5865,10 @@ impl GenOut {
                     s.lines.push(e.copy())
                 }
                 let now = unsafe { Instant.now() }.nanos_since(s.began)
-                for (k, gen) in failed {
+                for (k, gen, why) in failed {
                     if gen > 0 {
                         if s.parked_pending.contains(k) and s.parked_pending[k].gen == gen {
+                            s.parked_pending[k].failure = some(why.copy())
                             if s.closing and s.close_parked {
                                 if s.retried_on_close.contains(k) {
                                     give_up_park(mut s, mut self, k, true)
@@ -9499,7 +9499,7 @@ pub fn check_settle_retries_failed_park_with_backoff_and_cap(waker: Waker) {
     gs.parked_pending.insert(key, PendingPark { gen: 1, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
 
     // Initial failure -> schedules retry #1 after 2 s (no scheduler renewal).
-    out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, 1u64)], List<Entry>()))
+    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)], []))
     assert(gs.parked_failed.contains(key), "initial failure did not record parked_failed")
     assert(gs.idle_renewed, "failed parked_pending should not clear idle_renewed")
     let first_at = gs.parked_pending[key].retry_at
@@ -9533,7 +9533,8 @@ pub fn check_settle_retries_failed_park_with_backoff_and_cap(waker: Waker) {
         assert(done_rx.next() == none, "gave up warning emitted before cap was reached")
         // Fail this retry too.
         let before_fail = unsafe { Instant.now() }.nanos_since(gs.began)
-        out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, expected_gen)], List<Entry>()))
+        let why = if attempt + 1 == usize(PARK_RETRY_MAX) { ParkFailure.Store("test write failure") } else { ParkFailure.Encode }
+        out.take_in(mut gs, GenIn.Written([], [(key, expected_gen, why)], []))
         if attempt + 1 < usize(PARK_RETRY_MAX) {
             assert(gs.parked_failed.contains(key), "still-under-cap failure not queued for next retry")
             let next_delay = PARK_RETRY_BASE_NS << u64(attempt + 1)
@@ -9557,6 +9558,7 @@ pub fn check_settle_retries_failed_park_with_backoff_and_cap(waker: Waker) {
                     let pt = pl.words(Locale.Pt)
                     assert(not en.is_empty() and not zh.is_empty() and not ja.is_empty() and not es.is_empty() and not pt.is_empty(), "empty localized park warning")
                     assert(en != zh and en != ja and en != es and en != pt, "localized park warnings were not translated")
+                    assert([en, zh, ja, es, pt].all(|line| line.contains("test write failure")), "the last failure was missing from the warning")
                 },
                 _ => panic("expected Look.Park on give-up warning"),
             }
@@ -9793,7 +9795,7 @@ pub fn check_full_save_failure_and_hold_clear_state(region_dir: String, context:
     gs.full_unwritten.insert(key_full, true)
     gs.init_saved.insert(key_full, true)
     gs.parking.insert(key_full, true)
-    out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key_full, 0u64)], List<Entry>()))
+    out.take_in(mut gs, GenIn.Written([], [(key_full, 0u64, ParkFailure.Encode)], []))
     assert(not gs.full_unwritten.contains(key_full) and not gs.init_saved.contains(key_full) and not gs.parking.contains(key_full), "gen=0 failure leaked full_unwritten/init_saved/parking")
 
     // Note 2b: Ask.Hold drops held write and clears parking + parked_pending without setting presence.
@@ -9952,7 +9954,7 @@ pub fn check_look_and_peeked_honor_retry_backoff(sched: mut Scheduler, waker: Wa
     }
 
     // Initial failure schedules retry #1 after 2 s.
-    out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, 1u64)], List<Entry>()))
+    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)], []))
     let due = gs.parked_pending[key].retry_at
     assert(due >= PARK_RETRY_BASE_NS, "initial retry_at missing 2 s backoff")
 
@@ -10039,7 +10041,7 @@ pub fn check_drain_finishes_when_parked_pending_empties_outside_written(region_d
     var out_c = GenOut { done: done_c.sender(), waker: waker }
     var gs_c = GenState { sched: none, to_tasks: none, to_io: io_c.sender(), workers: 1, began: unsafe { Instant.now() }, idle_renewed: true, settled: true, closing: true, close_parked: true }
     gs_c.parking.insert(key_c, true)
-    gs_c.parked_pending.insert(key_c, PendingPark { gen: 1, save: ParkedSave.Starts(pos_c, Shared(start_structures_tag(pos_c, 1))) })
+    gs_c.parked_pending.insert(key_c, PendingPark { gen: 1, save: ParkedSave.Starts(pos_c, Shared(start_structures_tag(pos_c, 1))), failure: some(ParkFailure.Closed) })
     gs_c.parked_failed.insert(key_c)
     gs_c.retried_on_close.insert(key_c)
     out_c.maybe_finish_drain(mut gs_c)
@@ -10154,7 +10156,7 @@ pub fn check_init_gone_gen0_ack_preserves_init_saved_during_park(sched_a: own Sc
             // set so `park()` does NOT send `Ask.Park` for `pos`.
             out.take_in(mut gs, GenIn.InitOnly(pos, INIT_GONE, 0))
             assert(gs.init_saved.contains(key), "INIT_GONE did not mark init_saved")
-            out.take_in(mut gs, GenIn.Written([(key, 0u64)], List<(i64, u64)>(), List<Entry>()))
+            out.take_in(mut gs, GenIn.Written([(key, 0u64)], [], []))
             assert(gs.init_saved.contains(key), "successful gen=0 ack wrongly cleared init_saved")
             _ = park(mut gs, mut out, mut sched)
             while let ask = io_rx.next() {
@@ -10198,7 +10200,7 @@ pub fn check_stale_older_gen_failure_ignored(waker: Waker) {
     gs.parked_pending.insert(key, PendingPark { gen: 2, save: ParkedSave.Starts(pos, Shared(start_structures_tag(pos, 7))) })
 
     // Deliver stale failure for older gen=1 while gen=2 is in flight.
-    out.take_in(mut gs, GenIn.Written(List<(i64, u64)>(), [(key, 1u64)], List<Entry>()))
+    out.take_in(mut gs, GenIn.Written([], [(key, 1u64, ParkFailure.Encode)], []))
     assert(not gs.parked_failed.contains(key), "stale gen=1 failure marked newer gen=2 save as failed")
     assert(gs.parked_pending[key].gen == 2 and gs.parked_pending[key].retries == 0, "stale gen=1 failure mutated gen=2 state")
 }
