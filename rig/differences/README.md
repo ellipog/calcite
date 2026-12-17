@@ -49,6 +49,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
+| [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
 | [`jvm-server-properties.md`](jvm-server-properties.md) | platform | JVM-only `use-native-transport` and `enable-jmx-monitoring` flags are parsed and ignored |
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
 | [`log-line-endings.md`](log-line-endings.md) | platform | logs/latest.log ends its lines with `\n` on Windows too |
