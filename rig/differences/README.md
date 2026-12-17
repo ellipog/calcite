@@ -44,16 +44,19 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | --- | --- | --- |
 | [`ban-ended.md`](ban-ended.md) | bug | A ban that has ended lets the player in, where vanilla's login throws once |
 | [`brand.md`](brand.md) | identity | The server's brand, which a client shows, is `calcite` |
+| [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 32 MiB to stop zip-bomb `.mca` files from exhausting memory |
 | [`chunk-generation-pipeline.md`](chunk-generation-pipeline.md) | performance | Cell-based chunk generation saves fewer intermediate and unused spawn-search chunks on disk |
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
+| [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
 | [`jvm-server-properties.md`](jvm-server-properties.md) | platform | JVM-only `use-native-transport` and `enable-jmx-monitoring` flags are parsed and ignored |
 | [`lists-kept.md`](lists-kept.md) | bug | A player list that can't be read is left as it is, where vanilla writes what it read over it |
 | [`log-line-endings.md`](log-line-endings.md) | platform | logs/latest.log ends its lines with `\n` on Windows too |
 | [`log-second-roll.md`](log-second-roll.md) | bug | logs/latest.log rolls once at start, so an archive isn't lost |
 | [`log-standing-on-air.md`](log-standing-on-air.md) | bug | Support-block resends still send the packets, without logging vanilla's noisy `standing on air` line (MC-311474) |
 | [`lone-surrogate.md`](lone-surrogate.md) | platform | Half a surrogate pair escaped in lenient JSON text reads as U+FFFD, where vanilla keeps the half |
+| [`management-client-cap.md`](management-client-cap.md) | exploit | Open management client connections are capped at 32 instead of growing without bound |
 | [`management-server-tls.md`](management-server-tls.md) | platform | Management server TLS is TLS 1.3-only (P-256, RSA 2048-4096, Ed25519) and rejects certificate-only keystores at startup |
 | [`no-flight-recorder.md`](no-flight-recorder.md) | platform | `jfr` and `--jfrProfile` fail as on a JVM without the Flight Recorder |
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
@@ -65,5 +68,6 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
+| [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
