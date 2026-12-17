@@ -612,7 +612,7 @@ impl StageChain {
         }
         var worker = frame.value.calls[i].worker.take()!
         let serial = frame.value.calls[i].serial
-        let store = frame.value.calls[i].store.take()
+        var store = frame.value.calls[i].store.take()
         let id = frame.value.calls[i].choice.slot.value.id.copy()
         let x = frame.value.x
         let z = frame.value.z
@@ -622,15 +622,15 @@ impl StageChain {
         var next = self.copy()
         next.index += 1
         worker.bindings.worldgen = some(WorldgenCall.new(worker.claim, next))
-        let (status, out, logs, used) = match worker.run_ready(x, z, states, mut chunk, true, serial, store) {
-            ok((outcome, lines, kept)) => (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines, kept),
-            err(code) => (code, none, List<LogLine>(), none),
+        let (status, out, logs) = match worker.run_ready(x, z, states, mut chunk, true, serial, mut store) {
+            ok((outcome, lines)) => (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines),
+            err(code) => (code, none, List<LogLine>()),
         }
         var returned = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
         let bytes = if let outcome = out {
             if outcome.output.is_empty() { returned.value.calls[i].continued_output.copy() } else { outcome.output.copy() }
         } else { [] }
-        returned.value.calls[i].store = used
+        returned.value.calls[i].store = store
         returned.value.calls[i].heap = worker.guard.heap_peak()
         if let outcome = out { returned.value.calls[i].outcome = some((outcome.copy(), logs.copy())) }
         returned.value.calls[i].worker = some(worker)
@@ -1310,30 +1310,20 @@ impl TerrainWorker {
         self.guard.force_clock(clocked)
     }
 
+    pub fn kept_wasm_stores_for_test(self) -> usize {
+        return if let stores = self.stores() { stores.kept() } else { 0 }
+    }
+
     fn run(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool) -> (Outcome, List<LogLine>) ! i32 {
         if self.stopped() { fail STATUS_STALE_HANDLE }
-        // A WASM stage takes its store before it begins, so a stage that can't have one begins
-        // nothing: it waits out a want of heap slots as a native stage does, and fails as its
-        // plugin's fault any other way.
-        let stores = self.stores()
-        var store: WasmInstance? = none
-        if let s = stores {
-            match s.take() {
-                ok(got) => {
-                    let inst = got else fail STORE_UNAVAILABLE
-                    store = some(inst)
-                },
-                err(e) => return (unmade_store(mut self.guard, e), List<LogLine>()),
-            }
-        }
         let serial = self.account.next_invocation()
-        let (out, logs, used) = try self.run_ready(x, z, states, mut chunk, compact, serial, store)
-        if let inst = used { stores!.give(inst) }
+        var reserved: WasmInstance? = none
+        let (out, logs) = try self.run_ready(x, z, states, mut chunk, compact, serial, mut reserved)
         if out.fault == none and out.code() >= 0 and self.stopped() { fail STATUS_STALE_HANDLE }
         return (out, logs)
     }
 
-    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool, serial: u64, store: own WasmInstance?) -> (Outcome, List<LogLine>, WasmInstance?) ! i32 {
+    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool, serial: u64, reserved: mut WasmInstance?) -> (Outcome, List<LogLine>) ! i32 {
         var info = self.info
         info.chunk_x = x
         info.chunk_z = z
@@ -1347,16 +1337,32 @@ impl TerrainWorker {
         var input = List<u8>()
         put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
-        var kept = store
-        var out = match mut kept {
-            some(inst) => wasm_stage(mut self.guard, self.host.wasm_host(), mut inst, state, token, target),
-            none => {
-                let (setter, entry) = self.native_call()
-                let at = unsafe { u64(self.table.as_ptr().addr()) }
-                self.guard.run("worldgen.stage", Budget.Worldgen, true, || {
-                    if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, 4) }
-                }, state)
-            },
+        var out = if let inst = mut reserved {
+            wasm_stage(mut self.guard, self.host.wasm_host(), mut inst, state, token, target)
+        } else if let stores = self.stores() {
+            let api = self.host.wasm_host()
+            match stores.take() {
+                ok(some(inst)) => {
+                    var ready = inst
+                    let called = wasm_stage(mut self.guard, api, mut ready, state, token, target)
+                    stores.give(ready)
+                    called
+                },
+                ok(none) => {
+                    self.host.end()
+                    fail STORE_UNAVAILABLE
+                },
+                err(e) => {
+                    self.host.end()
+                    return (unmade_store(mut self.guard, e), [])
+                },
+            }
+        } else {
+            let (setter, entry) = self.native_call()
+            let at = unsafe { u64(self.table.as_ptr().addr()) }
+            self.guard.run("worldgen.stage", Budget.Worldgen, true, || {
+                if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, 4) }
+            }, state)
         }
         if out.fault == none and out.code() >= 0 and info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS {
             out.output = self.host.output()
@@ -1368,7 +1374,7 @@ impl TerrainWorker {
         }
         self.host.end()
         let logs = self.host.take_logs()
-        return (out, logs, kept)
+        return (out, logs)
     }
 }
 
@@ -5863,8 +5869,8 @@ fn unmade_store(guard: mut Guard, e: WasmError) -> Outcome {
     return guard.settle("worldgen.stage", Budget.Worldgen, true, ms, none, some(stop), 0, epoch: epoch)
 }
 
-// Runs a WASM plugin's terrain stage on a chunk worker in `store`, one of `stores`, and gives it
-// back, as a native stage runs in a scratch heap: what it came to, with what it wrote kept only if
+// Runs a WASM plugin's terrain stage on a chunk worker in `inst`, as a native stage runs in a
+// scratch heap: what it came to, with what it wrote kept only if
 // it returned a status of 0 or more within its budget, and rejected as a native stage's is.
 fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
