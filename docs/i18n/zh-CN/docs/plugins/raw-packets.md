@@ -188,8 +188,11 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | --- | --- | --- |
 | `channel_register(channel, states)` | 在加载时注册一个通道。没有命名空间的名称会加上 `minecraft:`。以相同的状态再次注册同一通道不起作用。 | 名称不是命名空间 ID、没有状态，或状态不是登录、配置和游戏之一时返回 `bad_argument`。通道属于其他插件、同一通道使用了其他状态，或为 `minecraft:register`、`minecraft:unregister`、`minecraft:brand` 和 `velocity:player_info` 时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
+| `connection_player(connection)` | 返回游戏阶段当前连接上的玩家，例如发送负载的人。 | 不在游戏阶段时返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
 
 在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄，`player_connection` 会为在线玩家给出它。当前连接句柄在那里会以 `stale_handle` 失败。
+
+网络调用不能操作世界。要根据负载在游戏中做事，处理器先用 `connection_player` 取得发送者，再用 `message_send` 向该玩家所在的区域发送消息（参见[任务与消息](tasks-and-messages.md)）。只有调用成功时消息才会发出，区域会在下一个屏障处收到它。`@message` 结构体的 NBT 和通道可以直接作为负载：`ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`。
 
 ## 配置任务 {#configuration-tasks}
 

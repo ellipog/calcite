@@ -11,11 +11,11 @@ Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en 
 
 ## message_send
 
-Envía un mensaje a otra instancia del mismo plugin. Se entrega en la barrera.
+Envía un mensaje a una de las instancias del propio plugin, que se entrega en la barrera. Desde una llamada de red, sale cuando la llamada termina con éxito, así que un manejador de carga útil puede pasar trabajo a la región donde está su jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 92 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
