@@ -192,7 +192,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_move"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | yes | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`* |
@@ -277,6 +277,6 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

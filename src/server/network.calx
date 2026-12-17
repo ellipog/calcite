@@ -68,6 +68,7 @@ import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.loader.{EventOutcome}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
@@ -97,7 +98,7 @@ import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
+import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
@@ -192,7 +193,7 @@ import server.i18n.{log_queue_too_deep, log_sets_too_deep}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
 import plugin.callbacks.{delay_of, handled as answered_handled}
-import plugin.stats.{SLOT_CALLBACK}
+import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_INTERACT, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
@@ -584,6 +585,7 @@ pub struct LoginSettings {
     /// The fewest milliseconds between two tries to log in from one address, or 0 to let every
     /// try in, from calcite.properties' `login-throttle`.
     pub login_throttle: i32 = 0
+    pub plugin_auth_timeout_ticks: i32 = 100
     /// Where a restart by transfer sends players when no new process takes them on this
     /// server's address, `host:port`, or empty for nowhere, from calcite.properties'
     /// `restart-transfer-address` (CAL-910).
@@ -690,6 +692,14 @@ enum LoginState {
     Accepted
 }
 
+struct DeferredAuth {
+    token: u64
+    plugin: u32
+    revision: u64
+    faults: u64
+    deadline: i32
+}
+
 /// What the plugins' `pre_auth` made of a login (D2315).
 enum PreAuthTurn {
     /// The login goes on.
@@ -786,6 +796,7 @@ struct Connection {
     ip: String = String()
     login: LoginState
     login_ticks: i32
+    deferred_auth: DeferredAuth? = none
     // Whether another server sent the player here.
     transferred: bool
     // What a restart by transfer keeps of it (CAL-910).
@@ -1185,6 +1196,14 @@ fn event_message(outcome: EventOutcome, given: own Component?) -> Component? {
         ok(c) => some(c),
         err(_) => given,
     }
+}
+
+fn event_command(outcome: EventOutcome, input: own String) -> String? {
+    if outcome.cancelled { return none }
+    if not outcome.changed("command") { return some(input) }
+    let Tag.Str(line) = outcome.field("command") ?? Tag.End else return none
+    if line.trim().is_empty() or line.starts_with("/") or is_illegal(line) or line.utf16_len() > 32767 { return none }
+    return some(line)
 }
 
 fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, message: own Component?) -> Component? {
@@ -10036,13 +10055,23 @@ impl Network {
         while not self.console_lines.is_empty() {
             let line = self.console_lines.remove(0)
             let input = if line.starts_with("/") { line[1..] } else { line.copy() }
-            let source = self.console_source()
-            self.run_command(source, input, [])
+            self.run_console_input(input)
         }
         for line in commands {
-            let source = self.console_source()
-            self.run_command(source, line.copy(), [])
+            self.run_console_input(line.copy())
         }
+    }
+
+    fn run_console_input(mut self, input: own String) {
+        let line = if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
+            self.preprocess_command(input, none)
+        } else { some(input) }
+        let command = line else {
+            self.drain_between()
+            return
+        }
+        let source = self.console_source()
+        self.run_command(source, command, [])
     }
 
     /// A command that came over RCON, as `DedicatedServer.runCommand` runs it (CAL-508): at once,
@@ -10059,7 +10088,14 @@ impl Network {
         // changes of its levels' points of interest waits for its end, then runs after what's
         // queued already, `server.execute` (CAL-613).
         self.task_begun()
-        self.run_command(source, input, [])
+        let command = if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
+            self.preprocess_command(input, none)
+        } else { some(input) }
+        if let text = command {
+            self.run_command(source, text, [])
+        } else {
+            self.drain_between()
+        }
         self.task_ended()
         self.run_queued()
         // Then the chunk sources polled, as after a player's command between ticks (CAL-478).
@@ -12260,6 +12296,12 @@ impl Network {
     /// recorded, and where it first didn't.
     pub fn report(self) -> Report {
         return self.link.report()
+    }
+
+    pub fn auth_provider_calls_for_test(self) -> u64 {
+        let d = self.driver.value else return 0
+        let owner = d.host.bindings.auth_owner else return 0
+        return d.host.plugins[usize(owner)].stats.value.handlers[SLOT_OTHER].calls
     }
 
     pub fn lockstep_region_counts(self) -> (usize, usize) {
@@ -22853,6 +22895,7 @@ impl Network {
         if con.closing {
             return
         }
+        self.drop_deferred_auth(mut con)
         con.closing = true
         con.out.end()
         self.list(mut con)
@@ -22864,6 +22907,7 @@ impl Network {
         if con.closing {
             return
         }
+        self.drop_deferred_auth(mut con)
         con.closing = true
         con.out.end_lingering()
         self.list(mut con)
@@ -23708,11 +23752,31 @@ impl Network {
 
     fn offline_auth(mut self, con: mut Connection, plugin: u32) {
         let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let token = AbiHandle.make(HANDLE_CONNECTION, u32.wrap(con.accepted), u32.wrap(con.accepted >> 32)).raw
+        if self.link.replaying() {
+            if let (verdict, payload, effects) = self.link.replay_auth_login(token) {
+                let restored = if let d = mut self.driver.value { d.host.replay_auth_effects(effects) } else { false }
+                if restored {
+                    if verdict == 0 {
+                        self.defer_offline_auth(mut con, token, plugin)
+                    } else {
+                        self.finish_offline_auth(mut con, verdict, payload)
+                    }
+                    return
+                }
+                self.link.bad_auth_record()
+            }
+            self.finish_offline_auth(mut con, 4, [])
+            return
+        }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("connection"), Tag.Long(i64.wrap(handle)))
+        fields.insert(String("token"), Tag.Long(i64.wrap(token)))
         fields.insert(String("name"), Tag.Str(con.name.copy() ?? String()))
         fields.insert(String("address"), Tag.Str(con.ip.copy()))
-        var decision: AuthDecision? = none
+        var verdict: u8 = 4
+        var payload = List<u8>()
+        let before = if self.link.recording() { self.driver.value.map(|d| d.host.auth_replay_mark()) } else { none }
         if let ok(bytes) = frame_event(fields) {
             var input = List<u8>()
             put_u32_le(mut input, PROVIDER_AUTH_OP_LOGIN)
@@ -23728,19 +23792,97 @@ impl Network {
                 if let fault = out.fault {
                     if fault.disabled { d.disabled_during_dispatch = true }
                 } else if out.status != none and out.code() >= 0 {
-                    decision = out.effects.auth.copy()
+                    if let answer = out.effects.auth {
+                        verdict = if answer.accept { 1 } else { 2 }
+                        payload = answer.bytes.copy()
+                    } else if out.code() == 1 {
+                        verdict = 0
+                    }
                 }
             }
         }
-        match decision {
-            some(AuthDecision.Accept(profile)) => {
-                con.profile = some(profile)
-                con.login = LoginState.Verifying
-                return
-            },
-            some(AuthDecision.Refuse(reason)) => self.disconnect(mut con, reason),
-            none => self.disconnect(mut con, Component.translatable("multiplayer.disconnect.unverified_username", [])),
+        if let mark = before {
+            let effects = if let d = self.driver.value { d.host.auth_replay_effects(mark) } else { [] }
+            self.link.record_auth_login(token, verdict, payload, effects)
         }
+        if verdict == 0 {
+            self.defer_offline_auth(mut con, token, plugin)
+        } else {
+            self.finish_offline_auth(mut con, verdict, payload)
+        }
+    }
+
+    fn defer_offline_auth(mut self, con: mut Connection, token: u64, plugin: u32) {
+        let d = mut self.driver.value else return
+        let timeout = self.settings.plugin_auth_timeout_ticks
+        let wait = if timeout <= 0 { 100 } else if timeout > MAX_LOGIN_TICKS { MAX_LOGIN_TICKS } else { timeout }
+        con.deferred_auth = some(DeferredAuth {
+            token: token,
+            plugin: plugin,
+            revision: d.host.auth_revision,
+            faults: d.host.plugins[usize(plugin)].guard.faults,
+            deadline: con.login_ticks + wait,
+        })
+        con.login = LoginState.Authenticating
+        d.host.defer_auth(token)
+    }
+
+    fn drop_deferred_auth(mut self, con: mut Connection) {
+        if let wait = con.deferred_auth.take() {
+            if let d = mut self.driver.value { d.host.drop_auth(wait.token) }
+        }
+    }
+
+    fn tick_deferred_auth(mut self, con: mut Connection, wait: DeferredAuth) {
+        if self.link.replaying() {
+            if let (verdict, payload) = self.link.replay_auth_completion(wait.token) {
+                self.drop_deferred_auth(mut con)
+                self.finish_offline_auth(mut con, verdict, payload)
+            }
+            return
+        }
+        var verdict: u8 = 0
+        var bytes = List<u8>()
+        if con.login_ticks >= wait.deadline or con.login_ticks >= MAX_LOGIN_TICKS {
+            verdict = 3
+        } else if let d = mut self.driver.value {
+            let owner = usize(wait.plugin)
+            if d.host.bindings.auth_owner != some(wait.plugin) or d.host.auth_revision != wait.revision or
+                owner >= d.host.plugins.len() or not d.host.plugins[owner].enabled or d.host.plugins[owner].guard.faults != wait.faults {
+                verdict = 4
+            } else if let answer = d.host.take_auth_answer(wait.token) {
+                verdict = if answer.accept { 1 } else { 2 }
+                bytes = answer.bytes.copy()
+            }
+        } else {
+            verdict = 4
+        }
+        if verdict == 0 { return }
+        self.drop_deferred_auth(mut con)
+        self.link.record_auth_completion(wait.token, verdict, bytes)
+        self.finish_offline_auth(mut con, verdict, bytes)
+    }
+
+    fn finish_offline_auth(mut self, con: mut Connection, verdict: u8, bytes: List<u8>) {
+        if verdict == 1 or verdict == 2 {
+            if let ok(answer) = auth_decision(verdict == 1, bytes) {
+                match answer {
+                    AuthDecision.Accept(profile) => {
+                        con.profile = some(profile)
+                        con.login = LoginState.Verifying
+                        return
+                    },
+                    AuthDecision.Refuse(reason) => {
+                        self.disconnect(mut con, reason)
+                        self.close(mut con)
+                        return
+                    },
+                }
+            }
+            if self.link.replaying() { self.link.bad_auth_record() }
+        }
+        let reason = if verdict == 3 { "multiplayer.disconnect.slow_login" } else { "multiplayer.disconnect.unverified_username" }
+        self.disconnect(mut con, Component.translatable(reason, []))
         self.close(mut con)
     }
 
@@ -23918,6 +24060,10 @@ impl Network {
 
     // A login's tick, as the login listener's `tick`.
     fn tick_login(mut self, con: mut Connection) {
+        if let wait = con.deferred_auth {
+            self.tick_deferred_auth(mut con, wait)
+            if con.closing { return }
+        }
         // After a transfer, the `calcite:restart` cookie's asked for first (CAL-910).
         if con.login == LoginState.Verifying and not self.asks_restart_cookie(mut con) {
             self.verify(mut con)
@@ -24748,6 +24894,7 @@ impl Network {
         // Its plugins' loads ran before any tick, so they're no tick's (CAL-1733).
         next.forget_tick()
         if let old = mut self.driver.value {
+            next.auth_revision = old.host.auth_revision + 1
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -26795,6 +26942,38 @@ impl Network {
         return true
     }
 
+    fn preprocess_command(mut self, input: own String, slot: usize?) -> String? {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("command"), Tag.Str(input.copy()))
+        let outcome = if let at = slot {
+            let raw = if let c = self.connections[at] { plugin_player(c) } else { return none }
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            self.slot_event(at, EVENT_COMMAND_PREPROCESS, fields, sent: true)
+        } else {
+            let ok(frame) = frame_event(fields) else return some(input)
+            let slots = self.by_joining()
+            var joined = List<usize>()
+            let (directory, snapshot) = self.player_directory(slots, false, mut joined)
+            let worlds = Shared(self.plugin_worlds())
+            var result = EventOutcome()
+            if let d = mut self.driver.value {
+                d.host.bindings.worlds = some(worlds)
+                d.host.bindings.levels = some(LentLevels.of(self.levels))
+                d.host.bindings.online = some(directory)
+                d.host.bindings.owners = snapshot
+                d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+                result = d.host.dispatch_fields(EVENT_COMMAND_PREPROCESS, SCOPE_GLOBAL, frame)
+                d.host.bindings.profiles = none
+                d.host.bindings.owners = none
+                d.host.bindings.online = none
+                d.host.bindings.levels = none
+                d.host.bindings.worlds = none
+            }
+            return event_command(result, input)
+        }
+        return event_command(outcome, input)
+    }
+
     fn break_event(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = []) -> EventOutcome {
         let lent = self.lend_player(con)
         if not lent { return EventOutcome() }
@@ -27685,7 +27864,7 @@ impl Network {
     fn plugin_teleport(mut self, raw: u64, to: PluginLocation) {
         let slot = self.plugin_teleport_slot(raw) else return
         let d = self.plugin_world_slot(to.world) else return
-        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true) { return }
+        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN) { return }
     }
 
     fn plugin_teleport_slot(self, raw: u64) -> usize? {
@@ -77547,18 +77726,24 @@ impl Network {
         if self.dim_is(exit.to, "the_nether") and not self.world.nether_portals {
             return
         }
+        let original = (exit.to, exit.x, exit.y, exit.z)
+        let (to, x, y, z) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+            let edited = self.teleport_event(mut con, exit.to, exit.x, exit.y, exit.z, TELEPORT_CAUSE_PORTAL, client) else return
+            edited
+        } else { original }
+        let found = if (to, x, y, z) == original { exit.found } else { none }
         let from = con.player.dim
-        let changed = self.change_dimension_core(mut con, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, client)
+        let changed = self.change_dimension_core(mut con, to, x, y, z, exit.y_rot, 0.0f32, 504, client)
         self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
-        let (tx, tz) = match exit.found {
+        let (tx, tz) = match found {
             some((fx, _, fz)) => (fx, fz),
             none => (i32.saturate(con.player.x.floor()), i32.saturate(con.player.z.floor())),
         }
-        self.levels[exit.to].load_portal(ChunkPos { x: tx >> 4, z: tz >> 4 })
+        self.levels[to].load_portal(ChunkPos { x: tx >> 4, z: tz >> 4 })
         self.level_lines()
-        self.levels[exit.to].dispatch()
+        self.levels[to].dispatch()
         if changed {
-            self.spectators_follow_player(mut con, from, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found, client)
+            self.spectators_follow_player(mut con, from, x, y, z, exit.y_rot, 0.0f32, 504, true, found, client)
         }
     }
 
@@ -77716,11 +77901,16 @@ impl Network {
         if self.dim_is(d, "the_nether") and not self.world.nether_portals {
             return
         }
-        self.teleport_by(mut con, f64(pos.x) + 0.5, f64(pos.y), f64(pos.z) + 0.5, 0.0f32, 0.0f32, GATEWAY_RELATIVES)
-        reset_position(mut con)
-        self.levels[d].load_portal(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 })
+        let original = (d, f64(pos.x) + 0.5, f64(pos.y), f64(pos.z) + 0.5)
+        let (to, x, y, z) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+            let edited = self.teleport_event(mut con, d, original.1, original.2, original.3, TELEPORT_CAUSE_PORTAL, 0) else return
+            edited
+        } else { original }
+        let client = if to != d { plugin_player(con) } else { 0 }
+        self.change_dimension_by(mut con, to, x, y, z, 0.0f32, 0.0f32, GATEWAY_RELATIVES, client)
+        self.levels[to].load_portal(ChunkPos { x: mth_floor(x) >> 4, z: mth_floor(z) >> 4 })
         self.level_lines()
-        self.levels[d].dispatch()
+        self.levels[to].dispatch()
     }
 
     // `showEndCredits` of the player (D586): out of their level at once, as one that changes
@@ -77899,8 +78089,16 @@ impl Network {
     // is missing. Where the world has no End, nowhere.
     fn end_portal_travel(mut self, con: mut Connection, client: u64 = 0) {
         if not self.dim_is(con.player.dim, "the_end") {
-            let to = self.the_end() else return
-            if con.player.mode != GameType.Spectator {
+            let end = self.the_end() else return
+            let ex = f64(END_SPAWN_X) + 0.5
+            let ey = f64(END_SPAWN_Y - 1)
+            let ez = f64(END_SPAWN_Z) + 0.5
+            let original = (end, ex, ey, ez)
+            let (to, x, y, z) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+                let edited = self.teleport_event(mut con, end, ex, ey, ez, TELEPORT_CAUSE_PORTAL, client) else return
+                edited
+            } else { original }
+            if (to, x, y, z) == original and con.player.mode != GameType.Spectator {
                 self.levels[to].end_platform(END_SPAWN_X, END_SPAWN_Y - 1, END_SPAWN_Z)
                 // What breaking there dropped and showed is the End's before they're in it, so they
                 // aren't shown the breaks, as no one's there to see them in vanilla.
@@ -77908,16 +78106,13 @@ impl Network {
                 self.send_level_events(to)
             }
             let from = con.player.dim
-            let ex = f64(END_SPAWN_X) + 0.5
-            let ey = f64(END_SPAWN_Y - 1)
-            let ez = f64(END_SPAWN_Z) + 0.5
-            let changed = self.change_dimension_core(mut con, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, client)
+            let changed = self.change_dimension_core(mut con, to, x, y, z, 90.0f32, 0.0f32, END_RELATIVES, client)
             self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
             self.levels[to].load_portal(ChunkPos { x: i32.saturate(con.player.x.floor()) >> 4, z: i32.saturate(con.player.z.floor()) >> 4 })
             self.level_lines()
             self.levels[to].dispatch()
             if changed {
-                self.spectators_follow_player(mut con, from, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none, client)
+                self.spectators_follow_player(mut con, from, x, y, z, 90.0f32, 0.0f32, END_RELATIVES, true, none, client)
             }
             return
         }
@@ -77929,10 +78124,14 @@ impl Network {
         if self.dim_is(d, "the_nether") and not self.world.nether_portals {
             return
         }
+        let (to, tx, ty, tz) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+            let edited = self.teleport_event(mut con, d, x, y, z, TELEPORT_CAUSE_PORTAL, client) else return
+            edited
+        } else { (d, x, y, z) }
         if missing {
             self.send(mut con, ClientboundGameEvent { event: NO_RESPAWN_BLOCK_AVAILABLE, param: 0.0 }, State.Play)
         }
-        self.change_dimension_by(mut con, d, x, y, z, y_rot, x_rot, 0, client)
+        self.change_dimension_by(mut con, to, tx, ty, tz, y_rot, x_rot, 0, client)
     }
 
     // What isn't a player, the entity `id` of the level at `d`, through a nether portal, `way`,
@@ -80043,7 +80242,7 @@ impl Network {
                     self.connections[slot] = some(con.copy())
                     lent = true
                 }
-                let client = if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) { plugin_player(con) } else { 0 }
+                let client = if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) or self.plugins_listen(EVENT_PLAYER_TELEPORT) { plugin_player(con) } else { 0 }
                 let source = Source { output: Output.Player(slot), entity: some(slot), x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: GAMEMASTERS, silent: true, client: client }
                 let input = if command.starts_with("/") { command[1..command.len()] } else { command.copy() }
                 self.run_command(source, input, List<(String, ChatMessage)>())
@@ -96162,7 +96361,7 @@ impl Network {
         if let (text, signed) = run {
             if let original = self.player_source(slot) {
                 var source = original
-                if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) {
+                if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) or self.plugins_listen(EVENT_PLAYER_TELEPORT) {
                     source.client = plugin_player(self.connections[slot]!)
                 }
                 let previous = self.death_event_client
@@ -96171,7 +96370,23 @@ impl Network {
                     self.death_event_client = client
                 }
                 self.task_begun()
-                self.run_command(source, text, signed)
+                if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
+                    if let edited = self.preprocess_command(text.copy(), some(slot)) {
+                        if self.owns(conn) {
+                            if edited == text or self.unsigned_command_allowed(slot, edited) {
+                                if let current = self.player_source(slot) {
+                                    var refreshed = current
+                                    refreshed.client = source.client
+                                    let arguments = if edited == text { signed } else { [] }
+                                    self.run_command(refreshed, edited, arguments)
+                                }
+                            }
+                        }
+                    }
+                    self.drain_between()
+                } else {
+                    self.run_command(source, text, signed)
+                }
                 self.task_ended()
                 self.death_event_client = previous
                 ran = true
@@ -96186,6 +96401,18 @@ impl Network {
         }
         self.connections[slot] = some(after)
         return ran
+    }
+
+    fn unsigned_command_allowed(mut self, slot: usize, command: String) -> bool {
+        var con = self.connections[slot].take() else return false
+        self.send_commands(mut con, false, some(command.copy()))
+        let allowed = not self.secure_for(con) or self.signable_of(con, command.copy()).is_empty()
+        if not allowed {
+            self.logs.push(Entry.error("Received unsigned command packet from {player_name(con)}, but the command requires signable arguments: {command}"))
+            self.system_message(mut con, Component.translatable("chat.disabled.invalid_command_signature", []).colored("red"))
+        }
+        self.connections[slot] = some(con)
+        return allowed
     }
 
     // Each connection a hot restart carried on that waits, unread, for the chunks its client has
@@ -104510,7 +104737,7 @@ impl Network {
                         turn = some((c.player.y_rot, c.player.x_rot))
                     }
                     if let (y_rot, x_rot) = turn {
-                        try self.perform_teleport(slot, d, x, y, z, 0, y_rot, x_rot, none, false, false, source.client)
+                        _ = try self.perform_teleport(slot, d, x, y, z, 0, y_rot, x_rot, none, false, false, source.client)
                     }
                 },
                 Picked.Entity(ed, id) => {
@@ -114430,6 +114657,7 @@ impl Network {
             victims.push(Picked.Player(slot))
         }
         var message = Component.empty()
+        var cancelled = 0usize
         match to {
             Destination.To(s) => {
                 let found = try self.entities_picked(source, s)
@@ -114438,8 +114666,8 @@ impl Network {
                 }
                 let target = found[0]
                 var pose = self.picked_pose(target) else fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
-                let first_name = self.picked_name(victims[0])
-                for victim in victims {
+                var first_name = self.picked_name(victims[0])
+                for (i, victim) in victims.enumerate() {
                     // Where it is and how it's turned read again for each, `destination.getX()`
                     // and the rest in the loop, so one riding a victim moved by its teleport sends
                     // the next where it is now (CAL-1155).
@@ -114447,15 +114675,20 @@ impl Network {
                         pose = now
                     }
                     match victim {
-                        Picked.Player(slot) => try self.perform_teleport(slot, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, true, source.client),
+                        Picked.Player(slot) => {
+                            if not try self.perform_teleport(slot, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, true, source.client) {
+                                cancelled += 1
+                                if cancelled == i + 1 and cancelled < victims.len() { first_name = self.picked_name(victims[cancelled]) }
+                            }
+                        },
                         Picked.Entity(ed, id) => try self.entity_teleport(ed, id, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, source.client),
                     }
                 }
                 let target_name = self.picked_name(target)
-                message = if victims.len() == 1 {
+                message = if victims.len() - cancelled == 1 {
                     Component.translatable("commands.teleport.success.entity.single", [first_name, target_name])
                 } else {
-                    Component.translatable_args("commands.teleport.success.entity.multiple", [Argument.Number(Tag.Int(i32.wrap(victims.len()))), Argument.Text(target_name)])
+                    Component.translatable_args("commands.teleport.success.entity.multiple", [Argument.Number(Tag.Int(i32.wrap(victims.len() - cancelled))), Argument.Text(target_name)])
                 }
             },
             Destination.At(location, rotation, facing) => {
@@ -114477,8 +114710,8 @@ impl Network {
                     turned = (if turn_y { 8 } else { 0 }) | (if turn_x { 16 } else { 0 })
                 }
                 let (rx, ry, rz) = location.relative()
-                let first_name = self.picked_name(victims[0])
-                for victim in victims {
+                var first_name = self.picked_name(victims[0])
+                for (i, victim) in victims.enumerate() {
                     var here: (usize, f32, f32)? = none
                     match victim {
                         Picked.Player(slot) => {
@@ -114522,20 +114755,26 @@ impl Network {
                         none => relatives |= 8 | 16,
                     }
                     match victim {
-                        Picked.Player(slot) => try self.perform_teleport(slot, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, true, source.client),
+                        Picked.Player(slot) => {
+                            if not try self.perform_teleport(slot, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, true, source.client) {
+                                cancelled += 1
+                                if cancelled == i + 1 and cancelled < victims.len() { first_name = self.picked_name(victims[cancelled]) }
+                            }
+                        },
                         Picked.Entity(ed, id) => try self.entity_teleport(ed, id, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, source.client),
                     }
                 }
                 let (fx, fy, fz) = (format_fixed(x, 6), format_fixed(y, 6), format_fixed(z, 6))
-                message = if victims.len() == 1 {
+                message = if victims.len() - cancelled == 1 {
                     Component.translatable("commands.teleport.success.location.single", [first_name, Component.literal(fx), Component.literal(fy), Component.literal(fz)])
                 } else {
-                    Component.translatable_args("commands.teleport.success.location.multiple", [Argument.Number(Tag.Int(i32.wrap(victims.len()))), Argument.Text(Component.literal(fx)), Argument.Text(Component.literal(fy)), Argument.Text(Component.literal(fz))])
+                    Component.translatable_args("commands.teleport.success.location.multiple", [Argument.Number(Tag.Int(i32.wrap(victims.len() - cancelled))), Argument.Text(Component.literal(fx)), Argument.Text(Component.literal(fy)), Argument.Text(Component.literal(fz))])
                 }
             },
         }
-        self.success(source, message, true)
-        return i32.wrap(victims.len())
+        let moved = victims.len() - cancelled
+        if moved != 0 { self.success(source, message, true) }
+        return i32.wrap(moved)
     }
 
     // `performTeleport` of the player in `slot` to the level at `d` (CAL-165): nowhere outside the
@@ -114547,22 +114786,31 @@ impl Network {
     // anchored; then, not gliding, their motion up and down none and on the ground. Not where
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
-    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0) ! Failure {
+    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND) -> bool ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
         }
         if slot >= self.connections.len() {
-            return
+            return true
         }
-        var con = self.connections[slot].take() else return
+        var con = self.connections[slot].take() else return true
         if con.player.removed {
             self.connections[slot] = some(con)
-            return
+            return true
         }
-        let cx = if relatives & 1 != 0 { x - con.player.x } else { x }
-        let cy = if relatives & 2 != 0 { y - con.player.y } else { y }
-        let cz = if relatives & 4 != 0 { z - con.player.z } else { z }
+        let (dest, tx, ty, tz) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+            let to = self.teleport_event(mut con, d, x, y, z, cause, client)
+            if to == none {
+                self.connections[slot] = some(con)
+                return false
+            }
+            to!
+        } else { (d, x, y, z) }
+        let flags = if dest == d { relatives } else { relatives & ~7 }
+        let cx = if flags & 1 != 0 { tx - con.player.x } else { tx }
+        let cy = if flags & 2 != 0 { ty - con.player.y } else { ty }
+        let cz = if flags & 4 != 0 { tz - con.player.z } else { tz }
         let c_y_rot = wrap_degrees(if relatives & 8 != 0 { y_rot - con.player.y_rot } else { y_rot })
         let c_x_rot = wrap_degrees(if relatives & 16 != 0 { x_rot - con.player.x_rot } else { x_rot })
         // `teleportTo`'s first: asleep, they're woken, forcefully, the change then from where
@@ -114577,10 +114825,10 @@ impl Network {
         let was_in = con.player.dim
         self.remove_vehicle_now(was_in, mut con)
         // Into another level as `ServerPlayer.teleport` takes them, as a portal does (CAL-167).
-        if con.player.dim != d {
-            self.change_dimension_by(mut con, d, cx, cy, cz, c_y_rot, c_x_rot, relatives, client)
+        if con.player.dim != dest {
+            self.change_dimension_by(mut con, dest, cx, cy, cz, c_y_rot, c_x_rot, flags, client)
         } else {
-            self.teleport_by(mut con, cx, cy, cz, c_y_rot, c_x_rot, relatives)
+            self.teleport_by(mut con, cx, cy, cz, c_y_rot, c_x_rot, flags)
             reset_position(mut con)
         }
         con.player.y_head_rot = if relatives & 8 != 0 { con.player.y_head_rot + c_y_rot } else { c_y_rot }
@@ -114593,6 +114841,34 @@ impl Network {
             con.player.on_ground = true
         }
         self.connections[slot] = some(con)
+        return true
+    }
+
+    fn teleport_event(mut self, con: mut Connection, d: usize, x: f64, y: f64, z: f64, cause: u32, client: u64) -> (usize, f64, f64, f64)? {
+        let original = (d, x, y, z)
+        let player = plugin_player(con)
+        if not self.lend_player(con) { return none }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("from"), Tag.List([Tag.Double(con.player.x), Tag.Double(con.player.y), Tag.Double(con.player.z)]))
+        fields.insert(String("to"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        fields.insert(String("to_world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("cause"), Tag.Int(i32.wrap(cause)))
+        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_TELEPORT, fields, sent: cause == TELEPORT_CAUSE_PORTAL, client: client)
+        let live = self.plugin_teleport_slot(player) != none
+        self.take_lent(mut con, true)
+        if outcome.cancelled or not live { return none }
+        let edited = outcome.fields else return some(original)
+        let Tag.Long(raw) = edited["to_world"] else return none
+        let to = self.plugin_world_slot(u64.wrap(raw)) else return none
+        if to >= self.levels.len() or to >= self.world.dims.len() or self.world.dims[to].inactive { return none }
+        let Tag.List(at) = edited["to"] else return none
+        if at.len() != 3 { return none }
+        let Tag.Double(tx) = at[0] else return none
+        let Tag.Double(ty) = at[1] else return none
+        let Tag.Double(tz) = at[2] else return none
+        if not (tx >= -30000000.0 and tx < 30000000.0 and ty >= -20000000.0 and ty < 20000000.0 and tz >= -30000000.0 and tz < 30000000.0) { return none }
+        return some((to, tx, ty, tz))
     }
 
     // `performTeleport` of the entity `id` of the level at `ed`, not a player, to the level at `d`
@@ -118366,8 +118642,8 @@ impl Network {
     }
 
     // The same of the block state `state`, where there's one.
-    fn post_by_player_with(mut self, con: mut Connection, event: str, at: (f64, f64, f64), state: u32?) {
-        let d = con.player.dim
+    fn post_by_player_with(mut self, con: mut Connection, event: str, at: (f64, f64, f64), state: u32?, dimension: usize? = none) {
+        let d = dimension ?? con.player.dim
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let (x, y, z) = at
@@ -121669,7 +121945,6 @@ impl Network {
     // `teleport_randomly`. A mob effect tag's effects are taken off in its order (CAL-648). The
     // living facts are `lf`, lent out by the caller.
     fn consume_player(mut self, con: mut Connection, lf: LivingFacts, effects: List<ConsumeEffect>) {
-        let d = con.player.dim
         for e in effects {
             match e {
                 ConsumeEffect.Apply(list, probability) => {
@@ -121694,6 +121969,7 @@ impl Network {
                 },
                 ConsumeEffect.Teleport(diameter, directional) => self.teleport_randomly(mut con, lf, diameter, directional),
                 ConsumeEffect.Sound(s) => {
+                    let d = con.player.dim
                     self.play_consumed(d, s.copy(), con.player.x.floor() + 0.5, con.player.y.floor() + 0.5, con.player.z.floor() + 0.5, 7, 1.0f32, 1.0f32, -1)
                     self.send_level_events_with(d, mut con)
                 },
@@ -121760,20 +122036,31 @@ impl Network {
             let spot = random_teleport_spot(f, m, self.levels[d], lf.teleport_onto, lf.consumable_avoids, min_y, border, xx, yy, zz, width, height, false, others.copy())
             self.movement = some(m)
             let (x, y, z) = spot else continue
+            let client = if self.plugins_listen(EVENT_PLAYER_TELEPORT) { plugin_player(con) } else { 0 }
+            let (to, tx, ty, tz) = if client != 0 {
+                let destination = self.teleport_event(mut con, d, x, y, z, TELEPORT_CAUSE_CHORUS_FRUIT, client) else return
+                destination
+            } else { (d, x, y, z) }
             let (ox, oy, oz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             let old = (con.player.x, con.player.y, con.player.z)
-            self.teleport_by(mut con, x, y, z, 0.0f32, 0.0f32, 8 | 16 | 32 | 64 | 128 | 256)
+            let flags = 8 | 16 | 32 | 64 | 128 | 256
+            if to == d {
+                self.teleport_by(mut con, tx, ty, tz, 0.0f32, 0.0f32, flags)
+            } else {
+                self.change_dimension_by(mut con, to, tx, ty, tz, 0.0f32, 0.0f32, flags, client)
+            }
             let me = con.player.entity_id
             self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: me, event: 46i8 }))
-            self.post_by_player_at(mut con, "minecraft:teleport", old)
-            self.levels[d].play_sound_from_source(String("item.chorus_fruit.teleport"), x, y, z, PLAYERS_SOURCE, 1.0f32, 1.0f32)
-            if directional {
-                let px = (clamp(i32.saturate(x.floor()) - ox, -127, 127) + 127) & 255
-                let py = (clamp(i32.saturate(y.floor()) - oy, -127, 127) + 127) & 255
-                let pz = (clamp(i32.saturate(z.floor()) - oz, -127, 127) + 127) & 255
+            self.post_by_player_with(mut con, "minecraft:teleport", old, none, some(d))
+            self.levels[to].play_sound_from_source(String("item.chorus_fruit.teleport"), tx, ty, tz, PLAYERS_SOURCE, 1.0f32, 1.0f32)
+            if directional and to == d {
+                let px = (clamp(i32.saturate(tx.floor()) - ox, -127, 127) + 127) & 255
+                let py = (clamp(i32.saturate(ty.floor()) - oy, -127, 127) + 127) & 255
+                let pz = (clamp(i32.saturate(tz.floor()) - oz, -127, 127) + 127) & 255
                 self.levels[d].level_event(2017, ox, oy, oz, (px << 16) | (py << 8) | pz)
             }
             self.send_level_events_with(d, mut con)
+            if to != d { self.send_level_events_with(to, mut con) }
             self.reset_fall(mut con)
             con.player.impulse_grace = 0
             con.player.impulse_at = none
@@ -125646,6 +125933,14 @@ impl Network {
         var con = self.connections[at].take() else return
         let allowed = player_alive(con) and con.player.sleeping == none
         if allowed and not con.closing {
+            let (x, y, z) = h.at
+            let (to, ax, ay, az) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+                let destination = self.teleport_event(mut con, d, x, y, z, TELEPORT_CAUSE_ENDER_PEARL, 0) else {
+                    self.connections[at] = some(con)
+                    return
+                }
+                destination
+            } else { (d, x, y, z) }
             let peaceful = self.world.settings.difficulty == Difficulty.Peaceful
             if h.mite < 0.05f32 and self.world.spawn_rules.enemies() and not peaceful {
                 self.pearl_mite(d, mut con)
@@ -125657,12 +125952,11 @@ impl Network {
             // level or another (CAL-1405).
             let was_in = con.player.dim
             self.remove_vehicle_now(was_in, mut con)
-            let (ax, ay, az) = h.at
-            if con.player.dim == d {
+            if con.player.dim == to {
                 self.teleport_by(mut con, ax, ay, az, 0.0f32, 0.0f32, 24)
                 reset_position(mut con)
             } else {
-                self.change_dimension_by(mut con, d, ax, ay, az, 0.0f32, 0.0f32, 24)
+                self.change_dimension_by(mut con, to, ax, ay, az, 0.0f32, 0.0f32, 24)
             }
             self.reset_fall(mut con)
             con.player.impulse_grace = 0
@@ -125671,8 +125965,8 @@ impl Network {
                 _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "ender_pearl"), 5.0f32)
                 self.living_facts = some(lf)
             }
-            self.levels[d].play_sound_from_source(String("entity.player.teleport"), ax, ay, az, PLAYERS_SOURCE, 1.0f32, 1.0f32)
-            self.send_level_events_with(d, mut con)
+            self.levels[to].play_sound_from_source(String("entity.player.teleport"), ax, ay, az, PLAYERS_SOURCE, 1.0f32, 1.0f32)
+            self.send_level_events_with(to, mut con)
         }
         self.connections[at] = some(con)
     }
@@ -132234,6 +132528,7 @@ impl Network {
         if con.handled {
             return journal_fresh
         }
+        self.drop_deferred_auth(mut con)
         let reason = match con.reason {
             some(r) => r.value.get_string(self.lang),
             none => Component.translatable("multiplayer.disconnect.generic", []).get_string(self.lang),

@@ -297,6 +297,11 @@ extern "C" {
 #define CALCITE_V1_MOVE_CAUSE_TELEPORT 1u
 #define CALCITE_V1_MOVE_CAUSE_VEHICLE 2u
 #define CALCITE_V1_MOVE_CAUSE_PUSHED 3u
+#define CALCITE_V1_TELEPORT_CAUSE_COMMAND 0u
+#define CALCITE_V1_TELEPORT_CAUSE_PLUGIN 1u
+#define CALCITE_V1_TELEPORT_CAUSE_PORTAL 2u
+#define CALCITE_V1_TELEPORT_CAUSE_ENDER_PEARL 3u
+#define CALCITE_V1_TELEPORT_CAUSE_CHORUS_FRUIT 4u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -1597,11 +1602,15 @@ CALCITE_V1_IMPORT("virtual_show") int32_t calcite_v1_virtual_show(uint64_t ctx, 
 CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 /* Destroys a packet-only object, removing it from every player who sees it. (ID 114) */
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
-/* Starts an HTTP or HTTPS request off the tick. (ID 115) */
+/* Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
+ * login callback may start one. (ID 115)
+ */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
-/* Runs a statement on the plugin's own SQLite database, off the tick. (ID 117) */
+/* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
+ * offline auth provider's login callback may start one. (ID 117)
+ */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
 /* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
 CALCITE_V1_IMPORT("async_socket") int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -1658,8 +1667,9 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
  * differently. (ID 133)
  */
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
-/* Decides a login during its auth provider call. The decision applies only if the callback
- * succeeds; returning without a decision refuses the login. (ID 134)
+/* Decides an offline login. In the provider call, use the connection handle. In a later global
+ * callback, use the login token from the provider call. A decision only applies if the callback
+ * succeeds. (ID 134)
  */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
 /* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer

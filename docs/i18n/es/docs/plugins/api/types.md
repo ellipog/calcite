@@ -318,6 +318,18 @@ Por qué se movió un jugador.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportCause
+
+Por qué se teletransporta a un jugador fuera de la reaparición.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Un comando del servidor. |
+| `plugin` | 1 | Una llamada de teletransporte de un plugin. |
+| `portal` | 2 | Viaje por un portal. |
+| `ender_pearl` | 3 | El aterrizaje de una perla de ender. |
+| `chorus_fruit` | 4 | Comer una fruta coral. |
+
 ### Adoption
 
 Cómo se transfirió al jugador durante un reinicio en caliente.

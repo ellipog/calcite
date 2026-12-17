@@ -229,11 +229,11 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## auth_complete
 
-Decide durante a chamada ao provedor de autenticação. A decisão só vale se o callback tiver sucesso; retornar sem decidir recusa o login.
+Decide um login offline. Na chamada ao provedor, use o identificador da conexão. Em um callback global posterior, use o token de login da chamada ao provedor. A decisão só vale se o callback tiver sucesso.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net | `auth` | `providers` | independente da versão do protocolo |
+| 134 | 1.0 | net, global | `auth` | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -241,7 +241,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | A conexão que está entrando ou o identificador da conexão atual. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual no escopo net ou o token de login adiado no escopo global. |
 | `accept` | `bool` | Se permite a entrada. |
 | `profile` | `bytes` | Composto NBT sem nome: `uuid` (array de quatro inteiros), `name` (string) e `properties` (lista de compostos com as strings `name`, `value` e `signature` opcional), ou o componente de texto da recusa em `reason`. |
 

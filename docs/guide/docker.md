@@ -33,6 +33,8 @@ docker stop -t 60 calcite
 | `26.3` | Follows the newest published build of a maintenance branch, for an older Minecraft version |
 | `26.3-2026-12-13` | One release of a maintenance branch |
 
+On x86-64 hosts without x86-64-v3 support (including AVX2), use `ghcr.io/ellipog/calcite:nightly-legacy` or a dated tag such as `nightly-2026-12-16-legacy`. The `-legacy` variants are AMD64-only and are available only for releases with a Legacy (`x86-64-v2`) archive.
+
 There's no `latest` tag. On a server people play on, use a dated tag. Pin the image digest, as in `ghcr.io/ellipog/calcite@sha256:<digest>`, if you need the exact same image. Nightlies have passed Calcite's tests and nothing more, so back up the world before you move to a new one.
 
 To update, stop and remove the container and start it again from the new tag with the same volume:
@@ -155,6 +157,9 @@ Import it in the panel's admin area (Pterodactyl: Nests, Import Egg; Pelican: Eg
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installs the newest nightly from `main`. A Minecraft version Calcite has builds for, such as `26.3`, installs that version's newest build. For a version with no builds, the install fails and lists the versions there are |
 | `CALCITE_BUILD` | `latest` | A release tag, such as `nightly-2026-12-13` or `nightly-26.3`, installs that release, whatever `MINECRAFT_VERSION` says. `latest` leaves the choice to `MINECRAFT_VERSION` |
+| `CALCITE_CPU` | `auto` | On x86-64, `auto` checks for x86-64-v3 support and selects Legacy if it is unavailable. `standard` forces x86-64-v3; `legacy` forces x86-64-v2. This does not affect ARM64 |
+
+Reinstall after changing `CALCITE_CPU`. If an older release such as 26.3 has no Legacy archive, choose a release that provides one, or use `standard` only on an x86-64-v3 host.
 
 On each start the egg sets `server-ip` to `0.0.0.0`, and `server-port` and `query.port` to the server's port allocation, in `server.properties`.
 

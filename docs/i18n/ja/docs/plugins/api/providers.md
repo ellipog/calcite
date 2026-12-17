@@ -164,7 +164,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | クライアントがオフラインモードで直接ログインしています。 | リトルエンディアンの `u32` 操作 ID に続く名前なし NBT コンパウンド: `connection` (long)、`name` と `address` (文字列)。 | なし。この呼び出し中に `auth_complete` で判定します。 |
+| `login` | 0 | クライアントがオフラインモードで直接ログインしています。 | リトルエンディアンの `u32` 操作 ID に続く名前なし NBT コンパウンド: `connection` と `token` (long)、`name` と `address` (文字列)。 | この呼び出しで `auth_complete` を使って判定するか、1 を返し、後のグローバルコールバックでトークンを使って完了します。どちらも行わずに戻るとログインは拒否されます。 |
 
 ## permissions
 

@@ -164,7 +164,7 @@ Identidad personalizada solo para inicios de sesión directos en modo sin conexi
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` (long), `name` y `address` (cadenas). | Nada. Decide con `auth_complete` en esta llamada. |
+| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` y `token` (long), `name` y `address` (cadenas). | Decide con `auth_complete` en esta llamada o devuelve 1 y completa el inicio de sesión más tarde desde un callback global con el token. Volver sin hacer ninguna de las dos cosas rechaza el inicio de sesión. |
 
 ## permissions
 

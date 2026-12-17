@@ -164,7 +164,7 @@ Identidade personalizada apenas para logins diretos no modo offline, com as capa
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` (long), `name` e `address` (strings). | Nada. Decida com `auth_complete` nesta chamada. |
+| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` e `token` (long), `name` e `address` (strings). | Decida com `auth_complete` nesta chamada ou retorne 1 e conclua depois em um callback global usando o token. Retornar sem fazer nenhuma das duas coisas recusa o login. |
 
 ## permissions
 
