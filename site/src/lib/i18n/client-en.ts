@@ -123,6 +123,7 @@ export interface ClientDict {
 		appleSilicon: string;
 		downloadFor: string;
 		publishedNextNightly: string;
+		availabilityUnknown: string;
 		macosQuarantineBefore: string;
 		macosQuarantineAfter: string;
 		howToStart: string;
@@ -426,6 +427,7 @@ export const CLIENT_EN: ClientDict = {
 		appleSilicon: 'Apple Silicon',
 		downloadFor: 'Download for {label}',
 		publishedNextNightly: 'Published with the next nightly build.',
+		availabilityUnknown: 'Could not verify download availability.',
 		macosQuarantineBefore: 'Signed ad hoc: clear quarantine with ',
 		macosQuarantineAfter: ' if downloaded in a browser.',
 		howToStart: 'How to start it',
