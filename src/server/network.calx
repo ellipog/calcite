@@ -97,7 +97,7 @@ import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
+import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
@@ -1305,17 +1305,22 @@ const MAX_MOB_STATE: usize = 4096
 
 // A mob as a plugin's `mob_ai` sees it, its type the entity type registry's entry `kind`.
 fn mob_snapshot(s: MobSight, kind: u64) -> EntitySnapshot {
-    var flags = 64u32
-    if s.on_ground { flags |= 1 }
-    if s.shared & CROUCHING_FLAG != 0 { flags |= 2 }
-    if s.shared & SPRINTING_FLAG != 0 { flags |= 4 }
-    if s.on_fire { flags |= 8 }
-    if s.shared & INVISIBLE_FLAG != 0 { flags |= 16 }
-    if s.shared & GLOWING_FLAG != 0 { flags |= 32 }
     return EntitySnapshot {
         entity: mob_handle(s.id), kind: kind, uuid_most: u64.wrap(s.uuid.0), uuid_least: u64.wrap(s.uuid.1),
-        x: s.x, y: s.y, z: s.z, vx: s.vx, vy: s.vy, vz: s.vz, yaw: s.yaw, pitch: s.pitch, health: s.health, flags: flags,
+        x: s.x, y: s.y, z: s.z, vx: s.vx, vy: s.vy, vz: s.vz, yaw: s.yaw, pitch: s.pitch, health: s.health,
+        flags: entity_snapshot_flags(true, s.on_ground, s.on_fire, s.shared),
     }
+}
+
+fn entity_snapshot_flags(living: bool, on_ground: bool, on_fire: bool, shared: i32) -> u32 {
+    var flags = if living { 64u32 } else { 0u32 }
+    if on_ground { flags |= 1 }
+    if shared & CROUCHING_FLAG != 0 { flags |= 2 }
+    if shared & SPRINTING_FLAG != 0 { flags |= 4 }
+    if on_fire { flags |= 8 }
+    if shared & INVISIBLE_FLAG != 0 { flags |= 16 }
+    if shared & GLOWING_FLAG != 0 { flags |= 32 }
+    return flags
 }
 
 // A mob type's `mob_ai` claims as a level holds them, from its chain `chain`, which a replacement
@@ -26671,7 +26676,7 @@ impl Network {
         return self.slot_event_with_inventory(slot, event, fields, sent, none, client, owner)
     }
 
-    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none) -> EventOutcome {
+    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -26684,6 +26689,7 @@ impl Network {
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, false, mut joined, true)
         let worlds = Shared(self.plugin_worlds())
+        let entity = if let (dim, id) = target { self.interaction_snapshot(dim, id, snapshot) } else { none }
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
         var pending = List<(usize, PlayerChange)>()
@@ -26708,7 +26714,7 @@ impl Network {
                 } else if let contents = inventory {
                     d.host.dispatch_inventory_event(event, input, Shared(contents.copy()))
                 } else {
-                    d.host.dispatch_fields(event, SCOPE_REGION, input)
+                    d.host.dispatch_fields(event, SCOPE_REGION, input, entity)
                 }
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -26849,11 +26855,10 @@ impl Network {
             driver.host.bindings.owners = owners
             driver.host.bindings.online = some(directory)
             driver.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
-            driver.host.bindings.dying_entity = some(entity)
             driver.host.client = self.death_event_client
-            outcome = driver.host.dispatch_fields(EVENT_ENTITY_DEATH, SCOPE_REGION, input)
+            let target = EventEntity { snapshot: entity, region: driver.host.bindings.region, world: driver.host.bindings.region_world }
+            outcome = driver.host.dispatch_fields(EVENT_ENTITY_DEATH, SCOPE_REGION, input, some(target))
             driver.host.clear_region()
-            driver.host.bindings.dying_entity = none
             driver.host.bindings.inventories = none
             driver.host.bindings.online = none
             driver.host.bindings.profiles = none
@@ -94203,6 +94208,29 @@ impl Network {
         return some(mob_handle(id))
     }
 
+    fn interaction_snapshot(self, dim: usize, id: i32, owners: Shared<Owners>?) -> EventEntity? {
+        let es = self.entities[dim] else return none
+        let (body, name, health, on_fire, shared) = es.list.interaction_entity(id) else return none
+        let kind = if let k = self.entity_type_id(name.copy()) { k } else {
+            let types = self.world.custom_entities else return none
+            let k = types.value.resolve(REGISTRY_ENTITY_TYPE, name) else return none
+            k
+        }
+        let owner = if let (dragon, _) = es.list.part_of(id) { dragon } else { id }
+        let (x, z) = es.list.entity_chunk(owner) ?? (i32.saturate(body.x.floor()) >> 4, i32.saturate(body.z.floor()) >> 4)
+        let region = if let o = owners { o.value.of(dim, x, z) } else { GLOBAL }
+        return some(EventEntity {
+            snapshot: EntitySnapshot {
+                entity: mob_handle(id), kind: entry_handle(REGISTRY_ENTITY_TYPE, kind).raw,
+                uuid_most: u64.wrap(body.uuid.0), uuid_least: u64.wrap(body.uuid.1),
+                x: body.x, y: body.y, z: body.z, vx: body.vx, vy: body.vy, vz: body.vz,
+                yaw: body.y_rot, pitch: body.x_rot, health: health ?? 0.0f32,
+                flags: entity_snapshot_flags(health != none, body.on_ground, on_fire, shared),
+            },
+            world: self.plugin_world_handle(dim), region: region,
+        })
+    }
+
     fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32) -> bool {
         let target = self.entity_interact_handle(id) else return false
         let lent = self.lend_player(con)
@@ -94211,7 +94239,8 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
         fields.insert(String("hand"), Tag.Int(hand))
-        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true)
+        let non_player = if target == mob_handle(id) { some((con.player.dim, id)) } else { none }
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
         return outcome.cancelled
     }
