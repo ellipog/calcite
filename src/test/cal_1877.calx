@@ -5,6 +5,7 @@
 /// - `entity_probe`: the entity thread, asked whether it's written what it was handed, has the
 ///   instance flush it first and answers whether that worked.
 /// - `chunk_probe`: the same of the chunk thread.
+/// - `anvil_sync`: an ordinary chunk flush does not sync open Anvil files; an explicit sync does.
 /// - `cut_server`: a server whose Overworld's stores are the instance's saves everything after a
 ///   block's placed, till its journal lets go of that chunk, and is cut off by the process ending
 ///   there; recovery through the store finds the chunk as it was last handed to save. With every
@@ -34,7 +35,7 @@ import storage.players.{PlayerFiles}
 import storage.region.{Compression, External, Stored, unpack}
 import storage.regions.{encode_tag}
 import storage.rescue.{JournalSetup, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_through, spatial_key}
-import storage.store.{DimensionStores, InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import test.support.hostile.{Rig, answer, load_vanilla_data}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
@@ -369,6 +370,42 @@ fn chunk_probe(dir: String) {
     }
 }
 
+fn anvil_sync(dir: String) {
+    let folder = "{dir}/anvil-sync"
+    var synced = Receiver<i64>()
+    var store = RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Chunk, folder.copy(), false)
+    store.watch_anvil_syncs(synced.sender())
+    let net = Net.new()!
+    let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    for x in [0, 32] {
+        let at: List<i32> = [x, 0]
+        let chunk = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Status", Tag.Str(String("minecraft:full")))])
+        to.send(Ask.Write(ChunkPos { x: x, z: 0 }, encode_tag(chunk, Compression.Deflate)))
+    }
+
+    var flushed = Receiver<bool>()
+    to.send(Ask.Flush(flushed.sender()))
+    while step_io(mut io, mut inbox, false) {}
+    check(flushed.next() == some(true), "Anvil flush did not succeed")
+    check(is_file("{folder}/r.0.0.mca") and is_file("{folder}/r.1.0.mca"), "Anvil flush did not write both regions")
+    check(synced.next() == none, "ordinary Anvil flush synced a region")
+
+    var forced = Receiver<bool>()
+    to.send(Ask.Sync(forced.sender()))
+    while step_io(mut io, mut inbox, false) {}
+    check(forced.next() == some(true), "explicit Anvil sync did not succeed")
+    let first = synced.next()
+    let second = synced.next()
+    check(first != none and second != none and first != second and synced.next() == none, "explicit Anvil sync did not sync both open regions exactly once")
+
+    to.send(Ask.Close)
+    while step_io(mut io, mut inbox, false) {}
+    _ = (work, saves, done, gen)
+}
+
 // The newest record of `key` the journal in `rescue` holds, if any.
 pub fn journal_record(rescue: String, key: String) -> List<u8>? {
     var newest: List<u8>? = none
@@ -590,6 +627,7 @@ pub fn main() {
         entity_probe(dir.copy())
         entity_close(dir.copy())
         chunk_probe(dir.copy())
+        anvil_sync(dir.copy())
         cut_server(dir.copy())
     })
     println("ok")
