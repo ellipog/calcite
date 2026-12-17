@@ -97,7 +97,7 @@ fn hop(ctx: GlobalCtx, path: List<u8>) -> List<u8> {
 // The service `bank`, raw: the function index picks what it does. Its input is the function, the
 // caller's ID after its length, then the arguments.
 const BANK: str = #"
-import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
+import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO}
 
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
@@ -172,6 +172,18 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         ctx.invocation_output([if x == 13 { 14u8 } else { 13u8 }])!
     } else if f == 16 {
         ctx.message_send_plugin(String("desk"), 0, [66])!
+    } else if f == 17 {
+        var n = ctx.random_u64()!
+        ctx.log(LOG_LEVEL_INFO, "before the stop {n}")!
+        for _ in 0..10000 {
+            n = n ^ (n >> 3)
+        }
+        _ = ctx.server_tick()!
+        for _ in 0..10000 {
+            n = n ^ (n >> 3)
+        }
+        ctx.log(LOG_LEVEL_INFO, "after the stop {n} {ctx.random_u64()!}")!
+        ctx.invocation_output(ask(ctx, "vault", "vault", [], 0))!
     } else {
         return -1
     }
@@ -426,6 +438,8 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         "stalled {first} {second} {ask(ctx, "sleeper", "sleeper", [], 3)}"
     } else if target == 34 {
         "quiet task"
+    } else if target == 35 {
+        "stopped bank {bank(ctx, 17, [])}"
     } else if target == 33 {
         for _ in 0..8 {
             let got = ask(ctx, "sleeper", "sleeper", [100], 0)
@@ -1205,6 +1219,34 @@ const ROUTE_PARTS: [str; 6] = ["routes-record-slow", "routes-replay-fast", "rout
 // WebAssembly's pair: the bank's work short recorded and long replayed.
 const WASM_ROUTE_PARTS: [str; 2] = ["routes-wasm-record", "routes-wasm-replay"]
 
+fn wasm_route_stop(dir: String, record: str, replay: str, desk_ms: i32, bank_ms: i32, fault: bool) {
+    let budgets: List<(str, i32)> = [("desk", desk_ms), ("bank", bank_ms)]
+    var live = budgeted(dir.copy(), record, budgets.copy(), 1000000000000u64)
+    live.bindings.stall_ns = 500000000
+    live.record_routes()
+    live.record_clocks()
+    var lines = List<String>()
+    let faults = task(mut live, 35, [], mut lines)
+    let want: List<String> = if fault { [String("bank OverBudget")] } else { [] }
+    assert(faults == want, "{record}: recorded faults {faults}, expected {want}")
+    let status = if fault { "stopped bank [20]" } else { "stopped bank [15]" }
+    assert(lines.len() == 2 and lines[0].starts_with("before the stop ") and lines[1] == status, "{record}: recorded {lines}")
+    assert(service_calls(live, "vault") == 0, "{record}: the recording reached the nested service")
+    let verdicts = live.take_routes()
+    let clocks = live.take_clocks()
+    live.shutdown()
+
+    var back = budgeted(dir, replay, budgets, 1000000000000u64)
+    assert(back.replay_routes(verdicts), "{replay}: route tape didn't read")
+    back.replay_clocks(clocks)
+    var replayed = List<String>()
+    let repeated = task(mut back, 35, [], mut replayed)
+    assert(replayed == lines and repeated == faults, "{replay}: replayed {replayed} {repeated}, recorded {lines} {faults}")
+    assert(back.routes_unmatched() == (0, 0) and back.clocks_unmatched() == (0, 0), "{replay}: replay left unmatched verdicts")
+    assert(service_calls(back, "vault") == 0, "{replay}: the replay reached the nested service")
+    back.shutdown()
+}
+
 // The part `name` records what the clock decided of service calls, or replays the last recording,
 // which must end as it did whatever the services take now: the same answers, faults and counts,
 // every verdict used (CAL-1760). The plain pair has the desk ask a relay on five milliseconds for
@@ -1766,6 +1808,9 @@ fn run_part(dir: String, name: String, wasm: bool) {
         timings(dir, wasm)
     } else if name == "capped" {
         capped(dir)
+    } else if name == "wasm-route-stop" {
+        wasm_route_stop(dir.copy(), "wasm-own-record", "wasm-own-replay", 1000, 5, true)
+        wasm_route_stop(dir, "wasm-cap-record", "wasm-cap-replay", 100, 1000, false)
     } else if name == "deadlines" {
         deadlines(dir)
     } else if name == "rpc" {
@@ -1848,6 +1893,7 @@ pub fn main() {
             println("WASM sleeper checks skipped: waiting needs a native plugin")
             parts.push("reserve")
             parts.extend(WASM_ROUTE_PARTS)
+            parts.push("wasm-route-stop")
         } else {
             parts.extend(["deadlines", "held", "stops", "report", "repeated-faults"])
             parts.extend(ROUTE_PARTS)
