@@ -1,16 +1,18 @@
 /// Checks the blocks a live server generates where force-loaded chunks meet their neighbours'
 /// features, against vanilla 26.4's (CAL-2011, D2335): a new world of seed 421522, its ticks
 /// frozen, has the 2 by 2 chunks from (1023, -1025) force-loaded from the console in the Overworld
-/// and in the Nether, as vanilla's fixture worlds had, and is saved. Each of those chunks'
-/// sections must have the digest vanilla's had, but for the places where vanilla's two worlds
-/// differ, and those the fixture lists as known, which come of the order the chunks are asked for
-/// in, not yet vanilla's (the fixture's `known_for`). The block the report named,
-/// (16384, -14, -16400), is deepslate there, where Calcite made it moss before it decorated a full
-/// chunk's 3 by 3 in vanilla's order. Run from the checkout with `oracle/jars`; the fixture is
-/// `src/test/forced_generation.json`, which `src/rig/forced_gen.calx` writes.
+/// and in the Nether, as vanilla's fixture worlds had, and is saved. The complete block layout
+/// must match one traced Vanilla save. Run from the checkout with `oracle/jars`.
+/// To regenerate the replay, build the Vanilla agent with `calx oracle/adapter.calx`, then run:
+/// `CALCITE_FEATURE_ORDER=build/forced-generation-order.txt calx run --release src/test/forced_generation.calx`
+/// `calx src/rig/forced_gen.calx --capture-only --captures 1 --worlds build/forced-generation-replay
+/// --dispatcher-agent oracle/vanilla-adapter/build/linux/agent.jar --dispatcher-classpath "$VANILLA_CP"
+/// --replay-order build/forced-generation-order.txt --capture-set src/test/forced_generation_replay.json`
+/// Use the classpath after `-cp` in the generated adapter.json for VANILLA_CP.
 module test.forced_generation
 
 import chat.chat_type.{load_chat_types}
+import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.resources.{KnownPack}
 import pack.vanilla.{vanilla_jar, vanilla_only}
@@ -22,18 +24,167 @@ import server.link.{Link}
 import server.log.{Entry}
 import server.play.{World}
 import server.properties.{ServerProperties}
-import std.fs.{read_text}
+import std.env.{variable}
+import std.fs.{read_text, write_text}
 import std.net.{Net}
 import std.time.{Instant}
 import storage.level.{VANILLA_FEATURES, feature_ids}
 import storage.world_gen.{WorldGenSettings}
-import rig.forced_sections.{Fixture, FIXTURE, SEED, areas, calcite_regions, chunk_blocks, chunk_tag, chunks, digest, forceload, sections}
+import rig.forced_sections.{Area, ForcedCaptures, SEED, areas, capture_digest, chunk_blocks, chunk_tag, chunks, sections, vanilla_regions}
 import test.support.hostile.{Rig, Vanilla, answer, open_server_on, stopped}
 import world.advancements.{Advancements}
+import world.pos.{ChunkPos}
 import world.recipes.{Recipes}
+import world.states.{StateCodec}
+import worldgen.generator.{CenterEvent, setup_data}
+import worldgen.scheduler.{CENTER_FEATURES, CENTER_PEEK, Generator}
 
 // Where the world's kept, made empty first.
 const FOLDER: str = "build/forced_generation"
+const REFERENCES: str = "src/test/forced_generation_orders.json"
+const VANILLA_REPLAY: str = "src/test/forced_generation_replay.json"
+
+struct Continuation {
+    sequence: u64
+    layer: i64
+    waiting: bool = false
+}
+
+fn center_key(p: (i32, i32)) -> i64 {
+    let (x, z) = p
+    return ChunkPos { x: x, z: z }.pack()
+}
+
+fn check_dispatch(trace: own Receiver<CenterEvent>) -> List<(i32, i32, i32, i32)> {
+    var input = trace
+    var tickets = Map<i64, i32>()
+    var ready = Map<i64, Continuation>()
+    var waits = Deque<i64>()
+    var running: i64? = none
+    var reenqueued: i64? = none
+    var sequence = 0u64
+    var features = List<(i32, i32, i32, i32)>()
+    while let event = input.next() {
+        match event {
+            CenterEvent.Reset => {
+                assert(running == none and reenqueued == none)
+                tickets.clear()
+                ready.clear()
+                waits.clear()
+                sequence = 0
+            },
+            CenterEvent.Ticket(p, level) => {
+                assert(running == none and reenqueued == none)
+                let k = center_key(p)
+                tickets.insert(k, level)
+                if ready.contains(k) and not ready[k].waiting {
+                    reenqueued = some(k)
+                }
+            },
+            CenterEvent.Enqueue(p, seq, layer) => {
+                assert(running == none and seq == sequence + 1)
+                let k = center_key(p)
+                if ready.contains(k) {
+                    assert(reenqueued == some(k) and ready[k].layer == layer)
+                } else {
+                    assert(reenqueued == none and layer == CENTER_PEEK and tickets[k] <= 34)
+                }
+                reenqueued = none
+                sequence = seq
+                ready.insert(k, Continuation { sequence: seq, layer: layer })
+            },
+            CenterEvent.Cancel(p) => {
+                let k = center_key(p)
+                assert(running == none and reenqueued == none and ready.contains(k))
+                if ready[k].waiting {
+                    var retained = Deque<i64>()
+                    while let w = waits.pop_first() {
+                        if w != k { retained.push_last(w) }
+                    }
+                    waits = retained
+                }
+                _ = ready.remove(k)
+            },
+            CenterEvent.Run(p, layer) => {
+                let k = center_key(p)
+                assert(running == none and reenqueued == none and ready.contains(k))
+                assert(not ready[k].waiting and ready[k].layer == layer, "center {p} ran before its preceding wait completed")
+                let (x, z) = p
+                let rank = (tickets[k], ready[k].sequence, x, z)
+                assert(tickets[k] <= 34, "center {p} ran without a generation ticket")
+                for (other, candidate) in ready {
+                    if not candidate.waiting {
+                        let other_rank = (tickets[other], candidate.sequence, i32.wrap(other), i32.wrap(other >> 32))
+                        assert(rank <= other_rank, "center {p} skipped a higher-priority continuation at layer {layer}")
+                    }
+                }
+                if layer > CENTER_FEATURES {
+                    _ = ready.remove(k)
+                } else {
+                    running = some(k)
+                }
+            },
+            CenterEvent.Wait(p, layer) => {
+                let k = center_key(p)
+                assert(running == some(k) and ready[k].layer == layer)
+                running = none
+                ready[k].waiting = true
+                waits.push_last(k)
+            },
+            CenterEvent.Complete(p, layer) => {
+                let k = center_key(p)
+                assert(ready[k].layer == layer and reenqueued == none)
+                if ready[k].waiting {
+                    assert(running == none and waits.pop_first() == some(k), "wait completion arrived out of dispatch order")
+                    reenqueued = some(k)
+                } else {
+                    assert(running == some(k))
+                    running = none
+                }
+                ready[k].layer += 1
+            },
+            CenterEvent.Feature(p, chunk) => {
+                let k = center_key(p)
+                assert(running == some(k) and ready[k].layer == CENTER_FEATURES)
+                let (x, z) = chunk
+                let (cx, cz) = p
+                features.push((x, z, cx, cz))
+            },
+        }
+    }
+    assert(running == none and reenqueued == none)
+    return features
+}
+
+fn check_layer_order(a: Area, ordered: List<(i32, i32, i32, i32)>) {
+    var seen = Set<(i32, i32)>()
+    var dispatched = Set<(i32, i32)>()
+    var next = 0usize
+    while next < ordered.len() {
+        let (_, _, x, z) = ordered[next]
+        var distance = 4
+        for (fx, fz) in chunks(a) {
+            distance = distance.min((fx - x).abs().max((fz - z).abs()))
+        }
+        assert(distance <= 3, "center {x}, {z} has no feature ticket")
+        let radius = if distance <= 2 { 1 } else { 0 }
+        assert(not dispatched.contains((x, z)), "center {x}, {z} dispatched its layer twice")
+        dispatched.insert((x, z))
+        for cx in x - radius..=x + radius {
+            for cz in z - radius..=z + radius {
+                if seen.contains((cx, cz)) { continue }
+                assert(next < ordered.len() and ordered[next] == (cx, cz, x, z), "center {x}, {z} did not claim {cx}, {cz} in layer order")
+                seen.insert((cx, cz))
+                next += 1
+            }
+        }
+    }
+    for x in a.x - 3..=a.x + 4 {
+        for z in a.z - 3..=a.z + 4 {
+            assert(seen.contains((x, z)), "{a.dimension} is missing the feature chunk {x}, {z}")
+        }
+    }
+}
 
 /// Vanilla's data and a new normal world of seed `SEED` with its structures, as `calcite.calx`
 /// makes one from server.properties.
@@ -64,35 +215,90 @@ fn normal_world() -> Vanilla {
     return Vanilla { registries: shared_reg, lang: shared_lang, resources: resources, chat_types: chat_types, advancements: advancements, recipes: recipes, configuration: configuration, world: world }
 }
 
-fn regions(dimension: String) -> String {
-    return calcite_regions(String(FOLDER), dimension)
+fn replay_state_name(tag: Tag) -> String {
+    if let Tag.Str(name) = tag { return name.copy() }
+    let Tag.Compound(fields) = tag else panic("not a block state")
+    let Tag.Str(name) = fields[String("id")] else panic("no block name")
+    if let Tag.Compound(properties) = fields.find(String("properties")) {
+        var parts = List<String>()
+        for (key, value) in properties {
+            let Tag.Str(text) = value else panic("not a block property")
+            parts.push("{key}={text}")
+        }
+        parts.sort()
+        return "{name}[{parts.join(",")}]"
+    }
+    return name.copy()
+}
+
+fn replay_order(folder: String, reference: String) {
+    let v = normal_world()
+    let trace = read_text("{folder}/dispatcher.log")! ?? panic("no dispatcher trace")
+    var logs = List<Entry>()
+    for a in areas() {
+        let d = if a.dimension == "minecraft:overworld" { 0usize } else { 1usize }
+        let setup = v.world.dims[d].gen!.copy()
+        let data = setup_data(setup, mut logs)!
+        let states = StateCodec.new(setup.blocks.copy())
+        var generator = Generator.new(data, setup)!
+        var decorations = 0usize
+        for line in trace.split("\n") {
+            let fields = line.split(" ")
+            if fields.len() < 4 or fields[0] != a.dimension or fields[1] != "features" { continue }
+            let x = i32.parse(fields[2].copy())!
+            let z = i32.parse(fields[3].copy())!
+            generator.replay_decoration(x, z)!
+            decorations += 1
+        }
+        assert(decorations > 0, "no {a.dimension} decorations")
+        let mut_refs = vanilla_regions(folder.copy(), a.dimension.copy())
+        let ref1 = vanilla_regions("{reference}/1", a.dimension.copy())
+        let ref2 = vanilla_regions("{reference}/2", a.dimension.copy())
+        let (lo, hi) = sections(a.dimension.copy())
+        for (x, z) in chunks(a) {
+            let (got, _) = generator.full(x, z)!
+            let taped = chunk_blocks(chunk_tag(mut_refs.copy(), x, z)!!, lo, hi)
+            let first = chunk_blocks(chunk_tag(ref1.copy(), x, z)!!, lo, hi)
+            let second = chunk_blocks(chunk_tag(ref2.copy(), x, z)!!, lo, hi)
+            var live_diff = 0usize
+            var stable_diff = 0usize
+            var tape_reference_diff = 0usize
+            var names = Map<u32, String>()
+            for sy in lo..hi {
+                let s = usize.wrap(i64(sy - lo))
+                for i in 0..4096usize {
+                    let state = got.block(i32.wrap(i & 15), sy * 16 + i32.wrap(i >> 8), i32.wrap((i >> 4) & 15))
+                    if not names.contains(state) {
+                        names.insert(state, replay_state_name(states.encode(state)))
+                    }
+                    let name = names[state].copy()
+                    if name != taped[s][i] { live_diff += 1 }
+                    if first[s][i] == second[s][i] {
+                        if taped[s][i] != first[s][i] { tape_reference_diff += 1 }
+                        if name != first[s][i] { stable_diff += 1 }
+                    }
+                }
+            }
+            println("{a.dimension} {x} {z}: replay vs trace={live_diff}, replay vs stable reference={stable_diff}, trace vs stable reference={tape_reference_diff}")
+        }
+    }
 }
 
 pub fn main() {
-    let text = read_text(String(FIXTURE))! ?? panic("{FIXTURE} isn't there")
-    let fixture = Fixture.from_json_text(text)!
-    assert(fixture.seed == SEED, "{FIXTURE} is for seed {fixture.seed}, not {SEED}")
-    // Every section of every force-loaded chunk, once each, so a fixture cut short or doubled
-    // can't check less.
-    var wanted = Set<String>()
-    for a in areas() {
-        let (lo, hi) = sections(a.dimension.copy())
-        for (x, z) in chunks(a) {
-            for y in lo..hi {
-                wanted.insert("{a.dimension} {x} {z} section {y}")
-            }
-        }
+    if let folder = variable(String("CAL2018_REPLAY")) {
+        let reference = variable(String("CAL2018_REFERENCE")) ?? panic("CAL2018_REFERENCE is required")
+        replay_order(folder, reference)
+        return
     }
-    var listed = Set<String>()
-    for e in fixture.sections {
-        assert(e.known.is_empty() or not fixture.known_for.is_empty(), "{FIXTURE} lists known places but no card for them")
-        let key = "{e.dimension} {e.x} {e.z} section {e.y}"
-        assert(wanted.contains(key.copy()), "{FIXTURE} has {key}, which isn't force-loaded")
-        assert(not listed.contains(key.copy()), "{FIXTURE} has {key} twice")
-        listed.insert(key)
-    }
-    assert(listed.len() == wanted.len(), "{FIXTURE} has {listed.len()} of the {wanted.len()} sections")
-    let v = normal_world()
+    let text = read_text(String(REFERENCES))! ?? panic("{REFERENCES} isn't there")
+    let fixture = ForcedCaptures.from_json_text(text)!
+    assert(fixture.seed == SEED, "{REFERENCES} is for seed {fixture.seed}, not {SEED}")
+    assert(fixture.captures.len() >= 5, "{REFERENCES} needs at least five Vanilla captures")
+    var v = normal_world()
+    let over = Shared(Receiver<CenterEvent>())
+    let under = Shared(Receiver<CenterEvent>())
+    if let g = mut v.world.dims[0].gen { g.center_trace = some(over.copy()) }
+    if let g = mut v.world.dims[1].gen { g.center_trace = some(under.copy()) }
     let net = Net.new()!
     let server = open_server_on(v, Link.live(net), String(FOLDER), true)
     var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
@@ -104,56 +310,54 @@ pub fn main() {
     // Frozen, so no fluid or block tick a feature leaves runs, as vanilla's fixture worlds froze
     // before their force-loads.
     rig.console(String("tick freeze"))
-    for a in areas() {
-        rig.console(forceload(a))
-    }
-    var probes = List<String>()
+    // Vanilla's setChunkForced waits for each newly forced chunk before adding the next ticket.
     for a in areas() {
         for (x, z) in chunks(a) {
-            probes.push("execute in {a.dimension} if loaded {x * 16} 64 {z * 16}")
-        }
-    }
-    loop {
-        var loaded = 0usize
-        for p in probes {
-            if answer(mut rig, p.copy()).contains("passed") {
-                loaded += 1
+            rig.console("execute in {a.dimension} run forceload add {x * 16} {z * 16}")
+            let probe = "execute in {a.dimension} if loaded {x * 16} 64 {z * 16}"
+            while not answer(mut rig, probe.copy()).contains("passed") {
+                assert(unsafe { Instant.now() }.secs_since(began) < 600.0, "{a.dimension} chunk {x}, {z} wasn't loaded")
+                rig.tick()
             }
         }
-        if loaded == probes.len() {
-            break
-        }
-        assert(unsafe { Instant.now() }.secs_since(began) < 600.0, "{loaded} of {probes.len()} chunks were loaded")
-        rig.tick()
     }
     stopped(mut rig)
 
-    var failed = List<String>()
-    // The report's block, deepslate in both of vanilla's worlds: in section -1 (Y -16 to -1) of
-    // chunk 1024, -1025, at its corner, 2 up.
-    let probe = chunk_tag(regions(String("minecraft:overworld")), 1024, -1025)! ?? panic("chunk 1024, -1025 wasn't saved")
-    let at = chunk_blocks(probe, -1, 0)[0][2 << 8].copy()
-    if at != "minecraft:deepslate" {
-        failed.push("16384, -14, -16400 is {at}, not minecraft:deepslate")
-    }
-    var checked = 0
-    var cached = Map<String, List<List<String>>>()
-    for e in fixture.sections {
-        let key = "{e.dimension} {e.x} {e.z}"
-        let (lo, hi) = sections(e.dimension.copy())
-        if not cached.contains(key.copy()) {
-            let tag = chunk_tag(regions(e.dimension.copy()), e.x, e.z)! ?? panic("{key} wasn't saved")
-            cached.insert(key.copy(), chunk_blocks(tag, lo, hi))
+    let got = capture_digest(String(FOLDER), false)!
+    var order = List<String>()
+    for a in areas() {
+        let rx = if a.dimension == "minecraft:overworld" { over.value.share() } else { under.value.share() }
+        var ordered = List<(i32, i32, i32, i32)>()
+        for feature in check_dispatch(rx) {
+            let (x, z, cx, cz) = feature
+            if x < 1008 or x > 1040 or z < -1040 or z > -1008 { continue }
+            ordered.push(feature)
+            order.push("{a.dimension} features {x} {z} {cx} {cz} minecraft:features")
         }
-        let blocks = cached[key.copy()][usize.wrap(i64(e.y - lo))].copy()
-        let got = digest(blocks, e.left_out())
-        checked += 1
-        if got != e.digest {
-            failed.push("{key} section {e.y} differs")
+        check_layer_order(a, ordered)
+    }
+    if let output = variable("CALCITE_FEATURE_ORDER") {
+        write_text(output, "{order.join("\n")}\n")!
+        println("exported {order.len()} live feature records ({got})")
+        return
+    }
+    for capture in fixture.captures {
+        if capture.blocks == got {
+            println("ok: all blocks match a traced Vanilla capture ({got})")
+            println("ok")
+            return
         }
     }
-    if not failed.is_empty() {
-        panic("{checked} sections checked, against vanilla's:\n{failed.join("\n")}")
+    let replay_text = read_text(String(VANILLA_REPLAY))! ?? panic("{VANILLA_REPLAY} isn't there")
+    let replay = ForcedCaptures.from_json_text(replay_text)!
+    assert(replay.seed == SEED and replay.captures.len() == 1)
+    let expected = replay.captures[0].copy()
+    var replay_features = List<String>()
+    for a in areas() {
+        replay_features.extend(expected.features.filter(|f| f.starts_with(a.dimension)))
     }
+    assert(order == replay_features, "feature dispatch differs from the Vanilla replay")
+    assert(expected.blocks == got, "Vanilla replay blocks {expected.blocks} do not match live blocks {got}")
+    println("ok: all blocks and per-dimension feature orders match the Vanilla replay ({got})")
     println("ok")
 }

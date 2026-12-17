@@ -12,7 +12,7 @@ module test.plugin_vanilla_blocks
 
 import java.uuid.{Uuid}
 import pack.resources.{KnownPack}
-import plugin.abi_v1.{REGISTRY_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.block_views.{BlockView}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{Def, PluginRegistries, state_values}
@@ -21,22 +21,25 @@ import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ServerboundCommandSuggestion}
+import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundSetEntityData, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
 import nbt.snbt.{parse}
 import server.commands.{tree}
+import server.link.{Link}
 import server.network.{encode_play}
+import std.bytes.{from_hex}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.nbt.{encode_any, parse_snbt}
 import std.net.{Net}
 import std.path.{join}
+import std.pool.{set_workers}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, VanillaBoot, chunks_received, named, open_server, packet, stopped}
-import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, chunks_received, named, open_server, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates}
@@ -45,11 +48,10 @@ import world.light.{LightStates}
 import world.states.{StateCodec}
 
 const GLOW: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK, RegionCtx}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
-import std.nbt.{Tag}
-import std.nbt.{encode_any, parse_snbt}
+import std.nbt.{Tag, encode_any, parse_snbt}
 
 @plugin(id: "glow")
 pub struct Glow {
@@ -99,6 +101,7 @@ impl Part for Content {
         let facing = status(ctx, "facing", "\{template: 'minecraft:stone', shown: 'minecraft:stone[facing=up]'\}")
         try ctx.log(LOG_LEVEL_INFO, "accepted {lamp} {slab} {door}")
         try ctx.log(LOG_LEVEL_INFO, "refused {bright} {pane} {nowhere} {facing}")
+        _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "zone", nbt("\{template: 'minecraft:interaction', width: 0f, height: 0f, data: [\{name: 'private', index: 11, serializer: 1, codec: 'varint', default: 9\}, \{name: 'response', index: 10, serializer: 8, codec: 'bool', default: 1b\}, \{name: 'width', index: 8, serializer: 3, codec: 'float', default: 2.0f\}]\}"))
     }
 }
 "#
@@ -165,26 +168,33 @@ fn remap(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
 }
 "#
 
-// The server, with the plugins' blocks, and the plugins' registries and what they logged as they
-// loaded.
-fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, replay: bool = false) -> PluginHost {
+    let source = join(dir.copy(), "plugins")
+    let plugins = join(dir.copy(), "plugins-{instance}")
+    copy_dir_all(source, plugins.copy())!
+    var settings = Settings { dir: plugins.copy(), universe: dir.copy(), cache: join(dir.copy(), "cache-{instance}"), reports: join(dir.copy(), "reports"), replays: replay }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" {
         settings.wasm = some(WasmConfig { allow_download: true })
     } else {
         settings.trusted = ["glow", "bright"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\", \"events\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
-    var host = PluginHost.boot(settings, [], some(boot.registries.copy()))
-    let startup = host.take_notices()
-    assert(host.load_order.len() == 2, "{runtime}: {startup}")
+    write_text(join(plugins, "capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\", \"events\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
+    let host = PluginHost.boot(settings, [], some(boot.registries.copy()))
+    assert(host.load_order.len() == 2, "{runtime}: plugins didn't load")
     for p in host.plugins {
         assert(p.runtime == runtime, "{runtime}: a plugin on {p.runtime}")
     }
+    return host
+}
+
+// The server, with the plugins' blocks, and the plugins' registries and what they logged as they
+// loaded.
+fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
+    var host = load_host(boot, dir.copy(), runtime.copy(), String("blocks"))
+    let startup = host.take_notices()
     let plugins = host.bindings.custom.copy()
-    let extended = plugins.value.with_items(boot.registries.copy())!
-    let v = boot.world_with(extended, some(plugins.copy()))
+    let v = plugin_data(boot, plugins.copy())
     let net = Net.new()!
     // Compressed, as a real server is, so a chunk kept for several clients keeps the body a codec
     // thread compressed it to.
@@ -193,6 +203,112 @@ fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<Plugin
     let port = server.listen("127.0.0.1", 0)!
     let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     return (rig, plugins, texts(startup))
+}
+
+fn plugin_data(boot: VanillaBoot, plugins: own Shared<PluginRegistries>) -> Vanilla {
+    let extended = plugins.value.with_items(boot.registries.copy())!
+    return boot.world_with(extended, some(plugins))
+}
+
+fn entity_views(dir: String, runtime: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let boot = VanillaBoot.load()
+    let world = join(dir.copy(), "entity-world-{workers}")
+    let net = Net.new()!
+    let plugins = load_host(boot, dir.copy(), runtime.copy(), "entities-{workers}")
+    var server = open_server_on(plugin_data(boot, plugins.bindings.custom.copy()), Link.record(net), world.copy(), true)
+    server.install_plugins(plugins)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    let viewer = rig.configure("Steve")
+    rig.clients[viewer].play_bytes = some([])
+    rig.finish_join(viewer)
+    let since = kept_count(rig, viewer)
+    let reply = answer(mut rig, "summon glow:zone 1.0 -60 1.0 \{UUID:[I;0,0,0,17]\}")
+    assert(reply == "Summoned new entity.glow.zone", reply)
+    rig.tick()
+    let kind = rig.server.entity_type_for_test("minecraft:interaction")
+    let id = zone_packets(rig, viewer, since, kind)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    let tape = rig.server.take_log()
+    if let driver = mut rig.server.driver.value { driver.host.shutdown() }
+
+    let replay_host = load_host(boot, dir.copy(), runtime.copy(), "entity-replay-{workers}", true)
+    var replay = open_server_on(plugin_data(boot, replay_host.bindings.custom.copy()), Link.replay(tape)!, join(dir.copy(), "entity-replay-{workers}"), true, false)
+    replay.install_plugins(replay_host)
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+    println("{runtime} entity template on {workers} workers: {report.to_string()}")
+    if let driver = mut replay.driver.value { driver.host.shutdown() }
+
+    let resumed_net = Net.new()!
+    let resumed_host = load_host(boot, dir.copy(), runtime.copy(), "entity-resume-{workers}")
+    let custom_type = resumed_host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String("glow:zone")) ?? panic("no glow:zone")
+    var resumed = open_server_on(plugin_data(boot, resumed_host.bindings.custom.copy()), Link.live(resumed_net), world.copy(), false)
+    resumed.install_plugins(resumed_host)
+    let resumed_port = resumed.listen("127.0.0.1", 0)!
+    var again = Rig { net: resumed_net, server: resumed, port: resumed_port, clients: [], now: 0, loud: false }
+    let who = again.configure("Steve")
+    again.clients[who].play_bytes = some([])
+    again.finish_join(who)
+    again.tick()
+    _ = zone_packets(again, who, 0, kind)
+    let modded = again.configure("Alex")
+    again.clients[modded].play_bytes = some([])
+    let mapped = 240u8
+    assert(again.server.remap_entity_types(String("Alex"), [u8.wrap(custom_type), u8.wrap(custom_type >> 8), u8.wrap(custom_type >> 16), u8.wrap(custom_type >> 24), mapped, 0, 0, 0]) == 0, "Alex's entity remap failed")
+    again.finish_join(modded)
+    _ = zone_packets(again, modded, 0, i32(mapped), true)
+    stopped(mut again)
+    if let driver = mut again.server.driver.value { driver.host.shutdown() }
+
+    let bare_net = Net.new()!
+    let bare_server = open_server_on(boot.world(), Link.live(bare_net), world, false)
+    let bare_port = bare_server.listen("127.0.0.1", 0)!
+    var bare = Rig { net: bare_net, server: bare_server, port: bare_port, clients: [], now: 0, loud: false }
+    _ = bare.join("Steve")
+    bare.tick()
+    let logs = bare.server.take_logs()
+    assert(logs.any(|entry| entry.message == "Skipping Entity with id glow:zone"), "entity {id} didn't log the vanilla skip: {logs}")
+    stopped(mut bare)
+}
+
+fn zone_packets(rig: Rig, viewer: usize, since: usize, kind: i32, modded: bool = false) -> i32 {
+    let raw = rig.clients[viewer].play_bytes else panic("no packets kept")
+    var found: i32? = none
+    for i in since..raw.len() {
+        let (pid, bytes) = raw[i].copy()
+        if pid != ClientboundAddEntity.id(State.Play) { continue }
+        var rd = Reader.new(bytes)
+        let add = ClientboundAddEntity.read(mut rd)!
+        var body = Reader.new(add.body.copy())
+        if body.uuid()! != Uuid.new(0, 17) { continue }
+        assert(body.varint()! == kind, "wrong type for the zone")
+        if not modded {
+            // Vanilla 26.4 ClientboundAddEntityPacket.STREAM_CODEC for this interaction,
+            // after its entity ID (which can differ on reload).
+            let expected_body = from_hex(String("00000000000000000000000000000011483ff0000000000000c04e0000000000003ff00000000000000000000000"))!
+            assert(add.body == expected_body, "the zone's add_entity body was {add.body}")
+        }
+        assert(found == none, "the zone was paired twice")
+        found = some(add.entity_id)
+    }
+    let id = found ?? panic("the zone wasn't paired")
+    for i in since..raw.len() {
+        let (pid, bytes) = raw[i].copy()
+        if pid != ClientboundSetEntityData.id(State.Play) { continue }
+        var rd = Reader.new(bytes)
+        let data = ClientboundSetEntityData.read(mut rd)!
+        if data.entity_id != id { continue }
+        // The vanilla payload is from ClientboundSetEntityDataPacket.STREAM_CODEC, after the ID.
+        let want = if modded { "0b01090a0801080340000000ff" } else { "0803400000000a0801ff" }
+        assert(data.items == from_hex(String(want))!, "the zone metadata was {data.items}")
+        return id
+    }
+    panic("the zone had no metadata")
 }
 
 fn texts(notices: List<Notice>) -> List<String> {
@@ -820,6 +936,10 @@ fn build(dir: String, wasm: bool) {
 
 pub fn main() {
     if let dir = variable("CALCITE_VANILLA_BLOCKS_DIR") {
+        if variable("CALCITE_VANILLA_ENTITY_VIEW") != none {
+            entity_views(dir, variable("CALCITE_VANILLA_BLOCKS_RUNTIME") ?? String("native"))
+            return
+        }
         exercise(dir, variable("CALCITE_VANILLA_BLOCKS_RUNTIME") ?? String("native"))
         return
     }
@@ -839,6 +959,11 @@ pub fn main() {
         }
         let child = Command.new(current_exe()).arg("plugin_vanilla_blocks").env("CALCITE_VANILLA_BLOCKS_DIR", dir.copy()).env("CALCITE_VANILLA_BLOCKS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        for workers in [1, 4] {
+            let entity = Command.new(current_exe()).arg("plugin_vanilla_blocks").env("CALCITE_VANILLA_BLOCKS_DIR", dir.copy()).env("CALCITE_VANILLA_BLOCKS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ENTITY_VIEW", "1").env("CALCITE_CASE_WORKERS", "{workers}").output()!
+            assert(entity.status.success(), "{runtime} on {workers} workers: {entity.text()}{entity.error_text()}")
+            print(entity.text())
+        }
         remove_dir_all(dir)!
         println("{runtime} ok")
     }

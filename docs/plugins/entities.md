@@ -70,6 +70,6 @@ Not in the host yet: `entity_remove`, `entity_teleport`, `entity_nbt_read`, `ent
 
 An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It doesn't move by itself yet. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.
 
-A client is sent the entity only if its connection's [remap](raw-packets.md#registry-remapping) gives the type an ID, which a vanilla client's doesn't. Its name in messages, such as `/summon`'s, has no tooltip, which a client that doesn't know the type can't read.
+A client that knows the custom type through its [remap](raw-packets.md#registry-remapping) receives that type. Other clients see the vanilla `template` in `add_entity`, or no entity if it is omitted. Without `modded_clients`, `width`, `height` and `eye_height` must equal the template's, or registration returns `bad_argument`. A custom `data` slot within the template's layout must use the same serializer at that index; slots beyond the template are not sent to vanilla clients. Saves keep the custom type ID.
 
 Reference: [entity](api/entity.md).

@@ -202,6 +202,8 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 
 Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar de `"player_join"`, nunca os dois. `how` diz se ele continuou jogando, passou de novo pela configuração ou saiu por uma transferência e voltou. Ninguém é avisado de que ele entrou, então não há mensagem.
 
+Cada handler de `"player_join"`, `"player_quit"`, `"player_transfer"` e `"hot_restart_adopt"` recebe um orçamento de tick inteiro. O tempo só é debitado daquele jogador, e o handler não é pulado quando a cota do jogador acaba. Se o handler exceder seu próprio limite, isso ainda pode contar como uma falha do plugin.
+
 `"player_transfer"` dispara antes que `/transfer` ou uma chamada `player_transfer` de um plugin envie um jogador para outro servidor. Cancelar mantém o jogador aqui, e `/transfer` não o conta. Um handler pode mudar `host` e `port`; um host vazio, ou uma porta fora de 1 a 65535, mantém o anterior. As transferências do próprio hot restart não o disparam.
 
 `"player_move"` dispara a cada pacote de movimento que muda onde o jogador está ou para onde ele olha, depois que o servidor aceitou o movimento, e antes de `"player_move_block"`, que não dispara se ele for cancelado. `to_yaw` e `to_pitch` são como o servidor os guarda, o yaw de -180 a 180 e o pitch de -90 a 90. Movimentos montado ou dormindo, ou enquanto o servidor espera a resposta de um teleporte, não o disparam.
