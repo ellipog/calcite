@@ -70,6 +70,6 @@ Aún no están en el host: `entity_remove`, `entity_teleport`, `entity_nbt_read`
 
 Un tipo de entidad que un plugin [registra](registries.md) se genera con `entity_spawn`, y con `/summon` cuando es `summonable`. Su entidad tiene una posición, una rotación, etiquetas y lo demás que tiene toda entidad, con el tamaño del tipo, que puede ser 0 por 0. Todavía no se mueve por sí sola. Al guardarse, conserva cada clave que el servidor no lee, como las del propio plugin. Una guardada cuyo plugin no está cargado se descarta al cargarse su chunk, como vanilla descarta una entidad de un tipo que no conoce.
 
-A un cliente solo se le envía la entidad si el [remapeo](raw-packets.md#registry-remapping) de su conexión le da un ID al tipo, cosa que el de un cliente vanilla no hace. Su nombre en los mensajes, como el de `/summon`, no tiene tooltip, que un cliente que no conoce el tipo no puede leer.
+Un cliente que conoce el tipo personalizado por su [remapeo](raw-packets.md#registry-remapping) recibe ese tipo. Los demás reciben el `template` de vanilla en `add_entity`, o no reciben la entidad si se omite. Sin `modded_clients`, `width`, `height` y `eye_height` deben coincidir con los de la plantilla o el registro devuelve `bad_argument`. Cada ranura de `data` dentro de la plantilla debe usar el mismo serializador en ese índice; las ranuras que la exceden no se envían a clientes de vanilla. Los guardados conservan el ID personalizado.
 
 Referencia (en inglés): [entidad](../../../../../docs/plugins/api/entity.md).
