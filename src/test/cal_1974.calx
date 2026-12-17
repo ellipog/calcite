@@ -17,13 +17,22 @@ module test.cal_1974
 import auth.services.{Services}
 import chat.component.{Component}
 import resources.identifier.{Identifier}
+import server.commands.{RestartAsk}
+import server.console.{ConsoleInput}
+import server.handoff.{Control, Heard}
 import server.i18n.{Locale, restart_stores, restart_why_flush_failed, restart_why_flush_late}
 import server.link.{Link}
-import server.network.{LoginSettings, Network, RestartSettle, StatusInfo}
-import server.restart.{drain_probes}
+import server.log.{Log}
+import server.network.{LoginSettings, Network, RestartDeadline, RestartSettle, StatusInfo}
+import server.query.{Query}
+import server.rcon.{Rcon}
+import server.restart.{Restarter, drain_probes}
 import server.status.{ServerStatus}
-import std.fs.{is_dir, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
+import server.updater.{Updater}
+import std.env.{args, os}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
 import std.net.{Net}
+import std.process.{current_exe, exit}
 import std.thread.{sleep}
 import std.time.{Instant}
 import storage.level.{Spawn}
@@ -34,6 +43,7 @@ import test.disconnect_journal_save.{stop_server}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
+import worldgen.references.{chunk_key as packed_chunk}
 
 // What each pass of a settle that's to end `Late` waits at most, in milliseconds.
 const DEADLINE_MS: u64 = 2000
@@ -88,6 +98,9 @@ impl StorageInstance for Told {
 
     fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
         var out = List<String?>()
+        if kind == RecordKind.Chunk and records.any(|r| r.0 == ChunkPos { x: 0, z: 0 }) and mode_of(self) == "freeze-works" {
+            write_text("{self.mode}.freeze-works-saved", String("saved"))!
+        }
         for _ in records {
             out.push(none)
         }
@@ -113,6 +126,10 @@ impl StorageInstance for Told {
             mode = mode_of(self)
         }
         if mode == "fails" {
+            return some(String("the disk is full"))
+        }
+        if mode == "prewarm-fails" {
+            write_text("{self.mode}.prewarm-failed", String("failed"))!
             return some(String("the disk is full"))
         }
         return none
@@ -236,7 +253,8 @@ fn rescue_of(what: str) -> String {
 fn settle(rig: mut Rig, most_ms: u64, what: str) -> (RestartSettle, f64) {
     let start = unsafe { Instant.now() }
     loop {
-        let got: RestartSettle? = match rig.server.restart_settle(some(most_ms * 1000000)) {
+        let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: most_ms * 1000000 }
+        let got: RestartSettle? = match rig.server.restart_settle(some(deadline)) {
             RestartSettle.Waiting => none,
             RestartSettle.Settled => some(RestartSettle.Settled),
             RestartSettle.Failed(stores) => some(RestartSettle.Failed(stores.copy())),
@@ -405,11 +423,74 @@ fn prewarm() {
     println("ok prewarm")
 }
 
+fn prewarm_child(argv: List<String>) {
+    for i in 0..argv.len() - 1 {
+        if argv[i] != "--handoff" { continue }
+        let fd = i64.parse(argv[i + 1])!
+        var control = Control.adopt(fd)!
+        control.say(String("warm"))
+        let heard = control.next(30000)
+        control.free()
+        let Heard.Said(line) = heard else exit(1)
+        exit(if line == "abort".to_bytes() { 0 } else { 1 })
+    }
+    exit(1)
+}
+
+fn prewarm_chunk_dirty(rig: Rig) -> bool {
+    return rig.server.preflush_dirty_keys().any(|d| d.0 == 0 and d.1.contains(packed_chunk(0, 0)))
+}
+
+fn failed_prewarm(v: Vanilla) {
+    if os() != "linux" and os() != "macos" { return }
+    let what = "prewarm_failure"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    make_dir_all(String(WORLDS))!
+    let told = Told { mode: "{folder_of(what)}/mode" }
+    var rig = served(v, net, mut owners, what, some(told.copy()))
+    rig.console(String("setblock 0 -55 0 minecraft:emerald_block"))
+    check(prewarm_chunk_dirty(rig), "{what}: target chunk not dirty before prewarm")
+    tell(told, "prewarm-fails")
+    var restart = Restarter.new(current_exe(), [String("cal_1974")], -1)
+    restart.port = rig.port
+    var log = Log.console()
+    var rcon: Rcon? = none
+    var query: Query? = none
+    var updater: Updater? = none
+    var console = Receiver<ConsoleInput>()
+    let started = unsafe { Instant.now() }
+    restart.restart(RestartAsk.Here, net, mut rig.server, mut rcon, mut query, started, mut console, mut updater, String(), mut log)
+    check(restart.prewarming(), "{what}: did not start the prewarm")
+    check(not prewarm_chunk_dirty(rig), "{what}: prewarm did not queue the target chunk")
+    loop {
+        if restart.prewarm_ready(mut rig.server) { break }
+        check(unsafe { Instant.now() }.secs_since(started) < 20.0, "{what}: prewarm did not finish")
+        rig.wait_step()
+    }
+    restart.cancel_prewarm()
+    check(is_file("{told.mode}.prewarm-failed"), "{what}: store did not fail the prewarm flush")
+    check(prewarm_chunk_dirty(rig), "{what}: failed prewarm did not restore the dirty chunk")
+    check(journal_holds(rescue_of(what), chunk_key()), "{what}: prewarm let go of the journal record")
+    tell(told, "freeze-works")
+    rig.server.freeze_for_restart(rig.now)
+    let (got, _) = settle(mut rig, 30000, what)
+    check(shown(got) == "settled", "{what}: freeze did not settle")
+    check(is_file("{told.mode}.freeze-works-saved"), "{what}: freeze did not send the chunk again")
+    stop_server(mut rig)
+    rig.server.stop_listening_on(rig.port)
+    remove_dir_all(folder_of(what))!
+    println("ok failed prewarm")
+}
+
 pub fn main() {
+    let argv = args()
+    if argv.any(|a| a == "--prewarm") { prewarm_child(argv) }
     words()
     prewarm()
     let v = load_vanilla_data()
     instance(v)
     anvil(v)
+    failed_prewarm(v)
     println("ok")
 }

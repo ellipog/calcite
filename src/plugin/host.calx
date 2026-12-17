@@ -16,6 +16,7 @@ import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
+import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
@@ -24,7 +25,8 @@ import plugin.abi_v1.{PROVIDER_TRADES}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
-import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
+import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.block_rules.{RULE_NAMED, encode_power, power_call, vanilla_rule_answer}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, SPECIAL_TARGETS, spawn_choices, vanilla_spawning}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
@@ -357,6 +359,7 @@ pub struct MobCall {
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
     pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
+    pub wires: bool = true
 }
 
 /// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
@@ -435,6 +438,11 @@ pub interface LentWorlds {
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
 /// mob's turn begins (CAL-1832).
 pub interface MobBlocks {
+    fn vanilla_power(self, call: BlockPowerCall, wires: bool) -> i32? {
+        _ = call
+        _ = wires
+        return none
+    }
     /// The block state at `x`, `y`, `z`, none where its chunk isn't full.
     fn state(self, x: i32, y: i32, z: i32) -> u32?
     /// The block states of `box`, pushed onto `out` as little-endian `u32`s in Y, then Z, then X
@@ -443,6 +451,12 @@ pub interface MobBlocks {
     /// The height of the column at `x`, `z` on the heightmap `kind`, one above the highest block
     /// it counts, none where its chunk isn't full.
     fn top(self, kind: i32, x: i32, z: i32) -> i32?
+}
+
+pub struct EventEntity {
+    pub snapshot: EntitySnapshot
+    pub region: u32
+    pub world: u64
 }
 
 pub struct EventCall {
@@ -459,6 +473,7 @@ pub struct EventCall {
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
     pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
+    pub entity: EventEntity? = none
 }
 
 // The top bit of an inventory handle's payload is reserved for event snapshots.
@@ -597,7 +612,13 @@ pub enum AuthDecision {
     Refuse(Component)
 }
 
-fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
+pub struct AuthCompletion {
+    pub token: u64
+    pub accept: bool
+    pub bytes: List<u8>
+}
+
+pub fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
     if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
     let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
     if not accept {
@@ -644,7 +665,8 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
-    pub auth: AuthDecision? = none
+    pub auth: AuthCompletion? = none
+    pub auth_completion: AuthCompletion? = none
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
@@ -979,6 +1001,7 @@ pub struct Bindings {
     pub region_player: u64 = 0
     pub permissions: u32? = none
     pub auth_owner: u32? = none
+    pub auth_pending: Shared<Set<u64>>? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
     /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
@@ -1028,7 +1051,6 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
-    pub dying_entity: EntitySnapshot? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
     /// The item codecs, once the world has its registries.
@@ -2001,6 +2023,14 @@ impl CoreHost {
         return got
     }
 
+    fn async_allowed(self, ctx: CtxToken) -> bool {
+        if ctx.scope() != SCOPE_NET { return true }
+        let s = unsafe { state_at(self.state) }
+        let allowed = s.value.bindings!.net.auth and s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        unsafe { _ = s.into_ptr() }
+        return allowed
+    }
+
     // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
     fn plugin_event(self, event: u32) -> PluginEvent? {
         let (at, _) = self.services() else return none
@@ -2042,16 +2072,25 @@ impl CoreHost {
         return got
     }
 
-    fn dying_entity(self) -> EntitySnapshot? {
+    fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
-        var snapshot: EntitySnapshot? = none
+        var found: (i32, EntitySnapshot)? = none
         if let b = s.value.bindings {
             if let e = b.event {
-                if e.event == EVENT_ENTITY_DEATH { snapshot = b.dying_entity }
+                if let target = e.entity {
+                    let status = if entity.raw != target.snapshot.entity {
+                        STATUS_STALE_HANDLE
+                    } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
+                        b.region != target.region or b.region_world == 0 or b.region_world != target.world or
+                        (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
+                        STATUS_OUT_OF_REGION
+                    } else { STATUS_OK }
+                    found = some((status, target.snapshot))
+                }
             }
         }
         unsafe { _ = s.into_ptr() }
-        return snapshot
+        return found
     }
 
     // Whether this is a `mob_ai` call, and whether it's `sense`, which changes nothing.
@@ -2278,6 +2317,11 @@ impl CoreHost {
                 out = answer
                 return STATUS_OK
             }
+        } else if call.provider == PROVIDER_BLOCK_RULES and call.op == PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER {
+            let power = power_call(input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                return self.chain_vanilla_power(call, power, mut out)
+            }
         } else if call.provider == PROVIDER_BLOCK_RULES {
             // So does a `block_rules` op: vanilla's answer runs nothing in the call, and the block's
             // own code runs once the chain returns (CAL-2203, D2377).
@@ -2338,6 +2382,21 @@ impl CoreHost {
             }
         }
         return taken
+    }
+
+    fn chain_vanilla_power(self, call: MobCall, power: BlockPowerCall, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else return STATUS_WRONG_PHASE
+        let world = AbiHandle { raw: power.world }
+        let box = BlockBox { min_x: power.x, min_y: power.y, min_z: power.z, max_x: power.x, max_y: power.y, max_z: power.z }
+        let status = block_status(b, world, box)
+        if status != STATUS_OK { return status }
+        let blocks = b.blocks else return STATUS_WRONG_PHASE
+        let answer = blocks.vanilla_power(power, call.wires) else return STATUS_BAD_ARGUMENT
+        out = encode_power(answer)
+        return STATUS_OK
     }
 
     // What a service's or layer's call that came back `routed` comes to in the call whose token
@@ -2875,6 +2934,12 @@ impl HostV1 for CoreHost {
         let worlds = self.worlds() else return STATUS_STALE_HANDLE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         var s = unsafe { state_at(self.state) }
+        if let event = s.value.event() {
+            if event.event == EVENT_PLAYER_TELEPORT {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        }
         let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
         let local = if let owners = layout {
             p.info.world == to.world and owners.value.of(dim, floor(to.x) >> 4, floor(to.z) >> 4) == p.region
@@ -3023,20 +3088,29 @@ impl HostV1 for CoreHost {
     }
 
     fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
-        _ = ctx
         let s = unsafe { state_at(self.state) }
         let auth_net = s.value.bindings!.net
         let owner = s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        let pending = if let tokens = s.value.bindings!.auth_pending { tokens.value.contains(connection.raw) } else { false }
+        let served = s.value.bindings!.serving
         unsafe { _ = s.into_ptr() }
-        if not auth_net.auth or not owner { return STATUS_WRONG_PHASE }
-        let checked = auth_net.check(connection)
-        if checked != STATUS_OK { return checked }
-        let ok(decision) = auth_decision(accept, profile) else return STATUS_BAD_ARGUMENT
+        if not owner or served or ctx.in_load() { return STATUS_WRONG_PHASE }
+        let now = ctx.scope() == SCOPE_NET
+        if now {
+            if not auth_net.auth { return STATUS_WRONG_PHASE }
+            let checked = auth_net.check(connection)
+            if checked != STATUS_OK { return checked }
+        } else if not pending {
+            return STATUS_STALE_HANDLE
+        }
+        if let err(code) = auth_decision(accept, profile) { return code }
         var state = unsafe { state_at(self.state) }
         if not state.value.reserve(profile.len()) { return exhausted(state) }
         var e = state.value.changes()
-        if e.value.auth != none { return leave(state, e, STATUS_CONFLICT) }
-        e.value.auth = some(decision)
+        if e.value.auth != none or e.value.auth_completion != none { return leave(state, e, STATUS_CONFLICT) }
+        let answer = AuthCompletion { token: connection.raw, accept: accept, bytes: profile.copy() }
+        if now { e.value.auth = some(answer) }
+        else { e.value.auth_completion = some(answer) }
         return leave(state, e, STATUS_OK)
     }
 
@@ -3111,7 +3185,10 @@ impl HostV1 for CoreHost {
         }
         if not fields.contains("id") { return STATUS_BAD_ARGUMENT }
         let name = match fields["id"] {
-            Tag.Str(id) => if id.contains(":") { id.copy() } else { "minecraft:{id}" },
+            Tag.Str(id) => {
+                let ok(parsed) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
+                parsed.to_string()
+            },
             _ => return STATUS_BAD_ARGUMENT,
         }
         let s = unsafe { state_at(self.state) }
@@ -3408,10 +3485,9 @@ impl HostV1 for CoreHost {
         // A `mob_ai` call reads its own mob as it is now and the others as the tick's `sense`
         // calls began (CAL-1568).
         if entity.is(HANDLE_ENTITY) and entity.generation() == MOB_HANDLE_GENERATION {
-            if let snapshot = self.dying_entity() {
-                if entity.raw != snapshot.entity { return STATUS_STALE_HANDLE }
-                out = snapshot
-                return STATUS_OK
+            if let (status, snapshot) = self.event_entity(entity) {
+                if status == STATUS_OK { out = snapshot }
+                return status
             }
             let (call, region, _) = self.mob_call() else return STATUS_UNSUPPORTED
             if call.acting and entity.raw == call.entity {
@@ -4105,6 +4181,10 @@ impl HostV1 for CoreHost {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if call.event == EVENT_COMMAND_PREPROCESS and ctx.scope() == SCOPE_GLOBAL and field == "command" and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_MISSING_CAPABILITY
+        }
         let (framed, frame) = match changed_event(call, field, value, s.value.input, s.value.bindings!) {
             ok(bytes) => bytes,
             err(status) => {
@@ -4433,6 +4513,14 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.permission_register(token, node, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn permission_register_namespace(mut self, ctx: CtxToken, prefix: String, granted_to: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.permission_register_namespace(token, prefix, granted_to)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -4795,7 +4883,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_http(token, request, callback, mut out)
@@ -4813,7 +4901,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_sql(token, sql, params, callback, mut out)

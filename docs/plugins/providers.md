@@ -67,7 +67,9 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
 | `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
-One plugin with `providers` and `auth` may claim `auth` in replace mode with an empty target. The `login` operation runs only for direct offline-mode logins, not for Mojang authentication or Velocity forwarding. Call `auth_complete` before returning. A refusal sends the supplied reason; a missing decision or a fault denies entry. An accepted profile still goes through bans, the whitelist, capacity and duplicate checks. Later completion is not supported.
+One plugin with `providers` and `auth` may claim `auth` in replace mode with an empty target. The `login` operation runs only for direct offline-mode logins, not for Mojang authentication or Velocity forwarding. Call `auth_complete` before returning, or return 1 and pass the login's `token` to `auth_complete` from a later global callback, such as an HTTP or SQLite completion. A refusal sends the supplied reason. A missing decision, a fault, or a timeout denies entry. An accepted profile still goes through bans, the whitelist, capacity and duplicate checks.
+
+`plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
 
 ## Permission checks
 
@@ -363,13 +365,15 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `random_tick`, op 1, takes a `BlockTickCall` and returns the same `BlockRuleAnswer`. It runs only for states that already tick randomly. For a custom block, only `vanilla` runs its template and then its `random_tick` callback. The fluid still gets its separate random tick based on the state at the hit.
 
-`redstone_power`, op 2, can be claimed but isn't called yet. The [provider reference](api/providers.md#block_rules) gives each op's input and output bytes.
+`redstone_power`, op 2, runs when the level asks a claimed block for weak or direct power. Its input is a `BlockPowerCall`: `face` is the vanilla direction from the reader toward the block, and `direct` is 0 for weak power or 1 for direct power. Return one little-endian `i32` from 0 to 15. A claim changes neither whether the block is a signal source nor whether it conducts, and never runs in world generation. To claim just this operation, call `provider_claim_ops` with mask 4 when loading.
 
-Each op runs the block's chain: its wraps, the highest `priority` first and then the plugin that loaded first; then one replacement, picked as [Who wins](#who-wins) says; then vanilla. `[block_rules]` in `plugins/overrides.toml` pins the replacement for a block, as `"minecraft:redstone_lamp" = "steady"`. A layer can call its part's `call_next` and `call_vanilla` at most once each. Vanilla's answer is always `vanilla`, and vanilla's code runs once the chain returns, so a chain that hands every op on changes nothing. A tick runs the claims of the plugins enabled as it starts.
+The [provider reference](api/providers.md#block_rules) gives each op's input and output bytes.
+
+Each op runs the block's chain: its wraps, the highest `priority` first and then the plugin that loaded first; then one replacement, picked as [Who wins](#who-wins) says; then vanilla. `[block_rules]` in `plugins/overrides.toml` pins the replacement for a block, as `"minecraft:redstone_lamp" = "steady"`. A layer can call its part's `call_next` and `call_vanilla` at most once each. Vanilla's neighbor answer is `vanilla`, which runs the block's code after the chain returns. Its power answer reads the block's current vanilla power without entering the chain again. A chain that hands every op on changes nothing. A tick runs the claims of the plugins enabled as it starts.
 
 Ops run on the server's thread in the middle of the update, and only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. Block reads are live, as the level is at the update. `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same.
 
-A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that update. Out of range is an answer that isn't a `BlockRuleAnswer`, has an unknown action, or is `set` with a state the server doesn't have.
+A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that update or power read. For neighbors, out of range is a malformed `BlockRuleAnswer`, an unknown action, or `set` with a state the server doesn't have. For power, it's anything other than one `i32` from 0 to 15. A circuit can fall back to vanilla power mid-tick if its plugin runs out of tick budget.
 
 ## Fluid rules
 
@@ -403,7 +407,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` and `random_tick` are called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Calls happen only on eligible categories or due special attempts. Caps are read-only. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla; delegation returns the marker without spawning inside the call. Blocks, trial spawners, minecarts, raids and chunk-generation spawning are not routed.
 

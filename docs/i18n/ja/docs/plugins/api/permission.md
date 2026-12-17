@@ -46,3 +46,22 @@ int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t
 | `node` | `str` | 権限ノード。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## permission_register_namespace
+
+ロード後に初めて使われるものも含め、有効な子孫権限ノードの既定値を設定します。明示的なノードが優先され、次に最も具体的な名前空間が使われます。権限プロバイダーによる許可または拒否は引き続き優先されます。プラグインのアンロード時に名前空間が削除されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, ロード時のみ | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `prefix` | `str` | プラグイン自身の ID、またはその配下のドット区切りのノード。例: `homes.warps.spawn` に対する `homes.warps`。接頭辞自体は対象外で、末尾のドットやワイルドカードは付けません。 |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | 子孫ノードの権限を既定で持つ対象。 |
+
+成功時は 0 を返します。

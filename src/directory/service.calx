@@ -53,7 +53,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
-import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
+import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, token_of, unanswered, user_of}
@@ -65,7 +65,7 @@ import plugin.directory_mcp.{Result as McpResult, Tool, projects, valid_said}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_media_blocked, directory_media_full, directory_media_off, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -1205,10 +1205,9 @@ struct Loop {
     index: List<u8>? = none
     index_issued: i64 = 0
     timer: SignTimer
-    swept_at: i64 = 0
     // The latest time the database was swept at. A CI token is checked at no earlier time, so a
     // clock stepped back can't let in a token whose ID a sweep dropped as past its use.
-    swept_max: i64 = 0
+    sweep_clock: SweepClock
     // The operator's language, for the log.
     log: Locale
     // The webhooks, and the attempts on their way.
@@ -1255,6 +1254,14 @@ impl Loop {
         let db = match ServiceDb.open("{settings.store}/service.sqlite") {
             ok(d) => d,
             err(e) => fail "{settings.store}/service.sqlite: {e}",
+        }
+        let swept_max = match db.ci_swept_at() {
+            ok(at) => at,
+            err(e) => {
+                let why = "{settings.store}/service.sqlite: {e}"
+                if let err(e2) = db.close() { fail "{why}; {e2}" }
+                fail why
+            },
         }
         let hooks = match WebhookDb.open("{settings.store}/webhooks.sqlite") {
             ok(w) => w,
@@ -1325,6 +1332,7 @@ impl Loop {
             server: server,
             waker: waker,
             db: db,
+            sweep_clock: SweepClock.new(swept_max),
             sign_in: sign_in,
             keys_json: keys_json,
             ring: KeyRing.new(),
@@ -1364,9 +1372,10 @@ impl Loop {
                 self.timer.ask()
                 self.store_asks.send(StoreAsk.Sign(now))
             }
-            if now >= self.swept_at + SWEEP_SECONDS or now < self.swept_at {
-                self.swept_at = now
-                self.swept_max = self.swept_max.max(now)
+            if self.sweep_clock.due(now, SWEEP_SECONDS) {
+                if self.sweep_clock.swept(now) {
+                    eprintln(directory_log_sweep_clock_behind(self.log))
+                }
                 if let err(e) = self.db.sweep(now) {
                     self.note("{e}")
                 }
@@ -2325,7 +2334,7 @@ impl Loop {
 
     fn ci_verify(mut self, w: own CiWait, keys: CiKeys, ci: own CiSettings, now: i64) {
         let loc = w.at.loc
-        let t = match verify_ci_token(w.token.copy(), keys, ci.audience.copy(), now.max(self.swept_max)) {
+        let t = match verify_ci_token(w.token.copy(), keys, ci.audience.copy(), now.max(self.sweep_clock.latest)) {
             ok(t) => t,
             err(CiTokenProblem.UnknownKey(kid)) => {
                 // GitHub may have added a key: fetch the set again, at most once every few
@@ -2603,6 +2612,7 @@ impl Loop {
             },
             MediaStaged.NotOwner => self.send(at, refusal(403, "not_owner", directory_media_owner(loc, escaped(id)))),
             MediaStaged.Blocked => self.send(at, refusal(403, "blocked", directory_media_blocked(loc))),
+            MediaStaged.OtherKind => self.send(at, refusal(409, "other_media_kind", directory_media_other_kind(loc))),
             MediaStaged.Full(max) => self.send(at, refusal(409, "gallery_full", directory_media_full(loc, max))),
         }
     }
