@@ -385,7 +385,7 @@ Vanilla delegation returns a marker without applying changes. The server applies
 
 ## Pathfinding {#pathfinding}
 
-Claim `pathfinding` for a mob type in replace or wrap mode. `provider_claim_ops` selects `find_path`, `node_cost`, or both. Multi-goal searches stay vanilla.
+Claim `pathfinding` for a mob type in replace or wrap mode. `provider_claim_ops` selects `find_path`, `node_cost`, or both. `find_path` receives one or more consecutive `BlockPos` goals with no count; the single-goal layout is unchanged. A replacement path uses the goal closest to its last waypoint by Manhattan distance, breaking ties in input order. `node_cost` still applies only to single-goal searches.
 
 `find_path` returns ordered `BlockPos` waypoints, or an empty answer for no path. Pass the original input to `provider_call_next` to hand off to the next claim. `provider_call_vanilla`, or `provider_call_next` past the last claim, returns a single zero byte as a vanilla marker, not a path. Plugins can pass the marker through or replace it, but cannot inspect or modify the vanilla path. After the chain returns, the server runs one unpriced vanilla search if the final answer is the marker, the call faults, or the answer is invalid. A valid replacement runs no search. `node_cost` only prices searches not intercepted by `find_path`. It replaces the candidate's vanilla malus; a negative answer blocks the node.
 

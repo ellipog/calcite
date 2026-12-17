@@ -387,7 +387,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `provider_call_vanilla` または最後のクレームでの `provider_call_next` は、経路ではなくバニラを示す 1 バイトの `0` を返します。プラグインはこのマーカーをそのまま返すか置き換えられますが、バニラの経路を調べたり変更したりすることはできません。チェーンの終了後、最終応答がマーカーの場合、呼び出しが失敗した場合、または応答が無効な場合、サーバーはカスタムコストなしのバニラ探索を 1 回だけ実行します。有効な置換では探索を実行しません。`node_cost` は `find_path` が処理しない探索にのみ適用します。
 
-モブの種類ごとに `pathfinding` を置換またはラップできます。`provider_claim_ops` で `find_path`、`node_cost`、または両方を選びます。複数の目標への探索はバニラのままです。
+モブの種類ごとに `pathfinding` を置換またはラップできます。`provider_claim_ops` で `find_path`、`node_cost`、または両方を選びます。`find_path` は件数フィールドなしで、1 件以上の目標を連続した `BlockPos` として受け取ります。置換経路の最後の地点にマンハッタン距離で最も近い目標を採用し、同距離なら入力で先の目標を選びます。`node_cost` は引き続き単一目標の探索にのみ適用します。
 
 `find_path` は順番に並べた `BlockPos` の経由点を返し、経路がなければ空の応答を返します。`node_cost` は候補ノードのバニラのペナルティを置き換えます。負の値でノードは通行不可になります。委譲するには、元の入力で `provider_call_next` または `provider_call_vanilla` を呼びます。
 
