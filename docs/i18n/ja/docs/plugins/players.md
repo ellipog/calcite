@@ -70,6 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
+| `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
 
 ## プレイヤーの変更 {#changing-a-player}
 
@@ -79,6 +80,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールドは `stale_handle`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_heal(player, amount)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーを現在の最大体力まで回復する。`world_write` が必要。変更は通常の体力パケットで通知される。`item_consumed` から呼び出せる。 | 負の値や有限でない値は `bad_argument`。死亡したプレイヤーは復活しない。 |
+| `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <プレイヤー> <ポイント> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `not_found`。 |
+| `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
