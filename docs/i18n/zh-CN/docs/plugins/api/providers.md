@@ -152,7 +152,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | 为商人生成新交易。 | 操作 ID，后跟包含 `trader`、`profession` 和 `level` 的 NBT 复合标签。 | 交易的 NBT 列表。 |
+| `offers` | 0 | 在商人需要新报价时生成一批报价。失败时使用原版报价。 | 操作 ID 后跟不含名称字段的 NBT 复合标签，其中 `trader` 和 `profession` 为字符串，`level` 为整数。 | 不含名称字段的存档格式报价 NBT 列表。空列表取消本批报价。 |
 
 ## auth
 
@@ -164,7 +164,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | 客户端正在直接以离线模式登录。 | 小端序 `u32` 操作 ID，后跟无名 NBT 复合标签：`connection`（long）、`name` 和 `address`（字符串）。 | 无。在本次调用中使用 `auth_complete` 作出决定。 |
+| `login` | 0 | 客户端正在直接以离线模式登录。 | 小端序 `u32` 操作 ID，后跟无名 NBT 复合标签：`connection` 和 `token`（long）、`name` 和 `address`（字符串）。 | 在本次调用中使用 `auth_complete` 作出决定，或返回 1，稍后在全局回调中使用令牌完成。返回时两者都未执行则拒绝登录。 |
 
 ## permissions
 

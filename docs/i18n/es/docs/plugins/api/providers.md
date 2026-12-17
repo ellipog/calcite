@@ -152,7 +152,7 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Genera ofertas nuevas para un comerciante. | ID de operación, seguido de un compuesto NBT con `trader`, `profession` y `level`. | Lista NBT de ofertas. |
+| `offers` | 0 | Genera un lote cuando el comerciante necesita ofertas nuevas. Si falla, se usa vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: las cadenas `trader` y `profession` y el entero `level`. | Una lista NBT sin campo de nombre de ofertas guardadas. Una lista vacía omite el lote. |
 
 ## auth
 
@@ -164,7 +164,7 @@ Identidad personalizada solo para inicios de sesión directos en modo sin conexi
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` (long), `name` y `address` (cadenas). | Nada. Decide con `auth_complete` en esta llamada. |
+| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` y `token` (long), `name` y `address` (cadenas). | Decide con `auth_complete` en esta llamada o devuelve 1 y completa el inicio de sesión más tarde desde un callback global con el token. Volver sin hacer ninguna de las dos cosas rechaza el inicio de sesión. |
 
 ## permissions
 

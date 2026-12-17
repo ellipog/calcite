@@ -67,7 +67,9 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
 | `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
-One plugin with `providers` and `auth` may claim `auth` in replace mode with an empty target. The `login` operation runs only for direct offline-mode logins, not for Mojang authentication or Velocity forwarding. Call `auth_complete` before returning. A refusal sends the supplied reason; a missing decision or a fault denies entry. An accepted profile still goes through bans, the whitelist, capacity and duplicate checks. Later completion is not supported.
+One plugin with `providers` and `auth` may claim `auth` in replace mode with an empty target. The `login` operation runs only for direct offline-mode logins, not for Mojang authentication or Velocity forwarding. Call `auth_complete` before returning, or return 1 and pass the login's `token` to `auth_complete` from a later global callback, such as an HTTP or SQLite completion. A refusal sends the supplied reason. A missing decision, a fault, or a timeout denies entry. An accepted profile still goes through bans, the whitelist, capacity and duplicate checks.
+
+`plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
 
 ## Permission checks
 
@@ -403,12 +405,18 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` and `random_tick` are called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` and `random_tick` are called.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Calls happen only on eligible categories or due special attempts. Caps are read-only. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla; delegation returns the marker without spawning inside the call. Blocks, trial spawners, minecarts, raids and chunk-generation spawning are not routed.
 
 For a patrol replacement, the first accepted pillager leads the patrol; the server applies vanilla patrol setup to the pillagers. For each accepted wandering trader in a trader replacement, the server sets its home, looks for places for its two leashed llamas, and resets the trader spawn chance.
 
 `"physics"` runs `move` before collision during a claimed, server-controlled mob’s own travel. Claim a concrete vanilla mob type; wraps run by priority, then load order, followed by the winning replacement. The read-only call receives the live subject snapshot and desired displacement. Return a finite vector up to 10 blocks on each axis or hand the original motion on unchanged. Invalid answers use vanilla. Collision, fall damage, block effects and the motion of players, vehicles and projectiles stay vanilla.
+
+## Trades {#trades}
+
+Provider 10, op 0 (`offers`), runs only when the server draws new offers. Claim `minecraft:villager` or `minecraft:wandering_trader`. Wrappers run by descending priority, then load order, followed by the winning replacement. Delegate once with the original input: `provider_call_next` goes to the next layer or to vanilla; `provider_call_vanilla` returns the same vanilla batch without drawing again.
+
+The little-endian `u32` op ID precedes an unnamed-on-the-wire NBT compound with `trader` and `profession` strings and a `level` int. Wandering traders use `minecraft:none` and level 1. Return a nameless NBT list of saved offer compounds (`buy`, `sell`, optional `buyB`, and saved price, stock and XP fields). An empty list suppresses the batch; a fault or invalid list falls back to vanilla. The server still owns restock, prices, payments and XP.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

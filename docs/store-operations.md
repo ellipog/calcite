@@ -11,6 +11,7 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
    ~~~
 
    The first run installs the dependencies and creates /var/lib/calcite-store/.env from the example. Edit it as root. Set distinct website, download and media hostnames. For public TLS, point their DNS records at Caddy, use ports 80/443 and set STORE_TLS=public and STORE_BIND=0.0.0.0. If using Cloudflare, arrange strict origin TLS and route the Store API, MCP and callback to this stack. Keep any CDN from caching directory API, OAuth and preview responses. The site still trusts the Cloudflare client IP for /api/profiles; if that endpoint is exposed to the internet, restrict origin access to Cloudflare and strip untrusted client IP headers.
+   Put the media host on a separate registrable domain from the directory so the browser treats it as a different site. A sibling subdomain is still the same site for SameSite cookies.
 2. For staging, keep STORE_BUILD=internal and STORE_PRIVATE=1. Create a throwaway root and online key:
 
    ~~~sh
@@ -54,6 +55,6 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 
 ## Takedowns and launch
 
-- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Revisit the 8 MiB media upload limit when CAL-2108 lands; test range playback through the proxy then.
+- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.
 - Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
 - Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0` and run health and the publish/download check again.

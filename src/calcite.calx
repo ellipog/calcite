@@ -77,7 +77,7 @@ import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
 import plugin.loader.{Notice, PluginHost, Settings, WarmPlugins}
-import plugin.wasm.{WasmConfig}
+import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped}
 import plugin.notices.{entries, ops_chat}
@@ -87,7 +87,7 @@ import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEA
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, settle_update}
 import server.i18n.{updater_restart_busy}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
@@ -251,24 +251,6 @@ fn error(out: mut Log, message: String) {
 // A line on the server thread that Calcite's style shows as `look`.
 fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
-}
-
-// After an update swapped the Wasmtime library beside this server's own program, a WASM plugin
-// this process loads before it restarts opens the library the process started with, which the
-// update kept as `.prev`, not the new build's (CAL-1915). `CALCITE_WASMTIME` still wins. A
-// `rollback` that put the plugins back alone after an update was undone left the program there,
-// and `.prev` is the build before it, so the library beside it stays (CAL-1998).
-fn keep_old_wasmtime(network: mut Network, update_exe: String, rollback: bool) {
-    let kept = prev_library_path(update_exe.copy())
-    if not is_file(kept.copy()) or (rollback and update_undone(update_exe.copy())) or (parent_dir(update_exe) ?? String(".")) != beside_server() {
-        return
-    }
-    if let given = variable("CALCITE_WASMTIME") {
-        if not given.is_empty() {
-            return
-        }
-    }
-    network.keep_wasmtime(kept)
 }
 
 // `runServer`'s end for a server whose `initServer` failed, as it couldn't listen or the lists
@@ -2005,6 +1987,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // One that records its inputs takes the handoff first, as without, so its recording has the
     // world as the old server left it.
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
+    let wasmtime = keep_old_wasmtime()
     // A plugin rollback waiting for this boot goes in once the old server has let go of the
     // world, so it takes the handoff first too (CAL-1732).
     let prewarming = warm_asked and not config.record_inputs and not restore_pending(String(BACKUPS))
@@ -2176,7 +2159,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var warmed_plugins: WarmPlugins? = none
     if warming_plugins {
         let control = warm_control.take() else return
-        let settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        let settings = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
         let (warm, packs) = PluginHost.prewarm(settings)
         warmed_plugins = some(warm)
         if let f = folder {
@@ -2386,7 +2369,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A rollback stuck or stopped part way leaves no plugin to load, on a cold start or a hot
     // restart's new process alike: one loading now would write data the next start's finish or
     // undo moves over.
-    var plugins_held = false
+    var plugins_held = link.held_boot_plugins()
     if (not prewarming or warming_plugins) and replaying == none {
         match restore_at_boot(PluginPaths.beside(world_path.copy(), Settings {}.dir), String(BACKUPS), handoff_flag != none) {
             ok(some(r)) => {
@@ -2421,11 +2404,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             },
         }
     }
+    if plugins_held { link.keep_boot_plugins_held() }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
-        PluginHost.empty()
+        var host = PluginHost.empty()
+        if not plugins_held {
+            host.settings.wasm = some(WasmConfig { pinned: some(wasmtime.copy()) })
+        }
+        host
     } else {
-        var plugin_config = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        var plugin_config = pinned_plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale, some(wasmtime.copy()))
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
@@ -2816,6 +2804,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         velocity_secret: if config.velocity_forwarding { some(config.velocity_secret.copy()) } else { none },
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
+        plugin_auth_timeout_ticks: config.plugin_auth_timeout_ticks,
         restart_transfer_address: config.restart_transfer_address.copy(),
         allowed_connection_ids: props.allowed_connection_ids.copy(),
         key_rotation_period_seconds: props.key_rotation_period_seconds,
@@ -3906,7 +3895,6 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
-                            keep_old_wasmtime(mut network, update_exe.copy(), tag == "previous")
                             let loc = out.locale()
                             let windows = os() == "windows"
                             // A plugin rollback restarts cold: an old process taking the server
@@ -3937,14 +3925,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             }
                         },
                         UpdateEvent.ReadyColdUpgrade { target_version, tag: _, reason: _ } => {
-                            keep_old_wasmtime(mut network, update_exe.copy(), false)
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
-                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary } => {
-                            if with_binary {
-                                keep_old_wasmtime(mut network, update_exe.copy(), tag == "previous")
-                            }
+                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary: _ } => {
                             if restarter.prewarming() {
                                 restarter.cancel_prewarm()
                                 network.preflush_clear()
@@ -4423,11 +4407,19 @@ pub fn held_plugins(after: String?) -> List<String> {
     return q.plugins()
 }
 
+fn keep_old_wasmtime() -> PinnedSidecar {
+    return unsafe { PinnedSidecar.at_start(beside_server(), variable("CALCITE_WASMTIME")) }
+}
+
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
 pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
+    return pinned_plugin_settings(config, dev, held, locale, none)
+}
+
+fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale, wasmtime: PinnedSidecar?) -> Settings {
     var s = Settings {}
-    s.wasm = some(WasmConfig {})
+    s.wasm = some(WasmConfig { pinned: wasmtime.copy() })
     s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
     s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()
