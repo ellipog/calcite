@@ -29,7 +29,7 @@ import plugin.abi_v1.{
     FN_SERVICE_CALL, HostV1, Memory, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
-import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock}
+import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock, stalled_clock}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
@@ -251,6 +251,7 @@ struct StoreState {
     cap_ns: u64
     cap_clock: u64
     cap_before: u64
+    stalls_before: u64 = 0
     timed_out: bool
     tick_timed_out: bool = false
     tick_cutoff_ns: u64 = 0
@@ -639,6 +640,13 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
 extern "C" fn cx_clock_thread_cpu_ns() -> u64
 extern "C" fn cx_clock_ns() -> u64
 
+fn backstop_wall(state: StoreState, wall: u64, mine: u64) -> u64 {
+    if state.cap_clock == 0 { return mine }
+    let excluded = clock_ns(state.cap_clock).saturating_sub(state.cap_before)
+    let stalls = clock_ns(stalled_clock(state.cap_clock)).saturating_sub(state.stalls_before)
+    return wall.saturating_sub(excluded.saturating_sub(stalls))
+}
+
 @export_c("calcite_wasm_epoch_deadline")
 fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: *u8) -> *u8 {
     let api = unsafe { data.cast<Api>().read() }
@@ -655,7 +663,7 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let capped = state.value.cap_ns > 0
     let cap_wall = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
     let charged = if used < cap_wall { used } else { cap_wall }
-    let held = if capped { cap_wall } else { mine }
+    let held = backstop_wall(state.value, wall, mine)
     let cutoff = state.value.tick_cutoff_ns
     let now = if cutoff != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
     if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) and held < state.value.backstop_ns and (cutoff == 0 or now < cutoff) {
@@ -1559,8 +1567,9 @@ impl WasmInstance {
         s.value.clock = self.limits.clock
         s.value.clock_before = clock_ns(self.limits.clock)
         s.value.cap_ns = cap
-        s.value.cap_clock = if cap > 0 { self.limits.cap_clock } else { 0 }
+        s.value.cap_clock = if self.limits.untimed { 0 } else { self.limits.cap_clock }
         s.value.cap_before = clock_ns(s.value.cap_clock)
+        s.value.stalls_before = clock_ns(stalled_clock(s.value.cap_clock))
         s.value.timed_out = false
         s.value.tick_timed_out = false
         s.value.tick_cutoff_ns = self.limits.tick_cutoff_ns
@@ -1713,8 +1722,9 @@ impl WasmInstance {
                 let wall = unsafe { Instant.now() }.nanos_since(back.value.call_start)
                 let mine = own_ns(wall, back.value.clock, back.value.clock_before)
                 let capped = back.value.cap_ns > 0
-                let held = if capped { own_ns(wall, back.value.cap_clock, back.value.cap_before) } else { mine }
-                let wall_budget = back.value.cpu_start == u64.MAX and (mine >= back.value.call_budget_ns or (capped and held >= back.value.cap_ns))
+                let held = backstop_wall(back.value, wall, mine)
+                let cap_wall = if capped { own_ns(wall, back.value.cap_clock, back.value.cap_before) } else { 0 }
+                let wall_budget = back.value.cpu_start == u64.MAX and (mine >= back.value.call_budget_ns or (capped and cap_wall >= back.value.cap_ns))
                 back.value.timed_out = tick_expired or wall_budget or held >= back.value.backstop_ns
                 back.value.tick_timed_out = tick_expired
             }
