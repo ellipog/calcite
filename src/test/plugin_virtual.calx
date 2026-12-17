@@ -30,6 +30,7 @@ import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import protocol.play.{ClientboundInitializeBorder, ClientboundLogin, ClientboundSetCamera, ServerboundInteract}
+import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetScore, ClientboundTabList}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -140,6 +141,10 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
     var m = LinkedMap<String, Tag>()
     if kind == "tab" {
         m.insert(String("label"), Tag.String(label.copy()))
+    } else if kind == "header_footer" {
+        m.insert(String("mode"), Tag.String(kind.copy()))
+        m.insert(String("header"), Tag.String(label.copy()))
+        m.insert(String("footer"), Tag.String(String("Footer")))
     } else {
         m.insert(String("title"), Tag.String(label.copy()))
         if kind == "team" {
@@ -147,9 +152,14 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
             m.insert(String("members"), Tag.List([Tag.String(String("Steve"))]))
         } else if kind == "sidebar" {
             m.insert(String("lines"), Tag.List([Tag.String(label.copy())]))
+        } else if kind == "below_name" or kind == "list" {
+            m.insert(String("mode"), Tag.String(kind.copy()))
+            var scores = LinkedMap<String, Tag>()
+            scores.insert(String("Steve"), Tag.Int(7))
+            m.insert(String("scores"), Tag.Compound(scores))
         }
     }
-    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
+    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" or kind == "header_footer" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
     let o = try ctx.virtual_create(k, spec_of(m))
     try ctx.virtual_show(o, p)
     return "made {o.raw}"
@@ -1188,6 +1198,96 @@ fn saved_board(rig: mut Rig, path: String) -> List<u8> {
     return read(path)!
 }
 
+fn objectives_since(rig: Rig, at: usize, since: usize) -> List<(i32, String)> {
+    var out = List<(i32, String)>()
+    let packets = rig.clients[at].play_bytes.copy()!
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        if id != ClientboundSetDisplayObjective.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundSetDisplayObjective.read(mut r)!
+        out.push((p.slot, p.objective))
+    }
+    return out
+}
+
+fn hud_slots(rig: mut Rig, steve: usize, alex: usize) {
+    for cmd in ["scoreboard objectives add real dummy", "scoreboard objectives add later dummy", "scoreboard objectives setdisplay list real", "scoreboard objectives setdisplay below_name real"] {
+        rig.console(String(cmd))
+    }
+    rig.settle()
+    var s = mark(rig, steve)
+    var a = mark(rig, alex)
+    let low = made(mut rig, steve, "mirage:vhud below_name Points")
+    _ = made(mut rig, steve, "mirage:vhud list Points")
+    let high = made(mut rig, steve, "mirage:vhud below_name Upper")
+    let displayed = objectives_since(rig, steve, s)
+    check(displayed.len() == 3 and displayed[0].0 == 2 and displayed[1].0 == 0 and displayed[2].0 == 2 and displayed[0].1 != displayed[2].1, "virtual objective slots: {displayed}")
+    check(objectives_since(rig, alex, a).is_empty(), "virtual objective leaked")
+    rig.console(String("scoreboard players set Steve real 1"))
+    let reset_at = mark(rig, steve)
+    rig.console(String("scoreboard players reset Steve"))
+    let ids = ids_since(rig, steve, reset_at)
+    let reset = ClientboundResetScore.id(State.Play)
+    let score = ClientboundSetScore.id(State.Play)
+    check(ids.filter(|id| id == reset or id == score) == [reset, score, score, score], "world score reset erased virtual scores")
+    s = mark(rig, steve)
+    a = mark(rig, alex)
+    rig.console(String("scoreboard objectives setdisplay below_name later"))
+    rig.settle()
+    check(objectives_since(rig, steve, s).is_empty(), "world objective overwrote an overlay")
+    let world = objectives_since(rig, alex, a)
+    check(not world.is_empty() and world[world.len() - 1] == (2i32, String("later")), "world objective did not reach the other viewer: {world}")
+    done(mut rig, steve, "mirage:vhide {high}")
+    done(mut rig, steve, "mirage:vhide {low}")
+    check(objectives_since(rig, steve, s) == [displayed[0].copy(), (2i32, String("later"))], "objective did not fall back to the lower handle then the world")
+
+    s = mark(rig, steve)
+    a = mark(rig, alex)
+    let first = made(mut rig, steve, "mirage:vhud header_footer Header")
+    let next = made(mut rig, steve, "mirage:vhud header_footer Upper")
+    done(mut rig, steve, "mirage:vhide {next}")
+    done(mut rig, steve, "mirage:vhide {first}")
+    check(hud_packets(rig, steve, s, String("Header")) == ["tab_list", "tab_list"], "tab header did not fall back to the lower handle")
+    let packets = rig.clients[steve].play_bytes.copy()!
+    var tab = List<List<u8>>()
+    for i in s..packets.len() {
+        if packets[i].0 == ClientboundTabList.id(State.Play) { tab.push(packets[i].1.copy()) }
+    }
+    check(tab.len() == 4 and tab[3] == [8u8, 0, 0, 8, 0, 0], "tab header and footer were not cleared")
+    check(not ids_since(rig, alex, a).contains(ClientboundTabList.id(State.Play)), "virtual tab text leaked")
+}
+
+fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = runtime == "wasm"
+    let vanilla = load_vanilla_data()
+    var host = host_for(dir.copy(), wasm, none, replay)
+    host.bind_registries(vanilla.registries.copy())
+    let tape = join(dir.copy(), "hud-slots.log")
+    let net = Net.new()!
+    let link = if replay { Link.replay(read(tape.copy())!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, join(dir, "hud-slots-{workers}"), true, not replay)
+    server.install_plugins(host)
+    if replay {
+        let report = server.replay_all()
+        check(report.same(), report.to_string())
+        println("HUD replay: {report.to_string()}")
+        if let d = mut server.driver.value { d.host.shutdown() }
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    hud_slots(mut rig, steve, alex)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(tape, rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
 fn hud_views(dir: String, runtime: String) {
     let workers = case_workers()
     set_workers(workers)
@@ -1237,7 +1337,7 @@ fn hud_views(dir: String, runtime: String) {
     if let capture = variable("CALCITE_VIRTUAL_HUD_CAPTURE") {
         var out = Writer.new()
         let names = packet_names(State.Play, Bound.Clientbound)
-        let hud_names: List<String> = ["boss_event", "set_objective", "set_score", "reset_score", "set_display_objective", "set_player_team", "player_info_update", "player_info_remove"]
+        let hud_names: List<String> = ["boss_event", "set_objective", "set_score", "reset_score", "set_display_objective", "set_player_team", "player_info_update", "player_info_remove", "tab_list"]
         for at in [steve, alex, rejoined] {
             for (id, body) in rig.clients[at].play_bytes.copy()! {
                 if not hud_names.contains(names[usize.wrap(id)].copy()) { continue }
@@ -1381,6 +1481,10 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
 pub fn main() {
     if let dir = variable("CALCITE_VIRTUAL_DIR") {
         let runtime = variable("CALCITE_VIRTUAL_RUNTIME") ?? String("native")
+        if let slots = variable("CALCITE_VIRTUAL_HUD_SLOTS") {
+            hud_slot_tape(dir, runtime, slots == "replay")
+            return
+        }
         if let step = variable("CALCITE_VIRTUAL_CLICK_TAPE") {
             if runtime != "wasm" or wasmtime() { click_tape(dir, runtime, step) }
             return
@@ -1423,7 +1527,12 @@ pub fn main() {
         }
         // Native libraries stay mapped till the process that loaded them exits, which on Windows
         // keeps their files; and a worker count is set once a process.
+        let record = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_VIRTUAL_HUD_SLOTS", "record").output()!
+        check(record.status.success(), "{runtime} HUD slots: {record.text()}{record.error_text()}")
         for workers in [1, 4] {
+            let slot_replay = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_HUD_SLOTS", "replay").output()!
+            check(slot_replay.status.success(), "{runtime} HUD slots on {workers} workers: {slot_replay.text()}{slot_replay.error_text()}")
+            print(slot_replay.text())
             let child = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
             check(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
             print(child.text())

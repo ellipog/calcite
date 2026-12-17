@@ -96,7 +96,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 ## 接受的格式和名称 {#accepted-form-and-names}
 
-`--pack-plugin` 会打包 `plugin.toml`、`plugin.wasm` 以及 `native/`、`src/`、`data/`、`assets/` 目录，其余内容一律不打包。遇到链接或其他特殊文件、这些目录中名称以 `.` 开头的文件或目录（例如 `.gitkeep` 或 `.DS_Store`）、`native/` 中直接存放的 `.so`、`.dll` 或 `.dylib` 以外的文件，或者不是 UTF-8 的 `plugin.toml` 时会停止。打包结束前不要修改该目录：期间被替换为链接的文件，可能会以链接指向的文件被打包。
+`--pack-plugin` 会打包 `plugin.toml`、`plugin.wasm` 以及 `native/`、`src/`、`data/`、`assets/` 目录，跳过名称以 `.` 开头的条目，例如 `.gitkeep`、`.DS_Store` 或 `.git/`。遇到未跳过的链接或其他特殊文件、`native/` 中直接存放的 `.so`、`.dll` 或 `.dylib` 以外的文件，或者不是 UTF-8 的 `plugin.toml` 时会停止。打包结束前不要修改该目录：期间被替换为链接的文件，可能会以链接指向的文件被打包。
 
 只有当包中的每条路径都符合以下规则时，Calcite 才会加载该插件包：
 

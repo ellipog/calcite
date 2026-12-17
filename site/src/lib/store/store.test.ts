@@ -197,6 +197,7 @@ test('what the directory sends is checked before a page shows it', () => {
 	const cleaned = odd(
 		{
 			icon: { url: 'javascript:alert(1)', alt: '', width: 512, height: 512 },
+			video: { url: 'javascript:alert(1)', alt: '', width: 1920, height: 1080 },
 			gallery: [
 				{ url: 'http://media.example.invalid/a.png', alt: '', width: 1, height: 1 },
 				{ url: '//evil.invalid/b.png', alt: '', width: 1, height: 1 },
@@ -209,6 +210,7 @@ test('what the directory sends is checked before a page shows it', () => {
 	);
 	assert.ok(cleaned);
 	assert.equal(cleaned.icon, null);
+	assert.equal(cleaned.video, null);
 	assert.deepEqual(
 		cleaned.gallery.map((g) => g.alt),
 		['D'],
@@ -235,6 +237,9 @@ test('what the directory sends is checked before a page shows it', () => {
 	assert.equal(page.trailer, null, 'an https trailer only');
 	assert.equal(page.downloads, 0);
 	assert.equal(page.trend, 0);
+	assert.equal(listingOf(good).video, undefined);
+	const video = { url: 'https://media.example.invalid/t.webm', alt: '', width: 1920, height: 1080 };
+	assert.deepEqual(listingOf(odd({ video }) ?? good).video, video);
 	const described = listingOf(good);
 	assert.ok(described.description?.startsWith('# '));
 	assert.deepEqual(described.commands, ['/ferry', '/ferry list']);

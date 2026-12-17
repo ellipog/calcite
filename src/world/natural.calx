@@ -476,10 +476,28 @@ pub interface SpawnLevel {
     fn surface(self, kind: i32, x: i32, z: i32) -> i32
     /// The biome at the block, by its ID, as `getBiome` zooms it.
     fn biome(mut self, x: i32, y: i32, z: i32) -> i32
+    fn spawn_biome_pending(self, x: i32, y: i32, z: i32) -> bool {
+        _ = (x, y, z)
+        return false
+    }
+    fn spawn_biome_answer(mut self, x: i32, y: i32, z: i32, biome: i32) {
+        _ = (x, y, z, biome)
+    }
+    fn spawn_structure_local(self, x: i32, z: i32) -> bool {
+        _ = (x, z)
+        return false
+    }
     /// The 16 × 16 × 16 biome at the block when its chunk is already held, falling back to
     /// `noise_biome` without requiring `mut` (CAL-1518).
     fn biome_loaded(self, x: i32, y: i32, z: i32) -> i32 {
         return self.noise_biome(x >> 2, y >> 2, z >> 2)
+    }
+    fn spawn_charge_biome(mut self, x: i32, y: i32, z: i32) -> i32 {
+        return self.biome_loaded(x, y, z)
+    }
+    fn spawn_owner(self, x: i32, z: i32) -> u32 {
+        _ = x + z
+        return 0
     }
     /// The biome of the quart, by its ID, as `getNoiseBiome` gives it.
     fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32
@@ -590,6 +608,41 @@ pub interface SpawnChooser {
 
 const LAZY_SPAN_BIT: usize = 1usize << 60
 
+pub struct SpawnCharges {
+    by_owner: Map<u32, List<(i32, i32, i32, f64)>> = Map<u32, List<(i32, i32, i32, f64)>>()
+    ids: List<u32> = []
+}
+
+impl SpawnCharges {
+    pub fn new(ids: own List<u32>) -> SpawnCharges {
+        return SpawnCharges { ids: ids }
+    }
+
+    pub fn count<L: SpawnLevel>(mut self, level: mut L, mobs: Mobs, category: i32, type_id: i32, x: f64, y: f64, z: f64) {
+        if category == MISC or not mobs.may_cost(type_id) {
+            return
+        }
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        if let cost = cost_at(mobs, level.spawn_charge_biome(bx, by, bz), type_id) {
+            if cost.charge != 0.0 {
+                self.add(level.spawn_owner(bx, bz), bx, by, bz, cost.charge)
+            }
+        }
+    }
+
+    fn add(mut self, owner: u32, x: i32, y: i32, z: i32, charge: f64) {
+        if not self.by_owner.contains(owner) {
+            self.by_owner.insert(owner, [])
+        }
+        self.by_owner[owner].push((x, y, z, charge))
+    }
+}
+
+struct SplitSpawnCharges {
+    snapshot: Shared<SpawnCharges>
+    local: SpawnCharges = SpawnCharges()
+}
+
 /// What natural spawning counts of a level's mobs this tick, `SpawnState` (CAL-156): how many
 /// chunks the natural spawn counter counts; how many mobs the level has of each category, of
 /// those that needn't stay; and for each of its players, those in the chunks they're near,
@@ -631,11 +684,16 @@ pub struct SpawnState {
     // The spawn potential, `PotentialCalculator` (CAL-482): each charge at its block, in the order
     // they came; and the place, type and charge `can_spawn` last checked.
     charges: List<(i32, i32, i32, f64)> = List<(i32, i32, i32, f64)>()
+    split_charges: Box<SplitSpawnCharges>? = none
     checked: (i32, i32, i32, i32)? = none
     checked_charge: f64 = 0.0
 }
 
 impl SpawnState {
+    pub fn use_barrier_charges(mut self, snapshot: own Shared<SpawnCharges>) {
+        self.split_charges = some(Box(SplitSpawnCharges { snapshot: snapshot }))
+    }
+
     /// None counted, for `chunks` chunks and the level's `players`, in its order.
     pub fn new(chunks: i32, players: own List<SpawnerPlayer>) -> SpawnState {
         let cat_count = categories().len()
@@ -856,7 +914,7 @@ impl SpawnState {
         }
         let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
         if let cost = cost_here(mut level, mobs, bx, by, bz, type_id) {
-            self.add_charge(bx, by, bz, cost.charge)
+            self.add_charge(level, bx, by, bz, cost.charge)
         }
         self.add_mob(mut level, category, x, z)
     }
@@ -872,7 +930,7 @@ impl SpawnState {
             return true
         }
         self.checked_charge = cost.charge
-        return self.energy_change(x, y, z, cost.charge) <= cost.budget
+        return self.energy_change(level, x, y, z, cost.charge) <= cost.budget
     }
 
     /// `afterSpawn`: the mob of `category` and the type `type_id` spawned at x, y, z counted, its
@@ -886,28 +944,43 @@ impl SpawnState {
         } else if let cost = cost_here(mut level, mobs, bx, by, bz, type_id) {
             charge = cost.charge
         }
-        self.add_charge(bx, by, bz, charge)
+        self.add_charge(level, bx, by, bz, charge)
         self.add_mob(mut level, category, x, z)
     }
 
     // `PotentialCalculator.addCharge`: none of 0.
-    fn add_charge(mut self, x: i32, y: i32, z: i32, charge: f64) {
+    fn add_charge<L: SpawnLevel>(mut self, level: L, x: i32, y: i32, z: i32, charge: f64) {
         if charge != 0.0 {
-            self.charges.push((x, y, z, charge))
+            if let split = mut self.split_charges {
+                split.value.local.add(level.spawn_owner(x, z), x, y, z, charge)
+            } else {
+                self.charges.push((x, y, z, charge))
+            }
         }
     }
 
     // `getPotentialEnergyChange`: 0 for no charge; else each charge's over its distance to the
     // block, infinite at it, summed in their order, times `charge`.
-    fn energy_change(self, x: i32, y: i32, z: i32, charge: f64) -> f64 {
+    fn energy_change<L: SpawnLevel>(self, level: L, x: i32, y: i32, z: i32, charge: f64) -> f64 {
         if charge == 0.0 {
             return 0.0
         }
         var change = 0.0
-        for (cx, cy, cz, c) in self.charges {
-            let (dx, dy, dz) = (f64(cx - x), f64(cy - y), f64(cz - z))
-            let d = dx * dx + dy * dy + dz * dz
-            change += if d == 0.0 { f64.INFINITY } else { c / d.sqrt() }
+        if let split = self.split_charges {
+            let here = level.spawn_owner(x, z)
+            for id in split.value.snapshot.value.ids {
+                if id == here {
+                    continue
+                }
+                if let charges = split.value.snapshot.value.by_owner.find(id) {
+                    change = sum_charges(change, charges, x, y, z)
+                }
+            }
+            if let charges = split.value.local.by_owner.find(here) {
+                change = sum_charges(change, charges, x, y, z)
+            }
+        } else {
+            change = sum_charges(change, self.charges, x, y, z)
         }
         return change * charge
     }
@@ -3022,6 +3095,309 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
     }
 }
 
+pub struct SpawnChunk {
+    pub x: i32
+    pub z: i32
+    pub start: usize
+    pub end: usize
+    pub mask: u32
+    pub gen: u32
+    next: usize = 0
+    hint: usize = 0
+    pack: SpawnPack? = none
+}
+
+impl SpawnChunk {
+    pub fn advance<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(mut self, n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, spawning: List<i32>, r: mut T) -> SpawnRead? ! Thrown {
+        loop {
+            if let pack = mut self.pack {
+                if let ask = try pack.advance(n, mobs, place, mut level, mut maker, mut state, mut r) {
+                    return some(ask)
+                }
+                self.hint = pack.nearest_hint()
+            }
+            self.pack = none
+            if self.next == spawning.len() {
+                return none
+            }
+            if state.local_cap_gen() != self.gen {
+                self.gen = state.local_cap_gen()
+                self.mask = state.local_eligible_mask_for_span(self.start, self.end)
+            }
+            if self.mask == 0u32 {
+                return none
+            }
+            let c = spawning[self.next]
+            self.next += 1
+            if c >= 0 and c < 32 and (self.mask & (1u32 << u32.wrap(c))) != 0u32 {
+                self.pack = SpawnPack.begin(n, place, level, self.x, self.z, c, self.hint, mut r)
+            }
+        }
+    }
+
+    pub fn resume(mut self, result: own SpawnReadResult) {
+        if let pack = mut self.pack {
+            pack.resume(result)
+        }
+    }
+}
+
+impl SpawnPack {
+    pub fn begin<L: SpawnLevel, T: RandomSource>(n: Natural, place: SpawnPlace, level: L, chunk_x: i32, chunk_z: i32, category: i32, player_hint: usize, r: mut T) -> SpawnPack? {
+        let x = chunk_x * 16 + r.next_int_below(16)
+        let z = chunk_z * 16 + r.next_int_below(16)
+        let surface = level.surface(WORLD_SURFACE, x, z)
+        let y = r.next_int_below(surface - place.min_y + 1) + place.min_y
+        if y < place.min_y + 1 or n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
+            return none
+        }
+        return some(SpawnPack { chunk_x: chunk_x, chunk_z: chunk_z, category: category, x: x, y: y, z: z, player_hint: player_hint })
+    }
+
+    pub fn nearest_hint(self) -> usize {
+        return self.player_hint
+    }
+}
+
+pub enum SpawnRead {
+    Overrides(bool, i32, i32, i32, i32)
+    Context(i32, i32, i32)
+    Biome(i32, i32, i32)
+}
+
+pub enum SpawnReadResult {
+    Overrides(List<Spawner>?)
+    Context(List<StartAt>)
+    Biome(i32, i32, i32, i32)
+}
+
+impl SpawnRead {
+    pub fn resolve<L: SpawnLevel>(self, mobs: Mobs, level: mut L) -> SpawnReadResult {
+        return match self {
+            SpawnRead.Overrides(bricks, c, x, y, z) => SpawnReadResult.Overrides(level.structure_mobs_at(mobs, bricks, c, x, y, z)),
+            SpawnRead.Context(x, y, z) => SpawnReadResult.Context(level.starts_at(x, y, z)),
+            SpawnRead.Biome(x, y, z) => SpawnReadResult.Biome(x, y, z, level.spawn_charge_biome(x, y, z)),
+        }
+    }
+}
+
+enum PackStage {
+    Start
+    Step
+    Candidate
+    Pick(i32)
+    Check(i32)
+    Finish(Mob, SpawnAt)
+}
+
+pub struct SpawnPack {
+    chunk_x: i32
+    chunk_z: i32
+    category: i32
+    x: i32
+    y: i32
+    z: i32
+    player_hint: usize
+    px: i32 = 0
+    pz: i32 = 0
+    distance: f64 = 0.0
+    cluster: i32 = 0
+    pack: i32 = 0
+    step: i32 = 0
+    size: i32 = 0
+    data: Spawner? = none
+    group: SpawnGroup? = none
+    stage: PackStage? = none
+    override_list: List<Spawner>? = none
+    starts: List<StartAt> = []
+    biome_answer: (i32, i32, i32, i32)? = none
+}
+
+impl SpawnPack {
+    pub fn resume(mut self, result: own SpawnReadResult) {
+        match result {
+            SpawnReadResult.Overrides(list) => self.override_list = list,
+            SpawnReadResult.Context(starts) => self.starts = starts,
+            SpawnReadResult.Biome(x, y, z, biome) => self.biome_answer = some((x, y, z, biome)),
+        }
+    }
+
+    pub fn advance<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(mut self, n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, r: mut T) -> SpawnRead? ! Thrown {
+        while self.pack < 3 {
+            if let (x, y, z, biome) = self.biome_answer.take() {
+                level.spawn_biome_answer(x, y, z, biome)
+            }
+            let y = self.y
+            let category = self.category
+            let stage = self.stage.take() ?? PackStage.Start
+            self.stage = some(PackStage.Step)
+            match stage {
+                PackStage.Start => {
+                    self.px = self.x
+                    self.pz = self.z
+                    self.data = none
+                    self.group = none
+                    self.size = ceil_float(r.next_float() * 4.0f32)
+                    self.step = 0
+                },
+                PackStage.Step => {
+                    if self.step >= self.size {
+                        self.pack += 1
+                        self.stage = some(PackStage.Start)
+                        continue
+                    }
+                    self.px += r.next_int_below(6) - r.next_int_below(6)
+                    self.pz += r.next_int_below(6) - r.next_int_below(6)
+                    self.step += 1
+                    let (px, pz) = (self.px, self.pz)
+                    let d = place.nearest_player_dist(f64(px) + 0.5, f64(y), f64(pz) + 0.5, mut self.player_hint) else continue
+                    if not right_distance(place, level, self.chunk_x, self.chunk_z, px, y, pz, d) {
+                        continue
+                    }
+                    self.distance = d
+                    self.stage = some(PackStage.Candidate)
+                    if (self.data == none or type_can_spawn(self.data!, n, d)) and level.spawn_biome_pending(px, y, pz) {
+                        return some(SpawnRead.Biome(px, y, pz))
+                    }
+                },
+                PackStage.Candidate => {
+                    let (px, pz) = (self.px, self.pz)
+                    if self.data == none {
+                        let biome = level.biome(px, y, pz)
+                        if category == WATER_AMBIENT and flag_of(mobs.reduced_water, biome) and r.next_float() < 0.98f32 {
+                            self.step = self.size
+                            continue
+                        }
+                        self.stage = some(PackStage.Pick(biome))
+                        if not mobs.structures.is_empty() {
+                            let bricks = nether_bricks_at(n, level, category, px, y, pz)
+                            if level.spawn_structure_local(px, pz) {
+                                self.override_list = level.structure_mobs_at(mobs, bricks, category, px, y, pz)
+                            } else {
+                                return some(SpawnRead.Overrides(bricks, category, px, y, pz))
+                            }
+                        }
+                        continue
+                    }
+                    if let ask = self.check_type(n, mobs, mut level) {
+                        return some(ask)
+                    }
+                },
+                PackStage.Pick(biome) => {
+                    let over = self.override_list.take()
+                    let picked = pick_spawn_mob(mobs, category, biome, over, mut r) else {
+                        self.step = self.size
+                        continue
+                    }
+                    self.size = try picked.count.sample(mut r)
+                    self.data = some(picked)
+                    if let ask = self.check_type(n, mobs, mut level) {
+                        return some(ask)
+                    }
+                },
+                PackStage.Check(biome) => {
+                    let spawner = self.data.copy()!
+                    let (px, pz) = (self.px, self.pz)
+                    let over = self.override_list.take()
+                    if not try valid_position_for_type(n, mobs, place, mut level, maker, category, spawner, px, y, pz, biome, over, mut r) {
+                        continue
+                    }
+                    if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
+                        continue
+                    }
+                    let (fx, fz) = (f64(px) + 0.5, f64(pz) + 0.5)
+                    var mob = maker.make(spawner.type_id, fx, f64(y), fz) else return none
+                    let heading = r.next_float() * 360.0f32
+                    mob.living.snap_to(fx, f64(y), fz, heading, 0.0f32)
+                    if not valid_position_for_mob(n, place, level, maker, mob, px, y, pz, self.distance) {
+                        continue
+                    }
+                    let at = SpawnAt { biome: level.biome(px, y, pz), moon: some(moon_at(place, level, px, y, pz)) }
+                    let reads = maker.reads_structures(mob)
+                    self.stage = some(PackStage.Finish(mob, at))
+                    if reads {
+                        if level.spawn_structure_local(px, pz) {
+                            self.starts = level.starts_at(px, y, pz)
+                        } else {
+                            return some(SpawnRead.Context(px, y, pz))
+                        }
+                    }
+                },
+                PackStage.Finish(mob, at) => {
+                    var made = mob
+                    var context = at
+                    append_inside(mut context, self.starts)
+                    self.starts.clear()
+                    maker.spawning_at(mut made, context)
+                    let (px, pz) = (self.px, self.pz)
+                    var o = Occasion { local: difficulty_at(place, level, px, y, pz), halloween: place.halloween, monsters: place.monsters, ominous_layers: place.ominous_layers, frequent_drowned: flag_of(mobs.frequent_drowned, context.biome), game_time: place.game_time }
+                    if made.species == HUSK {
+                        let (hx, hy, hz) = (f64(px) + 0.5, f64(y), f64(pz) + 0.5)
+                        let half = f64(1.7f32 / 2.0f32)
+                        let camel = Aabb { min_x: hx - half, min_y: hy, min_z: hz - half, max_x: hx + half, max_y: hy + f64(2.375f32), max_z: hz + half }
+                        o.camel_room = n.collisions.no_collision_without_fluids(n.facts, level, camel, n.liquid) and maker.no_entity_collision(camel)
+                    }
+                    self.group = made.finalize_spawn(self.group.take(), o, mut maker, mut r)
+                    self.cluster += 1
+                    let kind = made.category
+                    let most = made.max_cluster
+                    let full = made.species == TROPICAL_FISH and not made.school
+                    let (mx, my, mz) = (made.living.body.x, made.living.body.y, made.living.body.z)
+                    maker.add(made)
+                    state.after_spawn(mut level, mobs, kind, self.data!.type_id, mx, my, mz)
+                    if self.cluster >= most {
+                        return none
+                    }
+                    if full {
+                        self.step = self.size
+                    }
+                },
+            }
+        }
+        return none
+    }
+
+    fn check_type<L: SpawnLevel>(mut self, n: Natural, mobs: Mobs, level: mut L) -> SpawnRead? {
+        if not type_can_spawn(self.data!, n, self.distance) {
+            return none
+        }
+        let (x, y, z) = (self.px, self.y, self.pz)
+        self.stage = some(PackStage.Check(level.biome(x, y, z)))
+        if mobs.structures.is_empty() {
+            return none
+        }
+        let bricks = nether_bricks_at(n, level, self.category, x, y, z)
+        if level.spawn_structure_local(x, z) {
+            self.override_list = level.structure_mobs_at(mobs, bricks, self.category, x, y, z)
+            return none
+        }
+        return some(SpawnRead.Overrides(bricks, self.category, x, y, z))
+    }
+}
+
+// `isRightDistanceToPlayerAndSpawnPoint`: more than 24 blocks from the player, and from the
+// middle of the world's spawn if it's in this level, in the chunk being spawned in or one whose
+// entities tick within the border.
+fn right_distance<L: SpawnLevel>(place: SpawnPlace, level: L, chunk_x: i32, chunk_z: i32, x: i32, y: i32, z: i32, d: f64) -> bool {
+    if d <= 576.0 {
+        return false
+    }
+    if let (sx, sy, sz) = place.respawn {
+        let dx = f64(sx) + 0.5 - (f64(x) + 0.5)
+        let dy = f64(sy) + 0.5 - f64(y)
+        let dz = f64(sz) + 0.5 - (f64(z) + 0.5)
+        if dx * dx + dy * dy + dz * dz < 576.0 {
+            return false
+        }
+    }
+    let cx = x >> 4
+    let cz = z >> 4
+    if cx == chunk_x and cz == chunk_z {
+        return true
+    }
+    return spawns_in(place, level, cx, cz)
+}
+
 // `isValidPositionForMob` of the mob at x, y, z, the nearest player `d` blocks squared away: none
 // past its category's despawn distance that would go there, `removeWhenFarAway`; then its spawn
 // rules, `checkSpawnRules`, a pathfinding mob's walk target's value where it stands no less than
@@ -3311,13 +3687,17 @@ fn moon_at<L: SpawnLevel>(place: SpawnPlace, level: L, x: i32, y: i32, z: i32) -
 fn spawn_context<L: SpawnLevel, M: MobMaker>(place: SpawnPlace, level: mut L, maker: M, mob: Mob, biome: i32, x: i32, y: i32, z: i32) -> SpawnAt {
     var at = SpawnAt { biome: biome, moon: some(moon_at(place, level, x, y, z)) }
     if maker.reads_structures(mob) {
-        for s in level.starts_at(x, y, z) {
-            if s.piece and not at.inside.contains(s.structure) {
-                at.inside.push(s.structure.copy())
-            }
-        }
+        append_inside(mut at, level.starts_at(x, y, z))
     }
     return at
+}
+
+fn append_inside(at: mut SpawnAt, starts: List<StartAt>) {
+    for s in starts {
+        if s.piece and not at.inside.contains(s.structure) {
+            at.inside.push(s.structure.copy())
+        }
+    }
 }
 
 // Like `nearest_player`, but short-circuits immediately when any player is within 24 blocks
@@ -3538,6 +3918,20 @@ fn random_mob_with_biome<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs,
     return none
 }
 
+// `getRandomSpawnMobAt`: in a biome of `#reduce_water_ambient_spawns`, a water ambient mob only
+// one time in fifty; otherwise one of what spawns there, by weight, if any.
+fn pick_spawn_mob<T: RandomSource>(mobs: Mobs, category: i32, biome: i32, over: List<Spawner>?, r: mut T) -> Spawner? {
+    if let list = over {
+        return pick_spawner(list, mut r)
+    }
+    if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
+        if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
+            return pick_spawner(list, mut r)
+        }
+    }
+    return none
+}
+
 fn pick_spawner<T: RandomSource>(list: List<Spawner>, r: mut T) -> Spawner? {
     let len = list.len()
     if len == 0usize {
@@ -3593,6 +3987,15 @@ fn structure_mobs_for_below<L: SpawnLevel>(n: Natural, mobs: Mobs, level: mut L,
         return (level.structure_mobs_at(mobs, bricks, category, x, y, z), some(below))
     }
     return (level.structure_mobs_at(mobs, false, category, x, y, z), none)
+}
+
+// `mobsAt`'s structure override check: a fortress's enemies for a monster on nether bricks,
+// `isInNetherFortressBounds`, else `getMobsAt`'s first structure whose override of `category`
+// holds there. Returns `none` to fall back to the biome's mob list without copying it.
+fn nether_bricks_at<L: SpawnLevel>(n: Natural, level: L, category: i32, x: i32, y: i32, z: i32) -> bool {
+    // `isInNetherFortressBounds` reads the block below only for a monster, and before the
+    // structures there, `getAllStructuresAt`; for another category no block is read (CAL-684).
+    return category == MONSTER and n.nether_bricks == some(n.facts.block(level.spawn_state(x, y - 1, z)))
 }
 
 // The chunks `mobsAt` reads on the server's thread as it looks at the structures there, after
@@ -3658,6 +4061,16 @@ pub fn structure_mobs(mobs: Mobs, starts: List<StartAt>, bricks: bool, category:
         }
     }
     return none
+}
+
+fn sum_charges(start: f64, charges: List<(i32, i32, i32, f64)>, x: i32, y: i32, z: i32) -> f64 {
+    var change = start
+    for (cx, cy, cz, c) in charges {
+        let (dx, dy, dz) = (f64(cx - x), f64(cy - y), f64(cz - z))
+        let d = dx * dx + dy * dy + dz * dz
+        change += if d == 0.0 { f64.INFINITY } else { c / d.sqrt() }
+    }
+    return change
 }
 
 // The type's spawn cost in the biome's spawn settings, `getMobSpawnCost`.
@@ -3760,6 +4173,44 @@ fn valid_position_for_type_fast<L: SpawnLevel + CollisionBlocks, M: MobMaker, T:
         return false
     }
     if not try spawn_rules_with(n, mobs, place, mut level, data.type_id, x, y, z, mut r, false, below, valid_spawn_ok, biome) {
+        return false
+    }
+    let fx = f64(x) + 0.5
+    let fz = f64(z) + 0.5
+    let half = f64(t.half_width)
+    let b = Aabb { min_x: fx - half, min_y: f64(y), min_z: fz - half, max_x: fx + half, max_y: f64(y) + f64(t.height), max_z: fz + half }
+    return n.collisions.no_collision_without_fluids(n.facts, level, b, n.liquid) and maker.no_entity_collision(b)
+}
+
+fn type_can_spawn(data: Spawner, n: Natural, d: f64) -> bool {
+    let t = n.types[usize.wrap(data.type_id)]
+    if t.category == MISC {
+        return false
+    }
+    let far = despawn_distance(t.category)
+    if t.flags & FAR == 0 and d > f64(far * far) {
+        return false
+    }
+    return t.flags & SUMMON != 0
+}
+
+fn valid_position_for_type<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: M, category: i32, data: Spawner, x: i32, y: i32, z: i32, biome: i32, over: List<Spawner>?, r: mut T) -> bool ! Thrown {
+    let t = n.types[usize.wrap(data.type_id)]
+    var there = false
+    if let list = over {
+        there = has_spawner(list, data)
+    } else if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
+        if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
+            there = has_spawner(list, data)
+        }
+    }
+    if not there {
+        return false
+    }
+    if not position_ok(n, place, level, data.type_id, x, y, z) {
+        return false
+    }
+    if not try spawn_rules(n, mobs, place, mut level, data.type_id, x, y, z, mut r) {
         return false
     }
     let fx = f64(x) + 0.5

@@ -8,7 +8,7 @@ module test.update_wasmtime
 import plugin.abi_v1.{CAPS_GRANTED}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmRuntime}
 import plugin.wasm_sidecar.{library_name, locate, this_target}
-import server.i18n.{Locale}
+import server.i18n.{Locale, updater_restart_busy}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
@@ -90,6 +90,7 @@ fn serve_update(srv: mut Server, updater: mut Updater, tag: str, archive_file: S
             } else if req.path == "/releases/download/{tag}/SHA256SUMS" {
                 srv.respond(req, Response.text(sums.copy()))
             } else if req.path == "/releases/download/{tag}/{archive_file}" {
+                check(not updater.begin_restart(), String("a restart cannot begin while the updater is waiting for its archive"))
                 srv.respond(req, Response.new(200, String("application/octet-stream"), archive.copy()))
             } else {
                 srv.respond(req, Response.text(String("not found"), 404))
@@ -179,6 +180,28 @@ pub fn main() {
         err(e) => panic("after the update, a WASM plugin doesn't load: {e.message(Locale.En)}"),
     }
     check(hex(sha256(read(lib.copy())!)) == hex(sha256(wasmtime)), "the update left the old {library_name()} beside the server")
+
+    let holding = unsafe { Instant.now() }
+    while not updater.begin_restart() {
+        check(unsafe { Instant.now() }.nanos_since(holding) < 60000000000, String("restart never acquired the permit after the update"))
+        if let ev = updater.next_event() { panic("unexpected event after the update: {ev}") }
+    }
+    updater.send(UpdateMsg.Rollback)
+    let refused = unsafe { Instant.now() }
+    loop {
+        check(unsafe { Instant.now() }.nanos_since(refused) < 60000000000, String("rollback never refused the restart in progress"))
+        if let ev = updater.next_event() {
+            if let UpdateEvent.Log(_, msg) = ev {
+                check(msg == updater_restart_busy(Locale.En), msg)
+                break
+            }
+            panic("unexpected event during restart: {ev}")
+        }
+        _ = srv.next(25)
+    }
+    check(text_of(exe.copy()) == "NEW_PROGRAM", String("rollback did not change the program during a restart"))
+    check(sha256(read(lib.copy())!) == sha256(wasmtime), String("rollback did not change Wasmtime during a restart"))
+    updater.end_restart()
 
     // A rollback puts both back.
     updater.send(UpdateMsg.Rollback)
