@@ -7,6 +7,8 @@ description: Reinicios en caliente, recuperación ante fallos, diario de rescate
 
 Calcite es código abierto bajo la [Licencia MIT](../LICENSE). Cualquiera puede ejecutar u ofrecer Calcite, incluidas empresas de alojamiento y paneles de control, sin licencia aparte ni registro. Conserva `LICENSE` y `NOTICE` en las copias que distribuyas, como exige la Licencia MIT.
 
+Para el directorio de plugins y el sitio de publicación, consulta la [guía de operaciones de Store](../../../store-operations.md) (en inglés).
+
 ## Reinicios en caliente {#hot-restarts}
 
 Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
@@ -329,6 +331,10 @@ Si un arranque anterior había empezado a aplicar el diario, así que puede habe
 Cualquier diario de un conjunto puede contener el registro más reciente de algún chunk, así que los diarios se sueltan juntos. Antes de mover el primero, el servidor escribe `rescue/<level-name>/retiring.bin`, que nombra cada diario con su tamaño y su SHA-256 y adónde van, y borra el archivo cuando ha movido el último. Un arranque que lo encuentra termina de mover esos diarios antes que nada y lo indica en el registro; un diario que cambió desde entonces se conserva y se recupera como cualquier otro. Un diario que no se puede mover se borra, y el registro lo indica. Si `retiring.bin` no se puede leer o es de otro mundo, el servidor no arranca ni mueve nada. Si un diario que nombra no se puede leer, o no se puede mover ni borrar, el servidor no arranca: los diarios ya movidos se quedan donde están, `retiring.bin` se conserva y el siguiente arranque termina el resto. En ambos casos, el registro indica qué hacer.
 
 Para cualquier mundo, con un plugin así o sin él, el servidor no arranca ni cambia nada mientras `rescue/<level-name>/` exista pero no se pueda leer, para que nunca se dé un diario por perdido: haz que sea una carpeta que el servidor pueda leer y arráncalo de nuevo. Tampoco arranca mientras esa carpeta contenga un `recovering-<id>/` empezado para otro mundo, como cuando dos `level-name` comparten carpeta de rescate (`world:2` y `world_2` usan ambos `rescue/world_2/`) o la carpeta se copió de otro servidor: arranca antes ese mundo para que termine su recuperación, o restaura juntas, desde una misma copia de seguridad, la carpeta de este mundo, con su almacenamiento, y `rescue/<level-name>/`.
+
+Busca «No se pudo aplicar por completo el diario de rescate en …» en el registro de arranque. Antes de reintentar, comprueba que `level-name` y la versión del servidor coinciden con los que se usaron al escribir el diario.
+
+Si el almacenamiento original se ha perdido definitivamente, restaura una copia de seguridad que corresponda al mundo y al almacenamiento, si la tienes. Como último recurso, con el servidor detenido, haz una copia del mundo y del almacenamiento que quede del plugin, y aparta toda la carpeta de rescate que indica el registro (normalmente `rescue/<level-name>/`). Esto omite la recuperación; no hace que se cargue un proveedor que falta. Si el mundo puede abrirse sin el diario, puede arrancar en un estado intermedio entre el último guardado y lo que conservó el diario. Una vez que se empiece a jugar en ese estado, volver a colocar la carpeta no lo deshace.
 
 | Ajuste (calcite.properties) | Valor predeterminado | Qué hace |
 | --- | --- | --- |

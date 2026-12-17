@@ -124,12 +124,9 @@ export function releaseArchives(build: ReleaseBuild | null): ReadonlySet<string>
 	return names ? new Set(names) : null;
 }
 
-// Whether a release offers `target`'s archive. With no list, only the Standard and Arm archives
-// are taken as published: a Legacy one is linked only when the release lists it, and never
-// replaced with the Standard one, which needs AVX2 (CAL-2107).
-export function offersTarget(target: BuildTarget, archives: ReadonlySet<string> | null): boolean {
-	if (archives) return archives.has(target.file);
-	return target.cpu !== 'legacy';
+export function targetAvailability(target: BuildTarget, archives: ReadonlySet<string> | null): 'available' | 'absent' | 'unknown' {
+	if (!archives) return 'unknown';
+	return archives.has(target.file) ? 'available' : 'absent';
 }
 
 export function buildPluginApi(build: ReleaseBuild): string | undefined {
@@ -304,7 +301,7 @@ export function requirements(target: BuildTarget, n: Nightly | null): string {
 
 export function startCommand(target: BuildTarget, archive = target.file, folder = 'calcite'): string {
 	if (target.os === 'windows') {
-		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\n.\\calcite.exe`;
+		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\nif (Test-Path .\\start.cmd) { .\\start.cmd } else { .\\calcite.exe }`;
 	}
 	if (target.os === 'macos') {
 		return `tar -xzf ${archive}\nxattr -dr com.apple.quarantine ${folder}\ncd ${folder}\n./calcite`;

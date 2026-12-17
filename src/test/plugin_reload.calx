@@ -14,19 +14,26 @@ module test.plugin_reload
 
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
-import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, ReloadRegistries, Settings}
 import plugin.notices.{why}
-import plugin.reload.{FOLDER, copy_library, lock_run, prune_copies}
+import plugin.registries.{Def, PluginRegistries}
+import plugin.reload.{FOLDER, MOST_NATIVE_RELOADS, copy_library, lock_run, prune_copies}
 import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
 import protocol.state.{State}
 import protocol.wire.{Reader}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import server.chunk_jobs.{ChunkJobs}
 import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
+import server.level.{Level}
 import server.link.{Link}
 import server.log.{Entry}
+import server.network.{KEEP_ALIVE_MS}
+import server.plugin_resource_pack.{settings as pack_settings}
 import server.rpc.{read_text as read_request}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
@@ -37,17 +44,38 @@ import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
 import std.time.{Instant}
-import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import storage.players.{PlayerFiles}
+import storage.region.{External, Stored}
+import storage.regions.{unpack_root}
+import storage.rescue.{JournalSetup, journal_files, read_journal, spatial_key}
+import test.support.hostile.{Rig, answer, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
+import world.pos.{ChunkPos}
+import worldgen.generator.{RegistryGenTables}
 
 const ID: str = "keeper"
-const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"management_rpc\", \"modded_clients\", \"persistence\", \"providers\""
+const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"management_rpc\", \"modded_clients\", \"persistence\", \"providers\", \"virtual\""
 const RUNTIMES: [str; 2] = ["native", "wasm"]
 
+const LOOSE: str = #"
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "keeper")
+pub struct Keeper {
+    idle: Idle
+}
+
+pub struct Idle {}
+
+impl Part for Idle {}
+"#
+
 const SYNCED: str = #"
-import calcite.{AbiError, GlobalCtx, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK}
+import calcite.{AbiError, GlobalCtx, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE}
 import calcite.attrs.{plugin, rpc_method}
 import calcite.kit.{Part}
+import std.nbt.{encode_any, parse_snbt}
 
 @plugin(id: "keeper", version: "@VERSION@")
 pub struct Keeper {
@@ -73,9 +101,18 @@ pub fn current(ctx: GlobalCtx, params: String) -> String {
 
 fn synced_source(stage: str, version: str, block: str = "[]", channel: str = "1u32 << PROTOCOL_STATE_PLAY") -> String {
     let key = if stage == "synced-same" { "keeper:test" } else { "test" }
-    let declare = if stage == "synced-removed" { String("_ = ctx\n        _ = REGISTRY_BLOCK\n        _ = PROTOCOL_STATE_PLAY\n        _ = PROTOCOL_STATE_LOGIN") } else {
-        "let b = try ctx.registry_register(REGISTRY_BLOCK, String(\"{key}\"), {block})\n        _ = try ctx.block_states_register(b, [10, 0])\n        _ = PROTOCOL_STATE_LOGIN\n        try ctx.channel_register(String(\"keeper:test\"), {channel})"
+    let registration = if stage == "synced-removed" { String("_ = ctx\n        _ = REGISTRY_BLOCK\n        _ = PROTOCOL_STATE_PLAY\n        _ = PROTOCOL_STATE_LOGIN") } else {
+        let added = if stage == "synced-added" { #"
+        var definition = List<u8>()
+        encode_any(parse_snbt(String("\{template:'minecraft:stone',shown:'minecraft:stone'\}"))!, mut definition)
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("added"), definition)
+        var damage = List<u8>()
+        encode_any(parse_snbt(String("\{message_id:'keeper',scaling:'never',exhaustion:0.0f\}"))!, mut damage)
+        _ = try ctx.registry_register(REGISTRY_DAMAGE_TYPE, String("added_damage"), damage)
+"# } else { "" }
+        "let b = try ctx.registry_register(REGISTRY_BLOCK, String(\"{key}\"), {block})\n        _ = try ctx.block_states_register(b, [10, 0])\n{added}\n        _ = PROTOCOL_STATE_LOGIN\n        try ctx.channel_register(String(\"keeper:test\"), {channel})"
     }
+    let declare = if stage == "synced-added" { registration } else { "_ = REGISTRY_DAMAGE_TYPE\n        _ = encode_any\n        _ = parse_snbt\n        {registration}" }
     return String(SYNCED).replace("@STAGE@", stage).replace("@VERSION@", version).replace("@DECLARE@", declare)
 }
 
@@ -87,8 +124,8 @@ fn synced_source(stage: str, version: str, block: str = "[]", channel: str = "1u
 // management RPC method named and answering with its word, registered before `last` loads.
 const KEEPER: str = #"
 import calcite.{AbiError, FILE_OP_WRITE, GlobalCtx, LOG_LEVEL_INFO, @NET@PROTOCOL_STATE_PLAY, RegionCtx}
-import calcite.attrs.{Owner, command, migrate, on, on_reload, override, plugin, rpc_method, save, session}
-import calcite.kit.{Event, Part, Text}
+import calcite.attrs.{Owner, command, io, migrate, on, on_reload, override, plugin, rpc_method, save, session}
+import calcite.kit.{Event, IoResult, Part, Text}
 import std.nbt.{Tag}
 
 @plugin(id: "keeper", version: "@VERSION@")
@@ -97,20 +134,40 @@ pub struct Keeper {
     seen: Seen
     ticks: Ticks
     tally: Tally
+    prefix: Prefix
+    rank: Rank
+    afk: Afk
+    unafk: Unafk
     reloaded: Reloaded
     zombies: Zombies
     heard: Heard
     greeted: Greeted@LOGIN_PART@
     said: Said
+    obsolete: ObsoleteWrite
+    kept: KeptWrite
     last: @LAST@
 }
 
 // Answers with the version's word.
 @rpc_method("@WORD@")
 pub fn said(ctx: GlobalCtx, params: String) -> String {
-    _ = ctx
-    _ = params
+    if params == "[true]" {
+        _ = ctx.async_file(FILE_OP_WRITE, String("obsolete.txt"), [2u8], ObsoleteWrite.callback())!
+        return String("true")
+    }
     return String("\"@WORD@\"")
+}
+
+@io
+pub fn obsolete_write(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    _ = r
+    try ctx.log(LOG_LEVEL_INFO, "obsolete write callback")
+}
+
+@io
+pub fn kept_write(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    assert(r.ok, r.error)
+    try ctx.log(LOG_LEVEL_INFO, "kept write callback")
 }
 
 // Logs a greeting with the version's word. Mia's fails, a fault.
@@ -135,7 +192,7 @@ pub struct Wrote {}
 
 impl Part for Wrote {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        _ = try ctx.async_file(FILE_OP_WRITE, String("kept.txt"), [1u8], 1)
+        _ = try ctx.async_file(FILE_OP_WRITE, String("kept.txt"), [1u8], KeptWrite.callback())
     }
 }
 
@@ -196,6 +253,31 @@ pub fn tally(ctx: GlobalCtx) -> Text ! Text {
     let seen = try Seen.of(ctx)
     let ticks = try Ticks.of(ctx)
     return Text.parse("@WORD@ {c.n} from {seen.previous} migrated {c.migrated} ticks {ticks.n}")
+}
+
+@command("keeper-prefix")
+pub fn prefix(ctx: GlobalCtx) -> Text {
+    let player = ctx.player_by_name("Alex")!
+    let rendered = ctx.text_plain(ctx.player_prefix(player)!)!
+    return Text.plain("prefix: {rendered}!")
+}
+
+@command("keeper-rank")
+pub fn rank(ctx: GlobalCtx) -> Text {
+    ctx.player_set_prefix(ctx.player_by_name("Alex")!, "[Rank] ")!
+    return Text.plain("rank set")
+}
+
+@command("keeper-afk")
+pub fn afk(ctx: GlobalCtx) -> Text {
+    ctx.player_set_prefix_layer(ctx.player_by_name("Alex")!, "[AFK] ")!
+    return Text.plain("afk set")
+}
+
+@command("keeper-unafk")
+pub fn unafk(ctx: GlobalCtx) -> Text {
+    ctx.player_set_prefix_layer(ctx.player_by_name("Alex")!, "")!
+    return Text.plain("afk cleared")
 }
 
 @on("@EVENT@")
@@ -371,6 +453,7 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         ("synced-block", synced_source("synced-block", "3.2.0", "[10, 3, 0, 5, 108, 105, 103, 104, 116, 0, 0, 0, 9, 0]"), "3.2.0"),
         ("synced-hook", synced_source("synced-hook", "3.3.0", channel: "(1u32 << PROTOCOL_STATE_PLAY) | (1u32 << PROTOCOL_STATE_LOGIN)"), "3.3.0"),
         ("synced-removed", synced_source("synced-removed", "3.4.0"), "3.4.0"),
+        ("synced-added", synced_source("synced-added", "3.5.0"), "3.5.0"),
     ]
     for (stage, code, version) in builds {
         let at = join(join(work.copy(), String(runtime)), String(stage))
@@ -379,6 +462,13 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         make_dir_all(out.copy())!
         copy(join(join(at, "plugins"), "{ID}.{ext}"), join(out.copy(), "{ID}.{ext}"))!
         write_text(join(out, "{ID}.toml"), manifest(version, "1.0", synced: stage.starts_with("synced-")))!
+    }
+    if not wasm {
+        let at = join(work.copy(), "loose")
+        assert(build_plugin(at.copy(), ID, String(LOOSE), ""), "building the loose reload fixture needs calx")
+        let out = join(from.copy(), "loose")
+        make_dir_all(out.copy())!
+        copy(join(at, "plugins/{ID}.{ext}"), join(out, "{ID}.{ext}"))!
     }
     let future = join(from.copy(), "future")
     make_dir_all(future.copy())!
@@ -421,8 +511,8 @@ fn put_plugin(id: str, stage: String, plugins: String, runtime: str, n: mut u32)
 
 // A server on a flat world in `dir` with the plugin in its plugins folder loaded, which one
 // fault disables.
-fn server(dir: String, runtime: str) -> Rig {
-    let rig = started(dir, [String(ID)], runtime == "wasm")
+fn server(dir: String, runtime: str, bind_registries: bool = false) -> Rig {
+    let rig = started(dir, [String(ID)], runtime == "wasm", none, bind_registries)
     let order = rig.server.driver.value!.host.load_order.copy()
     assert(order == [String(ID)] and rig.server.driver.value!.host.plugins[0].runtime == runtime, "{runtime}: {order}")
     return rig
@@ -430,7 +520,7 @@ fn server(dir: String, runtime: str) -> Rig {
 
 // A server on a flat world in `dir` with the plugins in its plugins folder loaded, `trusted`
 // among them, which one fault disables, and Wasmtime on where `wasm`.
-fn started(dir: String, trusted: own List<String>, wasm: bool, restart_blob: String? = none) -> Rig {
+fn started(dir: String, trusted: own List<String>, wasm: bool, restart_blob: String? = none, bind_registries: bool = false) -> Rig {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, fault_limit: 1 }
     let handed = if let blob = restart_blob {
         let Received.Handed(handoff) = from_blob(read(blob)!) else panic("bad service handoff")
@@ -447,9 +537,10 @@ fn started(dir: String, trusted: own List<String>, wasm: bool, restart_blob: Str
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
     let net = Net.new()!
-    var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    let (vanilla, bound) = if bind_registries { load_vanilla_data_for(host) } else { (load_vanilla_data(), host) }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
     if let h = handed { srv.continue_counts(h) }
-    srv.install_plugins(host)
+    srv.install_plugins(bound)
     if handed != none { srv.settle_carried_plugins() }
     let port = srv.listen("127.0.0.1", 0)!
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
@@ -539,13 +630,14 @@ fn claim(rig: Rig) -> u64 {
 
 // The management RPC methods the server lists, and what it answers a call of keeper's `name`,
 // run as a client's job is, so a recording keeps it.
-fn rpc_says(rig: mut Rig, name: str) -> (List<String>, String) {
+fn rpc_says(rig: mut Rig, name: str, params: str = "") -> (List<String>, String) {
     var listed = List<String>()
     for m in rig.server.driver.value!.host.rpc_methods() {
         listed.push(m.method())
     }
     var log = List<Entry>()
-    let request = read_request("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin:keeper/{name}\"\}", true, mut log)
+    let tail = if params == "" { String() } else { ",\"params\":{params}" }
+    let request = read_request("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin:keeper/{name}\"{tail}\}", true, mut log)
     let ran = rig.server.rpc_answers(0, 7, request.runs())
     return (listed, request.reply(ran) ?? String())
 }
@@ -574,18 +666,107 @@ fn reloaded(notices: List<Notice>, from_version: str, to_version: str, runtime: 
     assert(id == ID and from == from_version and to == to_version and ran == runtime, "{notices}")
 }
 
+struct FenceInstall {
+    level: Level
+    base: Shared<Registries>
+}
+
+impl ReloadRegistries for FenceInstall {
+    fn allowed(self) -> bool { return true }
+
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem {
+        _ = previous
+        assert(custom.value.resolve(REGISTRY_BLOCK, String("keeper:added")) != none)
+        var context = self.level.chunks_saved_with()!
+        let old_count = context.table.len()
+        let codec = custom.value.states_codec(context.format.states)
+        context.table = custom.value.states_table(context.table, codec)
+        context.format.states = codec
+        let tables = Shared(RegistryGenTables { registries: self.base.copy(), custom: custom.copy(), table: context.table.copy(), mobs: none })
+        {
+            var fence = self.level.fence_registries(context, tables)!
+            assert(not fence.wait(1000000))
+        }
+        assert(self.level.chunks_saved_with()!.table.len() == old_count)
+        fail Problem.ReloadBusy
+    }
+}
+
+fn failed_registry_fence(rig: mut Rig, folder: String) {
+    let net = Net.new()!
+    let vanilla = load_vanilla_data()
+    let context = vanilla.world.dims[0].context.copy()!
+    var jobs = ChunkJobs.new(folder, context.copy(), none, net.waker()!, 2, false)
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    var level = Level.new(4, 4)
+    level.open(some(jobs), context, none)
+    let release = level.stall_chunk_io_for_test()!
+    var installer = FenceInstall { level: level, base: vanilla.registries.copy() }
+    let driver = mut rig.server.driver.value else panic("missing plugin host")
+    let ReloadAsked.Readying(_) = driver.host.ask_reload(some([String(ID)]), false) else panic("not readying")
+    let asked = unsafe { Instant.now() }
+    while driver.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        unsafe { sleep(5000000) }
+        assert(not driver.host.finish_reloads_with(mut installer))
+    }
+    assert(driver.host.bindings.custom.value.resolve(REGISTRY_BLOCK, String("keeper:added")) == none)
+    assert("{driver.host.plugins[0].manifest.version}" == "3.1.0")
+    _ = release
+}
+
+fn reload_loose(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver.value {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(ID)]), false) else panic("not readying the loose library")
+    } else { panic("no plugin host") }
+    return settled(mut rig)
+}
+
+fn loose_reload(dir: String, fixtures: String) {
+    let home = join(dir, "loose")
+    let plugins = join(home.copy(), "plugins")
+    let config_dir = join(plugins.copy(), String(ID))
+    make_dir_all(config_dir.copy())!
+    let library = "{ID}.{native_ext()}"
+    copy(join(fixtures, "native/loose/{library}"), join(plugins, library))!
+    let config = join(config_dir, "config.toml")
+    write_text(config.copy(), String("n = 1\n"))!
+    var rig = server(home, "native")
+    let version = "{rig.server.driver.value!.host.plugins[0].manifest.version}"
+    assert(version == "1.0.0", "the loose library's initial version: {version}")
+    write_text(config.copy(), String("n = ["))!
+    let notices = reload_loose(mut rig)
+    assert(notices.len() == 1, "{notices}")
+    let Notice.NotReloaded(_, _, Problem.ReloadConfig(_)) = notices[0] else panic("expected a config refusal: {notices}")
+    write_text(config, String("n = 1\n"))!
+    for _ in 0..MOST_NATIVE_RELOADS {
+        reloaded(reload_loose(mut rig), "1.0.0", "1.0.0", "native")
+    }
+    not_reloaded(reload_loose(mut rig), Problem.ReloadLimit(MOST_NATIVE_RELOADS))
+    stopped(mut rig)
+    println("ok loose native reload")
+}
+
 fn synced_reload(dir: String, fixtures: String, runtime: str) {
     let home = join(dir, "synced-{runtime}")
     let plugins = join(home.copy(), "plugins")
     let stages = join(fixtures, String(runtime))
     var moved = 0u32
     put(join(stages.copy(), "synced-old"), plugins.copy(), runtime, mut moved)
-    var rig = server(home, runtime)
+    var rig = server(home.copy(), runtime, true)
+    let world = join(home.copy(), "world")
+    let rescue = join(home, "rescue")
+    rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("reload"), started_ms: 1, prefix: String("journal") }, 1)
     runs_method(mut rig, "synced-old")
     let block = rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test"))!
     put(join(stages.copy(), "synced-same"), plugins.copy(), runtime, mut moved)
     reloaded(reload(mut rig, "calcite plugin reload keeper"), "3.0.0", "3.1.0", runtime)
     runs_method(mut rig, "synced-same")
+    put(join(stages.copy(), "synced-added"), plugins.copy(), runtime, mut moved)
+    let default_refused = reload(mut rig, "calcite plugin reload keeper")
+    assert(default_refused == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadRegistries)], "{default_refused}")
+    rig.server.allow_registry_reload(true)
     for stage in ["synced-block", "synced-hook", "synced-removed"] {
         put(join(stages.copy(), stage), plugins.copy(), runtime, mut moved)
         let refused = reload(mut rig, "calcite plugin reload keeper")
@@ -595,8 +776,129 @@ fn synced_reload(dir: String, fixtures: String, runtime: str) {
     let b = rig.server.driver.value!.host.bindings.copy()
     assert(b.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test")) == some(block))
     assert(b.hooks.value.channel(String("keeper:test"))!.states == 1u32 << PROTOCOL_STATE_PLAY)
-    stopped(mut rig)
+    put(join(stages, "synced-added"), plugins, runtime, mut moved)
+    failed_registry_fence(mut rig, join(dir, "failed-registry-fence-{runtime}"))
+    assert(reload_notices(mut rig) == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadBusy)])
+    runs_method(mut rig, "synced-same")
+    _ = answer(mut rig, String("forceload add 0 0"))
+    rig.tick()
+    let release = rig.server.stall_chunk_io_for_test(0) else panic("the world has no running chunk IO")
+    let before = rig.server.registry_state_count_for_test(0)
+    let refused = reload(mut rig, "calcite plugin reload keeper")
+    assert(refused == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadBusy)], "{refused}")
+    assert(rig.server.registry_state_count_for_test(0) == before)
+    assert(rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_BLOCK, String("keeper:added")) == none)
+    runs_method(mut rig, "synced-same")
+    var resume = release
+    resume.send(true)
+    if let driver = mut rig.server.driver.value {
+        let keeper = driver.host.find(String(ID))!
+        driver.host.plugins[keeper].assets = some(Shared([(String("assets/keeper/lang/en_us.json"), "\{\}".to_bytes())]))
+    }
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    reserved.free()
+    rig.server.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!)
+    let at = rig.configure(String("Alex"))
+    rig.clients[at].listening = true
+    rig.finish_join(at)
+    assert(rig.clients[at].heard.contains(String("resource_pack_push")), "{rig.clients[at].heard}")
+    let stalled = rig.join(String("Bob"))
+    _ = answer(mut rig, String("bossbar add keeper:reload \"Reload Session\""))
+    _ = answer(mut rig, String("bossbar set keeper:reload players Alex"))
+    assert(rig.clients[at].boss == [0] and rig.clients[stalled].boss.is_empty())
+    rig.clients[at].boss.clear()
+    rig.clients[stalled].listening = true
+    rig.clients[stalled].heard.clear()
+    let socket = rig.clients[at].conn.id()
+    let id = rig.clients[at].id
+    rig.clients[at].listening = true
+    rig.clients[at].heard.clear()
+    reloaded(reload(mut rig, "calcite plugin reload keeper"), "3.1.0", "3.5.0", runtime)
+    assert(rig.server.registry_state_count_for_test(0) > before)
+    let installed = rig.server.driver.value!.host.bindings.custom.copy()
+    assert(installed.value.resolve(REGISTRY_BLOCK, String("keeper:test")) == some(block))
+    let added = installed.value.named(REGISTRY_BLOCK, String("keeper:added"))!
+    runs_method(mut rig, "synced-added")
+    _ = answer(mut rig, String("say ignored while reconfiguring"))
+    let heard = rig.clients[at].heard.copy()
+    assert(not heard.is_empty() and heard[heard.len() - 1] == "start_configuration", "{heard}")
+    let stalled_packets = rig.clients[stalled].heard.copy()
+    assert(not stalled_packets.is_empty() and stalled_packets[stalled_packets.len() - 1] == "start_configuration", "{stalled_packets}")
+    rig.clients[stalled].state = State.Configuration
+    rig.clients[stalled].configuration_packets = some([])
+    assert(rig.server.players_online() == 2)
+    rig.clients[at].configuration_packets = some([])
+    rig.clients[at].configuration_entries = some([])
+    rig.begin_reconfigure(at)
+    rig.until_finished(at)
+    let packets = rig.clients[at].configuration_packets.copy()!
+    assert(not packets.is_empty() and packets[0] == "select_known_packs" and packets[packets.len() - 1] == "finish_configuration", "{packets}")
+    assert(rig.clients[at].configuration_entries!.contains(String("keeper:added_damage")))
+    rig.clients[at].heard.clear()
+    rig.finish_join(at)
+    assert(not rig.clients[at].heard.is_empty() and rig.clients[at].heard[0] == "login", "{rig.clients[at].heard}")
+    assert(rig.clients[at].heard.contains(String("resource_pack_pop")), "{rig.clients[at].heard}")
+    assert(rig.clients[at].boss == [0] and rig.clients[stalled].boss.is_empty())
+    assert(not rig.clients[at].closed and rig.clients[at].conn.id() == socket)
+    assert(rig.clients[at].login_finishes == 1 and rig.clients[at].id == id and rig.server.players_online() == 2)
+    let waiting = rig.begin_configuration(String("Charlie"))
+    rig.clients[waiting].configuration_packets = some([])
+    rig.tick()
+    assert(not rig.clients[stalled].closed and rig.clients[waiting].configuration_packets!.is_empty())
+    rig.now += u64.wrap(KEEP_ALIVE_MS) * 1000000
+    rig.tick()
+    assert(rig.clients[stalled].closed and rig.clients[stalled].configuration_packets! == [String("disconnect")])
+    assert(rig.clients[waiting].configuration_packets!.contains(String("select_known_packs")))
+    assert(not rig.clients[waiting].closed)
+    let Def.Block(definition) = added.def else panic("not a block")
+    let state = definition.first_state
+    rig.clients[at].block_updates.clear()
+    assert(rig.server.set_block_for_test(0, 4, -60, 4, state))
+    rig.tick()
+    assert(rig.server.block_state_for_test(0, 4, -60, 4) == state)
+    assert(rig.clients[at].block_updates.contains(1), "{rig.clients[at].block_updates}")
+    var journaled = false
+    for _ in 0..20 {
+        rig.tick()
+        let start = unsafe { Instant.now() }
+        while rig.server.saves_away() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 10.0, "reload journal save timed out")
+            rig.wait_step()
+        }
+        if journal_has_added_block(rescue) {
+            journaled = true
+            break
+        }
+    }
+    assert(journaled, "the rescue journal did not encode the appended block")
+    rig.server.halt()
+    var waits = 0
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
+        assert(waits < 2000, "reload journal shutdown timed out")
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
     println("ok synced reload {runtime}")
+}
+
+fn journal_has_added_block(rescue: String) -> bool {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let key = spatial_key(String("dimensions/minecraft/overworld/region"), pos)
+    for (_, file) in journal_files(rescue, String("journal")) {
+        for batch in read_journal(read(file)!).batches {
+            for entry in batch.records {
+                if entry.key != key or entry.payload.is_empty() { continue }
+                var lines = List<Entry>()
+                let stored = Stored { length: i64.wrap(entry.payload.len()), sectors: entry.payload.copy(), external: External.None }
+                if let root = unpack_root(pos, stored, mut lines)! {
+                    if root.to_snbt().contains("keeper:added") { return true }
+                }
+            }
+        }
+    }
+    return false
 }
 
 // One runtime's reloads, with Alex online.
@@ -609,6 +911,13 @@ fn live(dir: String, fixtures: String, runtime: str) {
     var rig = server(home.copy(), runtime)
     let alex = rig.join("Alex")
     _ = tally(mut rig, alex, "v1 1 from - migrated 0 ticks 0")
+    assert(answer(mut rig, "keeper-prefix").contains("prefix: !"))
+    assert(answer(mut rig, "keeper-rank").contains("rank set"))
+    assert(answer(mut rig, "keeper-afk").contains("afk set"))
+    assert(answer(mut rig, "keeper-prefix").contains("prefix: [AFK] [Rank] !"))
+    assert(answer(mut rig, "keeper-unafk").contains("afk cleared"))
+    assert(answer(mut rig, "keeper-prefix").contains("prefix: [Rank] !"))
+    _ = answer(mut rig, "keeper-afk")
     let first = claim(rig)
     hears(rig, true, false)
     runs_method(mut rig, "v1")
@@ -618,6 +927,7 @@ fn live(dir: String, fixtures: String, runtime: str) {
     // session, command, claim, events and method, and the write never happens.
     put(join(stages.copy(), "broken"), plugins.copy(), runtime, mut moved)
     not_reloaded(reload(mut rig, "calcite plugin reload keeper"), Problem.OnLoad(-7))
+    assert(answer(mut rig, "keeper-prefix").contains("prefix: [AFK] [Rank] !"))
     _ = tally(mut rig, alex, "v1 2 from - migrated 0 ticks 0")
     assert(claim(rig) == first, "the failed load moved the claim")
     hears(rig, true, false)
@@ -644,12 +954,39 @@ fn live(dir: String, fixtures: String, runtime: str) {
     // 1.0.0, the zombie's AI is the new version's, and the server stops building the event only
     // the old version heard and calls the new one's handler of the event it adds.
     put(join(stages.copy(), "v2"), plugins.copy(), runtime, mut moved)
+    var resume = if let driver = mut rig.server.driver.value {
+        driver.host.pause_io_worker_for_test()
+    } else { panic("no plugin driver") }
+    let (_, queued) = rpc_says(mut rig, "v1", params: "[true]")
+    assert(queued == #"{"jsonrpc":"2.0","id":1,"result":true}"#, "old write wasn't queued: {queued}")
     let before = rig.server.driver.value!.host.rows()[0].total().calls
     reloaded(reload(mut rig, "calcite plugin reload all"), "1.0.0", "2.0.0", runtime)
+    assert(answer(mut rig, "keeper-prefix").contains("prefix: [Rank] !"))
     assert(not rig.clients[alex].closed and "{rig.server.driver.value!.host.plugins[0].manifest.version}" == "2.0.0")
     // The new version's row goes on from the old one's, its `on_reload` a call of its own.
     let rows = rig.server.driver.value!.host.rows()
     assert(rows[0].total().calls > before and rows[0].handlers[SLOT_RELOAD].calls == 1, "the reload's row: {rows[0].total().calls} calls after {before}, {rows[0].handlers[SLOT_RELOAD].calls} reloads")
+    resume.send(true)
+    let callback_wait = unsafe { Instant.now() }
+    loop {
+        var kept_callback = false
+        if let driver = mut rig.server.driver.value {
+            for notice in driver.host.take_notices() {
+                if let Notice.Log(id, _, line) = notice {
+                    if id != ID { continue }
+                    assert(line != "obsolete write callback", "the old write called back")
+                    if line == "kept write callback" { kept_callback = true }
+                }
+            }
+        }
+        if kept_callback { break }
+        assert(unsafe { Instant.now() }.secs_since(callback_wait) < 60.0, "the new write never called back")
+        rig.tick()
+        rig.wait_step()
+    }
+    assert(read(join(files.copy(), "kept.txt"))! == [1u8], "the new version's write didn't land")
+    assert(not exists(join(files.copy(), "obsolete.txt")), "the old version's write landed")
+    println("ok canceled old write and callback {runtime}")
     hears(rig, false, true)
     rig.tick()
     let ticked = tally(mut rig, alex, "v2 5 from 1.0.0 migrated 1 ticks ")
@@ -727,6 +1064,8 @@ fn live(dir: String, fixtures: String, runtime: str) {
 
     // Mia's greeting faults, and the one fault allowed unloads the plugin: Ben's join then goes
     // to no plugin at all.
+    assert(answer(mut rig, "keeper-afk").contains("afk set"))
+    assert(answer(mut rig, "keeper-prefix").contains("prefix: [AFK] [Rank] !"))
     let mia = greets(mut rig, "Mia")
     assert(mia == [String("v2 lets Mia in"), String("fault keeper")], "Mia: {mia}")
     assert(not rig.server.driver.value!.host.plugins[0].enabled, "the fault left keeper enabled")
@@ -734,6 +1073,7 @@ fn live(dir: String, fixtures: String, runtime: str) {
     assert(not rig.server.driver.value!.host.listens(EVENT_PLAYER_LOGIN), "the fault left keeper hearing logins")
     let ben = greets(mut rig, "Ben")
     assert(ben.is_empty(), "after the unload: {ben}")
+    assert(rig.server.plugin_rank("Alex") == none, "unloaded plugin left a prefix")
     let (listed, _) = rpc_says(mut rig, "v2")
     assert(listed.is_empty(), "after the unload: {listed}")
     method_gone(mut rig, "v2")
@@ -1156,6 +1496,7 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_RELOAD_DIR") {
         let fixtures = join(dir.copy(), "fixtures")
+        loose_reload(dir.copy(), fixtures.copy())
         for runtime in RUNTIMES {
             if is_dir(join(fixtures.copy(), String(runtime))) {
                 live(dir.copy(), fixtures.copy(), runtime)

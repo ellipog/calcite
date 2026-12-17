@@ -1,0 +1,54 @@
+module test.support.store_deploy_fixture
+
+import std.env.{args}
+import std.fs.{write}
+import std.http
+import std.http.server.{Response, Server}
+import std.zip.{Writer}
+import test.support.directory_web.{unix_now}
+import test.support.fake_github.{FakeGitHub, tag_push}
+
+fn bundle(file: String, version: String) {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), "id = 'store-smoke'\nname = 'Store Smoke'\nversion = '{version}'\napi_version = '1.0'\nmc_version = '26.4'\nprotocol = [778]\n\n[directory]\nsummary = 'Private deployment smoke fixture'\ncategory = 'utility'\n\n[[directory.compatibility]]\nmc_version = '26.4'\nprotocol = 778\ncalcite_version = '0.1.0'\nplayers = 'no_client_install'\n".to_bytes())
+    zip.add(String("plugin.wasm"), [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8].to_list())
+    write(file.copy(), zip.finish())!
+}
+
+fn provider(port: u16) {
+    let gh = FakeGitHub.start("store-smoke")
+    var listener = Server.listen(port)!
+    listener.log = false
+    println("Fake OAuth and OIDC ready on loopback:{port}")
+    loop {
+        let req = listener.next(100) else continue
+        if req.method == "GET" and req.path == "/test/token" {
+            let workflow = String("ellipog/calcite/.github/workflows/publish-plugin.yml@refs/tags/v1")
+            let claims = tag_push(unix_now(), "plugins.calcite.test", "store-deploy-smoke", workflow, "0123456789abcdef0123456789abcdef01234567")
+            listener.respond(req, Response.text(gh.mint(claims)))
+            continue
+        }
+        let suffix = if req.query.is_empty() { req.path.copy() } else { "{req.path}?{req.query}" }
+        var headers: List<http.Header> = []
+        for h in req.headers {
+            let name = h.name.to_lower_root()
+            if name != "host" and name != "content-length" and name != "connection" { headers.push(h.copy()) }
+        }
+        var pending = http.request(req.method.copy(), "{gh.base()}{suffix}", headers, req.body.copy(), 5000, 1048576, http.Version.Http1, 0)
+        let resp = match pending.wait() {
+            ok(answer) => Response { status: u16.wrap(answer.status), body: answer.body.copy(), headers: answer.headers.copy() },
+            err(_) => Response.error(502),
+        }
+        listener.respond(req, resp)
+    }
+}
+
+pub fn main() {
+    let argv = args()
+    assert(argv.len() >= 2)
+    match argv[0] {
+        "bundle" => bundle(argv[1].copy(), argv[2].copy()),
+        "provider" => provider(u16.parse(argv[1].copy()) ?? panic("expected a port")),
+        _ => panic("expected bundle or provider"),
+    }
+}

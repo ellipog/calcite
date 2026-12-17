@@ -5,6 +5,7 @@
 /// - `entity_probe`: the entity thread, asked whether it's written what it was handed, has the
 ///   instance flush it first and answers whether that worked.
 /// - `chunk_probe`: the same of the chunk thread.
+/// - `anvil_sync`: an ordinary chunk flush does not sync open Anvil files; an explicit sync does.
 /// - `cut_server`: a server whose Overworld's stores are the instance's saves everything after a
 ///   block's placed, till its journal lets go of that chunk, and is cut off by the process ending
 ///   there; recovery through the store finds the chunk as it was last handed to save. With every
@@ -17,23 +18,24 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{Ask, open_io_state, step_io}
-import server.entity_io.{EntityJobs}
+import server.entity_io.{EntityDone, EntityJobs}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.status.{ServerStatus}
 import std.env.{variable}
-import std.fs.{append_text, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, write}
+import std.fs.{append_text, is_file, make_dir_all, read, read_text, remove_file, rename, write}
 import std.net.{Event, Net}
 import std.path
 import std.process.{Command, current_exe, exit}
+import test.support.crash_child.{crash_output, with_crash_dir}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression, External, Stored, unpack}
 import storage.regions.{encode_tag}
 import storage.rescue.{JournalSetup, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_through, spatial_key}
-import storage.store.{DimensionStores, InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import test.support.hostile.{Rig, answer, load_vanilla_data}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
@@ -76,6 +78,7 @@ struct Kept {
     log: String
     buffers: bool
     fails: bool
+    fails_write: bool = false
     held: Map<String, List<u8>?>
 }
 
@@ -122,6 +125,10 @@ impl StorageInstance for Kept {
         var out = List<String?>()
         for (pos, nbt) in records {
             self.note("save {kind.folder()} {pos.x},{pos.z}")
+            if self.fails_write {
+                out.push(some(String("the provider refused the write")))
+                continue
+            }
             put(file_in(self.given.copy(), kind, pos), nbt.copy())
             let file = file_in(self.dir.copy(), kind, pos)
             if self.buffers {
@@ -276,6 +283,34 @@ fn entity_probe(dir: String) {
     }
 }
 
+fn entity_close(dir: String) {
+    for fails in [false, true] {
+        let case = "{dir}/entity-close-{fails}"
+        make_dir_all(case.copy())!
+        let net = Net.new()!
+        var owners = StoreOwners.new()
+        var instance = kept(case.copy(), false, false)
+        instance.fails_write = fails
+        var stores = owners.open_instance(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, instance)!
+        let store = stores.take(RecordKind.Entities) else panic("cal_1877: no entity store")
+        check(stores.drain_rest().is_empty(), String("the other kinds drain"))
+        var jobs = EntityJobs.entities_with_store(store, Compression.Deflate, net.waker()!, false)
+        jobs.write_at(origin(), some(entities_tag(origin(), "a")), 10)
+        jobs.close()
+        var events = List<Event>()
+        var flushed: bool? = none
+        for _ in 0..500 {
+            for done in jobs.take_done() {
+                if let EntityDone.Closed(_, clean) = done { flushed = some(clean) }
+            }
+            if flushed != none { break }
+            net.poll(20, mut events)
+        }
+        check(flushed == some(not fails), "entity close, write fails={fails}: flushed {flushed}")
+        check(calls_in(case.copy()).contains(String("save entities 0,0")), String("entity close never attempted the write"))
+    }
+}
+
 // The calls in `calls` show `save` and then a flush of the one record it held.
 fn saved_then_flushed(calls: List<String>, save: str) -> bool {
     var saved_at = calls.len()
@@ -335,6 +370,42 @@ fn chunk_probe(dir: String) {
     }
 }
 
+fn anvil_sync(dir: String) {
+    let folder = "{dir}/anvil-sync"
+    var synced = Receiver<i64>()
+    var store = RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Chunk, folder.copy(), false)
+    store.watch_anvil_syncs(synced.sender())
+    let net = Net.new()!
+    let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, net.waker()!)
+    var io = state
+    var inbox = asks
+    var to = to_asks
+    for x in [0, 32] {
+        let at: List<i32> = [x, 0]
+        let chunk = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Status", Tag.Str(String("minecraft:full")))])
+        to.send(Ask.Write(ChunkPos { x: x, z: 0 }, encode_tag(chunk, Compression.Deflate)))
+    }
+
+    var flushed = Receiver<bool>()
+    to.send(Ask.Flush(flushed.sender()))
+    while step_io(mut io, mut inbox, false) {}
+    check(flushed.next() == some(true), "Anvil flush did not succeed")
+    check(is_file("{folder}/r.0.0.mca") and is_file("{folder}/r.1.0.mca"), "Anvil flush did not write both regions")
+    check(synced.next() == none, "ordinary Anvil flush synced a region")
+
+    var forced = Receiver<bool>()
+    to.send(Ask.Sync(forced.sender()))
+    while step_io(mut io, mut inbox, false) {}
+    check(forced.next() == some(true), "explicit Anvil sync did not succeed")
+    let first = synced.next()
+    let second = synced.next()
+    check(first != none and second != none and first != second and synced.next() == none, "explicit Anvil sync did not sync both open regions exactly once")
+
+    to.send(Ask.Close)
+    while step_io(mut io, mut inbox, false) {}
+    _ = (work, saves, done, gen)
+}
+
 // The newest record of `key` the journal in `rescue` holds, if any.
 pub fn journal_record(rescue: String, key: String) -> List<u8>? {
     var newest: List<u8>? = none
@@ -378,6 +449,20 @@ fn saves_settled(rig: mut Rig) {
         rig.wait_step()
         waits += 1
     }
+    check(rig.server.saves_away() == 0, "the saver didn't settle: {rig.server.saves_away()} saves still away")
+}
+
+fn answered_save(rig: mut Rig, after: u64?) -> u64 {
+    for _ in 0..200 {
+        if let (at, left) = rig.server.journal_probes_left() {
+            if left == 0 and (after == none or at > (after ?? 0)) {
+                return at
+            }
+        }
+        rig.tick()
+        saves_settled(mut rig)
+    }
+    panic("the full save's probes didn't answer after {after}")
 }
 
 // The server of `cut_server`, in the child: started on the instance, a block placed with the
@@ -389,6 +474,21 @@ fn serve_child(case: String, fails: bool) {
     var rig = started
     let rescue = "{case}/rescue"
     let key = spatial_key(String(REGION), origin())
+    if fails {
+        let before = calls_in(case.copy()).len()
+        rig.server.save_everything()
+        let failed_save = answered_save(mut rig, none)
+        let calls = calls_in(case.copy())
+        var flushed = false
+        for call in calls[before..] {
+            if call.starts_with("flush ") { flushed = true }
+        }
+        check(flushed, "the failing store wasn't asked to flush: {calls}")
+        rig.server.save_everything()
+        check(rig.server.journal_probes_left() == none, "the next full save didn't consume the failed probes at {failed_save}")
+        _ = answered_save(mut rig, some(failed_save))
+        check(journal_holds(rescue.copy(), key.copy()), "the later full save released the failed save's chunk")
+    }
     var let_go = false
     for _ in 0..5 {
         rig.console(String("save-all"))
@@ -496,7 +596,7 @@ fn cut_server(dir: String) {
         let tag = if fails { "every flush failing" } else { "a healthy instance" }
         let case = "{dir}/server-{if fails { "failing" } else { "healthy" }}"
         make_dir_all(case.copy())!
-        let out = Command.new(current_exe()).arg("cal_1877").env("CAL_1877_CHILD", "serve").env("CAL_1877_CASE", case.copy()).env("CAL_1877_FAILS", if fails { String("1") } else { String("0") }).output()!
+        let out = crash_output(Command.new(current_exe()).arg("cal_1877").env("CAL_1877_CHILD", "serve").env("CAL_1877_CASE", case.copy()).env("CAL_1877_FAILS", if fails { String("1") } else { String("0") }), case.copy())
         check(out.status.code == some(i32(KILLED)), "{tag}: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
         // The chunk as it was last handed to save, which a flush made durable; or, every flush
         // having failed, as the journal kept it, stored as a region file stores it, which
@@ -523,10 +623,12 @@ pub fn main() {
         serve_child(case, variable("CAL_1877_FAILS") == some(String("1")))
         return
     }
-    let dir = temp_dir()!
-    entity_probe(dir.copy())
-    chunk_probe(dir.copy())
-    cut_server(dir.copy())
-    remove_dir_all(dir)!
+    with_crash_dir(|dir| {
+        entity_probe(dir.copy())
+        entity_close(dir.copy())
+        chunk_probe(dir.copy())
+        anvil_sync(dir.copy())
+        cut_server(dir.copy())
+    })
     println("ok")
 }

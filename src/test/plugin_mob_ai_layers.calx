@@ -19,7 +19,7 @@ import server.link.{Link}
 import server.network.{Network}
 import std.bytes.{put_u32_le}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -404,6 +404,39 @@ fn tagged(server: Network, tag: str) -> i32 {
     panic("no entity tagged {tag}")
 }
 
+fn sting_target(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-sting"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, join(plugins, "sting"), String("sting"), 5000, 1, false, false)
+    refused(host.take_notices(), "sting")
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "difficulty normal", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 { rig.tick() }
+    _ = rig.join(String("Fighter"))
+    rig.console(String("gamemode spectator Fighter"))
+    rig.console(String(#"summon pig 2.5 -60 2.5 {UUID:[I;1,2,3,4],NoAI:1b,Health:1.0f,Tags:["pig"]}"#))
+    rig.console(String(#"summon bee 3.0 -60 2.5 {anger_end_time:1000000L,angry_at:[I;1,2,3,4],Tags:["bee"]}"#))
+    let pig = tagged(rig.server, "pig")
+    let bee = tagged(rig.server, "bee")
+    var killed = false
+    for _ in 0..100 {
+        rig.tick()
+        let (_, health, _, _) = rig.server.living_turn(0, pig) else panic("the pig vanished before its sting damage could be checked")
+        if health <= 0.0f32 {
+            killed = true
+            assert(rig.server.mob_target(0, bee) == none, "the bee retargeted the pig it just stung to death")
+            break
+        }
+    }
+    assert(killed, "the wrapped bee never stung the pig to death")
+    if let d = mut rig.server.driver.value { assert(faults(d.host.take_notices()).is_empty(), "sting fixture faulted") }
+    stopped(mut rig)
+}
+
 // A target a wrap gave stays once its plugin is disabled, and its mob's goals go on with it and
 // let it go as vanilla's do, which hold no target they didn't take up (CAL-2147). `quit` orders
 // its zombie to target a pig with no AI 4 blocks off until the zombie glows, when its calls fail
@@ -535,7 +568,8 @@ fn capped_replay(dir: String, plugins: String) {
         var back = mob_host(dir.copy(), join(plugins.copy(), "capped"), "capped-{tick_ms}", tick_ms, 1000, false, false)
         refused(back.take_notices(), "capped")
         back.use_set_clock()
-        assert(back.replay_clocks(clocks.copy()) and back.replay_routes(routes.copy()), "the tapes don't read")
+        back.replay_clocks(clocks.copy())
+        assert(back.replay_routes(routes.copy()), "the route tape doesn't read")
         let again = zombie_layers(back)
         back.new_tick()
         let replayed = sense_down(mut back, again, 2)
@@ -544,6 +578,55 @@ fn capped_replay(dir: String, plugins: String) {
         assert(back.clocks_unmatched() == (0u64, 0usize) and back.routes_unmatched() == (0u64, 0usize), "replayed at {tick_ms} ms a tick: {back.clocks_unmatched()} {back.routes_unmatched()}")
         back.shutdown()
     }
+}
+
+fn wasm_capped_replay(dir: String, plugins: String) {
+    let folder = join(plugins, "capped-wasm")
+    if not is_dir(folder.copy()) {
+        println("no Wasmtime layer fixture, skipped the caller-capped replay")
+        return
+    }
+    var live = mob_host(dir.copy(), folder.copy(), "wasm-cap-record", 1000, 1000, false, false, wasm: true)
+    refused(live.take_notices(), "wasm-cap-record")
+    let layers = zombie_layers(live)
+    assert(layers.len() == 3 and live.plugins[layers[1].slot].runtime == "wasm", "expected three layers with a Wasmtime wrap in the middle")
+    live.bindings.stall_ns = 500000000
+    live.record_routes()
+    live.record_clocks()
+    live.new_tick()
+    let out = sense_down(mut live, layers, 2)
+    let notices = live.take_notices()
+    let before = logs_of(notices, "nexts")
+    assert(out.fault == none and out.code() == 0 and faults(notices).is_empty(), "the caller cap faulted: {said(notices)}")
+    assert(before == ["before stall"] and host_calls(live, "core") == 1, "the recording reached the nested handoff: {said(notices)}")
+    let routes = live.take_routes()
+    let clocks = live.take_clocks()
+    live.shutdown()
+
+    var control = mob_host(dir.copy(), folder.copy(), "wasm-cap-control", 1000, 1000, false, false, wasm: true)
+    refused(control.take_notices(), "wasm-cap-control")
+    control.use_set_clock()
+    control.new_tick()
+    let control_layers = zombie_layers(control)
+    let ran = sense_down(mut control, control_layers, 2)
+    let complete = control.take_notices()
+    assert(ran.fault == none and ran.code() == 0 and faults(complete).is_empty() and logs_of(complete, "nexts") == ["before stall", "before next"] and host_calls(control, "core") == 2,
+        "without the stop the wrap did not reach the nested handoff: {said(complete)}")
+    control.shutdown()
+
+    var back = mob_host(dir, folder, "wasm-cap-replay", 1000, 1000, false, false, wasm: true)
+    refused(back.take_notices(), "wasm-cap-replay")
+    back.use_set_clock()
+    assert(back.replay_routes(routes), "the Wasmtime layer's route tape didn't read")
+    back.replay_clocks(clocks)
+    back.new_tick()
+    let again = zombie_layers(back)
+    let replayed = sense_down(mut back, again, 2)
+    let replay_notices = back.take_notices()
+    assert(replayed.fault == none and replayed.code() == out.code() and faults(replay_notices).is_empty() and logs_of(replay_notices, "nexts") == before and host_calls(back, "core") == 1,
+        "the replay did not stop before the nested handoff: {said(replay_notices)}")
+    assert(back.routes_unmatched() == (0, 0) and back.clocks_unmatched() == (0, 0), "the layer replay left unmatched verdicts")
+    back.shutdown()
 }
 
 // A layer whose cap is its own budget, its caller having more left, is held to it to the
@@ -684,9 +767,11 @@ fn exercise(root: String) {
     deep(v, dir.copy(), plugins.copy(), plain)
     orders(v, dir.copy(), plugins.copy())
     kept_target(v, dir.copy(), plugins.copy())
+    sting_target(v, dir.copy(), plugins.copy())
     slow(v, dir.copy(), plugins.copy())
     held_layers(dir.copy(), plugins.copy())
     capped_replay(dir.copy(), plugins.copy())
+    wasm_capped_replay(dir.copy(), plugins.copy())
     own_cap(dir.copy(), plugins.copy())
     permissions(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so

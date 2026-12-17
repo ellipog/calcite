@@ -51,7 +51,18 @@ export interface Image {
 	alt: string;
 	width: number;
 	height: number;
+	/** Where a gallery image is cropped as the banner, from 0 at its left or top edge to FOCUS_MAX. */
+	focus?: number;
 }
+
+/** The furthest a banner's crop goes, as the directory's FOCUS_MAX. */
+export const FOCUS_MAX = 100;
+
+/** Whether `v` is a banner crop the directory takes: a whole number from 0 to FOCUS_MAX. */
+export const isFocus = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= FOCUS_MAX;
+
+/** The object-position that crops a banner at `focus`, the middle when it has none. */
+export const objectPosition = (focus = FOCUS_MAX / 2) => `${focus}% ${focus}%`;
 
 /** One release as /api/v1/listings and /api/v1/listings/<id> send it (LISTING). */
 export interface ApiListing {
@@ -63,6 +74,8 @@ export interface ApiListing {
 	published: Record<string, number>;
 	icon: Image | null;
 	gallery: Image[];
+	/** The approved trailer, a WebM file on the media host. */
+	video: Image | null;
 	/** The release's Markdown description: only /api/v1/listings/<id> sends it. */
 	description: string | null;
 	/** How its commands are used, each starting with `/`. */
@@ -80,6 +93,7 @@ export interface Listing {
 	publisher: Account;
 	icon?: Image;
 	gallery: Image[];
+	video?: Image;
 	banner: BannerArt;
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
@@ -145,7 +159,7 @@ const isCommand = (c: unknown): c is string => typeof c === 'string' && c.starts
 export function imageOf(v: unknown): Image | null {
 	if (!isObject(v) || !count(v.width) || !count(v.height)) return null;
 	const url = imageSrc(text(v.url) ?? null);
-	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height } : null;
+	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}) } : null;
 }
 
 /** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;
@@ -170,6 +184,7 @@ export function apiListingOf(v: unknown): ApiListing | null {
 		published,
 		icon: imageOf(v.icon),
 		gallery: Array.isArray(v.gallery) ? v.gallery.map(imageOf).filter((g): g is Image => g !== null) : [],
+		video: imageOf(v.video),
 		description: text(v.description) ?? null,
 		commands: Array.isArray(v.commands) ? [...new Set(v.commands.filter(isCommand))].slice(0, COMMANDS_MAX) : [],
 		trailer: httpsUrl(text(v.trailer)),
@@ -237,6 +252,7 @@ export function listingOf(l: ApiListing): Listing {
 		publisher: l.publisher,
 		...(l.icon ? { icon: l.icon } : {}),
 		gallery: l.gallery,
+		...(l.video ? { video: l.video } : {}),
 		banner: bannerOf(l.id),
 		...(e.license ? { license: e.license } : {}),
 		...(l.description ? { description: l.description } : {}),

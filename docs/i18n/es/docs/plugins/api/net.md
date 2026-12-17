@@ -229,11 +229,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## auth_complete
 
-Decide un inicio de sesión como proveedor de autenticación asignado.
+Decide un inicio de sesión sin conexión. En la llamada al proveedor, usa el identificador de conexión. En un callback global posterior, usa el token de inicio de sesión de la llamada al proveedor. La decisión solo se aplica si el callback tiene éxito.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net | `auth` | `providers` | independiente de la versión del protocolo |
+| 134 | 1.0 | net, global | `auth` | `providers` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -241,9 +241,9 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | La conexión que inicia sesión. |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual en el ámbito net o el token de inicio de sesión diferido en el ámbito global. |
 | `accept` | `bool` | Si se permite entrar. |
-| `profile` | `bytes` | Un compuesto NBT con `uuid`, `name` y `properties`, o con el componente de texto del rechazo en `reason`. |
+| `profile` | `bytes` | Compuesto NBT sin nombre: `uuid` (cuatro enteros), `name` (cadena) y `properties` (lista de compuestos con las cadenas `name`, `value` y `signature` opcional), o el componente de texto del rechazo en `reason`. |
 
 Devuelve 0 si la operación se completa correctamente.
 

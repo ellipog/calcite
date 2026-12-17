@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-处理函数在触发者的作用域中运行，并且只运行上下文与之相符的：`RegionCtx` 在区域中，`GlobalCtx` 在全局阶段，`u64` 两者皆可。每个处理函数都像服务调用一样运行，使用触发者的调用剩下的时间，连同它们调用的服务在内，最多嵌套 4 层调用。失败的处理函数不会改变任何东西，下一个处理函数照常运行。因时间用尽而停止的处理函数同样不会改变任何东西，并且与服务调用返回 `budget_exceeded` 之后一样，这次触发中不会再运行后面的处理函数；它的下一次调用照常运行。插件不会收到自己的事件。主机只检查触发时字段的名称，不检查类型，所以把字段当作另一种类型读取的处理函数会从 `e.get` 得到 none。没有处理函数设置字段时，触发者拿回的就是它发出的字节。
+处理函数在触发者的作用域中运行，并且只运行上下文与之相符的：`RegionCtx` 在区域中，`GlobalCtx` 在全局阶段，`u64` 两者皆可。每个处理函数都像服务调用一样运行，使用触发者的调用剩下的时间，连同它们调用的服务在内，最多嵌套 4 层调用。失败的处理函数不会改变任何东西，下一个处理函数照常运行。因时间用尽而停止的处理函数同样不会改变任何东西，并且与服务调用耗尽路由预算时一样，这次触发中不会再运行后面的处理函数；它的下一次调用照常运行。插件不会收到自己的事件。触发事件时，无论是否有订阅者，主机都会检查字段名称和已知的 NBT 类型；修改字段时也会检查已知类型。类型不匹配（包括列表元素）时返回 `bad_argument`。自定义类型的名称不描述其 NBT 结构。没有处理函数设置字段时，触发者拿回的就是它发出的字节。
 
 热重载会保留事件的 ID 和订阅者。新版本可以添加字段，但删除字段、改变字段类型或改变其是否可变的新版本不会被重载。
 
@@ -192,7 +192,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
 | `"tab_complete"` | 否 | `player`、`command`、`suggestions`* |
-| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`* |
+| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause` |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`* |
@@ -277,6 +277,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。其 `inventory` 是只在当前处理函数中有效的只读快照，可用 `inventory_size` 和 `inventory_get` 读取。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。

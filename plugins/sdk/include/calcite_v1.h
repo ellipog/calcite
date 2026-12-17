@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 176u
+#define CALCITE_V1_FN_COUNT 179u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -298,6 +298,11 @@ extern "C" {
 #define CALCITE_V1_MOVE_CAUSE_TELEPORT 1u
 #define CALCITE_V1_MOVE_CAUSE_VEHICLE 2u
 #define CALCITE_V1_MOVE_CAUSE_PUSHED 3u
+#define CALCITE_V1_TELEPORT_CAUSE_COMMAND 0u
+#define CALCITE_V1_TELEPORT_CAUSE_PLUGIN 1u
+#define CALCITE_V1_TELEPORT_CAUSE_PORTAL 2u
+#define CALCITE_V1_TELEPORT_CAUSE_ENDER_PEARL 3u
+#define CALCITE_V1_TELEPORT_CAUSE_CHORUS_FRUIT 4u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -470,6 +475,9 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_VIEW 13u
 #define CALCITE_V1_PROVIDER_VIEW_OP_CHUNK 0u
 #define CALCITE_V1_PROVIDER_VIEW_OP_ENTITY 1u
+#define CALCITE_V1_PROVIDER_FLUID_RULES 14u
+#define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK 0u
+#define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SPREAD 1u
 
 /* A UUID as its two halves, as Java's `UUID` holds it. */
 typedef struct CalciteV1Uuid {
@@ -647,7 +655,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, flags) == 0, "CalciteV1Abi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, fly_speed) == 4, "CalciteV1Abilities.fly_speed is at 4");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, walk_speed) == 8, "CalciteV1Abilities.walk_speed is at 8");
 
-/* A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. */
+/* A custom block's `tick` or `random_tick` callback payload after the 4-byte callback bit, or the
+ * provider's `random_tick` input after the op ID.
+ */
 typedef struct CalciteV1BlockTickCall {
     uint64_t world;
     int32_t x;
@@ -928,7 +938,26 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1Knoc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
 
-/* What `block_rules`' `neighbor_changed` op answers. */
+/* A block's `redstone_power` input, after the 4-byte op ID. */
+typedef struct CalciteV1BlockPowerCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t face;
+    uint32_t direct;
+} CalciteV1BlockPowerCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockPowerCall) == 32, "CalciteV1BlockPowerCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, world) == 0, "CalciteV1BlockPowerCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, x) == 8, "CalciteV1BlockPowerCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, y) == 12, "CalciteV1BlockPowerCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, z) == 16, "CalciteV1BlockPowerCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, state) == 20, "CalciteV1BlockPowerCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, face) == 24, "CalciteV1BlockPowerCall.face is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPowerCall, direct) == 28, "CalciteV1BlockPowerCall.direct is at 28");
+
+/* What the `block_rules` ops `neighbor_changed` and `random_tick` answer. */
 typedef struct CalciteV1BlockRuleAnswer {
     uint32_t action;
     uint32_t state;
@@ -936,6 +965,75 @@ typedef struct CalciteV1BlockRuleAnswer {
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockRuleAnswer) == 8, "CalciteV1BlockRuleAnswer is 8 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, action) == 0, "CalciteV1BlockRuleAnswer.action is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, state) == 4, "CalciteV1BlockRuleAnswer.state is at 4");
+
+/* A live, matching scheduled fluid tick. */
+typedef struct CalciteV1FluidTickCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t fluid;
+    int32_t amount;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1FluidTickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FluidTickCall) == 40, "CalciteV1FluidTickCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, world) == 0, "CalciteV1FluidTickCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, x) == 8, "CalciteV1FluidTickCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, y) == 12, "CalciteV1FluidTickCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, z) == 16, "CalciteV1FluidTickCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, state) == 20, "CalciteV1FluidTickCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, fluid) == 24, "CalciteV1FluidTickCall.fluid is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, amount) == 28, "CalciteV1FluidTickCall.amount is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, flags) == 32, "CalciteV1FluidTickCall.flags is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickCall, reserved) == 36, "CalciteV1FluidTickCall.reserved is at 36");
+
+/* A destination selected for spread during a scheduled fluid tick. */
+typedef struct CalciteV1FluidSpreadCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    int32_t to_x;
+    int32_t to_y;
+    int32_t to_z;
+    uint32_t state;
+    uint32_t to_state;
+    uint32_t fluid;
+    int32_t amount;
+    uint32_t flags;
+    uint32_t direction;
+} CalciteV1FluidSpreadCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FluidSpreadCall) == 56, "CalciteV1FluidSpreadCall is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, world) == 0, "CalciteV1FluidSpreadCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, x) == 8, "CalciteV1FluidSpreadCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, y) == 12, "CalciteV1FluidSpreadCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, z) == 16, "CalciteV1FluidSpreadCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_x) == 20, "CalciteV1FluidSpreadCall.to_x is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_y) == 24, "CalciteV1FluidSpreadCall.to_y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_z) == 28, "CalciteV1FluidSpreadCall.to_z is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, state) == 32, "CalciteV1FluidSpreadCall.state is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, to_state) == 36, "CalciteV1FluidSpreadCall.to_state is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, fluid) == 40, "CalciteV1FluidSpreadCall.fluid is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, amount) == 44, "CalciteV1FluidSpreadCall.amount is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, flags) == 48, "CalciteV1FluidSpreadCall.flags is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidSpreadCall, direction) == 52, "CalciteV1FluidSpreadCall.direction is at 52");
+
+/* The decision for a scheduled fluid tick. */
+typedef struct CalciteV1FluidTickAnswer {
+    uint32_t action;
+    int32_t drop_off;
+    int32_t slope;
+    int32_t delay;
+    uint32_t converts;
+} CalciteV1FluidTickAnswer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FluidTickAnswer) == 20, "CalciteV1FluidTickAnswer is 20 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, action) == 0, "CalciteV1FluidTickAnswer.action is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, drop_off) == 4, "CalciteV1FluidTickAnswer.drop_off is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, slope) == 8, "CalciteV1FluidTickAnswer.slope is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, delay) == 12, "CalciteV1FluidTickAnswer.delay is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FluidTickAnswer, converts) == 16, "CalciteV1FluidTickAnswer.converts is at 16");
 
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
@@ -1119,6 +1217,9 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
     int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
     int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
+    int32_t (*permission_register_namespace)(void* host, uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+    int32_t (*player_prefix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_prefix_layer)(void* host, uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
     int32_t (*storage_file_read)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*storage_file_replace)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
     int32_t (*storage_file_rename)(void* host, uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -1509,11 +1610,15 @@ CALCITE_V1_IMPORT("virtual_show") int32_t calcite_v1_virtual_show(uint64_t ctx, 
 CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 /* Destroys a packet-only object, removing it from every player who sees it. (ID 114) */
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
-/* Starts an HTTP or HTTPS request off the tick. (ID 115) */
+/* Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
+ * login callback may start one. (ID 115)
+ */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
-/* Runs a statement on the plugin's own SQLite database, off the tick. (ID 117) */
+/* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
+ * offline auth provider's login callback may start one. (ID 117)
+ */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
 /* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
 CALCITE_V1_IMPORT("async_socket") int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -1570,7 +1675,10 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
  * differently. (ID 133)
  */
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
-/* Decides a login as the claimed authentication provider. (ID 134) */
+/* Decides an offline login. In the provider call, use the connection handle. In a later global
+ * callback, use the login token from the provider call. A decision only applies if the callback
+ * succeeds. (ID 134)
+ */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
 /* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer
  * than its buffer, which the host kept, so the caller reads it without running the call again.
@@ -1745,10 +1853,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
-/* Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its
- * plugin isn't called for the others, which run the rest of the chain as if it weren't there.
- * Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that
- * isn't this plugin's returns `stale_handle`. (ID 161)
+/* Limits one of this plugin's `combat`, `block_rules` or `fluid_rules` claims to some of the
+ * provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it
+ * weren't there. Without it a claim covers every op. Another provider's claim returns
+ * `unsupported`, and one that isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 /* Reads every section of the chunk stage in one call, including the stage's pending writes. (ID
@@ -1792,15 +1900,30 @@ CALCITE_V1_IMPORT("storage_claim") int32_t calcite_v1_storage_claim(uint64_t ctx
  * cannot be looked up by name. (ID 170)
  */
 CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
-/* Reads a regular file in the current store. A missing file returns not_found. (ID 171) */
+/* Sets a default for valid descendant permission nodes, including ones first used after load.
+ * Explicit nodes take precedence, then the most specific registered namespace. A permission
+ * provider's grant or denial still wins. The namespace is removed when the plugin unloads. (ID
+ * 171)
+ */
+CALCITE_V1_IMPORT("permission_register_namespace") int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+/* Reads the effective plugin prefix from the player snapshot, with temporary layers before the
+ * base prefix. Does not include any scoreboard team formatting or look at queued writes. (ID 172)
+ */
+CALCITE_V1_IMPORT("player_prefix") int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queues a temporary layer for the calling plugin. The most recently added layer is first;
+ * updating a layer keeps its position. Layers precede the base prefix and are removed on
+ * disconnect, plugin unload or successful plugin reload. (ID 173)
+ */
+CALCITE_V1_IMPORT("player_set_prefix_layer") int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+/* Reads a regular file in the current store. A missing file returns not_found. (ID 174) */
 CALCITE_V1_IMPORT("storage_file_read") int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
-/* Atomically replaces a regular file in the current store. (ID 172) */
+/* Atomically replaces a regular file in the current store. (ID 175) */
 CALCITE_V1_IMPORT("storage_file_replace") int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
-/* Atomically moves a regular file within the current store. (ID 173) */
+/* Atomically moves a regular file within the current store. (ID 176) */
 CALCITE_V1_IMPORT("storage_file_rename") int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
-/* Removes a regular file in the current store. (ID 174) */
+/* Removes a regular file in the current store. (ID 177) */
 CALCITE_V1_IMPORT("storage_file_remove") int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
-/* Makes a store file or directory durable. (ID 175) */
+/* Makes a store file or directory durable. (ID 178) */
 CALCITE_V1_IMPORT("storage_file_sync") int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with

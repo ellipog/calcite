@@ -29,13 +29,13 @@ import plugin.abi_v1.{
     FN_SERVICE_CALL, HostV1, Memory, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
-import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock}
+import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock, stalled_clock}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
     Wasmtime, null, words,
 }
-import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate}
+import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate, startup_library}
 import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
 import server.i18n.{
     Locale, wasm_export_missing, wasm_export_shape, wasm_import_foreign, wasm_import_shape, wasm_plugin_abi,
@@ -145,6 +145,26 @@ pub struct WasmConfig {
     pub cache: String = "cache"
     /// The default limits.
     pub limits: WasmLimits = WasmLimits {}
+    /// The running server's startup selection, including a missing or unusable library.
+    pub pinned: PinnedSidecar? = none
+}
+
+/// Keeps an opened library mapped across binary swaps, or remembers why none could open.
+pub enum PinnedSidecar {
+    Open(Shared<Wasmtime>)
+    Failed(WasmError)
+}
+
+impl PinnedSidecar {
+    pub unsafe fn at_start(beside: String, override: String?) -> PinnedSidecar {
+        return match startup_library(beside, override) {
+            ok(path) => match unsafe { Wasmtime.open(path.copy()) } {
+                ok(library) => PinnedSidecar.Open(Shared(library)),
+                err(why) => PinnedSidecar.Failed(WasmError.Library(path, why)),
+            },
+            err(e) => PinnedSidecar.Failed(WasmError.Sidecar(e)),
+        }
+    }
 }
 
 /// Why the runtime, or a plugin, couldn't load.
@@ -231,6 +251,7 @@ struct StoreState {
     cap_ns: u64
     cap_clock: u64
     cap_before: u64
+    stalls_before: u64 = 0
     timed_out: bool
     tick_timed_out: bool = false
     tick_cutoff_ns: u64 = 0
@@ -619,6 +640,13 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
 extern "C" fn cx_clock_thread_cpu_ns() -> u64
 extern "C" fn cx_clock_ns() -> u64
 
+fn backstop_wall(state: StoreState, wall: u64, mine: u64) -> u64 {
+    if state.cap_clock == 0 { return mine }
+    let excluded = clock_ns(state.cap_clock).saturating_sub(state.cap_before)
+    let stalls = clock_ns(stalled_clock(state.cap_clock)).saturating_sub(state.stalls_before)
+    return wall.saturating_sub(excluded.saturating_sub(stalls))
+}
+
 @export_c("calcite_wasm_epoch_deadline")
 fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: *u8) -> *u8 {
     let api = unsafe { data.cast<Api>().read() }
@@ -635,7 +663,7 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let capped = state.value.cap_ns > 0
     let cap_wall = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
     let charged = if used < cap_wall { used } else { cap_wall }
-    let held = if capped { cap_wall } else { mine }
+    let held = backstop_wall(state.value, wall, mine)
     let cutoff = state.value.tick_cutoff_ns
     let now = if cutoff != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
     if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) and held < state.value.backstop_ns and (cutoff == 0 or now < cutoff) {
@@ -750,7 +778,7 @@ impl WasmModule {
 /// outlive the `WasmRuntime` value safely.
 @handle
 pub struct WasmRuntime {
-    wasmtime: Wasmtime
+    wasmtime: Shared<Wasmtime>
     engine: Raw
     ticker: Thread?
     /// How it was set up.
@@ -767,15 +795,23 @@ impl WasmRuntime {
     /// it's `unsafe`, as `CLibrary.open` and `Thread.spawn` are.
     pub unsafe fn open(config: own WasmConfig) -> WasmRuntime ! WasmError {
         var downloads = List<String>()
-        let path = match locate(config.library.copy(), config.allow_download, config.cache.copy(), mut downloads) {
-            ok(p) => p,
-            err(e) => fail WasmError.Sidecar(e),
+        let wasmtime = if let pinned = config.pinned {
+            match pinned {
+                PinnedSidecar.Open(library) => library.copy(),
+                PinnedSidecar.Failed(e) => fail e.copy(),
+            }
+        } else {
+            let path = match locate(config.library.copy(), config.allow_download, config.cache.copy(), mut downloads) {
+                ok(p) => p,
+                err(e) => fail WasmError.Sidecar(e),
+            }
+            match unsafe { Wasmtime.open(path.copy()) } {
+                ok(w) => Shared(w),
+                err(why) => fail WasmError.Library(path, why),
+            }
         }
-        let wasmtime = match unsafe { Wasmtime.open(path.copy()) } {
-            ok(w) => w,
-            err(why) => fail WasmError.Library(path, why),
-        }
-        let api = wasmtime.api
+        let path = wasmtime.value.path.copy()
+        let api = wasmtime.value.api
         let engine = unsafe { api.engine_new() }
         let ticker = unsafe { Thread.spawn(Ticker { api: api, engine: engine }) }
         return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads }
@@ -783,7 +819,7 @@ impl WasmRuntime {
 
     /// What compiles modules for this runtime on another thread.
     pub fn compiler(self) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.api, engine: self.engine }
+        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
@@ -800,7 +836,7 @@ impl WasmRuntime {
     /// `load` from a module this runtime's `compiler` compiled, so only the linking and the
     /// global instance are left to do.
     pub fn load_compiled(self, id: String, precompiled: own WasmModule, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
-        let api = self.wasmtime.api
+        let api = self.wasmtime.value.api
         var held = precompiled
         let compiled = held.take()
         var plugin = WasmPlugin {
@@ -1531,8 +1567,9 @@ impl WasmInstance {
         s.value.clock = self.limits.clock
         s.value.clock_before = clock_ns(self.limits.clock)
         s.value.cap_ns = cap
-        s.value.cap_clock = if cap > 0 { self.limits.cap_clock } else { 0 }
+        s.value.cap_clock = if self.limits.untimed { 0 } else { self.limits.cap_clock }
         s.value.cap_before = clock_ns(s.value.cap_clock)
+        s.value.stalls_before = clock_ns(stalled_clock(s.value.cap_clock))
         s.value.timed_out = false
         s.value.tick_timed_out = false
         s.value.tick_cutoff_ns = self.limits.tick_cutoff_ns
@@ -1685,8 +1722,9 @@ impl WasmInstance {
                 let wall = unsafe { Instant.now() }.nanos_since(back.value.call_start)
                 let mine = own_ns(wall, back.value.clock, back.value.clock_before)
                 let capped = back.value.cap_ns > 0
-                let held = if capped { own_ns(wall, back.value.cap_clock, back.value.cap_before) } else { mine }
-                let wall_budget = back.value.cpu_start == u64.MAX and (mine >= back.value.call_budget_ns or (capped and held >= back.value.cap_ns))
+                let held = backstop_wall(back.value, wall, mine)
+                let cap_wall = if capped { own_ns(wall, back.value.cap_clock, back.value.cap_before) } else { 0 }
+                let wall_budget = back.value.cpu_start == u64.MAX and (mine >= back.value.call_budget_ns or (capped and cap_wall >= back.value.cap_ns))
                 back.value.timed_out = tick_expired or wall_budget or held >= back.value.backstop_ns
                 back.value.tick_timed_out = tick_expired
             }

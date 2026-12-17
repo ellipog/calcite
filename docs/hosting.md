@@ -7,6 +7,8 @@ description: Hot restarts, crash recovery, the rescue journal, and hosting.
 
 Calcite is open source under the [MIT License](../LICENSE). Anyone may run or offer Calcite, including hosting companies and control panels, with no separate license or registration needed. Keep `LICENSE` and `NOTICE` with copies you distribute, as the MIT License requires.
 
+For the plugin directory and publishing site, see [Store operations](store-operations.md).
+
 ## Hot restarts
 
 A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen and aren't sent their chunks again. The world stops for a moment, about as long as a lag spike, and then play goes on.
@@ -329,6 +331,10 @@ If a start before this one began applying the journal, so it may have changed th
 Any journal of a set may hold some chunk's newest record, so the journals are let go of together. Before moving the first, the server writes `rescue/<level-name>/retiring.bin`, which names each journal with its size and SHA-256 and where they go, and it removes the file once the last is moved. A start that finds it finishes moving those journals before anything else and logs that it did; a journal changed since is kept and recovered like any other. A journal that can't be moved is removed, and the log says so. If `retiring.bin` can't be read or is another world's, the server doesn't start and moves nothing. If a journal it names can't be read, or can be neither moved nor removed, the server doesn't start: the journals already moved stay moved, `retiring.bin` stays, and the next start finishes the rest. Either way the log says what to do.
 
 For any world, with or without such a plugin, the server doesn't start and changes nothing while `rescue/<level-name>/` is there but can't be read, so a journal in it is never taken for gone: make it a folder the server can read, then start it again. Nor does it start while that folder holds a `recovering-<id>/` begun for another world, as when two `level-name`s share a rescue folder (`world:2` and `world_2` both use `rescue/world_2/`) or the folder was copied from another server: start that world first so its recovery finishes, or restore this world's folder, with its storage, and `rescue/<level-name>/` together from one backup.
+
+Look for “The rescue journal in … couldn't be applied in full” in the startup log. Before retrying, check that `level-name` and the server version match the ones that wrote the journal.
+
+If the original storage is gone for good, restore a matching backup if you have one. As a last resort, with the server stopped, back up the world and any remaining plugin storage, then move the entire rescue folder named in the log (usually `rescue/<level-name>/`) aside. This skips recovery; it does not make a missing provider load. If the world can open without the journal, it may start partway between the last save and what the journal kept. Starting play in that state cannot be undone by putting the folder back.
 
 | Setting (calcite.properties) | Default | What it does |
 | --- | --- | --- |

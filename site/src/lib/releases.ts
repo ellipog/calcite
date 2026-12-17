@@ -64,7 +64,8 @@ async function fetchNightlyJson(tag: string, fresh = false): Promise<Nightly | n
 async function fallbackCatalog(formatDate: (iso: string) => string): Promise<VersionLine[]> {
 	const entries = await Promise.all(
 		RELEASE_LINES.map(async (line) => {
-			const n = await fetchNightlyJson(line.tag);
+			const meta = line.tag === 'nightly' ? null : await fetchNightlyJson(line.tag);
+			const n = meta && Array.isArray(meta.assets) && meta.assets.every((asset) => typeof asset?.name === 'string') ? meta : null;
 			const kind = line.kind ?? (isNightlyTag(line.tag) ? 'nightly' : 'maintenance');
 			const build: ReleaseBuild = {
 				tag: line.tag,
@@ -108,7 +109,7 @@ async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | nul
 export async function fetchReleaseCatalog(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<VersionLine[]> {
 	const raw = await fetchGithubReleases();
 
-	if (!raw || raw.length === 0) {
+	if (!raw) {
 		return fallbackCatalog(formatDate);
 	}
 
@@ -117,7 +118,7 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 		.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
 
 	if (valid.length === 0) {
-		return fallbackCatalog(formatDate);
+		return [];
 	}
 
 	const toFetch = valid.slice(0, MAX_METADATA_FETCHES);
@@ -179,17 +180,18 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 	return lines;
 }
 
-export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: boolean }): Promise<string | null> {
+export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: boolean }): Promise<string | null | undefined> {
 	if (tagOrAlias === 'latest' || tagOrAlias === 'nightly') {
 		const raw = await fetchGithubReleases(options?.fresh);
-		if (raw && raw.length > 0) {
+		if (!raw) return undefined;
+		if (raw.length > 0) {
 			const valid = raw
 				.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
 				.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
 			const nightly = valid.find((rel) => isNightlyTag(rel.tag_name)) ?? valid[0];
 			if (nightly) return nightly.tag_name;
 		}
-		return DEFAULT_RELEASE_LINE.tag;
+		return null;
 	}
 	if (!isValidReleaseTag(tagOrAlias)) return null;
 	return tagOrAlias;
