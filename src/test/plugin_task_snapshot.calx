@@ -259,6 +259,67 @@ fn empty() {
     check(Scheduler.restore(saved) == none, "serial too wide")
 }
 
+// The kept per-plugin task counts follow global schedules, regional barriers,
+// cancellations, one-shot and repeat firings, owner drops, reload folding and restores.
+fn counts() {
+    var s = Scheduler.new(4)
+    let (st1, repeat) = s.schedule("a", Follows.Global, 0, 1, 2, 1, [])
+    let (st2, once) = s.schedule("a", Follows.Global, 0, 1, 0, 2, [])
+    let (st3, other) = s.schedule("b", Follows.Global, 0, 1, 0, 3, [])
+    check(st1 == STATUS_OK and st2 == STATUS_OK and st3 == STATUS_OK, "global schedules count")
+    check(s.count("a") == 2 and s.count("b") == 1 and s.count("none") == 0, "counts after global schedules")
+    // A regional task counts only after the barrier, and its cancellation only after the next one.
+    let (st4, regional) = s.schedule("a", Follows.Global, 0, 1, 0, 4, [], some(1))
+    check(st4 == STATUS_OK and s.count("a") == 2, "regional schedule waits for barrier")
+    check(s.barrier().is_empty() and s.count("a") == 3, "barrier counts the regional task")
+    check(s.cancel("b", other) == STATUS_OK and s.count("b") == 0, "global cancel decrements")
+    check(s.cancel("a", regional, some(1)) == STATUS_OK and s.count("a") == 3, "regional cancel waits for barrier")
+    check(s.barrier().is_empty() and s.count("a") == 2, "barrier cancel decrements")
+    // A repeat stays counted after firing; a one-shot does not.
+    let fired = s.due(1)
+    check(fired.len() == 2 and fired[0].id == repeat and fired[1].id == once, "due one-shot and repeat")
+    check(s.count("a") == 1, "repeat stays counted, one-shot does not")
+    // An owner going away drops its tasks from the counts.
+    let owner = Follows.Player(Uuid.new(9, 10))
+    let (st5, _) = s.schedule("a", owner, 0, 5, 0, 5, [])
+    check(st5 == STATUS_OK and s.count("a") == 2, "owned task counted")
+    s.drop_owner(owner)
+    check(s.count("a") == 1, "owner drop decrements")
+    // A restored snapshot has the same counts.
+    let saved = s.snapshot() ?? panic("settled counts")
+    let restored = Scheduler.restore(saved) ?? panic("restore counts")
+    check(restored.count("a") == 1 and restored.count("b") == 0, "restore counts")
+    // Folding a reloaded task removes the old one from the counts.
+    var fold = Scheduler.new()
+    let (_, old_id) = fold.schedule("p", owner, 0, 3, 3, 7, [1])
+    let (_, fresh_id) = fold.schedule("p", owner, 0, 3, 3, 7, [1])
+    var carried = Set<u64>()
+    carried.insert(old_id)
+    fold.fold_reloaded("p", mut carried)
+    check(fresh_id != old_id and carried.is_empty(), "fold matches the old handle")
+    check(fold.count("p") == 1 and fold.snapshot()!.tasks.len() == 1, "fold keeps one task counted")
+    // Restoring a plugin's saved tasks keeps other plugins' tasks and counts.
+    var live = Scheduler.new()
+    let (_, kept) = live.schedule("a", Follows.Global, 0, 1, 0, 1, [])
+    let (_, kept_other) = live.schedule("b", Follows.Global, 0, 1, 0, 2, [])
+    let before = live.copy()
+    let (_, added) = live.schedule("a", Follows.Global, 0, 1, 0, 3, [])
+    check(live.count("a") == 2 and live.count("b") == 1, "added task counted")
+    live.restore_plugin("a", before)
+    check(live.count("a") == 1 and live.count("b") == 1, "plugin restore restores counts")
+    check(live.snapshot()!.tasks.len() == 2, "plugin restore keeps other plugin")
+    check(kept != added and kept_other != kept, "handles distinct")
+    // Many tasks stay consistent through drop.
+    var bulk = Scheduler.new()
+    for _ in 0..1024 {
+        let (status, _) = bulk.schedule("bulk", Follows.Global, 0, 1, 0, 1, [])
+        check(status == STATUS_OK, "bulk schedule")
+    }
+    check(bulk.count("bulk") == 1024, "bulk count")
+    bulk.drop_plugin("bulk")
+    check(bulk.count("bulk") == 0, "bulk drop clears count")
+}
+
 pub fn main() {
     let saved = continuation([0, 7])
     check(saved == continuation([7, 0]), "independent of region submission order")
@@ -268,5 +329,6 @@ pub fn main() {
     held_after_ready()
     configuring_after_ready()
     empty()
+    counts()
     println("ok")
 }

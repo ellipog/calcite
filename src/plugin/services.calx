@@ -204,6 +204,8 @@ pub struct Scheduler {
     order: u64 = 0
     regions: SortedMap<u32, RegionalTasks> = SortedMap<u32, RegionalTasks>()
     tasks: SortedMap<u64, Scheduled>
+    // How many tasks each plugin has in `tasks`, kept true as tasks change.
+    counts: Map<String, usize> = Map<String, usize>()
 }
 
 /// The most tasks one plugin may have scheduled at once.
@@ -215,6 +217,21 @@ impl Scheduler {
     /// None yet.
     pub fn new(limit: usize = MAX_TASKS) -> Scheduler {
         return Scheduler { limit: if limit < MAX_TASKS { limit } else { MAX_TASKS }, next_id: 1, tasks: SortedMap<u64, Scheduled>() }
+    }
+
+    // Records one more task for `plugin`, keeping `counts` in step with `tasks`.
+    fn added(mut self, plugin: String) {
+        self.counts.insert(plugin.copy(), (self.counts.get(plugin) ?? 0) + 1)
+    }
+
+    // Records one fewer task for `plugin`, keeping `counts` in step with `tasks`.
+    fn removed(mut self, plugin: String) {
+        let n = self.counts.get(plugin) ?? 0
+        if n <= 1 {
+            _ = self.counts.remove(plugin)
+        } else {
+            self.counts.insert(plugin.copy(), n - 1)
+        }
     }
 
     /// Never run the barrier here: its caller must see any quota rejections.
@@ -295,6 +312,7 @@ impl Scheduler {
         if globals - global_id > gaps + (s.order - last_order) {
             return none
         }
+        s.counts = counts
         return some(s)
     }
 
@@ -389,6 +407,7 @@ impl Scheduler {
                 self.regions[r].pending.push((id, scheduled.copy(), player))
             } else {
                 self.tasks.insert(id, scheduled.copy())
+                self.added(scheduled.plugin.copy())
             }
         }
     }
@@ -399,19 +418,23 @@ impl Scheduler {
         var rejected = List<(String, u64)>()
         for q in mut self.regions.values() {
             for id in q.canceled {
-                _ = self.tasks.remove(id)
+                if let t = self.tasks.remove(id) {
+                    let key = t.plugin.copy()
+                    let n = self.counts.get(key) ?? 0
+                    if n <= 1 {
+                        _ = self.counts.remove(key)
+                    } else {
+                        self.counts.insert(key.copy(), n - 1)
+                    }
+                }
             }
             q.canceled = Set<u64>()
         }
-        var counts = Map<String, usize>()
-        for (_, t) in self.tasks {
-            counts.insert(t.plugin.copy(), (counts.get(t.plugin) ?? 0) + 1)
-        }
         for q in mut self.regions.values() {
             for (id, t, _) in q.pending {
-                let n = counts.get(t.plugin) ?? 0
+                let n = self.counts.get(t.plugin) ?? 0
                 if n < self.limit {
-                    counts.insert(t.plugin.copy(), n + 1)
+                    self.counts.insert(t.plugin.copy(), n + 1)
                     self.order += 1
                     var task = t.copy()
                     task.order = self.order
@@ -451,19 +474,14 @@ impl Scheduler {
             self.regions[r].canceled.insert(id)
         } else {
             _ = self.tasks.remove(id)
+            self.removed(plugin.copy())
         }
         return STATUS_OK
     }
 
     /// How many tasks `plugin` has.
     pub fn count(self, plugin: String) -> usize {
-        var n: usize = 0
-        for (_, t) in self.tasks {
-            if t.plugin == plugin {
-                n += 1
-            }
-        }
-        return n
+        return self.counts.get(plugin) ?? 0
     }
 
     /// Queue IDs in due and submission order, without consuming a task before its callback.
@@ -510,11 +528,14 @@ impl Scheduler {
             if q.canceled.contains(id) { return none }
         }
         let task = self.tasks.remove(id) else return none
+        let owner = task.plugin.copy()
         let firing = Firing { plugin: task.plugin.copy(), id: id, follows: task.follows.copy(), callback: task.callback, captures: task.captures.copy() }
         if task.period > 0 {
             var again = task
             again.due = tick + i64(again.period)
             self.tasks.insert(id, again)
+        } else {
+            self.removed(owner)
         }
         return some(firing)
     }
@@ -551,7 +572,9 @@ impl Scheduler {
             }
         }
         for id in gone {
-            _ = self.tasks.remove(id)
+            if let t = self.tasks.remove(id) {
+                self.removed(t.plugin.copy())
+            }
         }
     }
 
@@ -576,6 +599,7 @@ impl Scheduler {
                 let b = self.tasks[was].copy()
                 if a.follows == b.follows and a.callback == b.callback and a.period == b.period and a.captures == b.captures {
                     _ = self.tasks.remove(was)
+                    self.removed(b.plugin.copy())
                     self.tasks[id].due = b.due
                     carried.remove(was)
                     _ = old.remove(i)
@@ -593,7 +617,10 @@ impl Scheduler {
     pub fn restore_plugin(mut self, plugin: String, saved: own Scheduler) {
         self.drop_plugin(plugin.copy())
         for (id, t) in saved.tasks {
-            if t.plugin == plugin { self.tasks.insert(id, t.copy()) }
+            if t.plugin == plugin {
+                self.tasks.insert(id, t.copy())
+                self.added(t.plugin.copy())
+            }
         }
         for (r, q) in saved.regions {
             if not self.regions.contains(r) { continue }
@@ -632,6 +659,7 @@ impl Scheduler {
         for id in gone {
             _ = self.tasks.remove(id)
         }
+        _ = self.counts.remove(plugin)
     }
 }
 
