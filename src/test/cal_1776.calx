@@ -40,7 +40,7 @@ import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates}
 import world.flat.{FlatBlocks, FlatWorld}
 import world.level_writer.{UPDATE_LIMIT}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 import worldgen.facts.{Facts}
 import worldgen.providers.{GenContext}
 import worldgen.shapes.{update_from_neighbours}
@@ -870,6 +870,236 @@ fn test_fill_event_heavy_linear_nav_scans(v: Vanilla, rsa: RsaKey) {
     println("ok 8 fill event-heavy linear nav scans (256 turtle_egg on sand, {scans} scanned)")
 }
 
+fn test_navigation_before_door_closes(v: Vanilla, rsa: RsaKey) {
+    var failures = List<String>()
+    for mode in [0, 1, 2] {
+        let fill = mode == 1
+        let (started, _) = one_player(v, rsa, if fill { String("cal1869-fill") } else { String("cal1869-setblock") }, String("Tester"))
+        var rig = started
+        for cmd in [
+            "gamerule spawn_mobs false",
+            "fill -8 -61 -12 16 -61 12 stone",
+            "fill 4 -60 -10 4 -58 -1 stone",
+            "fill 4 -60 1 4 -58 10 stone",
+            "setblock 4 -60 1 redstone_block",
+            "setblock 4 -60 0 iron_door[facing=east,half=lower,hinge=left,open=true,powered=true]",
+            "setblock 4 -59 0 iron_door[facing=east,half=upper,hinge=left,open=true,powered=true]",
+            "summon zombie 0.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b\}",
+        ] {
+            _ = run_cmd(mut rig, cmd)
+        }
+        let ids = rig.server.mob_ids_for_test(0)
+        assert(ids.len() == 1, "expected only the test zombie, got {ids.len()} mobs")
+        rig.server.set_level_game_time_for_test(0, 100)
+        assert(rig.server.setup_mob_nav_for_test(0, ids[0], 13.5, -60.0, 0.5, 0, false), "expected a path through the powered door")
+        let open = rig.server.block_state_for_test(0, 4, -60, 0)
+        let before = rig.server.nav_audit_for_test(0)
+        assert(before.contains("(4,-60,0)"), "expected the path to use the open door: {before}")
+        rig.server.start_nav_probe_for_test(0, BlockPos { x: 4, y: -60, z: 0 })
+        if mode == 2 {
+            _ = run_cmd(mut rig, "setblock 4 -60 1 air destroy")
+        } else {
+            assert(rig.server.remove_nav_probe_power_for_test(0, BlockPos { x: 4, y: -60, z: 1 }, fill))
+        }
+        let closed = rig.server.block_state_for_test(0, 4, -60, 0)
+        assert(closed != open, "expected removal of the power source to close the door")
+        let states = rig.server.nav_probe_states_for_test(0)
+        if states.len() < 2 or states[0] != open or states[1] != closed {
+            failures.push("mode={mode} expected navigation to see the door open ({open}) then closed ({closed}), got {states}")
+        }
+        stopped(mut rig)
+    }
+    assert(failures.is_empty(), "{failures}")
+}
+
+fn test_navigation_during_enderman_placement(v: Vanilla, rsa: RsaKey) {
+    let (started, _) = one_player(v, rsa, String("cal1869-enderman"), String("Tester"))
+    var rig = started
+    for cmd in [
+        "gamerule spawn_mobs false",
+        "fill -8 -61 -12 16 -61 12 stone",
+        "summon enderman 0.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b\}",
+    ] {
+        _ = run_cmd(mut rig, cmd)
+    }
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1)
+    let x = 4
+    let y = -60
+    let z = 0
+    rig.server.set_level_game_time_for_test(0, 100)
+    assert(rig.server.setup_mob_nav_for_test(0, ids[0], 13.5, -60.0, 0.5, 0, false))
+    assert(rig.server.nav_audit_for_test(0).contains("(4,-60,0)"))
+    let stone = rig.server.block_state_for_test(0, x, y - 1, z)
+    rig.server.start_nav_probe_for_test(0, BlockPos { x: x, y: y, z: z })
+    rig.server.enderman_place_for_test(0, ids[0], x, y, z, stone)
+    assert(rig.server.block_state_for_test(0, x, y, z) == stone)
+    assert(rig.server.nav_probe_states_for_test(0) == [stone], "placement must notify the Enderman")
+    stopped(mut rig)
+}
+
+fn test_navigation_during_scheduled_fall(v: Vanilla, rsa: RsaKey) {
+    let (started, _) = one_player(v, rsa, String("cal1869-scheduled-fall"), String("Tester"))
+    var rig = started
+    for cmd in [
+        "tick freeze",
+        "gamerule spawn_mobs false",
+        "fill -8 -61 -10 15 -61 10 stone",
+        "fill 4 -60 -4 4 -58 -1 stone",
+        "fill 4 -60 1 4 -58 4 stone",
+        "setblock 4 -60 3 redstone_block",
+        "setblock 4 -60 2 repeater[facing=south,powered=true]",
+        "setblock 4 -60 1 sand",
+        "setblock 4 -60 0 iron_door[facing=east,half=lower,open=true,powered=true]",
+        "setblock 4 -59 0 iron_door[facing=east,half=upper,open=true,powered=true]",
+        "summon zombie 0.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b\}",
+    ] {
+        _ = run_cmd(mut rig, cmd)
+    }
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1)
+    rig.server.set_level_game_time_for_test(0, 100)
+    assert(rig.server.setup_mob_nav_for_test(0, ids[0], 13.5, -60.0, 0.5, 0, false))
+    assert(rig.server.nav_audit_for_test(0).contains("(4,-60,0)"))
+    let open = rig.server.block_state_for_test(0, 4, -60, 0)
+    _ = run_cmd(mut rig, "setblock 4 -61 1 air")
+    assert(rig.server.block_state_for_test(0, 4, -60, 0) == open)
+    rig.server.start_nav_probe_for_test(0, BlockPos { x: 4, y: -60, z: 0 })
+    _ = run_cmd(mut rig, "tick step 4")
+    rig.tick_n(5)
+    assert(rig.server.block_state_for_test(0, 4, -60, 0) != open, "scheduled sand fall did not unpower the door")
+    let seen = rig.server.nav_probe_states_for_test(0)
+    assert(not seen.is_empty() and seen[0] == open, "navigation must see the door open during the sand removal, got {seen}")
+    stopped(mut rig)
+}
+
+fn test_straw_bed_notices(v: Vanilla, rsa: RsaKey) {
+    let (started, _) = one_player(v, rsa, String("cal1869-straw-bed-notices"), String("Tester"))
+    var rig = started
+    for cmd in [
+        "tick freeze",
+        "fill 5 -61 0 5 -61 1 stone",
+        "setblock 5 -60 1 straw_bed[part=foot,facing=north,occupied=false]",
+        "setblock 5 -60 0 straw_bed[part=head,facing=north,occupied=false]",
+    ] {
+        _ = run_cmd(mut rig, cmd)
+    }
+    let head = BlockPos { x: 5, y: -60, z: 0 }
+    let foot = BlockPos { x: 5, y: -60, z: 1 }
+    let noticed = rig.server.bed_notices_for_test(0, head)
+    assert(noticed == [head, foot], "expected synchronous head and foot notices, got {noticed}")
+    println("ok straw bed head and foot notices")
+    stopped(mut rig)
+}
+
+fn test_straw_bed_nested_notices(v: Vanilla, rsa: RsaKey) {
+    let (started, _) = one_player(v, rsa, String("cal1869-bed-nested-notices"), String("Tester"))
+    var rig = started
+    for cmd in [
+        "tick freeze",
+        "fill 3 -61 0 5 -61 1 stone",
+        "setblock 5 -60 1 straw_bed[part=foot,facing=north,occupied=true]",
+        "setblock 5 -60 0 straw_bed[part=head,facing=north,occupied=true]",
+        "setblock 3 -60 0 water strict",
+        "setblock 4 -60 0 lava strict",
+    ] {
+        _ = run_cmd(mut rig, cmd)
+    }
+    let before = run_cmd(mut rig, "execute if block 4 -60 0 lava")
+    assert(before.contains("Test passed"), before)
+    let head = BlockPos { x: 5, y: -60, z: 0 }
+    let foot = BlockPos { x: 5, y: -60, z: 1 }
+    let lava = BlockPos { x: 4, y: -60, z: 0 }
+    let noticed = rig.server.bed_write_states_for_test(0, head)
+    let after = run_cmd(mut rig, "execute if block 4 -60 0 obsidian")
+    assert(after.contains("Test passed"), after)
+    assert(noticed == [
+        (head, String("minecraft:straw_bed[facing=north,occupied=false,part=head]")),
+        (lava, String("minecraft:obsidian")),
+        (foot, String("minecraft:straw_bed[facing=north,occupied=false,part=foot]")),
+        (head, String("minecraft:air")),
+        (foot, String("minecraft:air")),
+    ], "expected Vanilla's head, obsidian, foot, then bed removal; got {noticed}")
+    println("ok straw bed notices include nested obsidian in Vanilla order")
+    stopped(mut rig)
+}
+
+fn test_hurt_wakes_mob_before_stand_up(v: Vanilla, rsa: RsaKey, name: str, species: str, mob_nbt: str, steps: i32, expected_health: str, expected_duration: i32?, lava: bool = false) {
+    let (started, _) = one_player(v, rsa, "cal1869-{name}-wake", String("Tester"))
+    var rig = started
+    for cmd in [
+        "tick freeze",
+        "gamerule spawn_mobs false",
+        "fill 4 -61 -1 6 -58 2 stone hollow",
+        "setblock 5 -60 1 straw_bed[part=foot,facing=north,occupied=true]",
+        "setblock 5 -60 0 straw_bed[part=head,facing=north,occupied=true]",
+    ] {
+        _ = run_cmd(mut rig, cmd)
+    }
+    _ = answer_fast(mut rig, "summon minecraft:{species} 5.5 -59.75 0.5 \{NoAI:1b,Tags:[\"wake\"],sleeping_pos:[I;5,-60,0],{mob_nbt}\}")
+    let occupied = run_cmd(mut rig, "execute if block 5 -60 0 straw_bed[occupied=true]")
+    assert(occupied.contains("Test passed"), occupied)
+    if lava {
+        _ = run_cmd(mut rig, "setblock 9 -60 0 lava")
+        _ = answer_fast(mut rig, "tick step 1")
+        rig.tick_n(2)
+        _ = run_cmd(mut rig, "tp @e[tag=wake,limit=1] 9.5 -59.99 0.5")
+        let still_sleeping = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] sleeping_pos")
+        assert(still_sleeping.contains("[I; 5, -60, 0]"), still_sleeping)
+    }
+    _ = answer_fast(mut rig, "tick step {steps}")
+    rig.tick_n(steps + 1)
+    let removed = run_cmd(mut rig, "execute if block 5 -60 0 air")
+    assert(removed.contains("Test passed"), removed)
+    let health = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] Health")
+    assert(health.contains(expected_health), health)
+    if let expected = expected_duration {
+        let duration = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] active_effects[0].duration")
+        assert(duration.ends_with(": {expected}"), duration)
+    }
+    let pos = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] Pos")
+    assert(pos.contains("[5.5d, -60.0d, 0.5d]"), pos)
+    let sleeping = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] sleeping_pos")
+    assert(sleeping.contains("Found no elements matching sleeping_pos"), sleeping)
+    stopped(mut rig)
+}
+
+fn test_cramming_wakes_mob_before_stand_up(v: Vanilla, rsa: RsaKey) {
+    let (started, _) = one_player(v, rsa, String("cal1869-cramming-wake"), String("Tester"))
+    var rig = started
+    for cmd in [
+        "tick freeze",
+        "gamerule spawn_mobs false",
+        "gamerule max_entity_cramming 1",
+        "fill 4 -61 -1 6 -58 2 stone hollow",
+        "setblock 5 -60 1 straw_bed[part=foot,facing=north,occupied=true]",
+        "setblock 5 -60 0 straw_bed[part=head,facing=north,occupied=true]",
+        "summon minecraft:villager 5.5 -59.75 0.5 \{NoAI:1b,Tags:[\"wake\"],sleeping_pos:[I;5,-60,0]\}",
+        "summon minecraft:villager 5.5 -59.75 0.5 \{NoAI:1b,NoGravity:1b,Invulnerable:1b\}",
+    ] {
+        _ = run_cmd(mut rig, cmd)
+    }
+    let occupied = run_cmd(mut rig, "execute if block 5 -60 0 straw_bed[occupied=true]")
+    assert(occupied.contains("Test passed"), occupied)
+    var hurt = false
+    for _ in 0..64 {
+        _ = run_cmd(mut rig, "tick step 1")
+        rig.tick_n(2)
+        let health = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] Health")
+        if health.contains("14.0f") {
+            hurt = true
+            break
+        }
+        assert(health.contains("20.0f"), health)
+    }
+    assert(hurt, "sleeper was not hurt by cramming")
+    let removed = run_cmd(mut rig, "execute if block 5 -60 0 air")
+    assert(removed.contains("Test passed"), removed)
+    let pos = run_cmd(mut rig, "data get entity @e[tag=wake,limit=1] Pos")
+    assert(pos.contains("[5.5d, -60.0d, 0.5d]"), pos)
+    stopped(mut rig)
+}
+
 pub fn main() {
     test_fill_row_cache_parity()
     let v = load_vanilla_data()
@@ -881,5 +1111,15 @@ pub fn main() {
     test_fill_nav_sphere_edge_and_same_shape_item3(v, rsa)
     test_fill_nav_spheres_after_recompute(v, rsa)
     test_fill_event_heavy_linear_nav_scans(v, rsa)
+    test_navigation_before_door_closes(v, rsa)
+    test_navigation_during_enderman_placement(v, rsa)
+    test_navigation_during_scheduled_fall(v, rsa)
+    test_straw_bed_notices(v, rsa)
+    test_straw_bed_nested_notices(v, rsa)
+    test_hurt_wakes_mob_before_stand_up(v, rsa, "wither", "villager", "active_effects:[\{id:\"minecraft:wither\",duration:40,amplifier:0\}]", 1, "19.0f", some(39))
+    test_hurt_wakes_mob_before_stand_up(v, rsa, "freezing", "villager", "TicksFrozen:140,active_effects:[\{id:\"minecraft:freezing\",duration:100,amplifier:0\}]", 40, "18.5f", some(60))
+    test_cramming_wakes_mob_before_stand_up(v, rsa)
+    test_hurt_wakes_mob_before_stand_up(v, rsa, "lava", "villager", "NoGravity:1b", 1, "16.0f", none, true)
+    test_hurt_wakes_mob_before_stand_up(v, rsa, "starvation", "vex", "life_ticks:1", 1, "13.0f", none)
     println("ok")
 }

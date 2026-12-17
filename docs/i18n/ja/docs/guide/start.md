@@ -88,6 +88,8 @@ cd server
 ./calcite
 ```
 
+Windows では、`calcite.exe` を直接実行せず、アーカイブに含まれる `.\start.cmd` を実行してください。更新が中断されたときに実行ファイルを復元できるよう、両方のファイルを同じフォルダに置いてください。サービスやパネルが実行ファイルを必要とする場合は、`cmd.exe /c` でスクリプトを実行します。既存の環境では、新しい Windows アーカイブからスクリプトをコピーしてください。サーバー内のアップデーターはスクリプトをインストールしません。
+
 初回起動時はバニラと同様に、バニラの全設定をデフォルト値で書き込んだ `server.properties` と `eula.txt` を生成して終了します。[Minecraft の EULA](https://aka.ms/MinecraftEULA) に同意する場合は `eula.txt` に `eula=true` を設定して再度起動してください。その後、以下を行います。
 
 - Calcite 独自の設定を記した `calcite.properties` を生成する（[設定](configuration.md)）
