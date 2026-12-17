@@ -168,7 +168,7 @@ import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
-import server.play.{Dimension}
+import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
@@ -6039,6 +6039,10 @@ pub struct Network {
     pinned_opens: PinnedOpens? = none
     refused_world_opens: List<u64> = []
     anvil_opens: List<OpenRequest> = []
+    anvil_worker: AnvilOpens? = none
+    anvil_ready: Deque<(u64, u64, PreparedAnvil)> = Deque<(u64, u64, PreparedAnvil)>()
+    anvil_registry: u64 = 0
+    anvil_gate_for_test: Receiver<bool>? = none
     unloading_world: usize? = none
     dynamic_handles: Map<usize, u64> = Map<usize, u64>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
@@ -6723,6 +6727,63 @@ impl ThreadTask for ProgressLoad {
         var to = back
         let made = PlayerAdvancements.loaded(a.value, json, path, mut lines)
         to.send((id, made, lines))
+    }
+}
+
+struct AnvilOpen {
+    request: OpenRequest
+    source: AnvilSource
+    root: String?
+    gate: Receiver<bool>?
+    registry: u64
+}
+
+enum AnvilSource {
+    Available(DynamicDimensions)
+    Failed(String)
+}
+
+enum PreparedAnvil {
+    Ready(Dimension, String, MobTypeSettings?)
+    Failed(String)
+}
+
+enum AnvilJob {
+    Prepare(AnvilOpen)
+    Stop
+}
+
+struct AnvilOpens {
+    requests: Sender<AnvilJob>
+    replies: Receiver<(u64, u64, PreparedAnvil)>
+    thread: Thread
+}
+
+struct AnvilOpenWorker {
+    requests: Receiver<AnvilJob>
+    replies: Sender<(u64, u64, PreparedAnvil)>
+}
+
+impl ThreadTask for AnvilOpenWorker {
+    fn run(own self) {
+        thread.set_name("Anvil open")
+        var worker = self
+        while let next_job = worker.requests.wait() {
+            let AnvilJob.Prepare(given) = next_job else return
+            var job = given
+            if let gate = mut job.gate { _ = gate.wait() }
+            let result = match job.source {
+                AnvilSource.Available(inputs) => match Network.prepare_anvil_world(job.request, inputs, job.root) {
+                    ok((dim, folder)) => {
+                        let mobs = inputs.mob_type(dim)
+                        PreparedAnvil.Ready(dim, folder, mobs)
+                    },
+                    err(why) => PreparedAnvil.Failed(why),
+                },
+                AnvilSource.Failed(why) => PreparedAnvil.Failed(why.copy()),
+            }
+            worker.replies.send((job.request.sequence, job.registry, result))
+        }
     }
 }
 
@@ -14410,6 +14471,7 @@ impl ReloadRegistries for Network {
             level.install_registries(fences.pop()!)
         }
         self.world = world
+        self.refresh_anvil_opens()
         self.refresh_journal_chunk_contexts()
         self.configuration = configuration
         self.install_item_codecs(items.value.copy())
@@ -24921,6 +24983,12 @@ impl Network {
     // Fence queued work as well as running callbacks before revocation. A
     // worker falling back after revocation could park permanent vanilla data.
     fn stop_plugins(mut self, handoff: bool) {
+        if let work = self.anvil_worker.take() {
+            var held = work
+            held.requests.send(AnvilJob.Stop)
+            held.thread.join()
+            while let result = held.replies.next() { self.anvil_ready.push_last(result) }
+        }
         if self.driver.value == none { return }
         var fences = List<Receiver<bool>>()
         for level in mut self.levels {
@@ -27395,20 +27463,19 @@ impl Network {
         if self.pending_worlds == none and not anvil { return }
         let tick = self.link.tick_count()
         if anvil {
-            let queued = self.anvil_opens.copy()
-            self.anvil_opens.clear()
-            for open in queued {
-                if self.link.replaying() {
-                    let record = self.link.next_world_open(tick) else {
-                        self.link.world_open_mismatch(open.sequence)
-                        return
-                    }
-                    if record.request != open.sequence {
+            if self.link.replaying() {
+                while let record = self.link.next_world_open(tick) {
+                    if self.anvil_opens.is_empty() or self.anvil_opens[0].sequence != record.request {
                         self.link.world_open_mismatch(record.request)
                         return
                     }
+                    let open = self.anvil_opens.remove(0)
                     if let WorldOpenOutcome.Ready(_) = record.outcome {
-                        let ok(template) = self.anvil_template(open) else {
+                        let ok(inputs) = self.world.dynamic_dimensions() else {
+                            self.link.world_open_mismatch(open.sequence)
+                            return
+                        }
+                        let ok(template) = Network.anvil_template(open, inputs) else {
                             self.link.world_open_mismatch(open.sequence)
                             return
                         }
@@ -27416,20 +27483,28 @@ impl Network {
                     } else {
                         self.settle_world_open(record, none, none)
                     }
-                } else {
-                    var record = WorldOpen { request: open.sequence, tick: tick, outcome: WorldOpenOutcome.Failed(String()) }
+                }
+            } else {
+                if let worker = mut self.anvil_worker {
+                    while let result = worker.replies.next() { self.anvil_ready.push_last(result) }
+                }
+                while let (sequence, registry, built) = self.anvil_ready.pop_first() {
+                    if registry != self.anvil_registry { continue }
+                    assert(self.anvil_opens.remove(0).sequence == sequence)
+                    var record = WorldOpen { request: sequence, tick: tick, outcome: WorldOpenOutcome.Failed(String()) }
                     var template: Dimension? = none
                     var stores: DimensionStores? = none
-                    match self.anvil_template(open) {
-                        ok(dim) => match self.open_anvil_world(open, dim) {
+                    match built {
+                        PreparedAnvil.Ready(dim, folder, mobs) => match self.open_anvil_stores(dim.id, folder) {
                             ok(held) => {
+                                if let cached = mobs { self.world.cache_mob_type(dim.type_id, cached) }
                                 template = some(dim)
                                 stores = some(held)
                                 record.outcome = WorldOpenOutcome.Ready(WorldId.mint())
                             },
                             err(why) => record.outcome = WorldOpenOutcome.Failed(why),
                         },
-                        err(why) => record.outcome = WorldOpenOutcome.Failed(why),
+                        PreparedAnvil.Failed(why) => record.outcome = WorldOpenOutcome.Failed(why),
                     }
                     self.link.world_open(record)
                     self.settle_world_open(record.copy(), stores, template)
@@ -27471,6 +27546,7 @@ impl Network {
         } else { return }
         if anvil {
             self.anvil_opens.extend(requests)
+            self.prepare_anvil_opens(requests)
             return
         }
         if self.link.replaying() { return }
@@ -27482,6 +27558,47 @@ impl Network {
                 }
             }
             self.refused_world_opens.push(open.sequence)
+        }
+    }
+
+    fn refresh_anvil_opens(mut self) {
+        self.anvil_registry += 1
+        let queued = self.anvil_opens.copy()
+        self.prepare_anvil_opens(queued)
+    }
+
+    fn prepare_anvil_opens(mut self, requests: List<OpenRequest>) {
+        if self.link.replaying() or requests.is_empty() { return }
+        if self.anvil_worker == none {
+            let inbox = Receiver<AnvilJob>()
+            let replies = Receiver<(u64, u64, PreparedAnvil)>()
+            let requests_out = inbox.sender()
+            let handle = unsafe { Thread.spawn(AnvilOpenWorker { requests: inbox, replies: replies.sender() }) }
+            self.anvil_worker = some(AnvilOpens { requests: requests_out, replies: replies, thread: handle })
+        }
+        let source = match self.world.dynamic_dimensions() {
+            ok(inputs) => AnvilSource.Available(inputs),
+            err(why) => AnvilSource.Failed(why),
+        }
+        if let worker = mut self.anvil_worker {
+            for open in requests {
+                worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(),
+                    gate: self.anvil_gate_for_test.take(), registry: self.anvil_registry }))
+            }
+        }
+    }
+
+    pub fn hold_anvil_open_for_test(mut self) -> Sender<bool> {
+        assert(self.anvil_gate_for_test == none)
+        let gate = Receiver<bool>()
+        let release = gate.sender()
+        self.anvil_gate_for_test = some(gate)
+        return release
+    }
+
+    pub fn await_anvil_opens_for_test(mut self, count: usize) {
+        if let worker = mut self.anvil_worker {
+            for _ in 0..count { self.anvil_ready.push_last(worker.replies.wait()!) }
         }
     }
 
@@ -27519,6 +27636,7 @@ impl Network {
         var biome_seed = self.world.settings.hashed_seed
         var world_seed = self.world.seed
         if anvil {
+            self.finish_anvil_template(mut dim)
             biome_seed = dim.context!.biome_seed
             world_seed = dim.gen!.seed
             let tickets = self.load_dynamic_saved(mut dim)
@@ -27953,18 +28071,23 @@ impl Network {
         return some((subject, c.player.level))
     }
 
-    fn anvil_template(self, open: OpenRequest) -> Dimension ! String {
+    fn anvil_template(open: OpenRequest, source: DynamicDimensions) -> Dimension ! String {
         var at: usize = 0
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        var dim = try self.world.dynamic_dimension(open.name, dimension_type, generator, seed)
+        var dim = try source.build(open.name, dimension_type, generator, seed)
         var context = dim.context.take()!
         context.light = some(LightStates.with_table(some(context.table.copy())))
         dim.context = some(context)
+        return dim
+    }
+
+    fn finish_anvil_template(self, dim: mut Dimension) {
         var gen = dim.gen.take()!
+        gen.difficulty = self.world.settings.difficulty
         gen.structures = self.structures_on
         gen.generated = self.generated_folder.copy()
         gen.entity_base = self.entity_base()
@@ -27972,11 +28095,11 @@ impl Network {
         dim.gen = some(gen)
         dim.weather = WeatherLevels.prepared(self.world.weather)
         dim.update_sky_brightness(self.world.clocks)
-        return dim
     }
 
-    fn open_anvil_world(mut self, open: OpenRequest, dim: Dimension) -> DimensionStores ! String {
-        let root = self.dynamic_root.copy() else fail String("the server has no world folder")
+    fn prepare_anvil_world(open: OpenRequest, source: DynamicDimensions, base: String?) -> (Dimension, String) ! String {
+        let dim = try Network.anvil_template(open, source)
+        let root = base else fail String("the server has no world folder")
         let world = open.name.copy()
         let gen = dim.gen.copy()!
         var at: usize = 0
@@ -28008,7 +28131,11 @@ impl Network {
             },
             _ => fail "{metadata} is not a regular file",
         }
-        let id = StoreId { world: root, dimension: world.to_string() }
+        return (dim, folder)
+    }
+
+    fn open_anvil_stores(mut self, world: Identifier, folder: String) -> DimensionStores ! String {
+        let id = StoreId { world: self.dynamic_root.copy()!, dimension: world.to_string() }
         var owners = self.dynamic_stores.take() ?? StoreOwners.new()
         match owners.open_anvil(id, folder, self.world.settings.sync_chunk_writes) {
             ok(stores) => {
@@ -99843,6 +99970,7 @@ impl Network {
         let was_advancements = self.world.advancements.copy()
         let was_recipes = self.world.recipes.copy()
         self.world.registries = some(registries.copy())
+        self.refresh_anvil_opens()
         self.world.advancements = some(advancements.copy())
         self.cond_reqs_cache.clear()
         self.world.recipes = some(recipes.copy())

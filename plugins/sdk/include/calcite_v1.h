@@ -1382,8 +1382,8 @@ CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx
 /* A world's dimension ID. (ID 52) */
 CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
 /* Creates or loads a world at run time. The returned handle starts pending. Query it with
- * `world_open_state`; the world is published at the first tick barrier after a successful open.
- * (ID 53)
+ * `world_open_state`; the world is published at the first tick barrier after a successful open. If
+ * the open is still being prepared, the handle can remain pending beyond the next tick. (ID 53)
  */
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this
