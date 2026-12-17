@@ -129,6 +129,8 @@ As respostas ficam em cache em cada região até o fim do tick, então verificar
 | `permission_register(node, granted_to)` | Registra um nó com seu `PermissionDefault`. Registrá-lo de novo muda o padrão dele. `@permission` a chama. Instância global, só na fase de carregamento. | `bad_argument` para um nó inválido ou um padrão acima de 5. `conflict` para um nó que outro plugin registrou. `wrong_phase` depois do carregamento. |
 | `permission_check(player, node)` | Se o jogador tem o nó: 1 para sim, 0 para não. Pergunta ao provedor de permissões, se algum foi reivindicado, e senão segue o padrão e o nível de operador do jogador. Região, instância global e net. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `denied` dentro da própria verificação de um provedor de permissões. |
 
+Durante o carregamento, chame `permission_register_namespace("homes.warp", granted_to)` para definir o padrão de nós de teleporte criados depois, como `homes.warp.spawn`. Use o ID do seu plugin ou um nó abaixo dele, separado por pontos. O prefixo em si não é concedido. Vale primeiro uma resposta explícita do provedor, depois um registro exato e por fim o namespace correspondente mais longo.
+
 Ainda não estão no host: `command_run_console`. Ela retorna `unsupported`.
 
 Referência (em inglês): [command](../../../../../docs/plugins/api/command.md), [permission](../../../../../docs/plugins/api/permission.md).
