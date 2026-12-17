@@ -385,7 +385,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 ## 経路探索 {#pathfinding}
 
-`find_path` が委譲せず正常に置換した場合、探索は実行しません。`provider_call_vanilla` または最後のクレームでの `provider_call_next` によるバニラへの委譲と、障害や無効な応答からのフォールバックには、カスタムコストを使わない同じバニラ探索を最大 1 回実行して使います。`node_cost` は `find_path` が処理しない探索にのみ適用します。
+`provider_call_vanilla` または最後のクレームでの `provider_call_next` は、経路ではなくバニラを示す 1 バイトの `0` を返します。プラグインはこのマーカーをそのまま返すか置き換えられますが、バニラの経路を調べたり変更したりすることはできません。チェーンの終了後、最終応答がマーカーの場合、呼び出しが失敗した場合、または応答が無効な場合、サーバーはカスタムコストなしのバニラ探索を 1 回だけ実行します。有効な置換では探索を実行しません。`node_cost` は `find_path` が処理しない探索にのみ適用します。
 
 モブの種類ごとに `pathfinding` を置換またはラップできます。`provider_claim_ops` で `find_path`、`node_cost`、または両方を選びます。複数の目標への探索はバニラのままです。
 

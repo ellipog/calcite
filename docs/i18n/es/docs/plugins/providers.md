@@ -385,7 +385,7 @@ Delegar en vanilla devuelve un marcador sin tocar el mundo. El servidor aplica l
 
 ## Búsqueda de rutas {#pathfinding}
 
-Una sustitución de `find_path` que no delega evita la búsqueda. La delegación a vanilla, mediante `provider_call_vanilla` o `provider_call_next` después de la última reclamación, y la recuperación tras un fallo o una respuesta inválida usan la misma búsqueda vanilla sin costes personalizados, como máximo una vez. `node_cost` solo interviene en búsquedas que `find_path` no intercepta.
+`provider_call_vanilla` y `provider_call_next` después de la última reclamación devuelven un único byte cero como marcador de vanilla, no una ruta. El plugin puede reenviar o reemplazar el marcador, pero no inspeccionar ni modificar la ruta vanilla. Cuando termina la cadena, el servidor ejecuta una sola búsqueda vanilla sin costes personalizados si la respuesta final es el marcador, la llamada falla o la respuesta no es válida. Una sustitución válida no ejecuta ninguna búsqueda. `node_cost` solo interviene en búsquedas que `find_path` no intercepta.
 
 Reclama `pathfinding` para un tipo de criatura en modo de reemplazo o envoltura. Usa `provider_claim_ops` para elegir `find_path`, `node_cost` o ambos. Las búsquedas con varios objetivos conservan el comportamiento vanilla.
 
