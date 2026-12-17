@@ -80,11 +80,11 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
-import plugin.block_rules.{RULE_OPS, RULE_RUNS}
+import plugin.block_rules.{RULE_OPS, RULE_RUNS, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
+import plugin.stats.{SLOT_PHYSICS_MOVE}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, spawning_handler, spawning_targets}
 import world.living.{WORKER_COMBAT_OPS}
@@ -304,6 +304,7 @@ pub enum Notice {
     /// A plugin, by ID, that `wasm-plugins=*` would run as WASM has no `plugin.wasm`, so it runs
     /// its native build (CAL-2091).
     RunsNative(String)
+    UnknownWasmPlugin(String)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
     TerrainHeapUnavailable(String)
@@ -391,8 +392,7 @@ pub struct Plugin {
     pub ready_micros: u64
     pub load_micros: u64
     pub guard: Guard
-    /// Its own time, per handler (CAL-1733), boxed: a call moves its whole `Plugin`, so the
-    /// table adds a pointer to what each call copies, not 88 bytes.
+    /// Its own time, per handler (CAL-1733).
     pub stats: Box<PluginStats>
     permission_priority: i32? = none
     storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
@@ -401,6 +401,7 @@ pub struct Plugin {
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
+    physics: Map<String, Claim> = Map<String, Claim>()
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
     spawning: Shared<Map<String, Claim>>? = none
@@ -1340,17 +1341,14 @@ fn permission_input(player: u64, node: String) -> List<u8> {
     return input
 }
 
-// During a synchronous permission query the caller's backend and guard are borrowed.
-// Lend only the selected plugin, never a pointer back into the active PluginHost.
 struct ProviderFrame {
-    plugin: Plugin?
+    plugins: PluginSlots
     bindings: Bindings
     worlds: List<(u64, String)>
     faults: List<Fault> = []
-    // Where the plugins are lent for services (CAL-1760), the provider among them in load-order
-    // slot `owner`, borrowed for each vote; 0 where the provider is lent here instead.
+    // The service frame, if any, shares availability and log bookkeeping.
     lender: u64 = 0
-    owner: usize = 0
+    owner: usize
 }
 
 struct Voter {
@@ -1362,34 +1360,26 @@ impl PermissionProvider for Voter {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ProviderFrame>().read().to_box() }
         let lender: [u64; 1] = [frame.value.lender]
-        // A provider running a service now isn't with the others, and answers nothing.
-        var borrowed: usize? = none
         if lender[0] != 0 {
             var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
-            for (k, l) in services.value.plugins.enumerate() {
-                if l.slot == frame.value.owner { borrowed = some(k) }
+            if not services.value.available(frame.value.owner) {
+                unsafe { _ = services.into_ptr() }
+                unsafe { _ = frame.into_ptr() }
+                return Answer.Default
             }
-            if let k = borrowed {
-                let l = services.value.plugins.remove(k)
-                frame.value.plugin = some(l.plugin)
-            }
+            services.value.mark_called(frame.value.owner)
             unsafe { _ = services.into_ptr() }
         }
-        let vote = frame.value.vote(player, uuid, node)
-        if let k = borrowed {
-            let p = frame.value.plugin.take()!
-            var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
-            services.value.plugins.insert(k, Lent { slot: frame.value.owner, plugin: p, called: true })
-            unsafe { _ = services.into_ptr() }
-        }
+        var p = unsafe { frame.value.plugins.at(frame.value.owner) }
+        let vote = frame.value.vote(mut p.value, player, uuid, node)
+        unsafe { _ = p.into_ptr() }
         unsafe { _ = frame.into_ptr() }
         return vote
     }
 }
 
 impl ProviderFrame {
-    fn vote(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
-        let p = mut self.plugin else return Answer.Default
+    fn vote(mut self, p: mut Plugin, player: u64, uuid: Uuid, node: String) -> Answer {
         // Whether it has time left to be asked, and what the clock decides of the call, are
         // recorded, and a replay forces them (CAL-1737).
         if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Default }
@@ -1473,19 +1463,32 @@ extern "C" fn cx_fuel_left() -> i64
 // from there (calx_rt.h).
 extern "C" fn cx_fuel_set(fuel: i64)
 
-// A plugin lent to a service frame, with its place in the load order.
-struct Lent {
-    slot: usize
-    plugin: Plugin
-    called: bool = false
+// A synchronous loan of the plugin slots, not of the host. Dispatch never resizes the list.
+struct PluginSlots {
+    base: u64
+    count: usize
 }
 
-// While a call that may call services runs (CAL-1760), the loader's other plugins are lent here,
-// never a pointer back into the active PluginHost. A service's plugin is taken out while it runs,
-// so no call reaches a plugin already running: its caller, or any caller before that.
+impl PluginSlots {
+    fn of(plugins: mut List<Plugin>) -> PluginSlots {
+        return PluginSlots { base: unsafe { u64(plugins.as_mut_ptr().addr()) }, count: plugins.len() }
+    }
+
+    // Return the temporary view with into_ptr; the list still owns the plugin.
+    unsafe fn at(self, slot: usize) -> Box<Plugin> {
+        assert(slot < self.count)
+        let cell: [u64; 1] = [self.base]
+        return unsafe { cell.as_ptr().cast<*Plugin>().read().add(slot).to_box() }
+    }
+}
+
+// The caller and each nested service are unavailable until their callbacks return.
 struct ServiceFrame {
-    plugins: List<Lent>
-    bindings: Bindings
+    plugins: PluginSlots
+    active: [usize; 1 + usize(MAX_SERVICE_DEPTH)]
+    called: List<usize> = []
+    bindings_at: u64
+    service_clock: u64
     depth: u32 = 0
     faults: List<(usize, Fault)> = []
     // When the call that runs now must end, in nanoseconds of charged time: since `began` on
@@ -1505,12 +1508,42 @@ struct ServiceFrame {
     subs: Shared<Map<u32, List<(usize, u32)>>>
 }
 
+impl ServiceFrame {
+    fn available(self, slot: usize) -> bool {
+        if slot >= self.plugins.count { return false }
+        for i in 0..=usize(self.depth) {
+            if self.active[i] == slot { return false }
+        }
+        return true
+    }
+
+    fn find(self, owner: String) -> usize? {
+        for slot in 0..self.plugins.count {
+            if not self.available(slot) { continue }
+            let p = unsafe { self.plugins.at(slot) }
+            let same = p.value.manifest.id == owner
+            unsafe { _ = p.into_ptr() }
+            if same { return some(slot) }
+        }
+        return none
+    }
+
+    fn mark_called(mut self, slot: usize) {
+        if not self.called.contains(slot) { self.called.push(slot) }
+    }
+
+    unsafe fn bindings(self) -> Box<Bindings> {
+        let cell: [u64; 1] = [self.bindings_at]
+        return unsafe { cell.as_ptr().cast<*Bindings>().read().to_box() }
+    }
+}
+
 // The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
 fn charged_ns(frame: ServiceFrame) -> u64 {
     let clock = frame.call_clock
     let now = clock.now()
     let wall = if now < frame.began.wall { 0u64 } else { now - frame.began.wall }
-    let reports = clock_ns(frame.bindings.service_clock)
+    let reports = clock_ns(frame.service_clock)
     let mine = if reports >= wall { 0u64 } else { wall - reports }
     // Under `CPU_READ_NS`, the wall time is near enough. Past it, the CPU clock is read only where
     // its last reading is that old: a later one and the time since bound the CPU time now.
@@ -1522,7 +1555,7 @@ fn charged_ns(frame: ServiceFrame) -> u64 {
 // faulted took: what its backstop holds (CAL-1967).
 fn walled_ns(frame: ServiceFrame) -> u64 {
     let wall = frame.call_clock.since(frame.began.wall)
-    let faulted = faulted_ns(frame.bindings.service_clock)
+    let faulted = faulted_ns(frame.service_clock)
     return if faulted >= wall { 0 } else { wall - faulted }
 }
 
@@ -1668,28 +1701,29 @@ struct Lending {
 // the status of a call that can't, as a service's call gets it (CAL-1760): one past the depth
 // limit, on another runtime, whose plugins the frame doesn't lend, or after a call in this
 // invocation came back `budget_exceeded`.
-fn may_lend(frame: own Box<ServiceFrame>, found: usize?) -> (Box<ServiceFrame>, i32?) {
-    let k = found ?? frame.value.plugins.len()
-    if found == none or frame.value.depth >= MAX_SERVICE_DEPTH { return (frame, some(STATUS_DENIED)) }
-    if let Backend.Foreign(_, _) = frame.value.plugins[k].plugin.backend { return (frame, some(STATUS_DENIED)) }
-    if not frame.value.plugins[k].plugin.enabled or frame.value.plugins[k].plugin.guard.disabled { return (frame, some(STATUS_STALE_HANDLE)) }
-    if frame.value.exhausted { return (frame, some(STATUS_BUDGET_EXCEEDED)) }
-    return (frame, none)
+fn may_lend(frame: ServiceFrame, found: usize?) -> i32? {
+    let k = found else return some(STATUS_DENIED)
+    if frame.depth >= MAX_SERVICE_DEPTH or not frame.available(k) { return some(STATUS_DENIED) }
+    let p = unsafe { frame.plugins.at(k) }
+    var refused: i32? = none
+    if let Backend.Foreign(_, _) = p.value.backend { refused = some(STATUS_DENIED) }
+    else if not p.value.enabled or p.value.guard.disabled { refused = some(STATUS_STALE_HANDLE) }
+    else if frame.exhausted { refused = some(STATUS_BUDGET_EXCEEDED) }
+    unsafe { _ = p.into_ptr() }
+    return refused
 }
 
 impl ServiceRouter for Router {
     fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
         let cell: [u64; 1] = [self.at]
-        let taken = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
-        var found: usize? = none
-        for (k, l) in taken.value.plugins.enumerate() {
-            if l.plugin.manifest.id == owner { found = some(k) }
-        }
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let found = frame.value.find(owner)
         // A mob AI provider's call gets no services. The host's `route` denies it first; this
         // stays as a second guard.
-        let mob = taken.value.bindings.mob != none
-        let (frame, refused) = may_lend(taken, if mob { none } else { found })
-        if let status = refused {
+        let bindings = unsafe { frame.value.bindings() }
+        let mob = bindings.value.mob != none
+        unsafe { _ = bindings.into_ptr() }
+        if let status = may_lend(frame.value, if mob { none } else { found }) {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: status }
         }
@@ -1704,27 +1738,24 @@ impl ServiceRouter for Router {
 
     fn layer(mut self, scope: u32, call: MobCall, input: List<u8>, parent: CtxToken) -> Routed {
         let cell: [u64; 1] = [self.at]
-        let taken = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         let chain = call.chain.copy() else {
-            unsafe { _ = taken.into_ptr() }
+            unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_DENIED }
         }
         let at = call.at + 1
         if at >= chain.value.len() {
-            unsafe { _ = taken.into_ptr() }
+            unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_DENIED }
         }
         let next = chain.value[at]
-        var found: usize? = none
-        for (k, l) in taken.value.plugins.enumerate() {
-            if l.slot == next.slot { found = some(k) }
-        }
-        let (frame, refused) = may_lend(taken, found)
-        if let status = refused {
+        if let status = may_lend(frame.value, some(next.slot)) {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: status }
         }
-        let owner = frame.value.plugins[found!].plugin.manifest.id.copy()
+        let p = unsafe { frame.value.plugins.at(next.slot) }
+        let owner = p.value.manifest.id.copy()
+        unsafe { _ = p.into_ptr() }
         var inner = call.copy()
         inner.claim = next.claim
         inner.seed = next.seed
@@ -1738,35 +1769,35 @@ impl ServiceRouter for Router {
             handler = String(name)
             stat = slot
         } else if call.provider == PROVIDER_BLOCK_RULES {
-            // A `block_rules` op's next layer, its own op; `neighbor_changed` is the only one this
-            // server runs (CAL-2203).
-            handler = String("block_rules.neighbor_changed")
-            stat = SLOT_BLOCK_NEIGHBOR
+            let (name, slot) = rule_handler(call.op)
+            handler = String(name)
+            stat = slot
         } else if call.provider == PROVIDER_SPAWNING {
             let (name, slot) = spawning_handler(call.op)
             handler = String(name)
             stat = slot
+        } else if call.provider == PROVIDER_PHYSICS {
+            handler = String("physics.move")
+            stat = SLOT_PHYSICS_MOVE
         } else if call.provider == PROVIDER_FLUID_RULES {
             let (name, slot) = fluid_handler(call.op)
             handler = String(name)
             stat = slot
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
-        return self.run_lent(frame, found!, scope, lending, input, parent, owner)
+        return self.run_lent(frame, next.slot, scope, lending, input, parent, owner)
     }
 
     fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed {
         let cell: [u64; 1] = [self.at]
-        let taken = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
-        var found: usize? = none
-        for (k, l) in taken.value.plugins.enumerate() {
-            if l.plugin.manifest.id == owner { found = some(k) }
-        }
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let found = frame.value.find(owner)
         // A mob AI provider's call fires no event, as it calls no service. The host's
         // `event_fire` denies it first; this stays as a second guard.
-        let mob = taken.value.bindings.mob != none
-        let (frame, refused) = may_lend(taken, if mob { none } else { found })
-        if let status = refused {
+        let bindings = unsafe { frame.value.bindings() }
+        let mob = bindings.value.mob != none
+        unsafe { _ = bindings.into_ptr() }
+        if let status = may_lend(frame.value, if mob { none } else { found }) {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: status }
         }
@@ -1780,9 +1811,10 @@ impl ServiceRouter for Router {
         var out = List<(String, u32)>()
         if let listeners = frame.value.subs.value.find(event) {
             for (slot, mask) in listeners {
-                for l in frame.value.plugins {
-                    if l.slot == slot { out.push((l.plugin.manifest.id.copy(), mask)) }
-                }
+                if not frame.value.available(slot) { continue }
+                let p = unsafe { frame.value.plugins.at(slot) }
+                out.push((p.value.manifest.id.copy(), mask))
+                unsafe { _ = p.into_ptr() }
             }
         }
         unsafe { _ = frame.into_ptr() }
@@ -1822,7 +1854,7 @@ impl Router {
         // A WebAssembly caller's import wrote what its store has left; the runtime's fuel is a
         // native caller's.
         var fuel_left = unsafe { cx_fuel_left() }
-        let fuel_cell = caller_fuel_cell(frame.value.bindings.service_clock)
+        let fuel_cell = caller_fuel_cell(frame.value.service_clock)
         let stored = clock_ns(fuel_cell)
         // Taken, so a service this call starts reads its own caller's.
         set_clock(fuel_cell, 0)
@@ -1832,7 +1864,8 @@ impl Router {
             if fuel_left < 0 or store_fuel < fuel_left { fuel_left = store_fuel }
         }
         let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
-        let budget_ns = frame.value.plugins[k].plugin.guard.left_ns(lending.budget)
+        var lent = unsafe { frame.value.plugins.at(k) }
+        let budget_ns = lent.value.guard.left_ns(lending.budget)
         let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
         let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
         let own_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
@@ -1844,25 +1877,28 @@ impl Router {
         let tape = frame.value.tape
         let (verdict, forced, slot) = tape_begin(tape, live)
         if verdict.refused {
+            unsafe { _ = lent.into_ptr() }
             frame.value.exhausted = true
             unsafe { _ = frame.into_ptr() }
             return Routed { status: STATUS_BUDGET_EXCEEDED }
         }
-        var lent = frame.value.plugins.remove(k)
         // Past its backstop it's held up, whatever its CPU time: its cap's, or the room its caller
         // has left where that's less, though never short of its cap and the grace, so a fault on
         // the wall clock is one on the CPU time too. Its own calls get what it has left of it.
-        let grace_ns = service_grace_ns(lent.plugin)
+        let grace_ns = service_grace_ns(lent.value)
         let capped_at = backstop_ns(cap_ns)
         let roomy = if room_left < capped_at { room_left } else { capped_at }
         let backstop = if roomy < cap_ns + grace_ns { cap_ns + grace_ns } else { roomy }
         var wasm = false
-        if let Backend.Wasm(_, _) = lent.plugin.backend { wasm = true }
+        if let Backend.Wasm(_, _) = lent.value.backend { wasm = true }
         let timer = frame.value.call_clock
         frame.value.deadline_ns = begun_at + cap_ns
         frame.value.room_ns = walled + backstop
         frame.value.depth += 1
-        var b = frame.value.bindings.copy()
+        frame.value.active[usize(frame.value.depth)] = k
+        let bindings = unsafe { frame.value.bindings() }
+        var b = bindings.value.copy()
+        unsafe { _ = bindings.into_ptr() }
         b.service_fuel = verdict.fuel
         b.service_cap_ns = if forced { 0u64 } else { cap_ns }
         b.service_backstop_ns = if forced { 0u64 } else { backstop }
@@ -1884,7 +1920,7 @@ impl Router {
         var fault: Fault? = none
         var ran: Outcome? = none
         if let token = begun {
-            b.plugin = u32.wrap(lent.slot)
+            b.plugin = u32.wrap(k)
             b.event = lending.event.copy()
             b.net = NetCall()
             b.service_ctx = token.raw
@@ -1894,11 +1930,11 @@ impl Router {
             // its fuel alone stopping it. One stopped at its cap never settled: it decides on the
             // milliseconds the recording ran it on, or, where a recording kept none, as a call that
             // ran on its whole budget.
-            _ = lent.plugin.guard.take_clock()
-            let live_ms = lent.plugin.guard.budget_ms(lending.budget)
+            _ = lent.value.guard.take_clock()
+            let live_ms = lent.value.guard.budget_ms(lending.budget)
             if forced {
                 let recorded = if verdict.clock.ms > 0 or verdict.end == ROUTE_RAN { verdict.clock } else { Clocked { ms: i64.wrap((budget_ns + 999999) / 1000000) } }
-                lent.plugin.guard.force_clock(some(recorded))
+                lent.value.guard.force_clock(some(recorded))
             }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
@@ -1913,11 +1949,11 @@ impl Router {
             let caller_fuel = if layer { unsafe { cx_fuel_left() } } else { -1 }
             let called = timer.stamp()
             // A layer's status is its own, as any `mob_ai` call's, and a negative one faults it.
-            let out = invoke_backend(mut lent.plugin, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer)
+            let out = invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer)
             if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
             let ran_ns = timer.since(called.wall)
             let nested_ns = clock_ns(b.nest)
-            var clocked = lent.plugin.guard.take_clock()
+            var clocked = lent.value.guard.take_clock()
             // One stopped at its cap kept no clock. The milliseconds it ran on go on the tape, as a
             // layer's on its tick budget are what it has left of it, which a replay's own time
             // wouldn't give again (CAL-1800).
@@ -1938,12 +1974,12 @@ impl Router {
             let end = if forced { verdict.end } else if out.outer and (wasm or not held_up) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
-                failed = some(if held_up and spent <= cap_ns + grace_ns { lent.plugin.guard.held_up(lending.handler, wall_ns, backstop) } else { lent.plugin.guard.overran(lending.handler, spent, cap_ns) })
+                failed = some(if held_up and spent <= cap_ns + grace_ns { lent.value.guard.held_up(lending.handler, wall_ns, backstop) } else { lent.value.guard.overran(lending.handler, spent, cap_ns) })
             }
             // Stopping a WASM call poisons its instance: it gets a fresh one, as a pooled worker
             // does. A replay's gets one too, whether or not its own run was stopped.
             if end == ROUTE_CAPPED {
-                if let Backend.Wasm(w, _) = mut lent.plugin.backend { w.reset_global() }
+                if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the call's time too.
             let took = timer.since(called.wall)
@@ -1973,7 +2009,7 @@ impl Router {
             // Its row: all of the call, its fault report and fresh instance included, less the
             // plugin calls in it, with an overrun counted as running out of budget (CAL-1733).
             set_clock(b.nest, outer_ns + took)
-            if out.ran { lent.plugin.stats.value.record(lending.stat, if took > nested_ns { took - nested_ns } else { 0 }, fault_class(failed)) }
+            if out.ran { lent.value.stats.value.record(lending.stat, if took > nested_ns { took - nested_ns } else { 0 }, fault_class(failed)) }
             let (over, negative) = match failed {
                 some(f) => (f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel, f.kind == FaultKind.Failed),
                 none => (false, false),
@@ -1986,7 +2022,7 @@ impl Router {
             var kept = not dropped and failed == none and out.status != none and out.code() >= 0
             routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if dropped or over { STATUS_BUDGET_EXCEEDED } else if negative and out.status != none { out.code() } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
-                let result = plugin_output(lent.plugin)
+                let result = plugin_output(lent.value)
                 if result.len() > MAX_SERVICE_BYTES {
                     kept = false
                     routed.status = STATUS_SERVICE_FAILED
@@ -1999,9 +2035,9 @@ impl Router {
             resumed.value.end_service(token, mark, kept)
             unsafe { _ = resumed.into_ptr() }
             fault = failed
-            lent.called = true
             if kept { ran = some(out) }
         }
+        unsafe { _ = lent.into_ptr() }
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         back.value.depth -= 1
         back.value.deadline_ns = deadline
@@ -2010,14 +2046,14 @@ impl Router {
         // import wrote, which this one took (CAL-2085).
         if lending.event != none and stored > 0 { set_clock(fuel_cell, stored) }
         if routed.status == STATUS_BUDGET_EXCEEDED { back.value.exhausted = true }
-        if let f = fault { back.value.faults.push((lent.slot, f)) }
+        if let f = fault { back.value.faults.push((k, f)) }
         if let out = ran {
-            routed.players = ordered_players(out.effects, lent.slot)
+            routed.players = ordered_players(out.effects, k)
             routed.effects = out.effects.copy()
             routed.effects.players = []
             routed.effects.service_players = []
         }
-        back.value.plugins.insert(k, lent)
+        if begun != none { back.value.mark_called(k) }
         unsafe { _ = back.into_ptr() }
         return routed
     }
@@ -2349,6 +2385,7 @@ pub struct PluginHost {
     /// How many times the enabled plugins' path edits have changed, as `goal_version` counts goal
     /// edits' (CAL-2138).
     pub path_version: u64 = 0
+    pub physics_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2722,6 +2759,13 @@ impl PluginHost {
             }
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, wasm_missed: pick == WasmPick.Native })
         }
+        if peek_native {
+            for id in self.settings.wasm_only {
+                if id != "*" and not seen.contains(id.copy()) {
+                    self.notices.push(Notice.UnknownWasmPlugin(id.copy()))
+                }
+            }
+        }
         return out
     }
 
@@ -2946,6 +2990,8 @@ impl PluginHost {
                     p.spawning = some(Shared(registration.spawning.copy()))
                     self.spawning_dirty = true
                 }
+                p.physics = registration.physics.copy()
+                if not p.physics.is_empty() { self.physics_version += 1 }
                 if not registration.fluid_rules.is_empty() {
                     p.fluid_rules = some(Shared(registration.fluid_rules.copy()))
                     self.fluid_dirty = true
@@ -3245,6 +3291,27 @@ impl PluginHost {
         return false
     }
 
+    pub fn physics_chains(self) -> List<(String, List<(usize, AbiHandle)>)> {
+        var selection = Selection()
+        var keys = Set<String>()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.physics.is_empty() { continue }
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.physics.copy() })
+            enabled.insert(i)
+            for (key, _) in p.physics { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var result = List<(String, List<(usize, AbiHandle)>)>()
+        for key in ordered {
+            let chain = selection.op_chain(key.copy(), PROVIDER_PHYSICS_OP_MOVE, enabled)
+            if not chain.is_empty() { result.push((key.copy(), chain)) }
+        }
+        return result
+    }
+
     pub fn fluid_rule_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
         if not self.fluid_dirty { return self.fluid_chains.copy() }
         self.fluid_dirty = false
@@ -3280,7 +3347,6 @@ impl PluginHost {
         self.fluid_chains = some(Shared(out))
         return self.fluid_chains.copy()
     }
-
     /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
     /// chain by its ID (CAL-2203): the claims that run for that block, each with its plugin's
     /// index, empty for an op none covers or this server doesn't run. Whether an ID is a block is
@@ -3945,7 +4011,7 @@ impl PluginHost {
         return true
     }
 
-    // Restore any borrowed plugin first: claims use permanent load-order slots.
+    // Disable only after callbacks have released the slot.
     fn disable_plugin(mut self, i: usize) {
         if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
         let id = self.plugins[i].manifest.id.copy()
@@ -3961,6 +4027,7 @@ impl PluginHost {
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
+        if not self.plugins[i].physics.is_empty() { self.physics_version += 1 }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         if self.plugins[i].spawning != none { self.spawning_dirty = true }
@@ -4034,19 +4101,12 @@ impl PluginHost {
         let owner = usize(winner!)
         var bindings = self.bindings.copy()
         if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
-        let frame = ProviderFrame { plugin: some(self.plugins.remove(owner)), bindings: bindings, worlds: self.dimensions.copy() }
-        var returned = unsafe {
-            let ptr = Box(frame).into_ptr()
-            self.bindings.voter = some(Voter { at: u64(ptr.addr()) })
-            ptr.to_box()
-        }
-        let at = if owner < i { i - 1 } else { i }
-        let out = invoke(mut self.plugins[at], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
+        var frame = ProviderFrame { plugins: PluginSlots.of(mut self.plugins), owner: owner, bindings: bindings, worlds: self.dimensions.copy() }
+        self.bindings.voter = some(Voter { at: unsafe { u64(addr_of(mut frame).addr()) } })
+        let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         self.bindings.voter = none
-        var provider = returned.value.plugin.take()!
-        self.drain_logs(mut provider)
-        self.plugins.insert(owner, provider)
-        for f in returned.value.faults {
+        drain_logs_into(mut self.notices, mut self.plugins[owner])
+        for f in frame.faults {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
             if f.disabled { self.disable_plugin(owner) }
         }
@@ -4836,57 +4896,38 @@ impl PluginHost {
     // permission provider `voter` among them, voting from there. Its services' faults are
     // settled once the call has ended with the services.
     fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
-        var caller = self.plugins.remove(i)
-        var others = List<Lent>()
-        while let p = self.plugins.pop() {
-            others.push(Lent { slot: 0, plugin: p })
-        }
-        others.reverse()
-        for k in 0..others.len() {
-            others[k].slot = if k >= i { k + 1 } else { k }
-        }
+        let plugins = PluginSlots.of(mut self.plugins)
         // The time of service calls that faulted, kept out of each caller's own, then that of every
         // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
         // (CAL-1760), then the stalls the first holds, which a backstop counts (CAL-1967).
         var clock: [u64; 4] = [0, 0, 0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
-        let left = caller.guard.left_ns(budget)
-        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: caller.guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy() }
-        var lent_at = 0u64
-        var frame = unsafe {
-            let ptr = Box(lent).into_ptr()
-            lent_at = u64(ptr.addr())
-            ptr.to_box()
-        }
+        let left = self.plugins[i].guard.left_ns(budget)
+        var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
+        active[0] = i
+        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy() }
+        let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
         var provider: Box<ProviderFrame>? = none
         if let owner = voter {
             var bindings = self.bindings.copy()
             if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
-            let votes = ProviderFrame { plugin: none, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, owner: usize(owner) }
+            let votes = ProviderFrame { plugins: plugins, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, owner: usize(owner) }
             provider = some(unsafe {
                 let ptr = Box(votes).into_ptr()
                 self.bindings.voter = some(Voter { at: u64(ptr.addr()) })
                 ptr.to_box()
             })
-            frame.value.bindings.voter = self.bindings.voter.copy()
         }
         self.bindings.router = some(Router { at: lent_at })
-        let out = invoke(mut caller, mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
+        let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
         self.bindings.router = none
         self.bindings.voter = none
         self.bindings.service_clock = 0
-        var back = List<Lent>()
-        while let l = frame.value.plugins.pop() {
-            back.push(l)
+        frame.called.sort()
+        for called in frame.called {
+            drain_logs_into(mut self.notices, mut self.plugins[called])
         }
-        // Popped again, they come back in load order.
-        while let l = back.pop() {
-            var p = l.plugin
-            if l.called { self.drain_logs(mut p) }
-            self.plugins.push(p)
-        }
-        self.plugins.insert(i, caller)
-        self.service_faults.extend(frame.value.faults)
+        self.service_faults.extend(frame.faults)
         if let votes = provider {
             let owner = usize(voter!)
             for f in votes.value.faults {
@@ -6392,6 +6433,10 @@ impl PluginHost {
         let registration = out.effects.load.take()
         if problem == none {
             let owner = u32.wrap(i)
+            if self.bindings.auth_owner == some(owner) {
+                let reclaimed = if let reg = registration { reg.auth_claimed } else { false }
+                if not reclaimed { problem = some(Problem.ReloadRegistries) }
+            }
             if let reg = registration {
                 if not reg.custom.reload_matches(owner) or not reg.hooks.reload_matches(owner) {
                     problem = some(Problem.ReloadRegistries)
@@ -6452,6 +6497,7 @@ impl PluginHost {
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
+            fresh.physics = reg.physics.copy()
             fresh.mob_ai = not reg.mob_ai.is_empty()
             if fresh.mob_ai {
                 var place = 0usize
@@ -6496,6 +6542,7 @@ impl PluginHost {
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
+        if not old.physics.is_empty() or not fresh.physics.is_empty() { self.physics_version += 1 }
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
@@ -6701,6 +6748,8 @@ pub struct Driver {
     /// wherever the driver is.
     pub rule_time: i64 = -1
     pub rule_count: u64 = 0
+    pub physics_time: i64 = -1
+    pub physics_count: u64 = 0
 }
 
 impl NetPlugins for Driver {

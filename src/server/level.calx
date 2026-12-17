@@ -93,7 +93,8 @@ import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import world.level_queue.{LevelQueue, QueueEntry}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, facing_steps, lid_grown}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, TravelCalls, facing_steps, lid_grown}
+import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{Entities, EntityTicking}
 import world.body.{HOSTILE_SOURCE}
@@ -156,7 +157,7 @@ import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RuleAction, RuleCall, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
@@ -1751,6 +1752,10 @@ impl RegionReadCaches {
 
 pub struct Level {
     region_reads: RegionReadCaches? = none
+    spawn_inputs: Shared<SpawnInputs>? = none
+    spawn_ordinal: usize = 0
+    spawn_biome: (i32, i32, i32, i32)? = none
+    spawn_actor: u32 = GLOBAL
     /// The tickets and players, and the chunks' holders.
     pub dm: DistanceManager
     /// The chunks the server's thread last asked for, `lastChunkPos`, and the `UNKNOWN` tickets
@@ -2712,6 +2717,8 @@ pub struct Level {
     /// may hurt an entity a claim covers on the server's thread and takes away after; none
     /// otherwise, and always on a worker's view of it, whose mobs no such claim covers (CAL-2186).
     pub plugin_combat: dyn CombatCalls? = none
+    pub physics_types: Shared<Map<u32, List<(usize, u64)>>>? = none
+    pub plugin_physics: dyn TravelCalls? = none
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view and a dry run's have the live level's (CAL-2201).
     pub block_rules: BlockRules = BlockRules {}
@@ -7005,14 +7012,32 @@ impl Level {
         }
         let some_env = self.env.copy()
         let shared = some_env else return false
+        self.random_tick_hit(ticks, shared.value, state, flags, x, y, z, p)
+        return true
+    }
+
+    fn random_tick_hit(mut self, ticks: RandomTicks, env: Env, state: u32, flags: u32, x: i32, y: i32, z: i32, p: i64) {
         push_context_values("random_tick", [p])
-        match ticks.tick_flagged(shared.value, mut self, state, flags, x, y, z) {
+        var vanilla_block = true
+        if self.block_rules.on and flags & RANDOMLY_TICKING != 0 {
+            let block = env.facts.block(state)
+            if self.block_rules.claims(block, RULE_RANDOM_TICK) {
+                match self.call_block_rule(RuleAsk.RandomTick(RandomTickAsk { state: state, block: block, x: x, y: y, z: z })) {
+                    RuleAction.Vanilla => {},
+                    RuleAction.Keep => vanilla_block = false,
+                    RuleAction.Set(s) => {
+                        vanilla_block = false
+                        _ = self.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
+                    },
+                }
+            }
+        }
+        match ticks.tick_flagged(env, mut self, state, flags, x, y, z, vanilla_block: vanilla_block) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
         pop_context()
-        if flags & RANDOMLY_TICKING != 0 { self.ask_block(shared.value.facts, BLOCK_RANDOM_TICK, state, x, y, z, 0, false) }
-        return true
+        if vanilla_block and flags & RANDOMLY_TICKING != 0 { self.ask_block(env.facts, BLOCK_RANDOM_TICK, state, x, y, z, 0, false) }
     }
 
     /// Precipitation in the column at `x`, `z`, as `tickPrecipitation` brings it, `p`'s own,
@@ -7240,13 +7265,7 @@ impl Level {
             }
             if let t = ticks {
                 if let shared = env {
-                    push_context_values("random_tick", [p])
-                    match t.tick_flagged(shared.value, mut self, state, flags, wx, wy, wz) {
-                        ok => {},
-                        err(thrown) => self.report(thrown.message),
-                    }
-                    pop_context()
-                    if flags & RANDOMLY_TICKING != 0 { self.ask_block(shared.value.facts, BLOCK_RANDOM_TICK, state, wx, wy, wz, 0, false) }
+                    self.random_tick_hit(t, shared.value, state, flags, wx, wy, wz, p)
                 }
             }
             if self.has_drops() or self.has_events() or self.portal_spawned != none or not self.queue.is_empty() {
@@ -12821,7 +12840,7 @@ impl Level {
     fn neighbour_update_with(mut self, e: Env, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let block = e.facts.block(state)
         if self.block_rules.on and self.block_rules.claims(block, RULE_NEIGHBOR) {
-            match self.rule_neighbor(NeighborAsk { state: state, block: block, x: x, y: y, z: z, source: source, moved: moved, o: o }) {
+            match self.call_block_rule(RuleAsk.Neighbor(NeighborAsk { state: state, block: block, x: x, y: y, z: z, source: source, moved: moved, o: o })) {
                 RuleAction.Vanilla => {},
                 RuleAction.Keep => return,
                 RuleAction.Set(s) => {
@@ -12852,13 +12871,13 @@ impl Level {
         self.queue.push(QueueEntry.Callback(BlockAsk { bit: bit, x: x, y: y, z: z, state: state, other: other, moved: moved, orientation: orientation }))
     }
 
-    // What the chain for `ask`'s claimed block answers to `neighbor_changed`: vanilla where no
+    // What the chain for `ask`'s claimed block answers: vanilla where no
     // plugin can be asked, each counted: with no caller, as on a worker's view or outside a phase;
     // while the host is in another plugin's call; or through a caller still pointing where the
     // network's driver was before a mob's turn took it or gave it back. The first and last panic
     // with `strict_rules`. A dry run's view asks none and counts nothing: the live level would ask,
     // so the run stops, `dry_ruled`, and what it was for goes ahead live (CAL-1685).
-    fn rule_neighbor(mut self, ask: NeighborAsk) -> RuleAction {
+    fn call_block_rule(mut self, ask: RuleAsk) -> RuleAction {
         if self.mining_view {
             self.dry_ruled = true
             return RuleAction.Vanilla
@@ -12867,10 +12886,11 @@ impl Level {
         let here = unsafe { u64(addr_of(mut self).addr()) }
         let time = self.game_time
         var made: RuleCall? = none
-        if let calls = mut self.rule_calls { made = some(calls.neighbor_changed(ask, here, time)) }
+        if let calls = mut self.rule_calls { made = some(calls.call_rule(ask, here, time)) }
         let call = made else {
             if self.strict_rules {
-                panic("a claimed block's neighbor_changed was reached at {ask.x}, {ask.y}, {ask.z} with no plugin caller")
+                let (_, x, y, z) = ask.target()
+                panic("a claimed block's rule was reached at {x}, {y}, {z} with no plugin caller")
             }
             self.rule_skips.no_caller += 1
             return RuleAction.Vanilla
@@ -12880,7 +12900,8 @@ impl Level {
             RuleCall.MidCall => self.rule_skips.mid_call += 1,
             RuleCall.Lent => {
                 if self.strict_rules {
-                    panic("a claimed block's neighbor_changed at {ask.x}, {ask.y}, {ask.z} was called through a caller pointing where the network's driver was before a mob's turn took it or gave it back")
+                    let (_, x, y, z) = ask.target()
+                    panic("a claimed block's rule at {x}, {y}, {z} was called through a caller pointing where the network's driver was before a mob's turn took it or gave it back")
                 }
                 self.rule_skips.lent += 1
             },
@@ -21501,8 +21522,61 @@ impl Level {
     }
 }
 
+pub struct SpawnInputs {
+    nearby: OpenHashSet<i64>
+    inhabited: OpenHashMap<i64, i64>
+    order: OpenHashMap<i64, usize>
+    ticking: OpenHashSet<i64>
+    referenced: OpenHashSet<i64>
+    owners: Shared<Owners>
+    dim: usize
+}
+
+impl Level {
+    pub fn snapshot_spawn_inputs(mut self, chunks: List<ChunkPos>) -> Shared<SpawnInputs> {
+        var order = OpenHashMap<i64, usize>()
+        for (i, pos) in chunks.enumerate() {
+            order.insert(pos.pack(), i)
+        }
+        var referenced = OpenHashSet<i64>()
+        for (key, index) in self.columns.rests.index {
+            if not index.references.is_empty() {
+                referenced.insert(key)
+            }
+        }
+        let nearby = self.dm.spawn_nearby_chunks()
+        let reads = self.region_reads else panic("missing region read owners")
+        return Shared(SpawnInputs { nearby: nearby, inhabited: self.inhabited.copy(), order: order, ticking: self.entity_listed.copy(), referenced: referenced, owners: reads.owners.copy(), dim: reads.dim })
+    }
+
+    pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
+        self.mob_view(mut view, terrain)
+        view.value.spawn_inputs = some(inputs.copy())
+        view.value.zoom_seed = self.zoom_seed
+        view.value.spawn_actor = actor
+    }
+
+    pub fn set_spawn_ordinal(mut self, ordinal: usize) {
+        self.spawn_ordinal = ordinal
+    }
+}
+
 // Collisions see the full chunks, as `getChunkForCollisions` gives them.
 impl SpawnLevel for Level {
+    fn spawn_charge_biome(mut self, x: i32, y: i32, z: i32) -> i32 {
+        return self.biome_unasked(x, y, z)
+    }
+
+    fn spawn_owner(self, x: i32, z: i32) -> u32 {
+        if let inputs = self.spawn_inputs {
+            return inputs.value.owners.value.of(inputs.value.dim, x >> 4, z >> 4)
+        }
+        if let reads = self.region_reads {
+            return reads.owners.value.of(reads.dim, x >> 4, z >> 4)
+        }
+        return GLOBAL
+    }
+
     fn spawn_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.collision_state(x, y, z) ?? AIR_STATE
     }
@@ -21557,7 +21631,31 @@ impl SpawnLevel for Level {
 
     fn biome(mut self, x: i32, y: i32, z: i32) -> i32 {
         self.ask_biomes(x >> 2, z >> 2)
+        if let (bx, by, bz, biome) = self.spawn_biome {
+            if (x, y, z) == (bx, by, bz) {
+                return biome
+            }
+        }
         return self.biome_unasked(x, y, z)
+    }
+
+    fn spawn_biome_pending(self, x: i32, y: i32, z: i32) -> bool {
+        if self.spawn_inputs == none or self.block_biome_loaded(x, y, z) >= 0 {
+            return false
+        }
+        let (qx, qy, qz) = corner(self.zoom_seed, x, y, z)
+        return self.noise_biome(qx, qy, qz) < 0
+    }
+
+    fn spawn_biome_answer(mut self, x: i32, y: i32, z: i32, biome: i32) {
+        self.spawn_biome = some((x, y, z, biome))
+    }
+
+    fn spawn_structure_local(self, x: i32, z: i32) -> bool {
+        if let inputs = self.spawn_inputs {
+            return self.spawn_owner(x, z) == self.spawn_actor and not inputs.value.referenced.contains(ChunkPos.containing(f64(x), f64(z)).pack())
+        }
+        return false
     }
 
     fn biome_loaded(self, x: i32, y: i32, z: i32) -> i32 {
@@ -21577,6 +21675,30 @@ impl SpawnLevel for Level {
     // `getUncachedNoiseBiome`, as `quart_sourced` does.
     fn noise_biome(self, qx: i32, qy: i32, qz: i32) -> i32 {
         let pos = ChunkPos { x: qx >> 2, z: qz >> 2 }
+        if let t = self.terrain {
+            if let ct = t.value.columns.chunk(pos.pack()) {
+                if ct.value.full or ct.value.biomes {
+                    if let c = ct.value.live {
+                        return i32.wrap(c.value.noise_biome(qx & 3, qy, qz & 3))
+                    }
+                    if let SlotView.Saved(c) = ct.value.slot {
+                        return i32.wrap(c.value.noise_biome(qx & 3, qy, qz & 3))
+                    }
+                    if let SlotView.Flat = ct.value.slot {
+                        if let f = t.value.columns.flat {
+                            return i32.wrap(f.value.noise_biome(qx & 3, qy, qz & 3))
+                        }
+                    }
+                    return -1
+                }
+            }
+            if not self.makes_terrain {
+                if let f = t.value.columns.flat {
+                    return i32.wrap(f.value.noise_biome(qx & 3, qy, qz & 3))
+                }
+            }
+            return -1
+        }
         if not self.full(pos) and not self.in_region(pos) and not self.init_bodies.contains(pos.pack()) and not self.border_body(pos.pack()) {
             // A flat world's chunks all have its fixed source's biome, which a chunk not held
             // gives too, `getUncachedNoiseBiome`. A level that generates has its flat body only
@@ -21611,18 +21733,36 @@ impl SpawnLevel for Level {
     // A chunk whose entities are in the tick list, `canSpawnEntitiesInChunk`, as the entity
     // manager's sections tick once the chunk's full status comes to `ENTITY_TICKING` (D452).
     fn entities_tick(self, chunk_x: i32, chunk_z: i32) -> bool {
-        return self.entity_listed.contains(ChunkPos { x: chunk_x, z: chunk_z }.pack())
+        let k = ChunkPos { x: chunk_x, z: chunk_z }.pack()
+        if let inputs = self.spawn_inputs {
+            return inputs.value.ticking.contains(k)
+        }
+        return self.entity_listed.contains(k)
     }
 
     // `hasPlayersNearby(...).toBoolean(true)`: unless no player's within 8 chunks (CAL-156).
     fn players_near(mut self, chunk_x: i32, chunk_z: i32) -> bool {
-        return self.dm.players_nearby(ChunkPos { x: chunk_x, z: chunk_z }.pack()) != Nearby.No
+        let k = ChunkPos { x: chunk_x, z: chunk_z }.pack()
+        if let inputs = self.spawn_inputs {
+            return inputs.value.nearby.contains(k)
+        }
+        return self.dm.players_nearby(k) != Nearby.No
     }
 
     fn inhabited_at(self, chunk_x: i32, chunk_z: i32) -> i64? {
         let pos = ChunkPos { x: chunk_x, z: chunk_z }
         if not self.full(pos) {
             return none
+        }
+        if let inputs = self.spawn_inputs {
+            let k = pos.pack()
+            let before = inputs.value.inhabited.get(k) ?? 0
+            if let i = inputs.value.order.get(k) {
+                if i <= self.spawn_ordinal {
+                    return some(before + 1)
+                }
+            }
+            return some(before)
         }
         return some(self.inhabited_time(pos))
     }
@@ -27169,6 +27309,15 @@ pub enum Push {
 }
 
 impl CollisionBlocks for Level {
+    fn claims_travel(self, kind: u32) -> bool {
+        return self.plugin_physics != none and self.serial_travel(kind)
+    }
+
+    fn travel_motion(self, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+        let caller = self.plugin_physics else return none
+        return caller.move(subject, wanted)
+    }
+
     fn has_moving(self) -> bool {
         return not self.motions.is_empty()
     }
@@ -27694,6 +27843,11 @@ impl PortalLevel for Level {
 }
 
 impl EntityTicking for Level {
+    fn serial_travel(self, kind: u32) -> bool {
+        let types = self.physics_types else return false
+        return types.value.contains(kind)
+    }
+
     fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
         return self.listed(chunk_x, chunk_z) and self.dm.in_entity_ticking_range(ChunkPos { x: chunk_x, z: chunk_z }.pack())
     }

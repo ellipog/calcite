@@ -59,7 +59,7 @@ permissions = "ranks"
 | `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，或对 `*` 的 `"block_rules"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用（它的 `sense` 和 `act`，或 `"combat"` 或 `"block_rules"` 操作）之外调用，或在其中一次里第二次调用（在 `"combat"` 操作中包括之后的 `provider_call_vanilla`），返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"`、`"combat"` 或 `"block_rules"` 调用之外指定其他提供者的声明，返回 `unsupported`。在 `"combat"` 或 `"block_rules"` 操作中，输入不是该操作的完整输入时返回 `bad_layout`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
-| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"` 或 `"fluid_rules"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。对 `"combat"` 声明，`@override` 上的 `ops:` 会替你调用它。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"`、`"block_rules"` 或 `"fluid_rules"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。对 `"combat"` 和 `"block_rules"` 的声明，`@override` 上的 `ops:` 会替你调用它。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
@@ -67,7 +67,7 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
-宿主尚未实现：`auth_complete`。它返回 `unsupported`。
+一个拥有 `providers` 和 `auth` 权限的插件可以在替换模式下以空目标声明 `auth`。`login` 操作只处理离线模式的直连登录，不处理 Mojang 验证或 Velocity 转发。必须在回调返回前调用 `auth_complete`。拒绝时会发送给定的原因；没有决定或插件出错时将拒绝登录。通过验证的档案仍需经过封禁、白名单、人数上限和重复登录检查。不支持稍后完成决定。
 
 ## 权限检查 {#permission-checks}
 
@@ -349,7 +349,7 @@ pub struct Steady {
 }
 
 // Redstone lamps stay as they are when a block beside them changes.
-@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true, ops: 1)
 pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
     return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
 }
@@ -361,7 +361,9 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - `keep`：什么都不运行，方块保持原样。自定义方块的 `neighbor` 回调也不运行。
 - `set`：方块变成回答中的状态，与 `setBlock` 使用标志 3 时相同，其他任何东西都不运行，包括回调。
 
-`random_tick`（操作 1）和 `redstone_power`（操作 2）可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#block_rules)给出了每个操作的输入和输出字节。
+`random_tick`（操作 1）接收 `BlockTickCall`，返回相同的 `BlockRuleAnswer`。只有原本就会收到随机刻的状态才会触发此操作。对于自定义方块，只有 `vanilla` 会执行模板逻辑，再执行 `random_tick` 回调。流体仍会根据随机刻命中时的状态单独执行自己的随机刻。
+
+`redstone_power`（操作 2）可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#block_rules)给出了每个操作的输入和输出字节。
 
 每个操作运行该方块的链：先是它的包装，`priority` 最高者在前，其次是先加载的插件；然后是一个替换，按[谁胜出](#who-wins)所述选出；最后是原版。`plugins/overrides.toml` 中的 `[block_rules]` 为某个方块指定替换，如 `"minecraft:redstone_lamp" = "steady"`。一层最多可以调用它的部件的 `call_next` 和 `call_vanilla` 各一次。原版的回答总是 `vanilla`，原版的代码在链返回后运行，因此把每个操作都传下去的链不会改变任何东西。一个游戏刻运行的是在它开始时已启用的插件的声明。
 
@@ -389,22 +391,24 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
-| `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
+| `"physics"` | `providers` | 0 `move` | 由服务器控制且已被提供器声明的生物在碰撞前的移动。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水和熔岩的计划扩散。见[流体规则](#fluid-rules)。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
-| `"auth"` | `providers` | 0 `login` | 代替 Mojang 会话服务器做出登录决定。提供者通过 `auth_complete` 做出决定。 |
+| `"auth"` | `providers`, `auth` | 0 `login` | 离线模式直连登录的自定义身份。 |
 | `"permissions"` | `providers` | 0 `check` | 权限检查。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"spawning"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"spawning"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 和 `random_tick` 会被调用。
 
 为 `spawning` 的 `natural` 声明 `minecraft:monster` 等带命名空间的生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。仅在类别满足条件或特殊生成到期时调用。上限只读。两种操作均返回二进制 NBT 列表（空列表阻止本次生成），或返回字节 `0` 交给原版。委托返回该标记，不会在调用中生成实体。刷怪笼、试炼刷怪笼、矿车、袭击及区块生成时的刷怪不在此范围内。
 
 替换巡逻队时，首个通过检查的掠夺者担任队长，服务器按原版方式初始化这些掠夺者。替换行商时，服务器为每个通过检查的行商设置家园、为它牵引的两只羊驼寻找生成位置，并重置行商生成概率。
+
+`"physics"` 在已声明类型的、由服务器控制的生物自行移动时，于碰撞检测前调用 `move`。请声明具体的原版生物类型。包装层按优先级和加载顺序运行，之后运行选中的替代实现。只读调用接收生物的实时快照和预期位移。返回每轴最多 10 格的有限向量，或在不改变原位移的情况下委托。无效结果回退到原版行为。碰撞、坠落伤害、方块效果以及玩家、载具和弹射物的移动不变。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

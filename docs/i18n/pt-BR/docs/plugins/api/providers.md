@@ -94,7 +94,7 @@ Fórmulas de dano, armadura, encantamento, repulsão, varredura, escudo e invuln
 
 ## physics
 
-Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projéteis.
+Deslocamento de criaturas reivindicadas e controladas pelo servidor. Gravidade, arrasto, empuxo de fluidos e voo de projéteis não têm pontos de extensão separados aqui.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -102,11 +102,11 @@ Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projétei
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Move uma entidade por um tick. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O movimento a aplicar, como `Vec3`. |
+| `move` | 0 | Executa antes da colisão durante o deslocamento próprio de uma criatura reivindicada. O vanilla retorna o movimento pretendido e o host mantém as colisões e os efeitos da queda. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O deslocamento a tentar como um `Vec3` finito de até 10 blocos por eixo, salvo se não for alterado. |
 
 ## block_rules
 
-Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um único bloco, nunca `*`. É possível reivindicar um bloco personalizado antes de seu plugin registrá-lo. Se o alvo não for um bloco ao fim dos registros de todos os plugins, a reivindicação não tem efeito. Cada operação executa a cadeia onde rodaria o código vanilla: primeiro as camadas de encapsulamento por prioridade decrescente e, no empate, por ordem de carregamento; depois a substituição escolhida entre plugins por `[block_rules]` em `plugins/overrides.toml`; por último, o jogo vanilla. Valem as reivindicações dos plugins habilitados no início do tick ou, entre ticks, no início da tarefa. O servidor executa `neighbor_changed`; mantém as reivindicações das outras operações sem chamá-las. A resposta vanilla não executa nada dentro da chamada. O código do bloco roda após o retorno da cadeia, portanto delegar todas as operações não muda nada. Falha, tempo esgotado, erro ou resposta fora do intervalo usa a resposta vanilla.
+Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um único bloco, nunca `*`. É possível reivindicar um bloco personalizado antes de seu plugin registrá-lo. Se o alvo não for um bloco ao fim dos registros de todos os plugins, a reivindicação não tem efeito. Cada operação executa a cadeia onde rodaria o código vanilla: primeiro as camadas de encapsulamento por prioridade decrescente e, no empate, por ordem de carregamento; depois a substituição escolhida entre plugins por `[block_rules]` em `plugins/overrides.toml`; por último, o jogo vanilla. Valem as reivindicações dos plugins habilitados no início do tick ou, entre ticks, no início da tarefa. O servidor executa `neighbor_changed` e `random_tick`; mantém as reivindicações de `redstone_power` sem chamá-las. A resposta vanilla não executa nada dentro da chamada. O código do bloco roda após o retorno da cadeia, portanto delegar todas as operações não muda nada. Falha, tempo esgotado, erro ou resposta fora do intervalo usa a resposta vanilla.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um �
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | Um vizinho do bloco mudou: o `neighborChanged` do jogo vanilla, para cada atualização de vizinho. `set` define o bloco como `setBlock` com os sinalizadores 3. O modelo do bloco personalizado e depois seu callback `neighbor` só rodam com `vanilla`; com `keep` ou `set` nenhum dos dois roda. | O ID da operação como `u32` little-endian, seguido de um `BlockNeighborCall`. | Um `BlockRuleAnswer`. A resposta do jogo vanilla é `vanilla`. Uma ação desconhecida ou um `set` de um estado inexistente no servidor está fora do intervalo. |
-| `random_tick` | 1 | Um bloco recebeu um tick aleatório. | O ID da operação, seguido de um composto NBT com `pos` e `state`. | Nada. |
+| `random_tick` | 1 | Um estado que já recebe ticks aleatórios recebeu um. A reivindicação não faz um estado receber ticks. `set` coloca o bloco com os indicadores 3. Em blocos personalizados, o modelo e o callback `random_tick` só rodam com `vanilla`. O fluido ainda recebe seu tick aleatório separado, com base no estado selecionado para o tick. | O ID da operação como `u32` little-endian, seguido de um `BlockTickCall`. | Um `BlockRuleAnswer`. A resposta vanilla é `vanilla`. Uma ação desconhecida ou um `set` para um estado que o servidor não tem fica fora do intervalo. |
 | `redstone_power` | 2 | A potência que o bloco emite em uma face. | O ID da operação, seguido de um composto NBT com `pos`, `state` e `face`. | A potência como `i32` little-endian. |
 
 ## loot
@@ -156,7 +156,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 ## auth
 
-Decide o login no lugar dos servidores de sessão da Mojang. É compatível com o encaminhamento por proxy e permite entrar por pontes em modo offline ou com contas personalizadas.
+Identidade personalizada apenas para logins diretos no modo offline, com as capacidades `providers` e `auth`. Somente um plugin pode reivindicar todo o provedor no modo de substituição. A autenticação da Mojang e o encaminhamento do Velocity não o chamam. O perfil passa pelas verificações normais de admissão.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Decide o login no lugar dos servidores de sessão da Mojang. É compatível com 
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Um cliente está entrando. | O ID da operação, seguido de um composto NBT com `name`, `address` e os dados de `forwarded`. | Nada. Decida com `auth_complete` nesta chamada ou em uma posterior. |
+| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` (long), `name` e `address` (strings). | Nada. Decida com `auth_complete` nesta chamada. |
 
 ## permissions
 

@@ -229,7 +229,7 @@ Returns 0 on success.
 
 ## auth_complete
 
-Decides a login as the claimed authentication provider.
+Decides a login during its auth provider call. The decision applies only if the callback succeeds; returning without a decision refuses the login.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,9 +241,9 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection logging in. |
+| `connection` | [`handle:connection`](README.md#handles) | The connection logging in, or the current connection handle. |
 | `accept` | `bool` | Let them in. |
-| `profile` | `bytes` | An NBT compound: `uuid`, `name` and `properties`, or the refusal's text component under `reason`. |
+| `profile` | `bytes` | An unnamed NBT compound: `uuid` (four-int array), `name` (string) and `properties` (list of compounds with string `name`, `value` and optional `signature`), or the refusal's text component under `reason`. |
 
 Returns 0 on success.
 
