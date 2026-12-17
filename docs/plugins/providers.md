@@ -59,7 +59,7 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, a `"mob_ai"` claim on `*` or on a type that isn't a goal-driven mob, a `"combat"` claim on a target other than `*`, `minecraft:player` or a mob type, or a `"block_rules"` claim on `*`. `bad_argument` for a `"permissions"` or `"worldgen"` wrap, a `"permissions"` target other than everything, a `"worldgen"` or `"combat"` target that isn't `*` or a namespaced ID, or a `"mob_ai"` or `"block_rules"` target that isn't a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
 | `provider_call_next(provider, input)` | The next layer's output for the current operation, run with `input`. `provider` is the claim the call came for. See [Wraps](#wraps). | `wrong_phase` outside the claim's own calls, its `sense` and `act` or a `"combat"` or `"block_rules"` op, or for a second call in one, which in a `"combat"` op includes a `provider_call_vanilla` after it. `stale_handle` in a call for any claim but its own, or for a next layer whose plugin was disabled. `unsupported` outside a `"mob_ai"`, `"combat"` or `"block_rules"` call, for another provider's claim. `bad_layout` in a `"combat"` or `"block_rules"` op for an input that isn't a whole input of that op. `denied` past the depth limit. `budget_exceeded` or `service_failed` as [Wraps](#wraps) says, and the next layer's own error. |
 | `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation, skipping the rest of the chain. | As `provider_call_next`, without the errors of a next layer. |
-| `provider_claim_ops(provider, ops)` | Nothing. Limits a `"combat"`, `"block_rules"` or `"fluid_rules"` claim to the ops `ops` names, `1 << op` for each, as [Combat](#combat) says. For a `"combat"` claim, `ops:` on `@override` makes the call for you. | `unsupported` for another provider's claim. `bad_handle` for a handle that isn't a claim. `bad_argument` for 0 or a bit for an op the provider doesn't have. `stale_handle` for another plugin's claim. `wrong_phase` after load. |
+| `provider_claim_ops(provider, ops)` | Nothing. Limits a `"combat"`, `"block_rules"` or `"fluid_rules"` claim to the ops `ops` names, `1 << op` for each, as [Combat](#combat) says. For combat and block rules, `ops:` on `@override` makes the call for you. | `unsupported` for another provider's claim. `bad_handle` for a handle that isn't a claim. `bad_argument` for 0 or a bit for an op the provider doesn't have. `stale_handle` for another plugin's claim. `wrong_phase` after load. |
 | `permission_invalidate()` | Nothing. Every cached permission answer expires and online players get fresh command trees. Call it after a player's ranks change. | `denied` unless this plugin is the permissions provider in use, or when called during a permission check. |
 | `goal_remove(target, selector, goal, priority)` | Nothing. Takes a goal out of a mob type's goals, as [Mob goals](#mob-goals) says. | `missing_capability` without `providers`. `not_found` for a name no vanilla goal has. `unsupported` for a type that isn't a goal-driven mob, such as a villager. `bad_argument` for a selector other than 0 or 1, `*` or a target that isn't a namespaced ID, or a priority under -1. `conflict` for a goal an earlier edit covers. `wrong_phase` after load. |
 | `goal_move(target, selector, goal, priority, to)` | Nothing. Gives the goal the priority `to`. | As `goal_remove`, and `bad_argument` for a `to` under 0. |
@@ -349,7 +349,7 @@ pub struct Steady {
 }
 
 // Redstone lamps stay as they are when a block beside them changes.
-@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true, ops: 1)
 pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
     return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
 }
@@ -361,7 +361,9 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - `keep`: nothing runs, and the block stays as it is. A custom block's `neighbor` callback doesn't run either.
 - `set`: the block becomes the answer's state, as `setBlock` does with flags 3, and nothing else runs, the callback included.
 
-`random_tick`, op 1, and `redstone_power`, op 2, can be claimed but aren't called yet. The [provider reference](api/providers.md#block_rules) gives each op's input and output bytes.
+`random_tick`, op 1, takes a `BlockTickCall` and returns the same `BlockRuleAnswer`. It runs only for states that already tick randomly. For a custom block, only `vanilla` runs its template and then its `random_tick` callback. The fluid still gets its separate random tick based on the state at the hit.
+
+`redstone_power`, op 2, can be claimed but isn't called yet. The [provider reference](api/providers.md#block_rules) gives each op's input and output bytes.
 
 Each op runs the block's chain: its wraps, the highest `priority` first and then the plugin that loaded first; then one replacement, picked as [Who wins](#who-wins) says; then vanilla. `[block_rules]` in `plugins/overrides.toml` pins the replacement for a block, as `"minecraft:redstone_lamp" = "steady"`. A layer can call its part's `call_next` and `call_vanilla` at most once each. Vanilla's answer is always `vanilla`, and vanilla's code runs once the chain returns, so a chain that hands every op on changes nothing. A tick runs the claims of the plugins enabled as it starts.
 
@@ -401,7 +403,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` is called.
+Routed today: `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` and `random_tick` are called.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Calls happen only on eligible categories or due special attempts. Caps are read-only. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla; delegation returns the marker without spawning inside the call. Blocks, trial spawners, minecarts, raids and chunk-generation spawning are not routed.
 

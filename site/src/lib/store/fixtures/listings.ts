@@ -38,6 +38,7 @@ export const RELEASES: ApiListing[] = [...INDEX.releases]
 			published: { [entry.approval.version]: AS_OF - (INDEX.sequence - order) * DAY },
 			icon: id.length % 2 ? image(`${id}-icon`, 512, 512) : null,
 			gallery: Array.from({ length: shots }, (_, n) => image(`${id}-${n}`, 1920, 1080, `${entry.name} screenshot ${n + 1}`)),
+			video: null,
 			description: id === DESCRIBED ? `# ${entry.name}\n\nRun \`/ferry\` to carry a pillow.\n` : null,
 			commands: id === DESCRIBED ? ['/ferry', '/ferry list'] : [],
 			trailer: id === DESCRIBED ? 'https://example.invalid/pillowferry/video' : null,

@@ -90,7 +90,7 @@ Calcite looks for the exact path for the server's OS and CPU. For a multi-platfo
 
 ## Accepted form and names
 
-`--pack-plugin` packs `plugin.toml`, `plugin.wasm` and the `native/`, `src/`, `data/` and `assets/` directories, and leaves out everything else. It stops at a link or other special file, at a file or directory in them whose name starts with `.`, such as `.gitkeep` or `.DS_Store`, at a file in `native/` other than a `.so`, `.dll` or `.dylib` directly in it, and at a `plugin.toml` that isn't UTF-8. Leave the directory unchanged until packing ends: a file swapped for a link meanwhile can be packed as the file the link leads to.
+`--pack-plugin` packs `plugin.toml`, `plugin.wasm` and the `native/`, `src/`, `data/` and `assets/` directories, skipping names that start with `.`, such as `.gitkeep`, `.DS_Store` or `.git/`. It stops at a link or other special file that isn't skipped, at a file in `native/` other than a `.so`, `.dll` or `.dylib` directly in it, and at a `plugin.toml` that isn't UTF-8. Leave the directory unchanged until packing ends: a file swapped for a link meanwhile can be packed as the file the link leads to.
 
 Calcite loads a bundle only if every path in it follows these rules:
 
