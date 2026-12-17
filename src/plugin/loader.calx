@@ -83,7 +83,8 @@ import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDG
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
+import plugin.stats.{SLOT_PHYSICS_MOVE}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, spawning_handler, spawning_targets}
 import world.living.{WORKER_COMBAT_OPS}
@@ -321,6 +322,7 @@ pub enum Notice {
     /// A plugin, by ID, that `wasm-plugins=*` would run as WASM has no `plugin.wasm`, so it runs
     /// its native build (CAL-2091).
     RunsNative(String)
+    UnknownWasmPlugin(String)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
     TerrainHeapUnavailable(String)
@@ -417,6 +419,7 @@ pub struct Plugin {
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
+    physics: Map<String, Claim> = Map<String, Claim>()
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
     spawning: Shared<Map<String, Claim>>? = none
@@ -1809,6 +1812,9 @@ impl ServiceRouter for Router {
             let (name, slot) = spawning_handler(call.op)
             handler = String(name)
             stat = slot
+        } else if call.provider == PROVIDER_PHYSICS {
+            handler = String("physics.move")
+            stat = SLOT_PHYSICS_MOVE
         } else if call.provider == PROVIDER_FLUID_RULES {
             let (name, slot) = fluid_handler(call.op)
             handler = String(name)
@@ -2415,6 +2421,7 @@ pub struct PluginHost {
     /// How many times the enabled plugins' path edits have changed, as `goal_version` counts goal
     /// edits' (CAL-2138).
     pub path_version: u64 = 0
+    pub physics_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2788,6 +2795,13 @@ impl PluginHost {
             }
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, wasm_missed: pick == WasmPick.Native })
         }
+        if peek_native {
+            for id in self.settings.wasm_only {
+                if id != "*" and not seen.contains(id.copy()) {
+                    self.notices.push(Notice.UnknownWasmPlugin(id.copy()))
+                }
+            }
+        }
         return out
     }
 
@@ -3012,6 +3026,8 @@ impl PluginHost {
                     p.spawning = some(Shared(registration.spawning.copy()))
                     self.spawning_dirty = true
                 }
+                p.physics = registration.physics.copy()
+                if not p.physics.is_empty() { self.physics_version += 1 }
                 if not registration.fluid_rules.is_empty() {
                     p.fluid_rules = some(Shared(registration.fluid_rules.copy()))
                     self.fluid_dirty = true
@@ -3311,6 +3327,27 @@ impl PluginHost {
         return false
     }
 
+    pub fn physics_chains(self) -> List<(String, List<(usize, AbiHandle)>)> {
+        var selection = Selection()
+        var keys = Set<String>()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.physics.is_empty() { continue }
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.physics.copy() })
+            enabled.insert(i)
+            for (key, _) in p.physics { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var result = List<(String, List<(usize, AbiHandle)>)>()
+        for key in ordered {
+            let chain = selection.op_chain(key.copy(), PROVIDER_PHYSICS_OP_MOVE, enabled)
+            if not chain.is_empty() { result.push((key.copy(), chain)) }
+        }
+        return result
+    }
+
     pub fn fluid_rule_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
         if not self.fluid_dirty { return self.fluid_chains.copy() }
         self.fluid_dirty = false
@@ -3346,7 +3383,6 @@ impl PluginHost {
         self.fluid_chains = some(Shared(out))
         return self.fluid_chains.copy()
     }
-
     /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
     /// chain by its ID (CAL-2203): the claims that run for that block, each with its plugin's
     /// index, empty for an op none covers or this server doesn't run. Whether an ID is a block is
@@ -4027,6 +4063,7 @@ impl PluginHost {
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
+        if not self.plugins[i].physics.is_empty() { self.physics_version += 1 }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         if self.plugins[i].spawning != none { self.spawning_dirty = true }
@@ -6438,6 +6475,10 @@ impl PluginHost {
         var registration = out.effects.load.take()
         if problem == none {
             let owner = u32.wrap(i)
+            if self.bindings.auth_owner == some(owner) {
+                let reclaimed = if let reg = registration { reg.auth_claimed } else { false }
+                if not reclaimed { problem = some(Problem.ReloadRegistries) }
+            }
             if let reg = registration {
                 if not reg.custom.reload_matches(owner) or not reg.hooks.reload_matches(owner) {
                     problem = some(Problem.ReloadRegistries)
@@ -6516,6 +6557,7 @@ impl PluginHost {
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
+            fresh.physics = reg.physics.copy()
             fresh.mob_ai = not reg.mob_ai.is_empty()
             if fresh.mob_ai {
                 var place = 0usize
@@ -6560,6 +6602,7 @@ impl PluginHost {
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
+        if not old.physics.is_empty() or not fresh.physics.is_empty() { self.physics_version += 1 }
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
@@ -6765,6 +6808,8 @@ pub struct Driver {
     /// wherever the driver is.
     pub rule_time: i64 = -1
     pub rule_count: u64 = 0
+    pub physics_time: i64 = -1
+    pub physics_count: u64 = 0
 }
 
 impl NetPlugins for Driver {

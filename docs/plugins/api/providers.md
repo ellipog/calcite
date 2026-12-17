@@ -94,7 +94,7 @@ Damage, armor, enchantment, knockback, sweep, shield and invulnerability formula
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+Travel displacement for claimed server-controlled mobs. Gravity, drag, fluid pushing and projectile flight are not separate hooks here.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Entity movement, gravity, drag, fluid pushing and projectile flight.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | Runs before collision during a claimed mob's own travel. Vanilla returns the wanted motion. The host retains collision and fall effects. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The displacement to try as a finite `Vec3`, at most 10 blocks per axis unless unchanged. |
 
 ## block_rules
 
@@ -156,7 +156,7 @@ Villager and wandering trader offers.
 
 ## auth
 
-Login decisions in place of Mojang's session servers, compatible with proxy forwarding, so offline-mode bridges or custom accounts can log players in.
+Custom identity for direct offline-mode logins only, with both the providers and auth capabilities. One plugin may claim the whole provider in replace mode; a second claim conflicts. Mojang authentication and Velocity forwarding never call it. The resulting profile goes through the normal server admission checks.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Login decisions in place of Mojang's session servers, compatible with proxy forw
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A client is logging in. | The op ID, then an NBT compound: `name`, `address` and `forwarded` data. | Nothing. Decide with `auth_complete`, in this call or a later one. |
+| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` (long), `name` and `address` (strings). | Nothing. Decide with `auth_complete` in this call. |
 
 ## permissions
 
