@@ -97,6 +97,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `team_format(team, color, prefix, suffix)` | チームの色（0 から 15、リセットは -1）と、メンバーの名前の前後に付けるマークアップを設定します。ほかのチームオプションは変わりません。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前、範囲外の色、または 256 バイトを超えるプレフィックスやサフィックスは `bad_argument`。 |
 | `player_set_team(player, team)` | プレイヤーをチームに移動します。`""` の場合はチームから外します。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前は `bad_argument`。オンラインでないプレイヤーは `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
+
+`player_prefix(player)` は、プレイヤーのスナップショットからプラグインの有効な接頭辞を NBT テキストコンポーネントとして読み取ります。スコアボードのチームやキュー内の変更は含みません。`[AFK]` のような一時的な接頭辞には、`virtual` 権限で `player_set_prefix_layer(player, prefix)` を使います。新しいレイヤーほど先に表示され、基本の接頭辞が最後になります。レイヤーを更新しても順番は変わらず、`""` で自分のレイヤーだけを解除できます。切断時、プラグインのアンロード時、または再読み込み成功時にレイヤーは削除されます。
 | `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
