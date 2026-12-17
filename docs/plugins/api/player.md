@@ -646,3 +646,102 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 | `points` | `i32` | Experience points to add. A negative amount takes points away, from 0 up. |
 
 Returns 0 on success.
+
+## player_send_title
+
+Sends title timings, then the subtitle and title, to one player after a successful call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 178 | 1.1 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `title` | `bytes` | Title as an NBT text component, or empty bytes to leave it unchanged. |
+| `subtitle` | `bytes` | Subtitle as an NBT text component, or empty bytes to leave it unchanged. |
+| `fade_in` | `i32` | Nonnegative fade-in time in ticks. |
+| `stay` | `i32` | Nonnegative stay time in ticks. |
+| `fade_out` | `i32` | Nonnegative fade-out time in ticks. |
+
+Returns 0 on success.
+
+## player_clear_title
+
+Clears one player's title and subtitle after a successful call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 179 | 1.1 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `reset` | `bool` | Also reset the timings to client defaults. |
+
+Returns 0 on success.
+
+## player_food
+
+Reads a player's food level and saturation, including changes staged by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.1 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:FoodStatus`](types.md#foodstatus). The food level and saturation.
+
+## player_set_food
+
+Sets food and saturation after a successful call and synchronizes the client. Does not change exhaustion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.1 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `food` | `i32` | Food level from 0 through 20. |
+| `saturation` | `f32` | Saturation from 0 through the food level. |
+
+Returns 0 on success.
+
+## player_open_book
+
+Opens a written book for one player after a successful call without changing their inventory. The client sends no page-turn or close event.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.1 | region | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `book` | `bytes` | A written-book item stack as an unnamed NBT compound with written_book_content. Pages are sent as provided. |
+
+Returns 0 on success.

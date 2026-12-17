@@ -646,3 +646,102 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 | `points` | `i32` | Puntos de experiencia que se añaden. Una cantidad negativa quita puntos, sin bajar de 0. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_send_title
+
+Tras una llamada exitosa, envía al jugador los tiempos, el subtítulo y el título.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 178 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `title` | `bytes` | Título como componente de texto NBT, o bytes vacíos para dejarlo sin cambios. |
+| `subtitle` | `bytes` | Subtítulo como componente de texto NBT, o bytes vacíos para dejarlo sin cambios. |
+| `fade_in` | `i32` | Duración no negativa de la aparición en ticks. |
+| `stay` | `i32` | Duración no negativa de la visualización en ticks. |
+| `fade_out` | `i32` | Duración no negativa de la desaparición en ticks. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_clear_title
+
+Borra el título y el subtítulo del jugador tras una llamada exitosa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 179 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `reset` | `bool` | Restablece también los tiempos predeterminados del cliente. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_food
+
+Lee el alimento y la saturación del jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: [`layout:FoodStatus`](types.md#foodstatus). El nivel de alimento y la saturación.
+
+## player_set_food
+
+Tras una llamada exitosa, fija el alimento y la saturación y sincroniza el cliente. No cambia el agotamiento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.1 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `food` | `i32` | Nivel de alimento de 0 a 20. |
+| `saturation` | `f32` | Saturación de 0 al nivel de alimento. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_open_book
+
+Tras una llamada exitosa, abre un libro escrito para el jugador sin cambiar su inventario. El cliente no notifica cambios de página ni el cierre.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.1 | region | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `book` | `bytes` | Un libro escrito como compuesto NBT sin nombre con written_book_content. Las páginas se envían tal como se proporcionan. |
+
+Devuelve 0 si la operación se completa correctamente.

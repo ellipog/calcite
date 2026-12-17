@@ -905,3 +905,12 @@ El comerciante cuyo menú de comercio tiene abierto un jugador, tal como estaba 
 | `level` | `i32` | 12 | El nivel de un aldeano, de 1 a 5, 0 para un comerciante ambulante. |
 | `flags` | `u32` | 16 | Bits: 1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### FoodStatus
+
+El nivel de alimento y la saturación del jugador. 8 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Nivel de alimento de 0 a 20. |
+| `saturation` | `f32` | 4 | Saturación de 0 al nivel de alimento. |

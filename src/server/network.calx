@@ -96,7 +96,7 @@ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
-import plugin.abi_v1.{Abilities as PluginAbilities, Merchant as PluginMerchant}
+import plugin.abi_v1.{Abilities as PluginAbilities, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
@@ -25343,6 +25343,7 @@ impl Network {
                 online[i].region = owners.get(online_slots[i]) ?? 0
                 if let c = mut self.connections[online_slots[i]] {
                     online[i].abilities = plugin_abilities(c.player.abilities)
+                    online[i].food = PluginFoodStatus { food: c.player.status.food, saturation: c.player.status.saturation }
                     online[i].gliding = gliding(c)
                     online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
@@ -26895,6 +26896,7 @@ impl Network {
                 PlayerChange.Teleport(_, _) => true,
                 PlayerChange.Mode(_, _) => true,
                 PlayerChange.Abilities(_, _) => true,
+                PlayerChange.Food(_, _) => true,
                 _ => false,
             }
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
@@ -28414,6 +28416,51 @@ impl Network {
                 let d = c.player.dim
                 self.connections[slot] = some(c)
                 self.send_level_events(d)
+            },
+            PlayerChange.Food(raw, status) => {
+                let slot = self.plugin_teleport_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                if c.player.status.food != status.food or c.player.status.saturation != status.saturation {
+                    c.player.status.food = status.food
+                    c.player.status.saturation = status.saturation
+                    self.sync_health(mut c, true)
+                }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.Title(raw, title, subtitle, fade_in, stay, fade_out) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.send(mut c, ClientboundSetTitlesAnimation { fade_in: fade_in, stay: stay, fade_out: fade_out }, State.Play)
+                if not subtitle.is_empty() {
+                    var reader = Reader.new(subtitle.copy())
+                    if let ok(text) = Component.read(mut reader) {
+                        self.send(mut c, ClientboundSetSubtitleText { text: text }, State.Play)
+                    }
+                }
+                if not title.is_empty() {
+                    var reader = Reader.new(title.copy())
+                    if let ok(text) = Component.read(mut reader) {
+                        self.send(mut c, ClientboundSetTitleText { text: text }, State.Play)
+                    }
+                }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.ClearTitle(raw, reset) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.send(mut c, ClientboundClearTitles { reset: reset }, State.Play)
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.OpenBook(raw, book) => {
+                let slot = self.plugin_teleport_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                let item = self.sent_stack(some(book.copy()))
+                let original = self.sent_stack(held_marked(c, 0))
+                let held = c.player.selected
+                self.send(mut c, ClientboundSetPlayerInventory { slot: held, stack: item }, State.Play)
+                self.send(mut c, ClientboundOpenBook { hand: 0 }, State.Play)
+                self.send(mut c, ClientboundSetPlayerInventory { slot: held, stack: original }, State.Play)
+                self.connections[slot] = some(c)
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -77151,6 +77198,19 @@ impl Network {
         return self.chunks_around(con.player.dim, about)
     }
 
+    fn sync_health(mut self, con: mut Connection, force: bool = false) {
+        let health = con.player.entity_data.float(HEALTH)
+        let s = con.player.status
+        let zero = s.saturation == 0.0f32
+        if force or health != s.sent_health or s.food != s.sent_food or zero != s.sent_saturation_zero {
+            let (food, saturation) = (s.food, s.saturation)
+            self.send(mut con, ClientboundSetHealth { health: health, food: food, saturation: saturation }, State.Play)
+            con.player.status.sent_health = health
+            con.player.status.sent_food = food
+            con.player.status.sent_saturation_zero = zero
+        }
+    }
+
     // `doTick`: the player's own tick, `player_own_tick`, but for a spectator touching a chunk
     // that isn't loaded, `touchingUnloadedChunk` (CAL-614); then what of the maps they carry
     // changed, their health, food and experience sent where they changed, the criteria, and
@@ -77165,16 +77225,7 @@ impl Network {
         self.map_updates(mut con)
         // `ClientboundSetHealthPacket` where their health or food changed, or their saturation
         // ran out or came back; `ClientboundSetExperiencePacket` where their experience did.
-        let health = con.player.entity_data.float(HEALTH)
-        let s = con.player.status
-        let zero = s.saturation == 0.0f32
-        if health != s.sent_health or s.food != s.sent_food or zero != s.sent_saturation_zero {
-            let (food, saturation) = (s.food, s.saturation)
-            self.send(mut con, ClientboundSetHealth { health: health, food: food, saturation: saturation }, State.Play)
-            con.player.status.sent_health = health
-            con.player.status.sent_food = food
-            con.player.status.sent_saturation_zero = zero
-        }
+        self.sync_health(mut con)
         self.record_criteria(mut con)
         if con.player.status.xp_total != con.player.status.sent_xp {
             let t = con.player.status

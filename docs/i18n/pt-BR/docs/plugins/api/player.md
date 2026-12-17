@@ -646,3 +646,102 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 | `points` | `i32` | Pontos de experiência a adicionar. Um valor negativo remove pontos, sem passar de 0. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_send_title
+
+Após uma chamada bem-sucedida, envia ao jogador os tempos, o subtítulo e o título.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 178 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `title` | `bytes` | Título como componente de texto NBT, ou bytes vazios para mantê-lo. |
+| `subtitle` | `bytes` | Subtítulo como componente de texto NBT, ou bytes vazios para mantê-lo. |
+| `fade_in` | `i32` | Duração não negativa da entrada, em ticks. |
+| `stay` | `i32` | Duração não negativa da exibição, em ticks. |
+| `fade_out` | `i32` | Duração não negativa da saída, em ticks. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_clear_title
+
+Limpa o título e o subtítulo do jogador após uma chamada bem-sucedida.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 179 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `reset` | `bool` | Também restaura os tempos padrão do cliente. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_food
+
+Lê o nível de alimento e a saturação, incluindo mudanças desta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: [`layout:FoodStatus`](types.md#foodstatus). O nível de alimento e a saturação.
+
+## player_set_food
+
+Após uma chamada bem-sucedida, define o nível de alimento e a saturação e sincroniza o cliente. Não muda a exaustão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.1 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `food` | `i32` | Nível de alimento de 0 a 20. |
+| `saturation` | `f32` | Saturação de 0 até o nível de alimento. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_open_book
+
+Após uma chamada bem-sucedida, abre um livro escrito para o jogador sem mudar seu inventário. O cliente não notifica mudanças de página nem o fechamento.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.1 | region | `virtual` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `book` | `bytes` | Um livro escrito como composto NBT sem nome com written_book_content. As páginas são enviadas como fornecidas. |
+
+Retorna 0 se a operação for bem-sucedida.

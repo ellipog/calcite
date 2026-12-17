@@ -646,3 +646,102 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 | `points` | `i32` | 要增加的经验值。负数会扣除经验值，最低到 0。 |
 
 成功时返回 0。
+
+## player_send_title
+
+调用成功后，依次向玩家发送显示时长、副标题和标题。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 178 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `title` | `bytes` | NBT 文本组件形式的标题；传入空字节序列则保持不变。 |
+| `subtitle` | `bytes` | NBT 文本组件形式的副标题；传入空字节序列则保持不变。 |
+| `fade_in` | `i32` | 非负的淡入时长，以刻为单位。 |
+| `stay` | `i32` | 非负的停留时长，以刻为单位。 |
+| `fade_out` | `i32` | 非负的淡出时长，以刻为单位。 |
+
+成功时返回 0。
+
+## player_clear_title
+
+调用成功后清除玩家的标题和副标题。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 179 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `reset` | `bool` | 同时将显示时长恢复为客户端默认值。 |
+
+成功时返回 0。
+
+## player_food
+
+读取玩家的饥饿值和饱和度，包括本次调用中已暂存的修改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： [`layout:FoodStatus`](types.md#foodstatus). 饥饿值和饱和度。
+
+## player_set_food
+
+调用成功后设置饥饿值和饱和度，并同步客户端。不修改消耗度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.1 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `food` | `i32` | 饥饿值，范围为 0 到 20。 |
+| `saturation` | `f32` | 饱和度，范围为 0 到当前饥饿值。 |
+
+成功时返回 0。
+
+## player_open_book
+
+调用成功后为玩家打开成书，不改变其物品栏。客户端不会报告翻页或关闭操作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.1 | region | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `book` | `bytes` | 包含 written_book_content 的无名 NBT 复合标签，表示成书物品。书页按传入内容发送。 |
+
+成功时返回 0。

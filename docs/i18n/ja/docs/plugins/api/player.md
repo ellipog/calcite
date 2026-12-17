@@ -646,3 +646,102 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 | `points` | `i32` | 加える経験値。負の値なら 0 を下限として減らします。 |
 
 成功時は 0 を返します。
+
+## player_send_title
+
+呼び出しが成功すると、表示時間、サブタイトル、タイトルの順にプレイヤーへ送信します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 178 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `title` | `bytes` | NBT テキストコンポーネントのタイトル。空のバイト列なら変更しません。 |
+| `subtitle` | `bytes` | NBT テキストコンポーネントのサブタイトル。空のバイト列なら変更しません。 |
+| `fade_in` | `i32` | フェードインの時間（0 以上のティック数）。 |
+| `stay` | `i32` | 表示時間（0 以上のティック数）。 |
+| `fade_out` | `i32` | フェードアウトの時間（0 以上のティック数）。 |
+
+成功時は 0 を返します。
+
+## player_clear_title
+
+呼び出しが成功すると、プレイヤーのタイトルとサブタイトルを消します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 179 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `reset` | `bool` | 表示時間もクライアントの初期値に戻します。 |
+
+成功時は 0 を返します。
+
+## player_food
+
+プレイヤーの満腹度と隠し満腹度を読み取ります。同じ呼び出し内での変更も反映します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: [`layout:FoodStatus`](types.md#foodstatus). 満腹度と隠し満腹度。
+
+## player_set_food
+
+呼び出しが成功すると満腹度と隠し満腹度を設定し、クライアントと同期します。疲労度は変更しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.1 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `food` | `i32` | 0～20 の満腹度。 |
+| `saturation` | `f32` | 0 から満腹度までの隠し満腹度。 |
+
+成功時は 0 を返します。
+
+## player_open_book
+
+呼び出しが成功すると、インベントリを変えずに署名済みの本を開きます。ページ移動や閉じる操作はクライアントから通知されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.1 | region | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `book` | `bytes` | written_book_content を持つ署名済みの本を表す無名の NBT コンパウンド。ページは渡されたまま送信されます。 |
+
+成功時は 0 を返します。

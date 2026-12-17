@@ -905,3 +905,12 @@ The merchant whose trading menu a player has open, as it was when the call was m
 | `level` | `i32` | 12 | A villager's level, 1 to 5, 0 for a wandering trader. |
 | `flags` | `u32` | 16 | Bits: 1 a villager, not a wandering trader; 2 it has a job site. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### FoodStatus
+
+A player's food level and saturation. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Food level from 0 through 20. |
+| `saturation` | `f32` | 4 | Saturation from 0 through the food level. |

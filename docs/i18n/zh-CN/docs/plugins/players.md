@@ -107,4 +107,12 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `session_op` 从不在申请后授予，即使是受信任的插件也不例外。由管理员在 `plugins/capabilities.toml` 中授予。
 
+## 标题、饥饿值与成书
+
+ABI 1.1 中，`player_send_title` 依次发送显示时长（以刻为单位）、副标题和标题。文本使用 NBT 文本组件；传入空字节序列将保留该行。`player_clear_title` 清除两行，也可恢复默认时长。
+
+`player_food` 返回饥饿值（0 到 20）和饱和度（0 到当前饥饿值），包括本次调用中的修改。`player_set_food` 需要 `world_write`，会同步客户端，但不会修改消耗度。
+
+具备 `virtual` 能力时，`player_open_book` 可打开以 NBT 物品形式提供的成书，不改变玩家物品栏。客户端不会发送翻页或关闭通知。若需要玩家确认操作，请使用[对话框](virtual-objects.md)。
+
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。
