@@ -693,6 +693,14 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                 t.insert("item", stack)
             }
         }
+        // A brushable block's side it was first brushed from, `Direction.LEGACY_ID_CODEC`, read
+        // last, after its loot table and item; it isn't saved, and a value that isn't a number is
+        // reported.
+        if kind == "minecraft:brushable_block" and data.contains("hit_direction") {
+            if data["hit_direction"].number_int() == none {
+                failed_field(mut problems, data, "hit_direction", String("Not a number"))
+            }
+        }
         if kind == "minecraft:hopper" {
             t.insert("TransferCooldown", Tag.Int(int_in(mut problems, data, "TransferCooldown", -1)))
         }
@@ -771,8 +779,8 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         // the earlier ones', as `apply2stable` joins them (CAL-906).
         var cursors = List<Tag>()
         if data.contains("cursors") {
-            match data["cursors"] {
-                Tag.List(l) => {
+            match tag_list(data["cursors"]) {
+                some(l) => {
                     var errors = List<String>()
                     for c in l {
                         if cursors.len() < 32 {
@@ -790,7 +798,7 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                         failed_field(mut problems, data, "cursors", joined_errors(errors))
                     }
                 },
-                other => failed_field(mut problems, data, "cursors", "Not a list: {other.to_snbt()}"),
+                none => failed_field(mut problems, data, "cursors", "Not a list: {data["cursors"].to_snbt()}"),
             }
         }
         t.insert("cursors", Tag.List(cursors))
@@ -813,30 +821,39 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
         // The record `ItemStack.CODEC` reads, and how long its song has played, kept only for a
         // record with a song the world has, `JukeboxSong.fromStack`, that hasn't finished,
         // `setSongWithoutPlaying`, as `saveAdditional` writes it only while there's a song
-        // (CAL-1021).
+        // (CAL-1021). The ticks and playlist position are read with `getLongOr` and `getIntOr`,
+        // each reporting a field that isn't a number, in that order after the record.
+        var record: Tag? = none
         if data.contains("RecordItem") {
-            if let record = try field_stack(data, "RecordItem", items, mut problems) {
-                var kept: i64? = none
-                if data.contains("ticks_since_song_started") {
-                    if let ticks = data["ticks_since_song_started"].long_value() {
-                        if let c = items {
-                            if let song = c.value.songs().of(record.copy()) {
-                                if not song.finished(ticks) {
-                                    kept = some(ticks)
-                                }
-                            }
+            record = try field_stack(data, "RecordItem", items, mut problems)
+        }
+        var ticks: i64? = none
+        if data.contains("ticks_since_song_started") {
+            if numeric_at(data, "ticks_since_song_started", mut problems) {
+                ticks = data["ticks_since_song_started"].long_value()
+            }
+        }
+        if let r = record {
+            var kept: i64? = none
+            if let given = ticks {
+                if let c = items {
+                    if let song = c.value.songs().of(r.copy()) {
+                        if not song.finished(given) {
+                            kept = some(given)
                         }
                     }
                 }
-                t.insert("RecordItem", record)
-                if let ticks = kept {
-                    t.insert("ticks_since_song_started", Tag.Long(ticks))
-                }
+            }
+            t.insert("RecordItem", r)
+            if let kept_ticks = kept {
+                t.insert("ticks_since_song_started", Tag.Long(kept_ticks))
             }
         }
         if data.contains("playlist_position") {
-            if let pp = data["playlist_position"].int_value() {
-                t.insert("playlist_position", Tag.Int(pp))
+            if numeric_at(data, "playlist_position", mut problems) {
+                if let pp = data["playlist_position"].int_value() {
+                    t.insert("playlist_position", Tag.Int(pp))
+                }
             }
         }
         return t
@@ -1071,19 +1088,31 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
     if kind == "minecraft:lectern" {
         // The book `ItemStack.CODEC` reads, written back, which `resolveBook` leaves as it is in a
         // chunk that's generating, with no level; and the page `Mth.clamp`ed to the book's
-        // pages, which is -1 for a book with none.
+        // pages, which is -1 for a book with none. The page is read with `getIntOr` even where
+        // the book doesn't read, so its problem follows the book's.
+        var book: Tag? = none
         if data.contains("Book") {
-            let read = try field_stack(data, "Book", items, mut problems)
-            let book = read else return t
-            let pages = page_count(book, items)
-            t.insert("Book", book)
-            t.insert("Page", Tag.Int(int_in(mut problems, data, "Page", 0).max(0).min((pages - 1).max(0))))
+            book = try field_stack(data, "Book", items, mut problems)
+        }
+        let page = int_in(mut problems, data, "Page", 0)
+        if let b = book {
+            let pages = page_count(b, items)
+            t.insert("Book", b)
+            t.insert("Page", Tag.Int(page.max(0).min((pages - 1).max(0))))
         }
         return t
     }
     if kind == "minecraft:vault" {
         // The config read back through its codec, or the default; the shared and server data
-        // read back through theirs, each field left out at its default (CAL-458).
+        // read back through theirs, each field left out at its default (CAL-458). The server
+        // data, config and shared data are read in that order, so their failed decodes are
+        // reported in that order.
+        if data.contains("server_data") {
+            match data["server_data"] {
+                Tag.Compound(_) => t.insert("server_data", Tag.Compound(try vault_server(data["server_data"], items))),
+                other => failed_field(mut problems, data, "server_data", "Not a map: {other.to_snbt()}"),
+            }
+        }
         if data.contains("config") {
             match data["config"] {
                 // One whose activation range is past its deactivation range fails
@@ -1097,16 +1126,20 @@ pub fn loaded_reporting(kind: String, data: JavaHashMap<String, Tag>, items: Sha
                     }
                     t.insert("config", Tag.Compound(config))
                 },
+                Tag.Compound(c) => {
+                    let (activation, deactivation) = vault_ranges(c)
+                    failed_field(mut problems, data, "config", "Activation range must ({activation}) be less or equal to deactivation range ({deactivation})")
+                },
                 // A config that doesn't read is the default, `orElse(VaultConfig.DEFAULT)`, which a
                 // fresh one has (CAL-627).
-                _ => {},
+                other => failed_field(mut problems, data, "config", "Not a map: {other.to_snbt()}"),
             }
         }
         if data.contains("shared_data") {
-            t.insert("shared_data", Tag.Compound(try vault_shared(data["shared_data"], items)))
-        }
-        if data.contains("server_data") {
-            t.insert("server_data", Tag.Compound(try vault_server(data["server_data"], items)))
+            match data["shared_data"] {
+                Tag.Compound(_) => t.insert("shared_data", Tag.Compound(try vault_shared(data["shared_data"], items))),
+                other => failed_field(mut problems, data, "shared_data", "Not a map: {other.to_snbt()}"),
+            }
         }
         return t
     }
@@ -1992,7 +2025,8 @@ pub fn light_limit(tag: Tag) -> (i32, i32)? {
 // takes the list's partial value, which is empty where none do (CAL-870); `none` where it isn't a
 // list, which `WeightedList.of` the next spawn then takes.
 fn weighted_spawns(tag: Tag) -> Tag? {
-    let spawns = trial_spawns(tag) else return none
+    let entries = tag_list(tag) else return none
+    let spawns = trial_spawns(Tag.List(entries)) else return none
     return some(Tag.List(spawns))
 }
 
@@ -2181,6 +2215,36 @@ fn float_or(data: JavaHashMap<String, Tag>, key: str, default: f32) -> f32 {
         return default
     }
     return data[key].number_float() ?? default
+}
+
+// A list tag's entries, or an int, byte or long array's as tags of its type, as DFU's
+// `ListCodec` reads an NBT array as a list; none for anything else.
+fn tag_list(tag: Tag) -> List<Tag>? {
+    return match tag {
+        Tag.List(l) => some(l.copy()),
+        Tag.IntArray(a) => {
+            var out = List<Tag>()
+            for v in a {
+                out.push(Tag.Int(v))
+            }
+            some(out)
+        },
+        Tag.ByteArray(a) => {
+            var out = List<Tag>()
+            for v in a {
+                out.push(Tag.Byte(v))
+            }
+            some(out)
+        },
+        Tag.LongArray(a) => {
+            var out = List<Tag>()
+            for v in a {
+                out.push(Tag.Long(v))
+            }
+            some(out)
+        },
+        _ => none,
+    }
 }
 
 // `getNumericTag`'s problem where the field holds something that isn't a number,
