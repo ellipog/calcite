@@ -41,7 +41,7 @@ import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.zip.{Writer as ZipWriter}
-import test.support.hostile.{Rig, Vanilla, answer, chunks_received, load_vanilla_data, named, open_server, open_server_on, packet, stopped, with_plugin_blocks, with_registries}
+import test.support.hostile.{Rig, Vanilla, VanillaBoot, answer, chunks_received, named, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.blocks.{STATE_COUNT}
@@ -159,7 +159,7 @@ fn remap(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
 
 // The server, with the plugins' blocks, and the plugins' registries and what they logged as they
 // loaded.
-fn load_host(dir: String, runtime: String, instance: String, replay: bool = false) -> PluginHost {
+fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, replay: bool = false) -> PluginHost {
     let source = join(dir.copy(), "plugins")
     let plugins = join(dir.copy(), "plugins-{instance}")
     copy_dir_all(source, plugins.copy())!
@@ -182,8 +182,7 @@ fn load_host(dir: String, runtime: String, instance: String, replay: bool = fals
         settings.trusted = ["glow", "bright"]
     }
     write_text(join(plugins, "capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
-    let data = load_vanilla_data()
-    let host = PluginHost.boot(settings, [], some(data.registries.copy()))
+    let host = PluginHost.boot(settings, [], some(boot.registries.copy()))
     assert(host.load_order.len() == 2, "{runtime}: plugins didn't load")
     for p in host.plugins {
         assert(p.runtime == runtime, "{runtime}: a plugin on {p.runtime}")
@@ -191,11 +190,11 @@ fn load_host(dir: String, runtime: String, instance: String, replay: bool = fals
     return host
 }
 
-fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
-    var host = load_host(dir.copy(), runtime.copy(), String("blocks"))
+fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
+    var host = load_host(boot, dir.copy(), runtime.copy(), String("blocks"))
     let startup = host.take_notices()
     let plugins = host.bindings.custom.copy()
-    let v = plugin_data(plugins.copy())
+    let v = plugin_data(boot, plugins.copy())
     let net = Net.new()!
     // Compressed, as a real server is, so a chunk kept for several clients keeps the body a codec
     // thread compressed it to.
@@ -214,19 +213,19 @@ fn local_pack() -> PackSettings {
     return pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!
 }
 
-fn plugin_data(plugins: Shared<PluginRegistries>) -> Vanilla {
-    let data = load_vanilla_data()
-    let extended = plugins.value.with_items(data.registries.copy())!
-    return with_plugin_blocks(with_registries(data, extended.value.copy()), plugins)
+fn plugin_data(boot: VanillaBoot, plugins: own Shared<PluginRegistries>) -> Vanilla {
+    let extended = plugins.value.with_items(boot.registries.copy())!
+    return boot.world_with(extended, some(plugins))
 }
 
 fn entity_views(dir: String, runtime: String) {
     let workers = case_workers()
     set_workers(workers)
+    let boot = VanillaBoot.load()
     let world = join(dir.copy(), "entity-world-{workers}")
     let net = Net.new()!
-    let plugins = load_host(dir.copy(), runtime.copy(), "entities-{workers}")
-    var server = open_server_on(plugin_data(plugins.bindings.custom.copy()), Link.record(net), world.copy(), true)
+    let plugins = load_host(boot, dir.copy(), runtime.copy(), "entities-{workers}")
+    var server = open_server_on(plugin_data(boot, plugins.bindings.custom.copy()), Link.record(net), world.copy(), true)
     server.install_plugins(plugins)
     let port = server.listen("127.0.0.1", 0)!
     let pack = local_pack()
@@ -262,8 +261,8 @@ fn entity_views(dir: String, runtime: String) {
     let tape = rig.server.take_log()
     if let driver = mut rig.server.driver.value { driver.host.shutdown() }
 
-    let replay_host = load_host(dir.copy(), runtime.copy(), "entity-replay-{workers}", true)
-    var replay = open_server_on(plugin_data(replay_host.bindings.custom.copy()), Link.replay(tape)!, join(dir.copy(), "entity-replay-{workers}"), true, false)
+    let replay_host = load_host(boot, dir.copy(), runtime.copy(), "entity-replay-{workers}", true)
+    var replay = open_server_on(plugin_data(boot, replay_host.bindings.custom.copy()), Link.replay(tape)!, join(dir.copy(), "entity-replay-{workers}"), true, false)
     replay.install_plugins(replay_host)
     replay.start_plugin_resource_pack(pack.copy())
     let report = replay.replay_all()
@@ -272,9 +271,9 @@ fn entity_views(dir: String, runtime: String) {
     if let driver = mut replay.driver.value { driver.host.shutdown() }
 
     let resumed_net = Net.new()!
-    let resumed_host = load_host(dir.copy(), runtime.copy(), "entity-resume-{workers}")
+    let resumed_host = load_host(boot, dir.copy(), runtime.copy(), "entity-resume-{workers}")
     let custom_type = resumed_host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String("glow:zone")) ?? panic("no glow:zone")
-    var resumed = open_server_on(plugin_data(resumed_host.bindings.custom.copy()), Link.live(resumed_net), world.copy(), false)
+    var resumed = open_server_on(plugin_data(boot, resumed_host.bindings.custom.copy()), Link.live(resumed_net), world.copy(), false)
     resumed.install_plugins(resumed_host)
     let resumed_port = resumed.listen("127.0.0.1", 0)!
     resumed.start_plugin_resource_pack(pack)
@@ -304,7 +303,7 @@ fn entity_views(dir: String, runtime: String) {
     if let driver = mut again.server.driver.value { driver.host.shutdown() }
 
     let bare_net = Net.new()!
-    let bare_server = open_server_on(load_vanilla_data(), Link.live(bare_net), world, false)
+    let bare_server = open_server_on(boot.world(), Link.live(bare_net), world, false)
     let bare_port = bare_server.listen("127.0.0.1", 0)!
     var bare = Rig { net: bare_net, server: bare_server, port: bare_port, clients: [], now: 0, loud: false }
     _ = bare.join("Steve")
@@ -615,14 +614,14 @@ fn same_as_server(runtime: String, view: BlockView, sent: ClientboundLevelChunkW
 }
 
 fn exercise(dir: String, runtime: String) {
-    let (started, r, boot) = start(dir, runtime)
+    let inputs = VanillaBoot.load()
+    let (started, r, boot) = start(inputs, dir, runtime)
     var rig = started
     assert(line(boot, "accepted") == "ok ok ok", "{runtime}: {boot}")
     assert(line(boot, "refused") == "bad_argument bad_argument bad_argument bad_argument", "{runtime}: {boot}")
     assert(line(boot, "modded") == "ok bad_argument", "{runtime}: {boot}")
-    let v = load_vanilla_data()
-    let at_block = v.registries.value.find_builtin(String("block")) ?? panic("no block registry")
-    let codec = StateCodec.new(v.registries.value.builtin[at_block].copy())
+    let at_block = inputs.registries.value.find_builtin(String("block")) ?? panic("no block registry")
+    let codec = StateCodec.new(inputs.registries.value.builtin[at_block].copy())
 
     // The custom states' facts as the server has them.
     let regs = r.value.copy()
@@ -858,9 +857,9 @@ fn exercise(dir: String, runtime: String) {
     stopped(mut rig)
     if let driver = mut rig.server.driver.value { driver.host.shutdown() }
 
-    let resumed_host = load_host(dir.copy(), runtime.copy(), "blocks-resume")
+    let resumed_host = load_host(inputs, dir.copy(), runtime.copy(), "blocks-resume")
     let resumed_net = Net.new()!
-    var resumed = open_server_on(plugin_data(resumed_host.bindings.custom.copy()), Link.live(resumed_net), join(dir, "world"), false)
+    var resumed = open_server_on(plugin_data(inputs, resumed_host.bindings.custom.copy()), Link.live(resumed_net), join(dir, "world"), false)
     resumed.install_plugins(resumed_host)
     resumed.start_plugin_resource_pack(local_pack())
     let resumed_port = resumed.listen("127.0.0.1", 0)!

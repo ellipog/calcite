@@ -11,11 +11,11 @@ Messages between a plugin's instances and to other plugins, delivered at the bar
 
 ## message_send
 
-Sends a message to one of the plugin's own instances, delivered at the barrier.
+Sends a message to one of the plugin's own instances, delivered at the barrier. From a net call, it goes out once the call returns successfully, so a payload handler can hand work to the region holding its player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global | none | `core` | version-resilient |
+| 92 | 1.0 | region, global, net | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
