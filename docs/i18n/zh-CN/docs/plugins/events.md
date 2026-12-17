@@ -202,6 +202,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 热重启接管过来的玩家会收到 `"hot_restart_adopt"` 而不是 `"player_join"`，两者不会同时出现。`how` 表示他们是留在游戏中、重新经过配置，还是经由转移离开后又回来。不会通知任何人他们加入了，因此没有消息。
 
+`"player_join"`、`"player_quit"`、`"player_transfer"` 和 `"hot_restart_adopt"` 的每个处理程序都有完整的单 tick 预算。耗时只计入该玩家的份额，即使玩家的份额用完也不会跳过处理程序。处理程序超过自身上限时，仍可能记为插件故障。
+
 `"player_transfer"` 在 `/transfer` 或插件的 `player_transfer` 调用把玩家送往另一台服务器之前触发。取消它会让玩家留在这里，`/transfer` 也不会把他们计入。处理函数可以修改 `host` 和 `port`；空的主机名，或不在 1 到 65535 之间的端口，会保留原来的值。热重启自身的转移不会触发它。
 
 `"player_move"` 在每个改变玩家位置或朝向的移动数据包被服务器接受后触发，先于 `"player_move_block"`；若它被取消，`"player_move_block"` 就不会触发。`to_yaw` 和 `to_pitch` 是服务器保存的值，偏航角在 -180 到 180 之间，俯仰角在 -90 到 90 之间。骑乘或睡觉时的移动，以及服务器等待传送回应期间的移动，不会触发它。
@@ -234,6 +236,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 如果 `"block_break"` 引发的进度奖励执行了服务器无法撤销的操作，例如插件命令或对其他玩家的更改，它就无法被取消：此时方块已经消失，奖励也已运行，因此 `Event.cancel` 返回 `denied`。如果破坏方块会更新某个插件用 `"block_rules"` 声明的方块，它也无法被取消，因为服务器无法在破坏之前询问该插件。它的 `drops` 和 `xp` 仍可更改，但已有一部分生成的那一类除外，例如箱子里的物品或熔炉的经验。
 
+`"block_place"` 在交互和放置检查后、写入方块或消耗物品前触发。`pos` 是放置位置，`against` 是玩家点击的方块，或在水上瞄准的方块。取消后，放置操作不会改变世界或手持物品。有效的替换 `state` 会取代物品的方块状态；无效状态和对床、门等多方块放置的修改会被忽略。
+
 ### 实体 {#entities}
 
 | 事件 | 可取消 | 字段 |
@@ -264,6 +268,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"weather_change"` 在全局实例中运行。
 
+`"piston_move"` 事件在活塞伸出或收回前于活塞所在区域触发。`blocks` 列出活塞将要推动或拉动的方块的原始位置，不包括会被破坏的方块。取消事件会阻止活塞移动。
+
 ### 服务器 {#server}
 
 | 事件 | 可取消 | 字段 |
@@ -279,6 +285,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"block_physics"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"block_physics"`, `"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。其 `inventory` 是只在当前处理函数中有效的只读快照，可用 `inventory_size` 和 `inventory_get` 读取。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。

@@ -5,7 +5,7 @@
 import { LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import type { Entry } from './directory';
-import { isDay, type Shelf, type StoreEvent } from './listing';
+import { isDay, type Shelf, type StoreEvent, type Translations } from './listing';
 import { httpsUrl } from './safe';
 
 export type Account = { provider: 'github'; account_id: string };
@@ -45,6 +45,7 @@ export interface ReleaseDetails {
 	ci: CiSource | null;
 	/** The draft index entry, unsigned until approval. */
 	entry: Omit<Entry, 'signature'>;
+	translations?: Translations;
 	notes: string[];
 	publisher: Named;
 	staged_at: number;

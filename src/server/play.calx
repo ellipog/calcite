@@ -442,6 +442,8 @@ pub struct World {
     spawn_templates: List<u32> = List<u32>()
     pub natural: Natural? = none
     pub mobs: List<Mobs> = List<Mobs>()
+    mob_serials: i64 = 0
+    mob_types: Map<i32, MobTypeSettings> = Map<i32, MobTypeSettings>()
     /// Each biome's climate, made with what natural spawning reads, which the levels read where
     /// it rains (D339).
     pub climate: Shared<Temperatures>? = none
@@ -752,24 +754,29 @@ impl World {
 
     pub fn extend_mob_settings(mut self) {
         if let source = self.natural_source.copy() {
-            let name = natural_mob_spawns()
             let shared_biomes = source.biomes.copy()
-            // Each entry read numbered, `Spawner.serial` (CAL-1179).
-            var serials = 0i64
-            for d in 0..self.dims.len() {
-                let type_entry = match self.dims[d].type_attributes {
-                    some(a) => tag_field(a, name.copy()),
-                    none => Tag.End,
+            for d in self.mobs.len()..self.dims.len() {
+                let type_id = self.dims[d].type_id
+                let attributes = self.dims[d].type_attributes.copy() ?? Tag.End
+                var cached = if let value = self.mob_types.find(type_id) { some(value.copy()) } else { none }
+                if cached == none or not cached!.attributes.java_equals(attributes) {
+                    let settings = MobTypeSettings.build(source, attributes)
+                    self.mob_types.insert(type_id, settings.copy())
+                    cached = some(settings)
                 }
-                let base = MobSettings.empty().applied_counted(type_entry, source.entity_types, mut serials)
-                var by_biome = List<MobSettings>()
-                for attributes in shared_biomes.value {
-                    by_biome.push(base.applied_counted(tag_field(attributes, name.copy()), source.entity_types, mut serials))
+                let settings = cached!
+                var by_biome = settings.by_biome.copy()
+                if self.mob_serials != 0 {
+                    for biome in mut by_biome {
+                        for category in mut biome.lists {
+                            if let entries = mut category {
+                                for entry in mut entries { entry.serial += self.mob_serials }
+                            }
+                        }
+                    }
                 }
-                // The chance of a pack of creatures as a chunk generates, its static layers (CAL-1093).
-                let (creature_base, creature_chance) = creature_chances(self.dims[d].type_attributes.copy() ?? Tag.End, shared_biomes.value)
-                if d < self.mobs.len() { continue }
-                var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: creature_base, creature_chance: creature_chance }
+                self.mob_serials += settings.serials
+                var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: settings.creature_base, creature_chance: settings.creature_chance.copy() }
                 mobs.settle_costs()
                 self.mobs.push(mobs)
             }
@@ -787,6 +794,8 @@ impl World {
         self.precipitation = none
         self.climate = none
         self.mobs.clear()
+        self.mob_serials = 0
+        self.mob_types.clear()
     }
 
     pub fn install_registry_tables(mut self, tables: RegistryGenTables, source: own NaturalSource?) {
@@ -924,14 +933,76 @@ impl World {
         return none
     }
 
-    pub fn dynamic_dimension(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+    pub fn dynamic_dimensions(self) -> DynamicDimensions ! String {
         let registries = self.registries else fail String("world registries are unavailable")
         let base = self.dims[0].context else fail String("chunk format is unavailable")
+        let data = if let g = self.dims[0].gen { g.data.copy() } else if let g = self.dims[0].place_gen { g.data.copy() } else { none }
+        return DynamicDimensions { registries: registries.copy(), base: base.copy(), data: data,
+            difficulty: self.settings.difficulty, custom_blocks: self.custom_blocks.copy(),
+            natural_source: self.natural_source.copy(), mob_types: self.mob_types.copy() }
+    }
+
+    pub fn dynamic_dimension(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+        let source = try self.dynamic_dimensions()
+        return try source.build(id, dimension_type, noise, seed)
+    }
+
+    pub fn cache_mob_type(mut self, type_id: i32, settings: own MobTypeSettings) {
+        self.mob_types.insert(type_id, settings)
+    }
+}
+
+pub struct MobTypeSettings {
+    attributes: Tag
+    by_biome: List<MobSettings>
+    serials: i64
+    creature_base: f32
+    creature_chance: List<f32>
+}
+
+impl MobTypeSettings {
+    fn build(source: NaturalSource, attributes: Tag) -> MobTypeSettings {
+        let name = natural_mob_spawns()
+        var serials = 0i64
+        let base = MobSettings.empty().applied_counted(tag_field(attributes, name.copy()), source.entity_types, mut serials)
+        var by_biome = List<MobSettings>()
+        for biome in source.biomes.value {
+            by_biome.push(base.applied_counted(tag_field(biome, name.copy()), source.entity_types, mut serials))
+        }
+        let (creature_base, creature_chance) = creature_chances(attributes, source.biomes.value)
+        return MobTypeSettings { attributes: attributes.copy(), by_biome: by_biome, serials: serials,
+            creature_base: creature_base, creature_chance: creature_chance }
+    }
+}
+
+pub struct DynamicDimensions {
+    registries: Shared<Registries>
+    base: ChunkContext
+    data: Shared<Data>?
+    difficulty: Difficulty
+    custom_blocks: Shared<PluginRegistries>?
+    natural_source: NaturalSource?
+    mob_types: Map<i32, MobTypeSettings>
+}
+
+impl DynamicDimensions {
+    pub fn mob_type(self, dim: Dimension) -> MobTypeSettings? {
+        let source = self.natural_source else return none
+        let attributes = dim.type_attributes.copy() ?? Tag.End
+        if let cached = self.mob_types.find(dim.type_id) {
+            if cached.attributes.java_equals(attributes) { return none }
+        }
+        return some(MobTypeSettings.build(source, attributes))
+    }
+
+    pub fn build(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+        let registries = self.registries.copy()
+        let base = self.base.copy()
         let type_id = try synced_id_named(registries.value, "dimension_type", dimension_type)
         let t = try type_data(registries.value, type_id)
         let name = id.to_string()
         let settings = if noise == "minecraft:normal" or noise == "minecraft:noise" { String("minecraft:overworld") } else { (try Identifier.parse(noise)).to_string() }
-        let data = if let g = self.dims[0].gen { g.data.copy() } else if let g = self.dims[0].place_gen { g.data.copy() } else { none }
+        let data = self.data.copy()
         if not noise_ids(registries.value).contains(settings.copy()) {
             fail "unknown noise generator {settings}"
         }
@@ -951,7 +1022,7 @@ impl World {
         gen.sky_light = t.sky
         gen.registries = some(registries.copy())
         gen.mob_facts = some(try mob_facts_of(registries.value))
-        gen.difficulty = self.settings.difficulty
+        gen.difficulty = self.difficulty
         gen.dimension = name
         gen.custom_blocks = self.custom_blocks.copy()
         let (min, depth) = noise_shape(data, settings, none, t.min_y, t.height)
@@ -965,7 +1036,9 @@ impl World {
         try spawning_of_type(registries.value, type_id, mut dim)
         return dim
     }
+}
 
+impl World {
     /// Whether the default clock of the dimension at `d`'s type is at the time marker `name`, as
     /// `isAtTimeMarker` says: the marker registered last of that name on the clock, if any, at
     /// the clock's ticks (D314). A type with no default clock is at none.
