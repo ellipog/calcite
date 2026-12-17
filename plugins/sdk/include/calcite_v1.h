@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 172u
+#define CALCITE_V1_FN_COUNT 174u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1217,6 +1217,8 @@ typedef struct CalciteHostV1 {
     int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
     int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
     int32_t (*permission_register_namespace)(void* host, uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+    int32_t (*player_prefix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_prefix_layer)(void* host, uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1898,6 +1900,15 @@ CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64
  * 171)
  */
 CALCITE_V1_IMPORT("permission_register_namespace") int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+/* Reads the effective plugin prefix from the player snapshot, with temporary layers before the
+ * base prefix. Does not include any scoreboard team formatting or look at queued writes. (ID 172)
+ */
+CALCITE_V1_IMPORT("player_prefix") int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queues a temporary layer for the calling plugin. The most recently added layer is first;
+ * updating a layer keeps its position. Layers precede the base prefix and are removed on
+ * disconnect, plugin unload or successful plugin reload. (ID 173)
+ */
+CALCITE_V1_IMPORT("player_set_prefix_layer") int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
