@@ -1399,4 +1399,12 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
     return t->world_open_state(t->host, ctx, world, out);
 }
 
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 171u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_selected_slot) + sizeof(t->player_selected_slot) || t->player_selected_slot == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_selected_slot(t->host, ctx, player, out);
+}
+
 #endif

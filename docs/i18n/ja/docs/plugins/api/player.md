@@ -536,3 +536,21 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | パーティクルの速さ。 |
 
 成功時は 0 を返します。
+
+## player_selected_slot
+
+プレイヤーが現在選択しているホットバーのスロット（0〜8、`player_inventory` のホットバーと同じ番号）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | この領域にいるプレイヤー。 |
+
+結果: `u32`. 選択されているホットバーのスロット番号（0〜8）。
