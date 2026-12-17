@@ -332,6 +332,10 @@ Any journal of a set may hold some chunk's newest record, so the journals are le
 
 For any world, with or without such a plugin, the server doesn't start and changes nothing while `rescue/<level-name>/` is there but can't be read, so a journal in it is never taken for gone: make it a folder the server can read, then start it again. Nor does it start while that folder holds a `recovering-<id>/` begun for another world, as when two `level-name`s share a rescue folder (`world:2` and `world_2` both use `rescue/world_2/`) or the folder was copied from another server: start that world first so its recovery finishes, or restore this world's folder, with its storage, and `rescue/<level-name>/` together from one backup.
 
+Look for “The rescue journal in … couldn't be applied in full” in the startup log. Before retrying, check that `level-name` and the server version match the ones that wrote the journal.
+
+If the original storage is gone for good, restore a matching backup if you have one. As a last resort, with the server stopped, back up the world and any remaining plugin storage, then move the entire rescue folder named in the log (usually `rescue/<level-name>/`) aside. This skips recovery; it does not make a missing provider load. If the world can open without the journal, it may start partway between the last save and what the journal kept. Starting play in that state cannot be undone by putting the folder back.
+
 | Setting (calcite.properties) | Default | What it does |
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` turns the journal off, and a crash loses what vanilla's does |

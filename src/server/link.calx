@@ -346,12 +346,15 @@ const BLOCK_NUMBERING: u8 = 62
 const WORLDGEN_LOCATE: u8 = 63
 const WORLD_OPEN: u8 = 64
 const WORLD_UNLOAD: u8 = 66
+const BOOT_PLUGINS_HELD: u8 = 67
 
 const PACK_LISTENER_THREAD: str = "Plugin resource pack"
 
+// Stage tags inside an adoption replay record, not server input-log record tags.
 const ADOPTION_STAGE_PLAYERS: u8 = 1
 const ADOPTION_STAGE_CANCELLED_BREAK: u8 = 6
 const ADOPTION_STAGE_KEPT_ENTITIES: u8 = 7
+const ADOPTION_STAGE_LOGIN_WAIVER: u8 = 8
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -374,8 +377,8 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
     let tag = try r.u8()
     let step = match tag {
         0 => AdoptionStep.Counts(try r.i32(), u64.wrap(try r.i64()), u64.wrap(try r.i64())),
-        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES => {
-            let format = if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
+        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES | ADOPTION_STAGE_LOGIN_WAIVER => {
+            let format = if tag == ADOPTION_STAGE_LOGIN_WAIVER { 11 } else if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
             let now = u64.wrap(try r.i64())
             var players = List<HandedPlayer>()
             let n = try r.count(100000)
@@ -385,6 +388,9 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
             }
             if tag == ADOPTION_STAGE_KEPT_ENTITIES and not players.any(|p| not p.kept_entities.is_empty()) {
                 fail DecodeError { message: "missing queued block entities" }
+            }
+            if tag == ADOPTION_STAGE_LOGIN_WAIVER and not players.any(|p| p.waived != 0) {
+                fail DecodeError { message: "missing login waiver" }
             }
             AdoptionStep.Stage(now, players)
         },
@@ -537,6 +543,7 @@ pub struct Link {
     clocks: List<u8>? = none
     // Whether the end of the replay counted what the plugin host left of them, as once.
     clocks_counted: bool = false
+    boot_plugins_held: bool = false
     // Replaying: how the recording numbered plugins' block states, none if the log didn't keep
     // it, made before it was kept or with no terrain provider (CAL-1696).
     numbering: List<u8>? = none
@@ -623,6 +630,8 @@ impl Link {
                 if let c = mut link.clocks { c.extend(body) } else { link.clocks = some(body) }
             } else if tag == BLOCK_NUMBERING {
                 link.numbering = some(body)
+            } else if tag == BOOT_PLUGINS_HELD and body.is_empty() {
+                link.boot_plugins_held = true
             } else if tag == LOGGED {
                 var line = Reader.new(body.copy())
                 if let ok(entry) = read_pack_publication(mut line) {
@@ -689,6 +698,14 @@ impl Link {
         return self.mode == Mode.Replaying
     }
 
+    pub fn keep_boot_plugins_held(mut self) {
+        if self.recording() { self.put(BOOT_PLUGINS_HELD, Writer.new()) }
+    }
+
+    pub fn held_boot_plugins(self) -> bool {
+        return self.boot_plugins_held
+    }
+
     // Writes a record of the kind `tag`, holding what `body` wrote.
     fn put(mut self, tag: u8, body: own Writer) {
         var log = self.log.take() ?? Writer.new()
@@ -712,11 +729,12 @@ impl Link {
             AdoptionStep.Stage(now, players) => {
                 // Each Stage tag names a player format, so an older replay refuses state it can't restore.
                 let queued = players.any(|p| not p.kept_entities.is_empty())
+                let waived = players.any(|p| p.waived != 0)
                 let guarded = players.any(|p| p.digging.stop_cancelled)
-                w.u8(if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
+                w.u8(if waived { ADOPTION_STAGE_LOGIN_WAIVER } else if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
                 w.i64(i64.wrap(now))
                 w.count(players.len())
-                for p in players { p.write_stage(mut w, if queued { 10 } else if guarded { 9 } else { 8 }) }
+                for p in players { p.write_stage(mut w, if waived { 11 } else if queued { 10 } else if guarded { 9 } else { 8 }) }
             },
             AdoptionStep.Check => w.u8(2),
             AdoptionStep.Go(now, changes, behind, locale, auto) => {

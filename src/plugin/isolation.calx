@@ -36,7 +36,7 @@ import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.fs.{File, FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
-import std.plugin.{Heap, Slots, Stop, set_interrupt, set_interrupt_position}
+import std.plugin.{Heap, Slots, Stop, set_interrupt, set_interrupt_position, set_interrupt_timing}
 import std.pool.{workers}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
@@ -496,6 +496,62 @@ impl StageTally {
     }
 }
 
+// Matches the header and event ring in native_deadline.c.
+const DEADLINE_TRACE_SIZE: usize = 6 + 256
+
+fn timer_path(kind: u64) -> str {
+    return match kind {
+        1 => "high-resolution waitable timer",
+        2 => "condition-variable fallback",
+        _ => "none",
+    }
+}
+
+fn deadline_trace_description(trace: List<u64>) -> String {
+    if trace.is_empty() or trace[0] == 0 { return String("") }
+    let arm = trace[0]
+    let entry = trace[1]
+    let entered = if entry == 0 { String("not observed") } else if entry < arm { "-{arm - entry} us" } else { "+{entry - arm} us" }
+    let path = timer_path(trace[2])
+    var desc = "; ticker entry={entered} relative to arm, wait at arm={path}, dropped events={trace[3]}"
+    var locking: u64? = none
+    for i in 0..usize.wrap(trace[4]) {
+        let event = trace[6 + i]
+        let kind = event & 7
+        let at = event >> 4
+        let micros = at - arm
+        match kind {
+            1 | 2 => desc.push_str("; +{micros} us: wait ({timer_path(kind)})"),
+            3 => desc.push_str("; +{micros} us: wake"),
+            4 => locking = some(at),
+            5 => {
+                if let began = locking.take() {
+                    desc.push_str("; +{micros} us: poll lock acquired after {at - began} us")
+                } else {
+                    desc.push_str("; +{micros} us: poll lock acquired (start unobserved)")
+                }
+            },
+            _ => {},
+        }
+    }
+    if let began = locking {
+        desc.push_str("; +{began - arm} us: poll lock still pending at disarm ({trace[5] - began} us)")
+    }
+    return desc
+}
+
+@test
+fn deadline_trace_keeps_wakes_and_an_unfinished_lock_attempt() {
+    let trace: List<u64> = [100, 95, 1, 2, 6, 130,
+        (103 << 4) | 3, (104 << 4) | 4, (106 << 4) | 5,
+        (107 << 4) | 2, (119 << 4) | 3, (120 << 4) | 4]
+    let desc = deadline_trace_description(trace)
+    assert(desc.contains("ticker entry=-5 us relative to arm, wait at arm=high-resolution waitable timer, dropped events=2"))
+    assert(desc.contains("+3 us: wake; +6 us: poll lock acquired after 2 us"))
+    assert(desc.contains("+7 us: wait (condition-variable fallback); +19 us: wake; +20 us: poll lock still pending at disarm (10 us)"))
+    assert(deadline_trace_description([100, 0, 0, 0, 0, 120]).contains("ticker entry=not observed"))
+}
+
 /// Optional timing of a native call for test fixtures, in nanoseconds.
 pub struct NativeTiming {
     setup: u64 = 0
@@ -504,7 +560,11 @@ pub struct NativeTiming {
     cleanup: u64 = 0
     settle: u64 = 0
     release: u64 = 0
+    after_call_cpu: u64 = 0
+    post_trip: (u64, u64, u64)? = none
     watch: [u64; 9] = [0; 9]
+    trace_watch: bool = false
+    trace: List<u64> = []
     pub faulted: bool = false
 }
 
@@ -513,6 +573,22 @@ impl NativeTiming {
         return NativeTiming {}
     }
 
+    pub fn with_watch_trace() -> NativeTiming {
+        return NativeTiming { trace_watch: true }
+    }
+
+    pub fn post_trip_wall(self) -> (u64, u64, u64)? {
+        return self.post_trip
+    }
+
+    fn interruption_description(self) -> String {
+        let spans = if let (to_poll, to_reset, to_return) = self.post_trip {
+            "trip to observation={to_poll / 1000} us, observation to reset done={to_reset / 1000} us, reset done to guarded return={to_return / 1000} us"
+        } else {
+            "unavailable"
+        }
+        return "post-trip wall: {spans}; after runtime return wall={(self.cleanup + self.settle) / 1000} us, calling-thread CPU={self.after_call_cpu / 1000} us"
+    }
     pub fn stop_description(self) -> String {
         let first = if self.watch[2] != 0 { "{self.watch[2] / 1000} us" } else { String("none") }
         let wake = if self.watch[7] != 0 { "{(self.watch[7] - 1) / 1000} us" } else { String("unobserved") }
@@ -521,7 +597,8 @@ impl NativeTiming {
         } else {
             "first trip={first}, max observed wake lateness={wake}, last poll to disarm={self.watch[8] / 1000} us"
         }
-        return "guest wall={self.guest / 1000} us, guest CPU={self.cpu / 1000} us; watchdog {timing}"
+        let detail = deadline_trace_description(self.trace.copy())
+        return "guest wall={self.guest / 1000} us, guest CPU={self.cpu / 1000} us; watchdog {timing}{detail}; {self.interruption_description()}"
     }
 
     pub fn describe(self, tick: u64, tick_cpu: u64) -> String {
@@ -535,7 +612,7 @@ impl NativeTiming {
             _ => "no watchdog trip",
         }
         let waited = if self.watch[6] == 0 { "no interrupting poll" } else if self.watch[4] == 1 { "high-resolution timer" } else { "condition variable" }
-        return "tick={tick / 1000} us cpu={tick_cpu / 1000} us, guard setup={self.setup / 1000} guest={self.guest / 1000} (cpu={self.cpu / 1000}) cleanup={self.cleanup / 1000} settle={self.settle / 1000} (heap release={self.release / 1000}) outside guard={outside / 1000} us; watchdog limit={self.watch[0] / 1000} backstop={self.watch[1] / 1000} first trip={self.watch[2] / 1000} preceding poll gap={self.watch[3] / 1000} max poll gap={self.watch[5] / 1000} us ({expiry}; {waited})"
+        return "tick={tick / 1000} us cpu={tick_cpu / 1000} us, guard setup={self.setup / 1000} guest={self.guest / 1000} (cpu={self.cpu / 1000}) cleanup={self.cleanup / 1000} settle={self.settle / 1000} (heap release={self.release / 1000}) outside guard={outside / 1000} us; watchdog limit={self.watch[0] / 1000} backstop={self.watch[1] / 1000} first trip={self.watch[2] / 1000} preceding poll gap={self.watch[3] / 1000} max poll gap={self.watch[5] / 1000} us ({expiry}; {waited}); {self.interruption_description()}"
     }
 }
 
@@ -606,7 +683,7 @@ pub struct Guard {
     forced: Clocked? = none
     last_clock: Clocked = Clocked()
     /// The clock its calls are timed on.
-    pub call_clock: CallClock = CallClock()
+    call_clock: CallClock = CallClock()
 }
 
 /// The clock decided nothing of a call: it ran within its budget, or wasn't run.
@@ -700,12 +777,12 @@ pub struct Stamp {
 impl CallClock {
     /// A set clock whose time is the cell at `at`, and its CPU time the cell after it, which must
     /// outlive it and every copy.
-    pub fn set_at(at: u64) -> CallClock {
+    pub unsafe fn set_at(at: u64) -> CallClock {
         return CallClock { at: at }
     }
 
     /// The clock set to the cells at `at`, as `set_at` makes one, keeping its last CPU reading's.
-    pub fn set_to(self, at: u64) -> CallClock {
+    pub unsafe fn set_to(self, at: u64) -> CallClock {
         var clock = self
         clock.at = at
         return clock
@@ -713,7 +790,7 @@ impl CallClock {
 
     /// The clock with its last CPU reading kept in the two cells at `mark`, which must outlive it
     /// and every copy: copies share it, so a call reads the CPU clock only where no call has lately.
-    pub fn marked(self, mark: u64) -> CallClock {
+    pub unsafe fn marked(self, mark: u64) -> CallClock {
         var clock = self
         clock.mark = mark
         return clock
@@ -888,6 +965,41 @@ pub fn own_ns(ns: u64, at: u64, before: u64) -> u64 {
 }
 
 impl Guard {
+    /// The clock's cells must outlive the guard.
+    pub unsafe fn use_call_clock(mut self, clock: CallClock) {
+        self.call_clock = clock
+    }
+
+    pub fn call_on_wall(self) -> bool {
+        return self.call_clock.walled()
+    }
+
+    pub fn call_clock_is_set(self) -> bool {
+        return self.call_clock.is_set()
+    }
+
+    pub fn set_call_time(mut self, before_ns: u64, after_ns: u64) {
+        self.call_clock.before_ns = before_ns
+        self.call_clock.after_ns = after_ns
+    }
+
+    pub fn set_call_stall(mut self, stall_ns: u64) {
+        self.call_clock.stall_ns = stall_ns
+    }
+
+    pub fn keep_call_times(mut self, old: Guard) {
+        self.set_call_time(old.call_clock.before_ns, old.call_clock.after_ns)
+        self.set_call_stall(old.call_clock.stall_ns)
+    }
+
+    pub fn end_call(self) {
+        self.call_clock.end()
+    }
+
+    pub fn forget_call_clock(self) {
+        self.call_clock.forget()
+    }
+
     pub fn fault_limit(self) -> usize {
         return self.window.limit
     }
@@ -1378,6 +1490,7 @@ impl Guard {
         let trace = self.native_timing != none and state != 0
         let setup_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         var trace_watch: [u64; 9] = [0; 9]
+        var watch_events = List<u64>()
         // A capped call has the least fuel of every call it runs inside, so the runtime stops it
         // on its own fuel, never an outer call's, and running out is the cap's doing.
         let limited = cap >= 0 and cap < ms * FUEL_PER_MS
@@ -1401,7 +1514,13 @@ impl Guard {
             }
             let wall = if self.call_clock.walled() { 1 } else { 0 }
             let timing = if trace { unsafe { u64(trace_watch.as_mut_ptr().addr()) } } else { 0u64 }
-            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, hard_limit, clock, nested, service_clock, wall, timing) }
+            if let t = self.native_timing {
+                if t.trace_watch {
+                    for _ in 0..DEADLINE_TRACE_SIZE { watch_events.push(0) }
+                }
+            }
+            let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, hard_limit, clock, nested, service_clock, wall, timing, detail) }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
         } else if state != 0 {
             if let recorded = self.forced {
@@ -1420,6 +1539,12 @@ impl Guard {
         var no_position = List<u64>()
         let old_flag: [u64; 1] = [unsafe { u64(set_interrupt(calcite_deadline_flag(interrupt)).addr()) }]
         let old_position: [u64; 1] = [unsafe { u64(set_interrupt_position(position.as_mut_ptr()).addr()) }]
+        var interrupt_times: [u64; 2] = [0, 0]
+        let interrupt_trace = trace and interrupt != 0
+        let old_timing: [u64; 1] = [unsafe {
+            let timing = if interrupt_trace { interrupt_times.as_mut_ptr() } else { no_position.as_mut_ptr() }
+            u64(set_interrupt_timing(timing).addr())
+        }]
         var returned: i32? = none
         var stop: Stop? = none
         var fresh: Slots? = none
@@ -1464,6 +1589,7 @@ impl Guard {
         unsafe {
             _ = set_interrupt_position(no_position.as_mut_ptr())
             _ = set_interrupt(no_flag.as_ptr())
+            if interrupt_trace { _ = set_interrupt_timing(no_position.as_mut_ptr()) }
         }
         let entry = disarm_native_deadline(state)
         let stopped_at = if position[1] != 0 { ~i64.wrap(position[1]) } else { entry }
@@ -1480,6 +1606,7 @@ impl Guard {
         unsafe {
             _ = set_interrupt_position(old_position.as_ptr().cast<*u64>().read())
             _ = set_interrupt(old_flag.as_ptr().cast<*const u32>().read())
+            if old_timing[0] != 0 { _ = set_interrupt_timing(old_timing.as_ptr().cast<*u64>().read()) }
         }
         self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
@@ -1509,12 +1636,23 @@ impl Guard {
             if let t = mut self.native_timing {
                 if out.fault != none or not t.faulted {
                     let end = unsafe { cx_clock_ns() }
+                    let end_cpu = unsafe { cx_clock_thread_cpu_ns() }
+                    let trip = start.wall + trace_watch[2]
+                    let observed = interrupt_times[0]
+                    let reset = interrupt_times[1]
+                    t.post_trip = if trace_watch[2] != 0 and trip <= observed and observed <= reset and reset <= guest_end {
+                        some((observed - trip, reset - observed, end - reset))
+                    } else {
+                        none
+                    }
                     t.setup = guest_start - setup_start
                     t.guest = guest_end - guest_start
                     t.cpu = if guest_cpu_end > guest_cpu_start { guest_cpu_end - guest_cpu_start } else { 0u64 }
                     t.cleanup = settle_start - guest_end
                     t.settle = end - settle_start
+                    t.after_call_cpu = end_cpu.saturating_sub(guest_cpu_end)
                     t.watch = trace_watch
+                    t.trace = watch_events
                     t.faulted = out.fault != none
                 }
             }
@@ -1536,7 +1674,6 @@ impl Guard {
     /// The fault of a service call that ran `took_ns` nanoseconds, past the `cap_ns` its caller's
     /// time set and the grace after it: the service's, not its caller's (CAL-1760).
     pub fn overran(mut self, handler: String, took_ns: u64, cap_ns: u64) -> Fault {
-        self.budget_hits += 1
         let message = "{f64.nearest(took_ns) / 1000000.0:.3} ms, past its cap of {f64.nearest(cap_ns) / 1000000.0:.3} ms"
         return self.fault(handler, FaultKind.OverBudget, message, took_ns / 1000, none)
     }
@@ -1733,11 +1870,13 @@ struct FaultReport {
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
 extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
 extern "C" fn calcite_deadline_watch_new() -> u64
+extern "C" fn calcite_deadline_watch_enter(watch: u64)
+extern "C" fn calcite_deadline_watch_woke(watch: u64)
 extern "C" fn calcite_deadline_watch_wait(watch: u64) -> i32
 extern "C" fn calcite_deadline_watch_due(watch: u64, interval: u64) -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
-extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, hard_limit: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64) -> u64
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, hard_limit: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
 extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32
 extern "C" fn calcite_deadline_flag(deadline: u64) -> *const u32
@@ -1755,14 +1894,17 @@ struct DeadlineTicker {
 
 impl Task for DeadlineTicker {
     fn run(own self) {
+        unsafe { calcite_deadline_watch_enter(self.watch) }
         thread_name("Plugin deadline")
         var done = self.done
         loop {
             let interval = 1000000u64
             var due = unsafe { calcite_deadline_watch_due(self.watch, interval) }
             let waited = unsafe { calcite_deadline_watch_wait(self.watch) } != 0
+            if waited { unsafe { calcite_deadline_watch_woke(self.watch) } }
             if not waited { due = unsafe { calcite_deadline_watch_due(self.watch, interval) } }
             if unsafe { done.wait_for(if waited { 0 } else { interval }) } != none { return }
+            if not waited { unsafe { calcite_deadline_watch_woke(self.watch) } }
             unsafe { calcite_deadline_watch_poll(self.watch, due) }
         }
     }
