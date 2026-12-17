@@ -8,7 +8,7 @@ import json.tree.{Json, parse, write_object}
 import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_BLOCK, REGISTRY_DIMENSION_TYPE, STATUS_OK, StageInfo, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_BLOCK, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_OK, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.isolation.{CLOCK_FUEL, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -2549,6 +2549,30 @@ fn wasm_forced(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
     host.shutdown()
 }
 
+fn wasm_store_survives_bad_stage(settings: own Settings, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32, seed: i64) {
+    var host = terrain_host(settings, regs)
+    let info = StageInfo {
+        world: AbiHandle.make(HANDLE_WORLD, 2, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
+        min_y: -64, height: 384, stage: WORLDGEN_STAGE_TERRAIN,
+    }
+    var worker = host.terrain_slot(info, seed)!.start()!
+    var chunk = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+    let (made, _) = worker.stage(0, 0, ctx.table, mut chunk)!
+    assert(made.code() == STATUS_OK and made.fault == none and worker.kept_wasm_stores_for_test() == 1, "the stage did not warm the store pool")
+
+    var bad = Chunk.new(ctx.table, -64, 1, ctx.format.plains)
+    match worker.stage(0, 0, ctx.table, mut bad) {
+        err(code) => assert(code == STATUS_BAD_ARGUMENT, "stage setup failed with {code}"),
+        ok(_) => panic("stage setup accepted the wrong chunk height"),
+    }
+    assert(worker.kept_wasm_stores_for_test() == 1, "stage setup lost the pooled store")
+
+    var next = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+    let (retried, _) = worker.stage(0, 0, ctx.table, mut next)!
+    assert(retried.code() == STATUS_OK and retried.fault == none and worker.kept_wasm_stores_for_test() == 1, "the next stage could not reuse the store")
+    host.shutdown()
+}
+
 /// The ridge provider built for wasm32, on the chunk workers (CAL-1736, CAL-1695): the same
 /// chunks, draws and logs as its native build with 1 worker or 3; the sky's world handle; a
 /// failing stage rolled back; faults counted, reported and disabling it only after the batch;
@@ -2569,6 +2593,7 @@ pub fn run_jobs_wasm() {
     }
     let env = jobs_env()
     let (regs, type_id, setup, ctx) = (env.regs, env.type_id, env.setup, env.ctx)
+    wasm_store_survives_bad_stage(wasm_fixture("{dir}/wasm-bad-stage", builds, wasm, "ridge"), ctx, regs, type_id, setup.seed)
 
     var native = terrain_host(fixture("{dir}/native", builds, all[0].1.copy()), regs)
     let native_hook = native.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
