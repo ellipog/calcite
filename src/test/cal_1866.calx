@@ -19,9 +19,9 @@ import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, sto
 import world.arrow.{Arrow, default_item}
 import world.attributes.{ADD_VALUE, AttributeAction, AttributeOutcome, Modifier, attribute_command}
 import world.body.{BodyFacts, EntitySound}
-import world.brain.{GlobalPos, MEMORY_GOLEM_DETECTED_RECENTLY, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_ITEM_PICKUP_COOLDOWN_TICKS, MEMORY_JOB_SITE, MEMORY_LAST_SLEPT, MEMORY_LIKED_NOTEBLOCK_POSITION, MEMORY_LIKED_PLAYER, MEMORY_POTENTIAL_JOB_SITE, MEMORY_VIBRATION_COOLDOWN, Memo}
+import world.brain.{GlobalPos, MEMORY_GOLEM_DETECTED_RECENTLY, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_INTERACTION_TARGET, MEMORY_ITEM_PICKUP_COOLDOWN_TICKS, MEMORY_JOB_SITE, MEMORY_LAST_SLEPT, MEMORY_LIKED_NOTEBLOCK_POSITION, MEMORY_LIKED_PLAYER, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_POTENTIAL_JOB_SITE, MEMORY_VIBRATION_COOLDOWN, Memo}
 import world.chunk.{BlockStates}
-import world.collision.{Aabb, CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, ReadStamp}
 import world.entities.{Entities, EntityTicking, parse_check_entities}
 import world.entity_data.{INT, Value}
 import world.experience_orb.{Follower}
@@ -31,7 +31,10 @@ import world.loot.{LootParams}
 import world.mob.{ALLAY, COW, ENDER_DRAGON, FrozenMobSink, Mob, MobLight, PIG, PIGLIN, VILLAGER, WARDEN, WOLF, ZOMBIE}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
+import world.path_ahead.{PathAhead, PathAsk}
+import world.path_finder.{Seeker}
 import world.pos.{BlockPos}
+import world.tnt.{PrimedTnt}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -620,6 +623,27 @@ fn build_split_store(lf: LivingFacts, mf: MobFacts) -> Entities {
     return es
 }
 
+fn check_path_results_during_cut(lf: LivingFacts, mf: MobFacts) {
+    var es = build_split_store(lf, mf)
+    let original = es.mob(101).live_navigation()
+    let bounds = Aabb { min_x: 2.0, min_y: 64.0, min_z: 2.0, max_x: 3.0, max_y: 65.0, max_z: 3.0 }
+    let seeker = Seeker { x: 2.5, y: 64.0, z: 2.5, bounds: bounds, width: 1.0f32, height: 1.0f32, maluses: [] }
+    let ask = PathAsk { seeker: seeker, min_y: -64, targets: [(3, 64, 2)], max_length: 10.0f32, reach: 0, max_visited: 32, multiplier: 1.0f32 }
+    let found = PathAhead { ask: ask, stamp: ReadStamp { pass: 0, terrain: 0, shapes: 0 }, found: none, worked: [], firsts: [] }
+    es.begin_tick()
+    es.begin_owner(1)
+    es.give_paths_ahead([(101, [found.copy()])])
+    check(es.mob(101).live_navigation() != original, String("path results were not installed"))
+    es.give_paths_ahead([])
+    check(es.mob(101).live_navigation() == original, String("old path results were not cleared"))
+    check(es.dirty_cut_count() == 0, String("path results dirtied the frozen cut"))
+    es.give_paths_ahead([(101, [found])])
+    es.set_moved_away(101)
+    check(es.mob(101).live_navigation() == original, String("a departing mob kept its path results"))
+    es.end_owner()
+    es.end_tick()
+}
+
 fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
     var es = build_split_store(lf, mf)
     es.begin_tick()
@@ -627,12 +651,15 @@ fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
     // Owner 1 mutates 101 (position + section move + health), removes 102 (zero-copy into cut),
     // dismounts 103 from 104, spawns new mob 199 mid-tick.
     es.begin_owner(1)
+    check(es.dirty_cut_count() == 0, "arrow already backed up before push")
+    check(es.arrow(106).body.vx == 0.0, "arrow already moving before push")
+    es.push_entity(106, 0.5, 0.0, 0.0)
+    check(es.arrow(106).body.vx == 0.5, "push did not change live arrow motion")
     var m101 = es.lend_mob(101) ?? panic("missing 101")
     m101.living.snap_to(50.5, 96.0, 50.5, 45.0f32, 0.0f32)
     m101.living.set_health(lf, 2.0f32)
     es.give_back_mob(m101)
     es.stop_riding(103)
-    es.push_entity(106, 0.5, 0.0, 0.0)
     es.remove(102)
     let spawned = Mob.made(lf, mf, PIG, 0u32, 199, 1999i64, 2.5, 64.0, 2.5)
     es.add_mob(spawned)
@@ -658,6 +685,7 @@ fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
     let parts = es.parts_in_cut(Aabb { min_x: -40.0, min_y: -40.0, min_z: -40.0, max_x: 40.0, max_y: 100.0, max_z: 40.0 }, -1)
     check(parts > 0, String("remote missed dragon parts"))
     check(es.place(106) == some((3.5, 65.0, 3.5)), String("remote missed arrow 106"))
+    check(es.arrow(106).body.vx == 0.0, "remote saw post-push arrow motion")
     es.close_cut()
     es.end_owner()
 
@@ -701,6 +729,91 @@ fn check_lazy_cut_operations(lf: LivingFacts, mf: MobFacts) {
         prod.end_owner()
         prod.end_tick()
     }
+}
+
+fn check_tnt_push_cut() {
+    var es = Entities.new()
+    let a = PrimedTnt.primed(101, 1001i64, 2.5, 64.0, 2.5, 0.0, none, 0u32, Tag.Compound(JavaHashMap<String, Tag>()))
+    let b = PrimedTnt.primed(102, 1002i64, 3.5, 64.0, 2.5, 0.0, none, 0u32, Tag.Compound(JavaHashMap<String, Tag>()))
+    es.add_tnt(a)
+    es.add_tnt(b)
+    var homes = Map<i32, usize>()
+    homes.insert(101, 1)
+    homes.insert(102, 1)
+    es.migrate(homes, 3)
+    let before_a = es.tnt_velocity(101)
+    let before_b = es.tnt_velocity(102)
+    let bounds = Aabb { min_x: 0.0, min_y: 62.0, min_z: 0.0, max_x: 8.0, max_y: 68.0, max_z: 8.0 }
+    es.begin_tick()
+    es.begin_owner(1)
+    let candidates = es.find_blast_candidates(bounds, -1, 2.5, 64.0, 2.5, 8.0, true, false, 0u32)
+    var handle: usize? = none
+    for c in candidates {
+        if c.id == 102 {
+            handle = some(c.idx)
+        }
+    }
+    check(es.dirty_cut_count() == 0, "TNT already backed up before push")
+    check(es.push_tnt_free(101, 0.5, 0.0, 0.0), "TNT push by ID failed")
+    check(es.push_tnt_free_at(handle ?? panic("missing TNT blast candidate"), 102, 0.5, 0.0, 0.0), "TNT push by handle failed")
+    check(es.tnt_velocity(101) != before_a and es.tnt_velocity(102) != before_b, "push did not change live TNT motion")
+    es.end_owner()
+    es.begin_owner(2)
+    es.read_cut(2)
+    check(es.tnt_velocity(101) == before_a, "remote saw post-push TNT motion after push by ID")
+    check(es.tnt_velocity(102) == before_b, "remote saw post-push TNT motion after push by handle")
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
+}
+
+fn check_remote_brain_near(lf: LivingFacts, mf: MobFacts) {
+    var es = Entities.new()
+    var villager = Mob.made(lf, mf, VILLAGER, 0u32, 101, 1001i64, 2.5, 64.0, 2.5)
+    var brain = villager.take_live_brain() ?? panic("villager has no brain")
+    brain.set(MEMORY_INTERACTION_TARGET, Memo.Entity(201))
+    villager.put_live_brain(some(brain))
+    es.add_mob(villager)
+    es.add_mob(Mob.made(lf, mf, VILLAGER, 0u32, 102, 1002i64, 3.5, 64.0, 2.5))
+    var reader = Mob.made(lf, mf, WARDEN, 0u32, 201, 2001i64, 4.5, 64.0, 2.5)
+    var reader_brain = reader.take_live_brain() ?? panic("reader has no brain")
+    reader_brain.set(MEMORY_NEAREST_LIVING_ENTITIES, Memo.Entities([101, 102]))
+    reader.put_live_brain(some(reader_brain))
+    es.add_mob(reader)
+    var homes = Map<i32, usize>()
+    homes.insert(101, 1)
+    homes.insert(102, 1)
+    homes.insert(201, 2)
+    es.migrate(homes, 3)
+    es.begin_tick()
+    es.begin_owner(1)
+    var changed = es.lend_mob(101) ?? panic("missing villager")
+    var updated = changed.take_live_brain() ?? panic("villager lost its brain")
+    updated.set(MEMORY_INTERACTION_TARGET, Memo.Entity(102))
+    changed.put_live_brain(some(updated))
+    check(changed.interaction_target() == some(102), "live villager interaction target did not change")
+    es.give_back_mob(changed)
+    let unchanged = es.lend_mob(102) ?? panic("missing villager without interaction target")
+    es.give_back_mob(unchanged)
+    es.end_owner()
+    es.begin_owner(2)
+    es.read_cut(2)
+    check(es.mob(101).is_frozen_cut() and es.mob(102).is_frozen_cut(), "remote villagers were not frozen")
+    var saw_target = false
+    var saw_empty = false
+    for n in es.brain_near(es.mob(201), lf, List<Follower>()) {
+        if n.id == 101 {
+            check(n.interacting == some(201), "brain_near lost the remote start-of-tick interaction target")
+            saw_target = true
+        } else if n.id == 102 {
+            check(n.interacting == none, "brain_near fabricated an interaction target")
+            saw_empty = true
+        }
+    }
+    check(saw_target and saw_empty, "brain_near missed a remote villager")
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
 }
 
 // Negative control 1 (single-barrier): skip the row barrier for ONE entity (101) once.
@@ -752,6 +865,13 @@ fn run_neg_frozen_ai(lf: LivingFacts, mf: MobFacts) {
     let vil = Mob.made(lf, mf, VILLAGER, 0u32, 10, 100i64, 1.5, 64.0, 2.5)
     let (_, snap) = freeze_mob(vil)
     _ = snap.live_navigation()
+}
+
+fn run_neg_frozen_ai_internal(lf: LivingFacts, mf: MobFacts) {
+    let vil = Mob.made(lf, mf, VILLAGER, 0u32, 10, 100i64, 1.5, 64.0, 2.5)
+    let (live, snap) = freeze_mob(vil)
+    check(live.paths_taken_ahead() == 0u64, "fresh villager took a path ahead")
+    _ = snap.paths_taken_ahead()
 }
 
 // Negative control 5: calling `migrate` while a tick cut is active must panic.
@@ -860,6 +980,8 @@ pub fn main() {
                 run_neg_live_remote(lf, mf)
             } else if mode == "frozen_ai" {
                 run_neg_frozen_ai(lf, mf)
+            } else if mode == "frozen_ai_internal" {
+                run_neg_frozen_ai_internal(lf, mf)
             } else if mode == "migrate_active_cut" {
                 run_neg_migrate_active_cut(lf, mf)
             } else {
@@ -878,12 +1000,16 @@ pub fn main() {
     check_frozen_ai_and_shared_cow(lf, mf)
     check_every_cow_mutator_parity(lf, mf)
     check_s1_preskip_side_effects(v, lf, mf)
+    check_path_results_during_cut(lf, mf)
     check_lazy_cut_operations(lf, mf)
+    check_tnt_push_cut()
+    check_remote_brain_near(lf, mf)
 
     check_negative_control("skip_row_barrier", "CALCITE_CHECK_ENTITIES")
     check_negative_control("skip_section_barrier", "CALCITE_CHECK_ENTITIES")
     check_negative_control("live_remote", "CALCITE_CHECK_ENTITIES")
     check_negative_control("frozen_ai", "cannot access omitted AI state on frozen mob")
+    check_negative_control("frozen_ai_internal", "index 0 is out of bounds for length 0")
     check_negative_control("migrate_active_cut", "Entities.migrate called during an active tick cut")
 
     let original = unsafe { workers() }

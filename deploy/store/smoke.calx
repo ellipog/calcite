@@ -1,0 +1,120 @@
+module deploy.store.smoke
+
+import std.bytes.{hex}
+import std.env.{args}
+import std.fs.{read}
+import std.hash.{sha256}
+import std.json.{Json, parse}
+import std.process.{Command}
+
+struct Stage {
+    work: String
+    ca: String
+    netrc: String
+    directory: String
+    provider: String
+    site_host: String
+    download_host: String
+    port: String
+}
+
+fn request(s: Stage, host: String, suffix: String, more: List<String> = []) -> Command {
+    return Command.new("curl").args(["--silent", "--show-error", "--fail", "--noproxy", "*", "--max-time", "20",
+        "--resolve", "{host}:{s.port}:127.0.0.1", "--cacert", s.ca.copy()]).args(more).arg(
+        if suffix.starts_with("https://") { suffix.copy() } else { "https://{host}:{s.port}{suffix}" })
+}
+
+fn browser(s: Stage, suffix: String, more: List<String> = []) -> Command {
+    let cookies = "{s.work}/cookies"
+    return request(s, s.site_host.copy(), suffix, [String("--netrc-file"), s.netrc.copy(), String("--cookie"), cookies.copy(), String("--cookie-jar"), cookies]).args(more)
+}
+
+fn location(headers: String) -> String {
+    for raw in headers.split("\n") {
+        let line = raw.trim().copy()
+        if line.to_lower_root().starts_with("location: ") { return line[10..].copy() }
+    }
+    panic("redirect response did not contain Location")
+}
+
+fn inside(s: Stage, url: String, head: bool = false) -> Command {
+    var command = Command.new("docker").args(["exec", s.directory.copy(), "curl", "-fsS", "--max-time", "10"])
+    if head { command = command.args(["-D", "-", "-o", "/dev/null"]) }
+    return command.arg(url.copy())
+}
+
+fn body(call: Command) -> String {
+    return match call.read() { ok(out) => out, err(_) => panic("proxy smoke request failed") }
+}
+
+fn value(text: String, field: str) -> String {
+    let doc = parse(text.copy())!
+    return doc.pointer(String(field))?.as_str() ?? panic("response is missing {field}")
+}
+
+fn write_args(s: Stage, form: String, method: str, data: String, binary: bool = false) -> List<String> {
+    return [String("-X"), String(method), String("-H"), "Origin: https://{s.site_host}:{s.port}", String("-H"), "X-Form-Token: {form}",
+        String("-H"), if binary { String("Content-Type: application/octet-stream") } else { String("Content-Type: application/json") },
+        String("--data-binary"), data.copy()]
+}
+
+fn bundle_hash(file: String) -> String {
+    return hex(sha256(read(file.copy())!))
+}
+
+fn downloaded(s: Stage, file: String) {
+    let sha = bundle_hash(file.copy())
+    let out = "{s.work}/download.calcite"
+    request(s, s.download_host.copy(), "/blobs/{sha}.calcite", [String("--output"), out.copy()]).run()!
+    assert(bundle_hash(out) == sha)
+    println("Verified proxy download: {sha}")
+}
+
+fn sign_in(s: Stage, account: str) -> String {
+    let first = location(body(browser(s, String("/api/v1/sign-in"), ["-D", "-", "-o", "/dev/null"])))
+    assert(first.starts_with(s.provider.copy()))
+    let back = location(body(inside(s, "{first}&as={account}", true)))
+    let _callback = body(browser(s, back))
+    let session = body(browser(s, String("/api/v1/session")))
+    return value(session, "/form_token")
+}
+
+fn run(s: Stage, fixture: String, update: String) {
+    let _site = body(browser(s, String("/store")))
+    let form = sign_in(s, "8999999999990001")
+    println("OAuth publisher sign-in through Caddy")
+    let staged = body(browser(s, String("/api/v1/uploads"), write_args(s, form.copy(), "POST", "@{fixture}", true)))
+    let digest = bundle_hash(fixture.copy())
+    assert(value(staged.copy(), "/upload/state") == "pending")
+    assert(value(staged, "/upload/sha256") == digest)
+    println("Manual upload staged: {digest}")
+    let admin = sign_in(s, "4242")
+    let decision = body(browser(s, "/api/v1/admin/reviews/{digest}", write_args(s, admin.copy(), "POST", String(#"{"decision":"approve"}"#))))
+    assert(parse(decision)!.get(String("changed")) == some(Json.Bool(true)))
+    let publish = body(browser(s, "/api/v1/admin/publish/{digest}", write_args(s, admin, "POST", String())))
+    assert(parse(publish)!.get(String("changed")) == some(Json.Bool(true)))
+    println("Approved and published through Caddy")
+    downloaded(s, fixture)
+    let owner = sign_in(s, "8999999999990001")
+    let _registered = body(browser(s, String("/api/v1/ids/store-smoke/ci-repositories"),
+        write_args(s, owner, "PUT", String(#"{"repositories":[8999999999990002]}"#))))
+    let token = body(inside(s, "{s.provider}/test/token")).trim().copy()
+    let ci = body(request(s, s.download_host.copy(), String("/api/v1/ci/uploads"),
+        [String("-H"), "Authorization: Bearer {token}", String("-H"), String("Content-Type: application/octet-stream"), String("--data-binary"), "@{update}"]))
+    assert(value(ci.copy(), "/upload/state") == "pending")
+    assert(value(ci, "/upload/sha256") == bundle_hash(update.copy()))
+    println("GitHub OIDC upload through Caddy staged for review")
+}
+
+pub fn main() {
+    let a = args()
+    assert(a.len() == 10 or a.len() == 11)
+    let s = Stage { work: a[1].copy(), ca: a[2].copy(), netrc: a[3].copy(), directory: a[4].copy(), provider: a[5].copy(),
+        site_host: a[6].copy(), download_host: a[7].copy(), port: a[8].copy() }
+    if a[0] == "download" {
+        downloaded(s, a[9].copy())
+    } else {
+        assert(a[0] == "publish" and a.len() == 11)
+        run(s, a[9].copy(), a[10].copy())
+    }
+}

@@ -53,7 +53,7 @@ import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
 import worldgen.beardifier.{Beardifier}
 import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
-import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
+import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
@@ -114,6 +114,19 @@ fn chunk_wait_prioritizes_prerequisites_without_adding_wants() {
     assert(sched.next_peek() == some((1, 1)), "clearing the wait restores the background order")
     assert(sched.next_peek() == some((50, 50)), "do not dispatch a prioritized prerequisite twice")
     assert(sched.next_peek() == none, "do not emit stale priority entries")
+}
+
+@test
+fn explicit_decoration_read_overrides_quiet_carryover() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    let k = chunk_key(-6, -4)
+    let n = node(DECORATE, -6, -4)
+    sched.want_decorated(-6, -4, false)
+    assert(not sched.snapshots_set.contains(k))
+    sched.want_decorated(-6, -4, true)
+    sched.complete(n)
+    assert(sched.snapshots_due.pop_first() == some(k), "an explicit read must get the carried decoration")
 }
 
 @test
@@ -191,22 +204,22 @@ fn z_of(n: i64) -> i32 {
 }
 
 // A job: how many of the nodes it needs aren't done, what it's doing, the nodes that wait
-// for it, and where it came among the nodes made, for a decoration that goes in the order it
-// was asked for (CAL-903).
+// for it, and the sequence of the want that added it, with the order within that want
+// as a tiebreaker for decorations (CAL-1881).
 struct Node {
     missing: u32
     state: u8
     refs_saved_while_out: bool = false
     dependents: List<i64>
     starts_requested: bool = false
-    asked: u64 = 0
+    asked: (u64, u64) = (0, 0)
 }
 
 // What a scheduler started again carries on with of a chunk the one before it parked, as the
 // `ProtoChunk` it stands for kept it (CAL-1322): its block entities as they were, made real or
 // not, and what was put in and taken out of its maps, `map_log` and `pending_log`, which the
 // order they go in reads. Its blocks and the rest are read back from what was saved.
-struct Carried {
+pub struct Carried {
     block_entities: List<BlockEntity>
     map_log: List<(i32, i32, i32, bool)>
     pending_log: List<(i32, i32, i32, bool)>
@@ -324,7 +337,8 @@ pub struct Scheduler {
     /// `FEATURES` step a ticket needs and no other (CAL-903, CAL-847); else for each 2 or less from
     /// it of a lower rank, so a chunk is a pure function of where it is (D214).
     pub by_asking: bool = false
-    // How many nodes it's made, each node's `asked`.
+    // Unsequenced wants (such as spawn) follow the sequenced wants admitted so far.
+    last_ask_seq: u64 = 0
     made_nodes: u64 = 0
     /// Whether a decoration waits to be let go, `permit`, as a replay's generator decorates in
     /// the order the recording's did, which the server recorded (CAL-903).
@@ -439,9 +453,11 @@ impl Scheduler {
     }
 
     /// Asks for the chunk at `x`, `z` finished, with every job it needs.
-    pub fn want(mut self, x: i32, z: i32) {
+    pub fn want(mut self, x: i32, z: i32, ask_seq: u64 = 0) {
         let n = node(FINISH, x, z)
-        _ = self.need(n)
+        self.last_ask_seq = self.last_ask_seq.max(ask_seq)
+        let seq = if ask_seq == 0 { self.last_ask_seq } else { ask_seq }
+        _ = self.need(n, seq)
         if self.urgent_chunks.contains(chunk_key(x, z)) {
             self.prioritize_node(n)
         }
@@ -454,14 +470,18 @@ impl Scheduler {
     /// its chunk to `INITIALIZE_LIGHT` (CAL-901): it's handed back, `take_snapshot`, once it is,
     /// unless not `hand`, as the server has it already, and again as each decoration beside it
     /// changes it, till it's finished.
-    pub fn want_decorated(mut self, x: i32, z: i32, hand: bool) {
+    pub fn want_decorated(mut self, x: i32, z: i32, hand: bool, ask_seq: u64 = 0) {
         let k = chunk_key(x, z)
         self.init_wanted.insert(k, true)
-        if not hand {
+        if hand {
+            _ = self.init_quiet.remove(k)
+        } else {
             self.init_quiet.insert(k, true)
         }
         let n = node(DECORATE, x, z)
-        if self.need(n) {
+        self.last_ask_seq = self.last_ask_seq.max(ask_seq)
+        let seq = if ask_seq == 0 { self.last_ask_seq } else { ask_seq }
+        if self.need(n, seq) {
             self.snapshot_due(k)
         }
         if self.urgent_chunks.contains(k) {
@@ -479,16 +499,20 @@ impl Scheduler {
         if keys.is_empty() {
             return
         }
-        for _ in 0..self.queues.len() {
-            self.urgent_ready.push(Deque<i64>())
-        }
         for k in keys {
-            self.urgent_chunks.insert(k)
-            let x = i32.wrap(k)
-            let z = i32.wrap(k >> 32)
-            self.prioritize_node(node(FINISH, x, z))
-            self.prioritize_node(node(DECORATE, x, z))
+            self.add_urgent_chunk(i32.wrap(k), i32.wrap(k >> 32))
         }
+    }
+
+    pub fn add_urgent_chunk(mut self, x: i32, z: i32) {
+        if self.urgent_ready.is_empty() {
+            for _ in 0..self.queues.len() {
+                self.urgent_ready.push(Deque<i64>())
+            }
+        }
+        self.urgent_chunks.insert(chunk_key(x, z))
+        self.prioritize_node(node(FINISH, x, z))
+        self.prioritize_node(node(DECORATE, x, z))
     }
 
     fn prioritize_node(mut self, n: i64) {
@@ -1036,6 +1060,16 @@ impl Scheduler {
 
     pub fn carried_count(self) -> usize {
         return self.carried.len()
+    }
+
+    pub fn take_carried(mut self) -> Map<i64, Carried> {
+        let out = self.carried.copy()
+        self.carried = Map<i64, Carried>()
+        return out
+    }
+
+    pub fn restore_carried(mut self, carried: own Map<i64, Carried>) {
+        self.carried = carried
     }
 
     pub fn refs_read_count(self) -> usize {
@@ -1727,12 +1761,12 @@ impl Scheduler {
 
     // Makes the node, unless it's made, waiting for the nodes it needs; whether it's done. A look
     // at a chunk already looked at is done at once (D334).
-    fn need(mut self, n: i64) -> bool {
+    fn need(mut self, n: i64, ask_seq: u64 = 0) -> bool {
         if self.nodes.contains(n) {
             return self.nodes[n].state == DONE
         }
         self.made_nodes += 1
-        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: self.made_nodes })
+        self.nodes.insert(n, Node { missing: 0, state: WAITING, dependents: List<i64>(), asked: (ask_seq, self.made_nodes) })
         if kind_of(n) == PEEK {
             if self.seeds.contains(chunk_key(x_of(n), z_of(n))) {
                 self.nodes[n].state = DONE
@@ -1775,9 +1809,10 @@ impl Scheduler {
     // Whether it's done.
     fn expand(mut self, n: i64) -> bool {
         var missing: u32 = 0
+        let seq = self.nodes[n].asked.0
         let deps = self.needs(n)
         for d in deps {
-            if not self.need(d) {
+            if not self.need(d, seq) {
                 if self.urgent_nodes.contains(n) {
                     self.prioritize_node(d)
                 }
@@ -2090,7 +2125,7 @@ impl Scheduler {
             if self.by_asking or self.scripted {
                 // Those 2 or less from it asked for before it and not decorated yet; in a
                 // replay, none, as it goes when it's let go, in the recording's order.
-                let asked = if self.scripted or not self.nodes.contains(n) { 0u64 } else { self.nodes[n].asked }
+                let asked = if self.scripted or not self.nodes.contains(n) { (0u64, 0u64) } else { self.nodes[n].asked }
                 for dz in -2..3 {
                     for dx in -2..3 {
                         let other = node(DECORATE, x + dx, z + dz)
@@ -2637,6 +2672,16 @@ pub struct Generator {
 }
 
 impl Generator {
+    pub fn prepare_registry(self, tables: RegistryGenTables) -> Worker ! String {
+        return try self.worker.registry_tables(tables)
+    }
+
+    pub fn install_registry(mut self, worker: own Worker) {
+        self.s.set_blend_tables(worker.blend_tables())
+        self.s.set_retained(worker.retained_biomes())
+        self.worker = worker
+    }
+
     /// The generator `setup` says, from vanilla's data in `zip`.
     pub fn new(zip: own Data, setup: GenSetup) -> Generator ! String {
         let worker = try Worker.new(zip, setup)

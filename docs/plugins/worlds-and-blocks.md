@@ -41,11 +41,11 @@ The host looks worlds up, reads blocks and heightmaps in region calls, and sets 
 | `world_top_y(world, x, z, heightmap)` | The Y above the highest block in a column by one of vanilla's heightmaps, `HEIGHTMAP_WORLD_SURFACE` and so on, from the same blocks `block_get` reads. | `bad_argument` for `HEIGHTMAP_WORLD_SURFACE_WG` and `HEIGHTMAP_OCEAN_FLOOR_WG`, which only a generating chunk keeps. `out_of_region` for another world or a column outside the calling region. `not_found` where the column's chunk isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
 | `world_play_sound(world, sound, at, volume, pitch)` | Plays a sound event to the players in range. Volume and pitch are 1 for normal. | |
 | `world_particles(world, particle, at, spread, count, speed)` | Shows particles to the players in range, as `/particle` does. | |
-| `world_create(name, settings)` | Returns a pending world handle in the plugin's namespace. `settings` is an NBT compound: `dimension_type`, `generator`, `storage` and `seed`. Global instance only. Needs the `dynamic_worlds` feature and capability. | `conflict` |
+| `world_create(name, settings)` | Queues an Anvil world in the plugin's namespace. Poll the returned handle with `world_name`: `pending`, the ready world's name, or `io_error`. `settings` is an NBT compound: string `dimension_type`, string `generator` (noise settings ID), long `seed`, and optional string `storage` (`anvil`). Global instance only. | `conflict` for a name already loaded or pending. |
 | `world_open_state(world)` | Returns `pending`, `ready` or `failed`. The world is published at the first tick boundary after a successful open; it is not visible by name before then. | `stale_handle` |
-| `world_unload(world, save)` | Unloads a world the plugin created, moving its players to the overworld's spawn first. Needs `dynamic_worlds`. | `unsupported`. |
+| `world_unload(world, save)` | Queues unload of a world the plugin created. Pass `true` for `save`. Poll the same call after `pending`. Success requires a durable flush. | `conflict` while the world is busy or occupied. No player is moved; teleport them out and retry. |
 
-An untrusted plugin gets the `dynamic_worlds` capability only when the operator grants it in `plugins/capabilities.toml`. A trusted plugin gets it on request.
+Both calls need the `dynamic_worlds` feature and capability. An untrusted plugin needs a grant in `plugins/capabilities.toml`; a trusted plugin gets the capability on request. Input logs record open and unload results. Replay uses those results without opening or flushing the world's stores. With `rescue-journal=true` (the default), both calls return `unsupported` because recovery does not cover dynamic-world stores. Read the reason with `last_error`; the server also logs it on the plugin's first refused call.
 
 `storage_claim(target, format)` registers a named storage offer at load time with a nonzero format version. `anvil` and `memory` are reserved. Negotiated provider selection is still disabled; a claim does not open a store.
 
@@ -82,6 +82,6 @@ So neither the call nor the handlers after it in the same step read its writes: 
 
 `player_play_sound` and `player_particles` send only to the chosen player, without a server-side distance check. Both particle calls accept only types without options.
 
-Not in the host yet: `world_unload`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. They return `unsupported`.
+Not in the host yet: `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. They return `unsupported`.
 
 Reference: [world](api/world.md), [block](api/block.md).

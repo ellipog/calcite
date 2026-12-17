@@ -20,14 +20,17 @@ import nbt.tag.{Accounter, Tag, read_unnamed}
 import protocol.codec.{Decoder}
 import protocol.ids.{game_version}
 import protocol.wire.{DecodeError, Reader, Writer}
+import random.legacy.{LegacyRandom}
 import server.handoff.{HandedPlayer, MOST_MESSAGE}
 import server.light_service.{RESET_STEP}
 import server.log.{Entry, Level, Look}
 import std.crypto.{RsaKey, random_bytes}
-import std.fs.{File, create}
+import std.fs.{File, create, is_file}
 import std.http.{Error, Header, Request, Response, Timings, get as http_get, post as http_post}
+import std.io.{flush as io_flush, read as io_read, write as io_write}
 import std.lz4.{xxh32}
 import std.net.{Address, Conn, Event, Ip, Net, NetError, Waker}
+import std.process.{Child, Command, Stdio}
 import std.time.{Timestamp}
 import storage.region.{External, ReadError, Stored}
 import storage.regions.{ChunkRead, StartsScan}
@@ -180,6 +183,7 @@ pub enum FileRead {
 /// A request of a web service, which a replay answers from the log.
 pub struct Call {
     request: List<Request>
+    sub: List<Child> = List<Child>()
 }
 
 /// What a replay found: how many ticks it ran, how many packets and lines it compared with the
@@ -341,8 +345,18 @@ const PLUGIN_CLOCKS: u8 = 60
 const BLOCK_NUMBERING: u8 = 62
 const WORLDGEN_LOCATE: u8 = 63
 const WORLD_OPEN: u8 = 64
+const AUTH_COMPLETION: u8 = 65
+const WORLD_UNLOAD: u8 = 66
+const BOOT_PLUGINS_HELD: u8 = 67
+const AUTH_LOGIN: u8 = 68
 
 const PACK_LISTENER_THREAD: str = "Plugin resource pack"
+
+// Stage tags inside an adoption replay record, not server input-log record tags.
+const ADOPTION_STAGE_PLAYERS: u8 = 1
+const ADOPTION_STAGE_CANCELLED_BREAK: u8 = 6
+const ADOPTION_STAGE_KEPT_ENTITIES: u8 = 7
+const ADOPTION_STAGE_LOGIN_WAIVER: u8 = 8
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -365,14 +379,20 @@ fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
     let tag = try r.u8()
     let step = match tag {
         0 => AdoptionStep.Counts(try r.i32(), u64.wrap(try r.i64()), u64.wrap(try r.i64())),
-        1 | 6 => {
-            let format = if tag == 6 { 9 } else { 8 }
+        ADOPTION_STAGE_PLAYERS | ADOPTION_STAGE_CANCELLED_BREAK | ADOPTION_STAGE_KEPT_ENTITIES | ADOPTION_STAGE_LOGIN_WAIVER => {
+            let format = if tag == ADOPTION_STAGE_LOGIN_WAIVER { 11 } else if tag == ADOPTION_STAGE_KEPT_ENTITIES { 10 } else if tag == ADOPTION_STAGE_CANCELLED_BREAK { 9 } else { 8 }
             let now = u64.wrap(try r.i64())
             var players = List<HandedPlayer>()
             let n = try r.count(100000)
             for _ in 0..n { players.push(try HandedPlayer.read_play(mut r, format)) }
-            if tag == 6 and not players.any(|p| p.digging.stop_cancelled) {
+            if tag == ADOPTION_STAGE_CANCELLED_BREAK and not players.any(|p| p.digging.stop_cancelled) {
                 fail DecodeError { message: "missing cancelled break guard" }
+            }
+            if tag == ADOPTION_STAGE_KEPT_ENTITIES and not players.any(|p| not p.kept_entities.is_empty()) {
+                fail DecodeError { message: "missing queued block entities" }
+            }
+            if tag == ADOPTION_STAGE_LOGIN_WAIVER and not players.any(|p| p.waived != 0) {
+                fail DecodeError { message: "missing login waiver" }
             }
             AdoptionStep.Stage(now, players)
         },
@@ -459,6 +479,8 @@ fn kind_name(tag: u8) -> String {
         ANSWERS => String("waited for the players' answers to a tick's end"),
         FETCHED_STARTS => String("read a chunk's structure starts on the server's thread"),
         PLUGIN_IO => String("took what plugins' async I/O completed"),
+        AUTH_COMPLETION => String("settled a deferred offline login"),
+        AUTH_LOGIN => String("asked an offline auth provider"),
         ADOPTION => String("took over a server"),
         ADOPTED => String("took over a connection"),
         TERRAIN => String("took what a terrain call of the generator came to"),
@@ -469,6 +491,7 @@ fn kind_name(tag: u8) -> String {
         BLOCK_NUMBERING => String("numbered plugins' block states"),
         WORLDGEN_LOCATE => String("took a worldgen provider's locate answer"),
         WORLD_OPEN => String("settled a provider-backed world open"),
+        WORLD_UNLOAD => String("settled a dynamic world unload"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -505,6 +528,7 @@ pub struct Link {
     pack_publications: Deque<Entry> = Deque<Entry>()
     packet_dump: File? = none
     packet_offset: u64 = 0
+    rig_random: LegacyRandom? = none
     // The ticks so far, which say where something happened.
     ticks: u64
     // Replaying: what's been compared, what differed, and why the replay stopped, if it did.
@@ -523,9 +547,13 @@ pub struct Link {
     clocks: List<u8>? = none
     // Whether the end of the replay counted what the plugin host left of them, as once.
     clocks_counted: bool = false
+    boot_plugins_held: bool = false
     // Replaying: how the recording numbered plugins' block states, none if the log didn't keep
     // it, made before it was kept or with no terrain provider (CAL-1696).
     numbering: List<u8>? = none
+    // When non-empty, live HTTP requests run in a short-lived helper subprocess so libcurl and
+    // TLS shared libraries are not mapped permanently into the server process.
+    pub http_exe: String = String()
 }
 
 impl Link {
@@ -552,6 +580,12 @@ impl Link {
         head.byte_array(game_version().to_bytes())
         var link = Link.on(Mode.Recording, some(net))
         link.log = some(head)
+        return link
+    }
+
+    pub fn record_for_live_rig(net: Net, seed: i64) -> Link {
+        var link = Link.record(net)
+        link.rig_random = some(LegacyRandom.new(seed))
         return link
     }
 
@@ -600,6 +634,8 @@ impl Link {
                 if let c = mut link.clocks { c.extend(body) } else { link.clocks = some(body) }
             } else if tag == BLOCK_NUMBERING {
                 link.numbering = some(body)
+            } else if tag == BOOT_PLUGINS_HELD and body.is_empty() {
+                link.boot_plugins_held = true
             } else if tag == LOGGED {
                 var line = Reader.new(body.copy())
                 if let ok(entry) = read_pack_publication(mut line) {
@@ -666,6 +702,14 @@ impl Link {
         return self.mode == Mode.Replaying
     }
 
+    pub fn keep_boot_plugins_held(mut self) {
+        if self.recording() { self.put(BOOT_PLUGINS_HELD, Writer.new()) }
+    }
+
+    pub fn held_boot_plugins(self) -> bool {
+        return self.boot_plugins_held
+    }
+
     // Writes a record of the kind `tag`, holding what `body` wrote.
     fn put(mut self, tag: u8, body: own Writer) {
         var log = self.log.take() ?? Writer.new()
@@ -687,13 +731,14 @@ impl Link {
                 w.i64(i64.wrap(accepts))
             },
             AdoptionStep.Stage(now, players) => {
-                // Step 1 always holds format 8 players. Step 6 adds the cancelled STOP
-                // guard, so an older replay refuses it rather than joining without it.
+                // Each Stage tag names a player format, so an older replay refuses state it can't restore.
+                let queued = players.any(|p| not p.kept_entities.is_empty())
+                let waived = players.any(|p| p.waived != 0)
                 let guarded = players.any(|p| p.digging.stop_cancelled)
-                w.u8(if guarded { 6 } else { 1 })
+                w.u8(if waived { ADOPTION_STAGE_LOGIN_WAIVER } else if queued { ADOPTION_STAGE_KEPT_ENTITIES } else if guarded { ADOPTION_STAGE_CANCELLED_BREAK } else { ADOPTION_STAGE_PLAYERS })
                 w.i64(i64.wrap(now))
                 w.count(players.len())
-                for p in players { p.write_stage(mut w, if guarded { 9 } else { 8 }) }
+                for p in players { p.write_stage(mut w, if waived { 11 } else if queued { 10 } else if guarded { 9 } else { 8 }) }
             },
             AdoptionStep.Check => w.u8(2),
             AdoptionStep.Go(now, changes, behind, locale, auto) => {
@@ -1627,7 +1672,12 @@ impl Link {
             }
             return bytes
         }
-        let bytes = random_bytes(n)
+        var bytes = List<u8>()
+        if let random = mut self.rig_random {
+            for _ in 0..n { bytes.push(u8.wrap(random.next(8))) }
+        } else {
+            bytes = random_bytes(n)
+        }
         if self.recording() {
             var w = Writer.new()
             w.raw(bytes)
@@ -1650,6 +1700,66 @@ impl Link {
             self.put(PLUGIN_IO, w)
         }
         return live
+    }
+
+    pub fn record_auth_login(mut self, token: u64, verdict: u8, payload: List<u8>, effects: List<u8>) {
+        if not self.recording() { return }
+        var w = Writer.new()
+        w.i64(i64.wrap(token))
+        w.u8(verdict)
+        w.byte_array(payload)
+        w.raw(effects)
+        self.put(AUTH_LOGIN, w)
+    }
+
+    pub fn replay_auth_login(mut self, token: u64) -> (u8, List<u8>, List<u8>)? {
+        var r = self.answer(AUTH_LOGIN) else return none
+        if let ok(found) = r.i64() {
+            if u64.wrap(found) == token {
+                if let ok(verdict) = r.u8() {
+                    if verdict == 0 or verdict == 1 or verdict == 2 or verdict == 4 {
+                        if let ok(payload) = r.byte_array_in_left() {
+                            if verdict == 1 or verdict == 2 or payload.is_empty() {
+                                return some((verdict, payload, r.rest()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.bad_auth_record()
+        return none
+    }
+
+    pub fn bad_auth_record(mut self) {
+        self.stop("the log has an invalid offline auth record")
+    }
+
+    pub fn record_auth_completion(mut self, token: u64, verdict: u8, payload: List<u8>) {
+        if not self.recording() { return }
+        var w = Writer.new()
+        w.i64(i64.wrap(token))
+        w.u8(verdict)
+        w.raw(payload)
+        self.put(AUTH_COMPLETION, w)
+    }
+
+    pub fn replay_auth_completion(mut self, token: u64) -> (u8, List<u8>)? {
+        if self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != AUTH_COMPLETION { return none }
+        var r = Reader.new(self.inputs[0].body.copy())
+        let ok(found) = r.i64() else {
+            self.bad_auth_record()
+            return none
+        }
+        if u64.wrap(found) != token { return none }
+        _ = self.inputs.pop_first()
+        if let ok(verdict) = r.u8() {
+            if verdict >= 1 and verdict <= 4 and (verdict <= 2 or r.left() == 0) {
+                return some((verdict, r.rest()))
+            }
+        }
+        self.bad_auth_record()
+        return none
     }
 
     /// What terrain providers' calls came to since the last tick, `live`, as `PluginHost`'s
@@ -1808,6 +1918,21 @@ impl Link {
         self.stop("the log settled unknown world open {request}")
     }
 
+    pub fn world_unload(mut self, request: u64, outcome: u8) -> u8? {
+        if self.recording() {
+            var w = Writer.new()
+            w.varlong(i64.wrap(request))
+            w.varlong(i64.wrap(self.ticks))
+            w.u8(outcome)
+            self.put(WORLD_UNLOAD, w)
+        }
+        if not self.replaying() { return some(outcome) }
+        var r = self.answer(WORLD_UNLOAD) else return none
+        if let ok(found) = read_world_unload(mut r, request, self.ticks) { return some(found) }
+        self.stop("invalid world unload result for request {request}")
+        return none
+    }
+
     pub fn tick_count(self) -> u64 {
         return self.ticks
     }
@@ -1831,6 +1956,13 @@ impl Link {
             self.differ("the replay numbers plugins' block states otherwise than the recording did")
             self.stop("the replay numbers plugins' block states otherwise than the recording did, so their terrain records would hold other blocks")
         }
+    }
+
+    pub fn no_block_numbering(mut self) {
+        if not self.terrain_was_live() { return }
+        let why = String("the recording kept plugin block numbering, but the replay has no live terrain driver")
+        self.differ(why.copy())
+        self.stop(why)
     }
 
     pub fn worldgen_locate(mut self, request: LocateRequest, live: LocateAnswer?) -> LocateAnswer {
@@ -2047,6 +2179,14 @@ impl Link {
         if self.replaying() {
             return Call { request: List<Request>() }
         }
+        if not self.http_exe.is_empty() and is_file(self.http_exe.copy()) {
+            let payload = encode_http_ask(false, url.copy(), headers.copy(), List<u8>(), timeout_ms, limit, 0u32, 0u32)
+            if let ok(child) = Command.new(self.http_exe.copy()).arg(String("--internal-http-link")).input(payload).stdout(Stdio.Pipe).stderr(Stdio.Null).spawn() {
+                child.close_input()
+                _ = child.try_wait()
+                return Call { request: List<Request>(), sub: [child] }
+            }
+        }
         return Call { request: [http_get(url, headers, timeout_ms, limit)] }
     }
 
@@ -2056,6 +2196,14 @@ impl Link {
     pub fn post(self, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Call {
         if self.replaying() {
             return Call { request: List<Request>() }
+        }
+        if not self.http_exe.is_empty() and is_file(self.http_exe.copy()) {
+            let payload = encode_http_ask(true, url.copy(), headers.copy(), body.copy(), timeout_ms, limit, connect_timeout_ms, read_timeout_ms)
+            if let ok(child) = Command.new(self.http_exe.copy()).arg(String("--internal-http-link")).input(payload).stdout(Stdio.Pipe).stderr(Stdio.Null).spawn() {
+                child.close_input()
+                _ = child.try_wait()
+                return Call { request: List<Request>(), sub: [child] }
+            }
         }
         return Call { request: [http_post(url, headers, body, timeout_ms, limit, connect_timeout_ms: connect_timeout_ms, read_timeout_ms: read_timeout_ms)] }
     }
@@ -2072,7 +2220,14 @@ impl Link {
                 },
             }
         }
-        let finished = call.request.is_empty() or call.request[0].done()
+        let finished = if not call.sub.is_empty() {
+            match call.sub[0].try_wait() {
+                some(_) => true,
+                none => false,
+            }
+        } else {
+            call.request.is_empty() or call.request[0].done()
+        }
         if self.recording() {
             var w = Writer.new()
             w.bool(finished)
@@ -2091,6 +2246,40 @@ impl Link {
                 ok(Answered.Failed(e)) => fail e,
                 err(e) => {
                     self.damaged(e)
+                    fail Error.Unavailable
+                },
+            }
+        }
+        if not call.sub.is_empty() {
+            var child = call.sub.pop()!
+            let out = child.wait()
+            var r = Reader.new(out.stdout)
+            match read_response(mut r) {
+                ok(Answered.Got(response)) => {
+                    if self.recording() {
+                        var w = Writer.new()
+                        w.u8(0)
+                        write_response(mut w, response)
+                        self.put(RESPONSE, w)
+                    }
+                    return response
+                },
+                ok(Answered.Failed(e)) => {
+                    if self.recording() {
+                        var w = Writer.new()
+                        w.u8(1)
+                        write_error(mut w, e)
+                        self.put(RESPONSE, w)
+                    }
+                    fail e
+                },
+                err(_) => {
+                    if self.recording() {
+                        var w = Writer.new()
+                        w.u8(1)
+                        write_error(mut w, Error.Unavailable)
+                        self.put(RESPONSE, w)
+                    }
                     fail Error.Unavailable
                 },
             }
@@ -2244,6 +2433,16 @@ impl Link {
             self.differ("the recording {check_text(record)}, which the replay didn't")
         }
     }
+}
+
+fn read_world_unload(r: mut Reader, request: u64, tick: u64) -> u8 ! DecodeError {
+    let sequence = u64.wrap(try r.varlong())
+    let settled = u64.wrap(try r.varlong())
+    let outcome = try r.u8()
+    if sequence != request or settled != tick or outcome > 2 or r.left() != 0 {
+        fail DecodeError { message: String("invalid world unload result") }
+    }
+    return outcome
 }
 
 fn read_world_open(r: mut Reader) -> WorldOpen ! DecodeError {
@@ -2660,7 +2859,7 @@ fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE or tag == WORLD_OPEN
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE or tag == WORLD_OPEN or tag == WORLD_UNLOAD or tag == AUTH_COMPLETION or tag == AUTH_LOGIN
 }
 
 fn read_locate_answer(r: mut Reader) -> LocateAnswer ! DecodeError {
@@ -2801,6 +3000,75 @@ fn read_peer(r: mut Reader) -> Address? ! DecodeError {
     }
     let scope = u32.wrap(try r.i32())
     return some(Address { ip: Ip.V6(b, scope), port: try r.u16() })
+}
+
+fn encode_http_ask(is_post: bool, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, connect_timeout_ms: u32, read_timeout_ms: u32) -> List<u8> {
+    var w = Writer.new()
+    w.bool(is_post)
+    w.byte_array(url.to_bytes())
+    w.count(headers.len())
+    for h in headers {
+        w.byte_array(h.name.to_bytes())
+        w.byte_array(h.value.to_bytes())
+    }
+    w.byte_array(body)
+    w.i32(i32.wrap(timeout_ms))
+    w.i64(i64.wrap(limit))
+    w.i32(i32.wrap(connect_timeout_ms))
+    w.i32(i32.wrap(read_timeout_ms))
+    return w.into_bytes()
+}
+
+/// Runs a single `Link.get`/`Link.post` request inside a short-lived helper subprocess, reading
+/// its encoded arguments from stdin and writing the encoded `Response`/`Error` to stdout.
+pub fn run_http_helper() -> bool {
+    var input = List<u8>()
+    var chunk = List<u8>()
+    loop {
+        let n = io_read(mut chunk, 65536)
+        if n == 0 {
+            break
+        }
+        input.extend(chunk)
+        chunk.clear()
+    }
+    var r = Reader.new(input)
+    let is_post = match r.bool() { ok(v) => v, err(_) => return false }
+    let url_bytes = match r.byte_array(65536) { ok(v) => v, err(_) => return false }
+    let url = String.from_utf8(url_bytes) else return false
+    let n_hdr = match r.count(4096) { ok(v) => v, err(_) => return false }
+    var headers = List<Header>()
+    for _ in 0..n_hdr {
+        let nb = match r.byte_array(65536) { ok(v) => v, err(_) => return false }
+        let vb = match r.byte_array(65536) { ok(v) => v, err(_) => return false }
+        let name = String.from_utf8(nb) else return false
+        let value = String.from_utf8(vb) else return false
+        headers.push(Header { name: name, value: value })
+    }
+    let body = match r.byte_array(16777216) { ok(v) => v, err(_) => return false }
+    let timeout_ms = u32.wrap(match r.i32() { ok(v) => v, err(_) => return false })
+    let limit = usize.wrap(match r.i64() { ok(v) => v, err(_) => return false })
+    let connect_ms = u32.wrap(match r.i32() { ok(v) => v, err(_) => return false })
+    let read_ms = u32.wrap(match r.i32() { ok(v) => v, err(_) => return false })
+    var req = if is_post {
+        http_post(url, headers, body, timeout_ms, limit, connect_timeout_ms: connect_ms, read_timeout_ms: read_ms)
+    } else {
+        http_get(url, headers, timeout_ms, limit)
+    }
+    var w = Writer.new()
+    match req.wait() {
+        ok(response) => {
+            w.u8(0)
+            write_response(mut w, response)
+        },
+        err(e) => {
+            w.u8(1)
+            write_error(mut w, e)
+        },
+    }
+    io_write(w.into_bytes())
+    io_flush()
+    return true
 }
 
 fn write_response(w: mut Writer, response: Response) {

@@ -229,11 +229,11 @@ Returns 0 on success.
 
 ## auth_complete
 
-Decides a login as the claimed authentication provider.
+Decides an offline login. In the provider call, use the connection handle. In a later global callback, use the login token from the provider call. A decision only applies if the callback succeeds.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net | `auth` | `providers` | version-resilient |
+| 134 | 1.0 | net, global | `auth` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -241,9 +241,9 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection logging in. |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection in net scope, or the deferred login token in global scope. |
 | `accept` | `bool` | Let them in. |
-| `profile` | `bytes` | An NBT compound: `uuid`, `name` and `properties`, or the refusal's text component under `reason`. |
+| `profile` | `bytes` | An unnamed NBT compound: `uuid` (four-int array), `name` (string) and `properties` (list of compounds with string `name`, `value` and optional `signature`), or the refusal's text component under `reason`. |
 
 Returns 0 on success.
 

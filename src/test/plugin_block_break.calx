@@ -20,7 +20,7 @@ import server.play.{World, WorldState}
 import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.http.server.{Request, Response, Server}
 import std.net.{Net}
 import std.path.{join}
@@ -39,7 +39,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.weather.{Weather}
 
 const MINER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, World}
 import calcite.attrs.{Priority, command, io, on, plugin}
 import calcite.kit
 import calcite.kit.{Event, IoResult, Request, Text, to_bytes}
@@ -82,7 +82,7 @@ pub fn ping(ctx: RegionCtx) ! Text {
 
 // Where the test holds the requests a break at z 6 sends, as it wrote it beside the fixture.
 fn held_url() -> String? {
-    let dir = variable("CALCITE_BREAK_DIR") else return none
+    let dir = variable("CALCITE_BREAK_DIR") ?? variable("CALCITE_MINING_RECORD_DIR") ?? variable("CALCITE_MINING_REPLAY_DIR") else return none
     return match read_text("{dir}/held-url") {
         ok(url) => url,
         err(_) => none,
@@ -98,6 +98,25 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(state) = e.fields["state"] else fail AbiError { code: -1 }
     let Tag.List(drops) = e.fields["drops"] else fail AbiError { code: -1 }
     let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
+    if pos[2] == 5 {
+        let at = try ctx.player_location(player)
+        let here = World { raw: at.world }
+        let name = try ctx.world_name(here)
+        if (try ctx.world_by_name(name)).raw != here.raw { fail AbiError { code: -1 } }
+        let away = if name == "rig:mining" { "minecraft:the_nether" } else { "rig:mining" }
+        let other = try ctx.world_by_name(away)
+        if here.raw == other.raw or (try ctx.world_name(other)) != away { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "mining {name}")
+        if name == "minecraft:the_nether" { fail AbiError { code: -1 } }
+        try cancel(ctx)
+        return
+    }
+    if pos[2] == -5 {
+        try ctx.log(LOG_LEVEL_INFO, "heart {xp}")
+        if pos[0] == 0 { try Event.cancel(ctx, true) }
+        if pos[0] == 1 { try ctx.event_set_field("xp", to_bytes(Tag.Int(7))) }
+        return
+    }
     if pos[2] == -3 {
         var total = 0
         for drop in drops {
@@ -321,9 +340,9 @@ fn remove_rewards(rig: mut Rig) {
 
 // Diamond ore splits at most twice into each denomination. An orb can
 // represent both shares if their merge picks matched.
-fn ore_xp(rig: mut Rig) -> i32 {
+fn reward_xp(rig: mut Rig, values: List<i32>) -> i32 {
     var total = 0
-    for value in [1, 3, 7] {
+    for value in values {
         for count in 1..3 {
             let reply = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:{value}s,Count:{count}\}]")
             if reply.contains("Test passed") {
@@ -333,6 +352,70 @@ fn ore_xp(rig: mut Rig) -> i32 {
         }
     }
     return total
+}
+
+fn ore_xp(rig: mut Rig) -> i32 {
+    return reward_xp(mut rig, [1, 3, 7])
+}
+
+fn heart_breaks(rig: mut Rig, listening: bool) -> List<(i32, String, String)> {
+    let client = steady_join(mut rig, "Steve")
+    rig.console("tp Steve 0.5 -60 -1.5")
+    rig.accept_pending(client)
+    rig.console("time set midnight")
+    rig.console("gamerule advance_time false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival Steve")
+    rig.console("effect give Steve minecraft:haste 1000 30 true")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:netherite_axe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]")
+    var result = List<(i32, String, String)>()
+    for x in [0, -1, 1] {
+        remove_rewards(mut rig)
+        let binding = "[I;40,2,2,{x + 2}]"
+        let heart = "minecraft:creaking_heart[creaking_heart_state=awake,natural=true]"
+        rig.console("setblock {x} -61 -5 minecraft:pale_oak_log")
+        rig.console("setblock {x} -59 -5 minecraft:pale_oak_log")
+        rig.console("setblock {x} -60 -5 {heart}\{creaking:{binding}\}")
+        rig.console("summon minecraft:creaking {f64(x) + 0.5} -60 -7 \{UUID:{binding},NoAI:1b,home_pos:[I;{x},-60,-5],Tags:[\"heart_test\"]\}")
+        rig.tick()
+        let bound = "execute if block {x} -60 -5 {heart} if data block {x} -60 -5 \{creaking:{binding}\} if entity @e[tag=heart_test]"
+        assert(answer(mut rig, bound.copy()).contains("Test passed"))
+        _ = notices(mut rig)
+        rig.server.tape_levels()
+        _ = rig.server.take_tape(false)
+        if x == 0 and not listening {
+            rig.tick_n(2)
+        } else {
+            dig(mut rig, client, x, START_DESTROY_BLOCK, x + 4, -5)
+            dig(mut rig, client, x, STOP_DESTROY_BLOCK, x + 7, -5)
+        }
+        let tape = rig.server.take_tape(false)
+        let xp = reward_xp(mut rig, [1, 3, 7, 17])
+        let reports = notices(mut rig)
+        if listening {
+            assert(reports.len() == 2 and reports[0].starts_with("heart "), "{reports}")
+            let proposed = i32.parse(reports[0][6..])!
+            assert(proposed >= 20 and proposed <= 24, "{reports}")
+            if x == -1 { assert(xp == proposed, "{xp}: {reports}") }
+        }
+        if x == 0 {
+            assert(xp == 0 and answer(mut rig, bound).contains("Test passed"))
+        } else {
+            let broken = answer(mut rig, "execute if block {x} -60 -5 minecraft:air")
+            assert(broken.contains("Test passed"), "heart at {x} was not broken: {broken}")
+        }
+        let drops = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:creaking_heart\"\}\}]")
+        if x != 0 {
+            rig.tick_n(60)
+            assert(answer(mut rig, "execute unless entity @e[tag=heart_test]").contains("Test passed"))
+        } else {
+            rig.console("kill @e[tag=heart_test]")
+            rig.console("setblock {x} -60 -5 minecraft:air")
+            rig.tick_n(60)
+        }
+        result.push((xp, tape, drops))
+    }
+    return result
 }
 
 fn ore(rig: mut Rig, x: i32, seq: i32) -> List<String> {
@@ -582,13 +665,32 @@ fn kept_signs(rig: mut Rig) {
 }
 
 // Alex, joined and put in creative at 0.5 -60 4.5, by the netherrack at z 6: the client's place.
-fn alex(rig: mut Rig) -> usize {
+fn alex(rig: mut Rig, dimension: str = "minecraft:overworld", y: i32 = -60) -> usize {
     let client = rig.join("Alex")
-    rig.console("tp Alex 0.5 -60 4.5")
+    rig.console("execute in {dimension} run tp Alex 0.5 {y} 4.5")
     rig.accept_pending(client)
     rig.console("gamemode creative Alex")
     rig.tick()
     return client
+}
+
+fn mining_worlds(rig: mut Rig, client: usize) {
+    for dimension in ["rig:mining", "minecraft:the_nether"] {
+        let y = 90
+        rig.console("execute in {dimension} run tp Steve 0.5 {y} 4.5")
+        rig.accept_pending(client)
+        rig.console("execute in {dimension} run setblock 0 {y} 5 minecraft:netherrack")
+        rig.tick()
+        _ = notices(mut rig)
+        dig(mut rig, client, 0, START_DESTROY_BLOCK, 50, 5, y)
+        let lines = notices(mut rig)
+        let outcome = if dimension == "rig:mining" { "true 0 0" } else { "fault miner" }
+        assert(lines.contains("mining {dimension}") and lines.contains(outcome), "{dimension}: {lines}")
+        let bindings = rig.server.driver.value!.host.bindings.copy()
+        assert(bindings.worlds == none and bindings.online == none and bindings.inventories == none and bindings.region_player == 0 and bindings.region == 0 and bindings.region_world == 0, "stale mining scope in {dimension}")
+    }
+    rig.console("execute in minecraft:overworld run tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
 }
 
 // The request the miner sent `srv` for a break, ticking till it comes.
@@ -655,25 +757,25 @@ fn chats(rig: Rig, client: usize) -> usize {
 // sees where Alex is and reaches only Alex, not Steve in another region. A request still held
 // as Alex leaves and joins again is answered for the old session and reaches no one, though the
 // new session stands where the old one did. The new session's own break reaches it.
-fn held(rig: mut Rig, dir: String) {
+fn held(rig: mut Rig, dir: String, dimension: str = "minecraft:overworld", y: i32 = -60, index: u32 = 0) -> List<String> {
     var srv = Server.listen(0)!
     srv.log = false
     write_text(join(dir, "held-url"), "{srv.url()}held")!
     rig.console("tp Steve 1600.5 -60 0.5")
     rig.accept_pending(0)
-    let first = alex(mut rig)
+    let first = alex(mut rig, dimension, y)
     for x in 0..3 {
-        rig.console("setblock {x} -60 6 minecraft:netherrack")
+        rig.console("execute in {dimension} run setblock {x} {y} 6 minecraft:netherrack")
     }
     rig.tick()
     _ = notices(mut rig)
-    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let world = AbiHandle.make(HANDLE_WORLD, index, 1).raw
     let ax: f64 = 0.5
     let az: f64 = 4.5
-    let spot = "at {overworld} {ax} {az}"
+    let spot = "at {world} {ax} {az}"
     let denied = " denied {STATUS_OUT_OF_REGION}"
 
-    dig(mut rig, first, 0, START_DESTROY_BLOCK, 1, 6)
+    dig(mut rig, first, 0, START_DESTROY_BLOCK, 1, 6, y)
     let started = notices(mut rig)
     assert(started.len() == 2 and started[0].starts_with("held Alex ") and started[1] == "false 0 0", "first break: {started}")
     let old = started[0].split(" ")[2].copy()
@@ -687,11 +789,11 @@ fn held(rig: mut Rig, dir: String) {
     assert(chats(rig, first) == 1 and chats(rig, 0) == 0, "first: Alex {rig.clients[first].heard}, Steve {rig.clients[0].heard}")
 
     // Alex breaks again, and leaves and joins again while the request is held.
-    dig(mut rig, first, 1, START_DESTROY_BLOCK, 2, 6)
+    dig(mut rig, first, 1, START_DESTROY_BLOCK, 2, 6, y)
     assert(notices(mut rig) == ["held Alex {old} {spot}", "false 0 0"], "second break")
     let late = requested(mut rig, mut srv)
     closed(mut rig, first)
-    let back = alex(mut rig)
+    let back = alex(mut rig, dimension, y)
     _ = notices(mut rig)
     let orphaned = answered(mut rig, mut srv, late, "second", [0, back])
     assert(orphaned.len() == 2, "second: {orphaned}")
@@ -703,7 +805,7 @@ fn held(rig: mut Rig, dir: String) {
     assert(chats(rig, back) == 0 and chats(rig, 0) == 0, "the late answer reached a player: Alex {rig.clients[back].heard}, Steve {rig.clients[0].heard}")
 
     // The new session's own break.
-    dig(mut rig, back, 2, START_DESTROY_BLOCK, 1, 6)
+    dig(mut rig, back, 2, START_DESTROY_BLOCK, 1, 6, y)
     assert(notices(mut rig) == ["held Alex {fresh} {spot}", "false 0 0"], "third break")
     let next = requested(mut rig, mut srv)
     let renewed = answered(mut rig, mut srv, next, "third", [0, back])
@@ -712,6 +814,43 @@ fn held(rig: mut Rig, dir: String) {
     assert(line_from(renewed, String("held third Steve ")) == far.replace("held first ", "held third "), "third: {renewed}")
     assert(chats(rig, back) == 1 and chats(rig, 0) == 0, "third: Alex {rig.clients[back].heard}, Steve {rig.clients[0].heard}")
     srv.shutdown(1000)
+    return [line_from(reached, String("held first Alex ")), returned, line_from(renewed, String("held third Alex "))]
+}
+
+fn mining_tables() -> Vanilla {
+    var v = load_vanilla_data()
+    v.world.dims[2].id = Identifier { namespace: "rig", path: "mining" }
+    return v
+}
+
+fn mining_record(dir: String) {
+    var rig = recorded_server(dir, ["miner"], mining_tables(), "{dir}/mining-worlds")
+    let client = steady_join(mut rig, "Steve")
+    rig.console("gamemode creative Steve")
+    mining_worlds(mut rig, client)
+    let replies = held(mut rig, dir, "rig:mining", 90, 2)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/mining.log", rig.server.take_log())!
+    write_text("{dir}/held-replies", replies.join("\n"))!
+}
+
+fn mining_replay(dir: String) {
+    var replay = open_server_on(mining_tables(), Link.replay(read("{dir}/mining.log")!)!, "{dir}/mining-replay", true, false)
+    replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+    var replies = List<String>()
+    let driver = mut replay.driver.value else panic("missing replay driver")
+    for notice in driver.host.take_notices() {
+        if let Notice.Log(_, _, line) = notice {
+            if line.starts_with("held first Alex ") or line.starts_with("held second Alex ") or line.starts_with("held third Alex ") {
+                replies.push(line.copy())
+            }
+        }
+    }
+    let expected = read_text("{dir}/held-replies")!!
+    assert(replies.join("\n") == expected, "replayed held replies: {replies}")
 }
 
 fn tnt_breaks(rig: mut Rig, listening: bool) {
@@ -1659,7 +1798,7 @@ fn exercise(dir: String) {
     edge(mut rig)
     committed(mut rig)
     kept_signs(mut rig)
-    held(mut rig, dir)
+    _ = held(mut rig, dir)
     stopped(mut rig)
 }
 
@@ -1770,7 +1909,7 @@ fn decoded(blob: own List<u8>) -> HandedServer {
 // plugins installed, then the handed players staged and taken over on stand-in sockets. One
 // process can't bind a started plugin library again, so `host` is the old server's, as the
 // in-process restart tests in `play.calx` carry it, with its unload undone.
-fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64) -> Rig {
+fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64, listening: bool = false) -> Rig {
     let net = Net.new()!
     var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), false)
     var plugins = host
@@ -1781,7 +1920,7 @@ fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64
     for p in mut handed.players {
         let (conn, socket) = rig.net.pair()!
         p.socket = socket
-        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve") })
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve"), listening: listening })
     }
     rig.server.continue_counts(handed)
     rig.server.stage_handed(handed.players, rig.now)
@@ -1794,6 +1933,49 @@ fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64
     rig.server.settle_carried_plugins()
     rig.settle()
     return rig
+}
+
+fn restart_kept_sign(dir: String) {
+    if os() == "windows" { return }
+    var rig = live_server(dir.copy(), ["miner"])
+    let client = rig.join("Steve")
+    rig.clients[client].listening = true
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 9.5")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick()
+    rig.clients[client].block_entities.clear()
+    rig.console(#"setblock 0 -60 11 minecraft:oak_sign{front_text:{messages:["kept","","",""]}}"#)
+    rig.tick()
+    let at = BlockPos { x: 0, y: -60, z: 11 }
+    let sent = rig.clients[client].block_entities[0].copy()
+    assert(sent.pos == at and sent.tag.to_snbt().contains("kept"))
+    rig.clients[client].heard.clear()
+    rig.clients[client].block_entities.clear()
+    rig.clients[client].acks.clear()
+    let sequence = 60
+    rig.send(client, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: at, direction: 2u8, sequence: sequence }, State.Play))
+    rig.server.freeze_for_restart(rig.now)
+    var waits = 0
+    while not rig.server.restart_settled() and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.restart_settled(), "the freeze didn't settle")
+    rig.settle()
+    assert(heard_count(rig.clients[client].heard, "block_update") == 1 and rig.clients[client].acks.is_empty() and rig.clients[client].block_entities.is_empty(), "before takeover: {rig.clients[client].heard}")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    var used = decoded(handed.to_blob())
+    let host = rig.server.driver.value.take()!.host
+    var next = adopted(dir.copy(), host, mut used, rig.now, listening: true)
+    next.tick()
+    let heard = next.clients[0].heard.copy()
+    let entities = next.clients[0].block_entities.copy()
+    let ack = heard.position(|name| name == "block_changed_ack") ?? panic("after takeover: no ack in {heard}")
+    let data = heard.position(|name| name == "block_entity_data") ?? panic("after takeover: no sign data in {heard}")
+    assert(next.clients[0].acks == [sequence] and ack < data, "after takeover: {heard}")
+    assert(entities.len() == 1 and entities[0].pos == sent.pos and entities[0].kind == sent.kind and entities[0].tag == sent.tag, "after takeover: wrong sign data")
+    stopped(mut next)
 }
 
 fn restart_guard(dir: String, mode: str) {
@@ -1857,7 +2039,7 @@ fn generated_on(biomes: str, settings: str) -> Vanilla {
     var regs = original.registries.value.copy()
     let tables = regs.find_reloadable("loot_table")!
     let id = regs.reloadable[tables].id_named("minecraft:blocks/netherrack")!
-    let map = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:filled_map",modifier:{type:"minecraft:exploration_map",destination:"minecraft:buried_treasure"}}]}"#
+    let map = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:filled_map",modifier:{type:"minecraft:exploration_map",destination:"minecraft:buried_treasure",skip_existing_chunks:0b}}]}"#
     let here = #"{rolls:1,condition:{type:"minecraft:location_check",predicate:{dimension:"minecraft:overworld"}},entries:[{type:"minecraft:item",name:"minecraft:stick"}]}"#
     let far = #"{rolls:1,condition:{type:"minecraft:location_check",offsetX:32,predicate:{block:{blocks:"minecraft:gold_block"}}},entries:[{type:"minecraft:item",name:"minecraft:gold_ingot"}]}"#
     var bytes = List<u8>()
@@ -2051,27 +2233,6 @@ fn treasure(rig: mut Rig, listening: bool) -> String {
     rig.console("gamerule spawn_mobs false")
     rig.console("fill -6 -62 -6 6 -55 6 minecraft:stone")
     rig.console("fill -5 -60 -5 5 -56 5 minecraft:air")
-    // Unlike a container spill, direct survival loot rolls after releasing
-    // the map loan. Its map must stay blank and the next ID must still be 0.
-    rig.console("setblock -1 -60 -2 minecraft:netherrack")
-    rig.console("setblock 31 -60 -2 minecraft:gold_block")
-    rig.console("gamemode survival Steve")
-    var ground = Writer.new()
-    ground.u8(1u8)
-    rig.send(client, named("move_player_status_only", ground))
-    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]")
-    rig.tick()
-    _ = notices(mut rig)
-    dig(mut rig, client, -1, START_DESTROY_BLOCK, 0, -2)
-    let direct = lying(mut rig)
-    let report = notices(mut rig)
-    if listening {
-        assert(report == ["loot 0 minecraft:filled_map minecraft:stick minecraft:gold_ingot", "false 3 0"], "{report}")
-    }
-    assert(direct.contains("minecraft:filled_map") and not direct.contains("minecraft:map_id") and direct.contains("minecraft:stick") and direct.contains("minecraft:gold_ingot"), "{direct}")
-    remove_rewards(mut rig)
-    rig.console("gamemode creative Steve")
-    rig.console("clear Steve")
     let chest = "minecraft:chest\{LootTable:\"minecraft:chests/shipwreck_map\",LootTableSeed:12345L\}"
     for x in [0, -1, 1, -3] {
         rig.console("setblock {x} -60 -2 {chest}")
@@ -2123,6 +2284,23 @@ fn treasure(rig: mut Rig, listening: bool) -> String {
     // The replaced loot's map was made, as its search ran.
     assert(third.contains("minecraft:buried_treasure_map") and third.contains("\"minecraft:map_id\": 2"), "later: {third}")
     if listening { assert(later.len() == 2 and later[0] == loot, "later: {later}") }
+    remove_rewards(mut rig)
+    rig.console("setblock -1 -60 -2 minecraft:netherrack")
+    rig.console("setblock 31 -60 -2 minecraft:gold_block")
+    rig.console("gamemode survival Steve")
+    var ground = Writer.new()
+    ground.u8(1u8)
+    rig.send(client, named("move_player_status_only", ground))
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]")
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, client, -1, START_DESTROY_BLOCK, 5, -2)
+    let direct = lying(mut rig)
+    let report = notices(mut rig)
+    if listening {
+        assert(report == ["loot 0 minecraft:filled_map mapped minecraft:stick minecraft:gold_ingot", "false 3 0"], "{report}")
+    }
+    assert(direct.contains("minecraft:filled_map") and direct.contains("\"minecraft:map_id\": 3") and direct.contains("minecraft:stick") and direct.contains("minecraft:gold_ingot"), "{direct}")
     remove_rewards(mut rig)
     return "{direct}\n{first}\n{third}\n{tape}"
 }
@@ -2555,6 +2733,31 @@ pub fn abort_cases(name: str, cases: List<(str, str, str)>) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_HEART_BREAK_REPLAY") {
+        var replay = open_server_on(generated(), Link.replay(read("{dir}/heart.log")!)!, "{dir}/heart-replay", true, false)
+        replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
+        replay.reseed_levels(0, 1685)
+        let report = replay.replay_all()
+        assert(report.same(), "creaking heart replay: {report.to_string()}")
+        return
+    }
+    if let dir = variable("CALCITE_HEART_BREAK") {
+        let v = generated()
+        var plain = recorded_server("{dir}/plain-heart", [], v, "{dir}/plain-heart/world")
+        plain.server.reseed_levels(0, 1685)
+        let baseline = heart_breaks(mut plain, false)
+        stopped(mut plain)
+        var rig = recorded_server(dir, ["miner"], v, "{dir}/heart-world")
+        rig.server.reseed_levels(0, 1685)
+        let observed = heart_breaks(mut rig, true)
+        assert(observed[0] == baseline[0], "cancelled heart changed the level random or rewards")
+        assert(observed[1] == baseline[1], "observed heart differed from the plain break")
+        assert(observed[2].0 == 7 and observed[2].2 == baseline[2].2, "edited heart must change only XP")
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write("{dir}/heart.log", rig.server.take_log())!
+        return
+    }
     if let dir = variable("CALCITE_SPILL_DIR") {
         var plain = live_server("{dir}/plain-spill", [])
         let baseline = large_spills(mut plain, false)
@@ -2580,19 +2783,36 @@ pub fn main() {
         exercise(dir)
         return
     }
+    if let dir = variable("CALCITE_MINING_RECORD_DIR") {
+        mining_record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_MINING_REPLAY_DIR") {
+        mining_replay(dir)
+        return
+    }
     for (mode, key) in guard_cases() {
         if let dir = variable(key) {
             restart_guard(dir, mode)
             return
         }
     }
+    if let dir = variable("CALCITE_KEPT_SIGN_DIR") {
+        restart_kept_sign(dir)
+        return
+    }
     let dir = miner_dir()
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
+    run_child("plugin_block_break", "CALCITE_HEART_BREAK", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_HEART_BREAK_REPLAY", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_SPILL_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_MINING_RECORD_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_MINING_REPLAY_DIR", dir.copy(), true)
     for (_, key) in guard_cases() {
         run_child("plugin_block_break", key, dir.copy(), true)
     }
+    run_child("plugin_block_break", "CALCITE_KEPT_SIGN_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_UPDATES_DIR", dir)
     println("ok")
 }

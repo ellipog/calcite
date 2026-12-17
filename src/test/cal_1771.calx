@@ -20,6 +20,7 @@ import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import server.configuration.{Configuration}
 import server.entity_io.{Ask, DecodedEntityChunk, EntityDone, EntityIoState, EntityJobs, WRITE_BATCH, WRITE_COALESCE_NS, WRITE_HARD_CAP, WRITE_WAIT_NS, entity_writes_first_due, open_entity_io_state, step_entity_io}
+import server.i18n.{Locale, log_rescue_start_failed}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
@@ -38,6 +39,7 @@ import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
 import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, read_journal, recover, spatial_key}
 import storage.store.{InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
+import storage.world.{join as world_join}
 import world.pos.{BlockPos, ChunkPos}
 
 fn fresh_dir(name: str) -> String {
@@ -1615,6 +1617,46 @@ fn test_saving_failed_append_then_flush_recovery() {
     cleanup_dir(base)
 }
 
+fn test_entity_journal_start_failure_uses_locale() {
+    let base = fresh_dir("entity_journal_locale")
+    let world = "{base}/world"
+    let players = "{world}/players/data"
+    let rescue = "{base}/rescue"
+    let journal = world_join(rescue.copy(), "entities-minecraft_overworld-1.bin")
+    make_dir_all(players.copy())!
+    make_dir_all("{journal}.tmp")!
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+
+    let net = Net.new()!
+    var server = make_test_server(net, none)
+    var now: u64 = 0
+    tick_server(net, mut server, mut now)
+    server.open_saving(PlayerFiles { folder: players }, world.copy())
+    var jobs = EntityJobs.new("{world}/entities", Compression.Deflate, net.waker()!, false)
+    jobs.read(ChunkPos { x: 0, z: 0 })
+    server.install_entity_jobs_for_test(0, jobs)
+    server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("locale"), started_ms: 1, prefix: String("journal"), locale: Locale.Es }, 1000)
+
+    let wanted = log_rescue_start_failed(Locale.Es, journal.copy())
+    let english = log_rescue_start_failed(Locale.En, journal.copy())
+    server.halt()
+    let began = unsafe { Instant.now() }
+    var logs = server.take_logs()
+    while server.saves_away() > 0 and unsafe { Instant.now() }.secs_since(began) < 60.0 {
+        pump_net(net, mut server, now, 5)
+        server.settle_journal()
+        logs.extend(server.take_logs())
+    }
+    let lines = logs.map(|line| line.message.copy())
+    let away = server.saves_away()
+    assert(away == 0, "the entity journal test did not shut down: {away} saves pending, log: {lines}")
+    let said = lines.filter(|line| line == wanted or line == english)
+    let blocked = is_dir("{journal}.tmp")
+    let opened = exists(journal.copy())
+    assert(said == [wanted], "the entity log's start failure did not use the configured locale: temp is a directory={blocked}, journal exists={opened}, log: {lines}")
+    cleanup_dir(base)
+}
+
 pub fn main() {
     test_entity_io_read_priority_and_region_batching()
     test_entity_io_bounded_ingestion_and_hard_cap_read_fairness()
@@ -1632,6 +1674,7 @@ pub fn main() {
     test_journal_full_frame_sync_failure_then_retry()
     test_entity_io_failed_append_then_flush_recovery()
     test_saving_failed_append_then_flush_recovery()
+    test_entity_journal_start_failure_uses_locale()
     test_entity_io_idle_retry_liveness_and_disconnect()
     println("ok")
 }

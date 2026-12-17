@@ -18,6 +18,10 @@ extern uint64_t cx_clock_ns(void);
 extern uint64_t cx_clock_thread_cpu_ns(void);
 
 typedef struct Watch Watch;
+
+enum TraceEvent { HIGH_RES_WAIT = 1, FALLBACK_WAIT, WAKE, POLL_LOCK, POLL_ACQUIRED };
+enum { TRACE_EVENTS = 256, TRACE_HEADER = 6 };
+
 typedef struct Deadline {
     struct Deadline *next;
     struct Deadline *outer;
@@ -27,6 +31,7 @@ typedef struct Deadline {
     const uint64_t *clock;
     const uint64_t *service_clock;
     uint64_t *timing, last_poll;
+    uint64_t *trace, trace_start;
 #if defined(_WIN32)
     HANDLE thread;
     double ns_per_cycle;
@@ -47,6 +52,10 @@ struct Watch {
     pthread_mutex_t lock;
 #endif
     Deadline *head;
+    uint32_t traced;
+    uint32_t trace_active, wait_path;
+    uint64_t ticker_entry, trace_head;
+    uint64_t trace_events[TRACE_EVENTS];
 };
 
 static _Thread_local Deadline *active;
@@ -248,11 +257,17 @@ static int hard_expired(const Deadline *d, uint64_t wall) {
 
 enum Expiry { NOT_EXPIRED, HARD_LIMIT, WALL_BACKSTOP, WALL_LIMIT, CPU_LIMIT };
 
-static enum Expiry expired(const Deadline *d, uint64_t wall) {
+static enum Expiry wall_expiry(const Deadline *d, uint64_t wall) {
     if (hard_expired(d, wall)) return HARD_LIMIT;
     uint64_t faulted = faulted_ns(d->service_clock);
     uint64_t wall_credit = faulted > d->nested_faulted ? faulted - d->nested_faulted : 0;
     if (wall >= d->backstop && wall - d->backstop >= wall_credit) return WALL_BACKSTOP;
+    return NOT_EXPIRED;
+}
+
+static enum Expiry expired(const Deadline *d, uint64_t wall) {
+    enum Expiry why = wall_expiry(d, wall);
+    if (why) return why;
     uint64_t elapsed = wall - d->began_wall;
     if (elapsed < d->limit || d->cpu_clock < 0) return NOT_EXPIRED;
     uint64_t clock = d->clock ? __atomic_load_n(d->clock, __ATOMIC_RELAXED) : 0;
@@ -308,24 +323,63 @@ uint64_t calcite_deadline_watch_new(void) {
     return (uint64_t)(uintptr_t)w;
 }
 
-int calcite_deadline_watch_wait(uint64_t watch) {
-#ifdef _WIN32
+static void trace_event(Watch *w, enum TraceEvent kind) {
+    if (!__atomic_load_n(&w->trace_active, __ATOMIC_RELAXED)) return;
+    uint64_t index = __atomic_load_n(&w->trace_head, __ATOMIC_RELAXED);
+    // One ticker writes the ring. Timestamp and kind are published together so disarm can
+    // see a wake or lock attempt even if the ticker never acquires the watchdog lock.
+    uint64_t turn = (index / TRACE_EVENTS) & 1;
+    uint64_t entry = ((cx_clock_ns() / 1000) << 4) | (turn << 3) | kind;
+    __atomic_store_n(&w->trace_events[index % TRACE_EVENTS], entry, __ATOMIC_RELAXED);
+    __atomic_store_n(&w->trace_head, index + 1, __ATOMIC_RELEASE);
+}
+
+static void trace_wait(Watch *w, enum TraceEvent path) {
+    __atomic_store_n(&w->wait_path, path, __ATOMIC_RELAXED);
+    trace_event(w, path);
+}
+
+void calcite_deadline_watch_enter(uint64_t watch) {
     Watch *w = (Watch *)(uintptr_t)watch;
+    __atomic_store_n(&w->ticker_entry, cx_clock_ns(), __ATOMIC_RELAXED);
+}
+
+void calcite_deadline_watch_woke(uint64_t watch) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    trace_event(w, WAKE);
+    __atomic_store_n(&w->wait_path, 0, __ATOMIC_RELAXED);
+}
+
+int calcite_deadline_watch_wait(uint64_t watch) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+#ifdef _WIN32
     // A one-millisecond condition-variable timeout can span a Windows scheduler tick.
     LARGE_INTEGER due;
     due.QuadPart = -10000;
-    w->high_res_wait = w->timer && SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE) &&
-                       WaitForSingleObject(w->timer, INFINITE) == WAIT_OBJECT_0;
-    return w->high_res_wait;
-#else
-    (void)watch;
-    return 0;
+    w->high_res_wait = 0;
+    if (w->timer && SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE)) {
+        trace_wait(w, HIGH_RES_WAIT);
+        w->high_res_wait = WaitForSingleObject(w->timer, INFINITE) == WAIT_OBJECT_0;
+        if (w->high_res_wait) return 1;
+    }
 #endif
+    trace_wait(w, FALLBACK_WAIT);
+    return 0;
 }
 
-void calcite_deadline_watch_poll(uint64_t watch) {
+uint64_t calcite_deadline_watch_due(uint64_t watch, uint64_t interval) {
     Watch *w = (Watch *)(uintptr_t)watch;
+    return __atomic_load_n(&w->traced, __ATOMIC_RELAXED) ? cx_clock_ns() + interval : 0;
+}
+
+void calcite_deadline_watch_poll(uint64_t watch, uint64_t due) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    uint64_t woke = due ? cx_clock_ns() : 0;
+    // Zero marks a wait that started before tracing was enabled.
+    uint64_t wake_late = due ? 1 + (woke > due ? woke - due : 0) : 0;
+    trace_event(w, POLL_LOCK);
     lock(w);
+    trace_event(w, POLL_ACQUIRED);
     if (w->head) {
         uint64_t wall = cx_clock_ns();
         for (Deadline *d = w->head; d; d = d->next) {
@@ -335,13 +389,15 @@ void calcite_deadline_watch_poll(uint64_t watch) {
                 d->last_poll = wall;
                 if (!d->timing[2]) {
                     if (gap > d->timing[5]) d->timing[5] = gap;
+                    if (wake_late > d->timing[7]) d->timing[7] = wake_late;
                     if (why) {
-                        d->timing[2] = wall - d->began_wall;
                         d->timing[3] = gap;
 #ifdef _WIN32
                         d->timing[4] = w->high_res_wait;
 #endif
                         d->timing[6] = why;
+                        d->timing[7] = wake_late;
+                        d->timing[2] = cx_clock_ns() - d->began_wall;
                     }
                 }
             }
@@ -364,7 +420,7 @@ void calcite_deadline_watch_free(uint64_t watch) {
 
 uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
                               uint64_t backstop, uint64_t hard_limit, uint64_t clock, uint64_t nested,
-                              uint64_t service_clock, int wall, uint64_t timing_addr) {
+                              uint64_t service_clock, int wall, uint64_t timing_addr, uint64_t trace_addr) {
     Watch *w = (Watch *)(uintptr_t)watch;
     uint64_t *timing = (uint64_t *)(uintptr_t)timing_addr;
     Deadline *d = calloc(1, sizeof(*d));
@@ -390,6 +446,14 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
         d->last_poll = cx_clock_ns();
         timing[0] = limit;
         timing[1] = backstop - began;
+        __atomic_add_fetch(&w->traced, 1, __ATOMIC_RELAXED);
+    }
+    if (trace_addr) {
+        d->trace = (uint64_t *)(uintptr_t)trace_addr;
+        d->trace[0] = cx_clock_ns() / 1000;
+        d->trace_start = __atomic_load_n(&w->trace_head, __ATOMIC_ACQUIRE);
+        __atomic_add_fetch(&w->trace_active, 1, __ATOMIC_RELAXED);
+        d->trace[2] = __atomic_load_n(&w->wait_path, __ATOMIC_RELAXED);
     }
     d->next = w->head;
     w->head = d;
@@ -400,6 +464,10 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
 int calcite_deadline_interrupted(uint64_t deadline) {
     Deadline *d = (Deadline *)(uintptr_t)deadline;
     return __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
+}
+
+int calcite_deadline_wall_expired(uint64_t deadline, uint64_t wall) {
+    return wall_expiry((Deadline *)(uintptr_t)deadline, wall) != NOT_EXPIRED;
 }
 
 const uint32_t *calcite_deadline_flag(uint64_t deadline) {
@@ -416,6 +484,35 @@ void calcite_deadline_disarm(uint64_t watch, uint64_t deadline) {
     Deadline **at = &w->head;
     while (*at != d) at = &(*at)->next;
     *at = d->next;
+    if (d->timing) {
+        if (!d->timing[2]) d->timing[8] = cx_clock_ns() - d->last_poll;
+        __atomic_sub_fetch(&w->traced, 1, __ATOMIC_RELAXED);
+    }
+    if (d->trace) {
+        const uint64_t end = cx_clock_ns() / 1000;
+        const uint64_t head = __atomic_load_n(&w->trace_head, __ATOMIC_ACQUIRE);
+        uint64_t start = d->trace_start;
+        d->trace[1] = __atomic_load_n(&w->ticker_entry, __ATOMIC_RELAXED) / 1000;
+        d->trace[5] = end;
+        if (head - start > TRACE_EVENTS) {
+            start = head - TRACE_EVENTS;
+            d->trace[3] = start - d->trace_start;
+        }
+        uint64_t n = 0;
+        for (uint64_t i = start; i < head; ++i) {
+            uint64_t event = __atomic_load_n(&w->trace_events[i % TRACE_EVENTS], __ATOMIC_RELAXED);
+            // The ticker can write its next wake or lock attempt while we copy the ring.
+            if (((event >> 3) & 1) != ((i / TRACE_EVENTS) & 1)) {
+                d->trace[3]++;
+                continue;
+            }
+            uint64_t at = event >> 4;
+            if (at >= d->trace[0] && at <= end)
+                d->trace[TRACE_HEADER + n++] = event;
+        }
+        d->trace[4] = n;
+        __atomic_sub_fetch(&w->trace_active, 1, __ATOMIC_RELAXED);
+    }
     unlock(w);
 #if defined(_WIN32)
     if (d->thread) CloseHandle(d->thread);

@@ -192,8 +192,8 @@ Os tipos de objetos que só existem em pacotes.
 | `fake_entity` | 1 | Uma entidade que só existe em pacotes, incluindo entidades de exibição. |
 | `hologram` | 2 | Linhas de texto que flutuam em uma posição. |
 | `boss_bar` | 3 | Uma barra de chefe. |
-| `scoreboard` | 4 | Um objetivo da barra lateral ou uma equipe, exibido sem alterar o placar do mundo. |
-| `tab_list` | 5 | Uma entrada sintética na lista exibida pela tecla Tab do jogador. |
+| `scoreboard` | 4 | Um objetivo na barra lateral, na lista ou abaixo do nome, ou uma equipe, sem alterar o placar do mundo. |
+| `tab_list` | 5 | Uma entrada sintética ou o cabeçalho e o rodapé da lista de jogadores. |
 | `dialog` | 6 | Uma tela de diálogo. |
 | `camera` | 7 | Uma posição de câmera da qual o jogador vê a cena. |
 | `world_border` | 8 | Uma borda do mundo exibida apenas para esse jogador. |
@@ -317,6 +317,18 @@ Por que um jogador se moveu.
 | `teleport` | 1 | Um teletransporte. |
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
+
+### TeleportCause
+
+Por que um jogador é teletransportado fora do renascimento.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Um comando do servidor. |
+| `plugin` | 1 | Uma chamada de teletransporte de jogador feita por um plugin. |
+| `portal` | 2 | Viagem por um portal. |
+| `ender_pearl` | 3 | A aterrissagem de uma pérola de ender. |
+| `chorus_fruit` | 4 | Comer uma fruta do coro. |
 
 ### Adoption
 
@@ -607,7 +619,7 @@ As habilidades de um jogador, como o vanilla as armazena e envia no pacote de ha
 
 ### BlockTickCall
 
-O callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes que codificam o bit do callback. 24 bytes, com alinhamento de 8.
+Os dados do callback `tick` ou `random_tick` de um bloco personalizado, após os 4 bytes do bit do callback, ou a entrada da operação `random_tick` do provedor, após o ID da operação. 24 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -811,11 +823,73 @@ A entrada da operação `knockback` de `combat`: os dados que o vanilla usa para
 | `kind` | `u32` | 40 | O valor de `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 indica que o vanilla sorteou a direção usando o gerador aleatório da vítima. Isso ocorre quando `x * x + z * z` da direção recebida é menor que 1.0E-5 e ainda há impulso após aplicar a resistência. |
 
+### BlockPowerCall
+
+Entrada de `redstone_power` de um bloco, após o ID da operação de 4 bytes. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | O ID de execução do estado do bloco. |
+| `face` | `u32` | 24 | Índice de direção do vanilla, de quem lê até o bloco: baixo, cima, norte, sul, oeste e leste. |
+| `direct` | `u32` | 28 | 0 para sinal fraco (`getSignal`), 1 para sinal direto (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
-A resposta da operação `neighbor_changed` de `block_rules`. 8 bytes, com alinhamento de 4.
+A resposta das operações `neighbor_changed` e `random_tick` de `block_rules`. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
 | `action` | `u32` | 0 | O valor de `BlockRuleAction`. |
 | `state` | `u32` | 4 | Com `set`, o ID de estado de bloco em tempo de execução que o bloco assume. Nos demais casos, é ignorado. |
+
+### FluidTickCall
+
+Tick agendado que corresponde ao fluido atual. 40 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Identificador do mundo. |
+| `x` | `i32` | 8 | Coordenada X do bloco. |
+| `y` | `i32` | 12 | Coordenada Y do bloco. |
+| `z` | `i32` | 16 | Coordenada Z do bloco. |
+| `state` | `u32` | 20 | ID de estado de bloco em execução. |
+| `fluid` | `u32` | 24 | ID no registro de fluidos. |
+| `amount` | `i32` | 28 | Quantidade de 1 a 8. |
+| `flags` | `u32` | 32 | Bit 0: fonte. Sem fonte, 8 indica queda. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### FluidSpreadCall
+
+Destino selecionado em um tick de fluido agendado. 56 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Identificador do mundo. |
+| `x` | `i32` | 8 | Coordenada X da origem. |
+| `y` | `i32` | 12 | Coordenada Y da origem. |
+| `z` | `i32` | 16 | Coordenada Z da origem. |
+| `to_x` | `i32` | 20 | Coordenada X do destino. |
+| `to_y` | `i32` | 24 | Coordenada Y do destino. |
+| `to_z` | `i32` | 28 | Coordenada Z do destino. |
+| `state` | `u32` | 32 | ID do estado de bloco de origem. |
+| `to_state` | `u32` | 36 | ID do estado de bloco de destino. |
+| `fluid` | `u32` | 40 | ID do fluido proposto. |
+| `amount` | `i32` | 44 | Quantidade proposta. |
+| `flags` | `u32` | 48 | Bit 0: fonte proposta. |
+| `direction` | `u32` | 52 | 0 abaixo, 2 norte, 3 sul, 4 oeste, 5 leste. |
+
+### FluidTickAnswer
+
+Decisão de um tick de fluido agendado. 20 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | 0 vanilla, 1 manter, 2 alterar. Só 2 usa os outros campos. |
+| `drop_off` | `i32` | 4 | Quantidade perdida por bloco, de 1 a 8. |
+| `slope` | `i32` | 8 | Distância máxima de busca, de 1 a 4. |
+| `delay` | `i32` | 12 | Atraso base de 1 a 1200 ticks. O multiplicador de lava ainda vale. |
+| `converts` | `u32` | 16 | 0 ou 1: duas fontes vizinhas podem formar uma fonte. |

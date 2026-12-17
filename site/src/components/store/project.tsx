@@ -18,7 +18,9 @@ import { useStore } from './context';
 import { Gallery } from './gallery';
 import { Icon } from './icons';
 import { AllTags, SaveButton, Select, StatusText } from './parts';
+import { TrailerButton } from './player';
 import { browseUrl, useSaved } from './prefs';
+import { arrivedFrom, countView } from '@/lib/store/visits';
 
 // Capabilities a WASM build gets only when the server owner grants them.
 const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
@@ -239,11 +241,18 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
+	const viewed = useRef<string | null>(null);
+	useEffect(() => {
+		if (viewed.current === project.id) return;
+		viewed.current = project.id;
+		countView(project.id, arrivedFrom());
+	}, [project.id]);
 	const release = project.releases.find((r) => r.version === version) ?? project.releases[0];
 	const { listing } = project;
 	const { directory } = listing;
 	const port = release.entry.port;
 	const host = hostOf(port?.project_page);
+	const trailer = listing.video && <TrailerButton name={project.name} src={listing.video.url} poster={listing.gallery[0]?.url} label={d.page.play} />;
 	return (
 		<article>
 			<div className="project-nav">
@@ -283,6 +292,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 					</div>
 				</div>
 				<div className="project-actions">
+					{!listing.gallery.length && trailer}
 					<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 				</div>
 				<div className="project-summary">
@@ -294,7 +304,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				<div className="about">
 					<div className="intro">
 						{!listing.gallery.length && <Banner listing={listing} />}
-						<Gallery project={project} />
+						<Gallery project={project}>{trailer}</Gallery>
 						{description}
 					</div>
 					<section className="compatibility">

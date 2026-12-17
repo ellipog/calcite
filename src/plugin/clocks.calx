@@ -29,7 +29,7 @@
 module plugin.clocks
 
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
-import plugin.isolation.{CLOCK_FUEL, CLOCK_OVER, Clocked, Guard}
+import plugin.isolation.{CLOCK_EPOCH, CLOCK_FUEL, CLOCK_OVER, Clocked, Guard}
 import protocol.wire.{DecodeError, Reader, Writer}
 
 const KIND_CALL: u8 = 0
@@ -65,7 +65,9 @@ impl Decision {
 pub struct ClockTape {
     mode: u8 = TAPE_LIVE
     kept: List<Decision> = []
-    forced: Deque<Decision> = Deque<Decision>()
+    replay_reader: Reader? = none
+    next_forced: Decision? = none
+    broken: bool = false
     // Replaying: the decisions the recording had none of, or another kind in their place.
     missing: u64 = 0
     // Recording: whether `take` is yet to begin the tape with `CPU_MARK`.
@@ -86,15 +88,12 @@ impl ClockTape {
     }
 
     /// Has each decision from now on go as `bytes`, what a recording's `take` gave, says, in
-    /// order: false if they can't be read, and then none is forced.
-    pub fn replay(mut self, bytes: own List<u8>) -> bool {
-        let got = match decode(bytes) {
-            ok(d) => d,
-            err(_) => return false,
-        }
+    /// order. Reads the decisions only as replay reaches them.
+    pub fn replay(mut self, bytes: own List<u8>) {
         self.mode = TAPE_REPLAYING
-        for d in got { self.forced.push_last(d) }
-        return true
+        self.next_forced = none
+        self.replay_reader = some(Reader.new(bytes))
+        self.broken = false
     }
 
     /// Recording, the decisions kept since this was last asked, encoded, empty for none. Asked
@@ -112,15 +111,66 @@ impl ClockTape {
     /// Replaying, the decisions the recording had none of, and those it had that no decision
     /// has used yet.
     pub fn unmatched(self) -> (u64, usize) {
-        return (self.missing, self.forced.len())
+        let (_, missing, left) = self.summary()
+        return (missing, left)
+    }
+
+    pub fn damaged(self) -> bool {
+        return self.broken
+    }
+
+    pub fn summary(self) -> (bool, u64, usize) {
+        var count = if self.next_forced == none { 0usize } else { 1usize }
+        if self.broken { return (false, self.missing, count) }
+        if let tail = self.replay_reader {
+            if tail.left() > 0 {
+                var reader = tail.copy()
+                loop {
+                    match read_decision(mut reader) {
+                        ok(some(_)) => count += 1,
+                        ok(none) => break,
+                        err(_) => return (false, self.missing, count),
+                    }
+                }
+            }
+        }
+        return (true, self.missing, count)
+    }
+
+    pub fn recorded(self) -> usize {
+        return self.kept.len()
+    }
+
+    pub fn skip(mut self, count: usize) -> bool {
+        for _ in 0..count {
+            self.load_next_forced()
+            if self.next_forced == none { return false }
+            self.next_forced = none
+        }
+        return true
+    }
+
+    fn load_next_forced(mut self) {
+        if self.next_forced == none and not self.broken {
+            if let reader = mut self.replay_reader {
+                match read_decision(mut reader) {
+                    ok(d) => self.next_forced = d,
+                    err(_) => self.broken = true,
+                }
+            }
+        }
     }
 
     // The decision beginning, `live` as this clock has it, or the recording's in its place: it,
     // whether it's the recording's, and where `end` fills in the rest.
     fn begin(mut self, live: Decision) -> (Decision, bool, usize) {
         if self.mode == TAPE_REPLAYING {
-            if not self.forced.is_empty() and self.forced[0].kind() == live.kind() {
-                if let d = self.forced.pop_first() { return (d, true, 0) }
+            self.load_next_forced()
+            if let d = self.next_forced {
+                if d.kind() == live.kind() {
+                    self.next_forced = none
+                    return (d, true, 0)
+                }
             }
             self.missing += 1
         } else if self.mode == TAPE_RECORDING {
@@ -205,13 +255,11 @@ pub fn encode(decisions: List<Decision>) -> List<u8> {
 
 fn verdict(r: mut Reader) -> u8 ! DecodeError {
     let fault = try r.u8()
-    if fault > CLOCK_FUEL { fail DecodeError { message: "no such clock verdict as {fault}" } }
+    if fault > CLOCK_EPOCH { fail DecodeError { message: "no such clock verdict as {fault}" } }
     return fault
 }
 
-fn decode(bytes: own List<u8>) -> List<Decision> ! DecodeError {
-    var r = Reader.new(bytes)
-    var out = List<Decision>()
+fn read_decision(r: mut Reader) -> Decision? ! DecodeError {
     while r.left() > 0 {
         let kind = try r.u8()
         if kind == KIND_CALL {
@@ -219,13 +267,36 @@ fn decode(bytes: own List<u8>) -> List<Decision> ! DecodeError {
             if ms < 0 or ms > MOST_TICK_BUDGET_MS { fail DecodeError { message: "a call given {ms} ms" } }
             let fault = try verdict(mut r)
             let fuel = try r.varlong()
-            if fuel != -1 and not ((fault == CLOCK_OVER and fuel != 0) or (fault == CLOCK_FUEL and fuel >= 0)) { fail DecodeError { message: "invalid call stop point {fuel}" } }
-            out.push(Decision.Call(Clocked { ms: ms, fault: fault, fuel: fuel }))
+            if fuel != -1 and not ((fault == CLOCK_OVER and fuel != 0) or (fault == CLOCK_FUEL and fuel >= 0) or fault == CLOCK_EPOCH) { fail DecodeError { message: "invalid call stop point {fuel}" } }
+            return some(Decision.Call(Clocked { ms: ms, fault: fault, fuel: fuel }))
         } else if kind == KIND_GATE {
-            out.push(Decision.Gate(try r.bool()))
+            return some(Decision.Gate(try r.bool()))
         } else if kind != CPU_MARK {
             fail DecodeError { message: "no such clock decision as {kind}" }
         }
     }
-    return out
+    return none
+}
+
+@test
+fn replay_decodes_only_the_decision_it_needs() {
+    var tape = ClockTape.new()
+    var bytes = encode([Decision.Gate(false), Decision.Gate(false)])
+    bytes.push(KIND_CALL)
+    tape.replay(bytes)
+    assert(tape.begin(Decision.Gate(true)).1)
+    assert(not tape.damaged())
+    assert(tape.begin(Decision.Gate(true)).1)
+    assert(not tape.damaged())
+    assert(not tape.begin(Decision.Gate(true)).1)
+    assert(tape.damaged())
+}
+
+@test
+fn replay_leaves_a_damaged_first_decision_unread_until_needed() {
+    var tape = ClockTape.new()
+    tape.replay([KIND_CALL])
+    assert(not tape.damaged())
+    assert(not tape.begin(Decision.Gate(true)).1)
+    assert(tape.damaged())
 }

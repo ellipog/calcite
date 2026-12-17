@@ -33,6 +33,8 @@ docker stop -t 60 calcite
 | `26.3` | Acompanha a build publicada mais recente de uma branch de manutenção, para uma versão anterior do Minecraft |
 | `26.3-2026-12-13` | Uma release específica de uma branch de manutenção |
 
+Em hosts x86-64 sem suporte a x86-64-v3 (incluindo AVX2), use `ghcr.io/ellipog/calcite:nightly-legacy` ou uma tag com data, como `nightly-2026-12-16-legacy`. As variantes `-legacy` são exclusivas para AMD64 e só são publicadas para releases com um arquivo Legacy (`x86-64-v2`).
+
 Não existe a tag `latest`. Num servidor em que as pessoas jogam, use uma tag com data. Fixe o digest da imagem, como em `ghcr.io/ellipog/calcite@sha256:<digest>`, se precisar exatamente da mesma imagem. As nightlies passaram só nos testes do Calcite, então faça backup do mundo antes de passar para uma nova.
 
 Para atualizar, pare e remova o contêiner e crie de novo a partir da nova tag, com o mesmo volume:
@@ -155,6 +157,9 @@ Importe o egg na área de administração do painel (Pterodactyl: Nests, Import 
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` instala a nightly mais recente da `main`. Uma versão do Minecraft para a qual o Calcite tem builds, como `26.3`, instala a build mais recente dessa versão. Com uma versão sem builds, a instalação falha e lista as versões que existem |
 | `CALCITE_BUILD` | `latest` | Uma tag de release, como `nightly-2026-12-13` ou `nightly-26.3`, instala essa release, seja qual for o `MINECRAFT_VERSION`. `latest` deixa a escolha para o `MINECRAFT_VERSION` |
+| `CALCITE_CPU` | `auto` | Em x86-64, `auto` verifica o suporte a x86-64-v3 e escolhe Legacy se não houver suporte. `standard` força x86-64-v3 e `legacy` força x86-64-v2. Em ARM64, essa opção não tem efeito |
+
+Reinstale o servidor após alterar `CALCITE_CPU`. Se a release escolhida não tiver um arquivo Legacy, como em builds antigas da 26.3, escolha uma release que o inclua ou use `standard` apenas em um host compatível com x86-64-v3.
 
 A cada início, o egg define no `server.properties` `server-ip` como `0.0.0.0`, e `server-port` e `query.port` como a porta alocada ao servidor.
 

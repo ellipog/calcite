@@ -20,6 +20,115 @@ const NO_TYPE: u8 = 255
 const CACHE_SLOTS: usize = 4096
 const CACHE_MASK: i64 = 4095
 
+// Initial power-of-2 capacities for reusable A* search scratch tables.
+const SCRATCH_HASH_INIT: usize = 512
+const SCRATCH_TYPE_INIT: usize = 1024
+const SCRATCH_FLOOR_INIT: usize = 512
+
+// Bitmasks for fast PathStates.at and PathStates.around classification.
+const BELOW_OPEN_MASK: u32 = (1u32 << u32(PATH_OPEN)) | (1u32 << u32(PATH_WATER)) | (1u32 << u32(PATH_LAVA)) | (1u32 << u32(PATH_WALKABLE))
+const BELOW_SELF_MASK: u32 = (1u32 << u32(PATH_FIRE)) | (1u32 << u32(PATH_DAMAGING)) | (1u32 << u32(PATH_STICKY)) | (1u32 << u32(PATH_DAMAGE_CAUTIOUS))
+const AROUND_SPECIAL_MASK: u32 = (1u32 << u32(PATH_DAMAGING)) | (1u32 << u32(PATH_FIRE)) | (1u32 << u32(PATH_LAVA)) | (1u32 << u32(PATH_WATER)) | (1u32 << u32(PATH_DAMAGE_CAUTIOUS))
+
+pub struct HashSlot {
+    pub key: i32 = 0
+    pub gen: u32 = 0
+    pub val: u32 = 0
+}
+
+pub struct TypeSlot {
+    pub key: i64 = 0
+    pub gen: u32 = 0
+    pub val: u8 = 0
+}
+
+pub struct FloorSlot {
+    pub key: i64 = 0
+    pub val: f64 = 0.0
+    pub gen: u32 = 0
+}
+
+/// Reusable A* search buffers owned by a `PathTypeCache` (per level or per parallel lane),
+/// avoiding per-search heap allocations and Map overhead in `world.path_finder`.
+pub struct PathSearchScratch {
+    pub gen: u32 = 0
+    pub hash_slots: List<HashSlot>
+    pub hash_len: usize = 0
+    pub type_slots: List<TypeSlot>
+    pub type_len: usize = 0
+    pub floor_slots: List<FloorSlot>
+    pub floor_len: usize = 0
+    pub node_x: List<i32> = List<i32>()
+    pub node_y: List<i32> = List<i32>()
+    pub node_z: List<i32> = List<i32>()
+    pub node_kind: List<u8> = List<u8>()
+    pub node_malus: List<f32> = List<f32>()
+    pub node_closed: List<u8> = List<u8>()
+    pub node_walked: List<f32> = List<f32>()
+    pub node_heap_at: List<i32> = List<i32>()
+    pub node_g: List<f32> = List<f32>()
+    pub node_h: List<f32> = List<f32>()
+    pub node_f: List<f32> = List<f32>()
+    pub node_from: List<i32> = List<i32>()
+    pub heap: List<usize> = List<usize>()
+}
+
+impl PathSearchScratch {
+    pub fn new() -> PathSearchScratch {
+        var s = PathSearchScratch {
+            hash_slots: [HashSlot(); SCRATCH_HASH_INIT],
+            type_slots: [TypeSlot(); SCRATCH_TYPE_INIT],
+            floor_slots: [FloorSlot(); SCRATCH_FLOOR_INIT],
+        }
+        s.node_x.reserve(256)
+        s.node_y.reserve(256)
+        s.node_z.reserve(256)
+        s.node_kind.reserve(256)
+        s.node_malus.reserve(256)
+        s.node_closed.reserve(256)
+        s.node_walked.reserve(256)
+        s.node_heap_at.reserve(256)
+        s.node_g.reserve(256)
+        s.node_h.reserve(256)
+        s.node_f.reserve(256)
+        s.node_from.reserve(256)
+        s.heap.reserve(256)
+        return s
+    }
+
+    pub fn reset(mut self) {
+        self.gen = self.gen.wrapping_add(1)
+        if self.gen == 0 {
+            for i in 0..self.hash_slots.len() {
+                self.hash_slots[i].gen = 0
+            }
+            for i in 0..self.type_slots.len() {
+                self.type_slots[i].gen = 0
+            }
+            for i in 0..self.floor_slots.len() {
+                self.floor_slots[i].gen = 0
+            }
+            self.gen = 1
+        }
+        self.hash_len = 0
+        self.type_len = 0
+        self.floor_len = 0
+        self.node_x.clear()
+        self.node_y.clear()
+        self.node_z.clear()
+        self.node_kind.clear()
+        self.node_malus.clear()
+        self.node_closed.clear()
+        self.node_walked.clear()
+        self.node_heap_at.clear()
+        self.node_g.clear()
+        self.node_h.clear()
+        self.node_f.clear()
+        self.node_from.clear()
+        self.heap.clear()
+    }
+}
+
 /// A level's `PathTypeCache`: the path types `getPathTypeFromState` gave 4096 places, each in the
 /// slot its packed position's mixed hash picks, kept until the place's block is sent again,
 /// `sendBlockUpdated`, or another place takes its slot. What it holds is what was read, so a place
@@ -31,6 +140,14 @@ pub struct PathTypeCache {
     // A lane's, that searches ahead of their mobs' turns read one after another
     // (`world.path_ahead`, CAL-2060): what the search reading it now has read.
     noted: Noted? = none
+    // Reusable A* search buffers, taken during `find_path` and returned on exit.
+    scratch: PathSearchScratch? = none
+}
+
+impl Equal for PathTypeCache {
+    fn eq(self, other: Self) -> bool {
+        return self.positions == other.positions and self.types == other.types and self.noted == other.noted
+    }
 }
 
 // What the search reading a lane's cache has read (CAL-2060): each read that worked a type out or
@@ -174,12 +291,29 @@ impl PathTypeCache {
         }
     }
 
-    /// `getOrCompute`: the type its slot holds for `x`, `y`, `z`, or the state's there, kept.
-    pub fn get_or_compute<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+    /// Takes the reusable A* scratch buffers, initializing them lazily on first use.
+    pub fn take_scratch(mut self) -> PathSearchScratch {
+        if let s = self.scratch.take() {
+            return s
+        }
+        return PathSearchScratch.new()
+    }
+
+    /// Returns the reusable A* scratch buffers after a search completes.
+    pub fn put_scratch(mut self, s: own PathSearchScratch) {
+        self.scratch = some(s)
+    }
+
+    fn ensure_init(mut self) {
         if self.positions.is_empty() {
             self.positions = [0i64; CACHE_SLOTS]
             self.types = [NO_TYPE; CACHE_SLOTS]
         }
+    }
+
+    /// `getOrCompute`: the type its slot holds for `x`, `y`, `z`, or the state's there, kept.
+    pub fn get_or_compute<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+        self.ensure_init()
         let key = pack(x, y, z)
         let i = slot(key)
         if let n = mut self.noted {
@@ -205,8 +339,11 @@ impl PathTypeCache {
             n.worked.push((key, t))
             return t
         }
-        if self.positions[i] == key and self.types[i] != NO_TYPE {
-            return self.types[i]
+        if self.positions[i] == key {
+            let cached = self.types[i]
+            if cached != NO_TYPE {
+                return cached
+            }
         }
         let t = p.of(state_at(blocks, x, y, z))
         self.positions[i] = key
@@ -423,15 +560,44 @@ impl PathStates {
     /// snow or a trapdoor over one, and over any other walkable, unless a block around it says
     /// otherwise. Each block's type is read through `cache`.
     pub fn at<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
+        if cache.noted == none {
+            cache.ensure_init()
+            let t = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y, z), x, y, z) }
+            if t != PATH_OPEN or y < min_y + 1 {
+                return t
+            }
+            let below = unsafe { self.probe_direct(blocks, cache.positions.as_mut_ptr(), cache.types.as_mut_ptr(), pack(x, y - 1, z), x, y - 1, z) }
+            if below == PATH_BLOCKED {
+                return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+            }
+            let bit = 1u32 << u32(below)
+            if BELOW_OPEN_MASK & bit != 0 {
+                return PATH_OPEN
+            }
+            if BELOW_SELF_MASK & bit != 0 {
+                return below
+            }
+            if below == PATH_POWDER_SNOW {
+                return PATH_ON_TOP_OF_POWDER_SNOW
+            }
+            if below == PATH_DROP_DOWN {
+                return PATH_ON_TOP_OF_DROP_DOWN
+            }
+            return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+        }
         let t = cache.get_or_compute(self, blocks, x, y, z)
         if t != PATH_OPEN or y < min_y + 1 {
             return t
         }
         let below = cache.get_or_compute(self, blocks, x, y - 1, z)
-        if below == PATH_OPEN or below == PATH_WATER or below == PATH_LAVA or below == PATH_WALKABLE {
+        if below == PATH_BLOCKED {
+            return self.around(blocks, mut cache, x, y, z, PATH_WALKABLE)
+        }
+        let bit = 1u32 << u32(below)
+        if BELOW_OPEN_MASK & bit != 0 {
             return PATH_OPEN
         }
-        if below == PATH_FIRE or below == PATH_DAMAGING or below == PATH_STICKY or below == PATH_DAMAGE_CAUTIOUS {
+        if BELOW_SELF_MASK & bit != 0 {
             return below
         }
         if below == PATH_POWDER_SNOW {
@@ -443,27 +609,62 @@ impl PathStates {
         return self.around(blocks, mut cache, x, y, z, PATH_WALKABLE)
     }
 
-    /// `checkNeighbourBlocks`: the first of the blocks around `x`, `y`, `z`, those beside it, above
-    /// and below them, and above and below it, by x, then y, then z, from the least, that's
-    /// damaging, on fire or lava, water or cautious makes it damaging, on fire, a water border or
-    /// cautious in a neighbour; else it's `otherwise`.
-    pub fn around<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
-        for dx in -1..2 {
-            for dy in -1..2 {
-                for dz in -1..2 {
-                    if dx != 0 or dz != 0 {
-                        let t = cache.get_or_compute(self, blocks, x + dx, y + dy, z + dz)
-                        if t == PATH_DAMAGING {
-                            return PATH_DAMAGING_IN_NEIGHBOR
+    unsafe fn probe_direct<B: CollisionBlocks>(self, blocks: B, pos_ptr: *i64, typ_ptr: *u8, key: i64, x: i32, y: i32, z: i32) -> u8 {
+        let i = slot(key)
+        unsafe {
+            if pos_ptr.add(i).read() == key {
+                let cached = typ_ptr.add(i).read()
+                if cached != NO_TYPE {
+                    return cached
+                }
+            }
+        }
+        let t = self.of(state_at(blocks, x, y, z))
+        unsafe {
+            pos_ptr.add(i).write(key)
+            typ_ptr.add(i).write(t)
+        }
+        return t
+    }
+
+    fn around_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
+        unsafe {
+            let pos_ptr = cache.positions.as_mut_ptr()
+            let typ_ptr = cache.types.as_mut_ptr()
+            let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
+            let z1 = (i64(z) & 0x3FFFFFF) << 12
+            let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
+            for dx in -1..2 {
+                let bx = x + dx
+                let px = (i64(bx) & 0x3FFFFFF) << 38
+                if dx == 0 {
+                    for dy in -1..2 {
+                        let by = y + dy
+                        let pxy = px | (i64(by) & 0xFFF)
+                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 {
+                            return special_around(t0)
                         }
-                        if t == PATH_FIRE or t == PATH_LAVA {
-                            return PATH_FIRE_IN_NEIGHBOR
+                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 {
+                            return special_around(t2)
                         }
-                        if t == PATH_WATER {
-                            return PATH_WATER_BORDER
+                    }
+                } else {
+                    for dy in -1..2 {
+                        let by = y + dy
+                        let pxy = px | (i64(by) & 0xFFF)
+                        let t0 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z0, bx, by, z - 1)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 {
+                            return special_around(t0)
                         }
-                        if t == PATH_DAMAGE_CAUTIOUS {
-                            return PATH_DAMAGE_CAUTIOUS
+                        let t1 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z1, bx, by, z)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 {
+                            return special_around(t1)
+                        }
+                        let t2 = self.probe_direct(blocks, pos_ptr, typ_ptr, pxy | z2, bx, by, z + 1)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 {
+                            return special_around(t2)
                         }
                     }
                 }
@@ -471,6 +672,43 @@ impl PathStates {
         }
         return otherwise
     }
+
+    /// `checkNeighbourBlocks`: the first of the blocks around `x`, `y`, `z`, those beside it, above
+    /// and below them, and above and below it, by x, then y, then z, from the least, that's
+    /// damaging, on fire or lava, water or cautious makes it damaging, on fire, a water border or
+    /// cautious in a neighbour; else it's `otherwise`.
+    pub fn around<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
+        cache.ensure_init()
+        if cache.noted == none {
+            return self.around_direct(blocks, mut cache, x, y, z, otherwise)
+        }
+        for dx in -1..2 {
+            for dy in -1..2 {
+                for dz in -1..2 {
+                    if dx != 0 or dz != 0 {
+                        let t = cache.get_or_compute(self, blocks, x + dx, y + dy, z + dz)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 {
+                            return special_around(t)
+                        }
+                    }
+                }
+            }
+        }
+        return otherwise
+    }
+}
+
+fn special_around(t: u8) -> u8 {
+    if t == PATH_DAMAGING {
+        return PATH_DAMAGING_IN_NEIGHBOR
+    }
+    if t == PATH_FIRE or t == PATH_LAVA {
+        return PATH_FIRE_IN_NEIGHBOR
+    }
+    if t == PATH_WATER {
+        return PATH_WATER_BORDER
+    }
+    return PATH_DAMAGE_CAUTIOUS
 }
 
 /// The state at `x`, `y`, `z`, air where its chunk isn't loaded full.

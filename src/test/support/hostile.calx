@@ -15,7 +15,7 @@ import plugin.loader.{PluginHost}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
-import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.configuration.{ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
@@ -298,7 +298,7 @@ pub fn open_server_on(v: Vanilla, link: own Link, folder: String, wipe: bool, st
 
 /// `open_server_on` with the random sequences `sequences`, as a restart reads them from the save,
 /// where given.
-pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String? = none, compression: i32 = -1) -> Network {
+pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String? = none, compression: i32 = -1, deterministic_saves: bool = false) -> Network {
     if wipe and is_dir(folder.copy()) {
         remove_dir_all(folder.copy())!
     }
@@ -322,7 +322,7 @@ pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, 
         entities.push("{dim}/entities")
         pois.push("{dim}/poi")
     }
-    network.open_world(regions)
+    network.open_world(regions, deterministic_saves)
     network.open_entities(entities)
     network.open_pois(pois)
     network.prepare_levels()
@@ -348,6 +348,9 @@ pub struct Client {
     // done.
     pub got: usize = 0
     pub finished: bool = false
+    pub login_finishes: usize = 0
+    pub configuration_packets: List<String>? = none
+    pub configuration_entries: List<String>? = none
     // The packets it's been sent that show how deep the fuzz got, `DEEP`, each by its name.
     pub events: List<String> = List<String>()
     // Whether it's been teleported and hasn't yet said so, and where to.
@@ -463,6 +466,18 @@ impl Peer for Client {
                 // Before play, only what tells it the login or configuration's done.
                 let before = packet_names(self.state, Bound.Clientbound)
                 if id < before.len() {
+                    if before[id] == "login_finished" and self.state == State.Login {
+                        self.login_finishes += 1
+                    }
+                    if self.state == State.Configuration {
+                        if let names = mut self.configuration_packets { names.push(before[id].copy()) }
+                        if before[id] == "registry_data" {
+                            if let entries = mut self.configuration_entries {
+                                let registry = ClientboundRegistryData.read(mut r)!
+                                for entry in registry.entries { entries.push(entry.id.to_string()) }
+                            }
+                        }
+                    }
                     if before[id] == "login_finished" or before[id] == "finish_configuration" {
                         self.finished = true
                     } else if self.state == State.Login and before[id] == "setup_compression" {
@@ -713,8 +728,8 @@ impl Rig {
         return at
     }
 
-    /// Hold the last acknowledgement so another connection can join or leave first.
-    pub fn configure(mut self, name: String) -> usize {
+    /// Starts Configuration without waiting for the server's first packet.
+    pub fn begin_configuration(mut self, name: String) -> usize {
         let at = self.hello(name)
         self.until_finished(at)
         // Compression the server set up starts both ways once the login's acknowledged.
@@ -727,6 +742,12 @@ impl Rig {
         self.settle()
         self.clients[at].state = State.Configuration
         self.clients[at].finished = false
+        return at
+    }
+
+    /// Hold the last acknowledgement so another connection can join or leave first.
+    pub fn configure(mut self, name: String) -> usize {
+        let at = self.begin_configuration(name)
         self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
         self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
         self.until_finished(at)
@@ -736,13 +757,19 @@ impl Rig {
     /// A client in play that the server sent back to configuration: acknowledged, configured and
     /// in play again.
     pub fn reconfigure(mut self, at: usize) {
-        self.clients[at].finished = false
-        self.send(at, packet(ServerboundConfigurationAcknowledged {}, State.Play))
-        self.clients[at].state = State.Configuration
-        self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
-        self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+        self.begin_reconfigure(at)
         self.until_finished(at)
         self.finish_join(at)
+    }
+
+    pub fn begin_reconfigure(mut self, at: usize) {
+        self.clients[at].finished = false
+        let net = self.net
+        self.clients[at].send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+        self.clients[at].state = State.Configuration
+        self.settle()
+        self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+        self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
     }
 
     pub fn finish_join(mut self, at: usize) {

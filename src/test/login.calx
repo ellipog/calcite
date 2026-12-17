@@ -11,24 +11,32 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import plugin.abi_v1.{PROTOCOL_STATE_LOGIN, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{STATUS_CONFLICT}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{NetHooks, connection_handle}
 import protocol.codec.{Codec}
-import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundApplyOptions, ClientboundKey, ClientboundLoginFinished, FLAG_COMPRESSION, FLAG_ENCRYPTION, KeySignature, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries}
+import server.access.{Access, Ban, Named}
 import server.configuration.{Configuration}
 import server.gate.{GATE_GIVE_UP_NS}
-import server.link.{Link}
+import server.link.{Link, run_http_helper}
 import server.network.{LoginSettings, MAX_LOGIN_TICKS, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
 import std.crypto.{X25519Key}
+import std.env.{args}
+import std.fs.{copy_dir_all, read}
 import std.hash.{hmac_sha256}
+import std.http.{Error as HttpError, Header}
 import std.net.{Net, Conn, Event}
+import std.path.{join}
+import std.process.{current_exe, exit}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -230,15 +238,29 @@ impl Web {
     // Answers the request on connection `i` once it has all come.
     fn answer(mut self, i: usize) {
         let text = String.from_utf8(self.requests[i].copy())!
-        if not text.contains("\r\n\r\n") {
+        let sep = text.find("\r\n\r\n") else return
+        let head = text[..sep]
+        let body_start = sep + 4
+        var want_len: usize = 0
+        for line in head.lines() {
+            if line.to_lower_root().starts_with("content-length:") {
+                want_len = usize.parse(line[15..].trim()) ?? 0
+            }
+        }
+        if self.requests[i].len() < body_start + want_len {
             return
         }
+        let body = String.from_utf8(self.requests[i][body_start..body_start + want_len].copy())!
         self.requests[i].clear()
-        let end = text.find(" HTTP/")!
-        let path = text[4..end]
+        let sp = head.find(" ")!
+        let end = head.find(" HTTP/")!
+        let path = head[sp + 1..end]
         self.asked.push(path.copy())
         let c = self.conns[i]
-        if path == "/discovery" {
+        if path == "/echo" {
+            self.net.write(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Echo: ok\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}".to_bytes())
+            self.net.close(c)
+        } else if path == "/discovery" {
             let session = "\"session\":\{\"endpoints\":\{\"verify\":\{\"uri\":\"{self.url("/hasJoined")}\"\}\}\}"
             let keys = "\"authentication\":\{\"endpoints\":\{\"getPublicKeys\":\{\"uri\":\"{self.url("/keys")}\",\"validUris\":[]\}\}\}"
             self.respond(c, 200, "application/json", "\{\"environment\":\"test\",\"discovery\":\{{session},{keys},\"player\":null\}\}")
@@ -1075,15 +1097,249 @@ fn allowed_ids(net: Net) {
     _ = logs(mut open)
 }
 
+fn online_subprocess(net: Net) {
+    let exe = current_exe()
+    var web = Web.new()
+
+    // Direct Link.get, Link.post, and error propagation through --internal-http-link.
+    var direct = Link.record(net)
+    direct.http_exe = exe.copy()
+
+    var get_call = direct.get(web.url("/discovery"), List<Header>(), 5000u32, 65536usize)
+    var get_done = false
+    for _ in 0..1000 {
+        web.serve(5)
+        if direct.done(get_call) {
+            get_done = true
+            break
+        }
+    }
+    assert(get_done, "subprocess Link.get never finished")
+    let get_resp = direct.wait(mut get_call)!
+    check("{get_resp.status}", "200")
+    let get_body = String.from_utf8(get_resp.body) ?? String()
+    assert(get_body.contains("\"environment\":\"test\""), "unexpected discovery body: {get_body}")
+
+    let post_headers: List<Header> = [Header { name: String("X-Test"), value: String("calcite") }]
+    var post_call = direct.post(web.url("/echo"), post_headers, String("ping=12345").to_bytes(), 5000u32, 65536usize)
+    var post_done = false
+    for _ in 0..1000 {
+        web.serve(5)
+        if direct.done(post_call) {
+            post_done = true
+            break
+        }
+    }
+    assert(post_done, "subprocess Link.post never finished")
+    let post_resp = direct.wait(mut post_call)!
+    check("{post_resp.status}", "200")
+    check(String.from_utf8(post_resp.body) ?? String(), "ping=12345")
+    var saw_echo = false
+    for h in post_resp.headers {
+        if h.name.to_lower_root() == "x-echo" and h.value == "ok" {
+            saw_echo = true
+        }
+    }
+    assert(saw_echo, "missing echoed response header")
+
+    var err_call = direct.get(String("not a url"), List<Header>(), 5000u32, 65536usize)
+    var err_done = false
+    for _ in 0..1000 {
+        web.serve(5)
+        if direct.done(err_call) {
+            err_done = true
+            break
+        }
+    }
+    assert(err_done, "subprocess Link.get error never finished")
+    match direct.wait(mut err_call) {
+        ok(_) => panic("expected BadUrl from subprocess helper"),
+        err(HttpError.BadUrl) => {},
+        err(_) => panic("unexpected error variant from subprocess helper"),
+    }
+
+    // Full online-mode login (discovery, /hasJoined, encryption, /keys, and replay) through --internal-http-link.
+    var srv_link = Link.record(net)
+    srv_link.http_exe = exe
+    var s = with_link(srv_link, online_settings(false), online_services(web.url("/discovery")))
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let (a, keys_a) = online_start(net, mut web, mut s, port, mut clients, "Steve")
+    let hash_a = keys_a.auth_digest()
+    var seen = String()
+    run_until(net, mut web, mut s, mut clients, a, "", mut seen)
+    check(seen, "User Authenticator #1: UUID of player Steve is 069a79f4-44e9-4726-a5be-fca90e38aaf5|")
+    assert(web.asked.contains("/hasJoined?serverId={hash_a}&username=Steve"), "the session server wasn't asked via subprocess helper")
+    apply_client_encryption(net, mut clients[a], keys_a)
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    check(clients[a].next(), "3:8002")
+    let (profile, _) = clients[a].finished_with(FLAG_COMPRESSION)
+    check(profile, "069a79f4-44e9-4726-a5be-fca90e38aaf5 Steve 3 textures=abc/c2ln textures=def/- other=x/-")
+    var keys_seen = false
+    for _ in 0..1000 {
+        if let k = s.service_keys() {
+            check("{k.profile_property.len()} {hex(k.profile_property[0])} {k.player_certificate.len()}", "1 414243 0")
+            keys_seen = true
+            break
+        }
+        web.serve(5)
+        s.tick(0)
+    }
+    assert(keys_seen and web.asked.contains("/keys"), "the services' keys never came via subprocess helper")
+    net.close(clients[a].conn)
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    _ = logs(mut s)
+    replays(mut s, online_settings(false), online_services(web.url("/discovery")))
+}
+
 pub fn main() {
+    let argv = args()
+    if argv.len() >= 1 and argv[0] == "--internal-http-link" {
+        exit(if run_http_helper() { 0 } else { 1 })
+    }
     let net = Net.new()!
     offline(net)
     uncompressed(net)
     failures(net)
     online(net)
+    online_subprocess(net)
     unreachable(net)
     velocity(net)
     gate(net)
     allowed_ids(net)
     println("ok")
+}
+
+fn with_provider(link: own Link, login: own LoginSettings, plugins: Settings, fixture: String, limit: i32, access: own Access) -> Network {
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Auth fixture"), 20, none), motd: "Auth fixture" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var world = World.defaults()
+    world.settings.max_players = limit
+    let replaying = link.replaying()
+    var s = Network.new(link, status, login, Language.empty(), Services.offline(), configuration, world)
+    s.set_access(access)
+    var fresh = plugins.copy()
+    fresh.replays = replaying
+    fresh.dir = join(plugins.universe.copy(), fixture)
+    copy_dir_all(plugins.dir.copy(), fresh.dir.copy())!
+    var host = PluginHost.before_packs(fresh)
+    var conflict = false
+    for notice in host.take_notices() {
+        if let Notice.Refused(_, Problem.OnLoad(code)) = notice {
+            if code == STATUS_CONFLICT { conflict = true }
+        }
+    }
+    assert(conflict, "a second auth provider must conflict")
+    s.install_plugins(host)
+    return s
+}
+
+pub fn auth_provider(plugins: Settings) {
+    let net = Net.new()!
+    let login = offline_settings(-1, false)
+    let id = Uuid.new(1, 2)
+    var listed = Access.empty(true)
+    listed.add_to_whitelist(Named { id: id, name: "Verified" })
+    let live_packets = join(plugins.universe.copy(), "auth-live.packets")
+    let replay_packets = join(plugins.universe.copy(), "auth-replay.packets")
+    var recording = Link.record(net)
+    recording.dump_packets(live_packets.copy())!
+    var s = with_provider(recording, login.copy(), plugins, "auth-live", 10, listed.copy())
+    let live_calls = s.auth_provider_calls_for_test()
+    let port = s.listen("127.0.0.1", 0)!
+    var clients = List<Client>()
+    let a = start(net, mut s, port, mut clients, "Original")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (profile, _) = clients[a].finished()
+    check(profile, "00000000-0000-0001-0000-000000000002 Verified 1 textures=abc/sig")
+    clients[a].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+    settle(net, mut s, mut clients)
+    clients[a].send(net, packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration))
+    settle(net, mut s, mut clients)
+    var configuring = true
+    for _ in 0..40 {
+        s.tick(0)
+        settle(net, mut s, mut clients)
+        while let body = clients[a].codec.next()! {
+            var r = Reader.new(body)
+            if r.varint()! == ClientboundFinishConfiguration.id(State.Configuration) { configuring = false }
+        }
+        if not configuring { break }
+    }
+    assert(not configuring, "the first verified profile must finish configuration")
+    clients[a].send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+    settle(net, mut s, mut clients)
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(s.players_online() == 1, "the first verified profile must be online")
+    let duplicate = start(net, mut s, port, mut clients, "Different")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    assert(clients[a].closed, "a login with the same verified UUID must kick the existing player")
+    s.tick(0)
+    settle(net, mut s, mut clients)
+    let (again, _) = clients[duplicate].finished()
+    check(again, profile)
+    for (name, reason) in [(String("Refused"), String("Refused by auth fixture")), (String("Missing"), String("multiplayer.disconnect.unverified_username"))] {
+        let b = start(net, mut s, port, mut clients, name.copy())
+        assert(clients[b].reason().contains(reason.copy()), "auth denial for {name}: expected {reason}")
+    }
+    let pending = start(net, mut s, port, mut clients, "Deferred")
+    assert(clients[pending].waiting(), "deferred login must not answer the hello")
+    wait_for_auth(net, mut s, mut clients, pending)
+    let (verified, _) = clients[pending].finished()
+    check(verified, profile)
+    for (name, reason) in [(String("DeferredNo"), String("Refused after SQLite")), (String("Timeout"), String("multiplayer.disconnect.slow_login")), (String("DeferredFault"), String("multiplayer.disconnect.unverified_username"))] {
+        let b = start(net, mut s, port, mut clients, name.copy())
+        wait_for_auth(net, mut s, mut clients, b)
+        assert(clients[b].reason().contains(reason.copy()), "deferred denial for {name}: expected {reason}")
+    }
+    _ = s.take_logs()
+    assert(s.auth_provider_calls_for_test() > live_calls, "the recording must invoke the auth provider")
+    s.finish_lockstep_dump()!
+    var taped = Link.replay(s.take_log())!
+    taped.dump_packets(replay_packets.copy())!
+    var replay = with_provider(taped, login.copy(), plugins, "auth-replay", 10, listed.copy())
+    let replay_calls = replay.auth_provider_calls_for_test()
+    let report = replay.replay_all()
+    assert(report.same(), "auth replay differs: {report.to_string()}")
+    assert(replay.auth_provider_calls_for_test() == replay_calls, "replay invoked auth.login")
+    replay.finish_lockstep_dump()!
+    let expected = read(live_packets)!
+    assert(not expected.is_empty() and read(replay_packets)! == expected, "auth replay packet bytes differ")
+
+    var crashing = with_provider(Link.record(net), login.copy(), plugins, "auth-crash", 10, listed.copy())
+    let crash_port = crashing.listen("127.0.0.1", 0)!
+    var crash_clients = List<Client>()
+    let crash = start(net, mut crashing, crash_port, mut crash_clients, "Crash")
+    assert(crash_clients[crash].reason().contains("multiplayer.disconnect.unverified_username"), "a synchronous auth fault must deny login")
+
+    var banned = listed.copy()
+    banned.ban(id, Ban { name: "Verified", created: 0, source: "test", expires: none, reason: some(String("Verified profile is banned")) })
+    for (access, capacity, reason) in [(Access.empty(true), 10, String("multiplayer.disconnect.not_whitelisted")), (banned, 10, String("Verified profile is banned")), (listed, 0, String("multiplayer.disconnect.server_full"))] {
+        var checked = with_provider(Link.record(net), login.copy(), plugins, "auth-{reason}", capacity, access.copy())
+        let bound = checked.listen("127.0.0.1", 0)!
+        var peers = List<Client>()
+        let peer = start(net, mut checked, bound, mut peers, "Original")
+        checked.tick(0)
+        settle(net, mut checked, mut peers)
+        assert(peers[peer].reason().contains(reason.copy()), "admission did not deny with {reason}")
+        let deferred_peer = start(net, mut checked, bound, mut peers, "Deferred")
+        wait_for_auth(net, mut checked, mut peers, deferred_peer)
+        assert(peers[deferred_peer].reason().contains(reason.copy()), "deferred admission did not deny with {reason}")
+    }
+}
+
+fn wait_for_auth(net: Net, s: mut Network, clients: mut List<Client>, slot: usize) {
+    for _ in 0..120 {
+        s.tick(0)
+        settle(net, mut s, mut clients)
+        if not clients[slot].waiting() { return }
+    }
+    panic("the deferred login sent no answer")
 }

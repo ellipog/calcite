@@ -8,19 +8,32 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
+import chat.component.{Component}
 import command.block_state.{parse_for_block}
 import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
+import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING}
+import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
+import plugin.abi_v1.{PROVIDER_TRADES}
+import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
-import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
+import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
+import plugin.block_rules.{RULE_NAMED, encode_power, power_call, vanilla_rule_answer}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
+import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, SPECIAL_TARGETS, spawn_choices, vanilla_spawning}
+import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
+import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
+import plugin.abi_v1.{PROVIDER_PHYSICS}
+import plugin.physics.{move_answer, vanilla_move}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
@@ -29,8 +42,8 @@ import plugin.abi_v1.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
-import plugin.permissions.{Answer, PermissionProvider}
-import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
+import plugin.permissions.{Answer, PermissionProvider, valid_node}
+import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, valid_console_line}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
@@ -119,7 +132,8 @@ impl Memory for NativeMemory {
 pub fn log_lines(message: String) -> usize {
     var lines = 1usize
     var cr = false
-    for b in message.to_bytes() {
+    for i in 0..message.len() {
+        let b = message.byte_at(i)
         if b == b'\r' or (b == b'\n' and not cr) {
             lines += 1
         }
@@ -203,15 +217,20 @@ pub struct Registration {
     pub mob_ai: Map<String, Claim> = Map<String, Claim>()
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
     pub combat: Map<String, Claim> = Map<String, Claim>()
+    pub physics: Map<String, Claim> = Map<String, Claim>()
     /// Its `block_rules` claims, by block ID, vanilla or custom, resolved once every plugin's
     /// registries are in (CAL-2203).
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
+    pub spawning: Map<String, Claim> = Map<String, Claim>()
+    pub fluid_rules: Map<String, Claim> = Map<String, Claim>()
+    pub trades: Map<String, Claim> = Map<String, Claim>()
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
     /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
     pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
+    pub auth_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -232,6 +251,9 @@ impl Registration {
     fn limit_claim(mut self, kind: u32, handle: AbiHandle, ops: u32) -> bool {
         if kind == PROVIDER_COMBAT { return limit_in(mut self.combat, handle, ops) }
         if kind == PROVIDER_BLOCK_RULES { return limit_in(mut self.block_rules, handle, ops) }
+        if kind == PROVIDER_SPAWNING { return limit_in(mut self.spawning, handle, ops) }
+        if kind == PROVIDER_FLUID_RULES { return limit_in(mut self.fluid_rules, handle, ops) }
+        if kind == PROVIDER_TRADES { return limit_in(mut self.trades, handle, ops) }
         return false
     }
 }
@@ -254,6 +276,7 @@ pub struct NetCall {
     pub state: u32 = 0
     pub kind: u32 = 0
     pub target: u64 = 0
+    pub auth: bool = false
     /// A packet call for a packet the server sends, and whether `packet_cancel` or
     /// `packet_replace` gives `denied` for it (CAL-2072).
     pub outbound: bool = false
@@ -335,6 +358,8 @@ pub struct MobCall {
     /// Which of `provider_call_next`, `MOB_CALLED_NEXT`, and `provider_call_vanilla`,
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
+    pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
+    pub wires: bool = true
 }
 
 /// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
@@ -413,6 +438,11 @@ pub interface LentWorlds {
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
 /// mob's turn begins (CAL-1832).
 pub interface MobBlocks {
+    fn vanilla_power(self, call: BlockPowerCall, wires: bool) -> i32? {
+        _ = call
+        _ = wires
+        return none
+    }
     /// The block state at `x`, `y`, `z`, none where its chunk isn't full.
     fn state(self, x: i32, y: i32, z: i32) -> u32?
     /// The block states of `box`, pushed onto `out` as little-endian `u32`s in Y, then Z, then X
@@ -421,6 +451,12 @@ pub interface MobBlocks {
     /// The height of the column at `x`, `z` on the heightmap `kind`, one above the highest block
     /// it counts, none where its chunk isn't full.
     fn top(self, kind: i32, x: i32, z: i32) -> i32?
+}
+
+pub struct EventEntity {
+    pub snapshot: EntitySnapshot
+    pub region: u32
+    pub world: u64
 }
 
 pub struct EventCall {
@@ -437,6 +473,7 @@ pub struct EventCall {
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
     pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
+    pub entity: EventEntity? = none
 }
 
 // The top bit of an inventory handle's payload is reserved for event snapshots.
@@ -570,8 +607,49 @@ pub struct SpawnOrder {
     pub parts: List<(i32, i64)>
 }
 
+pub enum AuthDecision {
+    Accept(GameProfile)
+    Refuse(Component)
+}
+
+pub struct AuthCompletion {
+    pub token: u64
+    pub accept: bool
+    pub bytes: List<u8>
+}
+
+pub fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
+    if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
+    if not accept {
+        let reason = fields.find("reason") else fail STATUS_BAD_ARGUMENT
+        let ok(text) = Component.from_nbt(reason) else fail STATUS_BAD_ARGUMENT
+        return AuthDecision.Refuse(text)
+    }
+    let Tag.IntArray(id) = fields.find("uuid") else fail STATUS_BAD_ARGUMENT
+    let Tag.Str(name) = fields.find("name") else fail STATUS_BAD_ARGUMENT
+    let Tag.List(given) = fields.find("properties") else fail STATUS_BAD_ARGUMENT
+    if id.len() != 4 or name.is_empty() or not is_valid_name(name) or given.len() > 16 { fail STATUS_BAD_ARGUMENT }
+    var properties = List<ProfileProperty>()
+    for property in given {
+        let Tag.Compound(p) = property else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = p.find("name") else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(value) = p.find("value") else fail STATUS_BAD_ARGUMENT
+        if key.utf16_len() > 64 or value.utf16_len() > 32767 { fail STATUS_BAD_ARGUMENT }
+        var signature: String? = none
+        if let raw = p.find("signature") {
+            let Tag.Str(text) = raw else fail STATUS_BAD_ARGUMENT
+            if text.utf16_len() > 1024 { fail STATUS_BAD_ARGUMENT }
+            signature = some(text.copy())
+        }
+        properties.push(ProfileProperty { name: key.copy(), value: value.copy(), signature: signature })
+    }
+    return AuthDecision.Accept(GameProfile { id: ProfileId.from_ints(id), name: name.copy(), properties: properties })
+}
+
 pub struct Effects {
     pub world_opens: List<OpenRequest> = []
+    pub world_unloads: List<(u64, bool)> = []
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
     /// The player changes the services this call called made, each owned by the plugin whose
@@ -587,6 +665,8 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
+    pub auth: AuthCompletion? = none
+    pub auth_completion: AuthCompletion? = none
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
@@ -678,8 +758,7 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
                     let world = AbiHandle { raw: u64.wrap(raw) }
                     if not world.is(HANDLE_WORLD) { fail STATUS_BAD_HANDLE }
                     let worlds = bindings.worlds else fail STATUS_STALE_HANDLE
-                    let d = usize(world.index())
-                    if d >= worlds.value.len() or worlds.value[d].0 != world.raw { fail STATUS_STALE_HANDLE }
+                    if world_slot(worlds.value, world) == none { fail STATUS_STALE_HANDLE }
                 } else if name == "at" {
                     let Tag.List(at) = tag else fail STATUS_BAD_ARGUMENT
                     let Tag.Double(x) = at[0] else fail STATUS_BAD_ARGUMENT
@@ -851,8 +930,7 @@ pub interface ServiceRouter {
     /// priorities, one bit each (CAL-2085).
     fn subscribers(self, event: u32) -> List<(String, u32)>
 
-    /// Refuses every later call in this outermost call with `budget_exceeded`, as one that came
-    /// back with it does.
+    /// Refuses every later routed call in this outermost call with `budget_exceeded`.
     fn refuse_rest(mut self)
 }
 
@@ -875,7 +953,18 @@ impl WorldgenCall {
 /// A call's player changes in the order they were made, each with its owner's load-order slot:
 /// `slot` for the call's own, and the slot of the plugin whose service made each of the others.
 pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
+    if e.players.is_empty() and e.service_players.is_empty() {
+        return []
+    }
     var out = List<(usize, PlayerChange)>()
+    if e.service_players.is_empty() {
+        out.reserve(e.players.len())
+        for change in e.players {
+            out.push((slot, change.copy()))
+        }
+        return out
+    }
+    out.reserve(e.players.len() + e.service_players.len())
     var next = 0usize
     for (k, change) in e.players.enumerate() {
         while next < e.service_players.len() and e.service_players[next].0 <= k {
@@ -892,7 +981,10 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub dynamic_worlds_refusal: String? = none
     pub world_opens: Shared<WorldOpens>? = none
+    pub world_unloads: Shared<Map<u64, i32>>? = none
+    pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
@@ -907,6 +999,8 @@ pub struct Bindings {
     pub region_world: u64 = 0
     pub region_player: u64 = 0
     pub permissions: u32? = none
+    pub auth_owner: u32? = none
+    pub auth_pending: Shared<Set<u64>>? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
     /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
@@ -940,6 +1034,7 @@ pub struct Bindings {
     pub permission_version: u64 = 0
     pub before_packs: bool = false
     pub check_reload: bool = false
+    pub append_reload: bool = false
     pub vanilla: Shared<Registries>?
     text_codecs: Shared<ItemCodecs>? = none
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
@@ -956,7 +1051,6 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
-    pub dying_entity: EntitySnapshot? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
     /// The item codecs, once the world has its registries.
@@ -1093,6 +1187,7 @@ impl Bindings {
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
         self.path_edits = Shared(registration.paths)
+        if registration.auth_claimed { self.auth_owner = some(self.plugin) }
     }
 
     /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
@@ -1134,6 +1229,7 @@ impl Bindings {
 
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
+    id: String = String()
     bindings: Bindings? = none
     native_deadline: NativeDeadline = NativeDeadline()
     stage_random: Random? = none
@@ -1153,6 +1249,8 @@ pub struct CoreState {
     kept: List<u8> = List<u8>()
     kept_set: bool = false
     error: List<u8> = List<u8>()
+    explained_refusal: bool = false
+    journal_refusal_logged: bool = false
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
@@ -1205,8 +1303,8 @@ fn check_native_deadline(at: u64) -> bool {
 }
 
 impl CoreState {
-    pub fn new() -> CoreState {
-        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
+    pub fn new(id: own String = String()) -> CoreState {
+        return CoreState { id: id, next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -1218,14 +1316,17 @@ impl CoreState {
         }
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
-        self.inventory_grants.clear()
+        if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
         self.effect_left = EFFECT_BYTES
-        self.input.clear()
-        self.input.extend(input)
-        self.out.clear()
-        self.kept.clear()
-        self.kept_set = false
-        self.error.clear()
+        if not self.input.is_empty() { self.input.clear() }
+        if not input.is_empty() { self.input.extend(input) }
+        if not self.out.is_empty() { self.out.clear() }
+        if self.kept_set {
+            self.kept.clear()
+            self.kept_set = false
+        }
+        if not self.error.is_empty() { self.error.clear() }
+        self.explained_refusal = false
         self.log_bytes = 0
         self.log_lines = 0
         // A `mob_ai` call draws from its own stream, apart from every vanilla one (CAL-1568).
@@ -1241,12 +1342,14 @@ impl CoreState {
     pub fn end(mut self) {
         self.effects = 0
         self.bindings = none
-        self.stage_random = none
+        if self.stage_random != none { self.stage_random = none }
         self.live = 0
-        self.inventory_grants.clear()
-        self.kept.clear()
-        self.kept_set = false
-        self.load_states = none
+        if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if self.kept_set {
+            self.kept.clear()
+            self.kept_set = false
+        }
+        if self.load_states != none { self.load_states = none }
     }
 
     fn reserve(mut self, bytes: usize) -> bool {
@@ -1287,7 +1390,7 @@ impl CoreState {
             let b = self.bindings else panic("registration outside plugin dispatch")
             var reg = Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() }
             if b.check_reload {
-                reg.custom.check_reload()
+                reg.custom.check_reload(append: b.append_reload)
                 reg.hooks.check_reload()
             }
             e.value.load = some(reg)
@@ -1424,18 +1527,21 @@ impl CoreState {
 
     /// The lines logged since this was last asked, oldest first.
     pub fn take_logs(mut self) -> List<LogLine> {
+        if self.logs.is_empty() {
+            return []
+        }
         var lines: List<LogLine> = []
         var at: usize = 0
-        let b = self.logs.copy()
-        while at + 5 <= b.len() {
-            let level = u32(b[at])
-            let n = usize(b[at + 1]) | (usize(b[at + 2]) << 8) | (usize(b[at + 3]) << 16) | (usize(b[at + 4]) << 24)
+        let total = self.logs.len()
+        while at + 5 <= total {
+            let level = u32(self.logs[at])
+            let n = usize(self.logs[at + 1]) | (usize(self.logs[at + 2]) << 8) | (usize(self.logs[at + 3]) << 16) | (usize(self.logs[at + 4]) << 24)
             at += 5
-            if at + n > b.len() {
+            if at + n > total {
                 break
             }
             var raw: List<u8> = []
-            raw.extend(b[at..at + n])
+            raw.extend(self.logs[at..at + n])
             lines.push(LogLine { level: level, text: String.from_utf8(raw) ?? String("?") })
             at += n
         }
@@ -1538,6 +1644,7 @@ fn absorb(into: mut Effects, from: Routed) {
 const WORLDGEN_STAGE_CLAIMS: u32 = 0x300000
 
 // The first generation of `mob_ai` claims' handles, apart from worldgen's from 2 (CAL-1568).
+pub const AUTH_CLAIM: u32 = 0x800000
 const MOB_AI_CLAIMS: u32 = 0x400000
 
 // The first generation of `combat` claims' handles, apart from `mob_ai`'s (CAL-2186).
@@ -1561,6 +1668,10 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if mob_claim(provider) { return some(PROVIDER_MOB_AI) }
     if combat_claim(provider) { return some(PROVIDER_COMBAT) }
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
+    if spawning_claim(provider) { return some(PROVIDER_SPAWNING) }
+    if physics_claim(provider) { return some(PROVIDER_PHYSICS) }
+    if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
+    if trade_claim(provider) { return some(PROVIDER_TRADES) }
     return none
 }
 
@@ -1568,7 +1679,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 2] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED)]
+pub const CLAIM_OPS: [(u32, u32); 5] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -1582,6 +1693,31 @@ pub fn named_claim_ops(kind: u32) -> u32? {
 // mobs' entity generation (CAL-2203).
 const BLOCK_RULE_CLAIMS: u32 = 0x700000
 const STORAGE_CLAIMS: u32 = 0x800000
+const SPAWNING_CLAIMS: u32 = 0xa00000
+
+fn spawning_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= SPAWNING_CLAIMS and generation < SPAWNING_CLAIMS + 0x100000
+}
+const FLUID_CLAIMS: u32 = 0x900000
+
+fn fluid_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= FLUID_CLAIMS and generation < 0xa00000
+}
+const PHYSICS_CLAIMS: u32 = 0xb00000
+
+fn physics_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= PHYSICS_CLAIMS and generation < PHYSICS_CLAIMS + 0x100000
+}
+
+const TRADE_CLAIMS: u32 = 0xfffffe
+
+fn trade_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= TRADE_CLAIMS
+}
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
 fn rule_claim(provider: AbiHandle) -> bool {
@@ -1589,11 +1725,9 @@ fn rule_claim(provider: AbiHandle) -> bool {
     return provider.kind() == HANDLE_PROVIDER and generation >= BLOCK_RULE_CLAIMS and generation < MOB_HANDLE_GENERATION
 }
 
-/// The core functions for one plugin: its ID, grants and features, and the address of its
+/// The core functions for one plugin: its grants and features, and the address of its
 /// `CoreState`, which a `HostBox` owns.
 pub struct CoreHost {
-    /// The plugin's ID.
-    pub id: String
     /// The capabilities it's granted, one bit each.
     pub granted: u64
     /// The features this host provides.
@@ -1602,6 +1736,25 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    fn world_open_status(self, world: AbiHandle) -> i32 {
+        var host = self
+        var state = 0u32
+        let status = host.world_open_state(CtxToken { raw: 0 }, world, mut state)
+        if status != STATUS_OK { return status }
+        return match state {
+            WORLD_OPEN_STATE_PENDING => STATUS_PENDING,
+            WORLD_OPEN_STATE_FAILED => STATUS_IO_ERROR,
+            _ => STATUS_OK,
+        }
+    }
+
+    fn anvil_worlds(self) -> bool {
+        let s = unsafe { state_at(self.state) }
+        let enabled = if let b = s.value.bindings { b.anvil_worlds } else { false }
+        unsafe { _ = s.into_ptr() }
+        return enabled
+    }
+
     // Whether `connection`, a connection handle, is an online player's, as a region or the global
     // instance reaches a connection (CAL-2069): `stale_handle` for the current-connection handle
     // and a player who has left or is leaving.
@@ -1870,6 +2023,14 @@ impl CoreHost {
         return got
     }
 
+    fn async_allowed(self, ctx: CtxToken) -> bool {
+        if ctx.scope() != SCOPE_NET { return true }
+        let s = unsafe { state_at(self.state) }
+        let allowed = s.value.bindings!.net.auth and s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        unsafe { _ = s.into_ptr() }
+        return allowed
+    }
+
     // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
     fn plugin_event(self, event: u32) -> PluginEvent? {
         let (at, _) = self.services() else return none
@@ -1911,16 +2072,25 @@ impl CoreHost {
         return got
     }
 
-    fn dying_entity(self) -> EntitySnapshot? {
+    fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
-        var snapshot: EntitySnapshot? = none
+        var found: (i32, EntitySnapshot)? = none
         if let b = s.value.bindings {
             if let e = b.event {
-                if e.event == EVENT_ENTITY_DEATH { snapshot = b.dying_entity }
+                if let target = e.entity {
+                    let status = if entity.raw != target.snapshot.entity {
+                        STATUS_STALE_HANDLE
+                    } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
+                        b.region != target.region or b.region_world == 0 or b.region_world != target.world or
+                        (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
+                        STATUS_OUT_OF_REGION
+                    } else { STATUS_OK }
+                    found = some((status, target.snapshot))
+                }
             }
         }
         unsafe { _ = s.into_ptr() }
-        return snapshot
+        return found
     }
 
     // Whether this is a `mob_ai` call, and whether it's `sense`, which changes nothing.
@@ -2111,16 +2281,18 @@ impl CoreHost {
             }
             return result
         }
-        var status = if mob_claim(provider) or combat_claim(provider) or rule_claim(provider) { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
+        let same_spawn_input = spawning_claim(provider) and input == s.value.input
+        var status = if claim_kind(provider) != none { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
+        let same_input = if trade_claim(provider) { input == s.value.input } else { false }
         if let b = mut s.value.bindings {
             let elsewhere = b.serving or b.subject != none
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
-                status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else { STATUS_OK }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else if m.provider == PROVIDER_SPAWNING and not same_spawn_input { STATUS_BAD_LAYOUT } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
                     running = some(m.copy())
@@ -2131,7 +2303,13 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let call = running else return status
         out = []
-        if call.provider == PROVIDER_COMBAT {
+        if call.provider == PROVIDER_PHYSICS {
+            let answer = vanilla_move(input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                out = answer
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_COMBAT {
             // A `combat` op hands on its own op's whole input, which vanilla's answer is worked out
             // from alone (CAL-2186, D2374).
             let answer = vanilla_answer(call.op, input) else return STATUS_BAD_LAYOUT
@@ -2139,12 +2317,35 @@ impl CoreHost {
                 out = answer
                 return STATUS_OK
             }
+        } else if call.provider == PROVIDER_BLOCK_RULES and call.op == PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER {
+            let power = power_call(input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                return self.chain_vanilla_power(call, power, mut out)
+            }
         } else if call.provider == PROVIDER_BLOCK_RULES {
             // So does a `block_rules` op: vanilla's answer runs nothing in the call, and the block's
             // own code runs once the chain returns (CAL-2203, D2377).
             let answer = vanilla_rule_answer(call.op, input) else return STATUS_BAD_LAYOUT
             if vanilla or not call.layered() {
                 out = answer
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_SPAWNING {
+            if vanilla or not call.layered() {
+                out = vanilla_spawning()
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_FLUID_RULES {
+            let answer = vanilla_fluid_answer(call.op, input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                out = answer
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_TRADES {
+            if not same_input { return STATUS_BAD_LAYOUT }
+            if vanilla or not call.layered() {
+                let base = call.trade_fallback else return STATUS_BAD_LAYOUT
+                out = base.value.0.copy()
                 return STATUS_OK
             }
         } else if vanilla or not call.layered() {
@@ -2160,11 +2361,42 @@ impl CoreHost {
         let taken = self.take_routed(routed, at, token, mark, mut router, mut out)
         // A `combat` layer's answer out of range comes back as a failed call, as one that faulted
         // does, never as an answer the layer that handed the op on could take (D2374).
-        if taken == STATUS_OK and call.provider == PROVIDER_COMBAT and not answer_in_range(call.op, input, out) {
+        if taken == STATUS_OK and ((call.provider == PROVIDER_COMBAT and not answer_in_range(call.op, input, out)) or
+            (call.provider == PROVIDER_SPAWNING and out != vanilla_spawning() and spawn_choices(out) == none)) {
             out = []
             return STATUS_SERVICE_FAILED
         }
+        if taken == STATUS_OK and call.provider == PROVIDER_PHYSICS and move_answer(out, vanilla_move(input)!) == none {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_FLUID_RULES and not fluid_answer_valid(call.op, out) {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_TRADES {
+            let base = call.trade_fallback else return STATUS_BAD_LAYOUT
+            if out != base.value.0 and trade_answer(out, base.value.1) == none {
+                out = []
+                return STATUS_SERVICE_FAILED
+            }
+        }
         return taken
+    }
+
+    fn chain_vanilla_power(self, call: MobCall, power: BlockPowerCall, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else return STATUS_WRONG_PHASE
+        let world = AbiHandle { raw: power.world }
+        let box = BlockBox { min_x: power.x, min_y: power.y, min_z: power.z, max_x: power.x, max_y: power.y, max_z: power.z }
+        let status = block_status(b, world, box)
+        if status != STATUS_OK { return status }
+        let blocks = b.blocks else return STATUS_WRONG_PHASE
+        let answer = blocks.vanilla_power(power, call.wires) else return STATUS_BAD_ARGUMENT
+        out = encode_power(answer)
+        return STATUS_OK
     }
 
     // What a service's or layer's call that came back `routed` comes to in the call whose token
@@ -2335,8 +2567,7 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
     }
     if not lent { fail STATUS_WRONG_PHASE }
     let worlds = b.worlds.copy() else fail STATUS_WRONG_PHASE
-    let dim = usize(world.index())
-    if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { fail STATUS_STALE_HANDLE }
+    let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
     if not in_world(at) { fail STATUS_BAD_ARGUMENT }
     if b.region == 0 or world.raw != b.region_world { fail STATUS_OUT_OF_REGION }
     let owners = b.owners.copy() else fail STATUS_WRONG_PHASE
@@ -2382,12 +2613,24 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
 // `out_of_region` in another world or where a chunk the box is in is outside the call's region;
 // `bad_argument` for a box with a side the wrong way round or more than `MAX_BLOCKS_READ` blocks;
 // else `ok`, as `entities_in_box` checks a box (CAL-1832).
+fn world_slot(worlds: List<(u64, String)>, world: AbiHandle) -> usize? {
+    if not world.is(HANDLE_WORLD) { return none }
+    if world.generation() == 2 {
+        for d in 0..worlds.len() {
+            if worlds[d].0 == world.raw { return some(d) }
+        }
+        return none
+    }
+    let d = usize(world.index())
+    if d >= worlds.len() or worlds[d].0 != world.raw { return none }
+    return some(d)
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
     let worlds = b.worlds.copy() else return STATUS_WRONG_PHASE
-    let dim = usize(world.index())
-    if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+    let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
     if b.region == 0 or world.raw != b.region_world { return STATUS_OUT_OF_REGION }
     if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
     let (dx, dy, dz) = (i64(box.max_x) - i64(box.min_x) + 1, i64(box.max_y) - i64(box.min_y) + 1, i64(box.max_z) - i64(box.min_z) + 1)
@@ -2410,7 +2653,7 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>)
     if b.mob != none { return STATUS_WRONG_PHASE }
     let status = block_status(b, world, box)
     if status != STATUS_OK { return status }
-    let dim = usize(world.index())
+    let dim = world_slot(b.worlds!.value, world)!
     if let levels = b.levels {
         let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
         if box.min_y < low or box.max_y >= high { return STATUS_BAD_ARGUMENT }
@@ -2688,10 +2931,15 @@ impl HostV1 for CoreHost {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         // Neither an immediate move nor a barrier handoff can run after disconnect.
         if p.removed or p.departing { return STATUS_STALE_HANDLE }
-        let dim = usize(world.index())
         let worlds = self.worlds() else return STATUS_STALE_HANDLE
-        if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         var s = unsafe { state_at(self.state) }
+        if let event = s.value.event() {
+            if event.event == EVENT_PLAYER_TELEPORT {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        }
         let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
         let local = if let owners = layout {
             p.info.world == to.world and owners.value.of(dim, floor(to.x) >> 4, floor(to.z) >> 4) == p.region
@@ -2743,6 +2991,19 @@ impl HostV1 for CoreHost {
             err(status) => return status,
         }
         return self.queue_player(PlayerChange.Send(player.raw, checked, overlay), bytes)
+    }
+
+    fn server_broadcast(mut self, ctx: CtxToken, text: List<u8>, permission: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if not permission.is_empty() and not valid_node(permission) { return STATUS_BAD_ARGUMENT }
+        let ok((checked, bytes)) = checked_wire(text, self.message_codecs()) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes + permission.len()) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
+        var h = unsafe { services_at(at) }
+        h.value.stage_broadcast(token, checked, permission)
+        unsafe { _ = h.into_ptr() }
+        return STATUS_OK
     }
 
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {
@@ -2826,6 +3087,33 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let auth_net = s.value.bindings!.net
+        let owner = s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        let pending = if let tokens = s.value.bindings!.auth_pending { tokens.value.contains(connection.raw) } else { false }
+        let served = s.value.bindings!.serving
+        unsafe { _ = s.into_ptr() }
+        if not owner or served or ctx.in_load() { return STATUS_WRONG_PHASE }
+        let now = ctx.scope() == SCOPE_NET
+        if now {
+            if not auth_net.auth { return STATUS_WRONG_PHASE }
+            let checked = auth_net.check(connection)
+            if checked != STATUS_OK { return checked }
+        } else if not pending {
+            return STATUS_STALE_HANDLE
+        }
+        if let err(code) = auth_decision(accept, profile) { return code }
+        var state = unsafe { state_at(self.state) }
+        if not state.value.reserve(profile.len()) { return exhausted(state) }
+        var e = state.value.changes()
+        if e.value.auth != none or e.value.auth_completion != none { return leave(state, e, STATUS_CONFLICT) }
+        let answer = AuthCompletion { token: connection.raw, accept: accept, bytes: profile.copy() }
+        if now { e.value.auth = some(answer) }
+        else { e.value.auth_completion = some(answer) }
+        return leave(state, e, STATUS_OK)
+    }
+
     fn worldgen_sections_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
@@ -2897,7 +3185,10 @@ impl HostV1 for CoreHost {
         }
         if not fields.contains("id") { return STATUS_BAD_ARGUMENT }
         let name = match fields["id"] {
-            Tag.Str(id) => if id.contains(":") { id.copy() } else { "minecraft:{id}" },
+            Tag.Str(id) => {
+                let ok(parsed) = Identifier.parse(id) else return STATUS_BAD_ARGUMENT
+                parsed.to_string()
+            },
             _ => return STATUS_BAD_ARGUMENT,
         }
         let s = unsafe { state_at(self.state) }
@@ -2924,7 +3215,7 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(target.len()) { return exhausted(s) }
         var e = s.value.registration()
         if e.value.load!.storage.contains(target) { return leave(s, e, STATUS_CONFLICT) }
-        if e.value.load!.storage.len() >= usize(STORAGE_CLAIMS) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        if e.value.load!.storage.len() >= usize(SPAWNING_CLAIMS - STORAGE_CLAIMS) { return leave(s, e, STATUS_BAD_ARGUMENT) }
         out = AbiHandle.make(HANDLE_PROVIDER, plugin, STORAGE_CLAIMS + u32.wrap(e.value.load!.storage.len()))
         if let reg = mut e.value.load { reg.storage.insert(target.copy(), StorageClaim { handle: out, format: format }) }
         return leave(s, e, STATUS_OK)
@@ -2934,16 +3225,37 @@ impl HostV1 for CoreHost {
         let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules { return STATUS_UNSUPPORTED }
+        let trades = provider == PROVIDER_TRADES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not auth { return STATUS_UNSUPPORTED }
+        if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
-        if rules {
+        var spawn_ops = 0u32
+        if spawning {
+            if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+            for name in NATURAL_TARGETS { if key == name { spawn_ops = 1u32 << PROVIDER_SPAWNING_OP_NATURAL } }
+            for name in SPECIAL_TARGETS { if key == name { spawn_ops = 1u32 << PROVIDER_SPAWNING_OP_SPECIAL } }
+            if spawn_ops == 0 { return STATUS_UNSUPPORTED }
+        } else if fluids {
+            if key != "minecraft:water" and key != "minecraft:lava" { return STATUS_UNSUPPORTED }
+            if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if trades {
+            if key != TRADE_TARGETS[0] and key != TRADE_TARGETS[1] { return STATUS_UNSUPPORTED }
+            if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if rules {
             // One block, vanilla or custom, replaced or wrapped. Whether it's a block waits for
             // every plugin's registries, so a custom block can be claimed before its plugin
             // defines it (CAL-2203).
             if key == "*" { return STATUS_UNSUPPORTED }
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if physics {
+            if not valid_target(key) { return STATUS_BAD_ARGUMENT }
+            if species_named(key) == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
         } else if combat {
             // Every type, players, or one mob type, as the subject of the ops, replaced or wrapped
             // (CAL-2186).
@@ -2966,8 +3278,43 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
+        if spawning {
+            if e.value.load!.spawning.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, SPAWNING_CLAIMS + u32.wrap(e.value.load!.spawning.len()))
+            if let reg = mut e.value.load { reg.spawning.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP, ops: spawn_ops }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if physics {
+            if e.value.load!.physics.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, PHYSICS_CLAIMS + u32.wrap(e.value.load!.physics.len()))
+            if let reg = mut e.value.load { reg.physics.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if fluids {
+            if e.value.load!.fluid_rules.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, FLUID_CLAIMS + u32.wrap(e.value.load!.fluid_rules.len()))
+            if let reg = mut e.value.load { reg.fluid_rules.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if auth {
+            let owner = s.value.bindings!.auth_owner
+            let reload = s.value.bindings!.check_reload
+            if e.value.load!.auth_claimed or (owner != none and (not reload or owner != some(plugin))) {
+                return leave(s, e, STATUS_CONFLICT)
+            }
+            if reload and owner == none { return leave(s, e, STATUS_WRONG_PHASE) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
+            if let reg = mut e.value.load { reg.auth_claimed = true }
+            return leave(s, e, STATUS_OK)
+        }
+        if trades {
+            if e.value.load!.trades.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, TRADE_CLAIMS + u32.wrap(e.value.load!.trades.len()))
+            if let reg = mut e.value.load { reg.trades.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
         if rules {
             if e.value.load!.block_rules.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, BLOCK_RULE_CLAIMS + u32.wrap(e.value.load!.block_rules.len()))
@@ -3138,10 +3485,9 @@ impl HostV1 for CoreHost {
         // A `mob_ai` call reads its own mob as it is now and the others as the tick's `sense`
         // calls began (CAL-1568).
         if entity.is(HANDLE_ENTITY) and entity.generation() == MOB_HANDLE_GENERATION {
-            if let snapshot = self.dying_entity() {
-                if entity.raw != snapshot.entity { return STATUS_STALE_HANDLE }
-                out = snapshot
-                return STATUS_OK
+            if let (status, snapshot) = self.event_entity(entity) {
+                if status == STATUS_OK { out = snapshot }
+                return status
             }
             let (call, region, _) = self.mob_call() else return STATUS_UNSUPPORTED
             if call.acting and entity.raw == call.entity {
@@ -3216,8 +3562,7 @@ impl HostV1 for CoreHost {
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         let (call, region, region_world) = self.mob_call() else return STATUS_UNSUPPORTED
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
-        let dim = usize(world.index())
-        if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         if region == 0 or world.raw != region_world { return STATUS_OUT_OF_REGION }
         if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
         let (cx0, cz0, cx1, cz1) = (box.min_x >> 4, box.min_z >> 4, box.max_x >> 4, box.max_z >> 4)
@@ -3258,7 +3603,7 @@ impl HostV1 for CoreHost {
                 if let blocks = b.blocks {
                     found = blocks.state(pos.x, pos.y, pos.z)
                 } else if let levels = b.levels {
-                    found = levels.state(usize(world.index()), pos.x, pos.y, pos.z)
+                    found = levels.state(world_slot(b.worlds!.value, world)!, pos.x, pos.y, pos.z)
                 }
                 match found {
                     some(state) => out = state,
@@ -3281,7 +3626,7 @@ impl HostV1 for CoreHost {
                 if let blocks = b.blocks {
                     whole = blocks.read(box, mut out)
                 } else if let levels = b.levels {
-                    whole = levels.read(usize(world.index()), box, mut out)
+                    whole = levels.read(world_slot(b.worlds!.value, world)!, box, mut out)
                 }
                 if not whole { status = STATUS_NOT_FOUND }
             }
@@ -3313,7 +3658,7 @@ impl HostV1 for CoreHost {
             return status
         }
         let levels = b.levels!
-        let dim = usize(world.index())
+        let dim = world_slot(b.worlds!.value, world)!
         var state = levels.state(dim, pos.x, pos.y, pos.z)
         var e = s.value.changes()
         var i = e.value.blocks.len()
@@ -3365,7 +3710,7 @@ impl HostV1 for CoreHost {
                 if let blocks = b.blocks {
                     found = blocks.top(i32.wrap(heightmap), x, z)
                 } else if let levels = b.levels {
-                    found = levels.top(usize(world.index()), i32.wrap(heightmap), x, z)
+                    found = levels.top(world_slot(b.worlds!.value, world)!, i32.wrap(heightmap), x, z)
                 }
                 match found {
                     some(top) => out = top,
@@ -3473,7 +3818,7 @@ impl HostV1 for CoreHost {
     fn world_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         for (handle, key) in worlds.value {
-            if key == name {
+            if handle != 0 and key == name {
                 out = AbiHandle { raw: handle }
                 return STATUS_OK
             }
@@ -3484,7 +3829,25 @@ impl HostV1 for CoreHost {
     fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
-        if id.namespace != self.id or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let s0 = unsafe { state_at(self.state) }
+        let same_ns = id.namespace == s0.value.id
+        unsafe { _ = s0.into_ptr() }
+        if self.anvil_worlds() {
+            if not same_ns { return STATUS_DENIED }
+            if name.len() > 255 or id.to_string() != name { return STATUS_BAD_ARGUMENT }
+            for part in id.path.split("/") {
+                if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
+            }
+            let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
+            let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
+            let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            if let storage = fields.find(String("storage")) {
+                let Tag.Str(kind) = storage else return STATUS_BAD_ARGUMENT
+                if kind != "anvil" and kind != "minecraft:anvil" { return STATUS_UNSUPPORTED }
+            }
+        }
+        if not same_ns or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
         let ok(Tag.Compound(_)) = component_tag(settings) else return STATUS_BAD_LAYOUT
         var s = unsafe { state_at(self.state) }
         let (enabled, allowed, shared, worlds) = if let b = s.value.bindings {
@@ -3536,6 +3899,10 @@ impl HostV1 for CoreHost {
             out = p.dimension
             return STATUS_OK
         }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { return status }
+        }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         if world.generation() == 2 {
             for (raw, name) in worlds.value {
@@ -3550,6 +3917,46 @@ impl HostV1 for CoreHost {
         if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
         out = worlds.value[dim].1.copy()
         return STATUS_OK
+    }
+    fn world_unload(mut self, ctx: CtxToken, world: AbiHandle, save: bool) -> i32 {
+        if not save { return STATUS_BAD_ARGUMENT }
+        if not self.anvil_worlds() { return STATUS_UNSUPPORTED }
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let status = self.world_open_status(world)
+        var s = unsafe { state_at(self.state) }
+        let (allowed, name, result) = if let b = s.value.bindings {
+            let name = if let opens = b.world_opens { opens.value.name(world) } else { none }
+            let result = if let unloads = b.world_unloads { unloads.value.get(world.raw) } else { none }
+            (not b.serving and b.subject == none, name, result)
+        } else { (false, none, none) }
+        if not allowed {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if let id = name {
+            if id.namespace != s.value.id {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        } else {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if result == none and status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if result == some(STATUS_PENDING) {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_PENDING
+        }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        if e.value.world_unloads.any(|queued| queued.0 == world.raw) {
+            return leave(s, e, result ?? STATUS_PENDING)
+        }
+        e.value.world_unloads.push((world.raw, result != none))
+        return leave(s, e, result ?? STATUS_PENDING)
     }
 
     fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {
@@ -3644,11 +4051,12 @@ impl HostV1 for CoreHost {
 
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
+        let need = s.value.id.len() + name.len() * 2 + definition.len()
+        if not s.value.reserve(need) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
         let vanilla = s.value.bindings!.vanilla.copy()
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
@@ -3683,10 +4091,11 @@ impl HostV1 for CoreHost {
 
     fn config_task_register(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(self.id.len() + name.len()) { return exhausted(s) }
+        let need = s.value.id.len() + name.len()
+        if not s.value.reserve(need) { return exhausted(s) }
         var e = s.value.registration()
         let (status, h) = if let reg = mut e.value.load {
-            reg.hooks.register_task(s.value.bindings!.plugin, self.id, name)
+            reg.hooks.register_task(s.value.bindings!.plugin, s.value.id, name)
         } else { panic("no load") }
         out = h
         return leave_registration(s, e, status)
@@ -3697,7 +4106,10 @@ impl HostV1 for CoreHost {
             if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
             let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
             // A plugin's call runs none of its own handlers, so it doesn't hear its own events.
-            if defined.owner == self.id { return STATUS_DENIED }
+            let st = unsafe { state_at(self.state) }
+            let own_event = defined.owner == st.value.id
+            unsafe { _ = st.into_ptr() }
+            if own_event { return STATUS_DENIED }
         } else {
             let info = event_info(event) else return STATUS_UNSUPPORTED
             if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
@@ -3727,24 +4139,39 @@ impl HostV1 for CoreHost {
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.event() else {
+        var writable: bool? = none
+        if let b = s.value.bindings {
+            if let ev = b.event { writable = some(ev.writable) }
+        }
+        let can_write = writable else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if not can_write {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_DENIED
+        }
         var e = s.value.changes()
-        if not call.writable { return leave(s, e, STATUS_DENIED) }
         e.value.cancelled = some(cancelled)
         return leave(s, e, STATUS_OK)
     }
 
     fn event_cancelled(mut self, ctx: CtxToken) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.event() else {
+        var initial: bool? = none
+        if let b = s.value.bindings {
+            if let ev = b.event { initial = some(ev.cancelled) }
+        }
+        let was = initial else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if s.value.effects == 0 {
+            unsafe { _ = s.into_ptr() }
+            return if was { 1 } else { 0 }
+        }
         let e = s.value.changes()
-        let cancelled = e.value.cancelled ?? call.cancelled
+        let cancelled = e.value.cancelled ?? was
         return leave(s, e, if cancelled { 1 } else { 0 })
     }
 
@@ -3753,6 +4180,10 @@ impl HostV1 for CoreHost {
         let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
+        }
+        if call.event == EVENT_COMMAND_PREPROCESS and ctx.scope() == SCOPE_GLOBAL and field == "command" and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_MISSING_CAPABILITY
         }
         let (framed, frame) = match changed_event(call, field, value, s.value.input, s.value.bindings!) {
             ok(bytes) => bytes,
@@ -4086,6 +4517,26 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    fn permission_register_namespace(mut self, ctx: CtxToken, prefix: String, granted_to: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.permission_register_namespace(token, prefix, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(line.len()) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.command_run_console(token, line)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
         if self.permission_subject() != none { return STATUS_DENIED }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
@@ -4292,27 +4743,43 @@ impl HostV1 for CoreHost {
     fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         if payload.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        // Single borrow of CoreState to check mob phase, services, unrouted, and router.
+        let bound = unsafe { state_at(self.state) }
+        var mob = false
+        var at = 0u64
+        var token_raw = 0u64
+        var unrouted = false
+        var subscribed: List<(String, u32)> = []
+        var router: (dyn ServiceRouter)? = none
+        if let b = bound.value.bindings {
+            mob = b.mob != none
+            at = b.services
+            token_raw = b.service_ctx
+            unrouted = b.unrouted
+            if not mob and at != 0 and not unrouted {
+                if let r = b.router {
+                    subscribed = r.subscribers(event)
+                    if not subscribed.is_empty() {
+                        router = b.router.copy()
+                    }
+                }
+            }
+        }
+        let id = bound.value.id.copy()
+        unsafe { _ = bound.into_ptr() }
         // A `mob_ai` call fires nothing, as it calls no service.
-        let (mob, _) = self.mob_phase()
         if mob { return STATUS_DENIED }
-        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if at == 0 { return STATUS_UNSUPPORTED }
+        let token = CtxToken { raw: token_raw }
         // Whether it may, and exactly the schema's fields, which subscribers read without
         // checking: the same check whether anyone subscribes or not.
         let kept = unsafe { services_at(at) }
-        let checked = kept.value.fire_check(event, self.id, payload)
+        let checked = kept.value.fire_check(event, id, payload)
         unsafe { _ = kept.into_ptr() }
         if checked != STATUS_OK { return checked }
-        let bound = unsafe { state_at(self.state) }
-        var heard = false
-        var unrouted = false
-        if let b = bound.value.bindings {
-            if let r = b.router { heard = not r.subscribers(event).is_empty() }
-            unrouted = b.unrouted
-        }
-        unsafe { _ = bound.into_ptr() }
         // Where no other plugin is lent, as in `on_unload`, no subscriber could hear it.
         if unrouted { return STATUS_DENIED }
-        if not heard {
+        if subscribed.is_empty() {
             out = fire_answer(false, payload)
             return STATUS_OK
         }
@@ -4327,13 +4794,9 @@ impl HostV1 for CoreHost {
             ok(bytes) => bytes,
             err(status) => return status,
         }
-        let s = unsafe { state_at(self.state) }
-        var router = if let b = s.value.bindings { b.router.copy() } else { none }
-        unsafe { _ = s.into_ptr() }
         var cancelled = false
         var changed = false
         if let r = mut router {
-            let subscribed = r.subscribers(event)
             for priority in 0..=PRIORITY_OBSERVE {
                 let bit = 1u32 << priority
                 for (owner, mask) in subscribed {
@@ -4396,13 +4859,14 @@ impl HostV1 for CoreHost {
         let mark = h.value.service_mark(token)
         unsafe { _ = h.into_ptr() }
         let id = owner else return STATUS_STALE_HANDLE
-        if id == self.id { return STATUS_DENIED }
         let s = unsafe { state_at(self.state) }
+        let caller_id = s.value.id.copy()
         var router = if let b = s.value.bindings { b.router.copy() } else { none }
         unsafe { _ = s.into_ptr() }
+        if id == caller_id { return STATUS_DENIED }
         var routed = Routed { status: STATUS_DENIED }
         if let r = mut router {
-            routed = r.route(ctx.scope(), id, service, function, input, self.id.copy(), token)
+            routed = r.route(ctx.scope(), id, service, function, input, caller_id, token)
         }
         return self.take_routed(routed, at, token, mark, mut router, mut out)
     }
@@ -4419,7 +4883,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_http(token, request, callback, mut out)
@@ -4437,7 +4901,7 @@ impl HostV1 for CoreHost {
     }
 
     fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
-        if self.sensing() { return STATUS_WRONG_PHASE }
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_sql(token, sql, params, callback, mut out)
@@ -4490,6 +4954,26 @@ impl HostV1 for CoreHost {
             return none
         }
         return some(Invocation { token: ctx, granted: self.granted, features: self.features })
+    }
+
+    fn feature_refused(mut self, ctx: CtxToken, id: u32) {
+        if id != FN_WORLD_CREATE and id != FN_WORLD_UNLOAD { return }
+        var s = unsafe { state_at(self.state) }
+        let reason = if let b = s.value.bindings { b.dynamic_worlds_refusal.copy() } else { none }
+        let log = not s.value.journal_refusal_logged
+        if let text = reason {
+            s.value.error.clear()
+            s.value.error.extend(text.to_bytes())
+            s.value.explained_refusal = true
+        }
+        unsafe { _ = s.into_ptr() }
+        if let text = reason {
+            if log and self.log(ctx, LOG_LEVEL_WARN, text) == STATUS_OK {
+                var state = unsafe { state_at(self.state) }
+                state.value.journal_refusal_logged = true
+                unsafe { _ = state.into_ptr() }
+            }
+        }
     }
 
     fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
@@ -4559,6 +5043,7 @@ impl HostV1 for CoreHost {
         }
         s.value.log_lines += lines
         s.value.log_bytes += n
+        s.value.logs.reserve(5 + n)
         s.value.logs.push(u8.wrap(level))
         s.value.logs.push(u8.wrap(n))
         s.value.logs.push(u8.wrap(n >> 8))
@@ -4573,14 +5058,18 @@ impl HostV1 for CoreHost {
 
     fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
         _ = ctx
-        out.push_str(self.id)
+        let s = unsafe { state_at(self.state) }
+        out.push_str(s.value.id)
+        unsafe {
+            _ = s.into_ptr()
+        }
         return STATUS_OK
     }
 
     fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         _ = ctx
         let s = unsafe { state_at(self.state) }
-        out.extend(s.value.input.copy())
+        out.extend(s.value.input)
         unsafe {
             _ = s.into_ptr()
         }
@@ -4630,8 +5119,11 @@ impl NativeCtx {
             let name = if let info = fn_info(id) { info.name } else { "unknown" }
             let message = "{name}: {status_name(status)}"
             var s = unsafe { state_at(self.state) }
-            s.value.error.clear()
-            s.value.error.extend(message.to_bytes())
+            if not s.value.explained_refusal {
+                s.value.error.clear()
+                s.value.error.extend(message.to_bytes())
+            }
+            s.value.explained_refusal = false
             unsafe {
                 _ = s.into_ptr()
             }
@@ -4692,10 +5184,10 @@ impl HostBox {
     /// The core host for plugin `id`, granted `granted`, on a host with `features`.
     pub fn new(id: own String, granted: u64, features: u64) -> HostBox {
         unsafe {
-            let sp = Box(CoreState.new()).into_ptr()
+            let sp = Box(CoreState.new(id)).into_ptr()
             let state_addr = u64(sp.addr())
             let state = sp.to_box()
-            let core = CoreHost { id: id, granted: granted, features: features, state: state_addr }
+            let core = CoreHost { granted: granted, features: features, state: state_addr }
             let cp = Box(NativeCtx { host: core, mem: NativeMemory {}, state: state_addr }).into_ptr()
             let at = u64(cp.addr())
             return HostBox { ctx: cp.to_box(), state: state, at: at, host_features: features }

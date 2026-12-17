@@ -16,7 +16,8 @@ import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_entry, read_unnamed}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_PLAYER_QUIT}
-import plugin.host.{EventCall}
+import plugin.abi_v1.{EVENT_PLAYER_INTERACT_ENTITY}
+import plugin.host.{EventCall, EventEntity, mob_handle}
 import server.access.{Named}
 import server.layout.{Layout, Placed}
 import server.regions.{Owners}
@@ -57,7 +58,7 @@ import plugin.host.{Post}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
-import plugin.isolation.{Budget, Clocked, Fault, FaultKind, FaultWindow, Guard, write_report}
+import plugin.isolation.{Budget, Clocked, Fault, FaultKind, FaultWindow, Guard, NativeTiming, write_report}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
@@ -159,6 +160,8 @@ fn versions() {
     check(v("1.2.3").compare(v("1.2.4")) < 0 and v("2.0.0").compare(v("1.9.9")) > 0, "versions by their parts")
     check(v("1.0.0-alpha").compare(v("1.0.0")) < 0, "a pre-release is before its release")
     check(v("1.0.0-alpha.1").compare(v("1.0.0-alpha.beta")) < 0 and v("1.0.0-2").compare(v("1.0.0-10")) < 0, "pre-release parts")
+    check(v("1.0.0-100000000000000000000").compare(v("1.0.0-99999999999999999999")) > 0, "pre-release numbers too large for a u64 compare by value")
+    check(v("1.0.0-100000000000000000000").compare(v("1.0.0-0a")) < 0, "a pre-release number comes before a word, even a large one")
     check(v("v1.2+build.5").compare(v("1.2.0")) == 0, "build metadata and a leading v")
     check(req("^1.2").matches(v("1.9.0")) and not req("^1.2").matches(v("2.0.0")) and not req("^1.2").matches(v("1.1.9")), "caret")
     check(req("^0.2.3").matches(v("0.2.9")) and not req("^0.2.3").matches(v("0.3.0")), "caret below 1.0")
@@ -166,7 +169,10 @@ fn versions() {
     check(req(">=1.0, <2").matches(v("1.5.0")) and not req(">=1.0, <2").matches(v("2.0.0")), "a range")
     check(req("=1.2.3").matches(v("1.2.3")) and not req("=1.2.3").matches(v("1.2.4")), "exact")
     check(req("=1.2").matches(v("1.2.3")) and not req("=1.2").matches(v("1.3.0")), "partial exact")
+    check(req("=1.2+build.1").matches(v("1.2.5")) and not req("=1.2+build.1").matches(v("1.3.0")), "partial exact ignores build metadata")
     check(req("<=1.2").matches(v("1.2.9")) and not req(">1.2").matches(v("1.2.9")) and req(">1.2").matches(v("1.3.0")), "partial minor bounds")
+    check(not req(">1.2+build.1").matches(v("1.2.5")) and req(">1.2+build.1").matches(v("1.3.0")), "partial lower bound ignores build metadata")
+    check(req("<=1.2+build.1").matches(v("1.2.5")) and not req("<=1.2+build.1").matches(v("1.3.0")), "partial upper bound ignores build metadata")
     check(req("=1").matches(v("1.9.9")) and not req(">1").matches(v("1.9.9")) and req("<=1").matches(v("1.9.9")), "partial major bounds")
     check(req(">=1.2, <1.3").matches(v("1.2.0")) and not req("<1.2").matches(v("1.2.0")), "inclusive and exclusive lower edge")
     check(req("*").matches(v("0.0.1")) and req("").matches(v("9.9.9")), "any")
@@ -197,6 +203,7 @@ fn capabilities() {
     player_modes()
     player_messages()
     event_fields()
+    event_entity_snapshot()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
     let p = Policy.parse(String(#"
@@ -1078,6 +1085,48 @@ fn hover_message(depth: usize) -> List<u8> {
     let data = "{"\{a:".repeat(depth)}0{"\}".repeat(depth)}"
     let hover = String(#"{text:"ok",hover_event:{action:"show_item",id:"minecraft:stone",components:{"minecraft:custom_data":"DATA"}}}"#)
     return message_nbt(hover.replace("DATA", data))
+}
+
+fn event_entity_snapshot() {
+    let handle = AbiHandle { raw: mob_handle(7) }
+    let other = AbiHandle { raw: mob_handle(8) }
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    let snapshot = EntitySnapshot { entity: handle.raw, x: 3.5 }
+    var bindings = Bindings.empty(none)
+    bindings.region = 1
+    bindings.region_world = world
+    bindings.event = some(EventCall {
+        event: EVENT_PLAYER_INTERACT_ENTITY, cancelled: false, writable: true,
+        entity: some(EventEntity { snapshot: snapshot, region: 1, world: world }),
+    })
+    var h = HostBox.new("events", CAPS_GRANTED, FEATURES_ALL)
+    _ = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    var observed = EntitySnapshot {}
+    check(host.entity_snapshot(ctx, handle, mut observed) == STATUS_OK and observed == snapshot, "local event snapshot")
+    check(host.entity_snapshot(ctx, other, mut observed) == STATUS_STALE_HANDLE, "only the event's entity is visible")
+    h.end()
+
+    bindings.region = 2
+    _ = h.attach(bindings)
+    let remote = h.begin(SCOPE_REGION, false, [])
+    check(host.entity_snapshot(remote, handle, mut observed) == STATUS_OUT_OF_REGION, "remote event snapshot")
+    h.end()
+
+    bindings.region = 1
+    bindings.region_world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    _ = h.attach(bindings)
+    let foreign = h.begin(SCOPE_REGION, false, [])
+    check(host.entity_snapshot(foreign, handle, mut observed) == STATUS_OUT_OF_REGION, "event snapshot in another world")
+    h.end()
+
+    bindings.region_world = world
+    bindings.event = some(EventCall { event: EVENT_PLAYER_QUIT, cancelled: false, writable: false })
+    _ = h.attach(bindings)
+    let later = h.begin(SCOPE_REGION, false, [])
+    check(host.entity_snapshot(later, handle, mut observed) == STATUS_UNSUPPORTED, "event snapshot expires after the callback")
+    h.end()
 }
 
 fn event_fields() {
@@ -3529,8 +3578,18 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     let address = unsafe { u64(callback.addr()) }
     check(host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [0u8; 10]).status == some(20), "a callback can reenter a bound export")
     host2.new_tick()
+    let nested_ms = host2.plugins[2].guard.budget_ms(Budget.Tick)
+    host2.force_clock(2, some(Clocked { ms: nested_ms }))
+    host2.plugins[2].guard.native_timing = some(NativeTiming.new())
     let nested = host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [])
-    check(nested.fault!.kind == FaultKind.OutOfFuel, "two nested exports spend the same live budget")
+    let (fuelled, verdict) = if let f = nested.fault {
+        (f.kind == FaultKind.OutOfFuel, "{f.kind.name()}: {f.message}")
+    } else {
+        (false, "no fault (status {nested.status})")
+    }
+    let timing = host2.plugins[2].guard.native_timing!.stop_description()
+    check(fuelled, "two nested exports spend the same live budget: {verdict}; {timing}")
+    host2.plugins[2].guard.native_timing = none
     check(is_file(join(join(join(s2.cache.copy(), "bundles"), host2.plugins[0].artifact.hash.copy()), "{target()}.{native_ext()}")), "the bundle's library was extracted to the cache")
     host2.post_listen()
     var deferred = false

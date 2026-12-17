@@ -11,7 +11,7 @@
 # - by hand from main (workflow_dispatch), for a given release tag.
 # Tags: the release tag (nightly-2026-12-13) and sha-<commit> (7 hex), pushed by `publish`; and
 # the line's own tag, `nightly` for main's nightlies or the branch (26.3) for a maintenance line,
-# moved by `promote`.
+# moved by `promote`. Releases with a Legacy AMD64 archive also get these tags with a -legacy suffix.
 #
 # The jobs that build and test have only read access and keep no credentials. `publish` and
 # `promote` alone can push, only on main's events, after both architectures' tests pass. `publish`
@@ -90,6 +90,8 @@ jobs:
       publish: ${{ steps.pick.outputs.publish }}
       sha256_amd64: ${{ steps.pick.outputs.sha256_amd64 }}
       sha256_arm64: ${{ steps.pick.outputs.sha256_arm64 }}
+      sha256_amd64_v2: ${{ steps.pick.outputs.sha256_amd64_v2 }}
+      test_matrix: ${{ steps.pick.outputs.test_matrix }}
     steps:
       - name: Pick the release
         id: pick
@@ -156,6 +158,9 @@ jobs:
               fi
               sum=$(awk -v a="$1" '$2 == a || $2 == "*" a { print $1 }' <<< "$sums")
             fi
+            if [ -z "$sum" ] && [ "${2:-}" = optional ]; then
+              return
+            fi
             if ! [[ "$sum" =~ ^[0-9a-f]{64}$ ]]; then
               echo "::error::$tag has no SHA-256 for $1"
               return 1
@@ -165,6 +170,14 @@ jobs:
           sha256_amd64=$sum
           sha256_of calcite-linux-arm64.tar.gz
           sha256_arm64=$sum
+          sha256_of calcite-linux-x64-v2.tar.gz optional
+          sha256_amd64_v2=$sum
+          test_matrix=$(jq -cn --arg legacy "$sha256_amd64_v2" '{include: ([
+            {os:"ubuntu-24.04", arch:"amd64", variant:"standard", image:"amd64"},
+            {os:"ubuntu-24.04-arm", arch:"arm64", variant:"standard", image:"arm64"}
+          ] + (if $legacy == "" then [] else [
+            {os:"ubuntu-24.04", arch:"amd64", variant:"v2", image:"amd64-legacy"}
+          ] end))}')
           line=""
           if [ "$kind" = "nightly" ] && [ "$branch" = "main" ]; then
             line=nightly
@@ -183,21 +196,18 @@ jobs:
             echo "publish=$publish"
             echo "sha256_amd64=$sha256_amd64"
             echo "sha256_arm64=$sha256_arm64"
+            echo "sha256_amd64_v2=$sha256_amd64_v2"
+            echo "test_matrix=$test_matrix"
           } >> "$GITHUB_OUTPUT"
           echo "::notice::Building $tag ($commit), line '$line', publish: $publish"
 
   test:
     needs: resolve
     if: needs.resolve.outputs.tag != ''
-    name: test (${{ matrix.arch }})
+    name: test (${{ matrix.image }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: amd64
-          - os: ubuntu-24.04-arm
-            arch: arm64
+      matrix: ${{ fromJSON(needs.resolve.outputs.test_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -205,7 +215,7 @@ jobs:
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
       COMMIT: ${{ needs.resolve.outputs.commit }}
-      TEST_IMAGE: calcite-test:${{ matrix.arch }}
+      TEST_IMAGE: calcite-test:${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -224,20 +234,23 @@ jobs:
           build-args: |
             CALCITE_TAG=${{ env.TAG }}
             CALCITE_COMMIT=${{ env.COMMIT }}
-            CALCITE_SHA256_AMD64=${{ needs.resolve.outputs.sha256_amd64 }}
+            CALCITE_X64_VARIANT=${{ matrix.variant }}
+            CALCITE_SHA256_AMD64=${{ matrix.variant == 'v2' && needs.resolve.outputs.sha256_amd64_v2 || needs.resolve.outputs.sha256_amd64 }}
             CALCITE_SHA256_ARM64=${{ needs.resolve.outputs.sha256_arm64 }}
-          cache-from: type=gha,scope=calcite-${{ matrix.arch }}
-          cache-to: type=gha,scope=calcite-${{ matrix.arch }},mode=max
+          cache-from: type=gha,scope=calcite-${{ matrix.image }}
+          cache-to: type=gha,scope=calcite-${{ matrix.image }},mode=max
       - name: Size
         run: docker image ls "$TEST_IMAGE"
       - name: A tarball that doesn't match its SHA-256 fails the build
         env:
           ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           wrong=0000000000000000000000000000000000000000000000000000000000000000
           if docker buildx build --progress plain --platform "linux/$ARCH" --target fetch \
             --build-arg CALCITE_TAG="$TAG" \
+            --build-arg CALCITE_X64_VARIANT="$VARIANT" \
             --build-arg CALCITE_SHA256_AMD64="$wrong" --build-arg CALCITE_SHA256_ARM64="$wrong" \
             -f docker/server/Dockerfile docker/server > wrong-sum.log 2>&1; then
             cat wrong-sum.log
@@ -460,6 +473,25 @@ jobs:
           cache-from: |
             type=gha,scope=calcite-amd64
             type=gha,scope=calcite-arm64
+      - name: Push Legacy
+        if: needs.resolve.outputs.sha256_amd64_v2 != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/server
+          file: docker/server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}-legacy
+            ${{ env.IMAGE }}:sha-${{ needs.resolve.outputs.short }}-legacy
+          build-args: |
+            CALCITE_TAG=${{ env.TAG }}
+            CALCITE_COMMIT=${{ env.COMMIT }}
+            CALCITE_X64_VARIANT=v2
+            CALCITE_SHA256_AMD64=${{ needs.resolve.outputs.sha256_amd64_v2 }}
+            CALCITE_SHA256_ARM64=${{ needs.resolve.outputs.sha256_arm64 }}
+          cache-from: type=gha,scope=calcite-amd64-legacy
       - name: Show
         run: |
           docker buildx imagetools inspect "$IMAGE:$TAG"
@@ -503,20 +535,24 @@ jobs:
             echo "::notice::Line $LINE has no release, so $IMAGE:$LINE stays"
             exit 0
           fi
-          # The newest release's image may still be building in its own run, whose promote moves
-          # the tag once it's pushed.
-          if ! digest=$(docker buildx imagetools inspect "$IMAGE:$newest" --format '{{json .Manifest}}' | jq -er .digest); then
-            echo "::notice::$IMAGE:$newest isn't pushed yet, so $IMAGE:$LINE stays"
-            exit 0
-          fi
-          current=$(docker buildx imagetools inspect "$IMAGE:$LINE" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest || true)
-          if [ "$current" = "$digest" ]; then
-            echo "::notice::$IMAGE:$LINE is already $newest ($digest)"
-            exit 0
-          fi
-          docker buildx imagetools create --tag "$IMAGE:$LINE" "$IMAGE@$digest"
-          now=$(docker buildx imagetools inspect "$IMAGE:$LINE" --format '{{json .Manifest}}' | jq -r .digest)
-          if [ "$now" != "$digest" ]; then
-            echo "::warning::$IMAGE:$LINE is $now after the retag, not $newest's $digest"
-          fi
-          echo "::notice::Moved $IMAGE:$LINE to $newest ($digest)"
+          promote_tag() {
+            local release="$newest$1" target="$LINE$1" digest current now
+            # The image may still be building, or this release may not have a Legacy archive.
+            if ! digest=$(docker buildx imagetools inspect "$IMAGE:$release" --format '{{json .Manifest}}' 2> /dev/null | jq -er .digest); then
+              echo "::notice::$IMAGE:$release isn't published, so $IMAGE:$target stays"
+              return
+            fi
+            current=$(docker buildx imagetools inspect "$IMAGE:$target" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest || true)
+            if [ "$current" = "$digest" ]; then
+              echo "::notice::$IMAGE:$target is already $release ($digest)"
+              return
+            fi
+            docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$target" "$IMAGE@$digest"
+            now=$(docker buildx imagetools inspect "$IMAGE:$target" --format '{{json .Manifest}}' | jq -r .digest)
+            if [ "$now" != "$digest" ]; then
+              echo "::warning::$IMAGE:$target is $now after the retag, not $release's $digest"
+            fi
+            echo "::notice::Moved $IMAGE:$target to $release ($digest)"
+          }
+          promote_tag ""
+          promote_tag -legacy

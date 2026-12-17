@@ -1000,6 +1000,19 @@ fn criterion_conditions_nbt(c: Criterion) -> Shared<List<u8>> {
     return c.conditions_nbt.copy()
 }
 
+// Java HashMap table capacity after inserting `len` unique keys starting from an empty map
+// (initial capacity 16, load factor 0.75, resize when size > cap * 3 / 4).
+fn java_hashmap_cap(len: usize) -> usize {
+    if len == 0 {
+        return 0
+    }
+    var cap: usize = 16
+    while len > (cap * 3) / 4 {
+        cap *= 2
+    }
+    return cap
+}
+
 fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>> {
     var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>>()
     for i in 0..a.all.len() {
@@ -1122,25 +1135,107 @@ impl PlayerAdvancements {
             }
         }
         out.all_started = true
-        // Filtering a larger table after a resize changes HashMap traversal order.
-        // Only a player with no progress can share the full listener table.
-        if out.loaded_order.is_empty() {
-            if let dl = a.default_listeners {
+        if let dl = a.default_listeners {
+            if out.loaded_order.is_empty() {
                 out.listeners = some(dl.copy())
                 out.using_default = true
                 return out
             }
+            var removed_by_trigger = Map<String, List<Listener>>()
+            var all_removed = JavaHashSet<Listener>()
+            for i in out.loaded_order {
+                let b = out.progress[i] else continue
+                let done = b.value.is_done(a.all[i])
+                let adv_id = identifier(a.all[i].id)
+                for c in a.all[i].criteria {
+                    if not (done or not b.value.criteria.contains(c.name) or b.value.has(c.name)) {
+                        continue
+                    }
+                    if not dl.value.contains(c.trigger) {
+                        continue
+                    }
+                    let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
+                    if not dl.value[c.trigger].value.contains(key) or all_removed.contains(key) {
+                        continue
+                    }
+                    all_removed.insert(key.copy())
+                    if removed_by_trigger.contains(c.trigger) {
+                        removed_by_trigger[c.trigger].push(key)
+                    } else {
+                        removed_by_trigger.insert(c.trigger.copy(), [key])
+                    }
+                }
+            }
+            var rebuild_triggers = Set<String>()
+            for (trig, keys) in removed_by_trigger {
+                let orig_len = dl.value[trig].value.len()
+                let new_len = orig_len - keys.len()
+                if new_len == 0 or java_hashmap_cap(orig_len) != java_hashmap_cap(new_len) {
+                    rebuild_triggers.insert(trig.copy())
+                } else {
+                    for k in keys {
+                        out.muted.insert(k.copy())
+                    }
+                }
+            }
+            if rebuild_triggers.is_empty() {
+                out.listeners = some(dl.copy())
+                out.using_default = true
+                return out
+            }
+            var outer = dl.value.copy()
+            var rebuilt = Map<String, JavaHashMap<Listener, Shared<List<u8>>>>()
+            for trig in rebuild_triggers {
+                rebuilt.insert(trig.copy(), JavaHashMap<Listener, Shared<List<u8>>>())
+            }
+            for i in 0..a.all.len() {
+                let done = if let b = out.progress[i] { b.value.is_done(a.all[i]) } else { a.is_default_done(i) }
+                if done {
+                    continue
+                }
+                let adv_id = identifier(a.all[i].id)
+                for c in a.all[i].criteria {
+                    if not rebuild_triggers.contains(c.trigger) {
+                        continue
+                    }
+                    let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
+                    if all_removed.contains(key) {
+                        continue
+                    }
+                    if not dl.value[c.trigger].value.contains(key) {
+                        continue
+                    }
+                    let nbt = dl.value[c.trigger].value[key].copy()
+                    rebuilt[c.trigger].insert(key, nbt)
+                }
+            }
+            for trig in rebuild_triggers {
+                if let map = rebuilt.remove(trig) {
+                    if map.is_empty() {
+                        _ = outer.remove(trig)
+                    } else {
+                        outer.insert(trig.copy(), Shared(map))
+                    }
+                }
+            }
+            out.listeners = some(Shared(outer))
+            out.using_default = true
+            return out
         }
         var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>>()
         for i in 0..a.all.len() {
-            out.start(a, i)
-            let p = if let b = out.progress[i] { b.value.copy() } else { Progress() }
-            if p.is_done(a.all[i]) {
+            let done = if let b = out.progress[i] { b.value.is_done(a.all[i]) } else { a.is_default_done(i) }
+            if done {
                 continue
             }
             let adv_id = identifier(a.all[i].id)
             for c in a.all[i].criteria {
-                if p.criteria.contains(c.name) and not p.has(c.name) {
+                let still_open = if let b = out.progress[i] {
+                    b.value.criteria.contains(c.name) and not b.value.has(c.name)
+                } else {
+                    true
+                }
+                if still_open {
                     let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
                     var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
                     map.insert(key, criterion_conditions_nbt(c))
@@ -1391,8 +1486,25 @@ impl PlayerAdvancements {
         return out
     }
 
-    /// Zero-copy variant of `listening`: decodes each criterion's compact NBT conditions into a
-    /// `Shared<Tag>` handle (sharing one empty compound for empty conditions).
+    /// Keep the compact conditions intact for callers that already decoded them.
+    pub fn listening_encoded(self, trigger: String) -> List<(Listener, Shared<List<u8>>)> {
+        var out = List<(Listener, Shared<List<u8>>)>()
+        let cur = self.listeners else return out
+        if not cur.value.contains(trigger) {
+            return out
+        }
+        let has_muted = not self.muted.is_empty()
+        out.reserve(cur.value[trigger].value.len())
+        for (k, v) in cur.value[trigger].value {
+            if has_muted and self.muted.contains(k) {
+                continue
+            }
+            out.push((k.copy(), v.copy()))
+        }
+        return out
+    }
+
+    /// Decode to shared tags, sharing one empty compound for empty conditions.
     pub fn listening_shared(self, trigger: String) -> List<(Listener, Shared<Tag>)> {
         var out = List<(Listener, Shared<Tag>)>()
         let cur = self.listeners else return out

@@ -6,7 +6,7 @@
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
 import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -24,6 +24,12 @@ export interface Upload {
 	decided_at: number | null;
 	published_at: number | null;
 	revoked_at: number | null;
+	/** The release notes and Git tag sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
+	revoked_reason: string | null;
+	/** Whether it was taken down rather than revoked. */
+	taken_down: boolean;
 }
 
 /** What POST /api/v1/uploads answers: the upload staged for review. */
@@ -49,9 +55,23 @@ export async function uploads(): Promise<Upload[]> {
 	return out;
 }
 
-export const uploadBundle = (token: string, file: Blob) => api<{ upload: Staged }>('POST', '/uploads', token, file).then((r) => r.upload);
+/** What a publisher can send with a bundle. */
+export interface Said {
+	notes?: string;
+	tag?: string;
+}
 
-export type MediaKind = 'icon' | 'gallery';
+export function uploadPath({ notes, tag }: Said = {}): string {
+	const q = new URLSearchParams();
+	if (notes?.trim()) q.set('notes', notes.trim());
+	if (tag?.trim()) q.set('tag', tag.trim());
+	const query = q.toString();
+	return query ? `/uploads?${query}` : '/uploads';
+}
+
+export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
+
+export type MediaKind = 'icon' | 'gallery' | 'trailer';
 export type MediaState = 'pending' | 'approved' | 'rejected';
 
 /** A listing's media file, as GET /api/v1/ids/<id>/media sends it to the ID's owner. */
@@ -65,6 +85,8 @@ export interface MediaItem {
 	size: number;
 	alt: string;
 	position: number;
+	/** Where it's cropped as the banner, from 0 to FOCUS_MAX. */
+	focus: number;
 	state: MediaState;
 	reason: string | null;
 	/** Where it's served: the public file once approved, a private preview while pending. */
@@ -76,11 +98,38 @@ export const GALLERY_IMAGES = 8;
 export const ALT_MAX = 200;
 export const MEDIA_TYPES = 'image/png,image/jpeg';
 
+/** A trailer the directory takes: a WebM file of at most 50 MiB and 60 seconds, its frame at most
+ *  1920 by 1080 either way up. */
+export const TRAILER_TYPE = 'video/webm';
+export const TRAILER_MB = 50;
+export const TRAILER_SECONDS = 60;
+export const TRAILER_FRAME = { long: 1920, short: 1080 } as const;
+
 export const mediaOf = (id: string) => api<{ id: string; media: MediaItem[] }>('GET', `/ids/${enc(id)}/media`).then((r) => r.media);
 export const uploadMedia = (token: string, id: string, kind: MediaKind, alt: string, file: Blob) =>
 	api<{ media: MediaItem }>('POST', `/ids/${enc(id)}/media?kind=${kind}&alt=${enc(alt)}`, token, file).then((r) => r.media);
 export const orderGallery = (token: string, id: string, gallery: string[]) => api<{ changed: true }>('PUT', `/ids/${enc(id)}/media`, token, { gallery });
 export const removeMedia = (token: string, id: string, sha256: string) => api<{ changed: true }>('DELETE', `/ids/${enc(id)}/media/${enc(sha256)}`, token);
+export const setFocus = (token: string, id: string, sha256: string, focus: number) =>
+	api<{ changed: true }>('PUT', `/ids/${enc(id)}/media/${enc(sha256)}`, token, { focus });
+
+/** Saves the banner crop of image `sha256`, then passes it to `saved`. A refusal throws first, so the
+ *  crop stays unsaved. */
+export async function saveCrop(token: string, id: string, sha256: string, focus: number, saved: (focus: number) => void): Promise<void> {
+	await setFocus(token, id, sha256, focus);
+	saved(focus);
+}
+
+export async function runCropSave(run: (action: () => Promise<void>) => Promise<boolean>, save: () => Promise<void>, reload: () => Promise<void>) {
+	const result: { state: 'busy' | 'failed' | 'saved' } = { state: 'busy' };
+	await run(async () => {
+		result.state = 'failed';
+		await save();
+		result.state = 'saved';
+		await reload();
+	});
+	return result.state;
+}
 
 /** A media address the service gave, as an <img> may load it. */
 export const mediaSrc = imageSrc;
@@ -90,10 +139,35 @@ export function galleryOf(media: MediaItem[]): MediaItem[] {
 	return media.filter((m) => m.kind === 'gallery' && m.state !== 'rejected').sort((a, b) => a.position - b.position);
 }
 
+function nextOf(media: MediaItem[], kind: MediaKind): MediaItem | null {
+	const of = media.filter((m) => m.kind === kind);
+	return of.find((m) => m.state === 'pending') ?? of.find((m) => m.state === 'approved') ?? null;
+}
+
 /** The icon a listing shows next: a pending one over the approved one it replaces. */
-export function iconOf(media: MediaItem[]): MediaItem | null {
-	const icons = media.filter((m) => m.kind === 'icon');
-	return icons.find((m) => m.state === 'pending') ?? icons.find((m) => m.state === 'approved') ?? null;
+export const iconOf = (media: MediaItem[]) => nextOf(media, 'icon');
+
+/** The trailer a listing plays next, the same way. */
+export const trailerOf = (media: MediaItem[]) => nextOf(media, 'trailer');
+
+export type TrailerProblem = 'type' | 'size' | 'length' | 'frame';
+
+/** Why the directory would refuse `file` as a trailer, by its type and size and, once the browser
+ *  has read them, its length and frame; null when it wouldn't. A length the browser can't tell is
+ *  left to the directory. */
+export function trailerProblem(
+	file: { type: string; name: string; size: number },
+	read?: { duration: number; width: number; height: number },
+): TrailerProblem | null {
+	const webm = file.type === TRAILER_TYPE || (file.type === '' && file.name.toLowerCase().endsWith('.webm'));
+	if (!webm) return 'type';
+	if (file.size > TRAILER_MB * 1024 * 1024) return 'size';
+	if (!read) return null;
+	if (Number.isFinite(read.duration) && read.duration > TRAILER_SECONDS) return 'length';
+	const long = Math.max(read.width, read.height);
+	const short = Math.min(read.width, read.height);
+	if (long > TRAILER_FRAME.long || short > TRAILER_FRAME.short) return 'frame';
+	return null;
 }
 
 /** The gallery's SHA-256s with the one at `from` moved by `by` places. */
@@ -103,6 +177,20 @@ export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] 
 	if (from < 0 || from >= order.length || to < 0 || to >= order.length) return order;
 	[order[from], order[to]] = [order[to], order[from]];
 	return order;
+}
+
+/** The side a 2:1 banner frame cuts from a `width` by `height` image: x when it's wider, y when
+ *  it's taller, or null when it fits. */
+export function cropAxis(width: number, height: number): 'x' | 'y' | null {
+	const aspect = width / height;
+	if (Math.abs(aspect - 2) < 0.01) return null;
+	return aspect > 2 ? 'x' : 'y';
+}
+
+/** The crop after dragging the banner `delta` pixels from `start`, with `extra` pixels of the
+ *  image outside the frame. */
+export function dragged(start: number, delta: number, extra: number): number {
+	return Math.round(Math.min(FOCUS_MAX, Math.max(0, start - (FOCUS_MAX * delta) / extra)));
 }
 
 // Projects: a publisher's uploads by ID, with their drafts.
@@ -182,6 +270,9 @@ export interface Draft {
 	license: string;
 	/** Markdown, written to description_file. */
 	description: string;
+	/** How the plugin's commands are used, each from `/`. */
+	commands: string[];
+	trailer: string;
 	calcite: string;
 	upstream: string;
 	projectPage: string;
@@ -205,6 +296,8 @@ export const emptyDraft = (): Draft => ({
 	issues: '',
 	license: '',
 	description: '',
+	commands: [],
+	trailer: '',
 	calcite: '',
 	upstream: '',
 	projectPage: '',
@@ -225,9 +318,50 @@ export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
 
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
+/** Text, one item a line, as its distinct, trimmed lines. */
+export const linesOf = (text: string) => [...new Set(text.split('\n').map((t) => t.trim()).filter(Boolean))];
 
-export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description';
-export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags'; max?: number };
+/** A form's edits since it was saved: each step's value, the last one shown, and the field it changed. */
+export interface Edits<T> {
+	saved: T;
+	steps: { value: T; field: string | null }[];
+}
+export const EDITS_MAX = 100;
+export const editsOf = <T>(saved: T): Edits<T> => ({ saved, steps: [{ value: saved, field: null }] });
+export const currentOf = <T>(e: Edits<T>): T => e.steps[e.steps.length - 1].value;
+export const canUndo = <T>(e: Edits<T>) => e.steps.length > 1;
+export const isDirty = <T>(e: Edits<T>) => JSON.stringify(currentOf(e)) !== JSON.stringify(e.saved);
+/** `e` with `value`: typing on in the field the last step changed stays that one step. */
+export function withEdit<T>(e: Edits<T>, field: string, value: T): Edits<T> {
+	const same = canUndo(e) && e.steps[e.steps.length - 1].field === field;
+	return { ...e, steps: [...(same ? e.steps.slice(0, -1) : e.steps), { value, field }].slice(-EDITS_MAX) };
+}
+export const undoEdit = <T>(e: Edits<T>): Edits<T> => (canUndo(e) ? { ...e, steps: e.steps.slice(0, -1) } : e);
+/** Back to the saved value, as one more step, so Undo brings the edits back. */
+export const revertEdits = <T>(e: Edits<T>): Edits<T> => (isDirty(e) ? { ...e, steps: [...e.steps, { value: e.saved, field: null }].slice(-EDITS_MAX) } : e);
+
+/** The longest link the directory takes, in bytes. */
+export const LINK_MAX = 256;
+const LINK_PATH = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*$/;
+
+/** A link as the directory's `link_problem` takes one: https, a domain name of letters, digits
+ *  and `-` with no port or user, and a path of link characters, each `%` before two hex digits,
+ *  with no query or fragment. */
+export function isLink(s: string): boolean {
+	if (new TextEncoder().encode(s).length > LINK_MAX || !s.startsWith('https://')) return false;
+	const rest = s.slice(8);
+	const slash = rest.indexOf('/');
+	const labels = (slash < 0 ? rest : rest.slice(0, slash)).split('.');
+	if (labels.length < 2 || labels.some((l) => !/^[A-Za-z0-9-]+$/.test(l))) return false;
+	return LINK_PATH.test(slash < 0 ? '' : rest.slice(slash));
+}
+
+/** A link to a page, as the directory's `page_link_problem` takes a trailer: a link with a path,
+ *  and not a download. */
+export const isPageLink = (s: string) => isLink(s) && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
+
+export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer';
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands'; max?: number };
 
 const chars = (s: string) => [...s].length;
 
@@ -249,6 +383,9 @@ export function draftProblems(d: Draft, categories: string[], taken: string[] = 
 	}
 	if (chars(d.license) > TEXT_MAX) out.push({ field: 'license', kind: 'long', max: TEXT_MAX });
 	if (chars(d.description) > DESCRIPTION_MAX) out.push({ field: 'description', kind: 'long', max: DESCRIPTION_MAX });
+	if (d.commands.length > COMMANDS_MAX) out.push({ field: 'commands', kind: 'commands', max: COMMANDS_MAX });
+	else if (d.commands.some((c) => !c.startsWith('/') || c.startsWith('/ ') || chars(c) > COMMAND_MAX)) out.push({ field: 'commands', kind: 'format' });
+	if (d.trailer && !isPageLink(d.trailer)) out.push({ field: 'trailer', kind: 'format' });
 	if (!/^\d+\.\d+\.\d+$/.test(d.calcite)) out.push({ field: 'calcite', kind: d.calcite ? 'format' : 'required' });
 	if (d.port) {
 		if (!d.upstream.trim()) out.push({ field: 'upstream', kind: 'required' });
@@ -283,6 +420,8 @@ export function directoryToml(d: Draft): string {
 		if (d[key].trim()) lines.push(`${key} = ${tomlString(d[key].trim())}`);
 	}
 	if (d.description.trim()) lines.push(`description_file = ${tomlString(DESCRIPTION_FILE)}`);
+	if (d.commands.length) lines.push(`commands = ${tomlList(d.commands)}`);
+	if (d.trailer.trim()) lines.push(`trailer = ${tomlString(d.trailer.trim())}`);
 	if (d.port) {
 		lines.push('', '[directory.port]', `upstream = ${tomlString(d.upstream.trim())}`, `project_page = ${tomlString(d.projectPage)}`);
 		lines.push(`authors = ${tomlList(d.authors)}`, `maintainers = []`, `license_or_permission = ${tomlString(d.permission.trim())}`);
@@ -314,6 +453,8 @@ export function draftOf(v: unknown): Draft | null {
 		issues: text(p.issues),
 		license: text(p.license),
 		description: text(p.description),
+		commands: Array.isArray(p.commands) ? p.commands.filter((c): c is string => typeof c === 'string') : [],
+		trailer: text(p.trailer),
 		calcite: text(p.calcite),
 		upstream: text(p.original),
 		projectPage: text(p.upstream),
@@ -339,6 +480,8 @@ export function fieldsOf(d: Draft): Record<string, unknown> {
 		issues: or(d.issues),
 		license: or(d.license),
 		description: d.description.trim() ? d.description : null,
+		commands: d.commands.length ? d.commands : null,
+		trailer: or(d.trailer),
 		calcite: or(d.calcite),
 		original: or(d.upstream),
 		upstream: or(d.projectPage),
