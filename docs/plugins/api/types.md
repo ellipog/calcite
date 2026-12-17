@@ -327,6 +327,8 @@ Why a player is being teleported outside respawn.
 | `command` | 0 | A server command. |
 | `plugin` | 1 | A plugin's player teleport call. |
 | `portal` | 2 | Travel through a portal. |
+| `ender_pearl` | 3 | An ender pearl landing. |
+| `chorus_fruit` | 4 | Eating chorus fruit. |
 
 ### Adoption
 

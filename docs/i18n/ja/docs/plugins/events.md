@@ -277,6 +277,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` はそのハンドラー内だけで有効な読み取り専用スナップショットです。`inventory_size` と `inventory_get` で読み取れます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期されます。生成済みのアイテムはそのまま残ります。

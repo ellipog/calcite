@@ -327,6 +327,8 @@ description: calcite_v1 的枚举及批量记录布局。
 | `command` | 0 | 服务器命令。 |
 | `plugin` | 1 | 插件的玩家传送调用。 |
 | `portal` | 2 | 通过传送门移动。 |
+| `ender_pearl` | 3 | 末影珍珠落地。 |
+| `chorus_fruit` | 4 | 食用紫颂果。 |
 
 ### Adoption
 

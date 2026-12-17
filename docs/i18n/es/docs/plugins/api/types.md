@@ -327,6 +327,8 @@ Por qué se teletransporta a un jugador fuera de la reaparición.
 | `command` | 0 | Un comando del servidor. |
 | `plugin` | 1 | Una llamada de teletransporte de un plugin. |
 | `portal` | 2 | Viaje por un portal. |
+| `ender_pearl` | 3 | El aterrizaje de una perla de ender. |
+| `chorus_fruit` | 4 | Comer una fruta coral. |
 
 ### Adoption
 

@@ -47,9 +47,9 @@ import world.states.{StateCodec}
 import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
 import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, Part, from_bytes}
+import calcite.kit.{Event, Part, from_bytes, to_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
 @plugin(id: "gems")
@@ -64,6 +64,8 @@ pub struct Gems {
     died: Died
     respawn: Respawn
     changed_world: ChangedWorld
+    command: CommandPreprocess
+    teleport: Teleport
 }
 
 pub struct Content {}
@@ -311,6 +313,55 @@ pub fn changed_world(ctx: RegionCtx, e: Event) ! AbiError {
     let left = try ctx.world_name(World { raw: from })
     let entered = try ctx.world_name(World { raw: to })
     try ctx.log(LOG_LEVEL_INFO, "changed_world {left} {entered}")
+}
+
+@on("command_preprocess")
+pub fn command_preprocess(ctx: u64, e: Event) ! AbiError {
+    let Tag.String(text) = e.fields.find(String("command")) else return
+    if e.player("player") != none {
+        let region = RegionCtx { token: ctx }
+        if text == "fixture-player" or text == "tp @s 99 -60 0" {
+            let replacement = if text == "fixture-player" { String("tp @s ~2 ~ ~") } else { String("/tp @s 99 -60 0") }
+            try region.event_set_field("command", to_bytes(Tag.String(replacement)))
+            try region.log(LOG_LEVEL_INFO, "command region {text}")
+        }
+    } else if text == "fixture-console" {
+        let global = GlobalCtx { token: ctx }
+        try global.event_set_field("command", to_bytes(Tag.String("tp Steve 4.5 -60 0.5")))
+        try global.log(LOG_LEVEL_INFO, String("command global"))
+    }
+}
+
+@on("player_teleport")
+pub fn teleport(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let original = try ctx.player_location(player)
+    let from: Vec3 = e.get("from") ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if from.x != original.x or from.y != original.y or from.z != original.z { fail AbiError { code: -1 } }
+    if let Tag.Int(cause) = e.fields.find(String("cause")) {
+        if u32.wrap(cause) == TELEPORT_CAUSE_ENDER_PEARL or u32.wrap(cause) == TELEPORT_CAUSE_CHORUS_FRUIT {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, if u32.wrap(cause) == TELEPORT_CAUSE_ENDER_PEARL { String("teleport pearl") } else { String("teleport chorus") })
+            return
+        }
+    }
+    let to: Vec3 = e.get("to") ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    var edited = e.copy()
+    if to.x == 4.5 {
+        try edited.set(ctx, "to", Vec3 { x: 5.5, y: -60.0, z: 0.5 })
+        try ctx.log(LOG_LEVEL_INFO, String("teleport edited"))
+    } else if to.x == 7.5 {
+        let end = try ctx.world_by_name(String("minecraft:the_end"))
+        try edited.set(ctx, "to_world", end.raw)
+        try edited.set(ctx, "to", Vec3 { x: 100.5, y: 80.0, z: 0.5 })
+        try ctx.log(LOG_LEVEL_INFO, String("teleport redirected"))
+    } else if to.x == 9.5 {
+        try edited.set(ctx, "to", Vec3 { x: 30000000.0, y: 80.0, z: 0.5 })
+        try ctx.log(LOG_LEVEL_INFO, String("teleport invalid"))
+    } else if to.x == 10.5 {
+        try edited.set(ctx, "to_world", 0u64)
+        try ctx.log(LOG_LEVEL_INFO, String("teleport invalid world"))
+    }
 }
 "#
 
@@ -562,7 +613,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>
     } else {
         settings.trusted = ["gems"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\", \"console\"]\n")!
     let vanilla = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
     let startup = host.take_notices()
@@ -1074,6 +1125,62 @@ fn respawn_and_change_world(rig: mut Rig, at: usize, runtime: String) {
     }
 }
 
+fn command_and_teleport(rig: mut Rig, at: usize, runtime: String) {
+    _ = answer(mut rig, String("execute in minecraft:overworld run tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.server.command(String("fixture-console"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(rig.clients[at].at == (5.5, -60.0, 0.5), "{runtime}: console rewrite or teleport edit did not run")
+    assert(lines(mut rig) == [String("command global"), String("teleport edited")], "{runtime}: console callback order")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client == 0 and d.host.client == 0, "{runtime}: console callbacks used a client budget")
+    }
+    _ = answer(mut rig, "summon ender_pearl 6.5 -59 0.5 \{Owner:{player_owner("Steve")},Motion:[0d,-2d,0d]\}")
+    rig.tick_n(10)
+    rig.accept_pending(at)
+    let pearl = lines(mut rig)
+    assert(pearl == [String("teleport pearl")] and rig.clients[at].at == (5.5, -60.0, 0.5), "{runtime}: pearl teleport was not intercepted: {pearl}")
+    rig.console(String("fill -4 -61 -9 14 -61 9 minecraft:stone"))
+    rig.send(at, named(String("player_loaded"), Writer.new()))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:chorus_fruit"))
+    rig.send(at, use_item(20, 0.0f32, 0.0f32))
+    rig.tick_n(36)
+    rig.accept_pending(at)
+    let chorus = lines(mut rig)
+    assert(chorus == [String("consumed minecraft:chorus_fruit 1"), String("teleport chorus")] and rig.clients[at].at == (5.5, -60.0, 0.5), "{runtime}: chorus teleport was not intercepted: {chorus}")
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    for (input, expected) in [(String("tp Steve 9.5 -60 0.5"), String("teleport invalid")), (String("tp Steve 10.5 -60 0.5"), String("teleport invalid world"))] {
+        _ = answer(mut rig, input)
+        rig.accept_pending(at)
+        assert(rig.clients[at].at == (5.5, -60.0, 0.5), "{runtime}: invalid teleport moved the player")
+        assert(lines(mut rig) == [expected.copy()], "{runtime}: invalid teleport callback")
+    }
+    for input in ["tp @s 99 -60 0", "fixture-player"] {
+        var cmd = Writer.new()
+        cmd.string(input, 256)
+        rig.send(at, named(String("chat_command"), cmd))
+        rig.tick()
+        rig.accept_pending(at)
+        if input == "fixture-player" {
+            assert(rig.clients[at].at == (100.5, 80.0, 0.5), "{runtime}: rewritten relative command did not enter the edited world")
+            let observed = lines(mut rig)
+            assert(observed == [String("command region fixture-player"), String("teleport redirected"), String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: command, teleport and world change order: {observed}")
+        } else {
+            assert(rig.clients[at].at == (5.5, -60.0, 0.5), "{runtime}: invalid replacement ran the original command")
+            assert(lines(mut rig) == [String("command region tp @s 99 -60 0")], "{runtime}: invalid rewrite callback")
+            if let d = rig.server.driver.value {
+                assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: command preprocessing did not use and clear the client budget")
+            }
+        }
+    }
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: player callbacks did not use and clear the client budget")
+    }
+}
+
 fn exercise(dir: String, runtime: String) {
     var c = vanilla_client()
     let (started, r, boot) = start(dir, runtime)
@@ -1213,11 +1320,12 @@ fn exercise(dir: String, runtime: String) {
     death(mut rig, at, runtime)
     remote_death(mut rig, at, runtime)
     respawn_and_change_world(mut rig, at, runtime)
+    command_and_teleport(mut rig, at, runtime)
     stopped(mut rig)
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\", \"persistence\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\", \"persistence\", \"console\"", wasm), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"

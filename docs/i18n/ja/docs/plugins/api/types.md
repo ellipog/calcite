@@ -327,6 +327,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `command` | 0 | サーバーのコマンド。 |
 | `plugin` | 1 | プラグインによるプレイヤーのテレポート呼び出し。 |
 | `portal` | 2 | ポータルを通る移動。 |
+| `ender_pearl` | 3 | エンダーパールの着地。 |
+| `chorus_fruit` | 4 | コーラスフルーツを食べる。 |
 
 ### Adoption
 

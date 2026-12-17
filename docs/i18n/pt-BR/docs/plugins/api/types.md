@@ -327,6 +327,8 @@ Por que um jogador é teletransportado fora do renascimento.
 | `command` | 0 | Um comando do servidor. |
 | `plugin` | 1 | Uma chamada de teletransporte de jogador feita por um plugin. |
 | `portal` | 2 | Viagem por um portal. |
+| `ender_pearl` | 3 | A aterrissagem de uma pérola de ender. |
+| `chorus_fruit` | 4 | Comer uma fruta do coro. |
 
 ### Adoption
 
