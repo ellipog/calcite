@@ -573,3 +573,76 @@ int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const 
 | `prefix` | `str` | 最多 256 字节的标记文本；留空只移除本插件的层。 |
 
 成功时返回 0。
+
+## connection_player
+
+游戏阶段当前连接上的玩家，例如发送自定义负载的人。其句柄与连接的槽位和代数相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 当前连接。 |
+
+结果： [`handle:player`](README.md#handles). 玩家。
+
+## player_merchant
+
+玩家打开了交易界面的商人。没有打开时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家，在此区域中。 |
+
+结果： [`layout:Merchant`](types.md#merchant). 商人。
+
+## player_merchant_reset
+
+为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并显示给玩家。在调用返回时应用，前提是界面仍然打开。没有打开时返回 `not_found`，流浪商人的返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家，在此区域中。 |
+
+成功时返回 0。
+
+## player_give_experience
+
+调用成功后为本区域内仍存活的玩家增加经验值，效果与 `/xp add <玩家> <点数> points` 相同：等级、经验条和总量会更新并重新发送给客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 177 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内的玩家。 |
+| `points` | `i32` | 要增加的经验值。负数会扣除经验值，最低到 0。 |
+
+成功时返回 0。

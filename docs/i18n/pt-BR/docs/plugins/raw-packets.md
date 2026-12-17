@@ -188,8 +188,11 @@ No login, um payload que o plugin envia sai como uma consulta de login. A respos
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra um canal, no carregamento. Um nome sem namespace recebe `minecraft:`. Registrar o mesmo canal de novo com os mesmos estados não faz nada. | `bad_argument` para um nome que não é um ID com namespace, nenhum estado, ou um estado que não seja login, configuração ou jogo. `conflict` para o canal de outro plugin, o mesmo canal com outros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` e `velocity:player_info`. `wrong_phase` depois do carregamento. |
 | `custom_payload_send(connection, channel, payload)` | Envia um payload em um dos canais do plugin. Em uma chamada net, ele sai quando a chamada retorna. | `bad_argument` acima de 1 MiB. `not_found` para um canal que nenhum plugin registrou. `denied` para o canal de outro plugin. Em uma chamada net, `wrong_phase` para um canal que não está aberto no estado da conexão, e `stale_handle` para outra conexão. |
+| `connection_player(connection)` | Retorna o jogador da conexão atual durante o jogo, como quem enviou um payload. | `wrong_phase` fora do jogo. `stale_handle` para outra conexão. |
 
 Em uma região ou na instância global, sucesso significa que o payload entrou na fila. A rede o envia depois da chamada, ou o descarta se a conexão não existir mais, se o estado dela não for um em que o canal está aberto ou se, no jogo, o cliente não tiver anunciado o canal. Essas chamadas precisam do handle ativo da conexão, que `player_connection` fornece para um jogador online. O handle da conexão atual falha ali com `stale_handle`.
+
+Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um payload, o handler obtém quem o enviou com `connection_player` e manda uma mensagem para a região desse jogador com `message_send` (veja [Tarefas e mensagens](tasks-and-messages.md)). A mensagem só sai se a chamada tiver sucesso, e a região a recebe na próxima barreira. O NBT e o canal de uma struct `@message` servem como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
 ## Tarefas de configuração {#configuration-tasks}
 
