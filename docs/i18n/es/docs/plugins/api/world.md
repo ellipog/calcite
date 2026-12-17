@@ -166,3 +166,44 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 | `world` | [`handle:world`](README.md#handles) | Identificador devuelto por `world_create`. |
 
 Resultado: [`enum:WorldOpenState`](types.md#worldopenstate). Resultado en la última barrera de tick.
+
+## terrain_top_y
+
+Lee una columna de un mapa de alturas de un chunk completo de un mundo publicado, incluso fuera de la región de la llamada. Devuelve `pending` si el chunk no está completo. No carga terreno ni acepta mapas de alturas de generación.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo de destino. |
+| `x` | `i32` | X del bloque, dentro de los límites del mundo. |
+| `z` | `i32` | Z del bloque, dentro de los límites del mundo. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | El mapa de alturas actual. |
+
+Resultado: `i32`. La Y por encima del bloque válido más alto.
+
+## terrain_request
+
+Encola un ticket temporal de carga para un chunk de destino tras una llamada correcta. Se aplica en un tick posterior sin mover al jugador. Comprueba si está listo con `terrain_top_y` o `terrain_block_get`. Devuelve `budget_exceeded` si ya hay 16 tickets pendientes o activos en el servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo de destino. |
+| `x` | `i32` | X del bloque, dentro de los límites del mundo. |
+| `z` | `i32` | Z del bloque, dentro de los límites del mundo. |
+
+Devuelve 0 si la operación se completa correctamente.

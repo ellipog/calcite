@@ -49,6 +49,8 @@ Both calls need the `dynamic_worlds` feature and capability. An untrusted plugin
 
 `storage_claim(target, format)` registers a named storage offer at load time with a nonzero format version. `anvil` and `memory` are reserved. Negotiated provider selection is still disabled; a claim does not open a store.
 
+`terrain_block_get` and `terrain_top_y` can inspect a destination outside the calling region. They return `pending` until the destination chunk is full and never load it. With `world_write`, `terrain_request` can queue a short-lived loading ticket without moving a player. Poll on a later tick rather than waiting in a callback.
+
 ## Blocks
 
 Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBlock` does. The usual value is `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Writes need `world_write`.

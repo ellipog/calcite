@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 172
+pub const FN_COUNT: u32 = 175
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 53
 /// How many providers the ABI defines.
@@ -1411,6 +1411,12 @@ pub const FN_STORAGE_CLAIM: u32 = 169
 pub const FN_WORLD_OPEN_STATE: u32 = 170
 /// The `permission_register_namespace` function's ID.
 pub const FN_PERMISSION_REGISTER_NAMESPACE: u32 = 171
+/// The `terrain_block_get` function's ID.
+pub const FN_TERRAIN_BLOCK_GET: u32 = 172
+/// The `terrain_top_y` function's ID.
+pub const FN_TERRAIN_TOP_Y: u32 = 173
+/// The `terrain_request` function's ID.
+pub const FN_TERRAIN_REQUEST: u32 = 174
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -4318,6 +4324,9 @@ pub fn fn_info(id: u32) -> FnInfo? {
         169 => some(FnInfo { id: 169, name: "storage_claim", group: "provider", scopes: 2, load_only: true, feature: 2, capability: 11, since_minor: 0, protocol: false, arity: 4, wire: "u64 cptr len u32 out_u64" }),
         170 => some(FnInfo { id: 170, name: "world_open_state", group: "world", scopes: 2, load_only: false, feature: 2, capability: 11, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 out_u32" }),
         171 => some(FnInfo { id: 171, name: "permission_register_namespace", group: "permission", scopes: 2, load_only: true, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 3, wire: "u64 cptr len u32" }),
+        172 => some(FnInfo { id: 172, name: "terrain_block_get", group: "block", scopes: 3, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 4, wire: "u64 u64 cptr len out_u32" }),
+        173 => some(FnInfo { id: 173, name: "terrain_top_y", group: "world", scopes: 3, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 5, wire: "u64 u64 i32 i32 u32 out_i32" }),
+        174 => some(FnInfo { id: 174, name: "terrain_request", group: "world", scopes: 3, load_only: false, feature: 0, capability: 2, since_minor: 0, protocol: false, arity: 3, wire: "u64 u64 i32 i32" }),
         _ => none,
     }
 }
@@ -4497,6 +4506,9 @@ pub fn fn_by_name(name: String) -> u32? {
         "storage_claim" => some(169),
         "world_open_state" => some(170),
         "permission_register_namespace" => some(171),
+        "terrain_block_get" => some(172),
+        "terrain_top_y" => some(173),
+        "terrain_request" => some(174),
         _ => none,
     }
 }
@@ -6102,6 +6114,28 @@ pub interface HostV1 {
     fn permission_register_namespace(mut self, ctx: CtxToken, prefix: String, granted_to: u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Reads one block in a published world's full chunk, including outside the calling region.
+    /// Returns pending if the chunk is not full. Never loads terrain. X and Z must be within world
+    /// bounds; Y must be within build height.
+    fn terrain_block_get(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Reads one live heightmap column in a published world's full chunk, including outside the
+    /// calling region. Returns pending if the chunk is not full. Never loads terrain. Worldgen
+    /// heightmaps are not accepted.
+    fn terrain_top_y(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32, heightmap: u32, out: mut i32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Queues a temporary loading ticket for one destination chunk after a successful call. Applies
+    /// on a later tick; no player moves. Success does not mean the chunk is ready. Poll
+    /// terrain_top_y or terrain_block_get. At most 16 tickets may be pending or active across the
+    /// server; returns budget_exceeded when full.
+    fn terrain_request(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -6348,6 +6382,9 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         169 => call_storage_claim(mut host, mut mem, ctx, args),
         170 => call_world_open_state(mut host, mut mem, ctx, args),
         171 => call_permission_register_namespace(mut host, mem, ctx, args),
+        172 => call_terrain_block_get(mut host, mut mem, ctx, args),
+        173 => call_terrain_top_y(mut host, mut mem, ctx, args),
+        174 => call_terrain_request(mut host, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -8659,4 +8696,63 @@ fn call_permission_register_namespace(host: mut dyn HostV1, mem: dyn Memory, ctx
     }
     let granted_to = u32.wrap(args[2])
     return host.permission_register_namespace(ctx, prefix, granted_to)
+}
+
+fn call_terrain_block_get(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let world = AbiHandle { raw: args[0] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(BLOCK_POS_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let pos_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let pos = BlockPos.decode(pos_bytes) else return STATUS_BAD_LAYOUT
+    if not mem.fits(args[3], 4) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: u32 = 0
+    let status = host.terrain_block_get(ctx, world, pos, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[3], le_u32(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
+}
+
+fn call_terrain_top_y(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let world = AbiHandle { raw: args[0] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    let x = i32.wrap(args[1])
+    let z = i32.wrap(args[2])
+    if not valid_heightmap(args[3]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    let heightmap = u32.wrap(args[3])
+    if not mem.fits(args[4], 4) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: i32 = 0
+    let status = host.terrain_top_y(ctx, world, x, z, heightmap, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[4], le_i32(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
+}
+
+fn call_terrain_request(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) -> i32 {
+    let world = AbiHandle { raw: args[0] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    let x = i32.wrap(args[1])
+    let z = i32.wrap(args[2])
+    return host.terrain_request(ctx, world, x, z)
 }

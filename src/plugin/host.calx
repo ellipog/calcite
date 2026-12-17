@@ -413,6 +413,14 @@ pub struct BlockWrite {
     pub loot: (String, i64)? = none
 }
 
+pub const MAX_TERRAIN_REQUESTS: usize = 16
+
+pub struct TerrainRequest {
+    pub world: u64
+    pub cx: i32
+    pub cz: i32
+}
+
 /// The levels of the server's worlds, by world index, which a region call reads where they are
 /// while it runs on the tick thread, as a `mob_ai` call reads its own (CAL-2200). Nothing changes
 /// them until the call returns: the blocks it sets wait until then.
@@ -683,6 +691,7 @@ pub struct Effects {
     /// The blocks the call set, its services' after its own as each returned, in call order
     /// (CAL-2200).
     pub blocks: List<BlockWrite> = List<BlockWrite>()
+    pub terrain_requests: List<TerrainRequest> = []
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -1046,6 +1055,8 @@ pub struct Bindings {
     /// callbacks' read them, while the server that bound them is in the middle of the tick on its
     /// own thread (CAL-2200).
     pub levels: dyn LentWorlds? = none
+    pub terrain_requests_open: bool = false
+    pub terrain_held: Shared<List<TerrainRequest>>? = none
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
@@ -2602,6 +2613,15 @@ fn world_slot(worlds: List<(u64, String)>, world: AbiHandle) -> usize? {
     return some(d)
 }
 
+fn terrain_destination(b: Bindings, world: AbiHandle, x: i32, z: i32) -> (dyn LentWorlds, usize) ! i32 {
+    if b.subject != none or b.mob != none { fail STATUS_WRONG_PHASE }
+    if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 { fail STATUS_BAD_ARGUMENT }
+    let levels = b.levels else fail STATUS_UNSUPPORTED
+    let worlds = b.worlds.copy() else fail STATUS_WRONG_PHASE
+    let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
+    return (levels.copy(), dim)
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
@@ -3696,6 +3716,71 @@ impl HostV1 for CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return status
+    }
+
+    fn terrain_block_get(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut u32) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let frame = b else return STATUS_UNSUPPORTED
+        let (levels, dim) = match terrain_destination(frame, world, pos.x, pos.z) {
+            ok(value) => value,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        if pos.y < low or pos.y >= high { return STATUS_BAD_ARGUMENT }
+        if not levels.full(dim, pos.x >> 4, pos.z >> 4) { return STATUS_PENDING }
+        let state = levels.state(dim, pos.x, pos.y, pos.z) else return STATUS_PENDING
+        out = state
+        return STATUS_OK
+    }
+
+    fn terrain_top_y(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32, heightmap: u32, out: mut i32) -> i32 {
+        if heightmap == HEIGHTMAP_WORLD_SURFACE_WG or heightmap == HEIGHTMAP_OCEAN_FLOOR_WG { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let frame = b else return STATUS_UNSUPPORTED
+        let (levels, dim) = match terrain_destination(frame, world, x, z) {
+            ok(value) => value,
+            err(status) => return status,
+        }
+        if not levels.full(dim, x >> 4, z >> 4) { return STATUS_PENDING }
+        let top = levels.top(dim, i32.wrap(heightmap), x, z) else return STATUS_PENDING
+        out = top
+        return STATUS_OK
+    }
+
+    fn terrain_request(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        let status = match s.value.bindings {
+            some(b) => {
+                if b.serving or not b.terrain_requests_open { STATUS_WRONG_PHASE }
+                else {
+                    match terrain_destination(b, world, x, z) {
+                        ok(_) => STATUS_OK,
+                        err(err_status) => err_status,
+                    }
+                }
+            },
+            none => STATUS_UNSUPPORTED,
+        }
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        let held = s.value.bindings!.terrain_held.copy()
+        let request = TerrainRequest { world: world.raw, cx: x >> 4, cz: z >> 4 }
+        var e = s.value.changes()
+        if e.value.terrain_requests.contains(request) { return leave(s, e, STATUS_OK) }
+        if let active = held {
+            if active.value.contains(request) { return leave(s, e, STATUS_OK) }
+        }
+        let active = if let list = held { list.value.len() } else { 0usize }
+        if active + e.value.terrain_requests.len() >= MAX_TERRAIN_REQUESTS { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.terrain_requests.push(request)
+        return leave(s, e, STATUS_OK)
     }
 
     // Only a `mob_ai` `act` sets a velocity, its own mob's (CAL-1568).

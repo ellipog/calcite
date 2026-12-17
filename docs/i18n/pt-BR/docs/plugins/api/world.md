@@ -166,3 +166,44 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 | `world` | [`handle:world`](README.md#handles) | Identificador retornado por `world_create`. |
 
 Resultado: [`enum:WorldOpenState`](types.md#worldopenstate). Resultado na última barreira de tick.
+
+## terrain_top_y
+
+Lê uma coluna do mapa de altura de um chunk completo de um mundo publicado, inclusive fora da região da chamada. Retorna `pending` se o chunk não estiver completo. Não carrega terreno nem aceita mapas de altura de geração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | region, global | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo de destino. |
+| `x` | `i32` | X do bloco, dentro dos limites do mundo. |
+| `z` | `i32` | Z do bloco, dentro dos limites do mundo. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | O mapa de altura atual. |
+
+Resultado: `i32`. O Y acima do bloco mais alto que atende ao critério.
+
+## terrain_request
+
+Enfileira um ticket temporário de carregamento para um chunk de destino após uma chamada bem-sucedida. É aplicado em um tick posterior sem mover o jogador. Consulte `terrain_top_y` ou `terrain_block_get` para saber se o chunk está pronto. Retorna `budget_exceeded` se já houver 16 tickets pendentes ou ativos no servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | region, global | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo de destino. |
+| `x` | `i32` | X do bloco, dentro dos limites do mundo. |
+| `z` | `i32` | Z do bloco, dentro dos limites do mundo. |
+
+Retorna 0 se a operação for bem-sucedida.

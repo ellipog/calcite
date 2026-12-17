@@ -230,3 +230,22 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 | `seed` | `i64` | The seed, or zero to use the normal random source. |
 
 Returns 0 on success.
+
+## terrain_block_get
+
+Reads one block in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. X and Z must be within world bounds; Y must be within build height.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | region, global | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block position. |
+
+Result: `u32`. The runtime block-state ID.

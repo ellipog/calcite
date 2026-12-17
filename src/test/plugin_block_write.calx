@@ -40,7 +40,7 @@ const ID: str = "builder"
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\""
 
 const BUILDER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, HEIGHTMAP_WORLD_SURFACE, Player, RegionCtx, World}
+import calcite.{AbiError, BlockBox, BlockPos, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, Player, RegionCtx, World}
 import calcite.attrs.{command, on, plugin, task}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
@@ -52,6 +52,7 @@ pub struct Builder {
     look: Look
     put_look: PutLook
     top: Top
+    terrain: Terrain
     scan: Scan
     tiles: Tiles
     bad_box: BadBox
@@ -143,6 +144,43 @@ fn top_at(ctx: RegionCtx, x: i32, z: i32) -> String ! AbiError {
 @command("btop")
 pub fn top(ctx: RegionCtx, x: i32, z: i32) -> Text {
     return Text.plain(match top_at(ctx, x, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn remote(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let world = if mode == 4 { try ctx.world_by_name(String("minecraft:the_nether")) } else { try overworld(ctx) }
+    let pos = BlockPos { x: x, y: y, z: z }
+    if mode == 1 {
+        try ctx.terrain_request(world, x, z)
+        let status = match ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE) { ok(_) => 0, err(e) => e.code }
+        return "queued {status}."
+    }
+    if mode == 2 {
+        let height = try ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE_WG)
+        return "unexpected {height}."
+    }
+    if mode == 3 {
+        for dz in 0..4 {
+            for dx in 0..4 {
+                try ctx.terrain_request(world, x + 16 * dx, z + 16 * dz)
+            }
+        }
+        try ctx.terrain_request(world, x, z)
+        let refusal = match ctx.terrain_request(world, x + 64, z) { ok => 0, err(e) => e.code }
+        return "budget {refusal}."
+    }
+    if mode == 4 {
+        let block = match ctx.block_get(world, pos) { ok(_) => 0, err(e) => e.code }
+        let height = match ctx.world_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE) { ok(_) => 0, err(e) => e.code }
+        return "local {block} {height}."
+    }
+    let block = try ctx.terrain_block_get(world, pos)
+    let height = try ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE)
+    return "remote {block} {height}."
+}
+
+@command("bterrain")
+pub fn terrain(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match remote(ctx, mode, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
 }
 
 fn scan_at(ctx: RegionCtx, box: BlockBox, state: i32) -> String ! AbiError {
@@ -543,9 +581,10 @@ fn wasmtime() -> bool {
 }
 
 // A server on a new flat world in `dir` with the builder loaded, on Wasmtime where `wasm`.
-fn started(v: Vanilla, dir: String, wasm: bool) -> Rig {
+fn builder_host(dir: String, wasm: bool, replays: bool = false) -> PluginHost {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)], fault_limit: 5 }
     settings.budgets.tick_ms = 5000
+    settings.replays = replays
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
     }
@@ -553,6 +592,11 @@ fn started(v: Vanilla, dir: String, wasm: bool) -> Rig {
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
+    return host
+}
+
+fn started(v: Vanilla, dir: String, wasm: bool) -> Rig {
+    let host = builder_host(dir.copy(), wasm)
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
     server.install_plugins(host)
@@ -758,6 +802,12 @@ fn exercise(dir: String, runtime: String) {
     _ = expect(mut rig, steve, "btop 14 14", "top -60.")
     _ = expect(mut rig, steve, "bget 14 -61 14", "is {s.grass}.")
     _ = expect(mut rig, steve, "bscan 0 -61 0 15 -61 15 {s.grass}", "count 256 of 256.")
+    _ = expect(mut rig, steve, "bterrain 0 14 -61 14", "remote {s.grass} -60.")
+    _ = expect(mut rig, steve, "bterrain 0 30000000 -61 14", "status -1.")
+    _ = expect(mut rig, steve, "bterrain 0 14 400 14", "status -1.")
+    _ = expect(mut rig, steve, "bterrain 2 14 -61 14", "status -1.")
+    _ = expect(mut rig, steve, "bterrain 4 14 64 14", "local -11 -11.")
+    _ = expect(mut rig, steve, "bterrain 1 30000000 -61 14", "status -1.")
 
     // Refusals, which set nothing. The server is one region, so a far block is in it but not
     // loaded, while another world is outside it.
@@ -887,6 +937,8 @@ fn exercise(dir: String, runtime: String) {
     check(suggested == s.stone, "the suggestion's block: {suggested}, stone {s.stone}")
 
     loot_and_heal(mut rig, steve, runtime)
+    _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
+    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
 
     // Last, as a WebAssembly plugin can't run again after a fault until it's reloaded: three
     // tasks in one step, of which only the first, which succeeds, sets its block.
@@ -909,10 +961,31 @@ fn exercise(dir: String, runtime: String) {
 fn recorded(dir: String) {
     let threads = case_workers()
     set_workers(threads)
-    var rig = recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), join(dir.copy(), "world-{threads}"))
+    let wasm = variable("CALCITE_WRITE_RUNTIME") == some(String("wasm"))
+    let world = join(dir.copy(), "world-{threads}")
+    var rig = if wasm {
+        let net = Net.new()!
+        var server = open_server_on(load_vanilla_data(), Link.record(net), world, true)
+        server.install_plugins(builder_host(dir.copy(), true))
+        let port = server.listen("127.0.0.1", 0)!
+        Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    } else {
+        recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), world)
+    }
+    check((rig.server.driver.value!.host.plugins[0].runtime == "wasm") == wasm, String("unexpected terrain fixture runtime"))
     rig.server.reseed_levels(0, 1685)
     let steve = prepared(mut rig)
     let s = states(mut rig)
+    let teleport = rig.clients[steve].teleport
+    _ = expect(mut rig, steve, "bterrain 0 4096 -61 0", "status -18.")
+    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "queued -18.")
+    var ready = false
+    for _ in 0..3 {
+        let reply = said(mut rig, steve, "bterrain 0 4096 -61 0")
+        if reply.contains("remote {s.grass} -60.") { ready = true; break }
+        check(reply.contains("status -18."), "unexpected terrain result: {reply}")
+    }
+    check(ready and rig.clients[steve].teleport == teleport, String("destination did not load without teleporting"))
     rig.console(String("setblock 2 -60 6 minecraft:redstone_lamp"))
     rig.console(String("setblock 2 -60 22 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"))
     for line in ["bput 3 -60 6 {s.power} 3", "bput 2 -55 26 {s.sand} 3", "bput 8 -55 26 {s.sand} 515", "btiles 14 -60 6 {s.stone} {s.dirt} {s.planks} {s.stone}", "bput 2 -60 22 0 3", "bputget 14 -60 2 {s.stone}"] {
@@ -930,7 +1003,8 @@ fn replayed(dir: String, made: usize) {
     let threads = case_workers()
     set_workers(threads)
     var replay = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "writes-{made}.log"))!)!, join(dir.copy(), "replay-{made}-{threads}"), true, false)
-    replay.install_plugins(plugin_host(dir.copy(), [String(ID)], 5, true))
+    let wasm = variable("CALCITE_WRITE_RUNTIME") == some(String("wasm"))
+    replay.install_plugins(if wasm { builder_host(dir.copy(), true, true) } else { plugin_host(dir.copy(), [String(ID)], 5, true) })
     replay.reseed_levels(0, 1685)
     let report = replay.replay_all()
     check(report.same(), "the builder's writes recorded with {made} workers, replayed with {threads}: {report.to_string()}")
@@ -987,6 +1061,12 @@ pub fn main() {
                 }
             }
             println("native: the builder's writes, recorded with 1 and with 4 workers, replayed the same with each")
+        } else {
+            for key in ["CALCITE_WRITE_RECORD", "CALCITE_WRITE_REPLAY_1"] {
+                let playback = Command.new(current_exe()).arg("plugin_block_write").env(key, dir.copy()).env("CALCITE_WRITE_RUNTIME", "wasm").output()!
+                check(playback.status.success(), "wasm terrain replay: {playback.text()}{playback.error_text()}")
+            }
+            println("wasm: destination terrain readiness replayed")
         }
         remove_dir_all(dir)!
     }

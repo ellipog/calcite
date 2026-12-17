@@ -49,6 +49,8 @@ Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador
 
 `storage_claim(target, format)` registra, no carregamento, uma oferta de armazenamento com nome e versão de formato diferente de zero. `anvil` e `memory` são nomes reservados. A seleção negociada de provedores continua desativada; registrar uma oferta não abre o armazenamento.
 
+`terrain_block_get` e `terrain_top_y` consultam destinos fora da região da chamada. Retornam `pending` até o chunk ficar completo, sem carregá-lo. Com `world_write`, `terrain_request` enfileira um ticket temporário sem mover o jogador. Consulte novamente em um tick posterior.
+
 ## Blocos {#blocks}
 
 As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como o `setBlock` do vanilla. O valor usual é `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. As escritas exigem `world_write`.

@@ -230,3 +230,22 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 | `seed` | `i64` | シード。0 の場合は通常の乱数源を使います。 |
 
 成功時は 0 を返します。
+
+## terrain_block_get
+
+公開済みのワールドで、完全に読み込まれたチャンクのブロックを1つ読み取ります。呼び出し元リージョン外も対象です。未準備なら `pending` を返し、地形は読み込みません。X と Z はワールドの範囲内、Y は建築可能な高さの範囲内でなければなりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 移動先のワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロックの座標。 |
+
+結果: `u32`. ブロック状態のランタイム ID。

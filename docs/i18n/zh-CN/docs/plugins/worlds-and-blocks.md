@@ -49,6 +49,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
 
+`terrain_block_get` 和 `terrain_top_y` 可查询调用区域以外的目标。区块尚不完整时返回 `pending`，且不会加载区块。具有 `world_write` 时，`terrain_request` 可在不移动玩家的情况下排入临时加载票据。请在之后的刻重新查询。
+
 ## 方块 {#blocks}
 
 写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。

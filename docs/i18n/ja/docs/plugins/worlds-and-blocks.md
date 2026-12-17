@@ -49,6 +49,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
+`terrain_block_get` と `terrain_top_y` は呼び出し元リージョンの外にある移動先も調べられます。チャンクが完全に読み込まれるまでは `pending` を返し、読み込みは行いません。`world_write` があれば、`terrain_request` でプレイヤーを移動せずに一時チケットを予約できます。後続のティックで再確認してください。
+
 ## ブロック {#blocks}
 
 書き込みは、バニラの `setBlock` と同じく [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) フラグを受け取ります。通常の値は `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS` です。書き込みには `world_write` が必要です。
