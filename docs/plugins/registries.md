@@ -176,6 +176,8 @@ A vanilla client predicts some of what a block does: its collision and outline s
 
 Block tags and statistics a vanilla client is sent leave custom blocks out. A connection with its own remap of blocks, and every connection while a plugin remaps blocks for the server, is sent the remapped IDs instead. A world saves custom blocks by ID, and a server without the plugin reads them as air.
 
+Set `display` on a block or entity definition to an item model ID such as `lamps:lamp`. With `@block` use `display: "lamps:lamp"`; with `@entity` use a `display` field and a `template`. Include `assets/lamps/items/lamp.json` in that plugin's resource pack. Only vanilla viewers that successfully load the served pack see the extra item display, centered on the block or following the entity. The template still determines collision and hitboxes. The display is not saved and cannot be interacted with.
+
 ### Items on vanilla clients
 
 An item's `base` is a vanilla item other than air, and every client is sent a stack of the item as a stack of its base: the item's own components over the base's, with `custom_data` holding `"calcite:item"` set to the item's ID. So the stack has the item's name, stack size and other components, and looks like its base. An item with no `item_name` of its own is named by its translation key, `item.<namespace>.<path>`, which a resource pack can give, and otherwise by its path in title case: `lamps:lamp` is `Lamp`. Recipes, the recipe book and components that list items, such as `repairable`, give the base where they would give the item. Item tags leave the item out, and its statistics aren't sent.

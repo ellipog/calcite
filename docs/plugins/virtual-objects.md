@@ -27,7 +27,7 @@ One invocation (a handler, task or command) may make at most 16384 changes to it
 
 Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
 
-Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
+Opens chest menus (`minecraft:generic_9x1` through `minecraft:generic_9x6`), `minecraft:anvil`, and `minecraft:hopper`. Use the returned handle to fill slots during the opening callback. `inventory_click` provides a read-only snapshot. Clicks never move menu or player items; closing restores the cursor.
 
 A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.
 
@@ -64,6 +64,12 @@ Text fields take strings or text components. Updates can omit unchanged fields b
 - `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0–6, 0–4 and 0–7 respectively.
 - `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0–15), and up to 64 distinct score holder names in `members` (40 bytes each). `mode: list` and `mode: below_name` take `title` and a `scores` compound of up to 64 score holder names (up to 40 bytes each) mapped to NBT ints. The highest handle wins independently per display slot. Removing it restores the next overlay or the current world objective.
 - `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
+
+`mode: sidebar` also accepts up to 15 `entries` instead of `lines`. Each compound has a text `label`, an NBT int `score` (negative values allowed), and an optional `number_format`: `{mode:"blank"}` hides the number, `{mode:"styled",style:{bold:1b}}` styles it, and `{mode:"fixed",text:"Points"}` replaces it with text. Without a format the number is shown as a plain integer. An update that sets `entries` replaces `lines`, and vice versa.
+
+`mode: team` also accepts `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), and the NBT byte booleans `friendly_fire` and `see_friendly_invisibles` (`0b` or `1b`). The defaults are `always`, `always`, and `0b` for both flags. These settings are sent to the viewer only and do not change server-side collisions or combat.
+
+`mode: hidden_players` takes `players`, a list of up to 64 distinct player UUID strings. Each UUID stays unlisted for this viewer while any shown object hides it, including when that player rejoins. Hiding a tab entry does not remove the profile or affect the entity or its skin. Hiding or destroying the last such object, or reloading its plugin, restores the entry. A hot restart keeps the hides of loaded plugins and restores entries hidden only by plugins that did not load.
 
 ## Fake blocks
 

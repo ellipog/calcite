@@ -51,7 +51,7 @@ module rig.lockstep
 // with the same network IDs on the same ticks.
 //
 // --combat runs three sessions with combat providers loaded instead, each in a new world on
-// `--workers` (CAL-2186), beside a mob AI wrap that hurts its own mob in about one `act` in 512,
+// `--workers` (CAL-2186), beside a mob AI wrap that hurts its own mob in about one `act` in 32,
 // so there are hits whatever the bots meet: a `*` wrap handing each op on with
 // `provider_call_next`, one handing it to vanilla with `provider_call_vanilla`, and a wrap and a
 // replacement on a few types, which leave the rest on worker threads. The replacement scales
@@ -167,7 +167,13 @@ fn load(ctx: u64) -> i32 {
     var held = 0u64
     let status = abi.provider_claim(ctx, PROVIDER_SPAWNING, String("minecraft:monster"), PROVIDER_MODE_WRAP, 0, mut held)
     if status != STATUS_OK { return status }
-    return abi.provider_claim(ctx, PROVIDER_SPAWNING, String("minecraft:phantom"), PROVIDER_MODE_WRAP, 0, mut held)
+    let caps = abi.provider_claim_ops(ctx, held, 17)
+    if caps != STATUS_OK { return caps }
+    for name in ["minecraft:phantom", "minecraft:spawner", "minecraft:trial_spawner"] {
+        let claim = abi.provider_claim(ctx, PROVIDER_SPAWNING, String(name), PROVIDER_MODE_WRAP, 0, mut held)
+        if claim != STATUS_OK { return claim }
+    }
+    return STATUS_OK
 }
 
 @export_c("calcite_v1_on_call")
@@ -204,6 +210,7 @@ const CTYPES_ID: str = "lockstep_ctypes"
 const COMBAT_IDS: [str; 5] = [HURTER_ID, CNEXT_ID, CVANILLA_ID, COUTER_ID, CTYPES_ID]
 const HURT: str = " hurt its mob: "
 const HIT: str = " handed a hit on: "
+const ATTACK_STRENGTH: str = " handed attack strength on: "
 
 const PHYSICS_ID: str = "lockstep_physics"
 const MOVED: str = "lockstep_physics changed a mob's travel"
@@ -290,7 +297,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 "#
 
 // The combat check's plugins. `lockstep_hurter` wraps the mob AI of the types LAYERS wraps, hands
-// each call on, and in about one `act` in 512, by a draw from the call's own random stream, has
+// each call on, and in about one `act` in 32, by a draw from the call's own random stream, has
 // its mob take 1 generic damage, unless that would leave it at 1 health or less, and logs whether
 // the damage was done. `lockstep_cnext` wraps every type's combat at priority 0 and hands each op
 // on; `lockstep_cvanilla` wraps it at -5 and hands each op to vanilla. `lockstep_couter` wraps a few
@@ -303,7 +310,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 // vanilla's, so the host disables none.
 const COMBAT_LAYERS: str = #"
 import calcite.abi
-import calcite.{BlockBox, BlockPos, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, REGISTRY_DAMAGE_TYPE, STATUS_OK}
+import calcite.{BlockBox, BlockPos, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, REGISTRY_DAMAGE_TYPE, STATUS_OK}
 import std.bytes.{f32_le, put_f32_le, u32_le}
 
 fn own_id(ctx: u64) -> String {
@@ -354,7 +361,7 @@ fn hurt(ctx: u64, target: u64, input: List<u8>, id: String) -> i32 {
     var draw = 0u64
     if abi.random_u64(ctx, mut draw) != STATUS_OK { return -1 }
     let me = EntitySnapshot.read(input, 4)
-    if draw % 512 != 0 or me.health <= 2.0f32 { return 0 }
+    if draw % 32 != 0 or me.health <= 2.0f32 { return 0 }
     var generic = 0u64
     if abi.id_resolve(ctx, REGISTRY_DAMAGE_TYPE, String("minecraft:generic"), mut generic) != STATUS_OK { return -1 }
     let status = abi.entity_damage(ctx, me.entity, 1.0f32, generic, 0)
@@ -392,6 +399,9 @@ fn hit(ctx: u64, target: u64, input: List<u8>, id: String) -> i32 {
         put_f32_le(mut out, left)
     }
     if abi.invocation_output(ctx, out) != STATUS_OK { return -1 }
+    if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH {
+        return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed attack strength on: {status}")
+    }
     return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed a hit on: {op} {status} {read}")
 }
 
@@ -399,8 +409,12 @@ fn hit(ctx: u64, target: u64, input: List<u8>, id: String) -> i32 {
 fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     if kind != CALL_KIND_PROVIDER { return -1 }
     var input = List<u8>()
-    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -1 }
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 { return -1 }
     let id = own_id(ctx)
+    if id != "lockstep_hurter" and u32_le(input, 0) == PROVIDER_COMBAT_OP_ATTACK_STRENGTH {
+        return hit(ctx, target, input, id)
+    }
+    if input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -1 }
     if id == "lockstep_hurter" { return hurt(ctx, target, input, id) }
     return hit(ctx, target, input, id)
 }
@@ -461,7 +475,7 @@ const HEARD: str = "[lockstep_hooks] head "
 const HOOKS: str = #"
 import calcite.abi
 
-// Play's clientbound packets in protocol 778.
+// Play's clientbound packets in protocol 779.
 const ROTATE_HEAD: u32 = 86
 const MOVE_ENTITY_POS_ROT: u32 = 56
 const LEVEL_CHUNK: u32 = 47
@@ -843,7 +857,7 @@ fn free_port() -> i64 {
 /// Writes the server's settings in the world folder, for a session whose players see `view`
 /// chunks, the server on `port`, building and trusting the source of the plugins `loaded` says
 /// where there are any.
-fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, trades: bool) {
+fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, flat_world: bool) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
@@ -852,7 +866,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, 
     // it had floated longer than it would fall, and which bot, if any, crossed that changed with
     // the server's timing from build to build (CAL-1958). The rig's `checks` sessions check the
     // kick itself against vanilla.
-    let flat = if trades { "level-type=minecraft\\:flat\ngenerate-structures=false\n" } else { "" }
+    let flat = if flat_world { "level-type=minecraft\\:flat\ngenerate-structures=false\n" } else { "" }
     put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n{flat}")
     // Five faults in the session disable the terrain provider however slowly the bots get out to
     // them. The mob AI and combat layers keep the host's own fault limit. The mob AI and
@@ -863,7 +877,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, 
         if l.terrain {
             plugin.push_str("plugin-fault-limit=5\nplugin-fault-window-seconds=3600\n")
         }
-        if l.hooks or l.block_rules or l.ids.any(|id| id == NEXT_ID or id == VANILLA_ID or id == OUTER_ID) {
+        if l.hooks or l.block_rules or l.ids.any(|id| id == NEXT_ID or id == VANILLA_ID or id == OUTER_ID or id == HURTER_ID or id == SPAWNING_IDS[0]) {
             plugin.push_str("plugin-tick-budget-ms=1000\n")
         }
     }
@@ -943,7 +957,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -961,11 +975,14 @@ fn keep(lines: mut List<String>, line: own String) {
     for id in COMBAT_IDS {
         marks.push(said(String(id)))
     }
+    for id in [CNEXT_ID, CVANILLA_ID] {
+        marks.push("{id}{ATTACK_STRENGTH}")
+    }
     marks.push(String(RANDOM_TICKED))
     marks.push(String(POWER_MARK))
     if line.contains(SPAWNING_MARK) {
         for id in SPAWNING_IDS {
-            for op in 0..2 { marks.push("{id}{SPAWNING_MARK}{op}") }
+            for op in 0..5 { marks.push("{id}{SPAWNING_MARK}{op}") }
         }
     }
     marks.push(String(MOVED))
@@ -1054,7 +1071,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
         die("lockstep: the server didn't say it was ready:\n{last(lines, 20)}")
     }
     if args.spawning {
-        if let err(e) = p.write_text("gamerule advance_time false\ntime set 18000\n") {
+        if let err(e) = p.write_text("tick rate 10\ngamerule random_tick_speed 0\ngamerule advance_time false\ntime set 18000\n") {
             p.kill()
             die("lockstep: setting up spawning: {e}")
         }
@@ -1070,6 +1087,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
     var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed=4", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
+    if args.combat { flock = flock.arg("--melee") }
     if ci_role {
         flock = flock.env(String("CALCITE_CI_ROLE"), String("swarm"))
     }
@@ -1086,11 +1104,25 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var spawning_ready = false
     var mob_ready = false
     var trade_setup = false
+    var combat_setup = false
     loop {
         if let _ = b.try_wait() {
             break
         }
         if let line = p.read_line(100) {
+            if args.combat and not combat_setup and line.contains("bot0[/") and line.contains(JOINED) {
+                let setup = #"
+forceload add -16 -16 15 15
+gamemode creative bot0
+tp bot0 4.5 -60 4.5
+summon minecraft:pig 5.5 -60 4.5 {NoAI:1b,PersistenceRequired:1b,Tags:["melee_fixture"]}
+attribute @e[tag=melee_fixture,limit=1] minecraft:knockback_resistance base set 1
+summon minecraft:pig 14.5 -60 14.5 {PersistenceRequired:1b,Tags:["hurt_fixture"]}
+attribute @e[tag=hurt_fixture,limit=1] minecraft:movement_speed base set 0
+"#
+                p.write_text("{setup}\n")!
+                combat_setup = true
+            }
             if not mob_layers.is_empty() and not mob_ready and line.contains(JOINED) and line.contains("bot0[/") {
                 if let err(e) = p.write_text("execute at bot0 run forceload add ~ ~\nexecute at bot0 run summon minecraft:pig ~ ~ ~ \{PersistenceRequired:1b,Invulnerable:1b\}\n") {
                     p.kill()
@@ -1106,8 +1138,18 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
                 wired = true
                 p.write_text("fill 6 199 8 10 199 8 minecraft:stone\nsetblock 7 200 8 minecraft:comparator[facing=east,mode=subtract]\nsetblock 9 200 8 minecraft:redstone_wire\nsetblock 10 200 8 minecraft:redstone_lamp\nsetblock 8 200 8 minecraft:lever[face=floor,facing=east,powered=false]\n")!
             }
-            if args.spawning and not spawning_ready and line.contains(JOINED) {
-                if let err(e) = p.write_text("gamerule spawn_mobs true\ngamerule spawn_monsters false\ngamerule spawn_monsters true\n") {
+            if args.spawning and not spawning_ready and line.contains("bot0[/") and line.contains(JOINED) {
+                let setup = #"
+forceload add -16 -16 15 15
+gamemode creative bot0
+tp bot0 0.5 -60 0.5
+execute at bot0 run setblock ~2 ~ ~2 minecraft:spawner{Delay:0s,SpawnData:{entity:{id:"minecraft:cow"}}}
+execute at bot0 run setblock ~2 ~ ~ minecraft:trial_spawner[trial_spawner_state=active]{registered_players:[[I;1,2,3,4]],spawn_data:{entity:{id:"minecraft:zombie"}},normal_config:{spawn_potentials:[{data:{entity:{id:"minecraft:zombie"}},weight:1}],total_mobs:2.0f,simultaneous_mobs:1.0f,ticks_between_spawn:20}}
+gamerule spawn_mobs true
+gamerule spawn_monsters false
+gamerule spawn_monsters true
+"#
+                if let err(e) = p.write_text("{setup}\n") {
                     p.kill()
                     die("lockstep: enabling spawning: {e}")
                 }
@@ -1444,7 +1486,7 @@ pub fn main() {
     if args.hooks {
         fresh(world.copy(), args)
         let loaded = Loaded { calx: find_calx(), ids: [String(HOOKS_ID)], terrain: false, hooks: true }
-        plugin_world(world.copy(), args.bots, loaded.ids, HOOKS, caps: "\"raw_packets\"", extra: "protocol = [778]\n")
+        plugin_world(world.copy(), args.bots, loaded.ids, HOOKS, caps: "\"raw_packets\"", extra: "protocol = [779]\n")
         check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
         println("same: packets a plugin rewrote and dropped replayed as recorded on {args.workers} chunk workers")
         return
@@ -1499,7 +1541,7 @@ pub fn main() {
         for id in SPAWNING_IDS { ids.push(String(id)) }
         let loaded = Loaded { calx: find_calx(), ids: ids, terrain: false }
         plugin_world(world.copy(), args.bots, loaded.ids, SPAWNING_FIXTURE)
-        check(server, swarm, world, spawning, 1, 1, VIEW, ci_role, some(loaded))
+        check(server, swarm, world, spawning, 1, 1, 5, ci_role, some(loaded))
         println("same: spawning providers recorded on one worker and replayed on one and four")
         return
     }
@@ -1584,7 +1626,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.combat or args.spawning)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
@@ -1658,7 +1700,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             if line.contains("PLUGIN DISABLED: spawning_") { die("lockstep: {line}") }
         }
         for id in SPAWNING_IDS {
-            for op in 0..2 {
+            for op in 0..5 {
                 let mark = "{id}{SPAWNING_MARK}{op}"
                 if not server_lines.any(|line| line.contains(mark)) {
                     die("lockstep: no recorded {mark}:\n{last(server_lines, 40)}")
@@ -1694,6 +1736,14 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
         if not acted {
             die("lockstep: session {session}: the mob AI layer {id} never said it handed an act on in a tick a multiple of 64, so the session may not have called it:\n{last(server_lines, 40)}")
+        }
+    }
+    for id in layers {
+        if id == CNEXT_ID or id == CVANILLA_ID {
+            let mark = "{id}{ATTACK_STRENGTH}"
+            if not server_lines.any(|line| line.contains(mark)) {
+                die("lockstep: session {session}: no recorded {mark}:\n{last(server_lines, 40)}")
+            }
         }
     }
     // The interceptions plugin heard the bots' heads turn, and kept on to the end, so the replay
