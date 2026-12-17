@@ -543,7 +543,7 @@ Lee el prefijo efectivo de la instantánea del jugador, con las capas temporales
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+| 172 | 1.0 | global, region | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -561,7 +561,7 @@ Encola una capa temporal para el complemento que llama. La capa añadida más re
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | global, region | `virtual` | `core` | independiente de la versión del protocolo |
+| 173 | 1.0 | global, region | `virtual` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);

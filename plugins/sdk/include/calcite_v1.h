@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 173u
+#define CALCITE_V1_FN_COUNT 174u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1192,6 +1192,7 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
     int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
     int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
+    int32_t (*permission_register_namespace)(void* host, uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
     int32_t (*player_prefix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_prefix_layer)(void* host, uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
 } CalciteHostV1;
@@ -1640,7 +1641,9 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
  * differently. (ID 133)
  */
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
-/* Decides a login as the claimed authentication provider. (ID 134) */
+/* Decides a login during its auth provider call. The decision applies only if the callback
+ * succeeds; returning without a decision refuses the login. (ID 134)
+ */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
 /* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer
  * than its buffer, which the host kept, so the caller reads it without running the call again.
@@ -1862,13 +1865,19 @@ CALCITE_V1_IMPORT("storage_claim") int32_t calcite_v1_storage_claim(uint64_t ctx
  * cannot be looked up by name. (ID 170)
  */
 CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+/* Sets a default for valid descendant permission nodes, including ones first used after load.
+ * Explicit nodes take precedence, then the most specific registered namespace. A permission
+ * provider's grant or denial still wins. The namespace is removed when the plugin unloads. (ID
+ * 171)
+ */
+CALCITE_V1_IMPORT("permission_register_namespace") int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
 /* Reads the effective plugin prefix from the player snapshot, with temporary layers before the
- * base prefix. Does not include any scoreboard team formatting or look at queued writes. (ID 171)
+ * base prefix. Does not include any scoreboard team formatting or look at queued writes. (ID 172)
  */
 CALCITE_V1_IMPORT("player_prefix") int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 /* Queues a temporary layer for the calling plugin. The most recently added layer is first;
  * updating a layer keeps its position. Layers precede the base prefix and are removed on
- * disconnect, plugin unload or successful plugin reload. (ID 172)
+ * disconnect, plugin unload or successful plugin reload. (ID 173)
  */
 CALCITE_V1_IMPORT("player_set_prefix_layer") int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
 
