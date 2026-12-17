@@ -79,7 +79,7 @@ Lee un registro persistente del jugador que pertenece al plugin que llama, sin n
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | global | `persistence` | `core` | independiente de la versión del protocolo |
+| 178 | 1.0 | global | `persistence` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ Escribe un registro persistente del jugador que pertenece al plugin que llama, i
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | global | `persistence` | `core` | independiente de la versión del protocolo |
+| 179 | 1.0 | global | `persistence` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);

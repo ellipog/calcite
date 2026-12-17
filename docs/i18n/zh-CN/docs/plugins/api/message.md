@@ -11,11 +11,11 @@ description: calcite_v1 消息组中的函数。
 
 ## message_send
 
-向同一插件的某个实例发送消息，在屏障处投递。
+向同一插件的某个实例发送消息，在屏障处投递。从网络调用中发送时，消息会在调用成功返回后发出，因此负载处理器可以把工作交给其玩家所在的区域。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 92 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+| 92 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);

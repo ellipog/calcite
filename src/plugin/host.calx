@@ -17,7 +17,7 @@ import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
@@ -43,7 +43,7 @@ import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSet
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
-import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, valid_console_line}
+import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, field_fits, valid_console_line}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
@@ -485,9 +485,12 @@ pub enum PlayerChange {
     Format(String, i32, String, String)
     Membership(u64, String)
     Prefix(u64, String)
+    PrefixLayer(u64, String)
     Level(u64, i32?)
     Abilities(u64, Abilities)
     Heal(u64, f32)
+    // Experience points, as `/xp add <player> <points> points` gives them.
+    Experience(u64, i32)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -498,6 +501,8 @@ pub enum PlayerChange {
     // Sent to another server's host and port, as `/transfer` sends them (D2336).
     Transfer(u64, String, i32)
     Fx(u64?, u64, Vec3, PacketFx)
+    // New offers for the villager whose trading menu the player has open.
+    MerchantReset(u64)
 }
 
 pub enum PacketFx {
@@ -776,13 +781,12 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
 // A plugin event's fields once a handler sets `name` to `value`, or leaves it out where `value` is
 // empty (CAL-2085): only a field its plugin made mutable, and to a value of the tag type it has.
 fn changed_plugin_event(call: EventCall, name: String, value: List<u8>, input: List<u8>) -> List<u8> ! i32 {
-    var mutable: bool? = none
+    var declared: EventField? = none
     for f in call.fields {
-        if f.name == name { mutable = some(f.mutable) }
+        if f.name == name { declared = some(f.copy()) }
     }
-    let settable = mutable else fail STATUS_NOT_FOUND
-    if not settable or not call.mutable { fail STATUS_DENIED }
-    // A plugin event has each of its fields, and each keeps the NBT tag the firer gave it.
+    let field = declared else fail STATUS_NOT_FOUND
+    if not field.mutable or not call.mutable { fail STATUS_DENIED }
     if value.is_empty() or value.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
     var fields = JavaHashMap<String, Tag>()
     if not input.is_empty() {
@@ -790,6 +794,7 @@ fn changed_plugin_event(call: EventCall, name: String, value: List<u8>, input: L
         fields = m
     }
     let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+    if not field_fits(field.ty, tag, opaque: true) { fail STATUS_BAD_ARGUMENT }
     if let was = fields.find(name.copy()) {
         if was.id() != tag.id() { fail STATUS_BAD_ARGUMENT }
     }
@@ -822,30 +827,6 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
     return answer
 }
 
-// Whether `tag` is what a field of type `ty` holds, as the schema maps types to NBT.
-fn field_fits(ty: String, tag: Tag) -> bool {
-    if ty.starts_with("handle:") { return tag.id() == 4 }
-    if ty.starts_with("enum:") { return tag.id() == 3 }
-    if ty.starts_with("list:") {
-        let Tag.List(items) = tag else return false
-        let element = ty["list:".len()..].copy()
-        return items.all(|item| field_fits(element, item))
-    }
-    return match ty {
-        "bool" | "i8" | "u8" => tag.id() == 1,
-        "i16" | "u16" => tag.id() == 2,
-        "i32" | "u32" => tag.id() == 3,
-        "i64" | "u64" => tag.id() == 4,
-        "f32" => tag.id() == 5,
-        "f64" => tag.id() == 6,
-        "str" => tag.id() == 8,
-        "item" | "nbt" => tag.id() == 10,
-        "block_pos" => if let Tag.IntArray(v) = tag { v.len() == 3 } else { false },
-        "vec3" => if let Tag.List(v) = tag { v.len() == 3 and v.all(|d| d.id() == 6) } else { false },
-        _ => false,
-    }
-}
-
 pub struct OnlinePlayer {
     pub abilities: Abilities = Abilities()
     pub snapshot: EntitySnapshot = EntitySnapshot {}
@@ -853,6 +834,7 @@ pub struct OnlinePlayer {
     pub info: PlayerInfo
     pub name: String
     pub locale: String = String()
+    pub prefix: Tag? = none
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
     // Only the quit callback sees this session. It can still change saved state.
@@ -866,6 +848,8 @@ pub struct OnlinePlayer {
     // Their entity ID in the world, for a `mob_ai` mob's target, -1 where the directory has no
     // snapshot of them (CAL-1799).
     pub entity_id: i32 = -1
+    // The merchant whose trading menu they have open, where the directory has their snapshot.
+    pub merchant: Merchant? = none
 }
 
 impl OnlinePlayer {
@@ -2697,6 +2681,21 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Abilities(p.info.player, abilities), 0)
     }
 
+    fn player_merchant(mut self, ctx: CtxToken, player: AbiHandle, out: mut Merchant) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        let m = p.merchant else return STATUS_NOT_FOUND
+        out = m
+        return STATUS_OK
+    }
+
+    // Applied as the call's player changes are, where the menu is still open then.
+    fn player_merchant_reset(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        let m = p.merchant else return STATUS_NOT_FOUND
+        if m.flags & 1 == 0 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.MerchantReset(p.info.player), 0, some(player))
+    }
+
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value { out.push(p.record()) }
@@ -2982,6 +2981,11 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Heal(player.raw, amount), 0, some(player))
     }
 
+    fn player_give_experience(mut self, ctx: CtxToken, player: AbiHandle, points: i32) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
+    }
+
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -3029,6 +3033,19 @@ impl HostV1 for CoreHost {
     fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
         if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Prefix(player.raw, prefix.copy()), prefix.len(), some(player))
+    }
+
+    fn player_prefix(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        let prefix = p.prefix ?? Tag.Str(String())
+        if let err(_) = prefix.write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_prefix_layer(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
+        if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.PrefixLayer(player.raw, prefix.copy()), prefix.len(), some(player))
     }
 
     fn player_set_op_level(mut self, ctx: CtxToken, player: AbiHandle, level: i32) -> i32 {
@@ -4362,6 +4379,24 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    // The other way: a net call's own connection, in play, to its player, whose handle has the
+    // connection's slot and generation.
+    fn connection_player(mut self, ctx: CtxToken, connection: AbiHandle, out: mut AbiHandle) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var live = 0u64
+        if let b = s.value.bindings {
+            status = b.net.check(connection)
+            if status == STATUS_OK and b.net.state != PROTOCOL_STATE_PLAY { status = STATUS_WRONG_PHASE }
+            live = b.net.connection
+        }
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        let c = AbiHandle { raw: live }
+        out = AbiHandle.make(HANDLE_PLAYER, c.index(), c.generation())
+        return STATUS_OK
+    }
+
     // From a net call, to its own connection in its state, sent once the call returns with its
     // custom payloads. From a region or the global instance, to an online player's connection in
     // play, which the network sends as the next tick starts, or drops if the connection has gone
@@ -4755,7 +4790,7 @@ impl HostV1 for CoreHost {
     // (CAL-2085): in this scope, capped by what this call has left, and kept only if it is. Each
     // gets the fields as the ones before it left them; one that fails or is refused changes
     // nothing. Unless one set a field, the payload, once checked, comes back as it was given, and
-    // with nobody subscribed nothing but the answer is allocated. Where no plugin is lent, as in
+    // with nobody subscribed no handler is routed. Where no plugin is lent, as in
     // `on_unload`, a fire is refused as a service call is.
     fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }

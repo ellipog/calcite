@@ -79,7 +79,7 @@ Reads the calling plugin's saved player record without requiring a live player. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | global | `persistence` | `core` | version-resilient |
+| 178 | 1.0 | global | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -98,7 +98,7 @@ Writes the calling plugin's saved player record, even for a UUID that has never 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | global | `persistence` | `core` | version-resilient |
+| 179 | 1.0 | global | `persistence` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);

@@ -96,7 +96,7 @@ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
-import plugin.abi_v1.{Abilities as PluginAbilities}
+import plugin.abi_v1.{Abilities as PluginAbilities, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
@@ -338,7 +338,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post, vibration_data_changed}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
+import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties, writes_blocks}
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
 import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, setup_data, setup_shared_data, start_template_service}
@@ -1012,6 +1012,8 @@ struct OpenContainer {
 struct Rank {
     owner: usize
     prefix: Component
+    base: (usize, Component)? = none
+    layers: List<(usize, u64, Component)> = []
     tab: Tag? = none
     viewers: List<i32> = []
     synced_through: u64 = 0
@@ -1584,6 +1586,35 @@ fn bind_goals(host: mut PluginHost, frame: GoalFrame, world: u64) {
 // so the call's reads go through the view the level is running under (CAL-2203).
 struct LentLevel {
     at: u64
+}
+
+struct NavigationNotice {
+    entities: LevelEntities
+    living: LivingFacts
+    restore_living: bool = false
+    movement: MovementStates
+    min_y: i32
+    recomputed: u32 = 0
+}
+
+fn write_mob_wake_bed(level: mut Level, rows: mut Entities, active: mut Mob, cache: mut PathTypeCache, lf: LivingFacts, m: MovementStates, at: BlockPos, destroy: bool) {
+    let env = level.shared_env() else return
+    let f = env.value.facts.copy()
+    let state = level.collision_state(at.x, at.y, at.z) else return
+    let destroy_straw = destroy and f.is_a(f.block(state), "StrawBedBlock") and level.straw_destroys_on_leave(at.x, at.y, at.z)
+    level.leave_bed_with_active(at.x, at.y, at.z, destroy_straw, lf, m, mut rows, mut cache, mut active)
+}
+
+fn notify_navigation(addr: u64, level: Level) {
+    let cell: [u64; 1] = [addr]
+    var notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
+    if let shared = level.shared_env() {
+        let min_y = notice.value.min_y
+        if notice.value.entities.list.renavigate_changed(notice.value.living, shared.value.facts, notice.value.movement, level, min_y) {
+            notice.value.recomputed += 1
+        }
+    }
+    unsafe { _ = notice.into_ptr() }
 }
 
 impl LentLevel {
@@ -2903,7 +2934,8 @@ struct MobTurn {
 impl MobTurn {
     fn run(mut self, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, items: ItemCodecs, min_y: i32) {
         let start = if self.sample != none { some(unsafe { Instant.now() }) } else { none }
-        self.list.value.run_turn(lf, f, m, t, self.blocks.value, items, min_y, self.blocks.value.fast_lava, self.players)
+        let fast = self.blocks.value.fast_lava
+        self.list.value.run_turn(lf, f, m, t, mut self.blocks.value, items, min_y, fast, self.players)
         if let at = start {
             self.elapsed += unsafe { Instant.now() }.nanos_since(at)
         }
@@ -6583,6 +6615,7 @@ struct PostCursor {
     done: bool = false
     hurt: (String, f32)? = none
     hurt_self: bool = false
+    block_effect: (PostAttack, i32?)? = none
     pending: List<PostAttack> = List<PostAttack>()
     worn_pending: List<PostAttack> = List<PostAttack>()
     held_done: bool = false
@@ -9482,6 +9515,9 @@ impl Network {
                 self.levels[d].set_settled_saving(false)
             }
             self.levels[d].open(jobs, made, self.world.dims[d].gen.copy())
+            if self.pregen_in(d) != none {
+                self.levels[d].set_pregen_order(true)
+            }
             self.levels[d].place_with(self.world.dims[d].place_gen.copy())
             if let link = templates {
                 self.levels[d].share_templates(link.share())
@@ -10947,6 +10983,7 @@ impl Network {
             self.flush_unloaded_generated(d)
             if run.task.finished() {
                 self.levels[d].set_gen_bulk(false)
+                self.levels[d].set_pregen_order(false)
                 self.logs.push(Entry.info(run.done_line_in(self.locale)))
                 if let who = run.starter {
                     let loc = self.starter_locale(who)
@@ -14618,7 +14655,9 @@ impl Network {
         let watery = self.cached_watery_biomes()
         loop {
             self.maps_to(d, watery.copy())
+            let navigation = self.begin_block_navigation(d)
             let stepped = self.levels[d].step_fluid_tick_with<R, ROUTED>(mut rules)
+            _ = self.end_block_navigation(d, navigation)
             self.maps_back(d)
             if not stepped { break }
             self.flush_level_work(d)
@@ -14831,7 +14870,9 @@ impl Network {
                 let bt_watery = self.cached_watery_biomes()
                 self.maps_to(d, bt_watery)
                 loop {
+                    let navigation = self.begin_block_navigation(d)
                     let (ran, stop) = self.levels[d].step_block_tick()
+                    _ = self.end_block_navigation(d, navigation)
                     if not ran {
                         break
                     }
@@ -14992,7 +15033,11 @@ impl Network {
             let bev_watery = self.cached_watery_biomes()
             self.maps_to(d, bev_watery)
             self.levels[d].start_block_events()
-            while self.levels[d].step_block_event() {
+            loop {
+                let navigation = self.begin_block_navigation(d)
+                let ran = self.levels[d].step_block_event()
+                _ = self.end_block_navigation(d, navigation)
+                if not ran { break }
                 // Those near each bell rung hear it as its block entity takes the event (CAL-160):
                 // a bell there again since one went searching afresh, its state forgotten first
                 // (CAL-1384).
@@ -15076,7 +15121,11 @@ impl Network {
             self.ring_bells(d)
             self.refresh_entity_place(d)
             self.levels[d].begin_block_entities(runs)
-            while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
+            loop {
+                let navigation = self.begin_block_navigation(d)
+                let resumed = self.levels[d].resume_block_entities()
+                _ = self.end_block_navigation(d, navigation)
+                let (sx, sy, sz) = resumed else break
                 if self.levels[d].has_structure_reads() {
                     self.levels[d].yield_structure_read_flushes += 1
                     self.structure_reads_in(d)
@@ -15704,7 +15753,7 @@ impl Network {
             ok(s) => s,
             err(_) => return,
         }
-        _ = self.levels[d].set_block_limited(x, y, z, shrieking, 2, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, shrieking, 2)
         self.levels[d].schedule_block_tick(f.block(state), x, y, z, 90, 0)
         self.levels[d].level_event(SHRIEKER_SHRIEKS, x, y, z, 0)
         match post(f, mut self.levels[d], String("minecraft:shriek"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, event_source_of(con), none) {
@@ -16302,10 +16351,10 @@ impl Network {
         let seed = self.entity_seed(id)
         self.add_crystal(d, EndCrystal.spiked(id, seed, f64(s.x) + 0.5, f64(s.height + 1), f64(s.z) + 0.5, turn, (0, BEAMS_Y, 0)))
         let lent_top = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(s.x, s.height, s.z, f.default_state(f.ids.bedrock), 3, UPDATE_LIMIT)
+        _ = self.write_block(d, s.x, s.height, s.z, f.default_state(f.ids.bedrock), 3)
         match fire_state(f, self.levels[d], s.x, s.height + 1, s.z) {
             ok(fire) => {
-                _ = self.levels[d].set_block_limited(s.x, s.height + 1, s.z, fire, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, s.x, s.height + 1, s.z, fire, 3)
             },
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
@@ -20971,6 +21020,13 @@ impl Network {
         self.tick_chunks(d)
     }
 
+    pub fn random_tick_block_for_test(mut self, d: usize, pos: BlockPos) {
+        let ticks = self.world.random_ticks.take()!
+        self.levels[d].random_tick(ticks, pos.x, pos.y, pos.z)
+        self.world.random_ticks = some(ticks)
+        self.flush_random_tick_work(d)
+    }
+
     pub fn special_setup_for_test(mut self, d: usize) {
         let players = self.level_players(d)
         let p = players[0]
@@ -21272,7 +21328,9 @@ impl Network {
                 let (x, _, z) = block_random.next_pos(min_x, 0, min_z, 15)
                 var needs_flush = false
                 if let p = precipitation {
+                    let navigation = self.begin_block_navigation(d)
                     needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
+                    _ = self.end_block_navigation(d, navigation)
                 }
                 if needs_flush or not self.levels[d].queue.is_empty() {
                     self.flush_level_work(d)
@@ -21282,7 +21340,9 @@ impl Network {
         var cur_sec: usize = 0
         var cur_roll = 0
         loop {
+            let navigation = self.begin_block_navigation(d)
             let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
+            _ = self.end_block_navigation(d, navigation)
             if tall_fallback {
                 var index: usize = 0
                 loop {
@@ -21294,12 +21354,11 @@ impl Network {
                     for _ in 0..speed {
                         let (x, y, z) = block_random.next_pos(min_x, bottom, min_z, 15)
                         if let t = ticks {
+                            let nav_fallback = self.begin_block_navigation(d)
                             self.levels[d].random_tick(t, x, y, z)
+                            _ = self.end_block_navigation(d, nav_fallback)
                         }
-                        self.flush_level_work(d)
-                        if let (px, py, pz) = self.levels[d].portal_spawned.take() {
-                            self.portal_piglin(d, px, py, pz)
-                        }
+                        self.flush_random_tick_work(d)
                     }
                 }
                 return
@@ -21307,12 +21366,16 @@ impl Network {
             if not needs_flush {
                 return
             }
-            self.flush_level_work(d)
-            if let (px, py, pz) = self.levels[d].portal_spawned.take() {
-                self.portal_piglin(d, px, py, pz)
-            }
+            self.flush_random_tick_work(d)
             cur_sec = next_sec
             cur_roll = next_roll
+        }
+    }
+
+    fn flush_random_tick_work(mut self, d: usize) {
+        self.flush_level_work(d)
+        if let (x, y, z) = self.levels[d].portal_spawned.take() {
+            self.portal_piglin(d, x, y, z)
         }
     }
 
@@ -24984,11 +25047,11 @@ impl Network {
 
     pub fn install_plugins(mut self, host: own PluginHost) {
         self.hooks = host.hooks
+        self.commands = none
         if self.plugin_commands != none {
             self.permission_restore = self.connections.len()
             self.plugin_commands = none
             self.command_version = 0
-            self.commands = none
         }
         if self.driver.value != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
@@ -25261,7 +25324,8 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
+                let prefix = if let r = c.player.rank { some(r.prefix.to_nbt()) } else { none }
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins or regional { online_slots.push(slot) }
             }
         }
@@ -25290,6 +25354,7 @@ impl Network {
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
                     online[i].entity_id = c.player.entity_id
                 }
+                online[i].merchant = self.plugin_merchant(online_slots[i])
             }
             snapshot = some(Shared(Owners.of_layout(layout, placed)))
         }
@@ -26371,18 +26436,18 @@ impl Network {
         }
         // One lane runs on this thread, so a lone search doesn't wake the pool.
         if lanes == 1 {
-            self.ahead_lanes[0].cache.freeze(self.entities[d]!.list.path_types)
+            self.ahead_lanes[0].cache.freeze(self.entities[d]!.list.path_types!)
             for i in 0usize..self.ahead_lanes[0].searches.len() {
                 let ask = self.ahead_lanes[0].searches[i].ask.take()!
-                let a = find_ahead(lf.paths, self.movement!, f, self.levels[d], mut self.ahead_lanes[0].cache, self.entities[d]!.list.path_types, ask, at)
+                let a = find_ahead(lf.paths, self.movement!, f, self.levels[d], mut self.ahead_lanes[0].cache, self.entities[d]!.list.path_types!, ask, at)
                 self.ahead_lanes[0].searches[i].found = a
             }
         } else if lanes > 1 {
             parallel for k in 0usize..lanes {
-                self.ahead_lanes[k].cache.freeze(self.entities[d]!.list.path_types)
+                self.ahead_lanes[k].cache.freeze(self.entities[d]!.list.path_types!)
                 for i in 0usize..self.ahead_lanes[k].searches.len() {
                     let ask = self.ahead_lanes[k].searches[i].ask.take()!
-                    let a = find_ahead(lf.paths, self.movement!, f, self.levels[d], mut self.ahead_lanes[k].cache, self.entities[d]!.list.path_types, ask, at)
+                    let a = find_ahead(lf.paths, self.movement!, f, self.levels[d], mut self.ahead_lanes[k].cache, self.entities[d]!.list.path_types!, ask, at)
                     self.ahead_lanes[k].searches[i].found = a
                 }
             }
@@ -27819,9 +27884,16 @@ impl Network {
         } else { false }
         if assets_changed { self.refresh_plugin_resource_pack() }
         if not swapped { return }
+        self.commands = none
         if self.registry_reloaded {
             self.registry_reloaded = false
             self.finish_registry_reload()
+        }
+        for slot in self.by_joining() {
+            if self.connections[slot]!.player.rank == none { continue }
+            var con = self.connections[slot].take()!
+            self.expire_prefix_layers(mut con)
+            self.connections[slot] = some(con)
         }
         // A swap can change the `combat` claims too, so the frames are made again, with the
         // entities as they are now, for the hits after it in the tick (CAL-2186).
@@ -28135,7 +28207,7 @@ impl Network {
         let lent_maps = self.maps_acquire(d)
         let previous = self.sequences_at
         self.sequences_to(d)
-        _ = self.levels[d].set_block(s.x, s.y, s.z, s.state, s.flags)
+        _ = self.write_block(d, s.x, s.y, s.z, s.state, s.flags)
         self.levels[d].forget_replaced_hopper(s.x, s.y, s.z)
         self.maps_release(d, lent_maps)
         self.restore_sequences(previous)
@@ -28289,19 +28361,32 @@ impl Network {
             PlayerChange.Prefix(raw, prefix) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.connections[slot].take() else return
-                let clear = prefix.is_empty()
-                let text = rank_text(prefix)
-                let allowed = if let r = c.player.rank {
-                    if clear { r.owner == owner } else { r.owner != owner or r.prefix != text }
-                } else { not clear }
-                if allowed {
-                    self.drop_rank(mut c)
-                    if clear {
-                        self.tab_rank(mut c, none)
-                    } else {
-                        c.player.rank = some(Rank { owner: owner, prefix: text })
-                    }
+                var rank = c.player.rank.take() ?? Rank { owner: owner, prefix: Component.empty() }
+                let had = rank.base != none or not rank.layers.is_empty()
+                if not prefix.is_empty() {
+                    rank.base = some((owner, rank_text(prefix)))
+                } else if let (prior, _) = rank.base {
+                    if prior == owner { rank.base = none }
                 }
+                self.refresh_prefix(mut c, rank, had)
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.PrefixLayer(raw, prefix) => {
+                let slot = self.plugin_slot(raw) else return
+                let epoch = self.prefix_epoch(owner) else return
+                var c = self.connections[slot].take() else return
+                var rank = c.player.rank.take() ?? Rank { owner: owner, prefix: Component.empty() }
+                let had = rank.base != none or not rank.layers.is_empty()
+                var at = 0usize
+                while at < rank.layers.len() and rank.layers[at].0 != owner { at += 1 }
+                if prefix.is_empty() {
+                    if at < rank.layers.len() { _ = rank.layers.remove(at) }
+                } else {
+                    let layer = (owner, epoch, rank_text(prefix))
+                    if at < rank.layers.len() { rank.layers[at] = layer }
+                    else { rank.layers.insert(0, layer) }
+                }
+                self.refresh_prefix(mut c, rank, had)
                 self.connections[slot] = some(c)
             },
             PlayerChange.Teleport(raw, to) => self.plugin_teleport(raw, to),
@@ -28313,12 +28398,28 @@ impl Network {
                 let slot = self.plugin_slot(raw, leaving) else return
                 _ = self.change_mode(slot, mode, leaving == some(raw))
             },
+            PlayerChange.MerchantReset(raw) => {
+                if leaving == some(raw) { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.reset_merchant(mut c)
+                self.connections[slot] = some(c)
+            },
             PlayerChange.Heal(raw, amount) => {
                 let slot = self.plugin_slot(raw) else return
                 if let c = mut self.connections[slot] {
                     let (max_health, _) = player_maxes(c.player.attributes)
                     heal(mut c.player.entity_data, amount, max_health)
                 }
+            },
+            // `/xp add <player> <points> points`.
+            PlayerChange.Experience(raw, points) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.give_experience(mut c, points)
+                let d = c.player.dim
+                self.connections[slot] = some(c)
+                self.send_level_events(d)
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -28450,11 +28551,57 @@ impl Network {
             }
         }
         if self.permission_cleanup_pending { return }
-        let clear = if let r = c.player.rank { not self.plugin_enabled(r.owner) } else { false }
-        if clear {
-            self.drop_rank(mut c)
-            self.tab_rank(mut c, none)
+        self.expire_prefix_layers(mut c, true)
+    }
+
+    fn prefix_epoch(self, owner: usize) -> u64? {
+        if not self.plugin_enabled(owner) { return none }
+        return some(self.driver.value!.host.plugins[owner].reload_epoch)
+    }
+
+    fn expire_prefix_layers(mut self, c: mut Connection, drop_disabled_base: bool = false) {
+        var rank = c.player.rank.take() else return
+        var changed = false
+        if drop_disabled_base {
+            // Old rank state has no layers. Its owner is the base owner.
+            let owner = if let (owner, _) = rank.base { owner } else { rank.owner }
+            if (rank.base != none or rank.layers.is_empty()) and not self.plugin_enabled(owner) {
+                rank.base = none
+                changed = true
+            }
         }
+        let layers = rank.layers.len()
+        rank.layers.retain(|layer| self.prefix_epoch(layer.0) == some(layer.1))
+        if changed or rank.layers.len() != layers {
+            self.refresh_prefix(mut c, rank, true)
+        } else {
+            c.player.rank = some(rank)
+        }
+    }
+
+    fn refresh_prefix(mut self, c: mut Connection, rank: own Rank, had: bool) {
+        var next = rank
+        var prefixes = List<Component>()
+        for (_, _, prefix) in next.layers { prefixes.push(prefix.copy()) }
+        if let (_, prefix) = next.base { prefixes.push(prefix.copy()) }
+        if prefixes.is_empty() {
+            if had {
+                self.send_to_seen(next.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] }))
+                self.tab_rank(mut c, none)
+            }
+            return
+        }
+        let owner = if not next.layers.is_empty() { next.layers[0].0 } else { next.base!.0 }
+        let prefix = if prefixes.len() == 1 { prefixes.remove(0) } else {
+            var joined = Component.empty()
+            joined.extra = prefixes
+            joined
+        }
+        if next.prefix != prefix or next.owner != owner {
+            if had { self.send_to_seen(next.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] })) }
+            next = Rank { owner: owner, prefix: prefix, base: next.base, layers: next.layers }
+        }
+        c.player.rank = some(next)
     }
 
     fn expire_player_changes(mut self, slots: List<usize>) {
@@ -29181,15 +29328,13 @@ impl Network {
                     let Env { facts: f, .. } = shared.value
                     if let state = self.block_at(d, f, bx, by, bz) {
                         if f.is_a(f.block(state), "AbstractBedBlock") {
-                            let lent_bed = self.maps_acquire(d)
-                            self.levels[d].set_bed(bx, by, bz, false)
-                            self.maps_release(d, lent_bed)
+                            self.write_bed(d, bx, by, bz, false)
                             let straw = f.is_a(f.block(state), "StrawBedBlock")
                             if straw and self.bed_rule_at(d, bx, by, bz, straw).destroy_on_leave {
                                 self.levels[d].play_sound(bx, by, bz, String("block.straw_bed.break_leave"), 1.0f32, 1.0f32)
                                 self.send_level_events(d)
                                 let lent_straw = self.maps_acquire(d)
-                                _ = self.levels[d].set_block_limited(bx, by, bz, f.ids.air_state, 3, UPDATE_LIMIT)
+                                _ = self.write_block(d, bx, by, bz, f.ids.air_state, 3)
                                 self.maps_release(d, lent_straw)
                                 self.make_drops(d)
                                 self.send_level_events(d)
@@ -34371,10 +34516,10 @@ impl Network {
                     }
                 }
                 if let s = damaged {
-                    _ = self.levels[d].set_block_limited(x, y, z, s, 2, UPDATE_LIMIT)
+                    _ = self.write_block(d, x, y, z, s, 2)
                 } else {
                     let lent_maps = self.maps_acquire(d)
-                    _ = self.levels[d].set_block_limited(x, y, z, f.ids.air_state, 3, UPDATE_LIMIT)
+                    _ = self.write_block(d, x, y, z, f.ids.air_state, 3)
                     self.maps_release(d, lent_maps)
                     // Drain any supported block popped off the breaking anvil synchronously before
                     // `levelEvent(1029)` (CAL-1421).
@@ -34486,7 +34631,7 @@ impl Network {
         }
         let wanted = f.try_bool(faced, String("conditional"), p.flags & 2u8 != 0u8)
         if wanted != state {
-            _ = self.levels[d].set_block(x, y, z, wanted, 2)
+            _ = self.write_block(d, x, y, z, wanted, 2)
             self.levels[d].put_block_entity_tag(x, y, z, saved.copy())
         }
         let track = p.flags & 1u8 != 0u8
@@ -34561,7 +34706,7 @@ impl Network {
         if f.codec.blocks.name(f.block(state)) == "minecraft:structure_block" {
             if let moded = moded_state(f, state, mode.copy()) {
                 if moded != state {
-                    _ = self.levels[d].set_block(x, y, z, moded, 2)
+                    _ = self.write_block(d, x, y, z, moded, 2)
                     self.levels[d].put_block_entity_tag(x, y, z, saved.copy())
                 }
             }
@@ -35625,6 +35770,47 @@ impl Network {
             }
         }
         return true
+    }
+
+    // The merchant whose trading menu the player in `slot` has open, as `player_merchant` gives it.
+    fn plugin_merchant(self, slot: usize) -> PluginMerchant? {
+        let c = self.connections[slot] else return none
+        let trader = trader_of(c) else return none
+        let d = c.player.dim
+        if d >= self.entities.len() { return none }
+        let es = self.entities[d] else return none
+        let (villager, level, xp, job_site) = es.list.merchant_state(trader) else return none
+        let flags = (if villager { 1u32 } else { 0u32 }) | (if job_site { 2u32 } else { 0u32 })
+        return some(PluginMerchant { entity: mob_handle(trader), xp: if villager { xp } else { 0 }, level: if villager { level } else { 0 }, flags: flags })
+    }
+
+    // `player_merchant_reset`: the villager whose menu `con` has open, still valid, draws its
+    // offers again as `make_offers` first drew them, then trades on with them as it did, and the
+    // menu is sent again with their prices.
+    fn reset_merchant(mut self, con: mut Connection) {
+        let trader = trader_of(con) else return
+        if not self.merchant_valid(con, trader) or not self.items_ready() { return }
+        let d = con.player.dim
+        var es = self.take_entities(d)
+        var mob = es.list.lend_mob(trader) else {
+            self.put_entities(d, es)
+            return
+        }
+        var drawn = false
+        if mob.villager_merchant() {
+            let offers = self.draw_offers(d, mob, none)
+            mob.set_offers(offers)
+            let who = player_id(con)
+            mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
+            drawn = true
+        }
+        es.list.give_back_mob(mob)
+        self.put_entities(d, es)
+        if not drawn { return }
+        let (offers, level, xp) = self.entities[d]!.list.merchant_offers(trader) else return
+        let effects = self.resold(mut con)
+        self.menu_effects(mut con, effects)
+        self.send_offers(mut con, offers, level, xp, true)
     }
 
     // `AbstractVillager.stillValid` of the merchant `trader`'s menu the player has open (CAL-160):
@@ -40061,6 +40247,7 @@ impl Network {
         if d >= self.entities.len() {
             return
         }
+        self.prepare_straw_leave(d)
         let size = if let regions = self.entities[d]!.regions { regions.value.ids.len() } else { 1usize }
         if size == 1 {
             if let es = mut self.entities[d] {
@@ -40632,11 +40819,12 @@ impl Network {
             if let codecs = self.items.take() {
                 // The hurts of what they push, its `combat` calls (CAL-2186).
                 let lent_turn = self.lend_goal_turn(d, false)
+                self.prepare_straw_leave(d)
                 if let (b, (dx, dy, dz)) = lid {
-                    es.list.lid_push(lf, f, m, t, codecs, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
+                    es.list.lid_push(lf, f, m, t, codecs, mut self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds, some(write_mob_wake_bed))
                 }
                 if let p = pushed {
-                    es.list.piston_push(lf, f, m, t, codecs, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
+                    es.list.piston_push(lf, f, m, t, codecs, mut self.levels[d], followers, p, boxes, top, now, fast, mut sounds, some(write_mob_wake_bed))
                 }
                 if lent_turn { self.end_goal_turn(d) }
                 self.items = some(codecs)
@@ -40788,7 +40976,7 @@ impl Network {
             let goal_turn = if let id = ticking { goals_here and fast_es.list.asks_plugins(id) } else { false }
             let physics = physics_here and self.physics_turn(d, fast_es, [ticking])
             let lent_turn = (goal_turn or combat_here or physics) and self.lend_goal_turn(d, goal_turn, physics)
-            let going = fast_es.list.tick_next(before, f, m, t, fast_lf, codecs, self.levels[d], min_y, fast, players, mut pending_sounds)
+            let going = fast_es.list.tick_next_live(before, f, m, t, fast_lf, codecs, mut self.levels[d], min_y, fast, players, mut pending_sounds, some(write_mob_wake_bed))
             if lent_turn { self.end_goal_turn(d) }
             if self.profiler.active {
                 if let (ekind, ecx, ecz) = p_ent_info {
@@ -41017,7 +41205,7 @@ impl Network {
         let combat_turn = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
         let physics = self.physics_types != none and self.physics_turn(d, es, [ticking, riding_next, resuming])
         let lent_turn = (goal_turn or combat_turn or physics) and self.lend_goal_turn(d, goal_turn, physics)
-        let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
+        let going = es.list.tick_next_live(before, f, m, t, lf, codecs, mut self.levels[d], min_y, fast, players, mut sounds, some(write_mob_wake_bed))
         if lent_turn { self.end_goal_turn(d) }
         if self.profiler.active {
             if let (ekind, ecx, ecz) = p_ent_info {
@@ -41234,7 +41422,7 @@ impl Network {
                     let states = self.movement.take() ?? MovementStates.new(f)
                     // Its hurts by cramming, their `combat` calls (CAL-2186).
                     let lent_turn = self.lend_goal_turn(d, false)
-                    es.list.push_bred(lent, f, states, self.levels[d], wearing, players, mut sounds)
+                    es.list.push_bred(lent, f, states, mut self.levels[d], wearing, players, mut sounds, some(write_mob_wake_bed))
                     if lent_turn { self.end_goal_turn(d) }
                     self.movement = some(states)
                     self.items = some(wearing)
@@ -41349,7 +41537,9 @@ impl Network {
         self.put_entities(d, all)
         self.push_players_up(d, [slab])
         let lent_maps = self.maps_acquire(d)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].turn_to_dirt(x, y, z, by)
+        _ = self.end_block_navigation(d, navigation)
         self.maps_release(d, lent_maps)
         self.make_drops(d)
         self.send_level_events(d)
@@ -41360,9 +41550,10 @@ impl Network {
     // living's facts' infested blocks (CAL-172): a host made infested, `into`, or an infested
     // block its host again.
     fn silverfish_change(mut self, d: usize, x: i32, y: i32, z: i32, into: bool) {
-        let lf = self.living_facts.take() else return
+        let lf = self.living_facts.copy() else return
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].infest(x, y, z, lf.infested, into)
-        self.living_facts = some(lf)
+        _ = self.end_block_navigation(d, navigation)
     }
 
     // Plays the sounds of an entity's tick from `from` up to `to`, or the last; where it got to.
@@ -41459,7 +41650,9 @@ impl Network {
                 placed = f.try_bool(state, String("waterlogged"), true)
             }
             let lent_maps = self.maps_acquire(d)
-            let placed_ok = self.levels[d].set_block(x, y, z, placed, 3)
+            self.entities[d] = some(es)
+            let placed_ok = self.write_block(d, x, y, z, placed, 3)
+            es = self.entities[d].take()!
             self.maps_release(d, lent_maps)
             if placed_ok {
                 let data = p.block_data.copy()
@@ -41701,7 +41894,7 @@ impl Network {
             if f.fluid_in(replaced, "minecraft:water") or touches {
                 if let ok(hard) = concrete_of(f, block) {
                     let lent_maps = self.maps_acquire(d)
-                    _ = self.levels[d].set_block(x, y, z, f.default_state(hard), 3)
+                    _ = self.write_block(d, x, y, z, f.default_state(hard), 3)
                     self.maps_release(d, lent_maps)
                 }
             }
@@ -43021,9 +43214,12 @@ impl Network {
         let (x, y, z) = shown
         // An end crystal's fire, as its tick ends (D589).
         self.send_level_events(d)
+        self.entities[d] = some(es)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].kindle(x, y, z)
+        _ = self.end_block_navigation(d, navigation)
         self.send_level_events(d)
-        return es
+        return self.entities[d].take()!
     }
 
     // `show_one`'s `Shown.Blew`, in a function of its own, so its locals aren't in a debug
@@ -43289,9 +43485,12 @@ impl Network {
         // A rabbit's raid of carrots (CAL-201).
         self.send_level_events(d)
         let by = es.list.event_source(id)
+        self.entities[d] = some(es)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].raid_carrot(x, y, z, by)
+        _ = self.end_block_navigation(d, navigation)
         self.send_level_events(d)
-        return es
+        return self.entities[d].take()!
     }
 
     // `show_one`'s `Shown.RaidRecruit`, in a function of its own, so its locals aren't in a debug
@@ -43322,15 +43521,15 @@ impl Network {
     fn shown_grazed(mut self, es: own LevelEntities, d: usize, g: Grazed) -> LevelEntities {
         self.send_level_events(d)
         if self.world.mob_griefing {
+            self.put_entities(d, es)
+            let navigation = self.begin_block_navigation(d)
             self.levels[d].graze(g)
-            var out = es
+            _ = self.end_block_navigation(d, navigation)
             if self.levels[d].has_drops() {
-                self.put_entities(d, out)
                 self.make_drops(d)
-                out = self.take_entities(d)
             }
             self.send_level_events(d)
-            return out
+            return self.take_entities(d)
         }
         return es
     }
@@ -43761,7 +43960,9 @@ impl Network {
             // The world's maps lent for a container's loot rolled as it's removed,
             // `removeBlock`'s `preRemoveSideEffects` (CAL-911).
             let lent_maps = self.maps_acquire(d)
+            let navigation = self.begin_block_navigation(d)
             let (wall, destroyed) = self.levels[d].dragon_wall(x0, y0, z0, x1, y1, z1, griefing, transparent.copy(), immune.copy())
+            _ = self.end_block_navigation(d, navigation)
             self.maps_release(d, lent_maps)
             if wall {
                 hit = true
@@ -43819,9 +44020,12 @@ impl Network {
     fn shown_door(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32, bool)) -> LevelEntities {
         let (x, y, z, open) = shown
         self.send_level_events(d)
+        self.put_entities(d, es)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].swing_door(x, y, z, open)
+        _ = self.end_block_navigation(d, navigation)
         self.send_level_events(d)
-        return es
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Firework`, in a function of its own, so its locals aren't in a debug
@@ -44006,9 +44210,12 @@ impl Network {
         let (x, y, z, open) = shown
         self.send_level_events(d)
         let by = es.list.event_source(id)
+        self.put_entities(d, es)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].goal_swing_door(x, y, z, open, by)
+        _ = self.end_block_navigation(d, navigation)
         self.send_level_events(d)
-        return es
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Cracked`, in a function of its own, so its locals aren't in a debug
@@ -44028,8 +44235,10 @@ impl Network {
         // shape's update, `destroyBlock`, and that half's drop added then and there, at
         // once seen, `addFreshEntity`, before the goal's crash and breaking (CAL-586).
         self.send_level_events(d)
-        self.levels[d].break_door(x, y, z)
         self.put_entities(d, es)
+        let scope = self.begin_block_navigation(d)
+        self.levels[d].break_door(x, y, z)
+        _ = self.end_block_navigation(d, scope)
         self.make_drops(d)
         self.send_level_events(d)
         return self.take_entities(d)
@@ -44291,9 +44500,12 @@ impl Network {
         let state = self.levels[d].state_here(x, y, z) ?? 0
         let tables = self.drop_tables(d, state, x, y, z)
         es = self.lend_out(es, d, id, tables)
-        self.levels[d].harvest(x, y, z, es.list.event_source(id))
-        self.take_back_entity(d)
+        let by = es.list.event_source(id)
         self.put_entities(d, es)
+        let navigation = self.begin_block_navigation(d)
+        self.levels[d].harvest(x, y, z, by)
+        _ = self.end_block_navigation(d, navigation)
+        self.take_back_entity(d)
         self.make_drops(d)
         self.send_level_events(d)
         return self.take_entities(d)
@@ -44304,15 +44516,13 @@ impl Network {
     fn shown_planted(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32, u32)) -> LevelEntities {
         let (x, y, z, state) = shown
         self.send_level_events(d)
-        self.levels[d].set_crop(x, y, z, state, 3)
-        var out = es
+        self.put_entities(d, es)
+        _ = self.write_block(d, x, y, z, state, 3)
         if self.levels[d].has_drops() {
-            self.put_entities(d, out)
             self.make_drops(d)
-            out = self.take_entities(d)
         }
         self.send_level_events(d)
-        return out
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Placed`, in a function of its own, so its locals aren't in a debug
@@ -44322,15 +44532,17 @@ impl Network {
         // A villager's seed, a frog's spawn or a turtle's eggs set and updated, then its
         // `BLOCK_PLACE` of the state placed, made by it (CAL-713).
         self.send_level_events(d)
-        self.levels[d].set_crop(x, y, z, state, 3)
+        self.entities[d] = some(es)
+        _ = self.write_block(d, x, y, z, state, 3)
+        let all = self.entities[d].take()!
         if let f = self.block_facts(d) {
-            match post(f, mut self.levels[d], String("minecraft:block_place"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, es.list.event_source(id), some(state)) {
+            match post(f, mut self.levels[d], String("minecraft:block_place"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, all.list.event_source(id), some(state)) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
         }
         self.send_level_events(d)
-        return es
+        return all
     }
 
     // `show_one`'s `Shown.Grew`, in a function of its own, so its locals aren't in a debug
@@ -44338,9 +44550,10 @@ impl Network {
     fn shown_grew(mut self, es: own LevelEntities, d: usize, shown: (i32, i32, i32, u32)) -> LevelEntities {
         let (x, y, z, state) = shown
         self.send_level_events(d)
-        self.levels[d].set_crop(x, y, z, state, 2)
+        self.entities[d] = some(es)
+        _ = self.write_block(d, x, y, z, state, 2)
         self.send_level_events(d)
-        return es
+        return self.entities[d].take()!
     }
 
     // `show_one`'s `Shown.Grown`, in a function of its own, so its locals aren't in a debug
@@ -44349,9 +44562,10 @@ impl Network {
         let (x, y, z, state) = shown
         // A crop a bee grew (CAL-177), set and updated.
         self.send_level_events(d)
-        self.levels[d].set_crop(x, y, z, state, 3)
+        self.entities[d] = some(es)
+        _ = self.write_block(d, x, y, z, state, 3)
         self.send_level_events(d)
-        return es
+        return self.entities[d].take()!
     }
 
     // `show_one`'s `Shown.Converted`, in a function of its own, so its locals aren't in a debug
@@ -44380,9 +44594,10 @@ impl Network {
         let (x, y, z) = shown
         // A silverfish's going into a host (CAL-172): the host made infested and updated.
         self.send_level_events(d)
+        self.entities[d] = some(es)
         self.silverfish_change(d, x, y, z, true)
         self.send_level_events(d)
-        return es
+        return self.entities[d].take()!
     }
 
     // `show_one`'s `Shown.Statue`, in a function of its own, so its locals aren't in a debug
@@ -44392,9 +44607,12 @@ impl Network {
         // A copper golem turned to a statue (CAL-427).
         self.send_level_events(d)
         let (x, y, z) = at
+        self.entities[d] = some(es)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].golem_statue(x, y, z, pose.copy(), facing.copy(), name.copy())
+        _ = self.end_block_navigation(d, navigation)
         self.send_level_events(d)
-        return es
+        return self.entities[d].take()!
     }
 
     // `show_one`'s `Shown.Hived`, in a function of its own, so its locals aren't in a debug
@@ -44489,8 +44707,13 @@ impl Network {
         // `BLOCK_PLACE` made by it (CAL-1272).
         self.send_level_events(d)
         if self.world.mob_griefing {
-            self.levels[d].snow_trail(spots, es.list.event_source(id))
+            let source = es.list.event_source(id)
+            self.put_entities(d, es)
+            let navigation = self.begin_block_navigation(d)
+            self.levels[d].snow_trail(spots, source)
+            _ = self.end_block_navigation(d, navigation)
             self.send_level_events(d)
+            return self.take_entities(d)
         }
         return es
     }
@@ -44553,7 +44776,9 @@ impl Network {
         for (x, y, z) in leaves {
             // The ravager what each one's drops read as `THIS_ENTITY` (CAL-678).
             self.lend_breaker(d, id, x, y, z)
+            let navigation = self.begin_block_navigation(d)
             self.levels[d].harvest(x, y, z, ravager)
+            _ = self.end_block_navigation(d, navigation)
             self.take_back_entity(d)
             self.make_drops(d)
             self.send_level_events(d)
@@ -44579,7 +44804,9 @@ impl Network {
         }
         // The world's maps lent for a container's loot rolled as it breaks (CAL-911).
         let lent_maps = self.maps_acquire(d)
+        let navigation = self.begin_block_navigation(d)
         _ = self.levels[d].destroy_with(x, y, z, drop, by)
+        _ = self.end_block_navigation(d, navigation)
         self.maps_release(d, lent_maps)
         if by_it {
             self.take_back_entity(d)
@@ -44614,9 +44841,11 @@ impl Network {
                         // breaks (CAL-911).
                         self.lend_breaker(d, id, bx, by, bz)
                         let lent_maps = self.maps_acquire(d)
+                        let navigation = self.begin_block_navigation(d)
                         if self.levels[d].destroy_by(bx, by, bz, wither) {
                             destroyed = true
                         }
+                        _ = self.end_block_navigation(d, navigation)
                         self.maps_release(d, lent_maps)
                         self.take_back_entity(d)
                         // Told the navigations as it's set, `sendBlockUpdated`, before the
@@ -44648,15 +44877,19 @@ impl Network {
             let state = self.levels[d].state_here(x, y, z) ?? 0
             let tables = self.drop_tables(d, state, x, y, z)
             es = self.lend_out(es, d, id, tables)
-            self.levels[d].harvest(x, y, z, es.list.event_source(id))
-            self.take_back_entity(d)
+            let by = es.list.event_source(id)
             self.put_entities(d, es)
+            let navigation = self.begin_block_navigation(d)
+            self.levels[d].harvest(x, y, z, by)
+            _ = self.end_block_navigation(d, navigation)
+            self.take_back_entity(d)
             self.make_drops(d)
             self.send_level_events(d)
             return self.take_entities(d)
         }
+        self.entities[d] = some(es)
         self.silverfish_change(d, x, y, z, false)
-        var out = es
+        var out = self.entities[d].take()!
         if self.levels[d].has_drops() {
             self.put_entities(d, out)
             self.make_drops(d)
@@ -44709,21 +44942,42 @@ impl Network {
     fn shown_left(mut self, es: own LevelEntities, d: usize, id: i32, shown: (i32, i32, i32)) -> LevelEntities {
         let (x, y, z) = shown
         self.send_level_events(d)
-        // Its `BLOCK_PLACE` made by the enderman, read before it's lent (CAL-1406).
-        let by = es.list.event_source(id)
-        if let lent = es.list.lend_mob(id) {
-            var mob = lent
-            if let carried = mob.carried() {
+        var all = es
+        if all.list.is_mob(id) {
+            if let carried = all.list.mob(id).carried() {
+                let by = all.list.event_source(id)
                 let unit = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 }
-                let clear = not es.list.any_but_players(unit, id) and not self.player_meets(d, unit)
-                if self.levels[d].leave_block(carried, x, y, z, clear, by) {
-                    mob.set_carried(none, none)
+                let clear = not all.list.any_but_players(unit, id) and not self.player_meets(d, unit)
+                let (next, placed) = self.leave_block_with_navigation(all, d, carried, shown, clear, by)
+                all = next
+                if placed {
+                    if let lent = all.list.lend_mob(id) {
+                        var mob = lent
+                        mob.set_carried(none, none)
+                        all.list.give_back_mob(mob)
+                    }
                 }
             }
-            es.list.give_back_mob(mob)
         }
         self.send_level_events(d)
-        return es
+        return all
+    }
+
+    fn leave_block_with_navigation(mut self, es: own LevelEntities, d: usize, carried: u32, at: (i32, i32, i32), clear: bool, by: EventSource) -> (LevelEntities, bool) {
+        let (x, y, z) = at
+        let lf = self.living_facts.copy() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none })
+        if let living = lf {
+            if let movement = self.movement.copy() {
+                var notice = NavigationNotice { entities: es, living: living, movement: movement, min_y: self.world.dims[d].min_y }
+                let addr = unsafe { u64(addr_of(mut notice).addr()) }
+                self.levels[d].navigation_notice = some((addr, notify_navigation))
+                let placed = self.levels[d].leave_block(carried, x, y, z, clear, by)
+                self.levels[d].navigation_notice = none
+                let NavigationNotice { entities: entities, .. } = notice
+                return (entities, placed)
+            }
+        }
+        return (es, self.levels[d].leave_block(carried, x, y, z, clear, by))
     }
 
     // `show_one`'s `Shown.Bred`, in a function of its own, so its locals aren't in a debug
@@ -45198,7 +45452,8 @@ impl Network {
         if let codecs = self.items.take() {
             // The hurts of what it pushes, their `combat` calls (CAL-2186).
             let lent_turn = self.lend_goal_turn(d, false)
-            all.list.peek_push(lf, f, m, t, codecs, self.levels[d], players, id, b, dx, dy, dz, fast, mut sounds)
+            self.prepare_straw_leave(d)
+            all.list.peek_push(lf, f, m, t, codecs, mut self.levels[d], players, id, b, dx, dy, dz, fast, mut sounds, some(write_mob_wake_bed))
             if lent_turn { self.end_goal_turn(d) }
             self.items = some(codecs)
         }
@@ -45351,17 +45606,13 @@ impl Network {
         let (x, y, z, occupied) = shown
         self.send_level_events(d)
         if occupied {
-            let lent_maps = self.maps_acquire(d)
-            self.levels[d].set_bed(x, y, z, true)
-            self.maps_release(d, lent_maps)
-            var out = es
+            self.put_entities(d, es)
+            self.write_bed(d, x, y, z, true)
             if self.levels[d].has_drops() {
-                self.put_entities(d, out)
                 self.make_drops(d)
-                out = self.take_entities(d)
             }
             self.send_level_events(d)
-            return out
+            return self.take_entities(d)
         }
         self.put_entities(d, es)
         self.mob_left_bed(d, x, y, z, true)
@@ -49074,7 +49325,7 @@ impl Network {
             let current = self.block_at(d, f, x, y, z) ?? state
             let lent_maps = self.maps_acquire(d)
             match f.with_name(current, String("trial_spawner_state"), next.copy()) {
-                ok(changed) => _ = self.levels[d].set_block_limited(x, y, z, changed, 3, UPDATE_LIMIT),
+                ok(changed) => _ = self.write_block(d, x, y, z, changed, 3),
                 err(_) => {},
             }
             self.maps_release(d, lent_maps)
@@ -49213,7 +49464,7 @@ impl Network {
                     let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
                     let lent_maps = self.maps_acquire(d)
                     match f.with_bool(state, String("ominous"), false) {
-                        ok(plain) => _ = self.levels[d].set_block_limited(x, y, z, plain, 3, UPDATE_LIMIT),
+                        ok(plain) => _ = self.write_block(d, x, y, z, plain, 3),
                         err(_) => {},
                     }
                     self.maps_release(d, lent_maps)
@@ -49455,7 +49706,7 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let lent_maps = self.maps_acquire(d)
         match f.with_bool(state, String("ominous"), true) {
-            ok(changed) => _ = self.levels[d].set_block_limited(x, y, z, changed, 3, UPDATE_LIMIT),
+            ok(changed) => _ = self.write_block(d, x, y, z, changed, 3),
             err(_) => {},
         }
         self.maps_release(d, lent_maps)
@@ -50073,7 +50324,7 @@ impl Network {
             if next != now {
                 let lent_maps = self.maps_acquire(d)
                 match f.with_name(state, String("vault_state"), next.copy()) {
-                    ok(changed) => _ = self.levels[d].set_block_limited(x, y, z, changed, 3, UPDATE_LIMIT),
+                    ok(changed) => _ = self.write_block(d, x, y, z, changed, 3),
                     err(_) => {},
                 }
                 self.maps_release(d, lent_maps)
@@ -50551,7 +50802,7 @@ impl Network {
             let now = f.get_name(updated, String("creaking_heart_state")) ?? String()
             if updated != state {
                 let lent_maps = self.maps_acquire(d)
-                _ = self.levels[d].set_block_limited(x, y, z, updated, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, updated, 3)
                 self.maps_release(d, lent_maps)
                 if now == "uprooted" {
                     self.levels[d].put_heart(x, y, z, h)
@@ -50984,7 +51235,7 @@ impl Network {
                             err(_) => beside,
                         }
                         let lent_maps = self.maps_acquire(d)
-                        _ = self.levels[d].set_block_limited(nx, ny, nz, faced, 3, UPDATE_LIMIT)
+                        _ = self.write_block(d, nx, ny, nz, faced, 3)
                         self.maps_release(d, lent_maps)
                         return some((nx, ny, nz))
                     }
@@ -54196,7 +54447,7 @@ impl Network {
                                 let amount = mob.living.body.random.next_float() * (high - low) + low
                                 here = self.self_hurt_lent(d, mut mob, name, amount)
                             },
-                            other => self.effect_on_living(d, mut mob.living, p.lv, other, none, mut missing),
+                            other => here = self.effect_on_lent_mob(d, mut mob, p.lv, other, none, mut missing),
                         }
                         continue
                     }
@@ -54369,7 +54620,11 @@ impl Network {
                         self.put_entities(d, after)
                         continue
                     }
-                    self.worn_post_attack(mut con, d, mut mob.living, this, at, p, mut missing)
+                    if writes_blocks(p.what) {
+                        here = self.combat_block_effect(mut con, d, mut mob, p, none, "victim", mut missing)
+                    } else {
+                        self.worn_post_attack(mut con, d, mut mob.living, this, at, p, mut missing)
+                    }
                 }
                 // An `explode` or `run_function` goes off where the iteration comes to it, the
                 // mob and the player who shot back among the others while it does (CAL-547).
@@ -55028,7 +55283,7 @@ impl Network {
         if f.is_a(block, String("DecoratedPotBlock")) {
             match f.with_bool(s.state, String("cracked"), true) {
                 ok(cracked) => {
-                    _ = self.levels[d].set_block_limited(x, y, z, cracked, 260, UPDATE_LIMIT)
+                    _ = self.write_block(d, x, y, z, cracked, 260)
                 },
                 err(_) => {},
             }
@@ -55059,7 +55314,7 @@ impl Network {
             match f.with_int(s.state, String("power"), strength) {
                 ok(on) => {
                     let lent_maps = self.maps_acquire(d)
-                    _ = self.levels[d].set_block_limited(s.x, s.y, s.z, on, 3, UPDATE_LIMIT)
+                    _ = self.write_block(d, s.x, s.y, s.z, on, 3)
                     self.maps_release(d, lent_maps)
                     self.levels[d].schedule_block(block, s.x, s.y, s.z, if arrow { 20 } else { 8 }, 0)
                 },
@@ -55113,7 +55368,7 @@ impl Network {
         match f.with_bool(state, String("lit"), true) {
             ok(on) => {
                 let lent_maps = self.maps_acquire(d)
-                _ = self.levels[d].set_block_limited(x, y, z, on, 11, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, on, 11)
                 self.maps_release(d, lent_maps)
             },
             err(_) => {},
@@ -55597,7 +55852,9 @@ impl Network {
         }
         // A sleeper got up first, `hurtServer`'s `stopSleeping` (CAL-205).
         let woken_at = self.world.game_time
-        self.wake_hurt(d, mut mob, lf.damage, source, ward.immune, woken_at, sounds)
+        let (woken_all, woken_mob) = self.wake_hurt(d, all, mob, lf, source, ward.immune, woken_at, sounds.len())
+        all = woken_all
+        mob = woken_mob
         // What it showed before its hurt, which waits for its tick.
         let shown_before = mob.living.shown.len()
         // A creaking's heart asked as it's hurt, `Creaking.hurtServer` (CAL-951).
@@ -58173,7 +58430,9 @@ impl Network {
             // Each fire too, `createFire`, as it's set (CAL-753).
             for p in pending.places {
                 let lent_maps = self.maps_acquire(d)
+                let navigation = self.begin_block_navigation(d)
                 set_fires(f, mut self.levels[d], [p])
+                _ = self.end_block_navigation(d, navigation)
                 self.maps_release(d, lent_maps)
                 self.renavigate(d)
             }
@@ -58211,7 +58470,9 @@ impl Network {
     fn blow_with_maps(mut self, d: usize, f: Facts, e: Explosion, p: BlockPos, state: u32, b: mut Blown, watery: List<i32>) {
         let acquired = self.levels[d].map_loan == none
         self.maps_to(d, watery)
+        let navigation = self.begin_block_navigation(d)
         let broke = blow_block_state(f, mut self.levels[d], e, p, state, mut b)
+        _ = self.end_block_navigation(d, navigation)
         self.maps_release(d, acquired)
         if broke {
             self.make_drops(d)
@@ -59291,7 +59552,7 @@ impl Network {
         let cobweb = f.default_state(f.block_named(String("minecraft:cobweb")) ?? 0)
         let lent_maps = self.maps_acquire(d)
         for (x, y, z) in places {
-            _ = self.levels[d].set_block_limited(x, y, z, cobweb, 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y, z, cobweb, 3)
             self.levels[d].level_event(3018, x, y, z, 0)
         }
         self.maps_release(d, lent_maps)
@@ -62863,6 +63124,58 @@ impl Network {
         }
         self.living_facts = some(lf)
         return changed
+    }
+
+    fn begin_block_navigation(mut self, d: usize) -> List<NavigationNotice> {
+        var scope = List<NavigationNotice>()
+        if self.dry != none or d >= self.entities.len() or self.entities[d] == none {
+            return scope
+        }
+        if self.movement == none { return scope }
+        // The level has the entities until this write ends. Lend it their navigation
+        // tables too. A caller already holding the living facts gets them back itself.
+        let restore = self.living_facts != none
+        let living = self.living_facts.take() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none }) else return scope
+        let movement = self.movement.take()!
+        let min_y = self.world.dims[d].min_y
+        scope.push(NavigationNotice { entities: self.entities[d].take()!, living: living, restore_living: restore, movement: movement, min_y: min_y })
+        let addr = unsafe { u64(scope.as_ptr().addr()) }
+        self.levels[d].navigation_notice = some((addr, notify_navigation))
+        return scope
+    }
+
+    fn end_block_navigation(mut self, d: usize, scope: own List<NavigationNotice>) -> u32 {
+        var held = scope
+        let notice = held.pop() else return 0
+        self.levels[d].navigation_notice = none
+        let NavigationNotice { entities: entities, living: living, restore_living: restore, movement: movement, recomputed: recomputed, .. } = notice
+        self.entities[d] = some(entities)
+        self.movement = some(movement)
+        if restore {
+            self.living_facts = some(living)
+        }
+        return recomputed
+    }
+
+    fn write_block(mut self, d: usize, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        let scope = self.begin_block_navigation(d)
+        let placed = self.levels[d].set_block_limited(x, y, z, state, flags, UPDATE_LIMIT)
+        _ = self.end_block_navigation(d, scope)
+        return placed
+    }
+
+    fn destroy_level_block(mut self, d: usize, env: Env, x: i32, y: i32, z: i32, drop: bool) -> bool ! Thrown {
+        let scope = self.begin_block_navigation(d)
+        match level_destroy_block(env, mut self.levels[d], x, y, z, drop, none, UPDATE_LIMIT) {
+            ok(changed) => {
+                _ = self.end_block_navigation(d, scope)
+                return changed
+            },
+            err(thrown) => {
+                _ = self.end_block_navigation(d, scope)
+                fail thrown
+            },
+        }
     }
 
     // A wither's bar, `bar`, taken from those who saw it as it goes, `stopSeenByPlayer` (CAL-401).
@@ -72333,12 +72646,16 @@ impl Network {
             if due.fell and not due.visual_only {
                 let (x, y, z) = (mth_floor(due.x), mth_floor(due.y), mth_floor(due.z))
                 if self.levels[d].fire_spreads_at(x, y, z) {
+                    self.entities[d] = some(all)
+                    let navigation = self.begin_block_navigation(d)
                     _ = self.levels[d].strike_fire(x, y, z)
                     if more > 0 {
                         for (fx, fy, fz) in due.fire_offsets {
                             _ = self.levels[d].strike_fire(fx, fy, fz)
                         }
                     }
+                    _ = self.end_block_navigation(d, navigation)
+                    all = self.entities[d].take()!
                     for (cart, slots) in self.levels[d].take_carts_unpacked() {
                         all.list.cart_unpacked(cart, slots)
                     }
@@ -72352,6 +72669,8 @@ impl Network {
             all.list.give_back_bolt(bolt)
             return all
         }
+        self.entities[d] = some(all)
+        let navigation = self.begin_block_navigation(d)
         if self.levels[d].strike_fire(x, y, z) {
             bolt.fires += 1
         }
@@ -72361,6 +72680,8 @@ impl Network {
                 bolt.fires += 1
             }
         }
+        _ = self.end_block_navigation(d, navigation)
+        all = self.entities[d].take()!
         all.list.give_back_bolt(bolt)
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
@@ -75649,7 +75970,7 @@ impl Network {
                         let amount = mob.living.body.random.next_float() * (high - low) + low
                         here = self.self_hurt_mob(mut con, d, mut mob, name, amount)
                     } else {
-                        self.effect_on_living(d, mut mob.living, p.lv, p.what, none, mut missing)
+                        here = self.effect_on_lent_mob(d, mut mob, p.lv, p.what, none, mut missing)
                     }
                     continue
                 }
@@ -75657,7 +75978,11 @@ impl Network {
                     self.mob_damage_player(mut con, mob, name, low, high)
                     continue
                 }
-                self.effect_on_player(mut con, p.lv, p.what, none, mut missing)
+                if writes_blocks(p.what) {
+                    here = self.combat_block_effect(mut con, d, mut mob, p, none, "attacker", mut missing)
+                } else {
+                    self.effect_on_player(mut con, p.lv, p.what, none, mut missing)
+                }
             }
             // An `explode` or `run_function` goes off where the iteration comes to it, the mob
             // and the player back among the others while it does (CAL-547).
@@ -75725,6 +76050,8 @@ impl Network {
                         // Done to the player themselves, whose gear it is (CAL-493).
                         if let Attacked.Damage(name, low, high) = p.what.copy() {
                             self.self_damage(mut con, name, low, high)
+                        } else if ad == d and writes_blocks(p.what) {
+                            here = self.combat_block_effect(mut con, d, mut m, p, me, "attacker", mut missing)
                         } else {
                             self.effect_on_player(mut con, p.lv, p.what, me, mut missing)
                         }
@@ -75746,12 +76073,14 @@ impl Network {
                             let amount = m.living.body.random.next_float() * (high - low) + low
                             m = self.thorns_on(mut con, ad, m, name, amount, mut missing)
                         },
-                        other => self.effect_on_living(ad, mut m.living, p.lv, other, me, mut missing),
+                        other => here = self.effect_on_lent_mob(ad, mut m, p.lv, other, me, mut missing),
                     }
                 }
                 // An `explode` or `run_function` goes off where the iteration comes to it, the
                 // mob and the player back among the others while it does (CAL-547).
-                here = self.con_mob_bursts(mut con, ad, mut m)
+                if here {
+                    here = self.con_mob_bursts(mut con, ad, mut m)
+                }
             }
         }
         for w in missing {
@@ -78071,7 +78400,7 @@ impl Network {
                 for width in 0..2 {
                     for height in -1..3 {
                         let state = if height < 0 { obsidian } else { air }
-                        _ = self.levels[d].set_block_limited(site.x + width * sx + across * cx, site.y + height, site.z + width * sz + across * cz, state, 3, UPDATE_LIMIT)
+                        _ = self.write_block(d, site.x + width * sx + across * cx, site.y + height, site.z + width * sz + across * cz, state, 3)
                     }
                 }
             }
@@ -78079,13 +78408,13 @@ impl Network {
         for width in -1..3 {
             for height in -1..4 {
                 if width == -1 or width == 2 or height == -1 or height == 3 {
-                    _ = self.levels[d].set_block_limited(site.x + width * sx, site.y + height, site.z + width * sz, obsidian, 3, UPDATE_LIMIT)
+                    _ = self.write_block(d, site.x + width * sx, site.y + height, site.z + width * sz, obsidian, 3)
                 }
             }
         }
         for width in 0..2 {
             for height in 0..3 {
-                _ = self.levels[d].set_block_limited(site.x + width * sx, site.y + height, site.z + width * sz, portal, 18, UPDATE_LIMIT)
+                _ = self.write_block(d, site.x + width * sx, site.y + height, site.z + width * sz, portal, 18)
             }
         }
         self.maps_release(d, lent_maps)
@@ -79382,6 +79711,27 @@ impl Network {
         return BedRule.of(self.world.dims[d].environment.rule_of(v), straw)
     }
 
+    fn prepare_straw_leave(mut self, d: usize) {
+        let at = straw_bed_rule()
+        let rain = self.world.dims[d].weather.rain_level()
+        let thunder = self.world.dims[d].weather.thunder_level()
+        let value = self.world.dims[d].environment.value(at, self.world.clocks, rain, thunder)
+        self.levels[d].straw_leave_default = BedRule.of(self.world.dims[d].environment.rule_of(value), true).destroy_on_leave
+        self.levels[d].straw_leave_biomes.clear()
+        if not self.biomes_set(d, at) {
+            return
+        }
+        for i in 0..self.world.mobs[d].attributes.value.len() {
+            let biome = self.world.mobs[d].attributes.value[i].copy()
+            var destroy: bool? = none
+            if self.world.dims[d].environment.sets(at, biome) {
+                let biome_value = self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder)
+                destroy = some(BedRule.of(self.world.dims[d].environment.rule_of(biome_value), true).destroy_on_leave)
+            }
+            self.levels[d].straw_leave_biomes.push(destroy)
+        }
+    }
+
     // Whether some biome sets the environment attribute `at`, as the level `d` has the biomes,
     // so `getValue` at a place reads the biome there, `isAffectedByPosition` (CAL-1177).
     fn biomes_set(self, d: usize, at: usize) -> bool {
@@ -79423,16 +79773,18 @@ impl Network {
         if straw {
             self.levels[d].play_sound(x, y, z, String("block.straw_bed.break_leave"), 1.0f32, 1.0f32)
             let lent_maps = self.maps_acquire(d)
-            _ = self.levels[d].set_block_limited(x, y, z, f.ids.air_state, 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y, z, f.ids.air_state, 3)
             self.maps_release(d, lent_maps)
             return
         }
         let block = f.block(state)
         let lent_maps = self.maps_acquire(d)
+        let navigation = self.begin_block_navigation(d)
         match remove_block(f, mut self.levels[d], x, y, z) {
             ok(_) => {},
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
+        _ = self.end_block_navigation(d, navigation)
         let facing = match facing_of(f, state) {
             ok(v) => v,
             err(_) => NORTH,
@@ -79440,10 +79792,12 @@ impl Network {
         let (fx, fz) = (x - step_x(facing), z - step_z(facing))
         if let foot = self.block_at(d, f, fx, y, fz) {
             if f.block(foot) == block {
+                let foot_navigation = self.begin_block_navigation(d)
                 match remove_block(f, mut self.levels[d], fx, y, fz) {
                     ok(_) => {},
                     err(thrown) => self.levels[d].unimplemented(thrown.message),
                 }
+                _ = self.end_block_navigation(d, foot_navigation)
             }
         }
         self.maps_release(d, lent_maps)
@@ -79459,39 +79813,38 @@ impl Network {
     // `stopSleeping` (CAL-205): got up where the blocks about its bed have room, `wake_for_hurt`,
     // and its bed set free there and then, as `kick_villager` sets it, not with the rest of what
     // it shows.
-    fn wake_hurt(mut self, d: usize, mob: mut Mob, types: DamageTypes, source: Damage, immune: bool, now: i64, sounds: List<EntitySound>) {
-        if mob.living.sleeping == none {
-            return
+    fn wake_hurt(mut self, d: usize, es: own LevelEntities, asleep: own Mob, lf: LivingFacts, source: Damage, immune: bool, now: i64, heard: usize) -> (LevelEntities, Mob) {
+        var mob = asleep
+        if not mob.wakes_for_hurt(lf.damage, source, immune) {
+            return (es, mob)
         }
-        let shared = self.levels[d].shared_env() else return
+        let shared = self.levels[d].shared_env() else return (es, mob)
         let Env { facts: f, .. } = shared.value
+        let (x, y, z) = mob.living.sleeping!
         if self.movement == none {
             self.movement = some(MovementStates.new(f))
         }
-        let held = self.movement.take() else return
-        let before = mob.living.shown.len()
-        mob.wake_for_hurt(types, source, immune, f, held, self.levels[d], now, sounds)
-        self.movement = some(held)
-        var kept = List<Shown>()
-        var kept_after = List<usize>()
-        for n in 0..mob.living.shown.len() {
-            if n >= before {
-                if let Shown.Bed((x, y, z, occupied)) = mob.living.shown[n] {
-                    if occupied {
-                        let lent_maps = self.maps_acquire(d)
-                        self.levels[d].set_bed(x, y, z, true)
-                        self.maps_release(d, lent_maps)
-                    } else {
-                        self.mob_left_bed(d, x, y, z, true)
-                    }
-                    continue
-                }
-            }
-            kept.push(mob.living.shown[n].copy())
-            kept_after.push(mob.living.shown_after[n])
+        self.prepare_straw_leave(d)
+        let state = self.levels[d].collision_state(x, y, z) ?? f.ids.air_state
+        let destroy = f.is_a(f.block(state), "StrawBedBlock") and self.levels[d].straw_destroys_on_leave(x, y, z)
+        let maps = self.maps_acquire(d)
+        var all = es
+        var wake = all.list.take_wake_ctx(some(write_mob_wake_bed))
+        mob.finish_hurt_wake_in(lf, f, self.movement!, mut self.levels[d], mut all.list, mut wake, now, heard)
+        all.list.path_types = some(wake.cache)
+        self.maps_release(d, maps)
+        if destroy and not self.levels[d].has_drops() {
+            self.send_level_events(d)
         }
-        mob.living.shown = kept
-        mob.living.shown_after = kept_after
+        return (all, mob)
+    }
+
+    fn write_bed(mut self, d: usize, x: i32, y: i32, z: i32, occupied: bool) {
+        let lent_maps = self.maps_acquire(d)
+        let navigation = self.begin_block_navigation(d)
+        self.levels[d].set_bed(x, y, z, occupied)
+        _ = self.end_block_navigation(d, navigation)
+        self.maps_release(d, lent_maps)
     }
 
     // A mob's bed at x, y, z set free as it gets up, `stopSleeping`'s `setBlockAndUpdate`, then the
@@ -79500,9 +79853,7 @@ impl Network {
     // then air (CAL-1331); any other bed's does nothing. Where `flush` is false, a player's use of
     // the bed kicked it out, and the caller sends what's heard with that player's connection.
     fn mob_left_bed(mut self, d: usize, x: i32, y: i32, z: i32, flush: bool) {
-        let lent_bed = self.maps_acquire(d)
-        self.levels[d].set_bed(x, y, z, false)
-        self.maps_release(d, lent_bed)
+        self.write_bed(d, x, y, z, false)
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let state = self.block_at(d, f, x, y, z) else return
@@ -79518,7 +79869,7 @@ impl Network {
                 }
             }
             let lent_straw = self.maps_acquire(d)
-            _ = self.levels[d].set_block_limited(x, y, z, f.ids.air_state, 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y, z, f.ids.air_state, 3)
             self.maps_release(d, lent_straw)
             // What its going brings, its foot's breaking, heard as it happens.
             if flush {
@@ -79536,6 +79887,8 @@ impl Network {
     // meets its block, as `getEntitiesOfClass` finds them, woken, `stopSleeping`, and its bed set
     // free; whether there was one.
     fn kick_villager(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+        self.prepare_straw_leave(d)
+        let lf = self.living_facts.copy() else return false
         let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         if self.movement == none {
@@ -79549,7 +79902,10 @@ impl Network {
         var shown = List<Shown>()
         for id in es.list.find_living(b, -1) {
             var mob = es.list.lend_mob(id) else continue
-            if mob.kicked_out(f, m, self.levels[d]) {
+            var wake_ctx = es.list.take_wake_ctx(some(write_mob_wake_bed))
+            let got_up = mob.kicked_out(lf, f, m, mut self.levels[d], mut es.list, mut wake_ctx)
+            es.list.path_types = some(wake_ctx.cache)
+            if got_up {
                 kicked = true
                 shown = mob.living.shown.copy()
                 mob.living.shown.clear()
@@ -79565,9 +79921,7 @@ impl Network {
         for s in shown {
             if let Shown.Bed((sx, sy, sz, occupied)) = s {
                 if occupied {
-                    let lent_maps = self.maps_acquire(d)
-                    self.levels[d].set_bed(sx, sy, sz, true)
-                    self.maps_release(d, lent_maps)
+                    self.write_bed(d, sx, sy, sz, true)
                 } else {
                     self.mob_left_bed(d, sx, sy, sz, false)
                 }
@@ -79734,9 +80088,7 @@ impl Network {
         if con.player.vehicle != none {
             self.stop_riding_now(d, mut con)
         }
-        let lent_maps = self.maps_acquire(d)
-        self.levels[d].set_bed(x, y, z, true)
-        self.maps_release(d, lent_maps)
+        self.write_bed(d, x, y, z, true)
         con.player.entity_data.set(POSE_ID, Value.Number(SLEEPING))
         con.player.sleeping = some((x, y, z))
         con.player.entity_data.set(SLEEPING_POS, Value.Pos(x, y, z))
@@ -79778,9 +80130,7 @@ impl Network {
                             ok(v) => v,
                             err(_) => NORTH,
                         }
-                        let lent_bed = self.maps_acquire(d)
-                        self.levels[d].set_bed(bx, by, bz, false)
-                        self.maps_release(d, lent_bed)
+                        self.write_bed(d, bx, by, bz, false)
                         self.make_drops_for(mut con)
                         // `onStopSleeping`: a straw bed's `destroyBed`, its sound heard as it's
                         // played; any other's does nothing.
@@ -79789,7 +80139,7 @@ impl Network {
                             self.levels[d].play_sound(bx, by, bz, String("block.straw_bed.break_leave"), 1.0f32, 1.0f32)
                             self.send_level_events_with(d, mut con)
                             let lent_straw = self.maps_acquire(d)
-                            _ = self.levels[d].set_block_limited(bx, by, bz, f.ids.air_state, 3, UPDATE_LIMIT)
+                            _ = self.write_block(d, bx, by, bz, f.ids.air_state, 3)
                             self.maps_release(d, lent_straw)
                             // What its going brings, its foot's breaking, heard as it happens.
                             self.make_drops_for(mut con)
@@ -80055,6 +80405,10 @@ impl Network {
     }
 
     fn inventory_click_cancelled(mut self, con: mut Connection, slot: i32, button: i32, action: i32, contents: own List<Tag?>) -> bool {
+        let carried = match con.player.container {
+            some(open) => open.menu.carried.copy(),
+            none => con.player.menu.carried.copy(),
+        }
         let lent = self.lend_player(con)
         if not lent { return false }
         var fields = JavaHashMap<String, Tag>()
@@ -80062,6 +80416,7 @@ impl Network {
         fields.insert(String("slot"), Tag.Int(slot))
         fields.insert(String("button"), Tag.Int(button))
         fields.insert(String("action"), Tag.Int(action))
+        if let item = carried { fields.insert(String("carried"), item) }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_INVENTORY_CLICK, fields, true, some(contents))
         self.take_lent(mut con, lent)
         return outcome.cancelled
@@ -80546,6 +80901,7 @@ impl Network {
         let items = self.items.take() else return some(0)
         var missing = List<String>()
         let lent_maps = self.maps_acquire(d)
+        let navigation = self.begin_block_navigation(d)
         let used = match use_item_on(f, p, items, mut self.levels[d], state, x, y, z, who, mut handed, mut missing, mut self.adventure_kept) {
             ok(u) => u,
             err(thrown) => {
@@ -80553,6 +80909,7 @@ impl Network {
                 Used.Done
             },
         }
+        _ = self.end_block_navigation(d, navigation)
         self.maps_release(d, lent_maps)
         self.items = some(items)
         var done = 0
@@ -80569,6 +80926,7 @@ impl Network {
                 } else if who.hand == 0 {
                     let now = self.block_at(d, f, x, y, z) ?? state
                     let lent_without = self.maps_acquire(d)
+                    let navigation_without = self.begin_block_navigation(d)
                     let without = match use_without_item(f, p, mut self.levels[d], now, x, y, z, who, mut handed, mut missing) {
                         ok(u) => u,
                         err(thrown) => {
@@ -80576,6 +80934,7 @@ impl Network {
                             Used.Done
                         },
                     }
+                    _ = self.end_block_navigation(d, navigation_without)
                     self.maps_release(d, lent_without)
                     match without {
                         Used.Refused => return none,
@@ -80906,7 +81265,7 @@ impl Network {
         match f.with_name(state, String("vault_state"), String(VAULT_UNLOCKING)) {
             ok(changed) => {
                 let lent_maps = self.maps_acquire(d)
-                _ = self.levels[d].set_block_limited(x, y, z, changed, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, changed, 3)
                 self.maps_release(d, lent_maps)
             },
             err(_) => {},
@@ -81178,7 +81537,7 @@ impl Network {
         for (x, y, z) in self.test_boundary(b, pos) {
             let here = self.block_at(d, f, x, y, z) ?? f.ids.air_state
             if f.block(here) == barrier {
-                _ = self.levels[d].set_block_limited(x, y, z, f.ids.air_state, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, f.ids.air_state, 3)
             }
         }
         self.heard_now(d)
@@ -81229,7 +81588,7 @@ impl Network {
         let (low, high) = structure_box(pos, 0, (w, h, depth))
         self.clear_test_space(d, low, high)
         let block = f.default_state(f.block_named(String("minecraft:test_instance_block")) ?? 0)
-        _ = self.levels[d].set_block_limited(x, y, z, block, 3, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, block, 3)
         var made = TestBlock { test: some(id.to_string()), size: (w, h, depth) }
         made.rotation = NONE
         self.set_test_block(d, x, y, z, made.copy())
@@ -81238,7 +81597,7 @@ impl Network {
         let bedrock = f.default_state(f.ids.bedrock)
         for bz in sz..sz + depth {
             for bx in sx..sx + w {
-                _ = self.levels[d].set_block_limited(bx, sy, bz, bedrock, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, bx, sy, bz, bedrock, 3)
             }
         }
         self.heard_now(d)
@@ -81416,7 +81775,7 @@ impl Network {
             let (_, (low, high)) = self.test_boxes(b.copy(), pos)
             self.clear_test_space(d, low, high)
             self.remove_test_barriers(d, b, pos)
-            match level_destroy_block(shared.value, mut self.levels[d], p.x, p.y, p.z, false, none, UPDATE_LIMIT) {
+            match self.destroy_level_block(d, shared.value, p.x, p.y, p.z, false) {
                 ok(_) => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
@@ -81775,7 +82134,9 @@ impl Network {
             }
             return false
         }
+        let navigation = self.begin_block_navigation(d)
         _ = self.levels[d].place_template(tp, x, y, z, bounds, mut lines)
+        _ = self.end_block_navigation(d, navigation)
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -81987,7 +82348,7 @@ impl Network {
                     self.clear_test_space(d, low, high)
                 }
                 if let shared = self.levels[d].shared_env() {
-                    match level_destroy_block(shared.value, mut self.levels[d], x, y, z, false, none, UPDATE_LIMIT) {
+                    match self.destroy_level_block(d, shared.value, x, y, z, false) {
                         ok(_) => {},
                         err(thrown) => self.levels[d].unimplemented(thrown.message),
                     }
@@ -82106,7 +82467,7 @@ impl Network {
         let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
         let block = f.default_state(f.block_named(String("minecraft:test_instance_block")) ?? 0)
-        _ = self.levels[d].set_block_limited(x, y, z, block, 3, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, block, 3)
         self.heard_now(d)
         if self.test_block_at(d, x, y, z) == none {
             return false
@@ -82148,7 +82509,7 @@ impl Network {
         for (x, y, z) in self.test_boundary(b, pos) {
             let here = self.block_at(d, f, x, y, z) ?? f.ids.air_state
             if f.block(here) != test_block {
-                _ = self.levels[d].set_block_limited(x, y, z, barrier, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, barrier, 3)
             }
         }
         self.heard_now(d)
@@ -83092,7 +83453,7 @@ impl Network {
         match f.with_name(f.default_state(carved_block), "facing", direction_name(toward)) {
             ok(carved) => {
                 let lent_maps = self.maps_acquire(d)
-                _ = self.levels[d].set_block_limited(x, y, z, carved, 11, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, carved, 11)
                 self.maps_release(d, lent_maps)
             },
             err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -83158,7 +83519,7 @@ impl Network {
         }
         if self.smoked(d, f, x, y, z) {
             let lent_maps = self.maps_acquire(d)
-            _ = self.levels[d].set_block_limited(x, y, z, reset, 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y, z, reset, 3)
             self.maps_release(d, lent_maps)
             return
         }
@@ -83180,7 +83541,7 @@ impl Network {
             self.anger_nearby_bees(d, x, y, z, con)
         }
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(x, y, z, reset, 3, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, reset, 3)
         self.maps_release(d, lent_maps)
         if let m = tags {
             let who = Breaker { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, sedated: false, targetable: self.targetable(con) }
@@ -83340,7 +83701,7 @@ impl Network {
         let me = con.player.entity_id
         let source = event_source_of(con)
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(x, y, z, waxed, 11, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, waxed, 11)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         self.post_change(d, f, x, y, z, source, waxed)
@@ -83412,7 +83773,7 @@ impl Network {
             self.send_level_events_with(d, mut con)
         }
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(px, py, pz, placed, if charge { 3 } else { 11 }, UPDATE_LIMIT)
+        _ = self.write_block(d, px, py, pz, placed, if charge { 3 } else { 11 })
         self.maps_release(d, lent_maps)
         let kind = if lit { "minecraft:block_change" } else { "minecraft:block_place" }
         let (gx, gy, gz) = if charge { (px, py, pz) } else { (x, y, z) }
@@ -83476,7 +83837,7 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(x, y, z, f.default_state(mud), 3, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, f.default_state(mud), 3)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
@@ -83688,7 +84049,7 @@ impl Network {
             match f.with_int(state, String("dusted"), after) {
                 ok(dusted) => {
                     let lent_maps = self.maps_acquire(d)
-                    _ = self.levels[d].set_block_limited(x, y, z, dusted, 3, UPDATE_LIMIT)
+                    _ = self.write_block(d, x, y, z, dusted, 3)
                     self.maps_release(d, lent_maps)
                 },
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -83784,7 +84145,7 @@ impl Network {
         let into = if name == "minecraft:suspicious_gravel" { "minecraft:gravel" } else if name == "minecraft:suspicious_sand" { "minecraft:sand" } else { "minecraft:air" }
         let block = f.block_named(String(into)) else return
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(x, y, z, f.default_state(block), 3, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, f.default_state(block), 3)
         self.maps_release(d, lent_maps)
     }
 
@@ -83816,7 +84177,7 @@ impl Network {
         self.levels[d].play_sound_from(me, x, y, z, String("block.growing_plant.crop"), 1.0f32, 1.0f32)
         self.send_level_events_with(d, mut con)
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(x, y, z, grown, 3, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, grown, 3)
         self.maps_release(d, lent_maps)
         self.post_change(d, f, x, y, z, source, grown)
         // Flush synchronous neighbor drops and events before `hurtAndBreak` (CAL-1466).
@@ -83876,7 +84237,7 @@ impl Network {
         let now = pick.get(state)
         let next = if c.sneaking { (now + pick.count - 1) % pick.count } else { (now + 1) % pick.count }
         let changed = pick.set(state, next)
-        _ = self.levels[d].set_block_limited(x, y, z, changed, 18, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, changed, 18)
         self.send_level_events(d)
         let shown = Component.translatable("item.minecraft.debug_stick.update", [Component.literal(f.codec.prop_name(pick)), Component.literal(f.codec.value_name(pick, next))])
         self.send(mut con, ClientboundSystemChat { content: shown, overlay: true }, State.Play)
@@ -84086,7 +84447,7 @@ impl Network {
         let me = con.player.entity_id
         let source = event_source_of(con)
         let lent_maps = self.maps_acquire(d)
-        _ = self.levels[d].set_block_limited(x, y, z, state, 11, UPDATE_LIMIT)
+        _ = self.write_block(d, x, y, z, state, 11)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         if let sound = t.sound {
@@ -85086,9 +85447,9 @@ impl Network {
         if kind == "DoubleHighBlockItem" {
             let above = self.block_at(d, f, c.x, c.y + 1, c.z) ?? f.ids.air_state
             let left = if f.is_water(above) { f.default_state(f.ids.water) } else { f.ids.air_state }
-            _ = self.levels[d].set_block_limited(c.x, c.y + 1, c.z, left, 27, UPDATE_LIMIT)
+            _ = self.write_block(d, c.x, c.y + 1, c.z, left, 27)
         }
-        if not self.levels[d].set_block_limited(c.x, c.y, c.z, state, 11, UPDATE_LIMIT) {
+        if not self.write_block(d, c.x, c.y, c.z, state, 11) {
             self.maps_release(d, lent_maps)
             return false
         }
@@ -85105,7 +85466,7 @@ impl Network {
                     }
                 }
                 if next != placed {
-                    _ = self.levels[d].set_block_limited(c.x, c.y, c.z, next, 2, UPDATE_LIMIT)
+                    _ = self.write_block(d, c.x, c.y, c.z, next, 2)
                     placed = next
                 }
             }
@@ -85206,7 +85567,7 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         if f.codec.blocks.name(f.block(state)) == "minecraft:test_block" {
             let next = f.try_name(state, String("mode"), String(mode))
-            _ = self.levels[d].set_block_limited(x, y, z, next, 2, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y, z, next, 2)
         }
         self.levels[d].set_block_entity_key(x, y, z, "message", Tag.Str(t.message.copy()))
         // `setChanged`, the comparators by it told (CAL-1081).
@@ -86041,11 +86402,11 @@ impl Network {
         let (x, y, z) = (c.x, c.y, c.z)
         if kind == "AbstractBedBlock" {
             let facing = try facing_of(f, state)
-            _ = self.levels[d].set_block_limited(x + step_x(facing), y, z + step_z(facing), try f.with_name(state, "part", String("head")), 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x + step_x(facing), y, z + step_z(facing), try f.with_name(state, "part", String("head")), 3)
             return
         }
         if kind == "DoorBlock" {
-            _ = self.levels[d].set_block_limited(x, y + 1, z, try f.with_name(state, "half", String("upper")), 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y + 1, z, try f.with_name(state, "half", String("upper")), 3)
             return
         }
         if kind == "DoublePlantBlock" or kind == "SmallDripleafBlock" {
@@ -86057,7 +86418,7 @@ impl Network {
                 let above = try self.levels[d].state(f, x, y + 1, z)
                 upper = try f.with_bool(upper, "waterlogged", f.fluid_in(above, "minecraft:water"))
             }
-            _ = self.levels[d].set_block_limited(x, y + 1, z, upper, 3, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y + 1, z, upper, 3)
             return
         }
         if kind == "PistonBaseBlock" {
@@ -86095,7 +86456,7 @@ impl Network {
             // data holds a record has one, flags 2.
             if let Tag.Compound(m) = component_of(c.held.copy(), "minecraft:block_entity_data") ?? Tag.End {
                 if m.contains("RecordItem") {
-                    _ = self.levels[d].set_block_limited(x, y, z, try f.with_bool(state, "has_record", true), 2, UPDATE_LIMIT)
+                    _ = self.write_block(d, x, y, z, try f.with_bool(state, "has_record", true), 2)
                 }
             }
             return
@@ -86106,7 +86467,7 @@ impl Network {
             match mossy_topper(f, mut self.levels[d], block, x, y, z) {
                 ok(topper) => {
                     if not f.is_air(topper) {
-                        _ = self.levels[d].set_block_limited(x, y + 1, z, topper, 3, UPDATE_LIMIT)
+                        _ = self.write_block(d, x, y + 1, z, topper, 3)
                     }
                 },
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -87467,13 +87828,15 @@ impl Network {
         let refusing = preview and self.cancellable_loot()
         let plant = f.is_a(block, "DoublePlantBlock")
         self.lend_breaking_player(con, d, tables)
+        let navigation = self.begin_block_navigation(d)
         if as_broken != state {
-            _ = self.levels[d].set_block_limited(x, y, z, as_broken, 260, UPDATE_LIMIT)
+            _ = self.write_block(d, x, y, z, as_broken, 260)
         }
         self.levels[d].refusing_drops = refusing and plant
         let adjusted = match will_destroy_body(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
             ok(r) => r,
             err(thrown) => {
+                _ = self.end_block_navigation(d, navigation)
                 self.levels[d].refusing_drops = false
                 self.take_back_entity(d)
                 self.maps_release(d, lent_maps)
@@ -87481,6 +87844,7 @@ impl Network {
                 return false
             },
         }
+        _ = self.end_block_navigation(d, navigation)
         self.levels[d].refusing_drops = false
         if self.levels[d].drops_refused {
             self.take_back_entity(d)
@@ -87493,15 +87857,18 @@ impl Network {
         if f.tag(String("minecraft:guarded_by_piglins")).contains(f.block(adjusted)) {
             self.anger_piglins(con, d, false, preview)
         }
+        let navigation_finish = self.begin_block_navigation(d)
         let changed = match finish_break_block(shared.value, mut self.levels[d], as_broken, adjusted, x, y, z, by) {
             ok(r) => r,
             err(thrown) => {
+                _ = self.end_block_navigation(d, navigation_finish)
                 self.take_back_entity(d)
                 self.maps_release(d, lent_maps)
                 self.levels[d].unimplemented(thrown.message)
                 return false
             },
         }
+        _ = self.end_block_navigation(d, navigation_finish)
         self.take_back_entity(d)
         self.maps_release(d, lent_maps)
         if preview { self.levels[d].mining_maps = outer_maps }
@@ -87615,10 +87982,12 @@ impl Network {
             let sedated = hive and self.smoked(d, f, x, y, z)
             let breaker = Breaker { id: con.player.entity_id, x: con.player.x, y: con.player.y, z: con.player.z, sedated: sedated, targetable: self.targetable(con) }
             let lent_destroy = self.maps_acquire(d)
+            let navigation_drops = self.begin_block_navigation(d)
             match player_destroy(shared.value, mut self.levels[d], adjusted, x, y, z, be, keeps_ice, keeps_bees, breaker) {
                 ok => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
+            _ = self.end_block_navigation(d, navigation_drops)
             self.maps_release(d, lent_destroy)
             if hive {
                 // The bees it let out made then, as `addFreshEntity` makes them, with what it
@@ -90198,7 +90567,7 @@ impl Network {
     // is theirs, `self_damage`; on what's lent out, it stops there, `at.hurt`, for the caller to
     // hurt it (CAL-584). It stops after an `explode` or a `run_function`, `at` saying how far it
     // got, for the caller to give back what it lent while it goes off, then go on (CAL-547).
-    fn post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, at: mut PostCursor, kind: i32, through: LootEntity?) {
+    fn post_attack(mut self, con: mut Connection, d: usize, living: mut Living, this: LootEntity, at: mut PostCursor, kind: i32, through: LootEntity?, restore_mob: bool) {
         let shared = self.levels[d].world_loot() else {
             at.done = true
             return
@@ -90254,9 +90623,13 @@ impl Network {
                         continue
                     }
                 }
-                self.worn_post_attack(mut con, d, mut living, this, slot, p, mut missing)
+                if restore_mob and writes_blocks(p.what) {
+                    at.block_effect = some((p.copy(), none))
+                } else {
+                    self.worn_post_attack(mut con, d, mut living, this, slot, p, mut missing)
+                }
             }
-            if hurt_self {
+            if hurt_self or at.block_effect != none {
                 stopped = true
             } else if at.worn.done {
                 at.slot += 1
@@ -90290,6 +90663,10 @@ impl Network {
                 continue
             }
             let p = done[i].copy()
+            if restore_mob and writes_blocks(p.what) {
+                at.block_effect = some((p.copy(), me))
+                continue
+            }
             if let Attacked.ItemDamage(by) = p.what.copy() {
                 self.weapon_wear(mut con, truncated(by))
                 continue
@@ -90342,7 +90719,15 @@ impl Network {
         var at = PostCursor { weapon: weapon.copy() }
         var here = true
         while here and not at.done {
-            self.post_attack(mut con, d, mut mob.living, it.copy(), mut at, kind, through.copy())
+            self.post_attack(mut con, d, mut mob.living, it.copy(), mut at, kind, through.copy(), true)
+            if let (effect, cause) = at.block_effect.take() {
+                var missing = List<String>()
+                let still_here = self.combat_block_effect(mut con, d, mut mob, effect, cause, "victim", mut missing)
+                for m in missing {
+                    self.levels[d].unimplemented(m)
+                }
+                if not still_here { return false }
+            }
             if let (name, amount) = at.hurt.take() {
                 if at.hurt_self {
                     // What it wears on itself, caused by itself (CAL-598).
@@ -90465,7 +90850,7 @@ impl Network {
         var here = true
         var gone = was_gone
         while here and not at.done {
-            self.post_attack(mut con, d, mut stand.living, it.copy(), mut at, kind, none)
+            self.post_attack(mut con, d, mut stand.living, it.copy(), mut at, kind, none, false)
             if let (name, _) = at.hurt.take() {
                 let by_itself = at.hurt_self
                 at.hurt_self = false
@@ -92927,7 +93312,9 @@ impl Network {
         // prices by as it's hurt (CAL-488).
         mob.tell_hero(con.player.entity_id, hero_of(con.player.effects))
         // A sleeper got up first, `hurtServer`'s `stopSleeping` (CAL-205).
-        self.wake_hurt(d, mut mob, lf.damage, source, ward.immune, now, sounds)
+        let (woken_es, woken_mob) = self.wake_hurt(d, es, mob, lf, source, ward.immune, now, sounds.len())
+        es = woken_es
+        mob = woken_mob
         let shown_before = mob.living.shown.len()
         // A creaking's heart asked as it's hurt, `Creaking.hurtServer` (CAL-951).
         self.protect_creaking(d, mut mob)
@@ -98843,7 +99230,7 @@ impl Network {
                 loot.set_language(self.lang.copy())
                 t.loot = some(Shared(loot))
                 if let b = r.value.find_builtin(String("block")) {
-                    let states = StateCodec.new(r.value.builtin[b])
+                    let states = self.command_block_states(r.value.builtin[b])
                     let entities = self.block_entity_blocks(states)
                     var tags = List<BlockTag>()
                     for tag in r.value.builtin[b].tags {
@@ -99791,6 +100178,13 @@ impl Network {
             self.profiler.record_function_since(fn_name, fn_t0)
         }
         pop_context()
+    }
+
+    fn command_block_states(self, builtin: Registry) -> StateCodec {
+        for dim in self.world.dims {
+            if let context = dim.context { return context.format.states.copy() }
+        }
+        return StateCodec.new(builtin)
     }
 
     // The blocks whose default states have block entities, `hasBlockEntity`, as `block_state`
@@ -105339,7 +105733,7 @@ impl Network {
             self.sequences_to(fd)
             let lent_src = self.maps_acquire(fd)
             for (x, y, z) in clear {
-                _ = self.levels[fd].set_block_limited(x, y, z, barrier, flags | 816, UPDATE_LIMIT)
+                _ = self.write_block(fd, x, y, z, barrier, flags | 816)
                 self.renavigate(fd)
             }
             let standard = if strict { flags } else { 3 }
@@ -105348,7 +105742,7 @@ impl Network {
                 if not strict {
                     self.neighbour_chunks_now(fd, x, z)
                 }
-                _ = self.levels[fd].set_block_limited(x, y, z, air, standard, UPDATE_LIMIT)
+                _ = self.write_block(fd, x, y, z, air, standard)
                 self.renavigate(fd)
             }
             self.maps_release(fd, lent_src)
@@ -105371,7 +105765,7 @@ impl Network {
         while i > 0 {
             i -= 1
             let (x, y, z, _, _, _) = all[i].copy()
-            _ = self.levels[td].set_block_limited(x, y, z, barrier, flags | 816, UPDATE_LIMIT)
+            _ = self.write_block(td, x, y, z, barrier, flags | 816)
             self.renavigate(td)
         }
         var count = 0
@@ -105380,7 +105774,7 @@ impl Network {
             if not strict {
                 self.neighbour_chunks_now(td, x, z)
             }
-            if self.levels[td].set_block_limited(x, y, z, state, flags, UPDATE_LIMIT) {
+            if self.write_block(td, x, y, z, state, flags) {
                 count += 1
             }
             self.renavigate(td)
@@ -105410,7 +105804,7 @@ impl Network {
                     }
                 }
             }
-            _ = self.levels[td].set_block_limited(x, y, z, state, flags, UPDATE_LIMIT)
+            _ = self.write_block(td, x, y, z, state, flags)
             self.renavigate(td)
         }
         if not strict {
@@ -112997,7 +113391,7 @@ impl Network {
             }
         }
         let lent_maps = self.maps_acquire(d)
-        var placed = self.levels[d].set_block_limited(x, y, z, state, flags, UPDATE_LIMIT)
+        var placed = self.write_block(d, x, y, z, state, flags)
         self.maps_release(d, lent_maps)
         // The block entity there loaded from the NBT given, where it's a compound and there's
         // one, `loadWithComponents`, which changes it where what it saves changed (D592).
@@ -113050,6 +113444,7 @@ impl Network {
         let now = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let block = f.block(now)
         let lent_maps = self.maps_acquire(d)
+        let navigation = self.begin_block_navigation(d)
         if f.block(old) != block {
             match after_removal(shared.value, mut self.levels[d], old, x, y, z, false) {
                 ok => {},
@@ -113063,6 +113458,7 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
         }
+        _ = self.end_block_navigation(d, navigation)
         self.maps_release(d, lent_maps)
         self.heard_now(d)
     }
@@ -113191,7 +113587,9 @@ impl Network {
         }
         // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
         self.sequences_to(d)
+        let navigation = self.begin_block_navigation(d)
         let placed = self.levels[d].place_template(tp, x, y, z, bounds, mut lines)
+        _ = self.end_block_navigation(d, navigation)
         for e in lines {
             self.logs.push(e.copy())
         }
@@ -113435,7 +113833,7 @@ impl Network {
             if not f.is_air(here) {
                 self.neighbour_chunks_now(d, x, z)
             }
-            match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
+            match self.destroy_level_block(d, shared.value, x, y, z, true) {
                 ok(_) => {},
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
@@ -114443,15 +114841,67 @@ impl Network {
         return String()
     }
 
+    pub fn start_nav_probe_for_test(mut self, d: usize, at: BlockPos) {
+        if let es = mut self.entities[d] {
+            es.list.nav_probe_for_test = some(at)
+        }
+    }
+
+    pub fn enderman_place_for_test(mut self, d: usize, id: i32, x: i32, y: i32, z: i32, carried: u32) {
+        var es = self.take_entities(d)
+        if let held = es.list.lend_mob(id) {
+            var mob = held
+            mob.set_carried(some(carried), none)
+            es.list.give_back_mob(mob)
+        }
+        let all = self.show(es, d, id, Shown.Left((x, y, z)))
+        self.put_entities(d, all)
+    }
+
+    pub fn nav_probe_states_for_test(self, d: usize) -> List<u32> {
+        return self.entities[d]!.list.nav_probe_states_for_test.copy()
+    }
+
+    pub fn bed_notices_for_test(mut self, d: usize, head: BlockPos) -> List<BlockPos> {
+        return self.bed_write_states_for_test(d, head).map(|write| write.0)
+    }
+
+    pub fn bed_write_states_for_test(mut self, d: usize, head: BlockPos) -> List<(BlockPos, String)> {
+        let shared = self.levels[d].shared_env()!
+        let codec = shared.value.facts.codec.copy()
+        var noticed = List<(BlockPos, String)>()
+        self.levels[d].leave_bed_with_notice(head.x, head.y, head.z, true, |level: Level| {
+            let sent = level.sent_at(level.sent_total() - 1)
+            noticed.push((BlockPos { x: sent.x, y: sent.y, z: sent.z }, codec.command_text(sent.now)))
+        })
+        return noticed
+    }
+
+    pub fn remove_nav_probe_power_for_test(mut self, d: usize, at: BlockPos, fill: bool) -> bool {
+        let shared = self.levels[d].shared_env() else return false
+        let air = shared.value.facts.ids.air_state
+        let set = if fill {
+            let scope = self.begin_block_navigation(d)
+            var row = FillRow()
+            let placed = self.levels[d].fill_set_block(shared.value, at.x, at.y, at.z, air, 3, UPDATE_LIMIT, mut row)
+            _ = self.end_block_navigation(d, scope)
+            placed
+        } else {
+            self.write_block(d, at.x, at.y, at.z, air, 3)
+        }
+        self.heard_now(d)
+        return set
+    }
+
     pub fn level_fill_audit_for_test(mut self, d: usize, poi_chunks: List<ChunkPos>) -> String {
         return self.levels[d].fill_audit_for_test(poi_chunks)
     }
 
     /// For tests: the block at `x`, `y`, `z` of the level `d` set to `state`, its neighbours and
     /// its players told, then the plugins' callbacks that brought about called, as a command's
-    /// are (CAL-2160). A custom state can be set here, where no command names one.
+    /// are (CAL-2160).
     pub fn set_block_for_test(mut self, d: usize, x: i32, y: i32, z: i32, state: u32) -> bool {
-        let set = self.levels[d].set_block_limited(x, y, z, state, 3, UPDATE_LIMIT)
+        let set = self.write_block(d, x, y, z, state, 3)
         self.drain_between()
         return set
     }
@@ -114678,7 +115128,7 @@ impl Network {
                             if not f.is_air(old) {
                                 self.neighbour_chunks_now(d, x, z)
                             }
-                            affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
+                            affected = match self.destroy_level_block(d, shared.value, x, y, z, true) {
                                 ok(broke) => broke,
                                 err(thrown) => {
                                     self.levels[d].unimplemented(thrown.message)
@@ -114786,7 +115236,7 @@ impl Network {
                         if not f.is_air(old) {
                             _ = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut row)
                         }
-                        affected = match level_destroy_block(shared.value, mut self.levels[d], x, y, z, true, none, UPDATE_LIMIT) {
+                        affected = match self.destroy_level_block(d, shared.value, x, y, z, true) {
                             ok(broke) => broke,
                             err(thrown) => {
                                 self.levels[d].unimplemented(thrown.message)
@@ -114840,7 +115290,15 @@ impl Network {
                             }
                         }
                     }
+                    let scope = self.begin_block_navigation(d)
                     var placed = self.levels[d].fill_set_block(shared.value, x, y, z, state, flags, UPDATE_LIMIT, mut row)
+                    let recomputed = self.end_block_navigation(d, scope)
+                    if recomputed != 0 {
+                        self.fill_nav_calls_for_test += recomputed
+                        nav_spheres = self.nav_spheres(d)
+                        scanned_to = self.nav_sent_seen(d)
+                        row.valid = false
+                    }
                     if not use_core and has_input_nbt {
                         if let Tag.Compound(tag) = input.nbt.copy() ?? Tag.End {
                             var items: Shared<ItemCodecs>? = none
@@ -114904,7 +115362,15 @@ impl Network {
         var post_row = FillRow {}
         for (x, y, z, old) in updates {
             _ = self.ensure_neighbour_chunks(d, x, z, mut known_full, mut post_row)
+            let scope = self.begin_block_navigation(d)
             self.levels[d].fill_block_set(shared.value, x, y, z, old, mut post_row)
+            let recomputed = self.end_block_navigation(d, scope)
+            if recomputed != 0 {
+                self.fill_nav_calls_for_test += recomputed
+                nav_spheres = self.nav_spheres(d)
+                scanned_to = self.nav_sent_seen(d)
+                post_row.valid = false
+            }
             if self.levels[d].has_drops() or self.levels[d].has_events() or not self.levels[d].carts_unpacked.is_empty() {
                 self.heard_now(d)
                 post_row.valid = false
@@ -116532,6 +116998,7 @@ impl Network {
                     }
                 }
                 self.pregens.push(Run { dim: dim, id: id.copy(), task: task, starter: starter, logged_at: self.now })
+                self.levels[dim].set_pregen_order(true)
                 self.pregen_touched = true
                 self.save_pregen()
                 self.success_i18n(source, AdminNotice.PregenStarted(total, id, choice.selection), true)
@@ -116576,6 +117043,7 @@ impl Network {
                     self.levels[run.dim].set_gen_bulk(false)
                     run.task.let_go_all(mut self.levels[run.dim])
                     self.levels[run.dim].pump()
+                    self.levels[run.dim].set_pregen_order(false)
                     names.insert(0, run.id.copy())
                 }
                 self.save_pregen()
@@ -118239,6 +118707,7 @@ impl Network {
     // so `pass_fall`, `send_to_seen`, `trample`, `died` and `send_level_events` reach the
     // steering player too.
     fn steer_land(mut self, d: usize, con: mut Connection, vehicle: i32, delta: (f64, f64, f64), ground: bool, dy_last: f64, rests: bool) -> (bool, (f64, f64, f64)) {
+        self.prepare_straw_leave(d)
         let shared = self.levels[d].shared_env() else return (false, con.player.vehicle_last_good)
         let Env { facts: f, .. } = shared.value
         if not self.items_ready() or not self.living_ready(d) {
@@ -118271,7 +118740,7 @@ impl Network {
         es.list.level_random = some(self.levels[d].lend_random())
         // Its hurt landing, its `combat` calls (CAL-2186).
         let lent_turn = self.lend_goal_turn(d, false)
-        let got = es.list.steered_land(lf, f, m, t, self.levels[d], items, vehicle, delta, ground, dy_last, rests, flight, fast, mut sounds)
+        let got = es.list.steered_land(lf, f, m, t, mut self.levels[d], items, vehicle, delta, ground, dy_last, rests, flight, fast, mut sounds, some(write_mob_wake_bed))
         if lent_turn { self.end_goal_turn(d) }
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
@@ -120162,12 +120631,7 @@ impl Network {
                     }
                     // Its states drawn from its own random, its game events from it (CAL-1096).
                     let by = all.list.event_source(id)
-                    if let lent = all.list.lend_mob(id) {
-                        var mob = lent
-                        let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
-                        self.disk_on_blocks(d, f, loot, effect, conditional.lv, x, y, z, by, blocking, mut mob.living.body.random, mut missing)
-                        all.list.give_back_mob(mob)
-                    }
+                    all = self.mob_effect_blocks(all, d, id, f, loot, Attacked.Disk(effect.copy()), conditional.lv, by, blocking, mut missing)
                     for w in missing {
                         self.levels[d].unimplemented(w)
                     }
@@ -120853,9 +121317,62 @@ impl Network {
         }
     }
 
+    fn effect_on_lent_mob(mut self, d: usize, mob: mut Mob, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) -> bool {
+        if not writes_blocks(what) {
+            self.effect_on_living(d, mut mob.living, lv, what, cause, mut missing)
+            return true
+        }
+        let id = mob.living.body.id
+        let previous = self.lent_mob.take()
+        let all = self.mob_back(d, mob.copy())
+        let updated = self.effect_on_mob(all, d, id, lv, what, cause, mut missing)
+        self.lent_mob = previous
+        var again = updated
+        let row = again.list.lend_mob(id)
+        self.put_entities(d, again)
+        let live = row else return false
+        mob = live
+        return true
+    }
+
+    fn combat_block_effect(mut self, con: mut Connection, d: usize, mob: mut Mob, effect: PostAttack, cause: i32?, mob_side: str, missing: mut List<String>) -> bool {
+        if effect.affected == mob_side {
+            return self.effect_on_lent_mob(d, mut mob, effect.lv, effect.what, cause, mut missing)
+        }
+        let id = mob.living.body.id
+        let previous = self.lent_mob.take()
+        let all = self.mob_back(d, mob.copy())
+        self.put_entities(d, all)
+        self.effect_on_player(mut con, effect.lv, effect.what, cause, mut missing)
+        self.lent_mob = previous
+        var again = self.take_entities(d)
+        let row = again.list.lend_mob(id)
+        self.put_entities(d, again)
+        let live = row else return false
+        mob = live
+        return true
+    }
+
     // `effect_on_living` of the mob `id` of the level `d`, of `es`, lent out for it (CAL-493).
     fn effect_on_mob(mut self, es: own LevelEntities, d: usize, id: i32, lv: i32, what: Attacked, cause: i32?, missing: mut List<String>) -> LevelEntities {
         var all = es
+        match what {
+            Attacked.Disk(_) | Attacked.Block(_) | Attacked.Properties(_) => {
+                if not all.list.is_mob(id) { return all }
+                let loot = self.levels[d].world_loot() else return all
+                let f = self.block_facts(d) else return all
+                let by = all.list.event_source(id)
+                var blocking = all.list.blocking()
+                for slot in self.level_slots(d) {
+                    let c = self.connections[slot] else continue
+                    if not c.player.removed and c.player.mode != GameType.Spectator {
+                        blocking.push(scaled_pose_box(c.player.entity_data.number(POSE_ID), c.player.scale, c.player.x, c.player.y, c.player.z))
+                    }
+                }
+                return self.mob_effect_blocks(all, d, id, f, loot.value, what, lv, by, blocking, mut missing)
+            },
+            _ => {},
+        }
         // Its known movement before it's lent, which a particle effect moves by (CAL-1304).
         let known = all.list.known_movement_of(id)
         let lent = all.list.lend_mob(id) else return all
@@ -121010,7 +121527,7 @@ impl Network {
                 }
                 let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
                 let lent_maps = self.maps_acquire(d)
-                let changed = self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT)
+                let changed = self.write_block(d, bx, by_, bz, state, 3)
                 self.maps_release(d, lent_maps)
                 if changed {
                     self.effect_event(d, effect, bx, by_, bz, by)
@@ -121028,7 +121545,7 @@ impl Network {
                 let modified = with_properties(f, effect, state)
                 if modified != state {
                     let lent_maps = self.maps_acquire(d)
-                    let changed = self.levels[d].set_block_limited(bx, by_, bz, modified, 3, UPDATE_LIMIT)
+                    let changed = self.write_block(d, bx, by_, bz, modified, 3)
                     self.maps_release(d, lent_maps)
                     if changed {
                         self.effect_event(d, effect, bx, by_, bz, by)
@@ -121053,12 +121570,56 @@ impl Network {
             }
             let state = self.effect_state_at(d, f, effect, mut random, bx, by_, bz, mut missing) else return
             let lent_maps = self.maps_acquire(d)
-            let changed = self.levels[d].set_block_limited(bx, by_, bz, state, 3, UPDATE_LIMIT)
+            let changed = self.write_block(d, bx, by_, bz, state, 3)
             self.maps_release(d, lent_maps)
             if changed {
                 self.effect_event(d, effect, bx, by_, bz, by)
             }
         }
+    }
+
+    fn mob_effect_blocks(mut self, es: own LevelEntities, d: usize, id: i32, f: Facts, loot: Loot, what: Attacked, lv: i32, by: EventSource, blocking: List<Aabb>, missing: mut List<String>) -> LevelEntities {
+        var all = es
+        let env = self.levels[d].shared_env() else return all
+        let body = all.list.mob(id).living.body
+        let (x, y, z) = (body.x, body.y, body.z)
+        let (effect, positions, properties) = match what {
+            Attacked.Disk(effect) => (effect.copy(), disk_blocks(effect, lv, x, y, z, mut missing), false),
+            Attacked.Block(effect) => (effect.copy(), [effect_block_at(effect, x, y, z)], false),
+            Attacked.Properties(effect) => (effect.copy(), [effect_block_at(effect, x, y, z)], true),
+            _ => return all,
+        }
+        for (bx, by_, bz) in positions {
+            var state: u32? = none
+            if properties {
+                match self.levels[d].state(f, bx, by_, bz) {
+                    ok(old) => {
+                        let modified = with_properties(f, effect, old)
+                        if modified != old { state = some(modified) }
+                    },
+                    err(e) => { missing.push(e.message.copy()); return all },
+                }
+            } else {
+                if not disk_holds(loot, env.value, self.levels[d], effect, bx, by_, bz, blocking, mut missing) {
+                    continue
+                }
+                var mob = all.list.lend_mob(id) else return all
+                state = self.effect_state_at(d, f, effect, mut mob.living.body.random, bx, by_, bz, mut missing)
+                all.list.give_back_mob(mob)
+                if state == none { return all }
+            }
+            if let placed = state {
+                self.entities[d] = some(all)
+                let lent_maps = self.maps_acquire(d)
+                let changed = self.write_block(d, bx, by_, bz, placed, 3)
+                self.maps_release(d, lent_maps)
+                all = self.entities[d].take()!
+                if changed {
+                    self.effect_event(d, effect, bx, by_, bz, by)
+                }
+            }
+        }
+        return all
     }
 
     // The `trigger_game_event` of a block-setting enchantment effect `effect`, where it has one,
@@ -121530,6 +122091,7 @@ impl Network {
     // `Mob.passed_fall` (CAL-732): what it heard and showed, its riders' shares and its death among
     // it, sent in turn.
     fn mob_passed_fall(mut self, es: own LevelEntities, d: usize, id: i32, fell: f64, modifier: f32, stalagmite: bool) -> LevelEntities {
+        self.prepare_straw_leave(d)
         var all = es
         let f = self.block_facts(d) else return all
         let lf = self.living_facts.take() else return all
@@ -121547,7 +122109,9 @@ impl Network {
             let lent_random = self.lend_mob_random(d, mut mob)
             // Its hurt by its share, its `combat` calls (CAL-2186).
             let lent_turn = self.lend_goal_turn(d, false)
-            mob.passed_fall(lf, f, self.levels[d], items, fell, modifier, stalagmite, mut sounds)
+            var wake_ctx = all.list.take_wake_ctx(some(write_mob_wake_bed))
+            mob.passed_fall_in(lf, f, mut self.levels[d], items, fell, modifier, stalagmite, mut sounds, mut all.list, mut wake_ctx)
+            all.list.path_types = some(wake_ctx.cache)
             if lent_turn { self.end_goal_turn(d) }
             self.give_back_mob_random(d, mut mob, lent_random)
             var kept = List<Shown>()
@@ -125885,7 +126449,7 @@ impl Network {
         match f.with_name(state, String("trial_spawner_state"), String(INACTIVE)) {
             ok(changed) => {
                 let lent_maps = self.maps_acquire(d)
-                _ = self.levels[d].set_block_limited(x, y, z, changed, 3, UPDATE_LIMIT)
+                _ = self.write_block(d, x, y, z, changed, 3)
                 self.maps_release(d, lent_maps)
             },
             err(_) => {},
@@ -131193,7 +131757,7 @@ impl Network {
                     match f.with_int(state, String("charges"), charges - 1) {
                         ok(used) => {
                             let lent_maps = self.maps_acquire(d)
-                            _ = self.levels[d].set_block_limited(x, y, z, used, 3, UPDATE_LIMIT)
+                            _ = self.write_block(d, x, y, z, used, 3)
                             self.maps_release(d, lent_maps)
                         },
                         err(thrown) => self.levels[d].unimplemented(thrown.message),
@@ -132429,7 +132993,9 @@ impl Network {
         }
         self.sequences_to(d)
         self.light_waits_from_log(d, POST_WAITS)
+        let navigation = self.begin_block_navigation(d)
         self.levels[d].post_process_waiting()
+        _ = self.end_block_navigation(d, navigation)
         let (waited, lost) = self.levels[d].take_light_waited()
         self.light_waits_back(d)
         if lost {
@@ -143325,6 +143891,10 @@ fn plugin_rank_and_signed_chat() {
     server.player_change(0, PlayerChange.Format("blue", 9, "[B] ", "!"))
     let before = server.world.scoreboard.team("Steve")!
     assert(before.color == some(9) and not before.friendly_fire and before.name_tags == RULE_OTHER_TEAMS and before.collision == RULE_OWN_TEAM)
+    let plain = server.connections[slot].take()!
+    assert(server.tab_entry(plain) == base_tab_entry(plain, plain.player.mode, server.clock.unix_ms))
+    assert(server.ranked_name(plain, plain.profile!) == server.player_name(plain.profile!))
+    server.connections[slot] = some(plain)
     server.player_change(0, PlayerChange.Prefix(h, "[Mod] "))
     var sender = server.connections[slot].take()!
     let listed = server.tab_entry(sender)!

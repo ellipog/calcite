@@ -354,10 +354,36 @@ fn event_fields(schema: List<u8>) -> List<EventField>? {
     return some(fields)
 }
 
-// Whether `payload` is a compound in network form holding each of `fields` once and nothing else,
-// so subscribers can read it without checking. Empty, it holds no fields. Read with
-// `CompoundScan`, which builds nothing and fails wherever reading it fails, so the check is the
-// same whether anyone subscribes or not, and what subscribers are handed of it is never longer.
+// Whether `tag` is what a field of type `ty` holds, as the schema maps types to NBT.
+pub fn field_fits(ty: String, tag: Tag, opaque: bool = false) -> bool {
+    if ty.starts_with("handle:") { return tag.id() == 4 }
+    if ty.starts_with("enum:") { return tag.id() == 3 }
+    if ty.starts_with("list:") or (opaque and ty.starts_with("List<") and ty.ends_with(">")) {
+        let Tag.List(items) = tag else return false
+        let element = if ty.starts_with("list:") { ty[5..].copy() } else { ty[5..ty.len() - 1].copy() }
+        return items.all(|item| field_fits(element, item, opaque))
+    }
+    return match ty {
+        "bool" | "i8" | "u8" => tag.id() == 1,
+        "i16" | "u16" => tag.id() == 2,
+        "i32" | "u32" => tag.id() == 3,
+        "i64" | "u64" => tag.id() == 4,
+        "f32" => tag.id() == 5,
+        "f64" => tag.id() == 6,
+        "str" => tag.id() == 8,
+        "item" | "nbt" => tag.id() == 10,
+        "block_pos" => if let Tag.IntArray(v) = tag { v.len() == 3 } else { false },
+        "vec3" => if let Tag.List(v) = tag { v.len() == 3 and v.all(|d| d.id() == 6) } else { false },
+        "String" => opaque and tag.id() == 8,
+        "BlockPos" => opaque and field_fits(String("block_pos"), tag),
+        "Vec3" => opaque and field_fits(String("vec3"), tag),
+        "Uuid" => opaque and (if let Tag.IntArray(v) = tag { v.len() == 4 } else { false }),
+        _ => opaque,
+    }
+}
+
+// Whether `payload` is a compound in network form holding each of `fields` once and nothing else.
+// Scan before decoding: decoding alone would hide duplicate keys and noncanonical names.
 fn payload_fits(fields: List<EventField>, payload: List<u8>) -> bool {
     if payload.is_empty() { return fields.is_empty() }
     var scan = match CompoundScan.open(payload, DEFAULT_QUOTA) {
@@ -383,7 +409,13 @@ fn payload_fits(fields: List<EventField>, payload: List<u8>) -> bool {
         seen |= bit
         count += 1
     }
-    return count == fields.len()
+    if count != fields.len() { return false }
+    let ok(Tag.Compound(values)) = component_tag(payload) else return false
+    for field in fields {
+        let value = values.find(field.name.copy()) else return false
+        if not field_fits(field.ty, value, opaque: true) { return false }
+    }
+    return true
 }
 
 // Whether `bytes[from..to]` are `name` in Modified UTF-8, as a plugin's SDK writes it. A key in
@@ -980,8 +1012,8 @@ impl ServiceHost {
     }
 
     /// Whether plugin `owner` may fire plugin event `id` with `payload`, checked where the event
-    /// is kept, with nothing copied or built: `not_found` where it isn't live, `denied` where it
-    /// isn't `owner`'s, and `bad_argument` unless `payload` holds exactly its fields (CAL-2085).
+    /// is kept: `not_found` where it isn't live, `denied` where it isn't `owner`'s, and
+    /// `bad_argument` unless `payload` holds exactly its fields of the declared NBT types.
     pub fn fire_check(self, id: u32, owner: String, payload: List<u8>) -> i32 {
         if id < PLUGIN_EVENT_BASE { return STATUS_NOT_FOUND }
         let k = usize(id - PLUGIN_EVENT_BASE)

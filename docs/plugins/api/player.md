@@ -536,3 +536,113 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | Their speed. |
 
 Returns 0 on success.
+
+## player_prefix
+
+Reads the effective plugin prefix from the player snapshot, with temporary layers before the base prefix. Does not include any scoreboard team formatting or look at queued writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Result: `bytes`. The prefix as an NBT text component, or an empty text component if there is no prefix.
+
+## player_set_prefix_layer
+
+Queues a temporary layer for the calling plugin. The most recently added layer is first; updating a layer keeps its position. Layers precede the base prefix and are removed on disconnect, plugin unload or successful plugin reload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `prefix` | `str` | Markup up to 256 bytes, or empty to clear only your layer. |
+
+Returns 0 on success.
+
+## connection_player
+
+The player on the current connection in play, such as who sent a custom payload. Its handle has the connection's slot and generation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | net | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection. |
+
+Result: [`handle:player`](README.md#handles). The player.
+
+## player_merchant
+
+The merchant whose trading menu a player has open. `not_found` when they have none open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:Merchant`](types.md#merchant). The merchant.
+
+## player_merchant_reset
+
+Draws new offers for the villager whose trading menu a player has open, as vanilla draws a villager's first offers for its profession and level, and shows them to the player. Applied when the call returns, if the menu is still open. `not_found` when they have none open, `bad_argument` for a wandering trader's.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Returns 0 on success.
+
+## player_give_experience
+
+Gives a living player in this region experience points after a successful call, as `/xp add <player> <points> points` does: their level, bar and total update and the client is sent them again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 177 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `points` | `i32` | Experience points to add. A negative amount takes points away, from 0 up. |
+
+Returns 0 on success.
