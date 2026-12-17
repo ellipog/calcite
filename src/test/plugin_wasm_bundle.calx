@@ -5,7 +5,7 @@ module test.plugin_wasm_bundle
 import plugin.abi_v1.{LOG_LEVEL_INFO, SCOPE_GLOBAL}
 import plugin.bundle.{Kind, native_ext, target}
 import plugin.datapacks.{find_packs}
-import plugin.isolation.{Budget}
+import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{SidecarPin, WASMTIME_VERSION, locate, pin_for, this_target}
@@ -19,6 +19,7 @@ import std.zip.{Writer}
 
 const GUEST: str = #"
 import calcite.abi
+import std.random.{Random}
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
@@ -30,6 +31,11 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     // Whether it's granted `console`, bit 12, which it asks for and isn't given by default.
     if kind == 2 and target == 41 {
         return abi.invocation_output(ctx, [u8.wrap(abi.has_capability(ctx, 12))])
+    }
+    if kind == 2 and target == 42 {
+        var rng = Random.system()
+        println("SDK guest draw: {rng.next_u64()}")
+        panic("SDK guest panic")
     }
     var input = List<u8>()
     if kind != 2 or target != 40 or input_len != 2 or abi.invocation_input(ctx, mut input) != 2 {
@@ -149,7 +155,7 @@ fn exercise(dir: String, wasm: List<u8>) -> String? {
     bundle(settings.dir, "matching", wasm, some("{target()}.{native_ext()}"))
     settings.wasm = some(WasmConfig { library: some(library.copy()) })
     settings.budgets.tick_ms = 500
-    var host = PluginHost.start(settings, [])
+    var host = PluginHost.start(settings.copy(), [])
     let startup = host.take_notices()
     check(startup.contains(Notice.Refused("matching", Problem.UntrustedBinary)), "no fallback from untrusted native: {startup}")
     let ids: List<String> = ["foreign", "portable"]
@@ -167,6 +173,12 @@ fn exercise(dir: String, wasm: List<u8>) -> String? {
     for id in ids {
         check(shutdown.contains(Notice.Log(id.copy(), LOG_LEVEL_INFO, "stopped")), "{id} on_unload")
     }
+    var faulting = PluginHost.start(settings, [])
+    let guest = faulting.find("portable")!
+    let called = faulting.call(guest, "panic", SCOPE_GLOBAL, Budget.Tick, 2, 42, [])
+    let fault = called.fault else panic("the SDK guest did not fault")
+    check(fault.kind == FaultKind.Panicked and fault.message.contains("SDK guest panic") and fault.message.contains("guest.calx"), "SDK guest panic: {fault.message}")
+    faulting.shutdown()
     return some(library)
 }
 
