@@ -383,6 +383,14 @@ Reclama `minecraft:water` o `minecraft:lava`, incluida el agua de los bloques an
 
 Delegar en vanilla devuelve un marcador sin tocar el mundo. El servidor aplica la respuesta final una sola vez y usa vanilla si la respuesta falla o no es válida. El posprocesado de chunks, las columnas de burbujas, los ticks aleatorios de lava y las corrientes de entidades no llaman a este proveedor.
 
+## Búsqueda de rutas {#pathfinding}
+
+`provider_call_vanilla` y `provider_call_next` después de la última reclamación devuelven un único byte cero como marcador de vanilla, no una ruta. El plugin puede reenviar o reemplazar el marcador, pero no inspeccionar ni modificar la ruta vanilla. Cuando termina la cadena, el servidor ejecuta una sola búsqueda vanilla sin costes personalizados si la respuesta final es el marcador, la llamada falla o la respuesta no es válida. Una sustitución válida no ejecuta ninguna búsqueda. `node_cost` solo interviene en búsquedas que `find_path` no intercepta.
+
+Reclama `pathfinding` para un tipo de criatura en modo de reemplazo o envoltura. Usa `provider_claim_ops` para elegir `find_path`, `node_cost` o ambos. Las búsquedas con varios objetivos conservan el comportamiento vanilla.
+
+`find_path` devuelve puntos `BlockPos` en orden o una respuesta vacía si no hay ruta. `node_cost` sustituye la penalización vanilla de un candidato. Un valor negativo bloquea el nodo. Para delegar, llama a `provider_call_next` o `provider_call_vanilla` con la entrada original.
+
 ## Proveedores {#providers}
 
 Cada proveedor indica la característica que necesita. Un plugin puede comprobar una característica con `has_feature` antes de depender de ella.
@@ -407,7 +415,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`, `random_tick` y `redstone_power`.
+Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`, `random_tick` y `redstone_power`.
 
 Reclama `spawning` sobre una categoría con espacio de nombres, como `minecraft:monster`, para `natural`, o sobre `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Solo se llama a las categorías aptas o cuando toca un intento especial. Los límites son de solo lectura. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para usar el comportamiento original. Delegar devuelve el marcador sin generar entidades dentro de la llamada. Se excluyen los bloques generadores, los de desafío, las vagonetas, las incursiones y la generación de criaturas al crear chunks.
 

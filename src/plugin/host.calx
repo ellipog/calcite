@@ -34,6 +34,8 @@ import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
 import plugin.abi_v1.{PROVIDER_PHYSICS}
 import plugin.physics.{move_answer, vanilla_move}
+import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH}
+import plugin.pathfinding.{PATH_OPS, path_answer_valid, vanilla_path}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
@@ -218,6 +220,7 @@ pub struct Registration {
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
     pub combat: Map<String, Claim> = Map<String, Claim>()
     pub physics: Map<String, Claim> = Map<String, Claim>()
+    pub pathfinding: Map<String, Claim> = Map<String, Claim>()
     /// Its `block_rules` claims, by block ID, vanilla or custom, resolved once every plugin's
     /// registries are in (CAL-2203).
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
@@ -254,6 +257,7 @@ impl Registration {
         if kind == PROVIDER_SPAWNING { return limit_in(mut self.spawning, handle, ops) }
         if kind == PROVIDER_FLUID_RULES { return limit_in(mut self.fluid_rules, handle, ops) }
         if kind == PROVIDER_TRADES { return limit_in(mut self.trades, handle, ops) }
+        if kind == PROVIDER_PATHFINDING { return limit_in(mut self.pathfinding, handle, ops) }
         return false
     }
 }
@@ -359,6 +363,7 @@ pub struct MobCall {
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
     pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
+    pub path_fallback: Shared<List<u8>>? = none
     pub wires: bool = true
 }
 
@@ -1648,6 +1653,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
     if spawning_claim(provider) { return some(PROVIDER_SPAWNING) }
     if physics_claim(provider) { return some(PROVIDER_PHYSICS) }
+    if path_claim(provider) { return some(PROVIDER_PATHFINDING) }
     if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
     if trade_claim(provider) { return some(PROVIDER_TRADES) }
     return none
@@ -1657,7 +1663,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 5] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS)]
+pub const CLAIM_OPS: [(u32, u32); 6] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS), (PROVIDER_PATHFINDING, PATH_OPS)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -1691,6 +1697,12 @@ fn physics_claim(provider: AbiHandle) -> bool {
 }
 
 const TRADE_CLAIMS: u32 = 0xfffffe
+const PATH_CLAIMS: u32 = 0xc00000
+
+fn path_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= PATH_CLAIMS and generation < PATH_CLAIMS + 0x100000
+}
 
 fn trade_claim(provider: AbiHandle) -> bool {
     let generation = provider.generation()
@@ -2264,12 +2276,13 @@ impl CoreHost {
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
         let same_input = if trade_claim(provider) { input == s.value.input } else { false }
+        let same_path_input = path_claim(provider) and input == s.value.input
         if let b = mut s.value.bindings {
             let elsewhere = b.serving or b.subject != none
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES or m.provider == PROVIDER_PATHFINDING { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
                 status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else if m.provider == PROVIDER_SPAWNING and not same_spawn_input { STATUS_BAD_LAYOUT } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
@@ -2281,7 +2294,18 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let call = running else return status
         out = []
-        if call.provider == PROVIDER_PHYSICS {
+        if call.provider == PROVIDER_PATHFINDING {
+            if not same_path_input { return STATUS_BAD_LAYOUT }
+            if vanilla or not call.layered() {
+                if call.op == PROVIDER_PATHFINDING_OP_FIND_PATH {
+                    out = vanilla_path()
+                    return STATUS_OK
+                }
+                let answer = call.path_fallback else return STATUS_BAD_LAYOUT
+                out = answer.value.copy()
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_PHYSICS {
             let answer = vanilla_move(input) else return STATUS_BAD_LAYOUT
             if vanilla or not call.layered() {
                 out = answer
@@ -2345,6 +2369,10 @@ impl CoreHost {
             return STATUS_SERVICE_FAILED
         }
         if taken == STATUS_OK and call.provider == PROVIDER_PHYSICS and move_answer(out, vanilla_move(input)!) == none {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_PATHFINDING and not path_answer_valid(call.op, out) {
             out = []
             return STATUS_SERVICE_FAILED
         }
@@ -3217,12 +3245,13 @@ impl HostV1 for CoreHost {
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let paths = provider == PROVIDER_PATHFINDING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let trades = provider == PROVIDER_TRADES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not auth { return STATUS_UNSUPPORTED }
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not paths and not auth { return STATUS_UNSUPPORTED }
         if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         var spawn_ops = 0u32
@@ -3244,7 +3273,7 @@ impl HostV1 for CoreHost {
             if key == "*" { return STATUS_UNSUPPORTED }
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
-        } else if physics {
+        } else if physics or paths {
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if species_named(key) == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
         } else if combat {
@@ -3269,7 +3298,7 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades or paths) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
         if spawning {
             if e.value.load!.spawning.contains(key) { return leave(s, e, STATUS_CONFLICT) }
@@ -3281,6 +3310,12 @@ impl HostV1 for CoreHost {
             if e.value.load!.physics.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, PHYSICS_CLAIMS + u32.wrap(e.value.load!.physics.len()))
             if let reg = mut e.value.load { reg.physics.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if paths {
+            if e.value.load!.pathfinding.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, PATH_CLAIMS + u32.wrap(e.value.load!.pathfinding.len()))
+            if let reg = mut e.value.load { reg.pathfinding.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
             return leave(s, e, STATUS_OK)
         }
         if fluids {
