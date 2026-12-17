@@ -260,6 +260,8 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | yes | `world`, `raining`*, `thundering`* |
 
+`"block_physics"` runs on the tick budget in the reacting block’s region, before its neighbor-change handler. `source` is the position that started the notification, even when it was relayed. Cancellation skips that reaction, not the source change or separate shape updates.
+
 `"weather_change"` runs in the global instance.
 
 ### Server
@@ -277,6 +279,6 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"block_physics"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

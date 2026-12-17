@@ -1267,13 +1267,13 @@ enum Update {
     // `ShapeUpdate`: the block at x, y, z told its neighbour toward `d` is `neighbour` now.
     Shape { d: i32, neighbour: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32 }
     // `SimpleNeighborUpdate`: the block at x, y, z told the block `source` beside it changed.
-    Simple { x: i32, y: i32, z: i32, source: u32, o: Orientation? }
+    Simple { x: i32, y: i32, z: i32, source: u32, origin: BlockPos, o: Orientation? }
     // `FullNeighborUpdate`: the same, with the state it's told as, and whether a piston moved
     // what changed.
-    Full { state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation? }
+    Full { state: u32, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, moved: bool, o: Orientation? }
     // `MultiNeighborUpdate`: the six around x, y, z told `source` changed, in `UPDATE_ORDER`,
     // but the one toward `skip`, -1 for none; `next` is the next to be told.
-    Multi { x: i32, y: i32, z: i32, source: u32, skip: i32, next: i32, o: Orientation? }
+    Multi { x: i32, y: i32, z: i32, source: u32, origin: i64?, skip: i32, next: i32, o: Orientation? }
 }
 
 /// An event at a block, `levelEvent`, for the players within 64 blocks of it (D326), but the
@@ -2749,6 +2749,8 @@ pub struct Level {
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view and a dry run's have the live level's (CAL-2201).
     pub rule_claims: BlockRules = BlockRules {}
+    neighbour_hooks: bool = false
+    pub physics_events: bool = false
     power_claimed: bool = false
     /// What calls the claimed ops, which the network sets on a live level with claims while a
     /// phase of the tick runs; none otherwise, and always on a worker's or a dry run's view of it
@@ -2973,6 +2975,7 @@ impl Level {
         // The claims, never their caller: an op of a claimed block stops the run, `dry_ruled`
         // (CAL-2203). The facts above have the claimed blocks hooked.
         v.set_rule_claims(self.rule_claims.copy())
+        v.set_physics_events(self.physics_events)
         v.void_air_state = self.void_air_state
         v.place = self.place.copy()
         v.game_time = self.game_time
@@ -3935,6 +3938,12 @@ impl Level {
             if self.power_skips == none { self.power_skips = some(Box(RuleSkips {})) }
         }
         self.rule_claims = rules
+        self.neighbour_hooks = self.rule_claims.on or self.physics_events
+    }
+
+    pub fn set_physics_events(mut self, listening: bool) {
+        self.physics_events = listening
+        self.neighbour_hooks = self.rule_claims.on or listening
     }
 
     pub fn power_rule_skips(self) -> RuleSkips {
@@ -12785,43 +12794,43 @@ impl Level {
                 }
                 return false
             },
-            Update.Simple { x, y, z, source, o } => {
+            Update.Simple { x, y, z, source, origin, o } => {
                 if let shared = some_env {
                     self.prime_read_cache(x, z)
                     let Env { facts: f, .. } = shared.value
                     if let s = self.state_or_report(f, x, y, z) {
                         if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
-                            if not self.rule_claims.on and s < STATE_COUNT {
-                                match on_neighbour_changed(shared.value, mut self, s, x, y, z, source, false, o, notify) {
+                            if not self.neighbour_hooks and s < STATE_COUNT {
+                                match on_neighbour_changed(shared.value, mut self, s, x, y, z, source, origin, false, o, notify) {
                                     ok => {},
                                     err(t) => self.report(t.message),
                                 }
                             } else {
-                                self.neighbour_update_with(shared.value, s, x, y, z, source, false, o, notify)
+                                self.neighbour_update_with(shared.value, s, x, y, z, source, origin, false, o, notify)
                             }
                         }
                     }
                 }
                 return false
             },
-            Update.Full { state, x, y, z, source, moved, o } => {
+            Update.Full { state, x, y, z, source, origin, moved, o } => {
                 if let shared = some_env {
                     let Env { facts: f, .. } = shared.value
                     if self.rule_claims.on or not f.is_plain_neighbour(f.block(state)) {
                         self.prime_read_cache(x, z)
-                        if not self.rule_claims.on and state < STATE_COUNT {
-                            match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o, notify) {
+                        if not self.neighbour_hooks and state < STATE_COUNT {
+                            match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, origin, moved, o, notify) {
                                 ok => {},
                                 err(t) => self.report(t.message),
                             }
                         } else {
-                            self.neighbour_update_with(shared.value, state, x, y, z, source, moved, o, notify)
+                            self.neighbour_update_with(shared.value, state, x, y, z, source, origin, moved, o, notify)
                         }
                     }
                 }
                 return false
             },
-            Update.Multi { x, y, z, source, skip, next, o } => {
+            Update.Multi { x, y, z, source, origin, skip, next, o } => {
                 if let shared = some_env {
                     let Env { facts: f, .. } = shared.value
                     if not self.experimental_redstone {
@@ -12848,17 +12857,17 @@ impl Level {
                             }
                             if let s = s_opt {
                                 if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
-                                    self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: o }
+                                    self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: skip, next: after, o: o }
                                     if not same_chunk {
                                         self.prime_read_cache(nx, nz)
                                     }
-                                    if not self.rule_claims.on and s < STATE_COUNT {
-                                        match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, false, none, notify) {
+                                    if not self.neighbour_hooks and s < STATE_COUNT {
+                                        match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, BlockPos { x: x, y: y, z: z }, false, none, notify) {
                                             ok => {},
                                             err(t) => self.report(t.message),
                                         }
                                     } else {
-                                        self.neighbour_update_with(shared.value, s, nx, ny, nz, source, false, none, notify)
+                                        self.neighbour_update_with(shared.value, s, nx, ny, nz, source, if let pos = origin { BlockPos.unpack(pos) } else { BlockPos { x: x, y: y, z: z } }, false, none, notify)
                                     }
                                     return after < 6
                                 }
@@ -12882,17 +12891,17 @@ impl Level {
                         kept = self.initial_orientation(if skip == -1 { none } else { some(opposite(skip)) }, none)
                     }
                     let told = with_front_of(kept, d)
-                    self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: kept }
+                    self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: skip, next: after, o: kept }
                     if let s = state {
                         if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
                             self.prime_read_cache(nx, nz)
-                            if not self.rule_claims.on and s < STATE_COUNT {
-                                match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, false, told, notify) {
+                            if not self.neighbour_hooks and s < STATE_COUNT {
+                                match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, BlockPos { x: x, y: y, z: z }, false, told, notify) {
                                     ok => {},
                                     err(t) => self.report(t.message),
                                 }
                             } else {
-                                self.neighbour_update_with(shared.value, s, nx, ny, nz, source, false, told, notify)
+                                self.neighbour_update_with(shared.value, s, nx, ny, nz, source, if let pos = origin { BlockPos.unpack(pos) } else { BlockPos { x: x, y: y, z: z } }, false, told, notify)
                             }
                         }
                     }
@@ -12940,13 +12949,21 @@ impl Level {
     // changed, with the orientation `o` (CAL-704). A block plugins claim for `neighbor_changed`
     // runs its chain here, in its `neighborChanged`'s place, and vanilla's code only where the
     // chain hands it on (CAL-2203).
-    pub fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
+    pub fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, moved: bool, o: Orientation?) {
         let some_env = self.env.copy()
         let shared = some_env else return
-        self.neighbour_update_with(shared.value, state, x, y, z, source, moved, o, |_: Level| {})
+        self.neighbour_update_with(shared.value, state, x, y, z, source, origin, moved, o, |_: Level| {})
     }
 
-    fn neighbour_update_with<F: FnMut(Level)>(mut self, e: Env, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?, notify: F) {
+    fn neighbour_update_with<F: FnMut(Level)>(mut self, e: Env, state: u32, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, moved: bool, o: Orientation?, notify: F) {
+        if self.physics_events {
+            if self.mining_view {
+                self.dry_ruled = true
+            } else if let calls = self.rule_calls {
+                let here = unsafe { u64(addr_of(self).addr()) }
+                if calls.cancel_physics(here, BlockPos { x: x, y: y, z: z }, state, origin) { return }
+            }
+        }
         let block = e.facts.block(state)
         if self.rule_claims.on and self.rule_claims.claims(block, RULE_NEIGHBOR) {
             match self.call_block_rule(RuleAsk.Neighbor(NeighborAsk { state: state, block: block, x: x, y: y, z: z, source: source, moved: moved, o: o })) {
@@ -12960,7 +12977,7 @@ impl Level {
             }
         }
         let orientation = if let told = o { u32.wrap(told.index()) } else { NO_ORIENTATION }
-        match on_neighbour_changed(e, mut self, state, x, y, z, source, moved, o, notify) {
+        match on_neighbour_changed(e, mut self, state, x, y, z, source, origin, moved, o, notify) {
             ok => {},
             err(t) => self.report(t.message),
         }
@@ -13028,7 +13045,7 @@ impl Level {
         self.update_neighbours_at_with_notice(x, y, z, source, |_: Level| {})
     }
 
-    fn update_neighbours_at_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, notify: F) {
+    fn update_neighbours_at_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, notify: F, origin: i64? = none) {
         if not self.debug_views.neighbors and not self.experimental_redstone and (self.max_chained < 0 or (self.max_chained >= 10000 and self.update_count + 1000 < self.max_chained)) {
             if let shared = self.env.copy() {
                 let Env { facts: f, .. } = shared.value
@@ -13040,7 +13057,7 @@ impl Level {
                         let d = update_order(i)
                         let s = self.columns.live_chunks[li].block((x + step_x(d)) & 15, y + step_y(d), (z + step_z(d)) & 15)
                         if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
-                            self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none }, notify)
+                            self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: i, o: none }, notify)
                             return
                         }
                         i += 1
@@ -13050,7 +13067,7 @@ impl Level {
             }
         }
         let o = self.initial_orientation(none, none)
-        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o }, notify)
+        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: 0, o: o }, notify)
     }
 
     fn update_neighbours_at_fast(mut self, f: Facts, x: i32, y: i32, z: i32, source: u32, li: usize, k: i64) {
@@ -13073,7 +13090,7 @@ impl Level {
                 }
                 if let s = s_opt {
                     if self.rule_claims.on or not f.is_plain_neighbour(f.block(s)) {
-                        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none }, notify)
+                        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: none, skip: -1, next: i, o: none }, notify)
                         return
                     }
                 }
@@ -24568,25 +24585,25 @@ impl BlockLevel for Level {
         return self.set_block_limited_with_notice(x, y, z, state, flags, limit, notify)
     }
 
-    fn neighbour_changed_oriented_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?, notify: F) {
-        self.add_and_run_with_notice(x, y, z, Update.Simple { x: x, y: y, z: z, source: source, o: o }, notify)
+    fn neighbour_changed_oriented_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, o: Orientation?, notify: F) {
+        self.add_and_run_with_notice(x, y, z, Update.Simple { x: x, y: y, z: z, source: source, origin: origin, o: o }, notify)
     }
 
-    fn neighbour_changed_as_with_notice<F: FnMut(Level)>(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?, notify: F) {
-        self.add_and_run_with_notice(x, y, z, Update.Full { state: state, x: x, y: y, z: z, source: source, moved: moved, o: o }, notify)
+    fn neighbour_changed_as_with_notice<F: FnMut(Level)>(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, moved: bool, o: Orientation?, notify: F) {
+        self.add_and_run_with_notice(x, y, z, Update.Full { state: state, x: x, y: y, z: z, source: source, origin: origin, moved: moved, o: o }, notify)
     }
 
-    fn update_neighbours_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, notify: F) {
-        self.update_neighbours_at_with_notice(x, y, z, source, notify)
+    fn update_neighbours_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, notify: F, origin: i64? = none) {
+        self.update_neighbours_at_with_notice(x, y, z, source, notify, origin)
     }
 
-    fn update_neighbours_oriented_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?, notify: F) {
-        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o }, notify)
+    fn update_neighbours_oriented_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?, notify: F, origin: i64? = none) {
+        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: 0, o: o }, notify)
     }
 
-    fn update_neighbours_except_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, skip: i32, o: Orientation?, notify: F) {
+    fn update_neighbours_except_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, source: u32, skip: i32, o: Orientation?, notify: F, origin: i64? = none) {
         let first = if update_order(0) == skip { 1 } else { 0 }
-        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first, o: o }, notify)
+        self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: skip, next: first, o: o }, notify)
     }
 
     fn adventure_marked(mut self, stack: own Tag?) -> Tag? {
@@ -24742,12 +24759,12 @@ impl BlockLevel for Level {
         return y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16
     }
 
-    fn neighbour_changed_with(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?) {
-        self.add_and_run(x, y, z, Update.Simple { x: x, y: y, z: z, source: source, o: o })
+    fn neighbour_changed_with(mut self, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, o: Orientation?) {
+        self.add_and_run(x, y, z, Update.Simple { x: x, y: y, z: z, source: source, origin: origin, o: o })
     }
 
-    fn neighbour_changed_as(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
-        self.add_and_run(x, y, z, Update.Full { state: state, x: x, y: y, z: z, source: source, moved: moved, o: o })
+    fn neighbour_changed_as(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, origin: BlockPos, moved: bool, o: Orientation?) {
+        self.add_and_run(x, y, z, Update.Full { state: state, x: x, y: y, z: z, source: source, origin: origin, moved: moved, o: o })
     }
 
     fn redstone_experiments(self) -> bool {
@@ -24779,14 +24796,14 @@ impl BlockLevel for Level {
 
     // `ServerLevel.updateNeighborsAt(pos, block, orientation)`, `updateNeighborsAtExceptFromFacing`
     // skipping none.
-    fn update_neighbours_with(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?) {
-        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o })
+    fn update_neighbours_with(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?, origin: i64? = none) {
+        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: 0, o: o })
     }
 
     // `MultiNeighborUpdate` past `skip` from the first, as its constructor starts it.
-    fn update_neighbours_except(mut self, x: i32, y: i32, z: i32, source: u32, skip: i32, o: Orientation?) {
+    fn update_neighbours_except(mut self, x: i32, y: i32, z: i32, source: u32, skip: i32, o: Orientation?, origin: i64? = none) {
         let first = if update_order(0) == skip { 1 } else { 0 }
-        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: first, o: o })
+        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: skip, next: first, o: o })
     }
 
     // `willTickThisTick`: whether it's among the block ticks still to run, a set of them made as
