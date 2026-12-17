@@ -105,6 +105,8 @@ greeting = "Welcome back"
 | `data_write(owner, key, lifetime, name, nbt)` | 保存该记录。 | 同 `data_read`；此外，名称为空或超过 256 字节、记录超过 1 MiB 或生命周期未知时返回 `bad_argument`。`nbt` 不是单个 NBT 复合标签、重新写出后某个键或字符串超过 65535 字节或记录超过 1 MiB，或已保存的记录嵌套过深无法保存时返回 `bad_layout`。所有者的保存文件存在但无法读取时返回 `io_error`。 |
 | `data_remove(owner, key, lifetime, name)` | 移除该记录。 | 同 `data_read`；此外，生命周期未知时返回 `bad_argument`。`io_error` 同 `data_write`。在全局实例中，没有记录时返回 `not_found`。在区域中，移除不存在的记录会成功。 |
 
+在具有 `persistence` 权限的全局上下文中，`player_data_read(uuid, name)` 和 `player_data_write(uuid, name, nbt)` 可按 UUID 访问本插件的已保存记录，即使玩家离线也可以。读取不存在的记录会返回空字节。为从未加入过的玩家写入记录不会创建档案或会话。
+
 ## 配置 {#config}
 
 `@config` 用于结构体，其字段是插件的设置，每个字段都有默认值。字段的 `///` 注释会写在其键的上方。字段可以是 `bool`、整数、`f32`、`f64`、`String`、`List<String>` 和 `List<i64>`。标记为 `@derived` 的字段不在文件中，由结构体自己的 `derive(mut self)` 在其余字段读取后设置。
