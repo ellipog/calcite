@@ -17,6 +17,8 @@ export const CLIENT_PT: ClientDict = {
 		plan: 'Tempo de pré-geração', radius: 'Raio do quadrado em blocos', estimate: 'Estimativa com base nas medições selecionadas. O disco, o terreno e os jogadores online podem alterar o resultado.',
 		search: 'Buscar redstone, proxies, locate…', tests: 'Cenários de teste', differences: 'Diferenças', empty: 'Nenhum resultado. Isso não significa que o recurso seja incompatível.',
 		coverage: 'Um cenário mostra o que é testado, não se o teste passou.', more: 'Mostrar mais', reset: 'Redefinir',
+		scenarioNotes: 'Notas do ambiente de testes', scenarioSteps: 'Etapas', scenarioLoading: 'Carregando cenário…',
+		scenarioError: 'Não foi possível carregar o cenário.', scenarioSource: 'Código-fonte no GitHub',
 		run: 'Executar',
 		findDocs: 'Buscar nos guias', noDocs: 'Nenhuma página ou seção encontrada.',
 		options: 'Ajustes', review: 'Revisar', appearance: 'Mensagem e ícone do servidor',

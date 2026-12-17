@@ -332,6 +332,10 @@ Qualquer diário de um conjunto pode ter o registro mais recente de algum chunk,
 
 Para qualquer mundo, com ou sem um plugin assim, o servidor não inicia e não muda nada enquanto `rescue/<level-name>/` existir mas não puder ser lida, para que um diário nunca seja tomado como perdido: faça dela uma pasta que o servidor consiga ler e inicie-o de novo. Ele também não inicia enquanto essa pasta tiver um `recovering-<id>/` começado para outro mundo, como quando dois `level-name` usam a mesma pasta de resgate (`world:2` e `world_2` usam ambos `rescue/world_2/`) ou a pasta foi copiada de outro servidor: inicie antes esse mundo para que a recuperação dele termine, ou restaure juntas, de um mesmo backup, a pasta deste mundo, com seu armazenamento, e `rescue/<level-name>/`.
 
+Procure por “Não foi possível aplicar por completo o diário de resgate em …” no log de inicialização. Antes de tentar de novo, confira se `level-name` e a versão do servidor são os mesmos de quando o diário foi gravado.
+
+Se o armazenamento original foi perdido de vez, restaure um backup correspondente, se houver. Como último recurso, com o servidor parado, faça um backup do mundo e do que restar do armazenamento do plugin, depois mova para outro lugar toda a pasta de resgate indicada no log (normalmente `rescue/<level-name>/`). Isso pula a recuperação, mas não faz um provedor ausente carregar. Se o mundo puder abrir sem o diário, ele pode iniciar em um estado intermediário entre o último salvamento e o que o diário guardou. Depois de começar a jogar nesse estado, recolocar a pasta não desfaz o que aconteceu.
+
 | Configuração (calcite.properties) | Padrão | O que faz |
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` desliga o diário, e um crash perde o mesmo que perderia no vanilla |
