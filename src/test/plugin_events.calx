@@ -440,9 +440,9 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 // or what it ran for; the completion of `msg slow` calls it 128 times as often, slow on every
 // call.
 const WARDEN: str = #"
-import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROTOCOL_STATE_PLAY, Player, RegionCtx}
-import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Part, Source, Text}
+import calcite.{AbiError, CALL_KIND_MESSAGE, Connection, GlobalCtx, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, NetCtx, PROTOCOL_STATE_PLAY, Player, RegionCtx}
+import calcite.attrs.{command, message, on, plugin}
+import calcite.kit.{Event, Part, Source, Text, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "warden")
@@ -456,6 +456,8 @@ pub struct Warden {
     completed: Completed
     broke: Broke
     ward: Ward
+    // Ahead of the payloads, which take every message call.
+    relayed: Relayed
     payloads: Payloads
 }
 
@@ -477,8 +479,29 @@ impl Part for Payloads {
         let said = String.from_utf8(data.copy()) ?? String("?")
         if let err(e) = waits(ctx, 1) { return some(e.code) }
         if let err(e) = ctx.log(LOG_LEVEL_INFO, "payload {said}") { return some(e.code) }
+        if said.starts_with("relay ") {
+            if let err(e) = relay(ctx, said) { return some(e.code) }
+        }
         return some(0)
     }
+}
+
+// A payload that starts with `relay`, handed to the region holding the player who sent it.
+fn relay(ctx: NetCtx, said: String) ! AbiError {
+    let player = try ctx.connection_player(Connection { raw: 0x0900000000000000 })
+    let m = Relayed { player: player.raw, text: said.copy() }
+    try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, Relayed.channel(), to_bytes(m.to_nbt()), 0)
+}
+
+@message(region: "arrived")
+pub struct Relayed {
+    player: u64
+    text: String
+}
+
+pub fn arrived(ctx: RegionCtx, m: Relayed) ! AbiError {
+    let name = try ctx.player_name(Player { raw: m.player })
+    try ctx.log(LOG_LEVEL_INFO, "relayed {name} {m.text}")
 }
 
 fn waits(ctx: NetCtx, times: i32) ! AbiError {
@@ -2277,6 +2300,18 @@ fn flooded(dir: String) {
     }
     assert(heard_payloads(heard, "steve") == sent, "Steve's payloads, in {ticks} ticks: {heard}")
     unharmed(rig, "a flood of payloads")
+    repaid(mut rig)
+    _ = warden_lines(mut rig)
+    // A payload's handler hands it to the region holding the player who sent it, which gets it at
+    // a barrier after the call.
+    rig.clients[steve].send(net, packet(ServerboundCustomPayload { channel: Identifier { namespace: String("warden"), path: String("ward") }, payload: "relay hello".to_bytes() }, State.Play))
+    rig.settle()
+    var relayed = List<String>()
+    for _ in 0..4 {
+        rig.tick()
+        relayed.extend(warden_lines(mut rig))
+    }
+    assert(counted(relayed, "relayed ") == 1 and relayed.contains(String("relayed Steve relay hello")), "relayed payloads: {relayed}")
     repaid(mut rig)
     _ = warden_lines(mut rig)
     // A completion slow on every call, four times the budget: each that runs is a fault, and the

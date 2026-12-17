@@ -300,6 +300,7 @@ A player clicked in an open container or their inventory, a virtual container in
 | `slot` | `i32` | no | The slot, or -999 for outside the window. |
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
 
 ## container_open
 
