@@ -202,6 +202,8 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 
 Un jugador que un reinicio en caliente trajo consigo recibe `"hot_restart_adopt"` en lugar de `"player_join"`, nunca los dos. `how` dice si se quedó jugando, si pasó otra vez por la configuración o si se fue con una transferencia y volvió. A nadie se le avisa de que entró, así que no hay mensaje.
 
+Cada manejador de `"player_join"`, `"player_quit"`, `"player_transfer"` y `"hot_restart_adopt"` recibe un presupuesto de tick completo. El tiempo se carga solo a ese jugador y el manejador no se omite si se agota la parte del jugador. Si un manejador supera su propio límite, aún puede provocar un fallo del plugin.
+
 `"player_transfer"` se dispara antes de que `/transfer` o una llamada `player_transfer` de un plugin envíe a un jugador a otro servidor. Cancelarlo deja al jugador aquí, y `/transfer` no lo cuenta. Un manejador puede cambiar `host` y `port`; un host vacío, o un puerto fuera de 1 a 65535, mantiene el anterior. Las transferencias propias de un reinicio en caliente no lo disparan.
 
 `"player_move"` se dispara por cada paquete de movimiento que cambia dónde está el jugador o hacia dónde mira, una vez que el servidor aceptó el movimiento, y antes de `"player_move_block"`, que no se dispara si se cancela. `to_yaw` y `to_pitch` son como los guarda el servidor, la guiñada de -180 a 180 y el cabeceo de -90 a 90. Los movimientos montado o durmiendo, o mientras el servidor espera la respuesta a un teletransporte, no lo disparan.

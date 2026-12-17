@@ -202,6 +202,8 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 
 A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"player_join"`, never both. `how` says whether they were kept in play, sent through configuration again, or sent away by a transfer and came back. Nobody is told they joined, so there's no message.
 
+Each `"player_join"`, `"player_quit"`, `"player_transfer"` and `"hot_restart_adopt"` handler gets its own full tick budget. It is charged only to that player and is not skipped when the player's share is spent. A handler that exceeds its own limit can still fault the plugin.
+
 `"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
 
 `"player_move"` fires for each move packet that changes where the player is or which way they face, once the server has taken the move, and before `"player_move_block"`, which doesn't fire if it's cancelled. `to_yaw` and `to_pitch` are as the server keeps them, the yaw from -180 to 180 and the pitch from -90 to 90. Moves while riding or asleep, or while the server waits for a teleport's answer, don't fire it.

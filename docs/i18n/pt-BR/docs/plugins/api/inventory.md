@@ -68,7 +68,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## inventory_open_virtual
 
-Abre a tela de um contêiner sem bloco associado. Os cliques chegam ao plugin como eventos `inventory_click`.
+Enfileira a abertura de uma tela de baú, bigorna ou funil sem bloco associado. Os cliques emitem `inventory_click` sem mover itens.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | O tipo de menu. |
 | `title` | `bytes` | O título como componente de texto NBT. |
 
-Resultado: [`handle:inventory`](README.md#handles). O inventário do contêiner.
+Resultado: [`handle:inventory`](README.md#handles). O inventário do contêiner, gravável durante a chamada atual.
 
 ## item_make
 
