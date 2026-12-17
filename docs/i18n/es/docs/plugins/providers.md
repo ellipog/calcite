@@ -391,7 +391,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Los spawners naturales y especiales. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
-| `"physics"` | `providers` | 0 `move` | Movimiento de entidades, gravedad, rozamiento y vuelo de proyectiles. |
+| `"physics"` | `providers` | 0 `move` | Desplazamiento antes de la colisión de las criaturas controladas por el servidor y reclamadas por el proveedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagación programada de agua y lava. Consulta [Reglas de fluidos](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
@@ -403,10 +403,12 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed` y `random_tick`.
+Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed` y `random_tick`.
 
 Reclama `spawning` sobre una categoría con espacio de nombres, como `minecraft:monster`, para `natural`, o sobre `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Solo se llama a las categorías aptas o cuando toca un intento especial. Los límites son de solo lectura. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para usar el comportamiento original. Delegar devuelve el marcador sin generar entidades dentro de la llamada. Se excluyen los bloques generadores, los de desafío, las vagonetas, las incursiones y la generación de criaturas al crear chunks.
 
 Al reemplazar una patrulla, el primer saqueador aceptado la lidera y el servidor aplica a los saqueadores la configuración original de la patrulla. Por cada vendedor ambulante aceptado en un reemplazo de vendedor, el servidor fija su hogar, busca lugares para sus dos llamas atadas y restablece la probabilidad de aparición del vendedor.
+
+`"physics"` llama a `move` antes de la colisión durante el desplazamiento propio de una criatura controlada por el servidor cuyo tipo se haya reclamado. Reclama un tipo concreto de criatura de vanilla. Las capas se ejecutan por prioridad y orden de carga, seguidas por el reemplazo elegido. La llamada de solo lectura recibe el estado actual de la criatura y su desplazamiento previsto. Devuelve un vector finito de hasta 10 bloques por eje o delega sin cambiar el movimiento original. Las respuestas no válidas usan vanilla. Las colisiones, el daño por caída, los efectos de los bloques y el movimiento de jugadores, vehículos y proyectiles no cambian.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

@@ -391,7 +391,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
-| `"physics"` | `providers` | 0 `move` | Movimento de entidades, gravidade, arrasto e voo de projéteis. |
+| `"physics"` | `providers` | 0 `move` | Deslocamento antes da colisão das criaturas controladas pelo servidor e reivindicadas pelo provedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagação agendada de água e lava. Veja [Regras de fluidos](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
@@ -403,10 +403,12 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` e `random_tick` são chamadas.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` e `random_tick` são chamadas.
 
 Reivindique `spawning` para uma categoria com namespace, como `minecraft:monster`, em `natural`, ou para `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` em `special`. Somente categorias elegíveis e tentativas especiais no momento previsto são chamadas. Os limites são somente leitura. Ambas retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para o comportamento original. Delegar retorna o marcador sem gerar entidades na chamada. Blocos geradores, geradores de desafio, carrinhos, invasões e a geração inicial de criaturas de chunks ficam de fora.
 
 Em uma patrulha de reposição, o primeiro saqueador aceito lidera a patrulha e o servidor aplica aos saqueadores a configuração original da patrulha. Para cada vendedor ambulante aceito em uma reposição de vendedor, o servidor define sua casa, procura lugares para suas duas lhamas amarradas e redefine a chance de geração do vendedor.
+
+`"physics"` chama `move` antes da colisão no deslocamento próprio de uma criatura controlada pelo servidor cujo tipo foi reivindicado. Reivindique um tipo específico de criatura do vanilla. As camadas são executadas por prioridade e ordem de carregamento, seguidas pela substituição escolhida. A chamada somente para leitura recebe o estado atual da criatura e o deslocamento pretendido. Retorne um vetor finito de até 10 blocos por eixo ou delegue sem alterar o movimento original. Respostas inválidas usam o comportamento vanilla. Colisões, dano de queda, efeitos de blocos e movimento de jogadores, veículos e projéteis não mudam.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

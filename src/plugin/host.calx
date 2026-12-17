@@ -28,6 +28,8 @@ import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, SPECIAL_TARGETS, spawn_ch
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
 import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
+import plugin.abi_v1.{PROVIDER_PHYSICS}
+import plugin.physics.{move_answer, vanilla_move}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
@@ -211,6 +213,7 @@ pub struct Registration {
     pub mob_ai: Map<String, Claim> = Map<String, Claim>()
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
     pub combat: Map<String, Claim> = Map<String, Claim>()
+    pub physics: Map<String, Claim> = Map<String, Claim>()
     /// Its `block_rules` claims, by block ID, vanilla or custom, resolved once every plugin's
     /// registries are in (CAL-2203).
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
@@ -1639,6 +1642,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if combat_claim(provider) { return some(PROVIDER_COMBAT) }
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
     if spawning_claim(provider) { return some(PROVIDER_SPAWNING) }
+    if physics_claim(provider) { return some(PROVIDER_PHYSICS) }
     if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
     return none
 }
@@ -1672,6 +1676,12 @@ const FLUID_CLAIMS: u32 = 0x900000
 fn fluid_claim(provider: AbiHandle) -> bool {
     let generation = provider.generation()
     return provider.kind() == HANDLE_PROVIDER and generation >= FLUID_CLAIMS and generation < 0xa00000
+}
+const PHYSICS_CLAIMS: u32 = 0xb00000
+
+fn physics_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= PHYSICS_CLAIMS and generation < PHYSICS_CLAIMS + 0x100000
 }
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
@@ -2228,7 +2238,7 @@ impl CoreHost {
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
                 status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else if m.provider == PROVIDER_SPAWNING and not same_spawn_input { STATUS_BAD_LAYOUT } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
@@ -2240,7 +2250,13 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let call = running else return status
         out = []
-        if call.provider == PROVIDER_COMBAT {
+        if call.provider == PROVIDER_PHYSICS {
+            let answer = vanilla_move(input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                out = answer
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_COMBAT {
             // A `combat` op hands on its own op's whole input, which vanilla's answer is worked out
             // from alone (CAL-2186, D2374).
             let answer = vanilla_answer(call.op, input) else return STATUS_BAD_LAYOUT
@@ -2282,6 +2298,10 @@ impl CoreHost {
         // does, never as an answer the layer that handed the op on could take (D2374).
         if taken == STATUS_OK and ((call.provider == PROVIDER_COMBAT and not answer_in_range(call.op, input, out)) or
             (call.provider == PROVIDER_SPAWNING and out != vanilla_spawning() and spawn_choices(out) == none)) {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_PHYSICS and move_answer(out, vanilla_move(input)!) == none {
             out = []
             return STATUS_SERVICE_FAILED
         }
@@ -3087,11 +3107,12 @@ impl HostV1 for CoreHost {
         let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not auth { return STATUS_UNSUPPORTED }
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not auth { return STATUS_UNSUPPORTED }
         if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         var spawn_ops = 0u32
@@ -3110,6 +3131,9 @@ impl HostV1 for CoreHost {
             if key == "*" { return STATUS_UNSUPPORTED }
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if physics {
+            if not valid_target(key) { return STATUS_BAD_ARGUMENT }
+            if species_named(key) == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
         } else if combat {
             // Every type, players, or one mob type, as the subject of the ops, replaced or wrapped
             // (CAL-2186).
@@ -3132,12 +3156,18 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules or fluids or spawning) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
         if spawning {
             if e.value.load!.spawning.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, SPAWNING_CLAIMS + u32.wrap(e.value.load!.spawning.len()))
             if let reg = mut e.value.load { reg.spawning.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP, ops: spawn_ops }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if physics {
+            if e.value.load!.physics.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, PHYSICS_CLAIMS + u32.wrap(e.value.load!.physics.len()))
+            if let reg = mut e.value.load { reg.physics.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
             return leave(s, e, STATUS_OK)
         }
         if fluids {
