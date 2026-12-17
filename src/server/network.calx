@@ -232,7 +232,7 @@ import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, r
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
-import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
+import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import protocol.play.{ClientboundInitializeBorder}
@@ -3991,8 +3991,11 @@ impl MobMaking {
         self.spawning_at(mut mob, SpawnAt { biome: biome, moon: self.moon })
     }
 
-    fn make_seeded(self, lf: LivingFacts, facts: MobFacts, kind: i32, type_id: i32, id: i32, seed: i64, x: f64, y: f64, z: f64) -> Mob {
+    fn make_seeded(self, lf: LivingFacts, facts: MobFacts, kind: i32, type_id: i32, id: i32, seed: i64, parts: [i32; 8]?, x: f64, y: f64, z: f64) -> Mob {
         var mob = Mob.made(lf, facts, kind, u32.wrap(type_id), id, seed, x, y, z)
+        if let dr = mut mob.dragon {
+            dr.part_ids = parts
+        }
         mob.dimension = self.dimension.copy()
         return mob
     }
@@ -4041,18 +4044,22 @@ impl MobMaker for MobMaking {
         }
         let id = self.ids.take()
         let seed = self.seeds.take(id, self.now)
+        var parts: [i32; 8]? = none
         if kind == ENDER_DRAGON {
             // An ender dragon's eight parts, each an entity its constructor makes,
             // `EnderDragonPart`, with the next IDs and their randoms' seeds (D608).
-            for _ in 0..8 {
+            var part_ids: [i32; 8] = [0; 8]
+            for at in 0..DRAGON_PARTS {
                 let part = self.ids.take()
                 _ = self.seeds.take(part, self.now)
+                part_ids[at] = part
             }
+            parts = some(part_ids)
         }
         if let facts = self.spawn_facts {
-            return some(self.make_seeded(facts.value.living!, facts.value.mobs!, kind, type_id, id, seed, x, y, z))
+            return some(self.make_seeded(facts.value.living!, facts.value.mobs!, kind, type_id, id, seed, parts, x, y, z))
         }
-        return some(self.make_seeded(self.lf!, self.facts!, kind, type_id, id, seed, x, y, z))
+        return some(self.make_seeded(self.lf!, self.facts!, kind, type_id, id, seed, parts, x, y, z))
     }
 
     // Where `mob`'s made at `at`, `Mob.spawning_at`, its variants by the biome, the moon and the
@@ -15827,19 +15834,16 @@ impl Network {
             self.levels[d].unimplemented(String("A dragon fight's new dragon without the mobs' facts"))
             return none
         }
-        let kind = u32.wrap(self.entity_type(type_name(ENDER_DRAGON)))
         let lf = self.living_facts.take() else return none
         let facts = self.mob_facts.take() else {
             self.living_facts = some(lf)
             return none
         }
-        let id = self.take_entity_id()
-        let seed = self.entity_seed(id)
-        for _ in 0..8 {
-            let part = self.take_entity_id()
-            _ = self.entity_seed(part)
-        }
+        let (id, seed, kind, parts) = self.alloc_mob_identity(ENDER_DRAGON)
         var dragon = Mob.made(lf, facts, ENDER_DRAGON, kind, id, seed, 0.0, 0.0, 0.0)
+        if let dr = mut dragon.dragon {
+            dr.part_ids = parts
+        }
         self.living_facts = some(lf)
         self.mob_facts = some(facts)
         dragon.set_dragon_fight()
@@ -66577,9 +66581,12 @@ impl Network {
     // `loaded_mob`, with the head turn its constructor drew before loading took it back,
     // `Mob.loaded_turned`.
     fn loaded_mob_turned(mut self, d: usize, species: i32, given: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> (Mob, f32)? {
-        let (tag, id, seed, kind) = self.mob_load_start(species, given)
+        let (tag, id, seed, kind, parts) = self.mob_load_start(species, given)
         let (got, turn) = self.mob_read(kind, id, seed, tag, mut lines) else return none
         var mb = got
+        if let dr = mut mb.dragon {
+            dr.part_ids = parts
+        }
         self.load_team(given, mb.living.body.uuid, mut lines)
         self.mob_after_load(d, mut mb)
         return some((mb, turn))
@@ -66588,9 +66595,12 @@ impl Network {
     // `loaded_mob` while the server's living facts are lent out as `lf`, as a player's hurt has
     // them (CAL-745).
     fn loaded_mob_lent(mut self, d: usize, lf: LivingFacts, species: i32, given: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> Mob? {
-        let (tag, id, seed, kind) = self.mob_load_start(species, given)
+        let (tag, id, seed, kind, parts) = self.mob_load_start(species, given)
         let (got, _) = self.mob_read_lent(lf, kind, id, seed, tag, mut lines) else return none
         var mb = got
+        if let dr = mut mb.dragon {
+            dr.part_ids = parts
+        }
         self.load_team(given, mb.living.body.uuid, mut lines)
         self.mob_after_load(d, mut mb)
         return some(mb)
@@ -66613,17 +66623,21 @@ impl Network {
 
     // Allocates a mob's entity ID, seed, any ender-dragon part IDs and seeds (`EnderDragonPart`,
     // D608), and type ID.
-    fn alloc_mob_identity(mut self, species: i32) -> (i32, i64, u32) {
+    fn alloc_mob_identity(mut self, species: i32) -> (i32, i64, u32, [i32; 8]?) {
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
+        var parts: [i32; 8]? = none
         if species == ENDER_DRAGON {
-            for _ in 0..8 {
+            var ids: [i32; 8] = [0; 8]
+            for at in 0..DRAGON_PARTS {
                 let part = self.take_entity_id()
                 _ = self.entity_seed(part)
+                ids[at] = part
             }
+            parts = some(ids)
         }
         let kind = u32.wrap(self.entity_type(type_name(species)))
-        return (id, seed, kind)
+        return (id, seed, kind, parts)
     }
 
     /// Last allocated entity ID and seed counter on the drawing actor, for identity parity tests.
@@ -66632,15 +66646,25 @@ impl Network {
         return (self.regions.actors[k].lent.ids.last() ?? -1, self.regions.actors[k].lent.seeds.next)
     }
 
+    pub fn swap_id_block_for_test(mut self, ids: IdBlock) -> IdBlock {
+        let k = self.regions.drawer()
+        let old = self.regions.actors[k].lent.ids
+        self.regions.actors[k].lent.ids = ids
+        return old
+    }
+
     // `alloc_mob_identity` + `Mob.summoned_plain` + `mob_after_load` for a plain `/summon` with no
     // NBT: avoids building `{"id": name}` and probing it through `stacks_read`, `owner_converted`
     // and `load_onto`, while running the exact same post-load hook (including neutral mob anger
     // cleanup / Enderman movement-speed sync, weapon goal, and wither team boss bar).
     fn plain_mob(mut self, d: usize, species: i32) -> Mob? {
-        let (id, seed, kind) = self.alloc_mob_identity(species)
+        let (id, seed, kind, parts) = self.alloc_mob_identity(species)
         let lf = self.living_facts else return none
         let facts = self.mob_facts else return none
         var mb = Mob.summoned_plain(lf, facts, species, kind, id, seed)
+        if let dr = mut mb.dragon {
+            dr.part_ids = parts
+        }
         self.mob_after_load(d, mut mb)
         return some(mb)
     }
@@ -66649,11 +66673,11 @@ impl Network {
     // item stacks as vanilla's codecs read them (CAL-330); the next ID and a seed from it, and
     // for an ender dragon its eight parts', each an entity its constructor makes,
     // `EnderDragonPart`, with the next IDs and their randoms' seeds (D608); and its type's ID.
-    fn mob_load_start(mut self, species: i32, given: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, i32, i64, u32) {
+    fn mob_load_start(mut self, species: i32, given: JavaHashMap<String, Tag>) -> (JavaHashMap<String, Tag>, i32, i64, u32, [i32; 8]?) {
         let stacks = if self.items_ready() { self.stacks_read(given.copy()) } else { given.copy() }
         let tag = self.owner_converted(String(type_name(species)), stacks)
-        let (id, seed, kind) = self.alloc_mob_identity(species)
-        return (tag, id, seed, kind)
+        let (id, seed, kind, parts) = self.alloc_mob_identity(species)
+        return (tag, id, seed, kind, parts)
     }
 
     // `tag`, a mob's of the type `type_id`, with the `Owner` of a tamed animal or a horse saved as
@@ -113687,6 +113711,16 @@ impl Network {
         return List<i32>()
     }
 
+    pub fn dragon_parts_for_test(self, d: usize, id: i32) -> List<i32> {
+        let es = self.entities[d] else return List<i32>()
+        let parts = es.list.parts_of_dragon(id)
+        for i in 0..parts.len() {
+            assert(es.list.part_of(parts[i]) == some((id, i)), "dragon part {parts[i]} is not indexed at {i}")
+            assert(es.list.dragon_part(parts[i]) != none, "dragon part {parts[i]} has no hitbox")
+        }
+        return parts
+    }
+
     pub fn setup_mob_nav_for_test(mut self, d: usize, id: i32, tx: f64, ty: f64, tz: f64, last_recompute: i64, delayed: bool) -> bool {
         let lf = self.living_facts.take() else return false
         var ok_move = false
@@ -113764,6 +113798,17 @@ impl Network {
 
     pub fn park_level_light_for_test(mut self, d: usize, parked: bool) {
         self.levels[d].park_light(parked)
+    }
+
+    pub fn light_at_for_test(self, d: usize, pos: BlockPos) -> (i32, i32) {
+        return (self.levels[d].light_at(true, pos.x, pos.y, pos.z), self.levels[d].light_at(false, pos.x, pos.y, pos.z))
+    }
+
+    pub fn pending_light_for_test(mut self, d: usize) -> bool {
+        self.levels[d].wake_light()
+        _ = self.light_done_in(d)
+        self.levels[d].wake_light()
+        return self.levels[d].work_away()
     }
 
     /// For tests: the level `d` left without what a block set tells the blocks around reads and
