@@ -6041,6 +6041,7 @@ pub struct Network {
     anvil_opens: List<OpenRequest> = []
     unloading_world: usize? = none
     dynamic_handles: Map<usize, u64> = Map<usize, u64>()
+    free_dims: List<usize> = List<usize>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
     tracer: Trace? = none
     // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
@@ -9277,6 +9278,10 @@ impl Network {
             }
         }
         return false
+    }
+
+    pub fn world_dimensions_for_test(self) -> usize {
+        return self.world.dims.len()
     }
 
     pub fn loopback_work_for_test(self) -> List<String> {
@@ -27501,7 +27506,7 @@ impl Network {
     }
 
     fn publish_world(mut self, sequence: u64, dimension: own Dimension, stores: own DimensionStores?, anvil: bool) -> usize {
-        let d = self.world.dims.len()
+        let d = self.free_dims.pop() ?? self.world.dims.len()
         var dim = dimension
         let key = dim.id.to_string()
         var level = Level.new(self.world.settings.server_view(), self.world.settings.simulation_distance)
@@ -27563,16 +27568,23 @@ impl Network {
                 }
             }
             if not anvil {
-                while self.stores.len() < d { self.stores.push(DimensionStores.empty()) }
-                while self.in_instance.len() < d { self.in_instance.push(false) }
-                self.in_instance.push(true)
-                self.stores.push(held)
+                while self.stores.len() <= d { self.stores.push(DimensionStores.empty()) }
+                while self.in_instance.len() <= d { self.in_instance.push(false) }
+                self.in_instance[d] = true
+                self.stores[d] = held
             }
         }
         if anvil {
             self.dynamic_handles.insert(d, WorldOpens.handle(sequence).raw)
-            self.world.dims.push(dim.copy())
-            if not self.world.mobs.is_empty() { self.world.extend_mob_settings() }
+            if d == self.world.dims.len() {
+                self.world.dims.push(dim.copy())
+            } else {
+                self.world.dims[d] = dim.copy()
+                self.world.dims[d].inactive = false
+            }
+            if not self.world.mobs.is_empty() {
+                if d < self.world.mobs.len() { self.world.rebuild_mob_settings(d) } else { self.world.extend_mob_settings() }
+            }
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
             if let driver = mut self.driver.value {
@@ -27597,8 +27609,19 @@ impl Network {
             match PoiFormat.new(registries.value) { ok(f) => some(f), err(_) => none }
         } else { none }
         level.open_pois(poi_jobs, self.link.replaying(), format)
-        if not anvil { self.world.dims.push(dim) }
-        self.levels.push(level)
+        if not anvil {
+            if d == self.world.dims.len() {
+                self.world.dims.push(dim)
+            } else {
+                self.world.dims[d] = dim
+                self.world.dims[d].inactive = false
+            }
+            if not self.world.mobs.is_empty() {
+                if d < self.world.mobs.len() { self.world.rebuild_mob_settings(d) } else { self.world.extend_mob_settings() }
+            }
+        }
+        while self.levels.len() < d { self.levels.push(Level.new(0, 0)) }
+        if d == self.levels.len() { self.levels.push(level) } else { self.levels[d] = level }
         if let given = entity_jobs {
             var entities = self.take_entities(d)
             entities.jobs = some(given)
@@ -28132,6 +28155,37 @@ impl Network {
         }
         self.unloading_world = none
         _ = self.dynamic_handles.remove(d)
+        if d < self.stores.len() {
+            let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+            let failed = self.stores[d].drain_rest()
+            let told = self.stores[d].untold()
+            self.logs.extend(told)
+            for (kind, why, _) in failed {
+                self.logs.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id.copy())))
+            }
+            self.stores[d] = DimensionStores.empty()
+            if d < self.in_instance.len() { self.in_instance[d] = false }
+        }
+        if d < self.tick_attr_masks.len() { self.tick_attr_masks[d].clear() }
+        self.clear_waypoint_defaults()
+        if d < self.reseeded.len() { self.reseeded[d] = false }
+        if d < self.traced_holders.len() { self.traced_holders[d].clear() }
+        if d < self.traced_tickets.len() { self.traced_tickets[d].clear() }
+        if d < self.envs_lent.len() { self.envs_lent[d] = none }
+        if d < self.preparing.len() { self.preparing[d].clear() }
+        _ = self.forward_corridors.remove(d)
+        if not self.mob_ai_frames.is_empty() { _ = self.mob_ai_frames.remove(d) }
+        if not self.goal_frames.is_empty() { _ = self.goal_frames.remove(d) }
+        if not self.combat_frames.is_empty() { _ = self.combat_frames.remove(d) }
+        if not self.rule_frames.is_empty() { _ = self.rule_frames.remove(d) }
+        let old_name = self.world.dims[d].id.to_string()
+        if not self.reseed_in.is_empty() {
+            var kept = List<(String, i64)>()
+            for (name, at) in self.reseed_in {
+                if name != old_name { kept.push((name.copy(), at)) }
+            }
+            self.reseed_in = kept
+        }
         self.world.dims[d].inactive = true
         self.world.dims[d].context = none
         self.world.dims[d].gen = none
@@ -28140,6 +28194,7 @@ impl Network {
         }
         self.levels[d] = Level.new(0, 0)
         self.entities[d] = some(LevelEntities())
+        if not self.free_dims.contains(d) { self.free_dims.push(d) }
     }
 
     fn dynamic_entities_closing(self, d: usize) -> bool {
