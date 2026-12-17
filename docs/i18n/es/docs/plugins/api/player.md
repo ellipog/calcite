@@ -536,3 +536,40 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | La velocidad de las partículas. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_prefix
+
+Lee el prefijo efectivo de la instantánea del jugador, con las capas temporales antes del prefijo base. No incluye el formato del equipo ni las escrituras pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+
+Resultado: `bytes`. El prefijo como componente de texto NBT, o un componente vacío si no hay prefijo.
+
+## player_set_prefix_layer
+
+Encola una capa temporal para el complemento que llama. La capa añadida más recientemente va primero; actualizarla no cambia su posición. Las capas preceden al prefijo base y se eliminan al desconectarse el jugador o al descargar o recargar correctamente el complemento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+| `prefix` | `str` | Marcado de hasta 256 bytes, o vacío para borrar solo tu capa. |
+
+Devuelve 0 si la operación se completa correctamente.

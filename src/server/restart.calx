@@ -25,10 +25,15 @@
 /// what a service manager or a terminal waits on.
 module server.restart
 
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
 import plugin.carry.{Carried}
 import protocol.ids.{PROTOCOL_VERSION}
+import registry.registries.{Registries}
 import server.commands.{RestartAsk}
 import server.config.{CalciteConfig}
+import server.configuration.{Configuration}
 import server.console.{ConsoleInput, is_stop}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
@@ -36,10 +41,13 @@ import server.i18n.{Locale, console_restart_failed, console_restart_failed_after
 import server.proxy.{Offer, split_offers}
 import server.start_pulse.{StartPulse}
 import server.log.{Entry, Level, Log, Look}
-import server.network.{Network, RestartHotbar, RestartSettle}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, RestartDeadline, RestartHotbar, RestartSettle, StatusInfo}
+import server.play.{World}
 import server.properties.{load}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
+import server.status.{ServerStatus}
 import server.updater.{StagedUpdate, UpdateEvent, Updater, decode_pending_update, encode_pending_update}
 import std.c.{CLibrary}
 import std.env.{os, started_as}
@@ -245,6 +253,7 @@ pub struct Restarter {
     // A stop typed in a restart's handover, which went to the new program to run: this one runs
     // it if it takes the server back (CAL-1756).
     stop_forwarded: ConsoleInput? = none
+    console_forwarded: List<String> = List<String>()
     pid: u32 = 0
     last_beat: Instant? = none
     last_beat_players: i32 = -1
@@ -1278,6 +1287,7 @@ impl Restarter {
         net.flush()
         let frozen_ms = unsafe { Timestamp.now() }.unix_ms
         let frozen = unsafe { Instant.now() }
+        let deadline = RestartDeadline { frozen: frozen, budget_ns: u64.wrap(SAVE_MS) * 1000000 }
         let loc = out.locale()
         say(mut out, Level.Info, log_restart_into(loc, program.copy()))
         hotbar(mut network, config.restart_messages, config.restart_message_start.copy(), RestartHotbar.Start, 0, "gold")
@@ -1287,7 +1297,7 @@ impl Restarter {
         _ = net.pause_listening(self.port)
         network.freeze_for_restart(unsafe { Instant.now() }.nanos_since(start))
         flush_logs(mut network, mut out)
-        if let (why, words) = self.settle(net, mut network, save_ms, String("the world's save wasn't written in 30 seconds"), mut out) {
+        if let (why, words) = self.settle(net, mut network, deadline, save_ms, String("the world's save wasn't written in 30 seconds"), mut out) {
             self.failed_said(net, mut network, none, config.restart_messages, why, words, mut out)
             return none
         }
@@ -1295,7 +1305,7 @@ impl Restarter {
         // from here; then what's still queued for a client that reads slowly is taken with it.
         network.refresh_for_restart()
         let refreshed = unsafe { Instant.now() }
-        if let (why, words) = self.settle(net, mut network, 0, String("what the players were sent didn't go out"), mut out) {
+        if let (why, words) = self.settle(net, mut network, deadline, 0, String("what the players were sent didn't go out"), mut out) {
             self.failed_said(net, mut network, none, config.restart_messages, why, words, mut out)
             return none
         }
@@ -1475,7 +1485,7 @@ impl Restarter {
             self.stop_listeners(mut network, mut rcon, mut query, mut out)
             control.say(String("go"))
             // What was typed into the console from the freeze on is the new program's to run.
-            self.forward_console(control, mut console)
+            self.forward_console(control, mut network, mut console)
             var has_update = child_has_update
             var sent_update = false
             self.forward_pending_update(control, mut updater, auto_update_when.copy(), mut has_update, mut sent_update, mut out)
@@ -1510,7 +1520,7 @@ impl Restarter {
             say(mut out, Level.Warn, log_restart_transfer_fallback(loc, reason.copy()))
             self.stop_listeners(mut network, mut rcon, mut query, mut out)
             control.say(String("cold"))
-            self.forward_console(control, mut console)
+            self.forward_console(control, mut network, mut console)
             var has_update = child_has_update
             var sent_update = false
             self.forward_pending_update(control, mut updater, auto_update_when.copy(), mut has_update, mut sent_update, mut out)
@@ -1590,6 +1600,7 @@ impl Restarter {
     // a staged update to the new process when that child was started before the update was staged
     // (CAL-1559).
     fn forward_pending_update(mut self, control: Control, updater: mut Updater?, auto_update_when: String, child_has_update: mut bool, forwarded: mut bool, out: mut Log) {
+        // Both processes selected their Wasmtime at startup. Forward the update, not its library.
         if let u = updater.take() {
             var up = u
             while let ev = up.next_event() {
@@ -1628,7 +1639,11 @@ impl Restarter {
     // What was typed into the console and this server hasn't run, sent to the new program to run,
     // as this one runs no more and both read the same console (CAL-909). A stop's kept too, for
     // this one to run if the new program fails before it does and this one takes back (CAL-1756).
-    fn forward_console(mut self, control: Control, console: mut Receiver<ConsoleInput>) {
+    fn forward_console(mut self, control: Control, network: mut Network, console: mut Receiver<ConsoleInput>) {
+        for line in network.take_console_lines() {
+            control.say("console {line}")
+            self.console_forwarded.push(line.copy())
+        }
         while let input = console.next() {
             match input {
                 ConsoleInput.Line(line) => {
@@ -1641,6 +1656,18 @@ impl Restarter {
                     self.stop_forwarded = some(ConsoleInput.Halt)
                     control.say(String("halt"))
                 },
+            }
+        }
+    }
+
+    fn restore_console(mut self, network: mut Network) {
+        let lines = self.console_forwarded.copy()
+        self.console_forwarded.clear()
+        network.restore_console_lines(lines)
+        if let input = self.stop_forwarded.take() {
+            match input {
+                ConsoleInput.Line(line) => network.command(line),
+                ConsoleInput.Halt => network.halt(),
             }
         }
     }
@@ -1678,7 +1705,7 @@ impl Restarter {
                 network.refresh_for_restart()
                 told = unsafe { Instant.now() }
             }
-            self.forward_console(control, mut console)
+            self.forward_console(control, mut network, mut console)
             match control.next(200) {
                 Heard.Said(m) => {
                     let said = String.from_utf8(m) ?? String()
@@ -1759,15 +1786,15 @@ impl Restarter {
     // has one: `timeout` where it takes more than `SAVE_MS`; else the IO threads whose store said
     // it couldn't make their saves durable, or that didn't say they'd written them by then, which
     // the world isn't sealed over, its rescue journal kept (CAL-1974).
-    fn settle(mut self, net: Net, network: mut Network, at_least_ms: i64, timeout: String, out: mut Log) -> (String, String?)? {
+    fn settle(mut self, net: Net, network: mut Network, deadline: RestartDeadline, at_least_ms: i64, timeout: String, out: mut Log) -> (String, String?)? {
         let began = unsafe { Instant.now() }
         var fresh = began
         var events = List<Event>()
         loop {
-            let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
-            let left = if spent < SAVE_MS { u64.wrap(SAVE_MS - spent) * 1000000 } else { 0u64 }
-            match network.restart_settle(some(left)) {
+            match network.restart_settle(some(deadline)) {
                 RestartSettle.Settled => {
+                    if deadline.left_ns() == 0 { return some((timeout.copy(), none)) }
+                    let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
                     if spent >= at_least_ms {
                         return none
                     }
@@ -1785,7 +1812,7 @@ impl Restarter {
                 },
                 RestartSettle.Waiting => {},
             }
-            if spent >= SAVE_MS {
+            if deadline.left_ns() == 0 {
                 return some((timeout.copy(), none))
             }
             if i64.wrap(unsafe { Instant.now() }.nanos_since(fresh) / 1000000) >= FRESH_MS {
@@ -1843,7 +1870,7 @@ impl Restarter {
                 control.say("signal {s}")
             }
         }
-        self.forward_console(control, mut console)
+        self.forward_console(control, mut network, mut console)
         var has_update = child_has_update
         var sent_update = forwarded
         self.forward_pending_update(control, mut updater, auto_update_when, mut has_update, mut sent_update, mut out)
@@ -1947,12 +1974,7 @@ impl Restarter {
         flush_logs(mut network, mut out)
         // A stop typed in the handover went to the new program, which didn't run it: it's this
         // one's to run (CAL-1756).
-        if let input = self.stop_forwarded.take() {
-            match input {
-                ConsoleInput.Line(line) => network.command(line),
-                ConsoleInput.Halt => network.halt(),
-            }
-        }
+        self.restore_console(mut network)
         return true
     }
 
@@ -2429,4 +2451,57 @@ pub fn plugins_carried(handed: HandedServer) -> Carried? ! String {
         ok(c) => some(c),
         err(e) => fail e.message,
     }
+}
+
+@test
+fn both_settles_share_the_freeze_deadline() {
+    let net = Net.new()!
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    var restart = Restarter.new(String("calcite"), [], -1)
+    var out = Log.console()
+    let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: 1000000000 }
+    assert(restart.settle(net, mut network, deadline, 0, "saves", mut out) == none)
+    network.refresh_for_restart()
+    while deadline.left_ns() != 0 {
+        var events = List<Event>()
+        net.poll(10, mut events)
+    }
+    assert(restart.settle(net, mut network, deadline, 0, "sends", mut out) == some((String("sends"), none)))
+}
+
+@test
+fn forwards_queued_console_before_receiver_and_restores_on_take_back() {
+    let net = Net.new()!
+    let (conn, socket) = net.pair()!
+    let control = Control.of(net, conn)
+    var peer = Control.adopt(socket)!
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    var restart = Restarter.new(String("calcite"), [], -1)
+    var console = Receiver<ConsoleInput>()
+    var sender = console.sender()
+    network.command(String("say first"))
+    network.command(String("say second"))
+    sender.send(ConsoleInput.Line(String("/stop")))
+
+    restart.forward_console(control, mut network, mut console)
+    restart.forward_console(control, mut network, mut console)
+    for expected in ["console say first", "console say second", "console /stop"] {
+        let Heard.Said(line) = peer.next(1000) else panic("missing forwarded line: {expected}")
+        assert(String.from_utf8(line) == some(String(expected)))
+    }
+    let Heard.Nothing = peer.next(0) else panic("forwarded a line twice")
+    assert(network.take_console_lines().is_empty())
+
+    restart.restore_console(mut network)
+    assert(network.take_console_lines() == [String("say first"), String("say second"), String("/stop")])
+    restart.restore_console(mut network)
+    assert(network.take_console_lines().is_empty())
+    peer.free()
+    control.free()
 }

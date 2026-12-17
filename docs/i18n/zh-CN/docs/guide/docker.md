@@ -33,6 +33,8 @@ docker stop -t 60 calcite
 | `26.3` | 跟随维护分支最新发布的构建，对应较旧的 Minecraft 版本 |
 | `26.3-2026-12-13` | 维护分支的某一个版本 |
 
+在不支持 x86-64-v3（包括 AVX2）的 x86-64 主机上，请使用 `ghcr.io/ellipog/calcite:nightly-legacy` 或带日期的标签，如 `nightly-2026-12-16-legacy`。`-legacy` 变体仅支持 AMD64，并且只为提供 Legacy（`x86-64-v2`）归档的版本发布。
+
 没有 `latest` 标签。在有玩家的服务器上请使用带日期的标签。如果需要完全相同的镜像，请固定镜像摘要，例如 `ghcr.io/ellipog/calcite@sha256:<digest>`。每夜构建只通过了 Calcite 自己的测试，换用新构建前请先备份世界。
 
 更新时，停止并删除容器，再用新标签和同一个卷重新创建：
@@ -155,6 +157,9 @@ docker compose down
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写 Calcite 有构建的 Minecraft 版本（如 `26.3`）则安装该版本最新的构建。填写没有构建的版本时，安装会失败并列出现有的版本 |
 | `CALCITE_BUILD` | `latest` | 填写版本标签（如 `nightly-2026-12-13` 或 `nightly-26.3`）则安装该版本，不论 `MINECRAFT_VERSION` 是什么。`latest` 表示由 `MINECRAFT_VERSION` 决定 |
+| `CALCITE_CPU` | `auto` | 在 x86-64 上，`auto` 检查是否支持 x86-64-v3，不支持时选择 Legacy。`standard` 强制使用 x86-64-v3，`legacy` 强制使用 x86-64-v2。此设置不影响 ARM64 |
+
+修改 `CALCITE_CPU` 后请重新安装。如果所选版本没有 Legacy 归档（如较旧的 26.3 构建），请选择提供该归档的版本，或仅在支持 x86-64-v3 的主机上使用 `standard`。
 
 每次启动时，egg 会把 `server.properties` 中的 `server-ip` 设为 `0.0.0.0`，并把 `server-port` 和 `query.port` 设为分配给服务器的端口。
 

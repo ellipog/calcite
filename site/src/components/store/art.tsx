@@ -4,7 +4,7 @@
 // emblem over its banner, and an account's identicon.
 
 import { useEffect, useRef } from 'react';
-import type { BannerArt, Image, Listing } from '@/lib/store/listing';
+import { objectPosition, type BannerArt, type Image, type Listing } from '@/lib/store/listing';
 
 // Each plate's sky top, horizon, light, then its far, middle and near ground.
 const PRESETS: Record<BannerArt, string[]> = {
@@ -154,7 +154,7 @@ export function Banner({ listing, scene }: { listing: Listing; scene?: Image }) 
 		<span className={builtIn ? 'banner built-in' : 'banner'}>
 			{picture ? (
 				// eslint-disable-next-line @next/next/no-img-element
-				<img className="scene" alt="" src={picture.url} />
+				<img className="scene" alt="" src={picture.url} style={{ objectPosition: objectPosition(picture.focus) }} />
 			) : (
 				<Backdrop name={listing.banner} />
 			)}

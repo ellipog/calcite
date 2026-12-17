@@ -97,6 +97,8 @@ These work in a region or the global instance, on any online player.
 | `team_format(team, color, prefix, suffix)` | Sets a team's color (0 to 15, or -1 to reset) and the markup before and after members' names. Other team options stay. A missing team is ignored. Needs `world_write`. | `bad_argument` for an invalid name, a color out of range or a prefix or suffix over 256 bytes. |
 | `player_set_team(player, team)` | Moves the player to a team, or out of their team for `""`. A missing team is ignored. Needs `world_write`. | `bad_argument` for an invalid name. `stale_handle` for a player who isn't online. |
 | `player_set_prefix(player, prefix)` | Shows markup before the player's name in chat, in the tab list and in a label above their head, until cleared with `""`. It changes neither teams nor signed chat. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
+
+Use `player_prefix(player)` to read the effective plugin prefix from the player snapshot as an NBT text component. It excludes scoreboard teams and changes still queued. For a temporary prefix such as `[AFK]`, use `player_set_prefix_layer(player, prefix)` with `virtual`. The newest layer goes before older layers and the base prefix. Updating a layer keeps its position; passing `""` clears only your layer. Layers are removed on disconnect, plugin unload or successful reload.
 | `player_set_op_level(player, level)` | Gives the player an operator level from 0 to 4 until it's cleared, they disconnect or the plugin unloads. `ops.json` isn't changed. Needs `session_op`. | `bad_argument` outside 0 to 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
 

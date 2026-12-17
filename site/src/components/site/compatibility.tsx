@@ -1,11 +1,15 @@
 'use client';
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { useLocale } from '@/components/locale-provider';
 import { searchScore, searchText } from '@/lib/compatibility-search';
 import type { compatibilityIndex } from '@/lib/repo';
+import { SCENARIO_DATA, SESSION_SOURCE, type ScenarioDetail } from '@/lib/scenario-source';
 import { SITE } from '@/lib/site';
+
+type Destination = { url: string } | { id: string };
+type ScenarioView = { title: string; detail?: ScenarioDetail; failed?: boolean };
 
 export function Compatibility({ index, title, notes, children }: {
 	index: ReturnType<typeof compatibilityIndex>; title: string; notes: string; children: ReactNode;
@@ -15,6 +19,30 @@ export function Compatibility({ index, title, notes, children }: {
 	const [query, setQuery] = useState('');
 	const [filter, setFilter] = useState('');
 	const [limit, setLimit] = useState(6);
+	const [scenario, setScenario] = useState<ScenarioView | null>(null);
+	const dialog = useRef<HTMLDialogElement>(null);
+	const request = useRef<AbortController | null>(null);
+
+	function openScenario(id: string, title: string) {
+		request.current?.abort();
+		const pending = new AbortController();
+		request.current = pending;
+		setScenario({ title });
+		dialog.current?.showModal();
+		void fetch(`${SCENARIO_DATA}/${id}.json`, {
+			headers: { Accept: 'application/json' },
+			signal: pending.signal,
+		})
+			.then(async (res) => {
+				if (!res.ok) throw new Error(String(res.status));
+				const detail: ScenarioDetail = await res.json();
+				if (!pending.signal.aborted) setScenario({ title, detail });
+			})
+			.catch(() => {
+				if (!pending.signal.aborted) setScenario({ title, failed: true });
+			});
+	}
+
 	const catalog = useMemo(() => [
 		{ label: dict.nav.docs, rows: index.guides.map((g) => ({
 			title: g.title, url: href(g.path), detail: g.page, search: searchText(g.title, `${g.page} ${g.path.replace(/^\/docs\/?/, '')}`),
@@ -23,7 +51,7 @@ export function Compatibility({ index, title, notes, children }: {
 			title: c.title, url: `${SITE.blob}rig/differences/${c.slug}.md`, detail: d.differences, search: searchText(c.title, c.slug),
 		})) },
 		{ label: d.tests, rows: index.tests.map((s) => ({
-			title: s.name, url: `${SITE.blob}src/rig/session.calx${s.line ? `#L${s.line}` : ''}`, detail: d.tests, search: searchText(s.name),
+			title: s.name, id: s.id, detail: d.tests, search: searchText(s.name, s.id),
 		})) },
 	], [index, href, dict.nav.docs, d.differences, d.tests]);
 	const needle = useMemo(() => searchText(query), [query]);
@@ -37,12 +65,12 @@ export function Compatibility({ index, title, notes, children }: {
 	const matches = !active ? [] : groups.filter((g) => !filter || filter === g.label).flatMap((g) => g.rows)
 		.sort((a, b) => a.score - b.score || (needle.name ? a.title.length - b.title.length : 0));
 	// Separate rig scenarios can have the same display name once issue numbers are stripped.
-	const grouped = new Map<string, { title: string; detail: string; urls: Set<string> }>();
+	const grouped = new Map<string, { title: string; detail: string; destinations: Map<string, Destination> }>();
 	for (const row of matches) {
 		const key = `${row.detail}:${row.title}`;
-		const existing = grouped.get(key);
-		if (existing) existing.urls.add(row.url);
-		else grouped.set(key, { title: row.title, detail: row.detail, urls: new Set([row.url]) });
+		const group = grouped.get(key) ?? { title: row.title, detail: row.detail, destinations: new Map<string, Destination>() };
+		group.destinations.set('id' in row ? row.id : row.url, row);
+		grouped.set(key, group);
 	}
 	const rows = [...grouped.values()];
 	return (
@@ -71,23 +99,53 @@ export function Compatibility({ index, title, notes, children }: {
 						<p role="status">{!rows.length ? d.empty : rows.some((r) => r.detail === d.tests) ? d.coverage : rows.length.toLocaleString(intl)}</p>
 						<button className="link shrink-0" onClick={() => { setFilter(''); setQuery(''); setLimit(6); }}>{d.reset}</button>
 					</div>
-					{rows.slice(0, limit).map(({ title, detail, urls }) => {
-						const [first, ...others] = [...urls];
+					{rows.slice(0, limit).map(({ title, detail, destinations }) => {
+						const [first, ...others] = destinations.values();
+						const buttonClass = 'group flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-6 gap-y-1 py-3 text-left';
+						const label = (arrow: string) => (
+							<>
+								<span className="max-w-[65ch] [overflow-wrap:anywhere] group-hover:underline">{title}</span>
+								<span className="text-sm text-soft">{detail}{others.length ? ' 1' : ''} <span aria-hidden>{arrow}</span></span>
+							</>
+						);
 						return (
 							<div key={`${detail}:${title}`} className="flex flex-wrap items-baseline gap-x-3 rule-b">
-								<a href={first} className="group flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-6 gap-y-1 py-3">
-									<span className="max-w-[65ch] [overflow-wrap:anywhere] group-hover:underline">{title}</span>
-									<span className="text-sm text-soft">{detail}{others.length ? ' 1' : ''} {first.startsWith('https:') ? '↗' : '→'}</span>
-								</a>
-								{others.map((url, i) => (
-									<a key={url} href={url} aria-label={`${title} ${i + 2}`} className="py-2 text-sm text-soft hover:underline">{i + 2} ↗</a>
-								))}
+								{'id' in first ? (
+									<button type="button" aria-haspopup="dialog" className={buttonClass} onClick={() => openScenario(first.id, title)}>{label('→')}</button>
+								) : <a href={first.url} className={buttonClass}>{label(first.url.startsWith('https:') ? '↗' : '→')}</a>}
+								{others.map((target, i) => 'id' in target ? (
+									<button key={target.id} type="button" aria-haspopup="dialog" aria-label={`${title} ${i + 2}`}
+										className="py-2 text-sm text-soft hover:underline" onClick={() => openScenario(target.id, title)}>{i + 2} →</button>
+								) : <a key={target.url} href={target.url} aria-label={`${title} ${i + 2}`} className="py-2 text-sm text-soft hover:underline">{i + 2} ↗</a>)}
 							</div>
 						);
 					})}
 					{limit < rows.length && <button className="link mt-4" onClick={() => setLimit(limit + 12)}>{d.more}</button>}
 				</div>
 			)}
+			<dialog ref={dialog} aria-labelledby="scenario-title"
+				onClose={(e) => { if (!e.currentTarget.open) { request.current?.abort(); setScenario(null); } }}
+				className="m-auto max-h-[85dvh] w-[min(52rem,calc(100%-2rem))] overflow-y-auto border border-ink bg-paper p-5 text-ink backdrop:bg-black/50 sm:p-8">
+				<div className="flex items-start justify-between gap-4">
+					<h3 id="scenario-title" className="break-words text-2xl font-bold">{scenario?.title}</h3>
+					<form method="dialog"><button className="link">{dict.nav.close}</button></form>
+				</div>
+				{scenario && <>
+					<p className="mt-2 text-sm text-soft">{d.coverage}</p>
+					{scenario.failed ? <p role="alert" className="mt-5">{d.scenarioError}</p> : !scenario.detail ? (
+						<p role="status" className="mt-5">{d.scenarioLoading}</p>
+					) : <>
+						{scenario.detail.notes && <div className="mt-5">
+							<h4 className="font-bold">{d.scenarioNotes}</h4>
+							<p lang="en" className="mt-1 whitespace-pre-line [overflow-wrap:anywhere]">{scenario.detail.notes}</p>
+						</div>}
+						<h4 className="mt-5 font-bold">{d.scenarioSteps}</h4>
+						<pre lang="en" className="mt-2 bg-ink/5 p-4 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{scenario.detail.steps}</pre>
+					</>}
+					<a href={`${SITE.blob}${SESSION_SOURCE}${scenario.detail ? `#L${scenario.detail.line}` : ''}`}
+						className="link mt-5 inline-block text-sm text-soft">{d.scenarioSource} <span aria-hidden>↗</span></a>
+				</>}
+			</dialog>
 		</section>
 	);
 }

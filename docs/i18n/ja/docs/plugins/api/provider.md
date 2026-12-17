@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-このプラグインの `combat` または `block_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
+このプラグインの `combat`、`block_rules` または `fluid_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -230,7 +230,7 @@ int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 174 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -249,7 +249,7 @@ int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 175 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
@@ -269,7 +269,7 @@ int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 176 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -289,7 +289,7 @@ int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 177 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
@@ -308,7 +308,7 @@ int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 178 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);

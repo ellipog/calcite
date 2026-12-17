@@ -26,7 +26,7 @@ import plugin.bundle.{native_ext}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
-import plugin.wasm.{WasmConfig}
+import plugin.wasm.{WasmConfig, WasmLimits}
 import server.i18n.{Locale}
 import server.link.{Link}
 import std.env.{variable}
@@ -72,6 +72,8 @@ pub struct Lit {
     pub source: String = ""
     @mutable
     pub power: i32 = 0
+    @mutable
+    pub delays: List<i32> = [20]
 @NOTE@@ADDED@}
 
 @event("relay")
@@ -85,6 +87,7 @@ pub struct Relay {
 pub struct Unheard {
     pub n: i32 = 0
     pub s: String = ""
+    pub delays: List<i32> = []
 }
 
 // A compound's entries, each `name=value`.
@@ -92,6 +95,7 @@ fn show(t: Tag) -> String {
     let Tag.Compound(m) = t else return String("?")
     var out = List<String>()
     for (k, v) in m {
+        if k == "delays" { continue }
         let text = match v {
             Tag.Int(i) => "{i}",
             Tag.String(s) => s.copy(),
@@ -143,6 +147,10 @@ fn cases(ctx: GlobalCtx, id: u32, whole: LinkedMap<String, Tag>, number: str, lo
     extra.insert(String("extra"), Tag.Int(1))
     var short = whole.copy()
     _ = short.remove(String(number))
+    var wrong = whole.copy()
+    wrong.insert(String(number), Tag.String(String("20")))
+    var wrong_list = whole.copy()
+    wrong_list.insert(String("delays"), Tag.List([Tag.String(String("20"))]))
     let one: List<u8> = [0u8, 0, 0, 1]
     let zero: List<u8> = [0u8, 2, 0x61, 0]
     return [
@@ -152,6 +160,8 @@ fn cases(ctx: GlobalCtx, id: u32, whole: LinkedMap<String, Tag>, number: str, lo
         fired(ctx, id, by_hand(whole.copy(), "", 3, number.to_bytes(), one.copy())),
         fired(ctx, id, by_hand(whole.copy(), number, 3, long, one)),
         fired(ctx, id, by_hand(whole, text, 8, text.to_bytes(), zero)),
+        fired(ctx, id, to_bytes(Tag.Compound(wrong))),
+        fired(ctx, id, to_bytes(Tag.Compound(wrong_list))),
     ]
 }
 
@@ -322,7 +332,7 @@ impl Part for Checks {
 // fields it can't change and adds to the note, or in mode 2 changes the note and runs till it's
 // stopped; late it uncancels in mode 0. In a region, at normal, it sets the note.
 const LAMP: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_BUDGET_EXCEEDED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, str_field, to_bytes}
 import std.nbt.{Tag}
@@ -353,6 +363,21 @@ fn tried(ctx: GlobalCtx, field: str, value: List<u8>) -> String {
 
 @on("beacon:lit")
 pub fn normal(ctx: GlobalCtx, e: Event) ! AbiError {
+    if int(e, "mode") == 3 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    if int(e, "mode") == 4 {
+        var drawn = 0u64
+        for i in 0..8 {
+            if i == 3 { _ = try ctx.server_tick() }
+            drawn = drawn ^ (try ctx.random_u64())
+            if i == 0 { try ctx.log(LOG_LEVEL_INFO, "first draw {drawn}") }
+        }
+        try ctx.log(LOG_LEVEL_INFO, "finished draws {drawn}")
+        return
+    }
+    if int(e, "mode") == 5 {
+        try ctx.log(LOG_LEVEL_INFO, "next draw {try ctx.random_u64()}")
+        return
+    }
     if int(e, "mode") == 2 {
         try ctx.event_set_field(String("note"), to_bytes(Tag.String("slow")))
         // A host call each turn, so no compiler drops the loop.
@@ -365,9 +390,10 @@ pub fn normal(ctx: GlobalCtx, e: Event) ! AbiError {
     }
     let source = tried(ctx, "source", to_bytes(Tag.String("lamp")))
     let wrong = tried(ctx, "power", to_bytes(Tag.String("high")))
+    let wrong_list = tried(ctx, "delays", to_bytes(Tag.List([Tag.String(String("20"))])))
     let unknown = tried(ctx, "nope", to_bytes(Tag.Int(1)))
     let gone = tried(ctx, "note", [])
-    try ctx.log(LOG_LEVEL_INFO, "normal note {text(e, "note")} cancelled {try ctx.event_cancelled()} {source} {wrong} {unknown} {gone}")
+    try ctx.log(LOG_LEVEL_INFO, "normal note {text(e, "note")} cancelled {try ctx.event_cancelled()} {source} {wrong} {unknown} {gone} {wrong_list}")
     try ctx.event_set_field(String("note"), to_bytes(Tag.String("{text(e, "note")}lamp")))
 }
 
@@ -683,6 +709,55 @@ fn task(host: mut PluginHost, id: str, target: u64, input: List<u8>) -> List<Str
     return lines
 }
 
+fn random_scene(run: String) -> PluginHost {
+    var s = settings(run, false)
+    s.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000u64 } })
+    var host = PluginHost.start(s, [])
+    host.reseed_services(2130)
+    _ = heard(mut host)
+    return host
+}
+
+fn next_draw(host: mut PluginHost) -> String {
+    let lines = task(mut host, "beacon", 1, [5])
+    let draws = lines.filter(|line| line.starts_with("lamp: next draw "))
+    assert(draws.len() == 1 and lines.any(|line| line.starts_with("moth: observe ")), "next random draw: {lines}")
+    return draws[0].copy()
+}
+
+fn replay_subscriber_draws(run: String) {
+    write_text(join(join(run.copy(), "plugins"), "capabilities.toml"), "[plugins.beacon]\ntick-budget-ms = 100\n\n[plugins.lamp]\ntick-budget-ms = 1000\n")!
+    var live = random_scene(run.copy())
+    live.bindings.stall_ns = 500000000
+    live.record_routes()
+    live.record_clocks()
+    let recorded = task(mut live, "beacon", 1, [4])
+    assert(recorded.len() == 4 and recorded[0].starts_with("beacon: fired true mode=4 ") and recorded[3].starts_with("lamp: first draw "), "subscriber did not stop at its cap: {recorded}")
+    live.bindings.stall_ns = 0
+    let drawn = next_draw(mut live)
+    let routes = live.take_routes()
+    let clocks = live.take_clocks()
+    live.shutdown()
+
+    var control = random_scene(run.copy())
+    control.use_set_clock()
+    let ran = task(mut control, "beacon", 1, [4])
+    assert(ran.contains(recorded[3].copy()) and ran.any(|line| line.starts_with("lamp: finished draws ")), "unstopped subscriber: {ran}")
+    assert(next_draw(mut control) != drawn, "running past the stop did not change the next random draw")
+    control.shutdown()
+
+    var replay = random_scene(run)
+    replay.use_set_clock()
+    assert(replay.replay_routes(routes), "subscriber route tape didn't read")
+    replay.replay_clocks(clocks)
+    let repeated_logs = task(mut replay, "beacon", 1, [4])
+    assert(repeated_logs == recorded, "subscriber replay: {repeated_logs}, recorded: {recorded}")
+    let repeated = next_draw(mut replay)
+    assert(repeated == drawn, "replayed {repeated}, recorded {drawn}")
+    assert(replay.routes_unmatched() == (0, 0) and replay.clocks_unmatched() == (0, 0), "subscriber replay left unmatched verdicts")
+    replay.shutdown()
+}
+
 // Adds to `fails` where `got` isn't `want`, so one run shows every check that failed.
 fn same(got: List<String>, want: List<String>, what: String, runtimes: String, fails: mut List<String>) {
     if got != want {
@@ -741,7 +816,7 @@ fn mode_zero(fields: str) -> List<String> {
         "moth: early power 1 cancelled false",
         "moth: normal power 11 cancelled true",
         "moth: observe power 11 note mothlamp cancelled false denied denied",
-        "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument",
+        "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument bad_argument",
         "lamp: late cancelled true",
     ]
 }
@@ -773,7 +848,7 @@ fn checks(run: String) {
         "moth: early power 1 cancelled false",
         "moth: normal power 11 cancelled true",
         "moth: observe power 11 note mothlamp cancelled true denied denied",
-        "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument",
+        "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument bad_argument",
         "lamp: late cancelled true",
     ], "mode 1", runtimes, mut fails)
     // The lamp, stopped at the cap the beacon's time leaves it, changed nothing and isn't at
@@ -785,11 +860,18 @@ fn checks(run: String) {
     ], "a stopped handler", runtimes, mut fails)
     // Its next call runs as before, on a fresh instance where it's WebAssembly.
     same(task(mut host, "beacon", 1, [0]), mode_zero(""), "after a stopped handler", runtimes, mut fails)
+    same(task(mut host, "beacon", 1, [3]), [
+        "beacon: fired true mode=3 source=task power=11 note=moth",
+        "moth: early power 1 cancelled false",
+        "moth: normal power 11 cancelled true",
+        "moth: observe power 11 note moth cancelled true denied denied",
+        "lamp: late cancelled true",
+    ], "a handler returns budget_exceeded", runtimes, mut fails)
     // The same payloads are refused whether anyone subscribes or not; the whole `lit` one is
     // heard as mode 0 is.
     var payloads: List<String> = [
-        "beacon: lit payloads ok bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument not_found",
-        "beacon: unheard payloads ok bad_argument bad_argument bad_argument bad_argument bad_argument",
+        "beacon: lit payloads ok bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument not_found",
+        "beacon: unheard payloads ok bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument",
     ]
     payloads.extend(mode_zero("")[1..].copy())
     same(task(mut host, "beacon", 2, []), payloads, "payloads", runtimes, mut fails)
@@ -952,6 +1034,10 @@ pub fn main() {
         bench(run)
         return
     }
+    if let run = variable("CALCITE_DEFINED_EVENTS_RANDOM_DIR") {
+        replay_subscriber_draws(run)
+        return
+    }
     // Release workers get the suite and its fixtures, not the compiler.
     let dir = temp_dir()!
     let fixtures = join(dir.copy(), "fixtures")
@@ -992,6 +1078,11 @@ pub fn main() {
     }
     // A recording of a native definer and two WASM subscribers, replayed.
     let subscribers = if runtimes.len() == 2 { "wasm" } else { "native" }
+    if subscribers == "wasm" {
+        let run = join(dir.copy(), "subscriber-draws")
+        lay_out(fixtures.copy(), run.copy(), "wasm", "wasm", ["beacon", "moth", "lamp"])
+        run_child("plugin_defined_events", "CALCITE_DEFINED_EVENTS_RANDOM_DIR", run, true)
+    }
     let live = join(dir.copy(), "live")
     lay_out(fixtures.copy(), live.copy(), "native", subscribers, ["beacon", "moth", "lamp"])
     run_child("plugin_defined_events", "CALCITE_DEFINED_EVENTS_RECORD_DIR", live.copy(), true)

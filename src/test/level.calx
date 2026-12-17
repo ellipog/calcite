@@ -17,22 +17,27 @@ import protocol.compression.{compress}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
-import server.chunk_jobs.{ChunkContext, Loaded, Proto, SavedChunk, Whole, journal_bytes, saved_bytes, saved_of, whole_of}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, check_registry_dependency_drain, journal_bytes, saved_bytes, saved_of, whole_of}
 import server.chunks.{Next}
 import server.level.{ChunkPacket, FullChange, Level, MOST_FAR_LOADS, SPAWN_RADIUS, light_value, promotion_order}
 import server.contain.{ContainTest}
-import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightService, LightSetup, LightTry, reset_done, try_step}
+import server.light_service.{LIGHT_STEP, LightAsk, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, LightTry, reset_done, try_step}
 import server.log.{Entry}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.time.{Instant}
 import java.long_set.{LongOpenHashSet}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.facts.{Facts}
-import worldgen.generator.{GenSetup}
+import worldgen.generator.{GenSetup, RegistryGenTables}
+import plugin.registries.{PluginRegistries}
 import worldgen.pieces.{read_structures}
 import worldgen.scheduler.{Saved}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, region_of}
-import std.time.{Instant}
+import storage.store.{RecordKind, RecordStore, StoreId}
+import world.block_entity_ticks.{HeartState}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.collision.{Aabb}
@@ -41,6 +46,7 @@ import world.level_writer.{UPDATE_ALL, UPDATE_NEIGHBORS}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.light.{LightStates, SkySources}
 import world.pos.{ChunkPos}
+import world.state_shapes.{StateRow}
 import world.tickets.{TicketStorage, TicketType}
 import world.chunk_reads.{PENDING_MAX}
 import world.vibrations.{post_chunk_reads}
@@ -2146,6 +2152,180 @@ fn save_between_light_edits() {
     }
 }
 
+fn wait_for_chunk_jobs(jobs: mut ChunkJobs, net: Net, closing: bool) -> Deque<Done> {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var result = Deque<Done>()
+    loop {
+        var done = jobs.take_done()
+        while let entry = done.pop_first() {
+            let ready = if closing {
+                if let Done.Closed(_, _) = entry { true } else { false }
+            } else {
+                false
+            }
+            result.push_last(entry)
+            if ready { return result }
+        }
+        if not closing and jobs.away() == 0 { return result }
+        assert(unsafe { Instant.now() }.nanos_since(start) < 5000000000)
+        net.poll(50, mut events)
+    }
+}
+
+fn chunk_registry_barrier() {
+    let old = context()
+    var next = old.copy()
+    next.table = BlockStates.new([1], [1], 2)
+    next.format.biomes = old.format.biomes.with_more(["testmod:added"])
+    let net = Net.new()!
+    let dir = temp_dir()!
+    var jobs = ChunkJobs.new(dir.copy(), old.copy(), none, net.waker()!, 2, false)
+    jobs.hand_back_looks()
+    let first = at(0, 0)
+    let second = at(1, 0)
+    let timeout = 5000000000u64
+    jobs.save_chunk(first, Whole { chunk: Shared(Chunk.new(old.table, -64, 24, 0)), rest: PackedRest.of(ChunkRest.empty(24)) }, none)
+    jobs.ask_chunk(first)
+    var release = jobs.stall_for_test()!
+    {
+        var refused = jobs.fence_registry_workers(none)
+        assert(not refused.wait(1000000))
+    }
+    assert(jobs.saved_with().table.biome_count() == 1)
+    release.send(true)
+    var barrier = jobs.fence_registry_workers(none)
+    assert(barrier.wait(timeout))
+    assert(jobs.refresh_registry_workers(next.copy(), barrier, none))
+
+    jobs.save_chunk(second, Whole { chunk: Shared(Chunk.new(next.table, -64, 24, 1)), rest: PackedRest.of(ChunkRest.empty(24)) }, none)
+    jobs.ask_chunk(second)
+    var done = wait_for_chunk_jobs(mut jobs, net, false)
+    var seen = 0
+    while let entry = done.pop_first() {
+        if let Done.Chunk(pos, _, _, _, Loaded.Saved(saved)) = entry {
+            assert(saved.chunk.value.biome_at(0, -64, 0) == u32.wrap(pos.x))
+            seen += 1
+        }
+    }
+    assert(seen == 2)
+    assert(jobs.saved_with().table.biome_count() == 2)
+    jobs.close()
+    _ = wait_for_chunk_jobs(mut jobs, net, true)
+    check_registry_dependency_drain(RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), false), net.waker()!)
+    remove_dir_all(dir)!
+    println("ok chunk_registry_barrier")
+}
+
+fn coordinated_registry_barrier() {
+    let old = context()
+    var next = old.copy()
+    next.table = BlockStates.new([1], [1], 2)
+    next.format.biomes = old.format.biomes.with_more(["testmod:added"])
+    let registries = Shared(Registries { synced: [], builtin: [] })
+    let tables = Shared(RegistryGenTables { registries: registries, custom: Shared(PluginRegistries.new([], 0)), table: next.table.copy(), mobs: none })
+    let net = Net.new()!
+    let dir_b = temp_dir()!
+    var left = Level.new(4, 4)
+    left.ground(flat_chunk())
+    left.open(none, old.copy(), none)
+    var right = Level.new(4, 4)
+    right.ground(flat_chunk())
+    var jobs = ChunkJobs.new(dir_b.copy(), old.copy(), none, net.waker()!, 2, false)
+    jobs.hand_back_looks()
+    jobs.ask_chunk(at(0, 0))
+    right.open(some(jobs), old.copy(), none)
+    let ready = 5000000000u64
+    var release = right.stall_chunk_io_for_test()!
+    {
+        var a = left.fence_registries(next.copy(), tables.copy())!
+        var b = right.fence_registries(next.copy(), tables.copy())!
+        assert(a.wait(ready))
+        assert(not b.wait(1000000))
+        assert(right.chunks_saved_with()!.table.biome_count() == 1)
+    }
+    release.send(true)
+    var a = left.fence_registries(next.copy(), tables.copy())!
+    var b = right.fence_registries(next, tables)!
+    assert(a.wait(ready) and b.wait(ready))
+    left.install_registries(a)
+    right.install_registries(b)
+    assert(right.chunks_saved_with()!.table.biome_count() == 2)
+    right.close_chunks(false)
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        var done = right.take_done()
+        var closed = false
+        while let event = done.pop_first() {
+            if let Done.Closed(_, _) = event { closed = true }
+        }
+        if closed { break }
+        assert(unsafe { Instant.now() }.nanos_since(began) < ready)
+        net.poll(50, mut events)
+    }
+    remove_dir_all(dir_b)!
+    println("ok coordinated_registry_barrier")
+}
+
+fn light_registry_barrier() {
+    let c = context()
+    let added = c.table.len()
+    let table = c.table.with_states([added], [c.table.flags(STONE)], [true], [StateRow { template: STONE, collision: none, outline: none }])
+    let states = LightStates.with_table(some(table.copy()))
+    let net = Net.new()!
+    let asks = Receiver<Deque<LightAsk>>()
+    var to = asks.sender()
+    var back = Receiver<LightDone>()
+    let setup = LightSetup { min_section: c.min_section, sections: c.sections, sky: true, table: c.table, flat: flat_chunk() }
+    let worker = unsafe { Thread.spawn(LightThread { setup: setup, asks: asks, back: back.sender(), waker: net.waker()! }) }
+    let k = at(0, 0).pack()
+    var batch = Deque<LightAsk>()
+    for x in -1..2 {
+        for z in -1..2 {
+            batch.push_last(LightAsk.Came { k: at(x, z).pack(), body: LightBody.Flat, sky: [], block: [], lighted: false })
+        }
+    }
+    batch.push_last(LightAsk.Full { k: k, full: true })
+    to.send(batch)
+    assert(back.wait()!.covered == 10)
+    {
+        {
+            let (waiting, ask) = LightRegistryFence.new()
+            var fence = waiting
+            batch = Deque<LightAsk>()
+            batch.push_last(ask)
+            batch.push_last(LightAsk.Save(k))
+            to.send(batch)
+            assert(fence.wait(5000000000))
+            assert(back.next() == none)
+        }
+        let unchanged = back.wait()!
+        assert(unchanged.covered == 11 and not unchanged.reset)
+        assert(light_value(unchanged.saves[0].light!, true, c.min_section, c.sections, 8, 318, 8) == 15)
+    }
+    let (waiting, ask) = LightRegistryFence.new()
+    var fence = waiting
+    batch = Deque<LightAsk>()
+    batch.push_last(LightAsk.Save(k))
+    batch.push_last(ask)
+    batch.push_last(LightAsk.Block { k: k, x: 8, y: 319, z: 8, state: added })
+    batch.push_last(LightAsk.Save(k))
+    to.send(batch)
+    assert(fence.wait(5000000000))
+    let old = back.wait()!
+    assert(back.next() == none)
+    assert(fence.install(table, states))
+    let next = back.wait()!
+    assert(not old.reset and not next.reset)
+    assert(old.covered == 12 and next.covered == 14)
+    assert(light_value(old.saves[0].light!, true, c.min_section, c.sections, 8, 318, 8) == 15)
+    assert(light_value(next.saves[0].light!, true, c.min_section, c.sections, 8, 318, 8) == 14)
+    to.close()
+    worker.join()
+    println("ok light_registry_barrier")
+}
+
 // A step of light that panics, as `--contain-test light` has one part way through lighting,
 // loses the engine and the asks it took, and only those; it says how many asks there were before
 // it, how many it took and how many of them asked for a chunk's light to save it with, for each of
@@ -3415,6 +3595,19 @@ fn load_proto_keeps_real_starts() {
     println("ok load_proto_keeps_real_starts")
 }
 
+fn hearts_dropped() {
+    var level = Level.new(4, 4)
+    let pos = at(0, 0)
+    check(level.dm.update_forced(pos, true), "force chunk")
+    level.pump()
+    level.put_heart(8, 64, 8, HeartState { ticks_existed: 5, output: 7 })
+    check_int(i64.wrap(level.hearts_len()), 1, "heart kept")
+    check(level.dm.update_forced(pos, false), "release forced chunk")
+    level.pump()
+    level.tick_unload()
+    check_int(i64.wrap(level.hearts_len()), 0, "heart dropped with its chunk")
+}
+
 fn budgeted_unloads() {
     var level = Level.new(4, 4)
     for x in 0..3 {
@@ -3441,6 +3634,7 @@ fn budgeted_unloads() {
 }
 
 pub fn main() {
+    hearts_dropped()
     budgeted_unloads()
     block_changes()
     watched_changes()
@@ -3463,6 +3657,9 @@ pub fn main() {
     let_go()
     steps()
     light_steps()
+    chunk_registry_barrier()
+    coordinated_registry_barrier()
+    light_registry_barrier()
     light_chunk_wait()
     light_forward_chunks()
     saved_light_kept()

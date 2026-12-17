@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓は SDK（API 1.0）でビルドできます。救援物資はドラフトです。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資は SDK（API 1.0）でビルドできます。
 ---
 
 # サンプルアドオン
 
-これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓はネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。救援物資はドラフトです。
+これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。5 つともネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 [マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを `zombieheart.toml` と一緒にインストールし、`registries` と `world_write` を許可します。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
+
+救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。`supplydrop.toml` を `plugin.toml` としてバイナリと一緒にパッケージ化します。`data/` は信頼済みのネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`persistence` と `world_write` を許可してください。
 
 ## MOD クライアントの実例 {#modded-client-showcase}
 

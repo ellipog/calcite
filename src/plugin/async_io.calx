@@ -33,6 +33,7 @@ import plugin.bundle.{device_name}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
 import plugin.manifest.{id_problem}
 import server.link.{Link}
+import protocol.wire.{DecodeError, Reader, Writer}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
@@ -376,6 +377,7 @@ fn peer_ip(ip: Ip) -> Ip {
 enum Command {
     Http(u64, HttpAsk)
     Work(u64, Job)
+    PauseWorkerForTest(Receiver<bool>)
     CloseDb(String)
     Socket(u64, u32, String)
     Send(u64, List<u8>)
@@ -398,6 +400,7 @@ enum Job {
     File(u64, u32, String, String, List<u8>, Receiver<bool>)
     Sql(u64, String, String, List<Value>, Receiver<bool>)
     CloseDb(String)
+    PauseForTest(Receiver<bool>)
 }
 
 // How long the driver waits for a command while something's in flight, before it looks again.
@@ -417,6 +420,10 @@ impl Task for Worker {
         var dbs = Map<String, Database>()
         while let job = me.jobs.wait() {
             match job {
+                Job.PauseForTest(resume) => {
+                    var gate = resume
+                    _ = unsafe { gate.wait_for(90000000000) }
+                },
                 Job.CloseDb(file) => {
                     if let db = dbs.remove(file) {
                         db.close()
@@ -559,7 +566,7 @@ impl Task for Driver {
 }
 
 impl DriverState {
-    fn job(mut self, j: own Job) {
+    fn job(mut self, j: own Job, reports: bool = true) {
         if self.jobs == none {
             let jobs = Receiver<Job>()
             let results = Receiver<(u64, List<u8>)>()
@@ -569,7 +576,7 @@ impl DriverState {
         }
         if let to = mut self.jobs {
             to.send(j)
-            self.jobs_out += 1
+            if reports { self.jobs_out += 1 }
         }
     }
 
@@ -588,6 +595,7 @@ impl DriverState {
                 self.wanted.insert(h)
                 self.job(job)
             },
+            Command.PauseWorkerForTest(resume) => self.job(Job.PauseForTest(resume), reports: false),
             Command.CloseDb(file) => {
                 // Ordered with statements, but no completion or worker startup.
                 if let to = mut self.jobs {
@@ -1173,6 +1181,14 @@ impl AsyncIo {
         return AsyncIo { plugins: plugins, ops: SortedMap<u64, Op>(), count: 0, replays: replays, to: none, finished: [] }
     }
 
+    /// Tests only: queue a pause before the next file or SQL job, until the caller signals.
+    pub fn pause_worker_for_test(mut self) -> Sender<bool> {
+        let resume = Receiver<bool>()
+        let signal = resume.sender()
+        self.tell(Command.PauseWorkerForTest(resume))
+        return signal
+    }
+
     /// Tests only: HTTPS requests trust the PEM certificates in `roots` in place of the system's,
     /// so a test can reach a local server with a certificate of its own. Set before the first
     /// operation, which starts the driver.
@@ -1196,6 +1212,65 @@ impl AsyncIo {
     pub fn inherit(mut self, serial: u32, holding: bool) {
         self.count = serial
         self.holding = holding
+    }
+
+    pub fn auth_mark(self) -> (u32, List<u64>) {
+        var handles = List<u64>()
+        for (handle, _) in self.ops { handles.push(handle) }
+        return (self.count, handles)
+    }
+
+    pub fn write_auth_ops(self, w: mut Writer, before: (u32, List<u64>)) {
+        let (serial, handles) = before
+        w.i32(i32.wrap(self.count))
+        var removed = List<u64>()
+        for handle in handles {
+            if not self.ops.contains(handle) { removed.push(handle) }
+        }
+        w.count(removed.len())
+        for handle in removed { w.i64(i64.wrap(handle)) }
+        var added = List<(u64, u64)>()
+        for (handle, op) in self.ops {
+            let h = AbiHandle { raw: handle }
+            if h.generation() == 0xffffff and h.index() > serial { added.push((op.submitted, handle)) }
+        }
+        added.sort()
+        w.count(added.len())
+        for (_, handle) in added {
+            let op = self.ops.find(handle) else continue
+            w.i64(i64.wrap(handle))
+            w.string(op.plugin, 128)
+            w.i32(i32.wrap(op.callback))
+            w.bool(op.socket)
+        }
+    }
+
+    pub fn read_auth_ops(mut self, r: mut Reader) ! DecodeError {
+        let serial = u32.wrap(try r.i32())
+        if not self.replays or serial < self.count {
+            fail DecodeError { message: "invalid auth async serial" }
+        }
+        let max_removed = r.left() / 8
+        let removed = try r.count(max_removed)
+        for _ in 0..removed {
+            let handle = u64.wrap(try r.i64())
+            if not self.ops.contains(handle) { fail DecodeError { message: "unknown cancelled auth async operation" } }
+            self.end(handle)
+        }
+        let max_added = r.left() / 14
+        let added = try r.count(max_added)
+        for _ in 0..added {
+            let handle = u64.wrap(try r.i64())
+            let h = AbiHandle { raw: handle }
+            let plugin = try r.string(128)
+            let callback = u32.wrap(try r.i32())
+            let socket = try r.bool()
+            if h.raw != AbiHandle.make(HANDLE_ASYNC_OP, h.index(), 0xffffff).raw or h.index() <= self.count or h.index() > serial or self.ops.contains(handle) or id_problem(plugin) != none {
+                fail DecodeError { message: "invalid auth async operation" }
+            }
+            self.add(handle, plugin, callback, socket)
+        }
+        self.count = serial
     }
 
     pub fn release(mut self) {

@@ -99,7 +99,7 @@ impl SaverFlush {
 enum Ask {
     Live(Save, u64)
     Open(JournalSetup, LiveJournal?)
-    Snapshot(u64, u64, List<Save>, List<Save>)
+    Snapshot(u64, u64, List<Save>, List<Save>, u64?)
     Base(u64)
     StopGate(u64)
     Clean
@@ -148,7 +148,7 @@ struct Saver {
     contexts: Map<String, ChunkContext> = Map<String, ChunkContext>()
     providers: Map<String, ProviderCheckpoint> = Map<String, ProviderCheckpoint>()
     provider_failure: List<Entry> = []
-    provider_staged: Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?)> = Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?)>()
+    provider_staged: Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?, u64?)> = Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?, u64?)>()
     save_cache: SaveCache? = none
     // The levels' chunk IO threads, which write no chunk ahead of the journal, and the game time
     // they were last told its batches are on the disk up to (CAL-1040).
@@ -279,12 +279,16 @@ impl Saver {
                     }
                     held.push_last((Ask.Live(save, t), journaled, entry_idx))
                 },
-                Ask.Snapshot(t, seq, saves, live) => {
+                Ask.Snapshot(t, seq, saves, live, entity_tick) => {
                     for s in saves {
-                        if self.provider_entry(s) {
+                        let saved_tick = match s {
+                            Save.Entities(_, _, _) => entity_tick,
+                            _ => none,
+                        }
+                        if self.provider_entry(s, saved_tick) {
                             continue
                         }
-                        if let e = self.entry(s, t) {
+                        if let e = self.entry(s, saved_tick ?? t) {
                             entries.push(e)
                         }
                     }
@@ -300,7 +304,7 @@ impl Saver {
                     if seq > entity_seq {
                         entity_seq = seq
                     }
-                    held.push_last((Ask.Snapshot(t, seq, [], []), false, none))
+                    held.push_last((Ask.Snapshot(t, seq, [], [], none), false, none))
                     // Process the attached files as ordinary saves, in order, before
                     // any later request (including a crash-keeper barrier).
                     var files = live
@@ -740,7 +744,7 @@ impl Saver {
         self.waker.wake()
     }
 
-    fn provider_entry(mut self, save: Save) -> bool {
+    fn provider_entry(mut self, save: Save, tick: u64?) -> bool {
         let (folder, kind, pos) = match save {
             Save.Chunk(folder, pos, _) => (folder.copy(), RecordKind.Chunk, pos),
             Save.Entities(folder, pos, _) => (folder.copy(), RecordKind.Entities, pos),
@@ -770,7 +774,7 @@ impl Saver {
                 let why: String? = match encoded {
                     some(state) => {
                         if self.providers[dimension].shared_journal {
-                            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, none, some(state)))
+                            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, none, some(state), tick))
                             none
                         } else {
                             self.providers[dimension].write_sections(pos, state, mut lines)
@@ -804,7 +808,7 @@ impl Saver {
         }
         let provider = mut self.providers.find(dimension) else return false
         if provider.shared_journal {
-            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, bytes, none))
+            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, bytes, none, tick))
             return true
         }
         var lines = List<Entry>()
@@ -820,9 +824,9 @@ impl Saver {
         for (key, _) in self.provider_staged { keys.push(key.copy()) }
         keys.sort()
         for key in keys {
-            let (dimension, kind, pos, bytes, sections) = self.provider_staged[key].copy()
+            let (dimension, kind, pos, bytes, sections, record_tick) = self.provider_staged[key].copy()
             let provider = mut self.providers.find(dimension) else return false
-            let order = JournalRevision { tick: tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
+            let order = JournalRevision { tick: record_tick ?? tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
             let mutation = match prepare_provider(mut provider, kind, pos, bytes, sections, order, mut lines) {
                 ok(some(given)) => given,
                 ok(none) => continue,
@@ -1362,7 +1366,7 @@ impl Saving {
 
     /// One indivisible request: journal `saves` and `live` together, then write only
     /// `live` to the world's files, with a reply for the snapshot and each file.
-    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = [], batch_seq: u64 = 0) {
+    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = [], batch_seq: u64 = 0, entity_tick: u64? = none) {
         if not self.journaling {
             return
         }
@@ -1372,7 +1376,7 @@ impl Saving {
             self.record_player_save(s)
         }
         self.pending += 1 + live.len()
-        self.to.send(Ask.Snapshot(tick, batch_seq, saves, live))
+        self.to.send(Ask.Snapshot(tick, batch_seq, saves, live, entity_tick))
     }
 
     /// How the chunks of the region folder `key` are saved, for the journal's records of them
