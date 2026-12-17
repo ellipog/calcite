@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
 import { CreatorPage } from '@/components/store/creators';
 import { Rich } from '@/components/store/rich';
+import { projectMetadata } from '@/components/store/routes';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
 import { catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
@@ -156,6 +157,44 @@ test('each ID is one project, with ports under Mod Ports', async () => {
 	const newest = NEWEST.find((l) => l.id === 'pillowferry');
 	assert.ok(newest);
 	assert.equal(ferry.releases[0].published, ymd(newest.published[newest.entry.approval.version]));
+});
+
+test('the visitor locale selects each field independently before display and search', async () => {
+	const release = { ...NEWEST[0], description: '# Default', translations: { ja: { name: '茶畑', summary: '急須' }, es: { description: '# Español' } } };
+	const get: Get = async (path) => path === '/listings' ? { listings: [release] } : { releases: [release] };
+	const tab = release.entry.port ? 'ports' : 'plugins';
+	const { projects } = await catalogue(get, 'ja');
+	assert.equal(projects[tab][0].name, '茶畑');
+	assert.equal(rank(projects[tab], '急須', 'auto', () => [])[0].id, release.id);
+	const ja = await findProject(tab, release.id, get, 'ja');
+	assert.equal(ja?.listing.directory.summary, '急須');
+	assert.equal(ja?.listing.description, '# Default');
+	const es = await findProject(tab, release.id, get, 'es');
+	assert.equal(es?.name, release.entry.name);
+	assert.equal(es?.listing.directory.summary, release.entry.summary);
+	assert.equal(es?.listing.description, '# Español');
+});
+
+test('plugin metadata uses the visitor locale and falls back to the signed text', async () => {
+	const release = { ...NEWEST[0], translations: { ja: { name: '茶畑', summary: '急須' } } };
+	const tab = release.entry.port ? 'ports' : 'plugins';
+	const base = process.env.CALCITE_DIRECTORY_URL;
+	const fetch = globalThis.fetch;
+	process.env.CALCITE_DIRECTORY_URL = 'https://directory.example.invalid';
+	globalThis.fetch = (() => Promise.resolve(Response.json({ releases: [release] }))) as typeof fetch;
+	try {
+		const metadata = projectMetadata(tab);
+		const ja = await metadata({ params: Promise.resolve({ locale: 'ja', id: release.id }) });
+		assert.match((ja.title as { absolute: string }).absolute, /^茶畑/);
+		assert.equal(ja.description, '急須');
+		const es = await metadata({ params: Promise.resolve({ locale: 'es', id: release.id }) });
+		assert.ok((es.title as { absolute: string }).absolute.startsWith(release.entry.name));
+		assert.equal(es.description, release.entry.summary);
+	} finally {
+		globalThis.fetch = fetch;
+		if (base === undefined) delete process.env.CALCITE_DIRECTORY_URL;
+		else process.env.CALCITE_DIRECTORY_URL = base;
+	}
 });
 
 test('a project page has every release, newest first, with its date and notes', async () => {

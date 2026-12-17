@@ -188,8 +188,11 @@ Durante el inicio de sesión, un payload que envía el plugin sale como una cons
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra un canal, al cargar. Un nombre sin espacio de nombres recibe `minecraft:`. Registrar el mismo canal otra vez con los mismos estados no hace nada. | `bad_argument` para un nombre que no es un ID con espacio de nombres, ningún estado, o un estado distinto de inicio de sesión, configuración y juego. `conflict` para el canal de otro plugin, el mismo canal con otros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` y `velocity:player_info`. `wrong_phase` después de la carga. |
 | `custom_payload_send(connection, channel, payload)` | Envía un payload por uno de los canales del plugin. En una llamada net sale cuando la llamada termina. | `bad_argument` por encima de 1 MiB. `not_found` para un canal que ningún plugin registró. `denied` para el canal de otro plugin. En una llamada net, `wrong_phase` para un canal que no está abierto en el estado de la conexión, y `stale_handle` para otra conexión. |
+| `connection_player(connection)` | Devuelve el jugador de la conexión actual durante el juego, por ejemplo quien envió un payload. | `wrong_phase` fuera del juego. `stale_handle` para otra conexión. |
 
 Desde una región o la instancia global, el éxito significa que el payload está en cola. La red lo envía después de la llamada, o lo descarta si la conexión ya no existe, si su estado no es uno en el que el canal está abierto o, en juego, si el cliente no ha anunciado el canal. Esas llamadas necesitan el handle activo de la conexión, que `player_connection` da para un jugador conectado. El handle de la conexión actual falla allí con `stale_handle`.
+
+Una llamada de red no puede tocar el mundo. Para actuar en el juego a partir de un payload, el manejador obtiene quién lo envió con `connection_player` y manda un mensaje a la región de ese jugador con `message_send` (consulta [Tareas y mensajes](tasks-and-messages.md)). El mensaje solo sale si la llamada termina con éxito, y la región lo recibe en la siguiente barrera. El NBT y el canal de una struct `@message` sirven como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
 ## Tareas de configuración {#configuration-tasks}
 
