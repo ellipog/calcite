@@ -62,10 +62,10 @@ import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{TicketAnchor}
-import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
+import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
@@ -155,7 +155,7 @@ import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
-import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
+import world.light.{CompactLayer, CompactLight, LightStates, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
 import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, PowerAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
@@ -183,7 +183,7 @@ import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, horizontal, opposite, step_x, step_y, step_z}
-import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, TerrainHook, setup_data}
+import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
@@ -1730,6 +1730,29 @@ struct ScanUndo {
 
 fn same_ask(a: ExploreAsk, b: ExploreAsk) -> bool {
     return a.destination == b.destination and a.listed == b.listed and a.x == b.x and a.y == b.y and a.z == b.z and a.radius == b.radius and a.skip == b.skip and a.zoom == b.zoom
+}
+
+pub struct LevelRegistryFence {
+    context: ChunkContext
+    tables: Shared<RegistryGenTables>
+    generator: Worker?
+    placer: Worker?
+    chunks: ChunkWorkerBarrier?
+    light: LightRegistryFence?
+}
+
+impl LevelRegistryFence {
+    pub fn wait(mut self, timeout_ns: u64) -> bool {
+        let began = unsafe { Instant.now() }
+        if let chunks = mut self.chunks {
+            if not chunks.wait(timeout_ns) { return false }
+        }
+        if let light = mut self.light {
+            let spent = unsafe { Instant.now() }.nanos_since(began)
+            return spent < timeout_ns and light.wait(timeout_ns - spent)
+        }
+        return true
+    }
 }
 
 struct RegionReadCaches {
@@ -18782,7 +18805,8 @@ impl Level {
             return 0
         }
         let li = self.columns.live_idx[k]
-        let n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes)
+        let count = if let table = self.table { table.biome_count() } else { 0u32 }
+        let n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes, registry_size: count)
         _ = self.packets.remove(k)
         if n > 0 {
             self.touched(k)
@@ -20409,6 +20433,74 @@ impl Level {
             }
         }
         self.light_to = some(to)
+    }
+
+    pub fn fence_registries(mut self, context: own ChunkContext, tables: own Shared<RegistryGenTables>) -> LevelRegistryFence ! String {
+        let generator = if let gen = self.generator { some(try gen.prepare_registry(tables.value)) } else { none }
+        let placer = if let gen = self.placer { some(try gen.prepare_registry(tables.value)) } else { none }
+        let chunks = if let jobs = mut self.jobs { some(jobs.fence_registry_workers(some(tables.copy()))) } else { none }
+        let light = self.fence_registry_light()
+        return LevelRegistryFence { context: context, tables: tables, generator: generator, placer: placer, chunks: chunks, light: light }
+    }
+
+    /// After all levels are ready, each worker has promised to wait for its install message.
+    /// The caller must not dispatch ordinary level work between readiness and installation.
+    pub fn install_registries(mut self, fence: own LevelRegistryFence) {
+        let LevelRegistryFence { context: context, tables: tables, generator: generator, placer: placer, chunks: chunks, light: light } = fence
+        if let barrier = chunks {
+            let jobs = mut self.jobs else panic("fenced chunk workers disappeared")
+            assert(jobs.refresh_registry_workers(context.copy(), barrier, some(tables.copy())))
+        }
+        let states = context.light.copy() ?? LightStates.with_table(some(context.table.copy()))
+        assert(self.refresh_registry_light(context.table, states, light))
+        if let worker = generator {
+            let gen = mut self.generator else panic("prepared generator disappeared")
+            gen.install_registry(worker)
+        }
+        if let worker = placer {
+            let gen = mut self.placer else panic("prepared placer disappeared")
+            gen.install_registry(worker)
+        }
+        if let gen = self.gen.take() {
+            self.gen = some(gen.registry_tables(tables.value))
+        }
+        if let gen = self.place_gen.take() {
+            self.place_gen = some(gen.registry_tables(tables.value))
+        }
+        self.table = some(context.table.copy())
+        self.context = some(context)
+        self.columns.invalidate_rtick()
+        self.terrain_revision += 1
+    }
+
+    pub fn fence_registry_light(mut self) -> LightRegistryFence? {
+        if self.light_to == none {
+            if self.light_eager { _ = self.step_here() }
+            return none
+        }
+        let (fence, ask) = LightRegistryFence.new()
+        var asks = self.light_asks.take() ?? Deque<LightAsk>()
+        asks.push_last(ask)
+        self.light_asks = some(asks)
+        self.wake_light()
+        return some(fence)
+    }
+
+    pub fn refresh_registry_light(mut self, table: BlockStates, states: LightStates, fence: own LightRegistryFence?) -> bool {
+        if let held = fence {
+            if not held.install(table.copy(), states.copy()) { return false }
+        }
+        if let s = mut self.light_here {
+            s.refresh_tables(table.copy(), states.copy())
+        }
+        if let s = mut self.light_setup {
+            s.table = table.copy()
+            s.flat.states = states.copy()
+        }
+        if let flat = mut self.columns.flat {
+            flat.states = states.copy()
+        }
+        return true
     }
 
     // Tells light the holder at `k` came to be full, or that it stopped being, and its light isn't
