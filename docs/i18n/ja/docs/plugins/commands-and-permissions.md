@@ -125,10 +125,8 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | --- | --- | --- |
 | `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 文字の小文字の英字、数字、`_`、`-`、`.` でない語、17 個以上の引数、同じ名前の 2 つの引数、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
 | `command_reply(text, failure)` | 現在のコマンドを実行した相手に応答します。`failure` が true の場合は赤字です。`text` は NBT のテキストコンポーネントです。応答は呼び出しが戻ったときに順番に送られ、呼び出しが失敗した場合は破棄されます。リージョンまたはグローバルインスタンス。 | `text` がテキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
-| `command_run_console(line)` | `/` なしのコマンドを、コンソールとしてバリアで実行します。グローバルインスタンス。サーバー管理者だけが付与する `console` が必要です。 | `unsupported`。 |
+| `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。グローバルインスタンス。サーバー管理者だけが付与する `console` が必要です。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
-
-まだホストにないもの：`command_run_console`。これは `unsupported` を返します。
 
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。

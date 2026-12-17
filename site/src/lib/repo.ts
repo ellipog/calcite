@@ -9,6 +9,7 @@ import { defaultCalciteProperties } from '@/lib/calx-text';
 import { DEFAULT_LOCALE, DOCS_DIR, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { headings, parse, plain, slugify } from '@/lib/markdown';
+import { SESSION_SOURCE, scenarioNames } from '@/lib/scenario-source';
 
 /** The repo, one up from site/. The build checks out the whole repo, so it's there as it builds. */
 export const ROOT = join(process.cwd(), '..');
@@ -356,15 +357,6 @@ export function uptime(): Uptime {
 	};
 }
 
-/** The scenarios the protocol bot plays on vanilla and on Calcite, packet for packet, in the rig's
- *  order: the names in known_scenario() in src/rig/session.calx. */
-export function scenarioNames(): string[] {
-	const src = read('src/rig/session.calx'), at = src.indexOf('fn known_scenario(');
-	const list = at < 0 ? null : /let names: List<str> = \[([^\]]*)\]/.exec(src.slice(at));
-	if (!list) throw new Error('src/rig/session.calx: known_scenario() moved; fix scenarioNames() in site/src/lib/repo.ts');
-	return [...list[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-}
-
 export function compatibilityIndex(locale: Locale) {
 	const running = getServerDict(locale).docPage.groups.running;
 	const pages = docs(locale).filter((doc) => doc.group === running);
@@ -387,14 +379,7 @@ export function compatibilityIndex(locale: Locale) {
 			}
 		}
 	}
-	const lines = new Map<string, number>();
-	const session = read('src/rig/session.calx').split('\n');
-	session.forEach((line, i) => {
-		for (const [, name] of line.matchAll(/\bscenario == "([^"]+)"/g)) {
-			if (!lines.has(name)) lines.set(name, i + 1);
-		}
-	});
-	const tests = scenarioNames().map((name) => ({ name: name.replace(/^cal\d+-/, '').replaceAll('-', ' '), line: lines.get(name) }));
+	const tests = scenarioNames(read(SESSION_SOURCE)).map((id) => ({ id, name: id.replace(/^cal\d+-/, '').replaceAll('-', ' ') }));
 	const changes = differences().map(({ title, slug }) => ({ title, slug }));
 	return { guides, tests, changes };
 }
