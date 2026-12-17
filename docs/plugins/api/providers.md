@@ -156,7 +156,7 @@ Villager and wandering trader offers.
 
 ## auth
 
-Login decisions in place of Mojang's session servers, compatible with proxy forwarding, so offline-mode bridges or custom accounts can log players in.
+Custom identity for direct offline-mode logins only, with both the providers and auth capabilities. One plugin may claim the whole provider in replace mode; a second claim conflicts. Mojang authentication and Velocity forwarding never call it. The resulting profile goes through the normal server admission checks.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Login decisions in place of Mojang's session servers, compatible with proxy forw
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A client is logging in. | The op ID, then an NBT compound: `name`, `address` and `forwarded` data. | Nothing. Decide with `auth_complete`, in this call or a later one. |
+| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` (long), `name` and `address` (strings). | Nothing. Decide with `auth_complete` in this call. |
 
 ## permissions
 
