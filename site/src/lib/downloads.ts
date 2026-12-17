@@ -124,12 +124,9 @@ export function releaseArchives(build: ReleaseBuild | null): ReadonlySet<string>
 	return names ? new Set(names) : null;
 }
 
-// Whether a release offers `target`'s archive. With no list, only the Standard and Arm archives
-// are taken as published: a Legacy one is linked only when the release lists it, and never
-// replaced with the Standard one, which needs AVX2 (CAL-2107).
-export function offersTarget(target: BuildTarget, archives: ReadonlySet<string> | null): boolean {
-	if (archives) return archives.has(target.file);
-	return target.cpu !== 'legacy';
+export function targetAvailability(target: BuildTarget, archives: ReadonlySet<string> | null): 'available' | 'absent' | 'unknown' {
+	if (!archives) return 'unknown';
+	return archives.has(target.file) ? 'available' : 'absent';
 }
 
 export function buildPluginApi(build: ReleaseBuild): string | undefined {

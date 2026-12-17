@@ -138,6 +138,7 @@ export const CLIENT_PT: ClientDict = {
 		appleSilicon: 'Apple Silicon',
 		downloadFor: 'Baixar para {label}',
 		publishedNextNightly: 'Sai com a próxima build nightly.',
+		availabilityUnknown: 'Não foi possível confirmar se o download está disponível.',
 		macosQuarantineBefore: 'Assinado ad hoc: remova a quarentena com ',
 		macosQuarantineAfter: ' se baixou pelo navegador.',
 		howToStart: 'Como iniciar',

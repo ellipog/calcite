@@ -8,7 +8,11 @@ import { fetchReleaseCatalog } from '@/lib/releases';
 // https://github.com/ellipog/calcite/releases/download/<tag>/.
 
 export async function GET() {
-	const lines = await fetchReleaseCatalog();
+	const catalog = await fetchReleaseCatalog();
+	const lines = catalog.filter((line) => line.builds.length > 0);
+	if (lines.length === 0 && catalog.length > 0) {
+		return new Response('Release availability could not be verified', { status: 502 });
+	}
 	const payload = {
 		latest_version: lines[0]?.version ?? null,
 		lines: lines.map((line) => {
