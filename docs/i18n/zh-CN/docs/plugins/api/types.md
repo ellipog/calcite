@@ -260,6 +260,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `rpc` | 10 | 管理服务器客户端调用了通过 `rpc_register` 注册的方法。目标是方法句柄，输入是请求的 `params` JSON 文本，没有参数时为空。用 `invocation_output` 设置的结果是 JSON 文本，未设置时回复 `null`。负状态码返回错误 -32603，将最多 1 KiB 的输出文本作为 `data`，与服务失败一样不算故障。发生 panic 或因预算耗尽而停止时，返回同一错误但不带 `data`。 |
 | `callback` | 11 | 由 `callbacks` 指定的自定义方块或实体类型回调，在注册该类型的插件中调用。目标是该类型的注册表条目句柄。输入先是以小端 u32 编码的 `BlockCallback` 或 `EntityCallback` 位，然后是该回调指定的布局。它在刻线程上、方块或实体所在的区域内运行，计入刻预算。玩家行动时运行 `use`、`break` 和 `interact`；实体回合结束时运行其 `tick`；触发步骤结束时，按触发顺序运行方块的 `neighbor`、`place`、`tick` 和 `random_tick`。可用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域内的方块。返回值可以为空；对于 `use` 和 `interact`，可以返回一个字节，值为 1 时表示插件已处理，不再运行模板自身的逻辑；对于 `neighbor`、`tick`、`random_tick` 和 `place`，可以返回小端 u32，表示延迟 1 到 72000 刻，在该位置仍为同一方块状态时安排一次刻更新。其他返回值均视为失败，失败后不再执行任何操作。 |
 | `dialog` | 12 | 玩家对虚拟对话框的首次有效回答仅发送给拥有该对话框的插件，并在客户端预算内处理。目标是虚拟对象句柄。输入是一个 NBT 复合标签，包含 `player`（Long 类型的玩家句柄）、`button`（从 0 开始编号的 Int）和 `fields`（由不可信 String 组成的复合标签）。返回值是状态，而不是数据包。 |
+| `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
 
 ### BlockCallback
 
