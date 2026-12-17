@@ -1,0 +1,59 @@
+# Store operations
+
+## First deploy
+
+Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep time synchronized. Allow SSH from your management network and TCP 80/443 for Caddy when the site is ready for external traffic. Do not expose Next, the directory, the media backend, or Docker. The default bind is loopback; use an SSH tunnel for private staging. The bootstrap enables UFW for a fresh VPS with standard SSH. For a different SSH port, open it first.
+
+1. Put a root-owned checkout of the reviewed revision at /opt/calcite-store. Run:
+
+   ~~~sh
+   sudo sh /opt/calcite-store/deploy/store/bootstrap.sh
+   ~~~
+
+   The first run installs the dependencies and creates /var/lib/calcite-store/.env from the example. Edit it as root. Set distinct website, download and media hostnames. For public TLS, point their DNS records at Caddy, use ports 80/443 and set STORE_TLS=public and STORE_BIND=0.0.0.0. If using Cloudflare, arrange strict origin TLS and route the Store API, MCP and callback to this stack. Keep any CDN from caching directory API, OAuth and preview responses. The site still trusts the Cloudflare client IP for /api/profiles; if that endpoint is exposed to the internet, restrict origin access to Cloudflare and strip untrusted client IP headers.
+2. For staging, keep STORE_BUILD=internal and STORE_PRIVATE=1. Create a throwaway root and online key:
+
+   ~~~sh
+   sudo /opt/calcite-store-calx/bin/calx /opt/calcite-store/deploy/store/store.calx /opt/calcite-store /var/lib/calcite-store dev-keys
+   ~~~
+
+   Never use staging keys or data for the official directory. For production, use the offline key steps below instead. Install the files in the [secret layout](../deploy/store/secret-files.md). Register the GitHub OAuth callback at https://SITE/auth/callback/directory and set STORE_ADMINS to comma-separated github:numeric-id values. No email service is used.
+3. For the basic-auth gate, put the username, one space and its bcrypt hash in directory/config/secrets/staging-auth (0600). Generate the hash with Caddy's interactive hash-password command. For the local health check put machine SITE login USER password PASSWORD in monitor.netrc (0600). Do not use the staging password for anything else. MCP on the site hostname and CI upload on the download hostname use their own bearer tokens; downloads and approved media are not protected by the site gate. Keep staging on loopback or a private network.
+4. Generate an age key off the VPS. Put only its public recipient in STORE_BACKUP_RECIPIENT. Set STORE_BACKUP_TARGET to a dedicated rclone remote subdirectory for this one stack, for example backup:calcite-store/vps-1. Put the rclone configuration in rclone.conf (0600) and use credentials limited to that subdirectory. The deploy will create and ship the first backup before reporting success.
+5. Run the bootstrap command again to deploy and enable the service and backup timer. Then run:
+
+   ~~~sh
+   sudo /usr/local/sbin/calcite-store /opt/calcite-store /var/lib/calcite-store health
+   ~~~
+
+   A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age and free space. Schedule it from your monitor and alert on failure. Logs: journalctl -u calcite-store -u calcite-store-backup and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
+
+## Update and rollback
+
+Check out the reviewed revision in /opt/calcite-store and run the bootstrap again. It builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
+
+For a site-only rollback, use the previous revision without changing directory data. For a directory rollback, verify schema compatibility first. An older executable may refuse a newer catalog; do not force the version marker. If recovery requires a pre-upgrade snapshot, restore to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
+
+## Backup and restore
+
+The daily timer stops the directory during the local snapshot and restarts it before upload. Run the operator tool with backup to do it manually. Archives contain SQLite, private staging, approved blobs, deployment metadata and directory configuration, including encrypted copies of its credentials. They do not include the root private key, the age identity, Caddy's TLS keys, profile uploads, or the rclone and monitor credentials. Keep the age identity and transport credentials separately. Limit access to plaintext scratch on the VPS and investigate any scratch directory left after a crash before reusing that disk.
+
+Use only an archive from the trusted backup destination. Stop the old stack, keep its data aside, and prepare a fresh state directory and .env with init. Point it at the correct project, hosts and backup target. With an authorized copy of the age identity on protected storage, run:
+
+~~~sh
+sudo /usr/local/sbin/calcite-store /opt/calcite-store /var/lib/calcite-store restore /absolute/backup.tar.gz.age /absolute/age-identity
+~~~
+
+Reinstall the separately stored monitor and transport credentials, run deploy and health, and verify a known release by digest. Retention defaults to 14 days locally and at the configured destination. Use a dedicated destination; the timer prunes its matching expired archives.
+
+## Signing keys
+
+On the offline root machine, use src/directory/keys.calx new and public for the Ed25519 root. Have the online key holder generate its own key with the same tool and send only its public half to the offline machine. Use keys.calx sign-keys with --directory official, --root, --root-id, --sequence, --dropped, --index-floor and --key ID=PUBLIC_HEX@NOT_AFTER. Keep the root and its dropped-key ledger offline. Install keys.json in directory/config and the online key in directory/config/secrets. Put the root ID and public hex, separated by one space, in trusted-root. Do not put the root private key in any VPS file.
+
+Rotate the online key before its expiry. Sign a new key list using --previous with a higher sequence, deploy the new online key and list together, and check health. For a compromised key, have the root signer drop it and issue a list whose index floor is above every index signed under the old list. Plan official root rotation with the Calcite client pin before deploying it.
+
+## Takedowns and launch
+
+- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Revisit the 8 MiB media upload limit when CAL-2108 lands; test range playback through the proxy then.
+- Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
+- Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0` and run health and the publish/download check again.

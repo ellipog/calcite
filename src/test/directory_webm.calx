@@ -1,0 +1,221 @@
+module test.directory_webm
+
+// Listing trailers as `directory.webm` reads them (CAL-2108). A WebM file within the limits is
+// taken with its title, apps, track names and tags overwritten by Void elements of the same
+// length, so it reads the same again. Refused: a file that isn't WebM, one of unknown size, with
+// data after its Segment, an element past its parent, attachments, encrypted or compressed
+// tracks, tracks other than one VP8, VP9 or AV1 video and at most one Opus or Vorbis audio, a
+// frame over the limits either way up, and a duration over them by its Info or its last block.
+
+import directory.media.{MediaKind, MediaLimits, MediaRefusal, take_image, take_media, take_trailer}
+import directory.webm.{WebmLimits, WebmProblem, read_webm}
+import server.i18n.{Locale}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import test.support.webm_files.{CLUSTER, INFO, SEGMENT, VIDEO, block, cat, cluster, ebml_header, el, float, frame, info, raw, sound, text, track, trailer, tracks, uint, usual_clusters, usual_tracks, webm_of}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn limits() -> WebmLimits {
+    return WebmLimits { long: 1920, short: 1080, millis: 60000 }
+}
+
+// How `read_webm` takes `bytes`: `ok <width>x<height> <ms>` or why not.
+fn outcome(bytes: List<u8>) -> String {
+    return match read_webm(bytes, limits()) {
+        ok(w) => "ok {w.width}x{w.height} {w.millis}",
+        err(WebmProblem.NotWebm) => String("not_webm"),
+        err(WebmProblem.Unreadable(why)) => "unreadable: {why}",
+        err(WebmProblem.Tracks) => String("tracks"),
+        err(WebmProblem.Frame) => String("frame"),
+        err(WebmProblem.Length) => String("length"),
+    }
+}
+
+fn unreadable(bytes: List<u8>, what: str) {
+    let got = outcome(bytes)
+    check(got.starts_with("unreadable: "), "{what}: {got}")
+}
+
+fn holds(bytes: List<u8>, wanted: str) -> bool {
+    let want = String(wanted).to_bytes()
+    if want.len() > bytes.len() {
+        return false
+    }
+    for i in 0..bytes.len() - want.len() + 1 {
+        if bytes[i..i + want.len()] == want[..] {
+            return true
+        }
+    }
+    return false
+}
+
+// A file the directory takes: its frame and length read, its metadata voided in place.
+fn taken() {
+    let file = trailer(640, 360, 7)
+    check(holds(file.copy(), "Secret title") and holds(file.copy(), "Secret tag"), "the fixture has metadata")
+    let w = read_webm(file.copy(), limits())!
+    check(w.width == 640 and w.height == 360 and w.millis == 2000, "read: {w.width}x{w.height} {w.millis}")
+    check(w.bytes.len() == file.len(), "the same length")
+    for secret in ["Secret title", "Secret app", "Secret muxer", "Secret track", "Secret tag", "TITLE"] {
+        check(not holds(w.bytes.copy(), secret), "{secret} voided")
+    }
+    check(holds(w.bytes.copy(), "V_VP9") and holds(w.bytes.copy(), "A_OPUS") and holds(w.bytes.copy(), "webm"), "what a player needs kept")
+    let again = read_webm(w.bytes.copy(), limits())!
+    check(again.bytes == w.bytes and again.width == 640 and again.millis == 2000, "reads the same once voided")
+
+    // VP8 and AV1, no audio, Vorbis, portrait, the limits exactly, and no duration in Info.
+    let vp8 = webm_of([info(some(2000.0)), tracks([track(1, 1, "V_VP8", frame(320, 180))]), cluster(0, [block(1, 0, 1)])])
+    check(outcome(vp8) == "ok 320x180 2000", "VP8 with no audio")
+    let av1 = webm_of([info(some(1500.0)), tracks([track(1, 1, "V_AV1", frame(1920, 1080)), track(2, 2, "A_VORBIS", sound())]), usual_clusters(2)])
+    check(outcome(av1) == "ok 1920x1080 1900", "AV1 and Vorbis at the largest frame, by its last block")
+    check(outcome(trailer(1080, 1920, 3)) == "ok 1080x1920 2000", "portrait")
+    let bare = webm_of([info(none), usual_tracks(640, 360), usual_clusters(4)])
+    check(outcome(bare) == "ok 640x360 1900", "no duration")
+    let full = webm_of([info(some(60000.0)), usual_tracks(640, 360), cluster(0, [block(1, 0, 1)]), cluster(59000, [block(1, 1000, 1)])])
+    check(outcome(full) == "ok 640x360 60000", "exactly 60 seconds")
+    let short_float = webm_of([el(INFO, cat([uint(0x2AD7B1, 1000000), el(0x4489, [0x44, 0xFA, 0x00, 0x00])])), usual_tracks(640, 360), usual_clusters(5)])
+    check(outcome(short_float) == "ok 640x360 2000", "a 4-byte duration")
+
+    // Void elements of every length stay readable: 2 bytes, 3 bytes and a long one.
+    let tiny = webm_of([info(some(2000.0)), tracks([track(1, 1, "V_VP9", cat([frame(640, 360), raw(0xC0, [0x80], [])])), track(2, 2, "A_OPUS", sound())]), el(INFO, raw(0x7BA9, [0x80], [])), usual_clusters(6)])
+    unreadable(tiny, "two Infos")
+    let small = webm_of([el(INFO, cat([uint(0x2AD7B1, 1000000), raw(0x7BA9, [0x80], []), raw(0x7BA9, [0x81], [0x41])])), tracks([track(1, 1, "V_VP9", cat([frame(640, 360)])), el(0xAE, cat([uint(0xD7, 2), uint(0x83, 2), text(0x86, "A_OPUS"), raw(0xC0, [0x80], [])]))]), usual_clusters(6)])
+    let voided = read_webm(small.copy(), limits())!
+    check(voided.bytes.len() == small.len() and read_webm(voided.bytes.copy(), limits())!.bytes == voided.bytes, "short elements voided")
+    // A top-level CRC-32 no longer matches, so it goes too.
+    let crc = webm_of([el(0xBF, [1, 2, 3, 4]), info(some(2000.0)), usual_tracks(640, 360), usual_clusters(8)])
+    let crc_out = read_webm(crc.copy(), limits())!
+    let at = ebml_header("webm").len() + 12
+    check(crc_out.bytes[at] == 0xEC and crc_out.bytes[at + 9..at + 13] == [0u8, 0, 0, 0][..], "the CRC-32 voided")
+    println("ok taken")
+}
+
+// Files that aren't WebM, or can't be read whole.
+fn not_webm() {
+    check(outcome([]) == "not_webm", "nothing")
+    check(outcome(String("hello, not a video").to_bytes()) == "not_webm", "text")
+    check(outcome([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]) == "not_webm", "an MP4's start")
+    let mkv = cat([ebml_header("matroska"), el(SEGMENT, cat([info(some(2000.0)), usual_tracks(640, 360), usual_clusters(1)]))])
+    check(outcome(mkv) == "not_webm", "Matroska that isn't WebM")
+    let good = trailer(640, 360, 7)
+    unreadable(good[..good.len() - 3].copy(), "cut short")
+    var after = good.copy()
+    after.extend([0xEC, 0x80])
+    unreadable(after, "data after the Segment")
+    let two = cat([good.copy(), el(SEGMENT, [])])
+    unreadable(two, "a second Segment")
+    let head = ebml_header("webm")
+    let unknown = cat([head.copy(), raw(SEGMENT, [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], cat([info(some(2000.0)), usual_tracks(640, 360), usual_clusters(1)]))])
+    unreadable(unknown, "a Segment of unknown size")
+    let live = webm_of([info(some(2000.0)), usual_tracks(640, 360), raw(CLUSTER, [0xFF], cat([uint(0xE7, 0), block(1, 0, 1)]))])
+    unreadable(live, "a cluster of unknown size")
+    let past = webm_of([info(some(2000.0)), usual_tracks(640, 360), raw(CLUSTER, [0x01, 0, 0, 0, 0, 0, 0x10, 0], [])])
+    unreadable(past, "a cluster past its Segment")
+    let attached = webm_of([info(some(2000.0)), usual_tracks(640, 360), el(0x1941A469, el(0x61A7, text(0x466E, "x.exe"))), usual_clusters(1)])
+    check(outcome(attached).contains("attachments"), "attachments: {outcome(attached.copy())}")
+    let encoded = webm_of([info(some(2000.0)), tracks([track(1, 1, "V_VP9", cat([frame(640, 360), el(0x6D80, el(0x6240, uint(0x5031, 0)))]))]), usual_clusters(1)])
+    check(outcome(encoded).contains("encrypted or compressed"), "ContentEncodings: {outcome(encoded.copy())}")
+    let stranger = webm_of([info(some(2000.0)), usual_tracks(640, 360), ebml_header("webm"), usual_clusters(1)])
+    unreadable(stranger, "an EBML header inside the Segment")
+    unreadable(webm_of([usual_tracks(640, 360), usual_clusters(1)]), "no Info")
+    unreadable(webm_of([info(some(2000.0)), usual_clusters(1)]), "no Tracks")
+    unreadable(webm_of([info(some(2000.0)), usual_tracks(640, 360)]), "no frames")
+    unreadable(webm_of([info(some(2000.0)), usual_tracks(640, 360), cluster(0, [block(3, 0, 1)])]), "a block of no track")
+    unreadable(webm_of([info(some(2000.0)), usual_tracks(640, 360), el(CLUSTER, block(1, 0, 1))]), "a block before its cluster's time")
+    unreadable(webm_of([info(some(2000.0)), usual_tracks(640, 360), cluster(0, [el(0xA3, [0x81])])]), "a block cut short")
+    unreadable(webm_of([info(some(2000.0)), tracks([track(1, 1, "V_VP9", frame(640, 360)), track(1, 2, "A_OPUS", sound())]), usual_clusters(1)]), "two tracks numbered 1")
+    unreadable(webm_of([info(some(2000.0)), tracks([track(1, 1, "V_VP9", el(VIDEO, uint(0xB0, 640)))]), usual_clusters(1)]), "a frame with no height")
+    let deep = webm_of([info(some(2000.0)), usual_tracks(640, 360), el(0x114D9B74, el(0x4DBB, el(0x4DBB, el(0x4DBB, el(0x4DBB, []))))), usual_clusters(1)])
+    unreadable(deep, "a SeekHead nested too deep")
+    println("ok not_webm")
+}
+
+// Tracks, frames and lengths over the limits.
+fn over() {
+    let base = info(some(2000.0))
+    let clusters = usual_clusters(1)
+    let two_videos = webm_of([base.copy(), tracks([track(1, 1, "V_VP9", frame(640, 360)), track(2, 1, "V_VP8", frame(640, 360))]), clusters.copy()])
+    check(outcome(two_videos) == "tracks", "two video tracks")
+    let h264 = webm_of([base.copy(), tracks([track(1, 1, "V_MPEG4/ISO/AVC", frame(640, 360))]), clusters.copy()])
+    check(outcome(h264) == "tracks", "H.264")
+    let aac = webm_of([base.copy(), tracks([track(1, 1, "V_VP9", frame(640, 360)), track(2, 2, "A_AAC", sound())]), clusters.copy()])
+    check(outcome(aac) == "tracks", "AAC")
+    let two_audio = webm_of([base.copy(), tracks([track(1, 1, "V_VP9", frame(640, 360)), track(2, 2, "A_OPUS", sound()), track(3, 2, "A_VORBIS", sound())]), clusters.copy()])
+    check(outcome(two_audio) == "tracks", "two audio tracks")
+    let audio_only = webm_of([base.copy(), tracks([track(2, 2, "A_OPUS", sound())]), cluster(0, [block(2, 0, 1)])])
+    check(outcome(audio_only) == "tracks", "no video")
+    let mixed = webm_of([base.copy(), tracks([track(1, 2, "V_VP9", frame(640, 360))]), clusters.copy()])
+    check(outcome(mixed) == "tracks", "a video codec on an audio track")
+    let subtitles = webm_of([base.copy(), tracks([track(1, 1, "V_VP9", frame(640, 360)), track(2, 17, "S_TEXT/WEBVTT", [])]), clusters.copy()])
+    check(outcome(subtitles) == "tracks", "subtitles")
+
+    check(outcome(trailer(1921, 1080, 1)) == "frame", "too wide")
+    check(outcome(trailer(1920, 1081, 1)) == "frame", "too tall")
+    check(outcome(trailer(1081, 1920, 1)) == "frame", "too wide on its side")
+
+    let long_info = webm_of([info(some(60001.0)), usual_tracks(640, 360), clusters.copy()])
+    check(outcome(long_info) == "length", "over 60 seconds by its Info")
+    let negative = webm_of([info(some(-1.0)), usual_tracks(640, 360), clusters.copy()])
+    check(outcome(negative) == "length", "a negative duration")
+    let nan = webm_of([info(some(f64.NAN)), usual_tracks(640, 360), clusters.copy()])
+    check(outcome(nan) == "length", "a duration that isn't a number")
+    let lying = webm_of([info(some(2000.0)), usual_tracks(640, 360), cluster(0, [block(1, 0, 1)]), cluster(60000, [block(1, 1, 1)])])
+    check(outcome(lying) == "length", "over 60 seconds by its last block, whatever its Info says")
+    let far = webm_of([info(none), usual_tracks(640, 360), cluster(u64.MAX, [block(1, 0, 1)])])
+    check(outcome(far) == "length", "a cluster time past any limit")
+    let scaled = webm_of([el(INFO, cat([uint(0x2AD7B1, 1000000000), float(0x4489, 61.0)])), usual_tracks(640, 360), cluster(0, [block(1, 0, 1)])])
+    check(outcome(scaled) == "length", "61 seconds counted in seconds")
+    let zero = webm_of([el(INFO, uint(0x2AD7B1, 0)), usual_tracks(640, 360), clusters.copy()])
+    unreadable(zero, "a timestamp scale of 0")
+    println("ok over")
+}
+
+fn refusal_of(bytes: List<u8>, l: MediaLimits) -> MediaRefusal {
+    return match take_trailer(bytes, l) {
+        ok(_) => panic("taken"),
+        err(r) => r,
+    }
+}
+
+// The media intake: the size limit, each refusal's code and message, and the hashes of what was
+// sent and what's kept.
+fn intake() {
+    let lim = MediaLimits {}
+    let file = trailer(640, 360, 9)
+    let took = take_trailer(file.copy(), lim)!
+    check(took.width == 640 and took.height == 360 and took.input_sha256 == hex(sha256(file.copy())) and took.sha256 == hex(sha256(took.bytes.copy())), "hashed")
+    check(took.sha256 != took.input_sha256, "what's kept isn't what was sent")
+    check(take_media(MediaKind.Trailer, file.copy(), lim)!.sha256 == took.sha256, "take_media takes a trailer")
+    check(MediaKind.of_name(String("trailer")) == some(MediaKind.Trailer) and MediaKind.Trailer.name() == "trailer", "its name")
+    check(lim.bytes_for(MediaKind.Trailer) == 52428800, "50 MiB")
+    check(refusal_of(file.copy(), MediaLimits { trailer_bytes: 100 }) == MediaRefusal.TooLarge(100), "over its size")
+    let cases = [
+        (refusal_of(String("not a video").to_bytes(), lim), "The video must be a WebM file"),
+        (refusal_of(trailer(1921, 1080, 1), lim), "The video's frame must be at most 1920 by 1080 pixels"),
+        (refusal_of(webm_of([info(some(60001.0)), usual_tracks(640, 360), usual_clusters(1)]), lim), "The video must be at most 60 seconds long"),
+        (refusal_of(webm_of([info(some(2000.0)), tracks([track(1, 1, "V_MPEG4/ISO/AVC", frame(640, 360))]), usual_clusters(1)]), lim), "The video must have one VP8, VP9 or AV1 video track and at most one Opus or Vorbis audio track"),
+        (refusal_of(webm_of([info(some(2000.0)), usual_tracks(640, 360)]), lim), "The video can't be read: the file has no frames"),
+    ]
+    for (r, said) in cases {
+        check(r.code() == "bad_video" and r.describe(Locale.En) == said, "{r.code()}: {r.describe(Locale.En)}")
+        for loc in [Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+            check(r.describe(loc) != said and not r.describe(loc).is_empty(), "translated")
+        }
+    }
+    check(match take_image(MediaKind.Trailer, file.copy(), lim) { err(MediaRefusal.NotImage) => true, _ => false }, "a trailer isn't taken as an image")
+    check(match take_media(MediaKind.Gallery, file.copy(), lim) { err(MediaRefusal.NotImage) => true, _ => false }, "nor a video as a gallery image")
+    println("ok intake")
+}
+
+pub fn main() {
+    taken()
+    not_webm()
+    over()
+    intake()
+    println("ok")
+}

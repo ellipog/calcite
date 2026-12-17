@@ -96,7 +96,7 @@ Calcite busca la ruta exacta para el sistema operativo y la CPU del servidor. Pa
 
 ## Forma y nombres aceptados {#accepted-form-and-names}
 
-`--pack-plugin` empaqueta `plugin.toml`, `plugin.wasm` y las carpetas `native/`, `src/`, `data/` y `assets/`, y deja fuera todo lo demás. Se detiene ante un enlace u otro archivo especial, ante un archivo o una carpeta dentro de ellas cuyo nombre empieza por `.`, como `.gitkeep` o `.DS_Store`, ante un archivo de `native/` que no sea un `.so`, `.dll` o `.dylib` directamente en ella y ante un `plugin.toml` que no esté en UTF-8. No cambies la carpeta hasta que termine el empaquetado: un archivo sustituido por un enlace mientras tanto puede empaquetarse como el archivo al que lleva el enlace.
+`--pack-plugin` empaqueta `plugin.toml`, `plugin.wasm` y las carpetas `native/`, `src/`, `data/` y `assets/`, omitiendo los nombres que empiezan por `.`, como `.gitkeep`, `.DS_Store` o `.git/`. Se detiene ante un enlace u otro archivo especial que no se haya omitido, ante un archivo de `native/` que no sea un `.so`, `.dll` o `.dylib` directamente en ella y ante un `plugin.toml` que no esté en UTF-8. No cambies la carpeta hasta que termine el empaquetado: un archivo sustituido por un enlace mientras tanto puede empaquetarse como el archivo al que lleva el enlace.
 
 Calcite solo carga un paquete si todas sus rutas cumplen estas reglas:
 
