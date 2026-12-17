@@ -20,6 +20,8 @@ import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, ST
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
+import plugin.abi_v1.{PROVIDER_TRADES}
+import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
@@ -219,6 +221,7 @@ pub struct Registration {
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
     pub spawning: Map<String, Claim> = Map<String, Claim>()
     pub fluid_rules: Map<String, Claim> = Map<String, Claim>()
+    pub trades: Map<String, Claim> = Map<String, Claim>()
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
@@ -248,6 +251,7 @@ impl Registration {
         if kind == PROVIDER_BLOCK_RULES { return limit_in(mut self.block_rules, handle, ops) }
         if kind == PROVIDER_SPAWNING { return limit_in(mut self.spawning, handle, ops) }
         if kind == PROVIDER_FLUID_RULES { return limit_in(mut self.fluid_rules, handle, ops) }
+        if kind == PROVIDER_TRADES { return limit_in(mut self.trades, handle, ops) }
         return false
     }
 }
@@ -352,6 +356,7 @@ pub struct MobCall {
     /// Which of `provider_call_next`, `MOB_CALLED_NEXT`, and `provider_call_vanilla`,
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
+    pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
 }
 
 /// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
@@ -1644,6 +1649,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if spawning_claim(provider) { return some(PROVIDER_SPAWNING) }
     if physics_claim(provider) { return some(PROVIDER_PHYSICS) }
     if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
+    if trade_claim(provider) { return some(PROVIDER_TRADES) }
     return none
 }
 
@@ -1651,7 +1657,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 4] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS)]
+pub const CLAIM_OPS: [(u32, u32); 5] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -1682,6 +1688,13 @@ const PHYSICS_CLAIMS: u32 = 0xb00000
 fn physics_claim(provider: AbiHandle) -> bool {
     let generation = provider.generation()
     return provider.kind() == HANDLE_PROVIDER and generation >= PHYSICS_CLAIMS and generation < PHYSICS_CLAIMS + 0x100000
+}
+
+const TRADE_CLAIMS: u32 = 0xfffffe
+
+fn trade_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= TRADE_CLAIMS
 }
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
@@ -2233,12 +2246,13 @@ impl CoreHost {
         var status = if claim_kind(provider) != none { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
+        let same_input = if trade_claim(provider) { input == s.value.input } else { false }
         if let b = mut s.value.bindings {
             let elsewhere = b.serving or b.subject != none
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
                 status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else if m.provider == PROVIDER_SPAWNING and not same_spawn_input { STATUS_BAD_LAYOUT } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
@@ -2283,6 +2297,13 @@ impl CoreHost {
                 out = answer
                 return STATUS_OK
             }
+        } else if call.provider == PROVIDER_TRADES {
+            if not same_input { return STATUS_BAD_LAYOUT }
+            if vanilla or not call.layered() {
+                let base = call.trade_fallback else return STATUS_BAD_LAYOUT
+                out = base.value.0.copy()
+                return STATUS_OK
+            }
         } else if vanilla or not call.layered() {
             if not call.acting { return STATUS_OK }
             return self.order(AbiHandle { raw: call.entity }, MobOrder.Goals, true, STATUS_WRONG_PHASE)
@@ -2308,6 +2329,13 @@ impl CoreHost {
         if taken == STATUS_OK and call.provider == PROVIDER_FLUID_RULES and not fluid_answer_valid(call.op, out) {
             out = []
             return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_TRADES {
+            let base = call.trade_fallback else return STATUS_BAD_LAYOUT
+            if out != base.value.0 and trade_answer(out, base.value.1) == none {
+                out = []
+                return STATUS_SERVICE_FAILED
+            }
         }
         return taken
     }
@@ -3109,10 +3137,11 @@ impl HostV1 for CoreHost {
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let trades = provider == PROVIDER_TRADES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not auth { return STATUS_UNSUPPORTED }
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not auth { return STATUS_UNSUPPORTED }
         if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         var spawn_ops = 0u32
@@ -3123,6 +3152,9 @@ impl HostV1 for CoreHost {
             if spawn_ops == 0 { return STATUS_UNSUPPORTED }
         } else if fluids {
             if key != "minecraft:water" and key != "minecraft:lava" { return STATUS_UNSUPPORTED }
+            if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if trades {
+            if key != TRADE_TARGETS[0] and key != TRADE_TARGETS[1] { return STATUS_UNSUPPORTED }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
         } else if rules {
             // One block, vanilla or custom, replaced or wrapped. Whether it's a block waits for
@@ -3156,7 +3188,7 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
         if spawning {
             if e.value.load!.spawning.contains(key) { return leave(s, e, STATUS_CONFLICT) }
@@ -3185,6 +3217,12 @@ impl HostV1 for CoreHost {
             if reload and owner == none { return leave(s, e, STATUS_WRONG_PHASE) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
             if let reg = mut e.value.load { reg.auth_claimed = true }
+            return leave(s, e, STATUS_OK)
+        }
+        if trades {
+            if e.value.load!.trades.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, TRADE_CLAIMS + u32.wrap(e.value.load!.trades.len()))
+            if let reg = mut e.value.load { reg.trades.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
             return leave(s, e, STATUS_OK)
         }
         if rules {
