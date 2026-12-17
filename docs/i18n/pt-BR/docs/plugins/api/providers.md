@@ -156,7 +156,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 ## auth
 
-Decide o login no lugar dos servidores de sessão da Mojang. É compatível com o encaminhamento por proxy e permite entrar por pontes em modo offline ou com contas personalizadas.
+Identidade personalizada apenas para logins diretos no modo offline, com as capacidades `providers` e `auth`. Somente um plugin pode reivindicar todo o provedor no modo de substituição. A autenticação da Mojang e o encaminhamento do Velocity não o chamam. O perfil passa pelas verificações normais de admissão.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -164,7 +164,7 @@ Decide o login no lugar dos servidores de sessão da Mojang. É compatível com 
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Um cliente está entrando. | O ID da operação, seguido de um composto NBT com `name`, `address` e os dados de `forwarded`. | Nada. Decida com `auth_complete` nesta chamada ou em uma posterior. |
+| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` (long), `name` e `address` (strings). | Nada. Decida com `auth_complete` nesta chamada. |
 
 ## permissions
 

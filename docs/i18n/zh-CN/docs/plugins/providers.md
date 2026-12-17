@@ -67,7 +67,7 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
-宿主尚未实现：`auth_complete`。它返回 `unsupported`。
+一个拥有 `providers` 和 `auth` 权限的插件可以在替换模式下以空目标声明 `auth`。`login` 操作只处理离线模式的直连登录，不处理 Mojang 验证或 Velocity 转发。必须在回调返回前调用 `auth_complete`。拒绝时会发送给定的原因；没有决定或插件出错时将拒绝登录。通过验证的档案仍需经过封禁、白名单、人数上限和重复登录检查。不支持稍后完成决定。
 
 ## 权限检查 {#permission-checks}
 
@@ -397,13 +397,13 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
-| `"auth"` | `providers` | 0 `login` | 代替 Mojang 会话服务器做出登录决定。提供者通过 `auth_complete` 做出决定。 |
+| `"auth"` | `providers`, `auth` | 0 `login` | 离线模式直连登录的自定义身份。 |
 | `"permissions"` | `providers` | 0 `check` | 权限检查。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"spawning"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 和 `random_tick` 会被调用。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"spawning"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 和 `random_tick` 会被调用。
 
 为 `spawning` 的 `natural` 声明 `minecraft:monster` 等带命名空间的生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。仅在类别满足条件或特殊生成到期时调用。上限只读。两种操作均返回二进制 NBT 列表（空列表阻止本次生成），或返回字节 `0` 交给原版。委托返回该标记，不会在调用中生成实体。刷怪笼、试炼刷怪笼、矿车、袭击及区块生成时的刷怪不在此范围内。
 
