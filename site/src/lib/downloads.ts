@@ -90,6 +90,7 @@ export interface Nightly {
 	tag?: string;
 	plugin_api?: string;
 	protocol?: number;
+	wasmtime_version?: string;
 	kind?: 'nightly' | 'maintenance' | 'custom';
 	minecraft?: string;
 	branch?: string;
@@ -141,6 +142,13 @@ export function buildProtocol(build: ReleaseBuild): number | undefined {
 	const meta = build.nightly;
 	if (meta?.tag !== build.tag || typeof meta.protocol !== 'number') return;
 	if (Number.isInteger(meta.protocol) && meta.protocol >= 1 && meta.protocol <= 2147483647) return meta.protocol;
+}
+
+export function buildWasmtimeVersion(build: ReleaseBuild): string | undefined {
+	const meta = build.nightly;
+	if (meta?.tag !== build.tag || typeof meta.wasmtime_version !== 'string') return;
+	const match = /^([1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/.exec(meta.wasmtime_version);
+	if (match && match[0] === meta.wasmtime_version && match.slice(1).every((n) => Number(n) <= 65535)) return meta.wasmtime_version;
 }
 
 export interface VersionLine {
