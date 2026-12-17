@@ -125,10 +125,8 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | --- | --- | --- |
 | `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个小写字母、数字、`_`、`-` 或 `.`、参数超过 16 个、两个参数同名，或插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `command_reply(text, failure)` | 回复当前命令的运行者，`failure` 为 true 时显示为红色。`text` 是 NBT 文本组件。回复在调用返回时按顺序发送，调用失败时丢弃。区域或全局实例。 | `text` 不是文本组件或超过 1 MiB 时返回 `bad_argument`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `command_run_console(line)` | 在同步屏障处以控制台身份运行一条命令（不带 `/`）。全局实例。需要 `console`，该能力只能由管理员授予。 | `unsupported`。 |
+| `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。全局实例。需要只能由管理员授予的 `console` 能力。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
-
-宿主尚未实现：`command_run_console`。它返回 `unsupported`。
 
 参考文档（英文）：[command](../../../../../docs/plugins/api/command.md)、[permission](../../../../../docs/plugins/api/permission.md)。

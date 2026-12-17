@@ -50,6 +50,31 @@ pub struct ServiceDb {
     db: Database
 }
 
+pub struct SweepClock {
+    last: i64 = 0
+    pub latest: i64 = 0
+    behind: bool = false
+}
+
+impl SweepClock {
+    pub fn new(latest: i64) -> SweepClock {
+        return SweepClock { latest: latest }
+    }
+
+    pub fn due(self, now: i64, interval: i64) -> bool {
+        return now >= self.last + interval or now < self.last
+    }
+
+    pub fn swept(mut self, now: i64) -> bool {
+        self.last = now
+        let behind = now < self.latest
+        let warn = behind and not self.behind
+        self.behind = behind
+        self.latest = self.latest.max(now)
+        return warn
+    }
+}
+
 fn hashed(token: String) -> String {
     return hex(sha256(token.to_bytes()))
 }
@@ -108,6 +133,10 @@ impl ServiceDb {
             CREATE TABLE IF NOT EXISTS ci_tokens (
                 token_id TEXT PRIMARY KEY NOT NULL,
                 until INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ci_token_sweep (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                swept_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS logins (
                 provider TEXT NOT NULL,
@@ -283,12 +312,23 @@ impl ServiceDb {
         _ = try self.db.execute("DELETE FROM creator_keys WHERE provider = ? AND account = ?", identity)
     }
 
+    /// The latest persisted time at which the CI token sweep could drop an ID.
+    pub fn ci_swept_at(self) -> i64 ! SqliteError {
+        let row = try self.db.query_one("SELECT swept_at FROM ci_token_sweep WHERE singleton = 1") else return 0
+        let Value.Int(at) = row[0] else return 0
+        return at
+    }
+
     /// Drops ended sessions and sign-ins, and log rows too old to count for anything but storage.
     pub fn sweep(self, now: i64) ! SqliteError {
         _ = try self.db.execute("DELETE FROM sessions WHERE expires <= ?", [Value.Int(now)])
         _ = try self.db.execute("DELETE FROM sign_ins WHERE expires <= ?", [Value.Int(now)])
         _ = try self.db.execute("DELETE FROM uploads WHERE kept = 0 AND at <= ?", [Value.Int(now - 86400)])
         _ = try self.db.execute("DELETE FROM media_uploads WHERE at <= ?", [Value.Int(now - 86400)])
+        _ = try self.db.execute(#"
+            INSERT INTO ci_token_sweep (singleton, swept_at) VALUES (1, ?)
+            ON CONFLICT(singleton) DO UPDATE SET swept_at = max(swept_at, excluded.swept_at)
+            "#, [Value.Int(now)])
         _ = try self.db.execute("DELETE FROM ci_tokens WHERE until <= ?", [Value.Int(now)])
     }
 

@@ -168,6 +168,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `str` | 否 | 消息。 |
 | `filter_mask` | `nbt` | 是 | 原版过滤掩码：`type`；部分遮盖时还包含长整数数组 `mask`。 可选。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 不应收到此消息的玩家句柄。缺省或空列表不会排除任何玩家。替换列表会覆盖先前的排除项。可以排除发送者。重复、失效或非玩家句柄不会产生影响。 可选。 |
 
 ## command_preprocess
 

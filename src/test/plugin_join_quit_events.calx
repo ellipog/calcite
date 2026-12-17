@@ -11,6 +11,8 @@ import plugin.storage.{Owner, SessionRecord}
 import protocol.codec.{Codec}
 import protocol.state.{State}
 import resources.identifier.{Identifier}
+import server.access.{CHECK_WHITELIST}
+import server.handoff.{Received, from_blob}
 import server.log.{Entry}
 import server.network.{saved_abilities}
 import std.crypto.{RsaKey}
@@ -290,6 +292,7 @@ pub fn login(ctx: NetCtx, e: Event) ! AbiError {
     let transferred: bool? = e.get("transferred")
     let name = try ctx.player_name(Player { raw: raw ?? 0 })
     try ctx.log(LOG_LEVEL_INFO, "login {name} {transferred ?? false}")
+    if name == "Wanda" { try Event.cancel(ctx, false) }
 }
 
 @session(per: Owner.Player)
@@ -734,6 +737,45 @@ fn adopted_closing(dir: String) {
     stopped(mut rig)
 }
 
+fn adopted_with_waiver(dir: String) {
+    var old = live_server(dir.copy(), ["doorman"])
+    _ = old.join("Bo")
+    old.console("whitelist on")
+    _ = old.join("Wanda")
+    assert(old.server.players_online() == 2, "Wanda didn't get in past the whitelist")
+    let blob = old.server.handed(old.net, -1, old.port, none, 0, old.now).to_blob()
+    var handed = match from_blob(blob) {
+        Received.Handed(h) => h,
+        Received.Refused(r) => panic(r.reason),
+    }
+    assert(handed.players.len() == 2 and handed.players[0].waived == 0 and handed.players[1].waived == CHECK_WHITELIST, "the handoff lost Wanda's whitelist waiver")
+    stopped(mut old)
+    let net = Net.new()!
+    let server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), "{dir}/new", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("whitelist on")
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy() })
+    }
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick()
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    assert(rig.server.adopt_handed(rig.net, handed.players, [String("registries")], rig.now) == 2, "restart players weren't taken over")
+    rig.settle()
+    rig.reconfigure(1)
+    assert(not rig.clients[1].closed and rig.server.players_online() == 1, "Wanda lost her waiver during reconfiguration")
+    rig.reconfigure(0)
+    assert(rig.clients[0].closed and rig.server.players_online() == 1, "Bo was let in without a waiver")
+    stopped(mut rig)
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_QUIT_TRANSFER_DIR") {
         quit_transfer(dir)
@@ -760,6 +802,10 @@ pub fn main() {
         if os() != "windows" { adopted_reconfigured(dir) }
         return
     }
+    if let dir = variable("CALCITE_JOIN_QUIT_WAIVER_DIR") {
+        if os() != "windows" { adopted_with_waiver(dir) }
+        return
+    }
     let dir = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "greeter", GREETER, "\"events\"")
     if not published(dir.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "greeter") {
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_NATIVE_DIR", dir)
@@ -774,9 +820,12 @@ pub fn main() {
         copy_dir_all("{doorman}/plugins", "{adopted}/plugins")!
         let reconfigured = temp_dir()!
         copy_dir_all("{doorman}/plugins", "{reconfigured}/plugins")!
+        let waiver = temp_dir()!
+        copy_dir_all("{doorman}/plugins", "{waiver}/plugins")!
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_QUIET_DIR", doorman)
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_ADOPT_DIR", adopted)
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_RECONFIGURE_DIR", reconfigured)
+        run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_WAIVER_DIR", waiver)
     }
     let ranks = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "ranks", QUIT_ONLY, "\"events\", \"session_op\", \"virtual\", \"world_write\"")
     if published(ranks.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "ranks") { return }

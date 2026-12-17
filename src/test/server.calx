@@ -19,7 +19,7 @@ import world.mob.{MOOSHROOM, WITHER_BOSS, ZOMBIE, ZOMBIE_VILLAGER}
 import server.play.{World}
 import server.status.{ServerStatus}
 import std.crypto.{RsaKey}
-import std.net.{Net, Event}
+import std.net.{Conn, Net, Event}
 
 fn hex(bytes: List<u8>) -> String {
     let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
@@ -322,7 +322,126 @@ pub fn main() {
     fallbacks()
     unwritten()
     mob_classes()
+    listener_status_burst()
+    listener_cap()
     println("ok")
+}
+
+// A burst of simultaneous status pings below `max-players + 256` all get their status response
+// and pong without being dropped.
+fn listener_status_burst() {
+    let net = Net.new()!
+    var server = new_server(Link.live(net), true)
+    let port = server.listen("127.0.0.1", 0)!
+    var send = List<u8>()
+    hello(ClientIntent.Status, 778, mut send)
+    framed(ServerboundStatusRequest {}, State.Status, mut send)
+    framed(ServerboundPingRequest { time: 42 }, State.Status, mut send)
+    let burst: usize = 64
+    var clients = List<Conn>()
+    var received = List<List<u8>>()
+    var closed = List<bool>()
+    for _ in 0..burst {
+        clients.push(net.connect("127.0.0.1", port)!)
+        received.push(List<u8>())
+        closed.push(false)
+    }
+    var events = List<Event>()
+    var done: usize = 0
+    var polls = 0
+    while done < burst {
+        net.poll(10, mut events)
+        polls += 1
+        assert(polls < 1000, "status ping burst did not finish")
+        for e in events {
+            if server.handle(e, 0) {
+                continue
+            }
+            match e {
+                Event.Connected(c) => net.write(c, send),
+                Event.Received(c) => {
+                    for i in 0..burst {
+                        if clients[i] == c {
+                            var buf = received[i].copy()
+                            _ = net.read(c, mut buf)
+                            received[i] = buf
+                            break
+                        }
+                    }
+                },
+                Event.Closed(c) => {
+                    for i in 0..burst {
+                        if clients[i] == c and not closed[i] {
+                            var buf = received[i].copy()
+                            _ = net.read(c, mut buf)
+                            received[i] = buf
+                            closed[i] = true
+                            done += 1
+                            break
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for i in 0..burst {
+        let got = packets(received[i].copy())
+        check("{got.len()}", "2")
+        assert(only_string(received[i].copy(), 0).contains("A Minecraft Server"), "missing status text")
+        check(got[1], "1:000000000000002a")
+    }
+    println("listener status burst: {burst} concurrent pings answered")
+}
+
+// Connections beyond `max-players` plus headroom are closed as they arrive, instead of growing
+// the server's open connections without bound.
+fn listener_cap() {
+    let net = Net.new()!
+    var server = new_server(Link.live(net), true)
+    let port = server.listen("127.0.0.1", 0)!
+    // Default `max-players` (20) plus the listener's 256-connection headroom.
+    let limit: usize = 20 + 256
+    var clients = List<Conn>()
+    for _ in 0..limit {
+        clients.push(net.connect("127.0.0.1", port)!)
+    }
+    var events = List<Event>()
+    var polls = 0
+    while server.open() < limit {
+        net.poll(10, mut events)
+        polls += 1
+        assert(polls < 1000, "the server did not accept connections up to its limit")
+        for e in events {
+            _ = server.handle(e, 0)
+        }
+    }
+    let extra = net.connect("127.0.0.1", port)!
+    var rejected = false
+    polls = 0
+    while not rejected {
+        net.poll(10, mut events)
+        polls += 1
+        assert(polls < 300, "a connection over the listener limit stayed open")
+        for e in events {
+            if not server.handle(e, 0) {
+                match e {
+                    Event.Closed(c) => {
+                        if c == extra {
+                            rejected = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    check("{server.open()}", "{limit}")
+    for c in clients {
+        net.close(c)
+    }
+    net.close(extra)
+    println("listener cap: connections over the limit are closed")
 }
 
 // A system message and a death message whose text is too long to write, over 65535 bytes in a
