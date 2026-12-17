@@ -55,6 +55,6 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 
 ## Takedowns and launch
 
-- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Revisit the 8 MiB media upload limit when CAL-2108 lands; test range playback through the proxy then.
+- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.
 - Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
 - Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0` and run health and the publish/download check again.

@@ -2,13 +2,16 @@ module test.plugin_command_permissions
 
 import command.dispatcher.{entity_types}
 import java.uuid.{Uuid as PlayerId}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
+import plugin.abi_v1.{
+    AbiHandle, CALL_KIND_TASK, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, Location, PERMISSION_DEFAULT_EVERYONE,
+    PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_4, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, Uuid,
+}
 import plugin.bundle.{native_ext}
 import plugin.host.{PermissionSubject}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, ops_chat}
-import plugin.permissions.{Answer}
+import plugin.permissions.{Answer, Permissions, RegionCache}
 import plugin.service_host.{Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
@@ -73,6 +76,15 @@ pub fn refresh(ctx: RegionCtx, _e: Event) ! AbiError {
 @override("permissions", replace: true, priority: 10)
 pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
     if op != 0 or bytes.u64_le(input, 0) == 0 { return [2] }
+    if input[8..] == String("ranks.warps.denied").to_bytes() {
+        return [0]
+    }
+    if input[8..] == String("ranks.warps.staff.granted").to_bytes() {
+        return [1]
+    }
+    if input[8..] == String("ranks.warps.spawn").to_bytes() {
+        return [2]
+    }
     if input[8..] == String("ranks.blocked").to_bytes() {
         if let ok(_) = ctx.permission_check(Player { raw: bytes.u64_le(input, 0) }, "ranks.blocked") { return [1] }
         return [0]
@@ -94,6 +106,9 @@ import std.bytes
 fn on_load(ctx: u64) -> i32 {
     var claim: u64 = 0
     if abi.permission_register(ctx, "ranks.blocked", 0) != 0 { return -3 }
+    if abi.permission_register_namespace(ctx, "ranks.warps", 0) != 0 { return -8 }
+    if abi.permission_register_namespace(ctx, "ranks.warps.staff", 5) != 0 { return -9 }
+    if abi.permission_register_namespace(ctx, "minecraft.command", 0) != STATUS_BAD_ARGUMENT { return -10 }
     if abi.channel_register(ctx, "ranks:refresh", 1u32 << PROTOCOL_STATE_PLAY) != 0 { return -1 }
     if abi.provider_claim(ctx, PROVIDER_PERMISSIONS, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, mut claim) != STATUS_BAD_ARGUMENT { return -2 }
     return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
@@ -103,6 +118,12 @@ fn on_load(ctx: u64) -> i32 {
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
     if kind == CALL_KIND_TASK {
+        if input_len != 0 {
+            if abi.permission_check(ctx, target, "ranks.warps.spawn") != 1 { return -11 }
+            if abi.permission_check(ctx, target, "ranks.warps.denied") != 0 { return -12 }
+            if abi.permission_check(ctx, target, "ranks.warps.staff.granted") != 1 { return -13 }
+            return 0
+        }
         if abi.permission_check(ctx, target, "minecraft.command.give") != 1 { return -6 }
         if abi.permission_check(ctx, target, "ranks.blocked") != 0 { return -7 }
         return 0
@@ -318,6 +339,8 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
             assert(result.status == some(0) and result.fault == none, "provider overrides both defaults: {result.status}")
         }
         assert(host.plugins[owner].guard.calls == before + 2, "one provider vote per node, no recursion")
+        let dynamic = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [1])
+        assert(dynamic.status == some(0) and dynamic.fault == none, "dynamic fallback and provider overrides: {dynamic.status}")
         let version = host.bindings.permission_version
         _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [10, 0])
         assert(host.bindings.permission_version > version, "the selected provider invalidated its answers")
@@ -337,7 +360,38 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
     }
 }
 
+fn dynamic_defaults() {
+    var permissions = Permissions.new()
+    var cache = RegionCache.new()
+    let node = String("homes.warps.spawn")
+    assert(not permissions.decide(mut cache, 1, 0, node, Answer.Default))
+    assert(permissions.register_namespace("other", "homes.warps", PERMISSION_DEFAULT_EVERYONE) == STATUS_BAD_ARGUMENT)
+    assert(permissions.register_namespace("homes", "homes.warps.*", PERMISSION_DEFAULT_EVERYONE) == STATUS_BAD_ARGUMENT)
+    assert(permissions.register_namespace("homes", "homes.warps", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    assert(permissions.cached(mut cache, 1, node) == none)
+    assert(permissions.decide(mut cache, 1, 0, node, Answer.Default))
+    assert(permissions.default_of("homes.warps") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("homes.warpsextra.spawn") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("minecraft.command.give") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.register_namespace("homes", "homes.warps.staff", PERMISSION_DEFAULT_NOBODY) == STATUS_OK)
+    assert(permissions.default_of("homes.warps.staff.vault") == PERMISSION_DEFAULT_NOBODY)
+    assert(permissions.register("homes", node, PERMISSION_DEFAULT_NOBODY) == STATUS_OK)
+    assert(permissions.default_of(node) == PERMISSION_DEFAULT_NOBODY)
+    let saved = permissions.copy()
+    permissions.unregister("homes")
+    assert(permissions.default_of(node) == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("homes.warps.staff.vault") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.register_namespace("homes", "homes.kits", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    assert(permissions.register_namespace("shops", "shops", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    permissions.restore_plugin("homes", saved)
+    assert(permissions.default_of(node) == PERMISSION_DEFAULT_NOBODY)
+    assert(permissions.default_of("homes.warps.mine") == PERMISSION_DEFAULT_EVERYONE)
+    assert(permissions.default_of("homes.kits.starter") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("shops.use") == PERMISSION_DEFAULT_EVERYONE)
+}
+
 pub fn main() {
+    dynamic_defaults()
     if let dir = variable("CALCITE_PERMISSION_NATIVE_DIR") {
         exercise(dir, false, variable("CALCITE_PERMISSION_PINNED") != none)
         return
