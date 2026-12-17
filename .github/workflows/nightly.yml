@@ -2,7 +2,8 @@
 # CAL-1511). Once a day the newest commit on main whose rig run passed is built in release for
 # Windows, Linux and macOS (x86-64 and ARM64), plus Legacy x86-64-v2 builds for Windows and Linux
 # beside the Standard x86-64-v3 ones (CAL-2107), and published as an immutable dated prerelease
-# `nightly-YYYY-MM-DD`, with a categorized changelog since the previous nightly; dated nightlies
+# `nightly-YYYY-MM-DD`, with a numeric suffix if Minecraft changes that day, and a categorized
+# changelog since the previous nightly; dated nightlies
 # older than 30 days are pruned automatically. Maintenance branches such as `26.3` run in bugfix
 # support mode: no daily schedule, publishing `<branch>-YYYY-MM-DD` (never pruned) whenever a new
 # green fix lands or the workflow is dispatched for that branch. Each build includes `SHA256SUMS`
@@ -209,11 +210,14 @@ jobs:
             prev_rel="$latest_rel"
           fi
           prev_tag=$(jq -r 'if . == null then "" else .tag_name end' <<< "$prev_rel")
+          daily=false
+          recent_nightly=false
           if [ "$KIND" = "nightly" ] && { [ "$EVENT" != "workflow_dispatch" ] || [ "$AUTO" = "true" ]; }; then
+            daily=true
             start=$(date -u -d "$(date -u +%F) 03:00" +%s)
             if [ "$(date -u +%s)" -lt "$start" ]; then start=$((start - 86400)); fi
             if [ -n "$latest_published" ] && [ "$(date -u -d "$latest_published" +%s)" -ge "$start" ]; then
-              skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
+              recent_nightly=true
             fi
           fi
           tag_sha() {
@@ -222,6 +226,30 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/commits/$t" --jq .sha
           }
           current=$(tag_sha "$latest_tag")
+          minecraft_version() {
+            local ref="$1" ids_src minecraft=""
+            ids_src=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/src/protocol/ids.calx?ref=$ref" 2>/dev/null) || ids_src=""
+            if [ -n "$ids_src" ]; then
+              minecraft=$(awk '
+                /pub fn game_version[[:space:]]*\(/ { in_fn=1 }
+                in_fn && /return/ {
+                  if (match($0, /"[^"]+"/)) {
+                    print substr($0, RSTART+1, RLENGTH-2)
+                    exit
+                  }
+                }
+                in_fn && /\}/ { in_fn=0 }
+              ' <<< "$ids_src")
+            fi
+            if [ -z "$minecraft" ]; then
+              minecraft=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/oracle/versions.json?ref=$ref" 2>/dev/null | jq -r 'keys[0] // ""') || minecraft=""
+            fi
+            if [ -z "$minecraft" ]; then
+              echo "::error::Could not determine Minecraft version at $ref." >&2
+              return 1
+            fi
+            echo "$minecraft"
+          }
           # Compare the workflows that produced the required checks, not unrelated workflows.
           # The packaging jobs themselves use the workflow revision that started this run.
           gate_workflows() {
@@ -243,7 +271,9 @@ jobs:
             [ -n "$cand_run" ] || continue
             if [ "$KIND" = "nightly" ] && [ -n "$current" ]; then
               if [ "$cand_sha" = "$current" ]; then
-                [ "$FORCE" = "true" ] || break
+                if [ "$FORCE" != "true" ] && { [ "$daily" != "true" ] || [ "$recent_nightly" = "true" ]; }; then
+                  break
+                fi
               else
                 order=$(gh api "repos/$GITHUB_REPOSITORY/compare/$current...$cand_sha?per_page=1" --jq .status)
                 [ "$order" = "behind" ] && break
@@ -374,10 +404,18 @@ jobs:
             break
           done <<< "$runs_json"
           if [ -z "$run" ]; then
-            skip "No newer commit on $BRANCH has passing full Rig and deep checks with matching Rig workflows."
+            if [ "$recent_nightly" = "true" ]; then
+              skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
+            fi
+            skip "No eligible commit on $BRANCH has passing full Rig and deep checks with matching Rig workflows."
           fi
-          if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
-            skip "The newest release on $BRANCH ($latest_tag) is already ${sha:0:7}, the newest commit with a passing rig run."
+          minecraft=$(minecraft_version "$sha")
+          if [ "$recent_nightly" = "true" ]; then
+            previous_minecraft=$(minecraft_version "$current")
+            if [ "$minecraft" = "$previous_minecraft" ]; then
+              skip "A nightly ($latest_tag) for Minecraft $minecraft was already made at $latest_published, since 03:00 UTC."
+            fi
+            echo "::notice::Minecraft changed from $previous_minecraft to $minecraft; publishing another nightly."
           fi
           prev_sha=$(tag_sha "$prev_tag")
           prev_calx=""
@@ -429,27 +467,6 @@ jobs:
               skip "Calx's CI hasn't released ${calx:0:7} yet, so a later run builds ${sha:0:7}."
             fi
             echo "::notice::Calx ${calx:0:7} has no release with all 5 targets, so it's built from source."
-          fi
-          minecraft=""
-          ids_src=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/src/protocol/ids.calx?ref=$sha" 2>/dev/null) || ids_src=""
-          if [ -n "$ids_src" ]; then
-            minecraft=$(awk '
-              /pub fn game_version[[:space:]]*\(/ { in_fn=1 }
-              in_fn && /return/ {
-                if (match($0, /"[^"]+"/)) {
-                  print substr($0, RSTART+1, RLENGTH-2)
-                  exit
-                }
-              }
-              in_fn && /\}/ { in_fn=0 }
-            ' <<< "$ids_src") || minecraft=""
-          fi
-          if [ -z "$minecraft" ]; then
-            minecraft=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/oracle/versions.json?ref=$sha" 2>/dev/null | jq -r 'keys[0] // ""') || minecraft=""
-          fi
-          if [ -z "$minecraft" ]; then
-            echo "::error::Could not determine Minecraft version at $sha."
-            exit 1
           fi
           committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.committer.date)
           echo "Building ${sha:0:7} ($BRANCH/$KIND, Minecraft $minecraft), committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG (previous: ${prev_tag:-none} ${prev_sha:0:7})."
