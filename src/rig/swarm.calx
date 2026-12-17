@@ -7,7 +7,7 @@
 /// `SECONDS`, then prints what happened as one line of JSON, with times in milliseconds since
 /// it started:
 ///
-///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH]
+///     calx run --release src/rig/swarm.calx -- PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee]
 ///
 /// `VIEW` is the server's view distance, which gives the chunks each player should have. It's
 /// the same each run, so runs can be compared, and isn't a test: bench/run.py runs it.
@@ -31,7 +31,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ON_GROUND}
+import protocol.play.{ClientboundAddEntity, ServerboundAcceptTeleportation, ServerboundAttack, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerLoaded, ON_GROUND}
 import protocol.state.{State, Bound}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import server.chunks.{in_view_count}
@@ -79,6 +79,9 @@ fn reason_of(r: mut Reader) -> String {
 
 struct Bot {
     index: u64
+    melee: bool = false
+    melee_target: i32? = none
+    next_melee: u64 = 0
     conn: Conn
     codec: Codec
     state: State
@@ -169,6 +172,17 @@ impl Bot {
                             self.send(net, accept)
                             self.placed = true
                         }
+                    } else if name == "add_entity" and self.melee {
+                        let entity = ClientboundAddEntity.read(mut r)!
+                        var data = Reader.new(entity.body)
+                        _ = data.i64()!
+                        _ = data.i64()!
+                        _ = data.varint()!
+                        let (x, y, z) = (data.f64()!, data.f64()!, data.f64()!)
+                        let (dx, dy, dz) = (x - self.x, y - self.y, z - self.z)
+                        if dx * dx + dy * dy + dz * dz <= 4.0 {
+                            self.melee_target = some(entity.entity_id)
+                        }
                     } else if name == "level_chunk_with_light" {
                         self.chunks += 1
                         if self.loaded_at == none and self.chunks >= view_chunks {
@@ -213,6 +227,12 @@ impl Bot {
             let step = ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: ON_GROUND }
             self.send(net, packet(step, State.Play))
         }
+        if let target = self.melee_target {
+            if self.sent_loaded and now >= self.next_melee {
+                self.next_melee = now + SECOND
+                self.send(net, packet(ServerboundAttack { entity_id: target }, State.Play))
+            }
+        }
         if self.loaded_at != none {
             if now >= self.next_chat {
                 self.next_chat += 10 * SECOND
@@ -227,7 +247,7 @@ impl Bot {
 pub fn main() {
     let given = args()
     if given.len() < 5 {
-        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH]")
+        panic("usage: swarm PORT BOTS RATE SECONDS VIEW [--desired=N] [--speed=X] [--walk-at-once] [--wait-for-view=S] [--stop-file=PATH] [--melee]")
     }
     let port = u16.wrap(number(given[0]))
     let count = number(given[1])
@@ -237,6 +257,7 @@ pub fn main() {
     var desired: f32 = 25.0
     var speed: f64 = 1.0
     var walk_at_once = false
+    var melee = false
     var wait_for_view: u64 = 0
     var stop_file: String? = none
     for i in 5..given.len() {
@@ -247,6 +268,8 @@ pub fn main() {
             speed = f64.nearest(number(flag[8..]))
         } else if flag == "--walk-at-once" {
             walk_at_once = true
+        } else if flag == "--melee" {
+            melee = true
         } else if flag.starts_with("--wait-for-view=") {
             wait_for_view = number(flag[16..])
         } else if flag.starts_with("--stop-file=") {
@@ -272,7 +295,9 @@ pub fn main() {
             let i = u64(bots.len())
             let conn = net.connect("127.0.0.1", port)!
             let angle = GOLDEN * f64.nearest(i)
-            bots.push(Bot { index: i, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: speed * WALK * cos(angle), dz: speed * WALK * sin(angle) })
+            let attacker = melee and i == 0
+            let step = if attacker { 0.0 } else { speed * WALK }
+            bots.push(Bot { index: i, melee: attacker, conn: conn, codec: Codec.new(), state: State.Login, closed: false, connected_at: now, dx: step * cos(angle), dz: step * sin(angle) })
             let at = bots.len() - 1
             bots[at].send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
             bots[at].send(net, packet(ServerboundHello { name: "bot{i}", profile_id: Uuid.new(0, 0) }, State.Login))
