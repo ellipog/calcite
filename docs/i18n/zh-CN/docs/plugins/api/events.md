@@ -298,6 +298,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `slot` | `i32` | 否 | 槽位；点击窗口外时为 -999。 |
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
+| `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
 
 ## container_open
 
