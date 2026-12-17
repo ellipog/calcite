@@ -35,10 +35,9 @@ module rig.lockstep
 // handing it to vanilla with `provider_call_vanilla`, and three wraps stacked, the outer two handing
 // each call on and the inner one handing it to vanilla. Both the recording and the replay run them,
 // the replay deciding each layer's call as the recording's clock did, so it has to give the same
-// packets and lines. A plugin's own log lines aren't among those the replay compares, so the
-// layers' are only read from the recording. None may be disabled, and each has to have been
-// called, which the lines it logs for each `act` it handed on in every 64th tick show, so a
-// session with any mob thinking in one of those has them (CAL-2147).
+// packets and lines. The rig also compares the layers' own log lines in order. A pig in a
+// force-loaded chunk keeps running after the bots leave, so each layer can log an `act` from a
+// tick divisible by 64 (CAL-2147, CAL-2177).
 //
 // --hooks runs one session with a plugin that intercepts packets the server sends, recorded on
 // `--workers` (CAL-2072). The plugin, a source plugin from HOOKS below, turns each head the bots see
@@ -63,7 +62,7 @@ module rig.lockstep
 import rig.runner.servers.{DATA_VERSION, players_json}
 import std.cli.{cli}
 import std.env.{variable}
-import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, open_read, remove_dir_all, write_text}
+import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, open_read, read_text, remove_dir_all, write_text}
 import std.nbt.{NbtFile, Tag}
 import std.path
 import std.process.{Child, Command, Stdio}
@@ -243,8 +242,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-// The mob AI layers. Each wraps the goal-driven mob types a new overworld has most of, one by
-// one, as a wrap can't claim them all with `*`: `lockstep_outer` at priority 5 and
+// The mob AI layers. Each wraps the fixture pig: `lockstep_outer` at priority 5 and
 // `lockstep_next` at 0 hand each call on down the chain with `provider_call_next`, and
 // `lockstep_vanilla` at -5 hands it to vanilla with `provider_call_vanilla`. Each passes on what
 // comes back as its own output. It logs each `act` it handed on in a game tick a multiple of 64,
@@ -266,20 +264,8 @@ fn own_id(ctx: u64) -> String {
 fn load(ctx: u64) -> i32 {
     let id = own_id(ctx)
     let priority = if id == "lockstep_outer" { 5 } else if id == "lockstep_vanilla" { -5 } else { 0 }
-    let types = [
-        "minecraft:pig", "minecraft:cow", "minecraft:sheep", "minecraft:chicken", "minecraft:horse", "minecraft:donkey", "minecraft:rabbit",
-        "minecraft:wolf", "minecraft:fox", "minecraft:cat", "minecraft:ocelot", "minecraft:parrot", "minecraft:panda", "minecraft:llama",
-        "minecraft:polar_bear", "minecraft:turtle", "minecraft:bee", "minecraft:bat", "minecraft:squid", "minecraft:glow_squid", "minecraft:cod",
-        "minecraft:salmon", "minecraft:tropical_fish", "minecraft:pufferfish", "minecraft:dolphin", "minecraft:zombie", "minecraft:husk",
-        "minecraft:drowned", "minecraft:zombie_villager", "minecraft:skeleton", "minecraft:stray", "minecraft:creeper", "minecraft:spider",
-        "minecraft:enderman", "minecraft:witch", "minecraft:slime", "minecraft:silverfish",
-    ]
-    for t in types {
-        var claim = 0u64
-        let status = abi.provider_claim(ctx, PROVIDER_MOB_AI, String(t), PROVIDER_MODE_WRAP, priority, mut claim)
-        if status != STATUS_OK { return status }
-    }
-    return 0
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:pig"), PROVIDER_MODE_WRAP, priority, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
@@ -869,16 +855,15 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, 
     let flat = if trades { "level-type=minecraft\\:flat\ngenerate-structures=false\n" } else { "" }
     put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n{flat}")
     // Five faults in the session disable the terrain provider however slowly the bots get out to
-    // them. The mob AI and combat layers keep the host's own limit, as none of theirs is meant. The
-    // interceptions plugin has the most a tick allows, so a busy machine doesn't fault it out
-    // before the bots have walked.
+    // them. The mob AI and combat layers keep the host's own fault limit. The mob AI and
+    // interceptions runs leave time for busy ticks: neither is a test of the time budget.
     var plugin = String()
     if let l = loaded {
         plugin = "compile-source-plugins=true\ntrusted-source-plugins={l.ids.join(",")}\n"
         if l.terrain {
             plugin.push_str("plugin-fault-limit=5\nplugin-fault-window-seconds=3600\n")
         }
-        if l.hooks or l.block_rules {
+        if l.hooks or l.block_rules or l.ids.any(|id| id == NEXT_ID or id == VANILLA_ID or id == OUTER_ID) {
             plugin.push_str("plugin-tick-budget-ms=1000\n")
         }
     }
@@ -1004,7 +989,7 @@ fn keep(lines: mut List<String>, line: own String) {
 
 /// Reads the server's lines until one holds `text`, waiting at most WAIT_MS in all, and gives
 /// whether one came.
-fn read_until(server: Child, lines: mut List<String>, text: str) -> bool {
+fn read_until(server: Child, lines: mut List<String>, text: String) -> bool {
     let start = unsafe { Instant.now() }
     loop {
         let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
@@ -1043,7 +1028,7 @@ fn read_to_end(server: Child, lines: mut List<String>) -> bool {
 /// Runs the server with the bots on it, seeing `view` chunks, and gives the input log it
 /// recorded, the bots' report and the last of the server's lines (CAL-1347). With `calx`, the
 /// server builds its source plugins with it.
-fn record(server: String, swarm: String, world: String, args: Args, view: i64, port: i64, ci_role: bool, calx: String?) -> (String, String, List<String>) {
+fn record(server: String, swarm: String, world: String, args: Args, view: i64, port: i64, ci_role: bool, calx: String?, mob_layers: List<String>) -> (String, String, List<String>) {
     let bots = args.bots
     let seconds = args.seconds
     var lines: List<String> = []
@@ -1064,7 +1049,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
         ok(c) => c,
         err(e) => die("lockstep: starting the server: {e}"),
     }
-    if not read_until(p, mut lines, "Done (") {
+    if not read_until(p, mut lines, String("Done (")) {
         p.kill()
         die("lockstep: the server didn't say it was ready:\n{last(lines, 20)}")
     }
@@ -1096,12 +1081,20 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var spread = false
     var wired = false
     var spawning_ready = false
+    var mob_ready = false
     var trade_setup = false
     loop {
         if let _ = b.try_wait() {
             break
         }
         if let line = p.read_line(100) {
+            if not mob_layers.is_empty() and not mob_ready and line.contains(JOINED) and line.contains("bot0[/") {
+                if let err(e) = p.write_text("execute at bot0 run forceload add ~ ~\nexecute at bot0 run summon minecraft:pig ~ ~ ~ \{PersistenceRequired:1b,Invulnerable:1b\}\n") {
+                    p.kill()
+                    die("lockstep: placing the mob AI fixture: {e}")
+                }
+                mob_ready = true
+            }
             if args.block_rules and not planted and line.contains("bot0") and line.contains(JOINED) {
                 planted = true
                 p.write_text("execute at bot0 run fill ~-3 ~4 ~-3 ~3 ~4 ~3 minecraft:gold_block\nexecute at bot0 run fill ~-3 ~5 ~-3 ~3 ~5 ~3 minecraft:oak_leaves[distance=7,persistent=false]\ngamerule random_tick_speed 16\n")!
@@ -1144,6 +1137,19 @@ attribute @e[tag=lockstep_trader,limit=1] minecraft:movement_speed base set 0
         }
     }
     let got = b.wait()
+    if got.status.success() and not mob_layers.is_empty() {
+        if not mob_ready {
+            p.kill()
+            die("lockstep: bot0 did not join to place the mob AI fixture:\n{last(lines, 40)}")
+        }
+        for id in mob_layers {
+            let mark = "{id}{TICKED}"
+            if not lines.any(|line| line.contains(mark)) and not read_until(p, mut lines, mark) {
+                p.kill()
+                die("lockstep: the mob AI layer {id} did not log a sampled tick:\n{last(lines, 40)}")
+            }
+        }
+    }
     if let err(e) = p.write_text("stop\n") {
         // It stopped reading, so it most likely ended on its own: its last lines say why
         // (CAL-297).
@@ -1221,7 +1227,23 @@ fn compare_packets(world: String, name: str) {
 /// Plays the input log back, and gives whether it went as recorded, its last lines: 6, or 60
 /// where it failed, so a panic's message shows above its whole trace (CAL-297), and whether it
 /// disabled the terrain provider (CAL-1696). With `calx`, as the recording had.
-fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, actors: bool = false) -> (bool, List<String>, bool) {
+fn mob_lines(lines: List<String>, layers: List<String>) -> List<String> {
+    var out = List<String>()
+    for line in lines {
+        let prefix = " [Plugin Host/INFO]: "
+        let at = line.find(prefix) else continue
+        let message = line[at + prefix.len()..]
+        for id in layers {
+            if message.starts_with("[{id}] ") {
+                out.push(message.copy())
+                break
+            }
+        }
+    }
+    return out
+}
+
+fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, actors: bool = false, mob_layers: List<String> = []) -> (bool, List<String>, bool, List<String>) {
     let name = path.file_name(log) ?? log.copy()
     var cmd = Command.new(server).args(["--replay", "recordings/{name}"]).dir(world)
     if not packet_dump.is_empty() {
@@ -1253,7 +1275,7 @@ fn replay(server: String, world: String, log: String, ci_role: bool, calx: Strin
             disabled = true
         }
     }
-    return (got.status.success(), tail, disabled)
+    return (got.status.success(), tail, disabled, mob_lines(all, mob_layers))
 }
 
 /// A program given on the command line, made absolute, since the server runs in the world folder.
@@ -1408,6 +1430,7 @@ pub fn main() {
         for ids in runs {
             session += 1
             fresh(world.copy(), args)
+            disable_spawning_at_start(world.copy())
             let loaded = Loaded { calx: calx.copy(), ids: ids.copy(), terrain: false }
             plugin_world(world.copy(), args.bots, loaded.ids, LAYERS)
             check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW, ci_role, some(loaded))
@@ -1560,7 +1583,8 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     let port = free_port()
     settings(world.copy(), workers, view, port, loaded, args.trades)
     var began = unsafe { Instant.now() }
-    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy())
+    let mob_layers = if args.mob_ai { layers.copy() } else { [] }
+    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
     if args.trades {
         if not server_lines.any(|line| line.contains("trade offers drawn")) or server_lines.any(|line| line.contains(DISABLED)) {
             die("lockstep: trade provider did not run successfully:\n{last(server_lines, 40)}")
@@ -1700,7 +1724,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
     }
     began = unsafe { Instant.now() }
-    let (same, tail, replay_disabled) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors)
+    let (same, tail, replay_disabled, replay_logs) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors, mob_layers: mob_layers.copy())
     let replayed = unsafe { Instant.now() }.secs_since(began)
     let size = match metadata(log.copy()) {
         ok(m) => f64.nearest(m.size) / 1048576.0,
@@ -1726,11 +1750,25 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     if not same {
         die("lockstep: session {session}'s replay went another way than the recording")
     }
+    if args.mob_ai {
+        let log_path = path.join(world.copy(), "logs/latest.log")
+        let recorded_text = read_text(log_path.copy())! else die("lockstep: missing {log_path}")
+        let recorded_logs = mob_lines(lines_of(recorded_text), mob_layers.copy())
+        if recorded_logs.len() != replay_logs.len() {
+            die("lockstep: session {session}: recorded {recorded_logs.len()} mob AI plugin lines, replayed {replay_logs.len()}")
+        }
+        for i in 0..recorded_logs.len() {
+            if recorded_logs[i] != replay_logs[i] {
+                die("lockstep: session {session}: mob AI plugin line {i} differs:\nrecorded: {recorded_logs[i]}\nreplayed: {replay_logs[i]}")
+            }
+        }
+        println("  {recorded_logs.len()} mob AI plugin lines matched")
+    }
     if args.raw {
         check_topology(server_lines, if args.physics or args.trades { 1 } else { args.pool }, args.split, args.actors)
         check_topology(tail, 1, args.split, args.actors)
         let many_pool = if args.spawning { 4i64 } else { args.pool }
-        let (matched, many, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)
+        let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)
         if not matched {
             die("lockstep: replay at pool={many_pool} diverged:\n{many.join("\n")}")
         }

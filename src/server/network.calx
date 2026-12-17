@@ -6693,6 +6693,18 @@ pub enum RestartSettle {
     Late(List<(String, String)>)
 }
 
+pub struct RestartDeadline {
+    pub frozen: Instant
+    pub budget_ns: u64
+}
+
+impl RestartDeadline {
+    pub fn left_ns(self) -> u64 {
+        let spent = unsafe { Instant.now() }.nanos_since(self.frozen)
+        return self.budget_ns - spent.min(self.budget_ns)
+    }
+}
+
 // A Calcite command broadcast that renders per recipient's locale.
 enum AdminNotice {
     RestartStarting(bool)
@@ -7448,6 +7460,7 @@ impl Network {
             self.save_pregen()
         }
         self.logs.push(Entry.info(String("Saving worlds")).calcite(Look.Words(console_saving_world(self.locale))))
+        self.prepare_world_save(false)
         self.rpc_notify("server/saving", none)
         for d in self.all_levels() {
             let id = self.world.dims[d].id.to_string()
@@ -7490,11 +7503,11 @@ impl Network {
     /// How far what `freeze_for_restart` saved is on the disk and what the players were sent with
     /// the network (CAL-909). Once the saver's done and each chunk has its light, each level's IO
     /// threads are asked to write what they hold and say so, and waited on, for at most
-    /// `left_ns` where it's given (CAL-1974): one that says its store couldn't make its saves
+    /// `deadline` where it's given (CAL-1974): one that says its store couldn't make its saves
     /// durable, or that hasn't said so by then, is named, and the handoff isn't to be taken. What
     /// they were asked is this call's alone: a pass after it asks them again, and none reads an
     /// answer given to another.
-    pub fn restart_settle(mut self, left_ns: u64?) -> RestartSettle {
+    pub fn restart_settle(mut self, deadline: RestartDeadline?) -> RestartSettle {
         // The light that came back since the freeze sent as a tick's end sends it, so what the
         // players have of the world is what's saved (CAL-1037).
         for d in self.all_levels() {
@@ -7523,7 +7536,6 @@ impl Network {
                 }
             }
         }
-        let began = unsafe { Instant.now() }
         // Confirm the saver's freeze batch and live files are durable before flushing region IO,
         // so a failed freeze saver batch cannot push uncommitted chunks ahead of the journal
         // (CAL-1761), respecting the hot-restart settle deadline (CAL-1974).
@@ -7531,11 +7543,11 @@ impl Network {
         if let s = self.saving {
             var flusher = s.flusher()
             var barrier = flusher.ask()
-            saver_ans = match left_ns {
+            saver_ans = match deadline {
                 none => barrier.wait(),
-                some(most) => {
-                    let spent = unsafe { Instant.now() }.nanos_since(began)
-                    if spent >= most { barrier.next() } else { unsafe { barrier.wait_for(most - spent) } }
+                some(limit) => {
+                    let left = limit.left_ns()
+                    if left == 0 { barrier.next() } else { unsafe { barrier.wait_for(left) } }
                 },
             }
         }
@@ -7582,11 +7594,11 @@ impl Network {
         while let item = waiting.pop() {
             let (kind, dim, r) = item
             var reply = r
-            let answered = match left_ns {
+            let answered = match deadline {
                 none => reply.wait(),
-                some(most) => {
-                    let spent = unsafe { Instant.now() }.nanos_since(began)
-                    if spent >= most { reply.next() } else { unsafe { reply.wait_for(most - spent) } }
+                some(limit) => {
+                    let left = limit.left_ns()
+                    if left == 0 { reply.next() } else { unsafe { reply.wait_for(left) } }
                 },
             }
             match answered {
@@ -9687,14 +9699,23 @@ impl Network {
         let input = self.link.next_input() else {
             let (missing, left) = if let d = self.driver.value { d.host.routes_unmatched() } else { (0u64, 0usize) }
             self.link.routes_unmatched(missing, left)
-            let (unclocked, clocks_left) = if let d = self.driver.value { d.host.clocks_unmatched() } else { (0u64, 0usize) }
-            self.link.clocks_unmatched(unclocked, clocks_left)
+            let (intact, unclocked, clocks_left) = if let d = self.driver.value { d.host.clocks_summary() } else { (true, 0u64, 0usize) }
+            if intact {
+                self.link.clocks_unmatched(unclocked, clocks_left)
+            } else {
+                self.link.clocks_damaged()
+            }
             self.link.finish()
             return false
         }
         self.replay_starts()
         self.loop_swept = false
         self.given(input)
+        let clocks_damaged = if let d = self.driver.value { d.host.clocks_damaged() } else { false }
+        if clocks_damaged {
+            self.link.clocks_damaged()
+            return false
+        }
         // Terrain a lookup made, which took no record, stops it there (CAL-1696).
         for d in 0..self.levels.len() {
             if let why = self.levels[d].terrain_problem() {
@@ -10596,10 +10617,7 @@ impl Network {
         // source till nothing's left to unload, so each chunk goes through `processUnloads`;
         // Calcite saves what's loaded as `saveAllChunks` would, as its players are still in the
         // distance manager here.
-        for d in self.all_levels() {
-            self.flush_unloaded_generated(d)
-            self.levels[d].deactivate_tickets_on_closing()
-        }
+        self.prepare_world_save(true)
         // `saveAllChunks`, which the management server's clients hear of as it starts and ends
         // (CAL-509).
         self.rpc_notify("server/saving", none)
@@ -24591,14 +24609,6 @@ impl Network {
         }
     }
 
-    /// Has a WASM plugin loaded from now on open Wasmtime from `library`, if none has opened it
-    /// yet (CAL-1915).
-    pub fn keep_wasmtime(mut self, library: String) {
-        if let driver = mut self.driver.value {
-            driver.host.keep_wasmtime(library)
-        }
-    }
-
     pub fn start_plugin_resource_pack(mut self, settings: PluginPackSettings) {
         if let vanilla = self.configuration.pack.copy() {
             if vanilla.id == plugin_pack_id() {
@@ -24739,7 +24749,7 @@ impl Network {
         } else if self.link.replaying() {
             if not next.replay_routes(self.link.take_routes()) { self.link.routes_damaged() }
             if let clocks = self.link.take_clocks() {
-                if not next.replay_clocks(clocks) { self.link.clocks_damaged() }
+                next.replay_clocks(clocks)
             }
         }
         self.driver.value = some(Driver { host: next })
@@ -45678,16 +45688,7 @@ impl Network {
             }
         }
         var mob = all.list.lend_mob(id) else return all
-        // What it's hurt is now, to the rest of its tick, dead or not, or gone.
-        let now = if all.list.is_mob(target) { some(all.list.mob_follower(all.list.mob(target))) } else { none }
-        for i in 0..mob.prey.len() {
-            if mob.prey[i].id == target {
-                match now {
-                    some(f) => mob.prey[i] = f.copy(),
-                    none => mob.prey[i].dead = true,
-                }
-            }
-        }
+        refresh_struck_prey(mut mob, all.list, target)
         let (x, y, z) = if let hit = captured { hit.brief.at! } else { (mob.living.body.x, mob.living.body.y, mob.living.body.z) }
         let source_kind = if let hit = captured { hit.sound_source } else { mob.living.body.sound_source }
         let silent = if let hit = captured { hit.silent } else { mob.living.silent() }
@@ -45865,6 +45866,7 @@ impl Network {
         }
         if let lent = all.list.lend_mob(id) {
             var b = lent
+            refresh_struck_prey(mut b, all.list, target)
             b.stung()
             let silent = if let hit = captured { hit.silent } else { b.living.silent() }
             if not silent {
@@ -46289,15 +46291,7 @@ impl Network {
         var mob = all.list.lend_mob(id) else return all
         // What it's hurt is now, to the rest of its tick, dead or not, or gone, as a villager
         // turned into a zombie villager is (CAL-244).
-        let now = if all.list.is_mob(target) { some(all.list.mob_follower(all.list.mob(target))) } else { none }
-        for i in 0..mob.prey.len() {
-            if mob.prey[i].id == target {
-                match now {
-                    some(f) => mob.prey[i] = f.copy(),
-                    none => mob.prey[i].dead = true,
-                }
-            }
-        }
+        refresh_struck_prey(mut mob, all.list, target)
         mob.hurt_mob(target)
         self.mob_attack_sound(d, mut mob, if let hit = captured { hit.attack_sound() } else { none })
         // `postPiercingAttack`, the end of `Mob.doHurtTarget`, before what a zombie or the like
@@ -68569,8 +68563,8 @@ impl Network {
     // Flushes `es.generated` entries whose chunks unloaded before `entity_visibility` processed
     // `FullChange.Came` (e.g. fast pregen refill unloading a newly spawned chunk immediately, or
     // server shutdown), saving their generated mobs to `entities/` and freeing the NBT tags
-    // (CAL-593). Called only from `pregen_step` and `stop()` so normal gameplay keeps Vanilla's
-    // exact `postLoadProtoChunk` promotion behavior.
+    // (CAL-593). Called from pregen and the stop and restart save paths so normal gameplay keeps
+    // Vanilla's exact `postLoadProtoChunk` promotion behavior.
     pub fn flush_unloaded_generated(mut self, d: usize) {
         if d >= self.entities.len() or d >= self.levels.len() or self.link.replaying() {
             return
@@ -68606,6 +68600,15 @@ impl Network {
             }
         }
         self.put_entities(d, es)
+    }
+
+    fn prepare_world_save(mut self, close_tickets: bool) {
+        for d in self.all_levels() {
+            self.flush_unloaded_generated(d)
+            if close_tickets {
+                self.levels[d].deactivate_tickets_on_closing()
+            }
+        }
     }
 
     /// Number of chunks currently holding unpromoted generated mobs in level `d` (CAL-593).
@@ -95645,7 +95648,7 @@ impl Network {
         if self.plugins_listen(EVENT_PLAYER_CHAT) {
             self.broadcast_plugin_chat(mut con, message)
         } else {
-            self.broadcast_chat(mut con, message)
+            self.broadcast_chat(mut con, message, false, Set<u64>())
         }
         // Sending it may have ended the sender's connection, with too many messages unseen.
         if con.closing {
@@ -95665,17 +95668,23 @@ impl Network {
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHAT, fields, true)
         self.take_lent(mut con, lent)
         if outcome.cancelled or con.closing or con.gone { return }
+        var excluded = Set<u64>()
+        if let Tag.List(players) = outcome.field("excluded_recipients") {
+            for player in players {
+                if let Tag.Long(raw) = player { excluded.insert(u64.wrap(raw)) }
+            }
+        }
         if outcome.changed("filter_mask") {
             if let tag = outcome.field("filter_mask") {
                 if let mask = plugin_chat_mask(tag, message.body.content.utf16_len()) {
                     var filtered = message.copy()
                     filtered.filter_mask = mask
-                    self.broadcast_chat(mut con, filtered, true)
+                    self.broadcast_chat(mut con, filtered, true, excluded)
                     return
                 }
             }
         }
-        self.broadcast_chat(mut con, message)
+        self.broadcast_chat(mut con, message, false, excluded)
     }
 
     // `handleEditBook` (CAL-446): for a hotbar slot or the offhand, 40, its title, where it's
@@ -116537,7 +116546,7 @@ impl Network {
     // it: logged, as not secure unless it's signed and hasn't expired, then sent as
     // `minecraft:chat`, from the player's name, to each player who shows all chat, the sender
     // too.
-    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool = false) {
+    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool, excluded: Set<u64>) {
         var found: GameProfile? = none
         if let p = con.profile {
             found = some(p.copy())
@@ -116557,6 +116566,7 @@ impl Network {
         // `shouldFilterMessageTo`; and the sender told, where the filter hid it all from any
         // (CAL-506).
         let filtering = force_mask or con.information.text_filtering_enabled
+        let skip_sender = not excluded.is_empty() and excluded.contains(plugin_player(con))
         var fully = false
         if message.signature == none and message.body.last_seen.is_empty() {
             let pid = ClientboundPlayerChat.id(State.Play)
@@ -116581,7 +116591,7 @@ impl Network {
                 if let other = mut self.connections[i] {
                     let filtered = filtering or other.information.text_filtering_enabled
                     fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
-                    if other.information.chat_visibility == ChatVisibility.Full {
+                    if other.information.chat_visibility == ChatVisibility.Full and (excluded.is_empty() or not excluded.contains(plugin_player(other))) {
                         if not (filtered and message.filter_mask == FilterMask.FullyFiltered) {
                             chat_index = other.player.next_chat_index
                             other.player.next_chat_index += 1
@@ -116659,7 +116669,7 @@ impl Network {
                     }
                 }
             }
-            if con.information.chat_visibility == ChatVisibility.Full {
+            if not skip_sender and con.information.chat_visibility == ChatVisibility.Full {
                 let index = con.player.next_chat_index
                 con.player.next_chat_index += 1
                 var cached_idx: usize? = none
@@ -116682,11 +116692,13 @@ impl Network {
                 }
                 var other = self.connections[i].take() else continue
                 let filtered = filtering or other.information.text_filtering_enabled
-                self.player_chat_filtered(mut other, message, none, chat, filtered)
+                if excluded.is_empty() or not excluded.contains(plugin_player(other)) {
+                    self.player_chat_filtered(mut other, message, none, chat, filtered)
+                }
                 self.connections[i] = some(other)
                 fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
             }
-            self.player_chat(mut con, message, chat)
+            if not skip_sender { self.player_chat(mut con, message, chat) }
         }
         if fully {
             self.system_message(mut con, Component.translatable("chat.filtered_full", []))
@@ -137650,6 +137662,18 @@ fn custom_name_of(living: Living) -> Component? {
     }
 }
 
+fn refresh_struck_prey(mob: mut Mob, entities: Entities, target: i32) {
+    let now = if entities.is_mob(target) { some(entities.mob_follower(entities.mob(target))) } else { none }
+    for i in 0..mob.prey.len() {
+        if mob.prey[i].id == target {
+            match now {
+                some(f) => mob.prey[i] = f.copy(),
+                none => mob.prey[i].dead = true,
+            }
+        }
+    }
+}
+
 // The simple name of the class of a mob of the kind `species`, `getClass().getSimpleName()`
 // (CAL-701): its type's ID in camel case, `zombie_villager` `ZombieVillager`, but a mooshroom's,
 // `MushroomCow`, and a wither's, `WitherBoss`, as `EntityTypes` registers them.
@@ -140438,9 +140462,7 @@ impl Network {
             self.save_pregen()
         }
         self.logs.push(Entry.info(String("Saving worlds")).calcite(Look.Words(console_saving_world(self.locale))))
-        for d in self.all_levels() {
-            self.levels[d].deactivate_tickets_on_closing()
-        }
+        self.prepare_world_save(true)
         self.rpc_notify("server/saving", none)
         // Each store whose last flush fails from here keeps the journal (CAL-1882).
         self.journal_unflushed = List<(String, String)>()
@@ -142396,6 +142418,63 @@ fn plugin_team_format_filters_hover() {
 }
 
 @test
+fn plugin_chat_exclusions_preserve_signed_bytes() {
+    var baseline = List<List<u8>>()
+    for exclude in [false, true] {
+        let net = Net.new()!
+        let (network, slot) = ticking_server(net)
+        var server = network
+        var sender = server.connections[slot].take()!
+        let id = Uuid.new(1, 2)
+        sender.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+        sender.carried.adopting = true
+        var excluded = Set<u64>()
+        let old = MessageSignature { bytes: String("a").repeat(256).to_bytes() }
+        let signature = MessageSignature { bytes: String("b").repeat(256).to_bytes() }
+        var viewers = List<usize>()
+        for name in ["Alex", "Sam"] {
+            let (other, at) = ticking_server(net)
+            var spare = other
+            var viewer = spare.connections[at].take()!
+            viewer.accepted = u64(viewers.len()) + 100
+            viewer.profile = some(GameProfile { id: Uuid.new(3, i64.wrap(viewer.accepted)), name: String(name), properties: [] })
+            viewer.carried.adopting = true
+            viewer.information.text_filtering_enabled = true
+            viewer.player.signatures.push([], some(old.copy()))
+            viewer.player.next_chat_index = 5
+            if name == "Alex" and exclude { excluded.insert(plugin_player(viewer)) }
+            viewers.push(server.connections.len())
+            server.connections.push(some(viewer))
+        }
+        var message = ChatMessage.unsigned(id, "original", 1234)
+        message.body.salt = 918
+        message.body.last_seen = [old.copy()]
+        message.index = 7
+        message.signature = some(signature.copy())
+        message.filter_mask = FilterMask.PartiallyFiltered([15])
+        let pending = server.connections[viewers[0]]!.player.last_seen.tracked_count()
+        server.broadcast_chat(mut sender, message, false, excluded)
+        let kept = server.connections[viewers[1]].take()!
+        let skipped = server.connections[viewers[0]].take()!
+        assert(kept.player.next_chat_index == 6 and kept.player.last_seen.tracked_count() == pending + 1)
+        assert(kept.player.signatures.find(signature) == 0)
+        let packets: List<List<u8>> = [sender.carried.captured[0].copy(), kept.carried.captured[0].copy()]
+        if not exclude {
+            baseline = packets
+            continue
+        }
+        assert(packets == baseline, "exclusion changed the sender or kept recipient's signed bytes")
+        assert(skipped.carried.captured.is_empty() and skipped.player.next_chat_index == 5)
+        assert(skipped.player.last_seen.tracked_count() == pending and skipped.player.signatures.find(signature) == -1)
+        var reader = Reader.new(packets[1].copy())
+        assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
+        let chat = ClientboundPlayerChat.read(mut reader)!
+        assert(chat.signature == some(signature.copy()) and chat.unsigned_content == none)
+        assert(chat.body.last_seen == [PackedSignature { id: 0, full: none }] and chat.filter_mask == FilterMask.PartiallyFiltered([15]))
+    }
+}
+
+@test
 fn plugin_rank_and_signed_chat() {
     let net = Net.new()!
     let (network, slot) = ticking_server(net)
@@ -142462,7 +142541,7 @@ fn plugin_rank_and_signed_chat() {
     message.index = 7
     message.signature = some(MessageSignature { bytes: String("a").repeat(256).to_bytes() })
     sender.carried.captured.clear()
-    server.broadcast_chat(mut sender, message)
+    server.broadcast_chat(mut sender, message, false, Set<u64>())
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
     let chat = ClientboundPlayerChat.read(mut reader)!
