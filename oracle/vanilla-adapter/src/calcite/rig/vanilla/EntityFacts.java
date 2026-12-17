@@ -14,6 +14,7 @@ import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.reflect.Field;
+import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,8 +29,11 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.MobCategory;
@@ -90,6 +94,13 @@ final class EntityFacts {
         for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
             types.add(type);
         }
+        Map<EntityType<?>, Class<?>> entityClasses = new HashMap<>();
+        for (Field field : EntityTypes.class.getFields()) {
+            if (field.getType() == EntityType.class) {
+                Class<?> entityClass = (Class<?>) ((ParameterizedType) field.getGenericType()).getActualTypeArguments()[0];
+                entityClasses.put((EntityType<?>) field.get(null), entityClass);
+            }
+        }
         // Each type's states isValidSpawn holds on, and the groups of types with the same.
         Map<BitSet, Integer> groups = new LinkedHashMap<>();
         int[] groupOf = new int[types.size()];
@@ -137,6 +148,11 @@ final class EntityFacts {
             json.append(", \"immune_to\": \"").append(tag.location()).append("\"");
             json.append(", \"half_width\": ").append((float) box.maxX);
             json.append(", \"height\": ").append((float) box.maxY);
+            var dimensions = type.getDimensions();
+            json.append(", \"width\": ").append(dimensions.width());
+            json.append(", \"body_height\": ").append(dimensions.height());
+            json.append(", \"eye_height\": ").append(dimensions.eyeHeight());
+            json.append(", \"serializers\": ").append(serializers(entityClasses.get(type)));
             json.append(", \"tracking_range\": ").append(type.clientTrackingRange());
             json.append(", \"spawn_group\": ").append(groupOf[t]);
             String rule = rules.get(type);
@@ -242,6 +258,31 @@ final class EntityFacts {
         }
         json.append("\n  }\n}\n");
         Files.writeString(Path.of(args[0]), json, StandardCharsets.UTF_8);
+    }
+
+    // The static accessors describe the client's slots without needing to construct an entity.
+    private static List<Integer> serializers(Class<?> type) throws IllegalAccessException {
+        if (type == null) {
+            throw new IllegalStateException("Missing entity class");
+        }
+        var byIndex = new java.util.TreeMap<Integer, Integer>();
+        for (Class<?> owner = type; Entity.class.isAssignableFrom(owner); owner = owner.getSuperclass()) {
+            for (Field field : owner.getDeclaredFields()) {
+                if (field.getType() != EntityDataAccessor.class || !java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                field.setAccessible(true);
+                var accessor = (EntityDataAccessor<?>) field.get(null);
+                int serializer = EntityDataSerializers.getSerializedId(accessor.serializer());
+                if (serializer < 0 || byIndex.put(accessor.id(), serializer) != null) {
+                    throw new IllegalStateException("Invalid data accessor " + field);
+                }
+            }
+        }
+        if (!byIndex.isEmpty() && byIndex.lastKey() != byIndex.size() - 1) {
+            throw new IllegalStateException("Non-contiguous entity data for " + type.getName());
+        }
+        return new ArrayList<>(byIndex.values());
     }
 
     private static String placementName(SpawnPlacementType placement) {
