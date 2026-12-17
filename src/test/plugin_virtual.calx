@@ -31,6 +31,7 @@ import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
 import protocol.play.{ClientboundInitializeBorder, ClientboundLogin, ClientboundSetCamera, ServerboundInteract}
 import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetScore, ClientboundTabList}
+import protocol.play.{ADD_PLAYER, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, UPDATE_LISTED}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -145,13 +146,42 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
         m.insert(String("mode"), Tag.String(kind.copy()))
         m.insert(String("header"), Tag.String(label.copy()))
         m.insert(String("footer"), Tag.String(String("Footer")))
+    } else if kind == "hidden_players" {
+        m.insert(String("mode"), Tag.String(kind.copy()))
+        m.insert(String("players"), Tag.List([Tag.String(label.copy())]))
     } else {
         m.insert(String("title"), Tag.String(label.copy()))
-        if kind == "team" {
+        if kind == "team" or kind == "team_rules" {
             m.insert(String("mode"), Tag.String(String("team")))
             m.insert(String("members"), Tag.List([Tag.String(String("Steve"))]))
+            if kind == "team_rules" {
+                m.insert(String("name_tag_visibility"), Tag.String(String("hideForOtherTeams")))
+                m.insert(String("collision_rule"), Tag.String(String("pushOwnTeam")))
+                m.insert(String("friendly_fire"), Tag.Byte(1))
+                m.insert(String("see_friendly_invisibles"), Tag.Byte(1))
+            }
         } else if kind == "sidebar" {
             m.insert(String("lines"), Tag.List([Tag.String(label.copy())]))
+        } else if kind == "explicit" {
+            var entries = List<Tag>()
+            for (i, mode) in ["blank", "styled", "fixed", "default"].enumerate() {
+                var entry = LinkedMap<String, Tag>()
+                entry.insert(String("label"), Tag.String(label.copy()))
+                entry.insert(String("score"), Tag.Int(i32.wrap(i) - 2))
+                if mode != "default" {
+                    var format = LinkedMap<String, Tag>()
+                    format.insert(String("mode"), Tag.String(String(mode)))
+                    if mode == "styled" {
+                        var style = LinkedMap<String, Tag>()
+                        style.insert(String("bold"), Tag.Byte(1))
+                        format.insert(String("style"), Tag.Compound(style))
+                    }
+                    if mode == "fixed" { format.insert(String("text"), Tag.String(String("Fixed"))) }
+                    entry.insert(String("number_format"), Tag.Compound(format))
+                }
+                entries.push(Tag.Compound(entry))
+            }
+            m.insert(String("entries"), Tag.List(entries))
         } else if kind == "below_name" or kind == "list" {
             m.insert(String("mode"), Tag.String(kind.copy()))
             var scores = LinkedMap<String, Tag>()
@@ -159,7 +189,7 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
             m.insert(String("scores"), Tag.Compound(scores))
         }
     }
-    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" or kind == "header_footer" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
+    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" or kind == "header_footer" or kind == "hidden_players" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
     let o = try ctx.virtual_create(k, spec_of(m))
     try ctx.virtual_show(o, p)
     return "made {o.raw}"
@@ -1262,6 +1292,61 @@ fn hud_slots(rig: mut Rig, steve: usize, alex: usize) {
     check(not ids_since(rig, alex, a).contains(ClientboundTabList.id(State.Play)), "virtual tab text leaked")
 }
 
+fn player_listed(rig: Rig, viewer: usize, since: usize, who: Uuid) -> List<(u8, bool)> {
+    var found = List<(u8, bool)>()
+    let packets = rig.clients[viewer].play_bytes.copy()!
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        if id != ClientboundPlayerInfoUpdate.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let info = ClientboundPlayerInfoUpdate.read(mut r)!.info
+        if info.actions & UPDATE_LISTED == 0 { continue }
+        for e in info.entries {
+            if e.id == who { found.push((info.actions, e.listed)) }
+        }
+    }
+    return found
+}
+
+fn extended_hud(rig: mut Rig, steve: usize, alex: usize) {
+    let who = Uuid.name_based("OfflinePlayer:Alex".to_bytes())
+    let s = mark(rig, steve)
+    let a = mark(rig, alex)
+    let first = made(mut rig, steve, "mirage:vhud hidden_players {who.to_string()}")
+    let last = made(mut rig, steve, "mirage:vhud hidden_players {who.to_string()}")
+    done(mut rig, steve, "mirage:vhide {first}")
+    check(player_listed(rig, steve, s, who) == [(UPDATE_LISTED, false)], "an overlapping tab hide restored Alex early")
+    done(mut rig, steve, "mirage:vdestroy {last}")
+    check(player_listed(rig, steve, s, who) == [(UPDATE_LISTED, false), (UPDATE_LISTED, true)], "tab hide did not restore Alex")
+    check(player_listed(rig, alex, a, who).is_empty(), "the tab hide reached Alex")
+    check(not ids_since(rig, steve, s).contains(ClientboundPlayerInfoRemove.id(State.Play)), "tab hide removed Alex's profile")
+
+    let before = mark(rig, steve)
+    let lower = made(mut rig, steve, "mirage:vhud sidebar Lower")
+    let upper = made(mut rig, steve, "mirage:vhud explicit Upper")
+    _ = made(mut rig, steve, "mirage:vhud team_rules Rules")
+    var values = List<(i32, i32)>()
+    var flags = List<(i32, i32, i8)>()
+    let packets = rig.clients[steve].play_bytes.copy()!
+    for i in before..packets.len() {
+        let (id, body) = packets[i]
+        var r = Reader.new(body.copy())
+        if id == ClientboundSetScore.id(State.Play) {
+            let score = ClientboundSetScore.read(mut r)!.value
+            values.push((score.value, if let f = score.format { f.kind } else { -1 }))
+        } else if id == ClientboundSetPlayerTeam.id(State.Play) {
+            let team = ClientboundSetPlayerTeam.read(mut r)!
+            if let p = team.body.params { flags.push((p.name_tags, p.collision, p.options)) }
+        }
+    }
+    check(values == [(15, -1), (-2, 0), (-1, 1), (0, 2), (1, -1)], "sidebar values and formats: {values}")
+    check(flags == [(2, 3, 3i8)], "team flags: {flags}")
+    done(mut rig, steve, "mirage:vhide {upper}")
+    let displayed = objectives_since(rig, steve, before)
+    check(displayed.len() == 3 and displayed[0] == displayed[2] and displayed[0] != displayed[1], "sidebar precedence: {displayed}")
+    done(mut rig, steve, "mirage:vdestroy {lower}")
+}
+
 fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
     let workers = case_workers()
     set_workers(workers)
@@ -1286,6 +1371,7 @@ fn hud_slot_tape(dir: String, runtime: String, replay: bool) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     hud_slots(mut rig, steve, alex)
+    extended_hud(mut rig, steve, alex)
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(tape, rig.server.take_log())!
@@ -1308,6 +1394,11 @@ fn hud_views(dir: String, runtime: String) {
     for command in ["scoreboard objectives add real dummy", "scoreboard objectives setdisplay sidebar real", "scoreboard players set Steve real 7", "team add realteam", "team join realteam Steve"] {
         rig.console(String(command))
     }
+    let who = Uuid.name_based("OfflinePlayer:Alex".to_bytes())
+    let tab_at = mark(rig, steve)
+    _ = made(mut rig, steve, "mirage:vhud hidden_players {who.to_string()}")
+    waited_reload(mut rig)
+    check(player_listed(rig, steve, tab_at, who) == [(UPDATE_LISTED, false), (UPDATE_LISTED, true)], "reload did not restore Alex's tab entry")
     rig.tick_n(3)
     rig.settle()
     let baseline = saved_board(mut rig, path.copy())
@@ -1377,6 +1468,10 @@ fn froze(dir: String, runtime: String) {
     done(mut rig, steve, "mirage:vshow {zombie_h}")
     let z = fake_only(spawns(rig, steve, since))
     check(z.len() == 1, "Steve was spawned {z.len()} fake zombies before the restart")
+    let who = Uuid.name_based("OfflinePlayer:Steve".to_bytes())
+    let tab_at = mark(rig, steve)
+    let tab = made(mut rig, steve, "mirage:vhud hidden_players {who.to_string()}")
+    check(player_listed(rig, steve, tab_at, who) == [(UPDATE_LISTED, false)], "Steve's tab entry was not hidden before freezing")
     rig.server.freeze_for_restart(rig.now)
     for _ in 0..2000 {
         if rig.server.restart_settled() { break }
@@ -1386,7 +1481,8 @@ fn froze(dir: String, runtime: String) {
     let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
     write(join(dir.copy(), "restart.blob"), handed.to_blob())!
     write_text(join(dir.copy(), "restart.handle"), kept)!
-    write_text(join(dir, "restart.zombie"), "{zombie_h} {z[0].id}")!
+    write_text(join(dir.copy(), "restart.zombie"), "{zombie_h} {z[0].id}")!
+    write_text(join(dir, "restart.tab"), tab)!
 }
 
 // A hot restart's new process taking Steve over from `froze`, sent through configuration again
@@ -1397,7 +1493,7 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
     let Received.Handed(handoff) = from_blob(read(join(dir.copy(), "restart.blob"))!) else panic("not a handoff")
     var handed = handoff
     var carried = plugins_carried(handed)! ?? panic("the old server carried nothing")
-    check(carried.virtuals.len() == 3, "the old server carried {carried.virtuals.len()} objects")
+    check(carried.virtuals.len() == 4, "the old server carried {carried.virtuals.len()} objects")
     let steve_id = Uuid.name_based("OfflinePlayer:Steve".to_bytes())
     let ghost = Spec { world: String("minecraft:overworld"), blocks: [FakeBlock { x: 7, y: -60, z: 3, state: STONE }] }
     carried.virtuals.push((carried.virtual_next, Live { plugin: String("ghost"), kind: VIRTUAL_KIND_FAKE_BLOCK, spec: ghost, viewers: [steve_id] }))
@@ -1440,7 +1536,7 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
     check(rig.server.adopt_handed(rig.net, handed.players, changed, rig.now) == 1, "Steve wasn't taken over")
     rig.server.settle_carried_plugins()
     rig.settle()
-    let kept = read_text(join(dir, "restart.handle"))! ?? panic("no handle from the old server")
+    let kept = read_text(join(dir.copy(), "restart.handle"))! ?? panic("no handle from the old server")
     let pair: List<i32> = [zombie, ghost_eid]
     // The world the old server saved has the real blocks.
     let saved = answer(mut rig, String("execute if block 3 -60 3 minecraft:air"))
@@ -1472,6 +1568,11 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
         check(got == ["remove {zombie}", "remove {ghost_eid}", "add {zombie}"], "Steve, kept in play, was told of the fake zombies: {got}")
     }
     let before = mark(rig, 0)
+    let after_restart = player_listed(rig, 0, 0, steve_id)
+    check(after_restart.any(|entry| entry.0 & ADD_PLAYER != 0 and not entry.1) and not after_restart.any(|entry| entry.1), "restart did not keep Steve unlisted: {after_restart}")
+    let tab = read_text(join(dir, "restart.tab"))! ?? panic("no tab handle from the old server")
+    done(mut rig, 0, "mirage:vhide {tab}")
+    check(player_listed(rig, 0, before, steve_id) == [(UPDATE_LISTED, true)], "carried tab hide did not restore Steve")
     done(mut rig, 0, "mirage:vhide {zombie_h}")
     let hid = told(rig, 0, before, pair)
     check(hid == ["remove {zombie}"], "hiding the fake zombie by its carried handle sent {hid}")

@@ -236,6 +236,8 @@ Essas interações usam o orçamento do cliente. Cancelar uma interação com um
 
 Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha.
 
+`"block_place"` é disparado após as verificações de interação e colocação, antes de gravar o bloco ou consumir o item. `pos` é o destino e `against` é o bloco que o jogador clicou ou mirou na água. Cancelar impede que a colocação altere o mundo ou o item na mão. Um `state` de substituição válido é usado no lugar do estado do item; estados inválidos e alterações em colocações de vários blocos, como camas e portas, mantêm o estado original.
+
 ### Entidades {#entities}
 
 | Evento | Cancelável | Campos |
@@ -279,6 +281,6 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O campo `inventory` é uma cópia somente para leitura, válida apenas durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Cancelar impede a abertura do menu e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

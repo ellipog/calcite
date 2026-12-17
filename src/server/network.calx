@@ -66,7 +66,7 @@ import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
-import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
+import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
@@ -94,6 +94,7 @@ import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
+import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities, Merchant as PluginMerchant}
@@ -101,7 +102,8 @@ import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, PluginRegistries, entry_handle}
-import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_ATTACK_STRENGTH}
+import plugin.combat.{AttackStrength, attack_strength_answer, attack_strength_input, cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
 import plugin.block_rules.{neighbor_input, power_answer, power_input, random_tick_input, rule_answer, rule_handler}
@@ -743,6 +745,10 @@ struct Mining {
     wear: Wear? = none
 }
 
+struct PluginPackUpdate {
+    previous: Uuid?
+}
+
 struct Connection {
     // Whether its listener's been told it's gone, `onDisconnect`, as vanilla's connection keeps
     // `disconnectionHandled`: the player's out of the world, and it waits only for its `Closed`
@@ -769,7 +775,7 @@ struct Connection {
     carried: Carried = Carried()
     registry_configuring: bool = false
     registry_join_waiting: bool = false
-    pending_plugin_pack: bool? = none
+    pending_plugin_pack: PluginPackUpdate? = none
     // In play: the player in the world.
     player: Player
     command_access: CommandAccess? = none
@@ -882,6 +888,7 @@ struct Connection {
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
+    type_displays: TypeDisplays = TypeDisplays {}
     virtual_camera: i32? = none
     virtual_dialog: (u64, u64, Dialog)? = none
     virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
@@ -5625,6 +5632,9 @@ pub struct Network {
     plugin_pack_settings: PluginPackSettings? = none
     plugin_pack_listener: PluginPackListener? = none
     plugin_asset_pack: PluginPackZip? = none
+    display_models: DisplayModels = DisplayModels {}
+    plugin_asset_offer: Uuid? = none
+    plugin_asset_epoch: u64 = 0
     // The plugin host's set of events an enabled plugin subscribes to, as it was installed or a
     // live reload last left it: a plugin can be disabled since, but none subscribes since (D2315).
     hooks: ActiveHooks = ActiveHooks()
@@ -8070,6 +8080,7 @@ impl Network {
                 // And the plugins' fake entities, by the IDs its client knows them by, moved ones
                 // too, which the new process can't know (CAL-2075).
                 for wire in con.fake_entities.spawned_wires() { entities.push(wire) }
+                for wire in con.type_displays.shown_wires() { entities.push(wire) }
                 let override_code = match self.player_locales.get(profile.id.to_string()) {
                     some(l) => String(l.code()),
                     none => String(),
@@ -8586,6 +8597,7 @@ impl Network {
             for bar in p.bars {
                 self.send(mut con, ClientboundBossEvent { bar: bar, operation: BossOperation.Remove }, State.Play)
             }
+            self.adopt_tab_hides(mut con)
             let captured = con.carried.captured.copy()
             con.carried.captured.clear()
             for packet in captured {
@@ -9438,6 +9450,23 @@ impl Network {
             return none
         }
         return some(con.bytes_in)
+    }
+
+    pub fn loopback_conn_for_test(self, c: Conn) -> (u64, bool)? {
+        let slot = c.slot()
+        if slot >= self.connections.len() { return none }
+        let con = self.connections[slot] else return none
+        if con.conn != c or con.gone { return none }
+        return some((con.bytes_in, con.closing and not con.out.lingers()))
+    }
+
+    pub fn write_loopback_fence_for_test(mut self, c: Conn, packet: own List<u8>) {
+        assert(self.owns(c))
+        var con = self.connections[c.slot()].take()!
+        con.out.packet(packet)
+        self.list(mut con)
+        self.connections[c.slot()] = some(con)
+        self.flush()
     }
 
     /// Open server connections in slot order, excluding connections that are gone or closing.
@@ -25259,23 +25288,34 @@ impl Network {
         } else {
             self.stop_plugin_resource_pack()
         }
+        let previous = self.plugin_asset_offer
+        self.display_models = if let pack = next { self.type_display_models(pack) } else { DisplayModels {} }
+        self.plugin_asset_offer = if let pack = next {
+            if self.display_models.is_empty() {
+                some(plugin_pack_id())
+            } else {
+                self.plugin_asset_epoch += 1
+                some(Uuid.name_based("calcite:plugin-assets:{pack.hash}:{self.plugin_asset_epoch}".to_bytes()))
+            }
+        } else { none }
         self.plugin_asset_pack = next
         for slot in self.by_joining() {
             var con = self.connections[slot].take() else continue
             if not con.gone and not con.closing {
                 if con.registry_configuring {
-                    if con.pending_plugin_pack == none { con.pending_plugin_pack = some(not before.is_empty()) }
+                    if con.pending_plugin_pack == none { con.pending_plugin_pack = some(PluginPackUpdate { previous: previous }) }
                 } else if con.phase == Phase.Play {
-                    self.update_plugin_resource_pack(mut con, not before.is_empty())
+                    self.update_plugin_resource_pack(mut con, previous)
                 }
             }
             self.connections[slot] = some(con)
         }
     }
 
-    fn update_plugin_resource_pack(mut self, con: mut Connection, pop: bool) {
-        if pop {
-            self.send(mut con, ClientboundResourcePackPop { pack: some(plugin_pack_id()) }, State.Play)
+    fn update_plugin_resource_pack(mut self, con: mut Connection, previous: Uuid?) {
+        self.clear_type_displays(mut con)
+        if let id = previous {
+            self.send(mut con, ClientboundResourcePackPop { pack: some(id) }, State.Play)
         }
         self.push_plugin_resource_pack(mut con)
     }
@@ -25283,10 +25323,132 @@ impl Network {
     fn push_plugin_resource_pack(mut self, con: mut Connection) {
         if let settings = self.plugin_pack_settings.copy() {
             if let pack = self.plugin_asset_pack.copy() {
-                let push = ClientboundResourcePackPush { pack: plugin_pack_id(), url: plugin_pack_url(settings, pack.hash), hash: pack.hash.copy(), required: false, prompt: none }
+                let id = self.plugin_asset_offer ?? plugin_pack_id()
+                if not self.display_models.is_empty() { con.type_displays.offer = some(id) }
+                let push = ClientboundResourcePackPush { pack: id, url: plugin_pack_url(settings, pack.hash), hash: pack.hash.copy(), required: false, prompt: none }
                 self.send(mut con, push, State.Play)
             }
         }
+    }
+
+    fn type_display_models(self, pack: PluginPackZip) -> DisplayModels {
+        var out = DisplayModels {}
+        let dr = self.driver.value else return out
+        let regs = dr.host.bindings.custom.copy()
+        for e in regs.value.custom(REGISTRY_BLOCK) {
+            let PluginDef.Block(b) = e.def else continue
+            let name = b.display else continue
+            let owner = usize(e.plugin)
+            if not b.numbered or owner >= dr.host.plugins.len() { continue }
+            if not pack.has_item_model(dr.host.plugins[owner].manifest.id, name) { continue }
+            for at in 0..b.states.len() {
+                out.blocks.insert(b.first_state + u32.wrap(at), name.copy())
+            }
+        }
+        for e in regs.value.custom(REGISTRY_ENTITY_TYPE) {
+            let PluginDef.Entity(en) = e.def else continue
+            let name = en.display else continue
+            let owner = usize(e.plugin)
+            if owner >= dr.host.plugins.len() { continue }
+            if pack.has_item_model(dr.host.plugins[owner].manifest.id, name) {
+                out.entities.insert(i32.wrap(e.id), name.copy())
+            }
+        }
+        return out
+    }
+
+    fn clear_type_displays(mut self, con: mut Connection) {
+        con.type_displays.loaded = false
+        con.type_displays.offer = none
+        let gone = con.type_displays.clear_shown()
+        if not gone.is_empty() {
+            self.send(mut con, ClientboundRemoveEntities { entity_ids: gone }, State.Play)
+        }
+    }
+
+    fn load_type_displays(mut self, con: mut Connection) {
+        if con.type_displays.loaded or not in_world(con) { return }
+        con.type_displays.loaded = true
+        if con.hooks.viewed(self.net_hooks) and not self.display_models.blocks.is_empty() {
+            for pos in con.player.sender.view_chunks() {
+                if con.player.sender.has(pos) { self.type_display_chunk(mut con, pos) }
+            }
+        }
+        var anchors = List<i32>()
+        for (id, _) in con.type_displays.entities { anchors.push(id) }
+        for id in anchors { self.sync_type_entity(mut con, id) }
+    }
+
+    fn type_display_chunk(mut self, con: mut Connection, pos: ChunkPos) {
+        if not con.type_displays.loaded or self.display_models.blocks.is_empty() or not con.hooks.viewed(self.net_hooks) { return }
+        let d = con.player.dim
+        for (x, y, z, state) in self.levels[d].display_blocks(pos, self.display_models.blocks) {
+            self.sync_type_block(mut con, (x, y, z), some(state))
+        }
+    }
+
+    fn sync_type_block(mut self, con: mut Connection, at: (i32, i32, i32), state: u32?) {
+        let (x, y, z) = at
+        let d = con.player.dim
+        let shown = if con.fakes.at(d, x, y, z) == none { state } else { none }
+        if let (before, wire) = con.type_displays.blocks.find(at) {
+            if shown == some(before) { return }
+            _ = con.type_displays.blocks.remove(at)
+            self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
+        }
+        let id = shown else return
+        let appearance = if let model = self.display_models.blocks.find(id) { model.copy() } else { return }
+        if let wire = self.spawn_type_display(mut con, appearance, f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5) {
+            con.type_displays.blocks.insert(at, (id, wire))
+        }
+    }
+
+    fn changed_type_blocks(mut self, con: mut Connection, positions: List<(i32, i32, i32)>) {
+        let d = con.player.dim
+        for (x, y, z) in positions {
+            if not con.player.sender.has(ChunkPos { x: x >> 4, z: z >> 4 }) { continue }
+            let state = self.levels[d].state_here(x, y, z)
+            self.sync_type_block(mut con, (x, y, z), state)
+        }
+    }
+
+    fn sync_type_entity(mut self, con: mut Connection, id: i32) {
+        if not con.type_displays.loaded { return }
+        let a = con.type_displays.entities.find(id) else return
+        if a.wire != none { return }
+        let appearance = if let model = self.display_models.entities.find(a.kind) { model.copy() } else { return }
+        let shown = self.spawn_type_display(mut con, appearance, a.x, a.y, a.z)
+        if let anchor = mut con.type_displays.entities.find(id) { anchor.wire = shown }
+    }
+
+    fn move_type_entity(mut self, con: mut Connection, b: Body) {
+        let moved = con.type_displays.move_entity(b.id, b.x, b.y, b.z)
+        if let wire = moved {
+            self.send(mut con, ClientboundEntityPositionSync { entity_id: wire, kind: 0, x: b.x, y: b.y, z: b.z, y_rot: 0.0f32, x_rot: 0.0f32, y_head_rot: 0.0f32, on_ground: false }, State.Play)
+        }
+    }
+
+    fn spawn_type_display(mut self, con: mut Connection, model: String, x: f64, y: f64, z: f64) -> i32? {
+        var components = JavaHashMap<String, Tag>()
+        components.insert(String("minecraft:item_model"), Tag.Str(model.copy()))
+        var stack = JavaHashMap<String, Tag>()
+        stack.insert(String("id"), Tag.Str(String("minecraft:paper")))
+        stack.insert(String("count"), Tag.Int(1))
+        stack.insert(String("components"), Tag.Compound(components))
+        let item = some(Tag.Compound(stack))
+        let sent = self.stack_sent(item.copy())
+        if sent == [0u8] { return none }
+        let wire = con.fake_entities.display_id(con.player.entity_id) else return none
+        var p = PropEntity.new(ITEM_DISPLAY, wire, 0, self.air_state_id())
+        p.set_item(item, sent)
+        let entity = ShownEntity { dim: some(con.player.dim), x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32, type_id: self.entity_type("minecraft:item_display"), spawn_data: 0, range: 0, eid: wire, wire: wire, data: p.data.copy(), display: true }
+        con.fake_entities.spawning = some(wire)
+        self.send(mut con, ClientboundAddEntity { entity_id: wire, body: entity.add_body() }, State.Play)
+        con.fake_entities.spawning = none
+        if let items = entity.data.pack_non_default() {
+            self.send(mut con, ClientboundSetEntityData { entity_id: wire, items: items }, State.Play)
+        }
+        return some(wire)
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
@@ -28111,8 +28273,8 @@ impl Network {
         for dim in self.world.dims { levels.push(dim.id.copy()) }
         let login = ClientboundLogin { player_id: id, hardcore: self.world.settings.hardcore, levels: levels, max_players: self.world.settings.max_players, chunk_radius: self.world.settings.chunk_radius(), simulation_distance: self.world.settings.simulation_distance, reduced_debug_info: self.world.game_rules.flag("reduced_debug_info"), show_death_screen: not self.world.game_rules.flag("immediate_respawn"), do_limited_crafting: self.world.game_rules.flag("limited_crafting"), spawn: spawn, online_mode: self.settings.online_mode, enforces_secure_chat: self.enforces_secure_chat() }
         self.send(mut con, login, State.Play)
-        if let pop = con.pending_plugin_pack.take() {
-            self.update_plugin_resource_pack(mut con, pop)
+        if let update = con.pending_plugin_pack.take() {
+            self.update_plugin_resource_pack(mut con, update.previous)
         }
         self.close_menu(mut con)
         let attributes = con.player.attributes.syncable()
@@ -38197,6 +38359,10 @@ impl Network {
             self.levels[d].forget_far(c, con.player.entity_id)
         }
         let alive = not con.player.removed and con.player.entity_data.float(HEALTH) > 0.0f32
+        if not con.type_displays.blocks.is_empty() {
+            let gone = con.type_displays.forget_chunk(c.x, c.z)
+            if not gone.is_empty() { self.send(mut con, ClientboundRemoveEntities { entity_ids: gone }, State.Play) }
+        }
         // The plugins' fake entities spawned in it go first, as its client won't have the chunk
         // to keep them in (CAL-2075).
         if not con.fake_entities.is_empty() {
@@ -53225,7 +53391,9 @@ impl Network {
             self.levels[d].unimplemented(String("A raid's wave without its mobs' facts (CAL-167)"))
             return false
         }
-        if let caller = self.spawning_caller(d) {
+        let claimed = if let dr = self.driver.value { dr.host.may_have_spawning_claims() } else { false }
+        let routed = if claimed { self.spawning_caller(d) } else { none }
+        if let caller = routed {
             var followed = caller
             match followed.raid_wave(raid, at, self.world.settings.difficulty.id()) {
                 RaidWaveAnswer.Vanilla => {},
@@ -69375,7 +69543,7 @@ impl Network {
             let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
             let PluginDef.Entity(def) = e.def else return none
             let template = if let (id, _) = def.template { some(id) } else { none }
-            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template }
+            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template, display: def.display != none }
             return some((i32.wrap(e.id), e.name.copy(), facts))
         }
         return none
@@ -72750,6 +72918,10 @@ impl Network {
             self.send(mut con, ClientboundSetEntityData { entity_id: c.body.id, items: items }, State.Play)
         }
         self.send_riding(mut con, c.body)
+        if vanilla_view and c.facts.display {
+            con.type_displays.entities.insert(c.body.id, DisplayAnchor { kind: c.kind, x: c.body.x, y: c.body.y, z: c.body.z })
+            self.sync_type_entity(mut con, c.body.id)
+        }
         self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
     }
 
@@ -72802,6 +72974,14 @@ impl Network {
                             let packet = self.sent_packet(id, sent)
                             self.send_to_seen(tr.seen_by, packet)
                         },
+                    }
+                }
+                if c.facts.display {
+                    for player in tr.seen_by {
+                        let slot = self.slot_of_entity(player) else continue
+                        var con = self.connections[slot].take() else continue
+                        self.move_type_entity(mut con, c.body)
+                        self.connections[slot] = some(con)
                     }
                 }
             }
@@ -85309,10 +85489,14 @@ impl Network {
         if kind == "PlaceOnFluidBlockItem" {
             return false
         }
-        if can_place and self.place_block_item(mut con, hand, held.copy(), c) {
-            // A use with the item, `wasItemInteraction`, counts its `ITEM_USED` (CAL-164).
-            con.player.stats.award(String("minecraft:used"), item, 1)
-            return true
+        if can_place {
+            if let placed = self.place_block_item(mut con, hand, held.copy(), c) {
+                if placed {
+                    // A use with the item, `wasItemInteraction`, counts its `ITEM_USED` (CAL-164).
+                    con.player.stats.award(String("minecraft:used"), item, 1)
+                }
+                return placed
+            }
         }
         // `BlockItem.useOn`'s `super.useOn` where it didn't place (CAL-1209); `SolidBucketItem`
         // replaces the stack with an empty bucket whenever `super.useOn` consumes (CAL-1441).
@@ -86006,7 +86190,45 @@ impl Network {
         return none
     }
 
-    // `BlockItem.place` (CAL-139): whether the block of the stack `held` went where `c` says. Its
+    fn block_place_state(mut self, con: mut Connection, hand: i32, held: own Tag, d: usize, c: Placement, against: BlockPos, state: u32) -> u32? {
+        if not self.lend_player(con) { return some(state) }
+        let player = plugin_player(con)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("pos"), Tag.IntArray([c.x, c.y, c.z]))
+        fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+        fields.insert(String("against"), Tag.IntArray([against.x, against.y, against.z]))
+        let outcome = self.slot_event(con.conn.slot(), EVENT_BLOCK_PLACE, fields, true)
+        let live = self.plugin_teleport_slot(player) != none
+        self.take_lent(mut con, true)
+        if outcome.cancelled or not live or con.player.awaiting or con.player.dim != d or held_in(con, hand) != some(held) {
+            if live {
+                self.send_inventory(mut con)
+                if con.player.dim == d {
+                    if let shared = self.levels[d].shared_env() {
+                        self.send_block_in(mut con, d, shared.value.facts, c.x, c.y, c.z)
+                    }
+                }
+            }
+            return none
+        }
+        let edited = outcome.fields else return some(state)
+        let Tag.Int(next) = edited["state"] else return some(state)
+        return some(u32.wrap(next))
+    }
+
+    fn place_survives(mut self, e: Env, d: usize, c: Placement, state: u32) -> bool {
+        return match can_survive(e, self.levels[d], state, c.x, c.y, c.z) {
+            ok(s) => s,
+            err(thrown) => {
+                self.levels[d].unimplemented(thrown.message)
+                false
+            },
+        }
+    }
+
+    // `BlockItem.place` (CAL-139): true where the block of `held` went where `c` says, false
+    // where a plugin cancelled it, or none where vanilla placement didn't work. Its
     // state is its `getStateForPlacement`, which must survive there unless the item's a standing
     // and wall block's, which tried that, and which no player but a spectator may be in the way
     // of. A double block's top is cleared first, to water where there's water, with flags 27; then
@@ -86014,18 +86236,18 @@ impl Network {
     // told of, and `setPlacedBy` runs. The players around but this one hear it placed, and a player
     // without infinite materials uses one up, a bucket of powder snow left empty, after its
     // `BLOCK_PLACE` (CAL-275).
-    fn place_block_item(mut self, con: mut Connection, hand: i32, held: Tag, given: Placement) -> bool {
+    fn place_block_item(mut self, con: mut Connection, hand: i32, held: Tag, given: Placement, clicked: BlockPos? = none) -> bool? {
         let d = con.player.dim
-        let p = self.placing.copy() else return false
-        let shared = self.levels[d].shared_env() else return false
+        let p = self.placing.copy() else return none
+        let shared = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = shared.value
-        let block = p.block_of(given.item) else return false
+        let block = p.block_of(given.item) else return none
         let kind = p.kind_of(given.item)
         // `updatePlacementContext`, which only scaffolding's item moves (CAL-444).
         let scaffolding = kind == "ScaffoldingBlockItem"
         var c = given.copy()
         if scaffolding {
-            let moved = self.scaffolding_context(mut con, shared.value, p, d, block, given) else return false
+            let moved = self.scaffolding_context(mut con, shared.value, p, d, block, given) else return none
             c = moved
         }
         var missing = List<String>()
@@ -86039,12 +86261,31 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        let state = found else return false
+        let original = found else return none
+        var state = original
+        let path_lifts = f.is_a(block, String("PathBlock")) and f.is(state, f.ids.dirt)
+        let check_survival = p.wall_of(c.item) == none and not scaffolding
+        let listening = self.plugins_listen(EVENT_BLOCK_PLACE)
+        if listening {
+            if check_survival and not self.place_survives(shared.value, d, c, state) { return none }
+            if not path_lifts and not scaffolding and self.obstructed(con, d, f, state, c.x, c.y, c.z) { return none }
+            let against = clicked ?? BlockPos { x: given.clicked_x, y: given.clicked_y, z: given.clicked_z }
+            let next = self.block_place_state(mut con, hand, held.copy(), d, c, against, state) else return some(false)
+            if next != state and next < f.codec.total() and not f.is_air(next) {
+                let next_kind = p.placed_by_class(f.block(next))
+                if kind != "DoubleHighBlockItem" and p.placed_by_class(f.block(state)) != "AbstractBedBlock" and
+                    next_kind != "AbstractBedBlock" and next_kind != "DoorBlock" and next_kind != "DoublePlantBlock" and next_kind != "SmallDripleafBlock" and
+                    (c.game_master or not game_master(f, f.block(next))) and
+                    self.place_survives(shared.value, d, c, next) and not self.obstructed(con, d, f, next, c.x, c.y, c.z) {
+                    state = next
+                }
+            }
+        }
         // `PathBlock.getStateForPlacement` (CAL-407): a dirt path that can't survive is placed as
         // dirt, what's in the way of the top sixteenth dirt has more pushed up onto it first,
         // `pushEntitiesUp`, before what's in the way of it is looked at; the player who places
         // it too.
-        if f.is_a(block, String("PathBlock")) and f.is(state, f.ids.dirt) {
+        if path_lifts and state == original {
             let slab = Aabb { min_x: f64(c.x), min_y: f64(c.y) + 0.9375, min_z: f64(c.z), max_x: f64(c.x) + 1.0, max_y: f64(c.y) + 1.0, max_z: f64(c.z) + 1.0 }
             var es = self.take_entities(d)
             es.list.push_up([slab])
@@ -86054,21 +86295,12 @@ impl Network {
                 self.lift_player(mut con, [slab])
             }
         }
-        if p.wall_of(c.item) == none and not scaffolding {
-            let survives = match can_survive(shared.value, self.levels[d], state, c.x, c.y, c.z) {
-                ok(s) => s,
-                err(thrown) => {
-                    self.levels[d].unimplemented(thrown.message)
-                    false
-                },
-            }
-            if not survives {
-                return false
-            }
+        if not listening and check_survival and not self.place_survives(shared.value, d, c, state) {
+            return none
         }
         // Scaffolding has no shape to a placement, `CollisionContext.placementContext` (CAL-444).
-        if not scaffolding and self.obstructed(con, d, f, state, c.x, c.y, c.z) {
-            return false
+        if not scaffolding and (not listening or path_lifts) and self.obstructed(con, d, f, state, c.x, c.y, c.z) {
+            return none
         }
         let lent_maps = self.maps_acquire(d)
         if kind == "DoubleHighBlockItem" {
@@ -86078,23 +86310,25 @@ impl Network {
         }
         if not self.write_block(d, c.x, c.y, c.z, state, 11) {
             self.maps_release(d, lent_maps)
-            return false
+            return none
         }
         var placed = self.block_at(d, f, c.x, c.y, c.z) ?? state
         if f.is(placed, f.block(state)) {
             // `updateBlockStateFromTag` (CAL-399): each of the item's `block_state` properties the
             // block has set where its value's one the property takes, `updateState`; a state that
             // changed set with flags 2, and what the rest reads.
-            if let Tag.Compound(props) = component_of(some(held.copy()), "minecraft:block_state") ?? Tag.End {
-                var next = placed
-                for (name, value) in props {
-                    if let Tag.Str(v) = value {
-                        next = f.try_name(next, name.copy(), v.copy())
+            if state == original {
+                if let Tag.Compound(props) = component_of(some(held.copy()), "minecraft:block_state") ?? Tag.End {
+                    var next = placed
+                    for (name, value) in props {
+                        if let Tag.Str(v) = value {
+                            next = f.try_name(next, name.copy(), v.copy())
+                        }
                     }
-                }
-                if next != placed {
-                    _ = self.write_block(d, c.x, c.y, c.z, next, 2)
-                    placed = next
+                    if next != placed {
+                        _ = self.write_block(d, c.x, c.y, c.z, next, 2)
+                        placed = next
+                    }
                 }
             }
             // `updateCustomBlockEntityTag` and `updateBlockEntityComponents` (CAL-399), whether or
@@ -86160,7 +86394,7 @@ impl Network {
                 set_held(mut con, hand, shrunk(held, 1))
             }
         }
-        return true
+        return some(true)
     }
 
     // Whether the player may use game master blocks, `canUseGameMasterBlocks`, and there's a
@@ -89156,6 +89390,7 @@ impl Network {
                     if let v = self.levels[d].kept_view(c, keep) {
                         self.send_bytes_as(mut con, v, true)
                         self.debug_chunk_sent(d, mut con, c)
+                        if con.type_displays.loaded { self.type_display_chunk(mut con, c) }
                         continue
                     }
                 }
@@ -89165,6 +89400,7 @@ impl Network {
                         let (body, threshold) = kept_body
                         con.out.shared_compressed(body, threshold)
                         self.debug_chunk_sent(d, mut con, c)
+                        if con.type_displays.loaded { self.type_display_chunk(mut con, c) }
                         continue
                     }
                 }
@@ -89254,6 +89490,7 @@ impl Network {
                 }
                 // What the debug views have of it, `startTrackingChunk` (CAL-505).
                 self.debug_chunk_sent(d, mut con, c)
+                if con.type_displays.loaded { self.type_display_chunk(mut con, c) }
             }
             self.send(mut con, ClientboundChunkBatchFinished { batch_size: i32.wrap(size) }, State.Play)
             at += size
@@ -89418,10 +89655,18 @@ impl Network {
             // `handleResourcePackResponse` in play (CAL-505): a pack declined where the server
             // requires it ends the connection, as in configuration.
             PlayIn.ResourcePack(r) => {
+                if con.type_displays.offer == some(r.pack) {
+                    if r.action == ResourcePackAction.SuccessfullyLoaded {
+                        self.load_type_displays(mut con)
+                    } else if r.action != ResourcePackAction.Accepted and r.action != ResourcePackAction.Downloaded {
+                        self.clear_type_displays(mut con)
+                    }
+                    return true
+                }
                 if self.plugin_pack_settings != none and r.pack == plugin_pack_id() { return true }
                 var required = false
                 if let pack = self.configuration.pack {
-                    required = pack.required
+                    required = pack.required and (self.plugin_asset_epoch == 0 or r.pack == pack.id)
                 }
                 if r.action == ResourcePackAction.Declined and required {
                     self.logs.push(Entry.info("Disconnecting {player_name(con)} due to resource pack {r.pack.to_string()} rejection"))
@@ -91712,7 +91957,7 @@ impl Network {
         }
         // Not blind, `isMobilityRestricted`, nor riding, `isPassenger` (CAL-490).
         let restricted = con.player.effects.has(BLINDNESS) or con.player.vehicle != none
-        let crit = living and full and con.player.fall > 0.0 and not con.player.on_ground and not self.player_climbing(con, lf) and not con.player.in_water and not restricted and not sprinting
+        var crit = living and full and con.player.fall > 0.0 and not con.player.on_ground and not self.player_climbing(con, lf) and not con.player.in_water and not restricted and not sprinting
         if crit {
             base = base * 1.5f32
         }
@@ -91723,9 +91968,27 @@ impl Network {
         // (CAL-1135).
         let (kx, _, kz) = self.player_known_movement(con)
         let across = kx * kx + kz * kz
-        let sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(stack_item(held_in(con, 0)))
+        var sweep = full and not crit and not knockback_attack and con.player.on_ground and across < most * most and lf.swords.contains(stack_item(held_in(con, 0)))
         self.living_facts = some(lf)
+        if not self.combat_frames.is_empty() {
+            let vanilla = AttackStrength { damage: base, sweep: sweep, critical: crit }
+            if let answer = self.route_attack_strength(mut con, held, vanilla) {
+                base = answer.damage
+                sweep = answer.sweep
+                crit = answer.critical
+            }
+        }
         return some(Struck { hurt: false, dies: false, full: full, knockback_attack: knockback_attack, sweep: sweep, crit: crit, target: body.id, per: none, old_health: old_health, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: armored })
+    }
+
+    fn route_attack_strength(mut self, con: mut Connection, weapon: Tag?, vanilla: AttackStrength) -> AttackStrength? {
+        let op = PROVIDER_COMBAT_OP_ATTACK_STRENGTH
+        let (frame, chain) = self.player_chain(con.player.dim, op) else return none
+        let attacker = player_handle(mut con.player, mut self.plugin_entities)
+        if attacker == 0 { return none }
+        let input = attack_strength_input(attacker, weapon.copy(), vanilla) else return none
+        let out = self.player_combat_call(con, frame, chain, op, attacker, input) else return none
+        return attack_strength_answer(out)
     }
 
     // `MaceItem.getAttackDamageBonus` of the player's smash on what has the body `body` in the
@@ -124632,7 +124895,11 @@ impl Network {
             },
         }
         let before = count_of(held.copy())
-        let placed = can_place and self.place_block_item(mut con, hand, held.copy(), placement.copy())
+        let result = if can_place {
+            self.place_block_item(mut con, hand, held.copy(), placement.copy(), some(BlockPos { x: hit.bx, y: hit.by, z: hit.bz }))
+        } else { none }
+        if result == some(false) { return true }
+        let placed = result == some(true)
         let transformed = if placed { some(false) } else { self.base_use_on(mut con, hand, held.copy(), placement) } else return true
         if not placed and not transformed {
             if let tag = self.stack_component(held.copy(), String("minecraft:consumable")) {
@@ -134513,6 +134780,7 @@ impl Network {
             con.carried.captured.push(packet)
             return
         }
+        var display_evicted: DisplayKey? = none
         var reset_holder: String? = none
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
@@ -134527,6 +134795,26 @@ impl Network {
                     if hud_objective(con.virtual_hud, usize.wrap(overlay)) != none { return }
                 }
                 if pid == ClientboundTabList.id(State.Play) and hud_tab_text(con.virtual_hud) != none { return }
+                if pid == ClientboundPlayerInfoUpdate.id(State.Play) and hud_hides_players(con.virtual_hud) {
+                    var r = Reader.new(packet.copy())
+                    _ = r.varint()!
+                    if let ok(p) = ClientboundPlayerInfoUpdate.read(mut r) {
+                        if p.info.actions & UPDATE_LISTED != 0 {
+                            var filtered = p.copy()
+                            var changes = false
+                            for e in mut filtered.info.entries {
+                                if e.listed and hud_hides_player(con.virtual_hud, e.id) {
+                                    e.listed = false
+                                    changes = true
+                                }
+                            }
+                            if changes {
+                                self.send(mut con, filtered, State.Play, hud: true)
+                                return
+                            }
+                        }
+                    }
+                }
                 if pid == ClientboundSetPlayerTeam.id(State.Play) {
                     var r = Reader.new(packet.copy())
                     _ = r.varint()!
@@ -134555,6 +134843,12 @@ impl Network {
             if pid == ClientboundAddEntity.id(State.Play) {
                 let wire = second_varint(packet)
                 if is_fake_id(wire) and con.fake_entities.spawning != some(wire) {
+                    if con.type_displays.loaded {
+                        display_evicted = con.type_displays.evict_wire(wire)
+                        if display_evicted != none {
+                            self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
+                        }
+                    }
                     if con.fake_entities.spawned_as(wire) {
                         self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
                         _ = con.fake_entities.move_off(wire, con.player.entity_id)
@@ -134562,12 +134856,23 @@ impl Network {
                     }
                     con.fake_entities.take(wire)
                 }
+            } else if pid == ClientboundRemoveEntities.id(State.Play) and not con.type_displays.entities.is_empty() {
+                let gone = con.type_displays.forget_entities(removed_entity_ids(packet))
+                if not gone.is_empty() { self.send(mut con, ClientboundRemoveEntities { entity_ids: gone }, State.Play) }
+                if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
             } else if not con.fake_entities.is_empty() or con.fake_entities.any_taken() {
                 if pid == ClientboundRemoveEntities.id(State.Play) {
                     if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
                 } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
                     con.fake_entities.forget_all()
                     if con.virtual_camera != none { self.refresh_virtual_camera(mut con) }
+                }
+            }
+            if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
+                if not con.type_displays.blocks.is_empty() or not con.type_displays.entities.is_empty() {
+                    let gone = con.type_displays.clear_shown()
+                    con.type_displays.entities.clear()
+                    if not gone.is_empty() { self.send(mut con, ClientboundRemoveEntities { entity_ids: gone }, State.Play) }
                 }
             }
         }
@@ -134600,6 +134905,9 @@ impl Network {
             }
         }
         let sent_now = (con.outbound, leading_varint(packet))
+        let display_blocks = if con.type_displays.loaded and not self.display_models.blocks.is_empty() and con.hooks.viewed(self.net_hooks) {
+            type_block_changes(sent_now.1, packet)
+        } else { [] }
         // The plugins' fake blocks laid over a block packet, before the client's IDs: a block
         // entity's under one isn't sent (CAL-2074).
         let shown = if con.fakes.is_empty() or con.outbound != State.Play or not overlaid(sent_now.1) {
@@ -134692,6 +135000,13 @@ impl Network {
             Network.gate_records(mut con)
         }
         self.list(mut con)
+        if not display_blocks.is_empty() { self.changed_type_blocks(mut con, display_blocks) }
+        if let key = display_evicted {
+            match key {
+                DisplayKey.Block(x, y, z, state) => self.sync_type_block(mut con, (x, y, z), some(state)),
+                DisplayKey.Entity(id) => self.sync_type_entity(mut con, id),
+            }
+        }
         // What an interception sent, after the packet (CAL-2072).
         if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
             self.flush_hooks(mut con)
@@ -134933,15 +135248,15 @@ impl Network {
                 },
                 HudView.Sidebar(s) => {
                     let name = hud_key(id)
-                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt(), format: some(NumberFormat { kind: 0 }) }
+                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt(), format: if s.explicit { none } else { some(NumberFormat { kind: 0 }) } }
                     self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play)
                     if let HudView.Sidebar(prior) = old {
                         for i in s.lines.len()..prior.lines.len() {
                             self.send(mut con, ClientboundResetScore { owner: hud_line(id, i), objective: some(name.copy()) }, State.Play)
                         }
                     }
-                    for i in 0..s.lines.len() {
-                        let score = ScoreValue { value: 15 - i32.wrap(i), display: some(s.lines[i].to_nbt()) }
+                    for (i, line) in s.lines.enumerate() {
+                        let score = ScoreValue { value: line.score, display: some(line.label.to_nbt()), format: line.format.copy() }
                         self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
                     }
                 },
@@ -134962,7 +135277,7 @@ impl Network {
                 },
                 HudView.Team(t) => {
                     let name = hud_key(id)
-                    let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: 0, collision: 0, color: t.color, options: 0 }
+                    let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: t.name_tags, collision: t.collision, color: t.color, options: t.options }
                     var members = List<String>()
                     for who in t.members {
                         if hud_team(con.virtual_hud, who) == some(id) { members.push(who.copy()) }
@@ -134987,9 +135302,24 @@ impl Network {
                     self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: actions, entries: [entry] } }, State.Play)
                 },
                 HudView.TabText(_) => {},
+                HudView.TabHidden(players) => {
+                    let prior = if let HudView.TabHidden(p) = old { p.copy() } else { List<Uuid>() }
+                    for who in players {
+                        if not prior.contains(who) and not hud_hides_player(con.virtual_hud, who, except: some(id)) {
+                            self.set_hud_player_listed(mut con, who, false)
+                        }
+                    }
+                },
             }
         } else if let previous = old {
             self.remove_hud_packet(mut con, id, previous)
+        }
+        if let HudView.TabHidden(prior) = old {
+            for who in prior {
+                if not hud_hides_player(con.virtual_hud, who) {
+                    self.set_hud_player_listed(mut con, who, true)
+                }
+            }
         }
         for who in old_members {
             if let team_id = hud_team(con.virtual_hud, who) {
@@ -135033,7 +135363,13 @@ impl Network {
             HudView.Team(_) => self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(id), body: TeamBody { method: 1 } }, State.Play, hud: true),
             HudView.Tab(_) => self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [hud_uuid(id, true)] }, State.Play),
             HudView.TabText(_) => {},
+            HudView.TabHidden(_) => {},
         }
+    }
+
+    fn set_hud_player_listed(mut self, con: mut Connection, who: Uuid, listed: bool) {
+        if player_id(con) != who and self.player_with(who) == none { return }
+        self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_LISTED, entries: [PlayerEntry { id: who, listed: listed }] } }, State.Play, hud: true)
     }
 
     fn remove_hud_objective(mut self, con: mut Connection, id: u64) {
@@ -135060,6 +135396,18 @@ impl Network {
         }
     }
 
+    fn adopt_tab_hides(self, con: mut Connection) {
+        let profile = con.profile.copy() else return
+        let (kept, stale, _) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
+        for views in [kept, stale] {
+            for (id, spec) in views {
+                if let h = spec.hud {
+                    if let HudView.TabHidden(_) = h.display { con.virtual_hud.insert(id, h.display.copy()) }
+                }
+            }
+        }
+    }
+
     fn adopt_hud(mut self, con: mut Connection, kept_play: bool) {
         let profile = con.profile.copy() else return
         let (kept, stale, _) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
@@ -135072,7 +135420,14 @@ impl Network {
                 if let h = spec.hud { previous.insert(id, h.display.copy()) }
             }
             con.virtual_hud = previous
+            var hide_kept = List<u64>()
+            for (id, spec) in kept {
+                if let h = spec.hud {
+                    if let HudView.TabHidden(_) = h.display { hide_kept.push(id) }
+                }
+            }
             for (id, old) in con.virtual_hud.copy() {
+                if hide_kept.contains(id) { continue }
                 if let HudView.Boss(_) = old {
                     // The handoff already removes all the boss bars the client knew.
                     _ = con.virtual_hud.remove(id)
@@ -135082,7 +135437,12 @@ impl Network {
             }
         }
         for (id, spec) in kept {
-            if let h = spec.hud { self.change_hud(mut con, id, some(h.display.copy())) }
+            if let h = spec.hud {
+                if kept_play {
+                    if let HudView.TabHidden(_) = h.display { continue }
+                }
+                self.change_hud(mut con, id, some(h.display.copy()))
+            }
         }
     }
     // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
@@ -142999,10 +143359,40 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if not con.virtual_borders.is_empty() and border_update(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
     if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
+    if pid == ClientboundPlayerInfoUpdate.id(State.Play) and hud_hides_players(con.virtual_hud) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
+    if not con.type_displays.entities.is_empty() and pid == ClientboundRemoveEntities.id(play) { return true }
+    if (not con.type_displays.entities.is_empty() or not con.type_displays.blocks.is_empty()) and (pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play)) { return true }
+    if con.type_displays.loaded and type_block_packet(pid) { return true }
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
     return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+fn type_block_packet(pid: i32) -> bool {
+    return pid == ClientboundBlockUpdate.id(State.Play) or pid == ClientboundSectionBlocksUpdate.id(State.Play)
+}
+
+fn type_block_changes(pid: i32, packet: List<u8>) -> List<(i32, i32, i32)> {
+    if not type_block_packet(pid) { return [] }
+    var r = Reader.new(packet.copy())
+    if let err(_) = r.varint() { return [] }
+    if pid == ClientboundBlockUpdate.id(State.Play) {
+        if let ok(p) = ClientboundBlockUpdate.read(mut r) {
+            return [(p.pos.x, p.pos.y, p.pos.z)]
+        }
+    } else if let ok(p) = ClientboundSectionBlocksUpdate.read(mut r) {
+        let x = i32.wrap(p.section >> 42) << 4
+        let y = i32.wrap((p.section << 44) >> 44) << 4
+        let z = i32.wrap((p.section << 22) >> 42) << 4
+        var out = List<(i32, i32, i32)>()
+        for entry in p.blocks {
+            let local = i32.wrap(entry & 4095)
+            out.push((x | (local >> 8), y | (local & 15), z | ((local >> 4) & 15)))
+        }
+        return out
+    }
+    return []
 }
 
 fn visible_border(borders: SortedMap<u64, ClientboundInitializeBorder>) -> ClientboundInitializeBorder? {
@@ -143119,6 +143509,25 @@ fn hud_tab_text(objects: SortedMap<u64, HudView>) -> u64? {
         if let HudView.TabText(_) = view { found = some(id) }
     }
     return found
+}
+
+fn hud_hides_players(objects: SortedMap<u64, HudView>) -> bool {
+    for (_, view) in objects {
+        if let HudView.TabHidden(players) = view {
+            if not players.is_empty() { return true }
+        }
+    }
+    return false
+}
+
+fn hud_hides_player(objects: SortedMap<u64, HudView>, who: Uuid, except: u64? = none) -> bool {
+    for (id, view) in objects {
+        if except == some(id) { continue }
+        if let HudView.TabHidden(players) = view {
+            if players.contains(who) { return true }
+        }
+    }
+    return false
 }
 
 fn hud_team(objects: SortedMap<u64, HudView>, member: String) -> u64? {

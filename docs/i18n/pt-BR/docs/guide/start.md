@@ -100,7 +100,7 @@ Na primeira vez, ele escreve o `server.properties` com todas as configurações 
 Quando fica pronto, o terminal mostra o cartão do servidor, aqui em um início posterior:
 
 ```text
-   calcite   Minecraft 26.4 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · ready in 4.8 ms
 
   ›  Address    localhost:25565
   ›  Accounts   checked with Mojang

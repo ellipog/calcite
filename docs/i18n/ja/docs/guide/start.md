@@ -100,7 +100,7 @@ Windows では、`calcite.exe` を直接実行せず、アーカイブに含ま�
 準備が完了すると、端末では以下のようにカードが表示されます（2 回目以降の起動例）。
 
 ```text
-   calcite   Minecraft 26.4 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · ready in 4.8 ms
 
   ›  Address    localhost:25565
   ›  Accounts   checked with Mojang

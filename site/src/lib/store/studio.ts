@@ -317,7 +317,7 @@ export const NAME_MAX = 100;
 export const DESCRIPTION_FILE = 'assets/description.md';
 export const TRANSLATIONS_FILE = 'assets/translations.json';
 /** The Minecraft version this Calcite serves, and its protocol. */
-export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
+export const MINECRAFT = { version: '26.4.1', protocol: 779 } as const;
 
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];

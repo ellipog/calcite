@@ -25,7 +25,7 @@ int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint
 | --- | --- | --- |
 | `registry` | [`enum:Registry`](types.md#registry) | El registro. |
 | `name` | `str` | El ID de la entrada en el espacio de nombres del plugin. |
-| `definition` | `bytes` | La entrada como compuesto NBT, con la estructura que indique el formato de paquetes de datos del registro o la documentación de referencia. |
+| `definition` | `bytes` | La entrada como compuesto NBT, con la estructura que indique el formato de paquetes de datos del registro o la documentación de referencia. Un bloque o una entidad puede usar `display` con un ID de modelo de objeto del paquete de recursos que sirve su plugin. Una entidad también necesita `template`. |
 
 Resultado: [`handle:registry_entry`](README.md#handles). La entrada.
 
