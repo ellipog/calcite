@@ -83,18 +83,18 @@ import plugin.escape.{escaped}
 import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
-import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
+import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
 import server.i18n.{log_plugin_resource_pack}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
-import server.link.{FileRead, Link}
+import server.link.{FileRead, Link, run_http_helper as link_run_http_helper}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, OverloadTracker, Style}
 import server.management.{Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
 import server.rpc.{notification}
@@ -128,6 +128,7 @@ import std.io.{is_terminal}
 import std.pool.{set_workers}
 import std.path.{parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
+import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
@@ -140,7 +141,7 @@ import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spa
 import storage.pin.{journal_refusal}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, Recovery, recover_in, rescue_folder}
+import storage.rescue.{JournalSetup, Recovery, recover_level, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.symlinks.{AllowList, read_allow_list}
@@ -1689,6 +1690,29 @@ fn tune_system_malloc() {
 
 pub fn main() ! String {
     tune_system_malloc()
+    let raw_args = args()
+    if raw_args.len() >= 4 and raw_args[0] == "--internal-http-get" {
+        let timeout_ms = u32.parse(raw_args[2].copy()) ?? 15000u32
+        let limit = usize.parse(raw_args[3].copy()) ?? 1048576usize
+        match updater_http_get_bytes(raw_args[1].copy(), timeout_ms, limit) {
+            ok(bytes) => {
+                io_write(bytes)
+                io_flush()
+                exit(0)
+            },
+            err(e) => {
+                eprintln(e)
+                exit(1)
+            },
+        }
+    }
+    if raw_args.len() >= 1 and raw_args[0] == "--internal-http-link" {
+        exit(if link_run_http_helper() { 0 } else { 1 })
+    }
+    if raw_args.len() >= 4 and raw_args[0] == "--internal-http-post" {
+        let timeout_ms = u32.parse(raw_args[3].copy()) ?? 5000u32
+        exit(if heartbeat_send_once(raw_args[1].copy(), raw_args[2].copy(), timeout_ms) { 0 } else { 1 })
+    }
     let started = unsafe { Timestamp.now() }
     // Calcite's own options, and the rest, which are vanilla's (CAL-507).
     let parts = try split(args())
@@ -2007,8 +2031,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // stop the server as `stop` does, as vanilla's shutdown hook halts it, from here on: one
         // that comes before the loop runs waits for it (CAL-571).
         handle()
-        // And SIGUSR2, a hot restart (CAL-909).
-        handle([Signal.User2])
+        // SIGUSR1 is ignored by the loop; SIGUSR2 asks for a hot restart (CAL-909).
+        handle([Signal.User1, Signal.User2])
         if let err(e) = n.wake_on_signal() {
             out.log("ServerMain", Level.Warn, "Failed to handle stop signals: {bind_error(e)}")
         }
@@ -2059,6 +2083,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         net = some(n)
     }
     var link = made else return
+    if not link.replaying() {
+        link.http_exe = program_path(flag(arguments, "--program"))
+    }
     let packet_dump = variable("CALCITE_LOCKSTEP_PACKETS")
     if let path = packet_dump {
         try link.dump_packets(path.copy())
@@ -2210,7 +2237,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             var recovered = List<Entry>()
             let now = unsafe { Timestamp.now() }
             let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
-            let recovery = recover_in(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
+            let recovery = recover_level(universe.copy(), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
             for e in recovered {
                 main_log(mut out, e)
             }
@@ -2401,6 +2428,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
+        if folder != none or replaying != none {
+            plugin_config.configure_dynamic_worlds(config.rescue_journal)
+        }
         // A log made before plugins' calls were charged their thread's CPU time replays with each
         // charged its wall time, as then (CAL-1967).
         plugin_config.wall_clock = replaying != none and not link.clocks_begin_with(CPU_MARK)
@@ -3327,7 +3357,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if restarter.hang_diag >= 0 {
         let cmds = Receiver<HangDiagCmd>()
         let wrx = Receiver<Waker>()
-        hang_diag = some(cmds.sender())
+        var to = cmds.sender()
+        to.send(HangDiagCmd.Probes(network.gen_diags()))
+        hang_diag = some(to)
         let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
         hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
@@ -3347,13 +3379,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // (CAL-909), and its holder, where there is one, hears its signals.
     restarter.folder = folder.take()
     restarter.watch_holder(net!)
+    let update_exe = restarter.target_program(config.restart_binary.copy())
+    restarter.set_update_exe(update_exe.copy())
     var heartbeat: Heartbeat? = none
     if config.heartbeat and not config.rig_gate and config.level_random_seed.is_empty() and not heartbeat_suppressed_by_env() {
         say(mut out, Level.Info, console_heartbeat(server_locale, HEARTBEAT_URL), Look.Plain)
-        heartbeat = some(Heartbeat.start(String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
+        heartbeat = some(Heartbeat.start_with_exe(update_exe.copy(), String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
-    let update_exe = restarter.target_program(config.restart_binary.copy())
-    restarter.set_update_exe(update_exe.copy())
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
@@ -4082,10 +4114,10 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     var s = w
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
-                        let d = network.watchdog_details()
+                        let d = network.watchdog_details(true)
                         let packs = d.packs.copy() ?? String()
                         let avail = d.available.copy() ?? String()
-                        let dkey = "{d.players}\u{1F}{d.tick_speed}\u{1F}{packs}\u{1F}{avail}\u{1F}{d.suppressed.encode()}"
+                        let dkey = "{d.players}\u{1F}{d.tick_speed}\u{1F}{d.level_stats}\u{1F}{packs}\u{1F}{avail}\u{1F}{d.suppressed.encode()}"
                         if dkey != last_watch_details {
                             last_watch_details = dkey
                             s.send(Watch.Details(d))
@@ -4207,7 +4239,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 network.preflush_clear()
                 network.set_restarting(false)
             }
-            network.settle_journal()
+            network.settle_journal_to(mut out)
         }
         if network.stopping() and network.saves_away() == 0 and (network.closing() == 0 or now >= deadline) {
             if let path = tick_times {

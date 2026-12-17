@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-将此插件的一项 `combat` 或 `block_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
+将此插件的一项 `combat`、`block_rules` 或 `fluid_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -204,3 +204,22 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 | `ops` | `u32` | 涵盖的操作，每项用 `1 << op` 表示。值为零或包含提供程序不支持的操作位时返回 `bad_argument`。 |
 
 成功时返回 0。
+
+## storage_claim
+
+为命名目标提供可协商的存储。主机会拒绝空目标和保留名称 `anvil`、`memory`。旧版 `chunk_storage` 声明无法打开绑定了提供者的世界。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 169 | 1.0 | global, 仅加载阶段 | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `target` | `str` | 世界可以显式选择的名称。 |
+| `format` | `u32` | 绑定记录中使用的非零存储格式版本。 |
+
+结果： [`handle:provider`](README.md#handles). 打开存储实例时使用的声明。

@@ -25,7 +25,7 @@ Gera chunks de uma dimensão nas threads de chunks, por inteiro ou por etapa. Su
 
 ## chunk_storage
 
-Onde os chunks de um mundo são guardados: na memória para mundos efêmeros ou em armazenamento personalizado. As chamadas são feitas fora do tick, como na E/S de chunks do jogo vanilla.
+ABI antiga para chunks inteiros. Não pode abrir um mundo vinculado a um provedor. Use `storage_claim` para oferecer um formato negociado.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -74,8 +74,8 @@ Geração natural e especial: o que surge, onde e quando.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Escolhe o que surge naturalmente no chunk durante um tick. | ID da operação, seguido de um composto NBT com `chunk`, `category` e `caps`. | Lista NBT das entidades a gerar, cada uma com `type`, `pos` e `nbt`. |
-| `special` | 1 | Executa um gerador especial. | ID da operação, seguido de um composto NBT que identifica o gerador, como `phantom` ou `wandering_trader`. | Lista NBT das entidades a gerar. |
+| `natural` | 0 | Escolhe o que surge naturalmente no chunk durante um tick. | ID da operação, seguido de um composto NBT com `world` (long), `chunk` (array int X/Z), `category` (string) e `caps` (inteiros `count`, `limit` e bytes `regional`, `local_eligible`). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
+| `special` | 1 | Executa um gerador especial. | ID da operação, seguido de um composto NBT com `world` (long), `spawner` (string com namespace) e `origin` opcional (lista double XYZ). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
 
 ## combat
 
@@ -106,7 +106,7 @@ Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projétei
 
 ## block_rules
 
-Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um único bloco, nunca `*`. É possível reivindicar um bloco personalizado antes de seu plugin registrá-lo. Se o alvo não for um bloco ao fim dos registros de todos os plugins, a reivindicação não tem efeito. Cada operação executa a cadeia onde rodaria o código vanilla: primeiro as camadas de encapsulamento por prioridade decrescente e, no empate, por ordem de carregamento; depois a substituição escolhida entre plugins por `[block_rules]` em `plugins/overrides.toml`; por último, o jogo vanilla. Valem as reivindicações dos plugins habilitados no início do tick ou, entre ticks, no início da tarefa. O servidor executa `neighbor_changed`; mantém as reivindicações das outras operações sem chamá-las. A resposta vanilla não executa nada dentro da chamada. O código do bloco roda após o retorno da cadeia, portanto delegar todas as operações não muda nada. Falha, tempo esgotado, erro ou resposta fora do intervalo usa a resposta vanilla.
+Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um único bloco, nunca `*`. É possível reivindicar um bloco personalizado antes de seu plugin registrá-lo. Se o alvo não for um bloco ao fim dos registros de todos os plugins, a reivindicação não tem efeito. Cada operação executa a cadeia onde rodaria o código vanilla: primeiro as camadas de encapsulamento por prioridade decrescente e, no empate, por ordem de carregamento; depois a substituição escolhida entre plugins por `[block_rules]` em `plugins/overrides.toml`; por último, o jogo vanilla. Valem as reivindicações dos plugins habilitados no início do tick ou, entre ticks, no início da tarefa. O servidor executa `neighbor_changed` e `random_tick`; mantém as reivindicações de `redstone_power` sem chamá-las. A resposta vanilla não executa nada dentro da chamada. O código do bloco roda após o retorno da cadeia, portanto delegar todas as operações não muda nada. Falha, tempo esgotado, erro ou resposta fora do intervalo usa a resposta vanilla.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um �
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | Um vizinho do bloco mudou: o `neighborChanged` do jogo vanilla, para cada atualização de vizinho. `set` define o bloco como `setBlock` com os sinalizadores 3. O modelo do bloco personalizado e depois seu callback `neighbor` só rodam com `vanilla`; com `keep` ou `set` nenhum dos dois roda. | O ID da operação como `u32` little-endian, seguido de um `BlockNeighborCall`. | Um `BlockRuleAnswer`. A resposta do jogo vanilla é `vanilla`. Uma ação desconhecida ou um `set` de um estado inexistente no servidor está fora do intervalo. |
-| `random_tick` | 1 | Um bloco recebeu um tick aleatório. | O ID da operação, seguido de um composto NBT com `pos` e `state`. | Nada. |
+| `random_tick` | 1 | Um estado que já recebe ticks aleatórios recebeu um. A reivindicação não faz um estado receber ticks. `set` coloca o bloco com os indicadores 3. Em blocos personalizados, o modelo e o callback `random_tick` só rodam com `vanilla`. O fluido ainda recebe seu tick aleatório separado, com base no estado selecionado para o tick. | O ID da operação como `u32` little-endian, seguido de um `BlockTickCall`. | Um `BlockRuleAnswer`. A resposta vanilla é `vanilla`. Uma ação desconhecida ou um `set` para um estado que o servidor não tem fica fora do intervalo. |
 | `redstone_power` | 2 | A potência que o bloco emite em uma face. | O ID da operação, seguido de um composto NBT com `pos`, `state` e `face`. | A potência como `i32` little-endian. |
 
 ## loot
@@ -190,3 +190,16 @@ O que cada jogador recebe: blocos e entidades podem ser reescritos por jogador p
 | --- | --- | --- | --- | --- |
 | `chunk` | 0 | Reescreve um chunk antes de enviá-lo ao jogador. | ID da operação, identificador do jogador como `u64` little-endian e X e Z do chunk como `i32` little-endian. | Nada, ou o Y da seção mais baixa em `i32` little-endian, seguido dos registros `ChunkSection` que substituem os reais. |
 | `entity` | 1 | Decide como o jogador vê uma entidade. | ID da operação, seguido dos identificadores do jogador e da entidade, ambos como `u64` little-endian. | Um byte: 0 mostra e 1 oculta. Pode vir seguido de um identificador opcional do tipo de entidade a exibir no lugar do original. |
+
+## fluid_rules
+
+Propagação agendada de água e lava. Reivindique `minecraft:water` ou `minecraft:lava`. Os wrappers seguem a prioridade e a ordem de carregamento, antes da substituição e do vanilla. Chamadas somente leitura; falhas usam vanilla.
+
+| ID | Desde | Escopo | Recurso | Exclusivo |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | `providers` | não |
+
+| Operação | ID | Descrição | Entrada | Saída |
+| --- | --- | --- | --- | --- |
+| `scheduled_tick` | 0 | Após verificar o fluido atual, antes de alterações ou sorteios. | ID da operação `u32` little-endian, seguido de `FluidTickCall`. | Um `FluidTickAnswer`. O vanilla devolve a ação 0 sem executar o tick. |
+| `spread` | 1 | Antes de colocar o fluido. Ignorar o destino não repete a busca de declive. | ID da operação `u32` little-endian, seguido de `FluidSpreadCall`. | `u32` little-endian: 0 coloca como no vanilla, 1 ignora o destino. |

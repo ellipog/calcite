@@ -1860,6 +1860,73 @@ fn live_replacement(dir: String) {
     }
 }
 
+fn poi_journal(dir: String) {
+    let case = "{dir}/poi-journal"
+    var wal = new_world(case.copy())
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new(String("world"), id.world.copy())
+    var lines = List<Entry>()
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-poi-minecraft_overworld")
+    setup.poi_records = true
+    setup.max_bytes = 1
+    var poi = Journal.open(setup.copy(), String(), mut lines)
+    poi.publish_to(source.copy())
+    let a = pos_at(1)
+    let b = pos_at(2)
+    let a_key = spatial_key(String("poi"), a)
+    let b_key = spatial_key(String("poi"), b)
+    let tag = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Sections", compound([]))])
+    let bytes = encode_tag(tag.copy(), Compression.Deflate)
+    poi.add(1, [(a_key.copy(), 1u64, bytes.copy())], mut lines)
+    let old = journal_files(setup.folder.copy(), setup.prefix.copy())
+    check(old.len() == 1 and read_journal(read(old[0].1.copy())!).header == none, String("format 2 accepted a POI journal"))
+    let resume = Receiver<bool>()
+    var release = resume.sender()
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(600000000)
+    let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: 0, fails: false }
+    var stores = owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source.copy())!
+    var store = stores.take(RecordKind.Poi) else panic("no pinned POI store")
+    let first = source.snapshot(id.copy())!
+    check(first.len() == 1 and first[0].kind == RecordKind.Poi, String("the synced POI was not published"))
+    check(store.write_journaled(first[0].copy(), mut lines) == none, String("the buffered POI save failed"))
+    match store.read_chunk(pos_at(99), mut lines) {
+        ChunkRead.Failed(e) => check(e.from_provider(), String("the POI fault did not come from the provider")),
+        _ => panic("the blocked POI read did not time out"),
+    }
+    let synced = tree("{case}/rescue")
+    release.send(true)
+    check(store.read(a, mut lines)! == some(tag.copy()), String("worker replacement lost the synced POI"))
+    same_tree(tree("{case}/rescue"), synced, String("worker replacement retired the POI journal"))
+    check(store.close() == none, String("the replacement POI store didn't close"))
+    _ = stores.drain_rest()
+    poi.add(2, [(b_key, 2u64, bytes)], mut lines)
+    poi.add(3, [(a_key, 3u64, List<u8>())], mut lines)
+    check(poi.active(), String("adding a POI tombstone after compaction failed"))
+    poi.close()
+    wal.close()
+    let paths = journal_files(setup.folder.copy(), setup.prefix.copy())
+    check(paths.len() == 1 and paths[0].0 > old[0].0, String("the POI journal was not compacted"))
+    let before = tree("{case}/rescue")
+    match recover_in(setup.folder.copy(), folder, String("world"), String("2026-12-16_01-00-00"), none, Locale.En, mut lines) {
+        Recovery.Retry(_) => {},
+        _ => panic("Anvil did not refuse a POI journal"),
+    }
+    same_tree(tree("{case}/rescue"), before, String("Anvil recovery changed the POI journal"))
+    var restart = stores_for(case.copy(), false)
+    restart.named = id.world.copy()
+    match recover_as(case.copy(), mut restart, id.world, "2026-12-16_01-00-01", mut lines) {
+        Recovery.Done(done) => check(done.pois == 2, String("the restart did not recover both POI records")),
+        _ => panic("restart recovery failed: {lines}"),
+    }
+    let calls = calls_in("{case}/recovery-calls")
+    check(calls.contains("delete poi 1,0") and calls.contains("save poi 2,0"), "restart did not apply the POI save and tombstone: {calls}")
+    check(not is_dir("{case}/world/poi"), String("POIs fell back to Anvil"))
+}
+
 fn child(mode: String) {
     let case = variable("CAL_1876_CASE") else panic("cal_1876: a child with no case")
     let die_at = u32.parse(variable("CAL_1876_DIE") ?? String("0")) ?? 0
@@ -1987,6 +2054,7 @@ pub fn main() {
     unread_record_with_bytes(dir.copy(), true)
     matched_unclosed(dir.copy(), want)
     live_replacement(dir.copy())
+    poi_journal(dir.copy())
     remove_dir_all(dir)!
     println("ok")
 }

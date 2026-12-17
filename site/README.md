@@ -7,6 +7,7 @@ The public site, and the brand guide and component sheet behind it. It's a Next.
 ```sh
 cd site
 bun install
+bun run data
 bun run dev
 ```
 
@@ -115,6 +116,8 @@ The lanes (`src/components/site/restart-strip.tsx`) draw a tick as it happens, 2
 
 ### The scenarios
 
+Compatibility search opens a scenario's notes and step definitions on the site. `bun run data` generates these details from `src/rig/session.calx` into `public/generated/scenarios/`. Run it again after editing the rig while developing the site. The definitions describe coverage, not test results.
+
 By "Vanilla parity", under the strip of steps, is a wall of squares (`src/components/site/scenario-wall.tsx`), one for each scenario the protocol bot plays on vanilla and on Calcite: the names in `known_scenario()` in `src/rig/session.calx`, in its order. They fill in as the wall comes into view. Then one at a time is picked out and named under the wall, a step every 1.4 seconds, well apart, so the names can be read without pointing. Pointing at a square names it, as do the arrow keys with the wall in focus. The count in the text beside it is rounded down to a hundred, so it stays true between deploys as scenarios are added; the wall has them all as of the last build.
 
 ### The features' icons
@@ -194,10 +197,12 @@ Every page also sends `Strict-Transport-Security` for the domain and its subdoma
 
 ## Deploying
 
+See [Store operations](../docs/store-operations.md) for the Store's directory service, private deployment, and backups.
+
 The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Next.js 16 works.
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.
-- **Environment:** `CALCITE_DIRECTORY_URL` (internal builds only for now): the plugin directory service's public address. The store pages read its `/api/v1` routes on the server: the browse pages at most once a minute, a project page on each visit. Without it the store is empty. `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included.
+- **Environment:** `CALCITE_DIRECTORY_URL` (internal builds only for now): the plugin directory service's public address. The store pages read its `/api/v1` routes on the server: the browse pages at most once a minute, a project page on each visit. Without it the store is empty. `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included. The studio's Publishing page gives this site's `/mcp` as the MCP endpoint, so the reverse proxy sends `/mcp` to the directory, as it does the studio's `/api/v1` calls.
 - **When it deploys:** the VPS checks main every minute and builds only when something the site is built from changed since the last deploy: `site/`, or what it reads of the rest of the repo, the table above's sources. `docs/decisions.md`, which nearly every commit adds to, isn't among them, since it only names the decisions a page cites, and a page that cites a new one changes itself. Nor need `src/rig/session.calx` be, which most Phase 6 commits change: the home page reads only a count from it, rounded down to a hundred. A new build starts beside the running one and takes over only once it answers, so a deploy has no downtime, and a build that fails leaves the live site as it was.
 
 Every page is static except `/download`, which is regenerated in the background when it's more than an hour old.

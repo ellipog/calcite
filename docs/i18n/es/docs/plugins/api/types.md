@@ -172,6 +172,16 @@ Cómo un proveedor reclama un sistema del juego.
 | `wrap` | 0 | Envuelve al siguiente proveedor, al que puede llamar con `provider_call_next`. Las envolturas se componen en orden de prioridad. |
 | `replace` | 1 | Reemplaza por completo el sistema para su objetivo. Solo un plugin gana por objetivo. Los conflictos quedan en el registro y se notifican a los operadores por el chat. |
 
+### WorldOpenState
+
+Estado de la apertura de un mundo dinámico en la última barrera de tick.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `pending` | 0 | Todavía no se ha publicado. |
+| `ready` | 1 | Publicado y disponible. |
+| `failed` | 2 | El mundo no se abrió. |
+
 ### VirtualKind
 
 Los tipos de objetos que solo existen en paquetes.
@@ -182,8 +192,8 @@ Los tipos de objetos que solo existen en paquetes.
 | `fake_entity` | 1 | Una entidad que solo existe en paquetes, incluidas las entidades de exhibición. |
 | `hologram` | 2 | Líneas de texto que flotan en una posición. |
 | `boss_bar` | 3 | Una barra de jefe. |
-| `scoreboard` | 4 | Un objetivo de la barra lateral o un equipo mostrado sin modificar el marcador del mundo. |
-| `tab_list` | 5 | Una entrada sintética en la lista de la tecla Tab del jugador. |
+| `scoreboard` | 4 | Un objetivo de barra lateral, de lista o bajo el nombre, o un equipo, sin modificar el marcador del mundo. |
+| `tab_list` | 5 | Una entrada sintética o la cabecera y el pie de la lista de jugadores. |
 | `dialog` | 6 | Una pantalla de diálogo. |
 | `camera` | 7 | Una posición de cámara desde la que ve el jugador. |
 | `world_border` | 8 | Un borde del mundo que solo ve ese jugador. |
@@ -326,6 +336,15 @@ Qué mano se usa en una interacción.
 | --- | --- | --- |
 | `main` | 0 | La mano principal. |
 | `off` | 1 | La mano secundaria. |
+
+### VirtualInteractAction
+
+Lo que el jugador intentó hacer con una entidad falsa.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `attack` | 0 | Un ataque. |
+| `interact` | 1 | Un uso con cualquiera de las manos. |
 
 ### Face
 
@@ -588,7 +607,7 @@ Las habilidades de un jugador, tal como las almacena el juego original y las env
 
 ### BlockTickCall
 
-La función de retorno `tick` o `random_tick` de un bloque personalizado, después de los 4 bytes que codifican el bit de la función. 24 bytes, con alineación de 8.
+Los datos de `tick` o `random_tick` de un bloque personalizado, tras los 4 bytes del bit de la función de retorno, o la entrada de la operación `random_tick` del proveedor, tras el ID de la operación. 24 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -794,9 +813,57 @@ La entrada de la operación `knockback` de `combat`: los datos con los que el ju
 
 ### BlockRuleAnswer
 
-La respuesta de la operación `neighbor_changed` de `block_rules`. 8 bytes, con alineación de 4.
+La respuesta de las operaciones `neighbor_changed` y `random_tick` de `block_rules`. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `action` | `u32` | 0 | El valor de `BlockRuleAction`. |
 | `state` | `u32` | 4 | Con `set`, el ID de estado de bloque en tiempo de ejecución que adopta el bloque. En otro caso se ignora. |
+
+### FluidTickCall
+
+Tick programado que coincide con el fluido actual. 40 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Identificador del mundo. |
+| `x` | `i32` | 8 | Coordenada X del bloque. |
+| `y` | `i32` | 12 | Coordenada Y del bloque. |
+| `z` | `i32` | 16 | Coordenada Z del bloque. |
+| `state` | `u32` | 20 | ID de estado de bloque en ejecución. |
+| `fluid` | `u32` | 24 | ID en el registro de fluidos. |
+| `amount` | `i32` | 28 | Cantidad de 1 a 8. |
+| `flags` | `u32` | 32 | Bit 0: fuente. Sin fuente, 8 indica caída. |
+| `reserved` | `u32` | 36 | Cero. |
+
+### FluidSpreadCall
+
+Destino elegido durante un tick de fluido programado. 56 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Identificador del mundo. |
+| `x` | `i32` | 8 | Coordenada X de origen. |
+| `y` | `i32` | 12 | Coordenada Y de origen. |
+| `z` | `i32` | 16 | Coordenada Z de origen. |
+| `to_x` | `i32` | 20 | Coordenada X de destino. |
+| `to_y` | `i32` | 24 | Coordenada Y de destino. |
+| `to_z` | `i32` | 28 | Coordenada Z de destino. |
+| `state` | `u32` | 32 | ID de estado de bloque de origen. |
+| `to_state` | `u32` | 36 | ID de estado de bloque de destino. |
+| `fluid` | `u32` | 40 | ID del fluido propuesto. |
+| `amount` | `i32` | 44 | Cantidad propuesta. |
+| `flags` | `u32` | 48 | Bit 0: fuente propuesta. |
+| `direction` | `u32` | 52 | 0 abajo, 2 norte, 3 sur, 4 oeste, 5 este. |
+
+### FluidTickAnswer
+
+Decisión de un tick de fluido programado. 20 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | 0 vanilla, 1 conservar, 2 modificar. Solo 2 usa los demás campos. |
+| `drop_off` | `i32` | 4 | Cantidad perdida por bloque, de 1 a 8. |
+| `slope` | `i32` | 8 | Distancia máxima de búsqueda, de 1 a 4. |
+| `delay` | `i32` | 12 | Demora base de 1 a 1200 ticks. Se aplica el multiplicador de lava. |
+| `converts` | `u32` | 16 | 0 o 1: dos fuentes vecinas pueden formar una fuente. |

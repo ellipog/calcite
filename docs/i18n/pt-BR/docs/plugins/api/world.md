@@ -47,7 +47,7 @@ Resultado: `str`. O identificador.
 
 ## world_create
 
-Cria ou carrega um mundo em tempo de execução. Está disponível a partir do próximo tick.
+Cria ou carrega um mundo durante a execução. O identificador retornado começa pendente. Consulte seu estado com `world_open_state`. O mundo é publicado na primeira barreira de tick após a abertura bem-sucedida.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,13 +60,13 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: `dimension_type`, `generator` (um gerador do jogo base ou o destino de um provedor de geração do plugin), `storage` (`anvil`, `memory` ou o destino de armazenamento de chunks de um plugin) e `seed`. |
+| `settings` | `bytes` | Um composto NBT: `dimension_type` e `generator` como strings (`generator` é um ID de configuração de ruído do jogo base), `seed` como inteiro longo e `storage` como string opcional (o padrão é `anvil`, o único armazenamento compatível). |
 
-Resultado: [`handle:world`](README.md#handles). O mundo.
+Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
 ## world_unload
 
-Descarrega um mundo criado pelo plugin após mover seus jogadores ao ponto de surgimento do mundo principal.
+Enfileira o descarregamento de um mundo criado pelo plugin na barreira de tick e retorna `pending`. Repita a chamada para consultar o resultado. `conflict` significa que o mundo está ocupado ou em uso; o plugin pode teleportar os jogadores para fora e tentar novamente. Nenhum jogador é movido, e o descarregamento só é concluído após a gravação durável dos dados.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `save` | `bool` | Se o mundo deve ser salvo antes de descarregar. |
+| `save` | `bool` | Deve ser `true`; descarregar sem salvar não é permitido. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -148,3 +148,21 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 | `speed` | `f32` | A velocidade das partículas. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_open_state
+
+Informa se o mundo solicitado está pendente, publicado ou se sua abertura falhou. Um mundo pendente ou cuja abertura falhou não pode ser consultado pelo nome.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Identificador retornado por `world_create`. |
+
+Resultado: [`enum:WorldOpenState`](types.md#worldopenstate). Resultado na última barreira de tick.

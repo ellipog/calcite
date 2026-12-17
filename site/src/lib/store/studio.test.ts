@@ -2,20 +2,39 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { KeyRow, Publishing } from '@/components/store/studio/publishing';
+import { ReleaseRow } from '@/components/store/studio/project';
+import { TrailerButton } from '@/components/store/player';
+import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
-import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
+import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
-import { mcpUrl, serverTools, sessionTools, TOOLS, Unavailable, PublishingError } from './publishing';
+import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
 	directoryToml,
 	draftOf,
 	drafts,
 	draftProblems,
+	emptyProfile,
 	fieldsOf,
+	canUndo,
+	currentOf,
+	editsOf,
+	EDITS_MAX,
+	isDirty,
+	revertEdits,
+	undoEdit,
+	withEdit,
+	isPageLink,
+	linesOf,
+	cropAxis,
+	dragged,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -27,15 +46,23 @@ import {
 	profileProblems,
 	projectsOf,
 	removeDraft,
+	runCropSave,
 	saveDraft,
+	saveCrop,
 	saveProfile,
+	setFocus,
 	STATUSES,
 	tomlString,
+	uploadBundle,
 	uploads,
 	type Draft,
 	type MediaItem,
 	type Upload,
+	TRAILER_MB,
+	trailerOf,
+	trailerProblem,
 } from './studio';
+import { clock, nextRate, RATES, seekStep } from './player';
 import { studioPath } from './config';
 import { CATEGORIES } from './listing';
 
@@ -71,6 +98,10 @@ function upload(over: Partial<Upload> = {}): Upload {
 		decided_at: null,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
+		revoked_reason: null,
+		taken_down: false,
 		...over,
 	};
 }
@@ -78,7 +109,7 @@ function upload(over: Partial<Upload> = {}): Upload {
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
 
 function media(over: Partial<MediaItem>): MediaItem {
-	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
+	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, focus: 50, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
 }
 
 test('uploads follows the pages to the end', async () => {
@@ -97,10 +128,9 @@ test('uploads follows the pages to the end', async () => {
 
 test('a bundle goes up as its bytes, with the form token', async () => {
 	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }]);
-	const tools = sessionTools('tok');
 	const file = new Blob([new Uint8Array([1, 2, 3])]);
-	const r = (await tools({ name: 'upload_bundle', arguments: { bundle: file } })) as { upload: { id: string } };
-	assert.equal(r.upload.id, 'teacup');
+	const staged = await uploadBundle('tok', file);
+	assert.equal(staged.id, 'teacup');
 	assert.equal(sent[0].url, '/api/v1/uploads');
 	assert.equal(sent[0].init.method, 'POST');
 	assert.equal(sent[0].init.body, file);
@@ -109,27 +139,27 @@ test('a bundle goes up as its bytes, with the form token', async () => {
 	assert.equal(headers['X-Form-Token'], 'tok');
 });
 
-test('session tools refuse what the directory has no route for', async () => {
-	fake([{}]);
-	const tools = sessionTools('tok');
-	for (const name of Object.keys(TOOLS).filter((n) => !TOOLS[n as keyof typeof TOOLS])) {
-		await assert.rejects(tools({ name: name as keyof typeof TOOLS, arguments: {} }), (e) => e instanceof Unavailable && e.tool === name);
-	}
-	await assert.rejects(tools({ name: 'upload_state', arguments: {} }), TypeError);
+test('creator keys go through the session routes, writes with the form token', async () => {
+	const key = { id: 'k'.repeat(43), created: 60 };
+	const sent = fake([{ keys: [key] }, { key, token: 'secret' }, null]);
+	assert.deepEqual(await creatorKeys(), [key]);
+	assert.equal((await issueCreatorKey('tok')).token, 'secret');
+	await revokeCreatorKey('tok', key.id);
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', '/api/v1/creator-keys'],
+			['POST', '/api/v1/creator-keys'],
+			['DELETE', `/api/v1/creator-keys/${key.id}`],
+		],
+	);
+	assert.equal((sent[1].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.equal((sent[2].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.equal(mcpUrl('https://calcitemc.com/'), 'https://calcitemc.com/mcp');
+	assert.equal(new Set(MCP_TOOLS.map((t) => t.name)).size, MCP_TOOLS.length);
 });
 
-test('the publishing server is called in the prototype shape', async () => {
-	const sent = fake([{ uploads: [] }]);
-	await serverTools('https://publish.example/', 'publisher', 'key')({ name: 'list_uploads', arguments: {} });
-	assert.equal(sent[0].url, 'https://publish.example/publisher');
-	assert.equal((sent[0].init.headers as Record<string, string>).Authorization, 'Bearer key');
-	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { name: 'list_uploads', arguments: {} });
-	fake([{ error: 'Wrong key' }], 401);
-	await assert.rejects(serverTools('https://publish.example', 'publisher', 'x')({ name: 'list_uploads', arguments: {} }), (e) => e instanceof PublishingError && e.status === 401 && e.message === 'Wrong key');
-	assert.equal(mcpUrl(null), null);
-	assert.equal(mcpUrl('https://publish.example/'), 'https://publish.example/mcp');
-	assert.equal(mcpUrl(), null, 'no server until CAL-1956 lands');
-});
+
 
 test('media sources are this site or https only', () => {
 	assert.equal(mediaSrc('/store-fixtures/x.png'), '/store-fixtures/x.png');
@@ -156,6 +186,125 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('a banner crop counts as saved only once the directory takes it', async () => {
+	const kept: number[] = [];
+	const digest = 'b'.repeat(64);
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	await assert.rejects(
+		saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)),
+		(e: unknown) => e instanceof ApiError && e.status === 400,
+	);
+	assert.equal(kept.length, 0);
+	globalThis.fetch = (async () => {
+		throw new TypeError('offline');
+	}) as unknown as typeof fetch;
+	await assert.rejects(saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)), TypeError);
+	assert.equal(kept.length, 0);
+	const sent = fake([{ changed: true }]);
+	await saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f));
+	assert.deepEqual(kept, [30]);
+	assert.equal(sent[0].url, `/api/v1/ids/teacup/media/${digest}`);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 30 }));
+	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('a busy crop save does not send the discarded value and can save the latest value when free', async () => {
+	const sent = fake([{ changed: true }]);
+	const saved: number[] = [];
+	let reloads = 0;
+	const save = (focus: number) => () => saveCrop('tok', 'teacup', 'b'.repeat(64), focus, (f) => saved.push(f));
+	const reload = async () => { reloads++; };
+	assert.equal(await runCropSave(async () => false, save(30), reload), 'busy');
+	assert.deepEqual(saved, []);
+	assert.equal(sent.length, 0);
+	assert.equal(reloads, 0);
+	assert.equal(await runCropSave(async (action) => { await action(); return true; }, save(40), reload), 'saved');
+	assert.deepEqual(saved, [40]);
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 40 }));
+	assert.equal(reloads, 1);
+});
+
+test('a rejected crop save stays unsaved and the same value can be retried', async () => {
+	const saved: number[] = [];
+	const save = () => saveCrop('tok', 'teacup', 'b'.repeat(64), 30, (f) => saved.push(f));
+	const reload = async () => {};
+	const run = async (action: () => Promise<void>) => {
+		try {
+			await action();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	assert.equal(await runCropSave(run, save, reload), 'failed');
+	assert.deepEqual(saved, []);
+	fake([{ changed: true }]);
+	assert.equal(await runCropSave(run, save, reload), 'saved');
+	assert.deepEqual(saved, [30]);
+});
+
+test('the banner is cropped on the side its frame cuts, and a drag moves the crop across what is cut', async () => {
+	assert.equal(cropAxis(1920, 1080), 'y');
+	assert.equal(cropAxis(3000, 1000), 'x');
+	assert.equal(cropAxis(2000, 1000), null);
+	assert.equal(dragged(50, 0, 200), 50);
+	assert.equal(dragged(50, 100, 200), 0);
+	assert.equal(dragged(50, -40, 200), 70);
+	assert.equal(dragged(10, 100, 200), 0);
+	assert.equal(dragged(90, -100, 200), 100);
+	assert.equal(dragged(50, 1, 3), 17);
+	const sha = 'b'.repeat(64);
+	const sent = fake([{ changed: true }]);
+	await setFocus('t', 'teacup', sha, 30);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.ok(sent[0].url.endsWith(`/ids/teacup/media/${sha}`), sent[0].url);
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { focus: 30 });
+});
+
+test('the trailer in review plays first, and a file the directory would refuse is caught first', () => {
+	const list = [media({ sha256: 't1', kind: 'trailer', type: 'webm', state: 'approved' }), media({ sha256: 't2', kind: 'trailer', type: 'webm', state: 'pending' })];
+	assert.equal(trailerOf(list)?.sha256, 't2');
+	assert.equal(trailerOf(list.slice(0, 1))?.sha256, 't1');
+	assert.equal(trailerOf([media({ sha256: 'i', kind: 'icon' })]), null);
+	assert.equal(galleryOf(list).length, 0);
+
+	const file = (type: string, name = 'clip.webm', size = 1024) => ({ type, name, size });
+	assert.equal(trailerProblem(file('video/webm')), null);
+	assert.equal(trailerProblem(file('', 'CLIP.WEBM')), null, 'a WebM the browser has no type for');
+	assert.equal(trailerProblem(file('video/mp4', 'clip.mp4')), 'type');
+	assert.equal(trailerProblem(file('', 'clip.mkv')), 'type');
+	assert.equal(trailerProblem(file('video/webm', 'clip.webm', TRAILER_MB * 1024 * 1024)), null);
+	assert.equal(trailerProblem(file('video/webm', 'clip.webm', TRAILER_MB * 1024 * 1024 + 1)), 'size');
+	const read = (duration: number, width = 1920, height = 1080) => trailerProblem(file('video/webm'), { duration, width, height });
+	assert.equal(read(60), null);
+	assert.equal(read(60.5), 'length');
+	assert.equal(read(Infinity), null, 'a length the browser cannot tell is left to the directory');
+	assert.equal(read(10, 1080, 1920), null, 'portrait');
+	assert.equal(read(10, 1921, 1080), 'frame');
+	assert.equal(read(10, 1440, 1440), 'frame');
+});
+
+test('the player counts time in minutes and steps through its speeds', () => {
+	assert.equal(clock(0), '0:00');
+	assert.equal(clock(9.9), '0:09');
+	assert.equal(clock(75), '1:15');
+	assert.equal(clock(NaN), '0:00');
+	assert.equal(clock(-3), '0:00');
+	assert.deepEqual(
+		RATES.map((r) => nextRate(r)),
+		[0.75, 1, 1.25, 1.5, 2, 0.5],
+	);
+	assert.equal(nextRate(3), 0.5, 'an unknown speed starts over');
+	assert.equal(seekStep(60), 5);
+	assert.equal(seekStep(20), 2);
+	const closed = renderToStaticMarkup(createElement(TrailerButton, { name: 'Pillow Ferry', src: 'https://media.example.invalid/t.webm', label: STORE_EN.page.play }));
+	assert.match(closed, /<button type="button" class="play">/);
+	assert.ok(closed.includes(STORE_EN.page.play));
+	assert.ok(!closed.includes('<video'), 'the video loads only once opened');
 });
 
 test('projects group uploads by ID and take their state from them', () => {
@@ -258,7 +407,27 @@ test('performance counts by UTC day, beside the period before', () => {
 	assert.deepEqual(timesOf('approvals', list), [NOW]);
 	assert.deepEqual(timesOf('releases', list), [NOW]);
 	assert.deepEqual(dates(2, NOW), ['2026-12-13', '2026-12-14']);
-	assert.equal(DOWNLOADS, null, 'downloads wait for the directory to count them');
+});
+
+test('the directory activity counts by UTC day, with conversion as downloads per view', () => {
+	const today = Math.floor(NOW / DAY);
+	const day = (at: number, views: Partial<ActivityDay['views']>, saves: number, downloads: number, id = 'teacup'): ActivityDay => ({
+		id,
+		day: at,
+		views: { search: 0, browse: 0, featured: 0, direct: 0, ...views },
+		saves,
+		downloads,
+	});
+	const list = [day(today, { search: 3, direct: 1 }, 2, 1), day(today, { browse: 4 }, 0, 3, 'kettle'), day(today - 1, { featured: 2 }, 1, 0), day(today - 9, { direct: 1 }, 0, 0)];
+	assert.deepEqual(dailyActivity(list, viewsOf, 3, NOW), [0, 2, 8]);
+	assert.deepEqual(dailyActivity(list, (d) => d.saves, 3, NOW), [0, 1, 2]);
+	assert.deepEqual(dailyActivity(list, (d) => d.views.direct, 14, NOW).filter(Boolean), [1, 1]);
+	assert.deepEqual(dailyRate([4, 1, 0], [8, 0, 2]), [50, 0, 0]);
+	assert.equal(rate(1, 0), null);
+	assert.equal(rate(1, 4), 25);
+	assert.equal(points(50, 40), 10);
+	assert.equal(points(12.34, 10), 2.3);
+	assert.equal(points(null, 10), null);
 });
 
 test('CSV cells are quoted and never formulas', () => {
@@ -356,4 +525,125 @@ test('the profile comes from the directory as text', async () => {
 	assert.deepEqual(await saveProfile('tok', p), p);
 	assert.equal(put[0].init.method, 'PUT');
 	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('a bundle upload sends its release notes and Git tag in the query', async () => {
+	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }], 202);
+	await uploadBundle('t', new Blob(['x']), { notes: ' Fixes spawns.\nAnd kettles. ', tag: 'v1.0.0' });
+	await uploadBundle('t', new Blob(['x']), { notes: ' ', tag: '' });
+	assert.match(sent[0].url, /\/uploads\?notes=Fixes\+spawns\.%0AAnd\+kettles\.&tag=v1\.0\.0$/);
+	assert.match(sent[1].url, /\/uploads$/);
+	assert.equal(sent[0].init.method, 'POST');
+});
+
+test('a draft form undoes its last change and reverts to the saved draft', () => {
+	const saved = { name: 'Teacup', summary: 'Tea.' };
+	let e = editsOf(saved);
+	assert.equal(isDirty(e), false);
+	assert.equal(canUndo(e), false);
+	assert.equal(undoEdit(e), e);
+	assert.equal(revertEdits(e), e, 'nothing to revert');
+	e = withEdit(e, 'name', { name: 'Teacu', summary: 'Tea.' });
+	e = withEdit(e, 'name', { name: 'Teacups', summary: 'Tea.' });
+	e = withEdit(e, 'summary', { name: 'Teacups', summary: 'Cups.' });
+	assert.equal(isDirty(e), true);
+	assert.deepEqual(currentOf(undoEdit(e)), { name: 'Teacups', summary: 'Tea.' });
+	assert.deepEqual(currentOf(undoEdit(undoEdit(e))), saved, 'typing on in one field is one step');
+	assert.equal(isDirty(undoEdit(undoEdit(e))), false);
+	const reverted = revertEdits(e);
+	assert.deepEqual(currentOf(reverted), saved);
+	assert.equal(isDirty(reverted), false);
+	assert.deepEqual(currentOf(undoEdit(reverted)), currentOf(e), 'a revert can be undone');
+	let long = editsOf(0);
+	for (let i = 1; i <= 2 * EDITS_MAX; i++) long = withEdit(long, i % 2 ? 'a' : 'b', i);
+	assert.equal(long.steps.length, EDITS_MAX);
+	assert.equal(currentOf(long), 2 * EDITS_MAX);
+});
+
+test('a draft carries its commands and trailer into the table and back', () => {
+	const cats = ['utility'];
+	const shown = draft({ commands: ['/home set <name>', '/home <name>'], trailer: 'https://example.org/trailer' });
+	assert.deepEqual(draftProblems(shown, cats), []);
+	assert.match(directoryToml(shown), /\ncommands = \["\/home set <name>", "\/home <name>"\]\ntrailer = "https:\/\/example.org\/trailer"\n/);
+	assert.deepEqual(draftProblems(draft({ commands: Array.from({ length: 17 }, (_, i) => `/c${i}`) }), cats), [{ field: 'commands', kind: 'commands', max: 16 }]);
+	for (const c of ['home', '/ home', `/${'x'.repeat(128)}`]) assert.deepEqual(draftProblems(draft({ commands: [c] }), cats), [{ field: 'commands', kind: 'format' }], c);
+	for (const t of [
+		'http://example.org/trailer',
+		'https://example.org',
+		'https://example.org/video.zip',
+		'https://example.org/watch?v=1',
+		'https://example.org/watch#t',
+		'https://example.org:8443/trailer',
+		'https://user@example.org/trailer',
+		'https://localhost/trailer',
+		'https://example..org/trailer',
+		'https://example.org/a%zz',
+		'https://example.org/a%2',
+		'https://example.org/a b',
+		`https://example.org/${'a'.repeat(240)}`,
+	]) {
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.equal(isPageLink(t), false, t);
+	}
+	for (const t of ['https://example.org/trailer', 'https://www.example.org/watch%20it/a-b_c~d', `https://example.org/${'a'.repeat(236)}`]) {
+		assert.ok(isPageLink(t), t);
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [], t);
+	}
+	assert.deepEqual(linesOf(' /a\n\n/b \n/a'), ['/a', '/b']);
+	const body = fieldsOf(shown);
+	assert.deepEqual([body.commands, body.trailer], [shown.commands, shown.trailer]);
+	assert.deepEqual([fieldsOf(draft()).commands, fieldsOf(draft()).trailer], [null, null]);
+	const back = draftOf({ id: 'teacup', revision: 1, commands: ['/a', 3], trailer: 'https://example.org/trailer' });
+	assert.deepEqual([back?.commands, back?.trailer], [['/a'], 'https://example.org/trailer']);
+});
+
+test('the publishing page lists the stdio agent, the tools and no placeholder tools', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const html = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(Publishing)));
+	assert.ok(html.includes('value="calx build src/directory/agent.calx -o build/directory-agent"'), html);
+	for (const t of MCP_TOOLS) assert.ok(html.includes(`<code>${t.name}</code>`), t.name);
+	assert.ok(html.includes('<small> stdio only</small>'), html);
+	assert.ok(!html.includes('list_uploads') && !html.includes('Not yet'), html);
+	assert.ok(/<button type="button" class="action" disabled="">New key<\/button>/.test(html), html);
+});
+
+test('a creator key shows when it was made, and an upload a short hash', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
+	assert.ok(!key.includes('k'.repeat(43)), key);
+	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
+	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), id: true }));
+	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
+	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
+	assert.ok(row.includes('v1.0.0'), row);
 });

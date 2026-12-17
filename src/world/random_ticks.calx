@@ -107,7 +107,7 @@ pub struct TickPlace {
     /// The entities a dispenser's shears may act on (CAL-378).
     pub shearables: List<Shearable> = List<Shearable>()
     /// The items sulfur cubes swallow, `#minecraft:sulfur_cube_swallowable` (CAL-402, CAL-1454).
-    pub swallowable: List<String> = List<String>()
+    pub swallowable: Shared<List<String>> = Shared(List<String>())
     pub fire_radius: i32 = 128
     pub evaporates: bool = false
     /// `WATER_EVAPORATES` of the biomes that set it, by their IDs (CAL-954).
@@ -590,6 +590,32 @@ pub struct RandomTicks {
     /// What a turtle egg hatches on, `BlockTags.SAND` (CAL-172).
     sand: BlockSet
     torchflower: u32
+    dirt_single_state: bool
+    // Precomputed per-state bits:
+    // bit 0 (1): fluid is #minecraft:water
+    // bit 1 (2): state != 0 and in #minecraft:snow
+    // bit 2 (4): snow block with layers == 1
+    // bit 3 (8): decaying leaves (persistent == false and distance == 7)
+    // bit 4 (16): lit redstone ore
+    fast_flags: List<u8>
+}
+
+const RT_WATER: u8 = 1u8
+const RT_SNOWY: u8 = 2u8
+const RT_SNOW_LAYER_1: u8 = 4u8
+const RT_DECAYING_LEAVES: u8 = 8u8
+const RT_LIT_REDSTONE: u8 = 16u8
+
+// Equivalent to `raw_brightness(level, x, y, z, darken) >= threshold`, skipping the block-light
+// lookup when sky light alone already reaches `threshold`.
+fn raw_brightness_at_least<L: SpawnLevel>(level: L, x: i32, y: i32, z: i32, darken: i32, threshold: i32) -> bool {
+    if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+        return 15 >= threshold
+    }
+    if level.light(true, x, y, z) - darken >= threshold {
+        return true
+    }
+    return level.light(false, x, y, z) >= threshold
 }
 
 impl RandomTicks {
@@ -607,6 +633,38 @@ impl RandomTicks {
         let snow_layer_1 = match facts.with_int(facts.default_state(snow), String("layers"), 1) {
             ok(s) => s,
             err(_) => facts.default_state(snow),
+        }
+        let snowy = facts.tag(String("minecraft:snow"))
+        let state_count = facts.table.len()
+        var fast_flags = List<u8>()
+        fast_flags.reserve(usize(state_count))
+        let water_tag = String("minecraft:water")
+        let layers_prop = String("layers")
+        let dist_prop = String("distance")
+        var dirt_states = 0
+        for s in 0..state_count {
+            let b = facts.block(s)
+            if b == dirt {
+                dirt_states += 1
+            }
+            var fl = 0u8
+            if facts.fluid_in(s, water_tag) {
+                fl = fl | RT_WATER
+            }
+            if s != 0 and facts.in_set(s, snowy) {
+                fl = fl | RT_SNOWY
+            }
+            if b == snow and facts.get_int(s, layers_prop) == some(1) {
+                fl = fl | RT_SNOW_LAYER_1
+            }
+            let k = kinds[usize(b)]
+            if k == LEAVES and not facts.get_bool(s, "persistent") and facts.get_int(s, dist_prop) == some(7) {
+                fl = fl | RT_DECAYING_LEAVES
+            }
+            if k == REDSTONE_ORE and facts.get_bool(s, "lit") {
+                fl = fl | RT_LIT_REDSTONE
+            }
+            fast_flags.push(fl)
         }
         return RandomTicks {
             light: LightStates.with_table(some(facts.table.copy())),
@@ -626,12 +684,14 @@ impl RandomTicks {
             medium_bud: try block_id(facts, "minecraft:medium_amethyst_bud"),
             large_bud: try block_id(facts, "minecraft:large_amethyst_bud"),
             cluster: try block_id(facts, "minecraft:amethyst_cluster"),
-            snowy: facts.tag(String("minecraft:snow")),
+            snowy: snowy,
             stops_fire: facts.tag(String("minecraft:blocks_lava_fire_spread")),
             grows_crops: facts.tag(String("minecraft:grows_crops")),
             maintains_farmland: facts.tag(String("minecraft:maintains_farmland")),
             sand: facts.tag(String("minecraft:sand")),
             torchflower: try block_id(facts, "minecraft:torchflower"),
+            dirt_single_state: dirt_states == 1,
+            fast_flags: fast_flags,
         }
     }
 
@@ -645,9 +705,9 @@ impl RandomTicks {
     }
 
     /// `tick` when `flags = e.facts.flags(state)` was already loaded by the caller.
-    pub fn tick_flagged<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel + DropLevel + PushUps>(self, e: Env, level: mut L, state: u32, flags: u32, x: i32, y: i32, z: i32) ! Thrown {
+    pub fn tick_flagged<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel + DropLevel + PushUps>(self, e: Env, level: mut L, state: u32, flags: u32, x: i32, y: i32, z: i32, vanilla_block: bool = true) ! Thrown {
         let Env { facts: f, .. } = e
-        if flags & RANDOMLY_TICKING != 0 {
+        if vanilla_block and flags & RANDOMLY_TICKING != 0 {
             try self.block_tick(e, mut level, state, x, y, z)
         }
         // The fluid of the state as it was before its block's tick, as vanilla reads it.
@@ -689,7 +749,7 @@ impl RandomTicks {
         } else if kind == LEAVES {
             // `LeavesBlock.randomTick`: leaves decaying, far from a log and not placed, drop what
             // they drop and go; only those tick at random.
-            if not f.get_bool(state, "persistent") and f.get_int(state, String("distance")) == some(7) {
+            if (self.fast_flags[usize(state)] & RT_DECAYING_LEAVES) != 0u8 {
                 level.drop_resources(f, state, x, y, z, none, none, none)
                 _ = try remove_block(f, mut level, x, y, z)
             }
@@ -726,7 +786,7 @@ impl RandomTicks {
             // light of 9 or more above it, a year older, with flags 2; then `BLOCK_CHANGE` there,
             // `Context.of(newState)`, which a sculk sensor beside it hears (CAL-1293).
             let age = f.get_int(state, String("age")) ?? 0
-            if age < 3 and level.next_int_below(5) == 0 and raw_brightness(level, x, y + 1, z, 0) >= 9 {
+            if age < 3 and level.next_int_below(5) == 0 and raw_brightness_at_least(level, x, y + 1, z, 0, 9) {
                 let grown = try f.with_int(state, String("age"), age + 1)
                 _ = level.set_block(x, y, z, grown, 2)
                 try post_at_block(f, mut level, "block_change", x, y, z, some(grown))
@@ -753,7 +813,7 @@ impl RandomTicks {
             try grow_plant_head(f, mut level, state, x, y, z)
         } else if kind == REDSTONE_ORE {
             // `RedStoneOreBlock.randomTick` (CAL-380): lit, it goes out, with flags 3.
-            if f.get_bool(state, "lit") {
+            if (self.fast_flags[usize(state)] & RT_LIT_REDSTONE) != 0u8 {
                 _ = level.set_block(x, y, z, try f.with_bool(state, String("lit"), false), UPDATE_ALL)
             }
         } else if kind == NYLIUM {
@@ -780,7 +840,7 @@ impl RandomTicks {
         } else if kind == BAMBOO_SAPLING {
             // `BambooSaplingBlock.randomTick` (CAL-380): one time in 3, with air above it in a
             // light of 9 or more, bamboo with small leaves there, with flags 3.
-            if level.next_int_below(3) == 0 and f.is_air(level.spawn_state(x, y + 1, z)) and raw_brightness(level, x, y + 1, z, 0) >= 9 {
+            if level.next_int_below(3) == 0 and f.is_air(level.spawn_state(x, y + 1, z)) and raw_brightness_at_least(level, x, y + 1, z, 0, 9) {
                 let bamboo = f.block_named(String("minecraft:bamboo")) else return
                 _ = level.set_block(x, y + 1, z, try f.with_name(f.default_state(bamboo), String("leaves"), String("small")), UPDATE_ALL)
             }
@@ -801,7 +861,7 @@ impl RandomTicks {
             // `SaplingBlock.randomTick` (CAL-380): in a light of 9 or more above it, the sky's as
             // darkened, `getMaxLocalRawBrightness`, one time in 7, `advanceTree`: at stage 0,
             // stage 1, with flags 260; at 1, its tree, `TreeGrower.growTree` (CAL-381).
-            if raw_brightness(level, x, y + 1, z, level.sky_darken()) >= 9 and level.next_int_below(7) == 0 {
+            if raw_brightness_at_least(level, x, y + 1, z, level.sky_darken(), 9) and level.next_int_below(7) == 0 {
                 try advance_tree(f, mut level, state, x, y, z)
             }
         } else if kind == COPPER_CHEST {
@@ -843,28 +903,37 @@ impl RandomTicks {
             _ = level.set_block(x, y, z, self.dirt_state, UPDATE_ALL)
             return
         }
-        if raw_brightness(level, x, y + 1, z, darken) < 9 {
+        if not raw_brightness_at_least(level, x, y + 1, z, darken, 9) {
             return
         }
         let block = facts.block(state)
         let spreading = facts.default_state(block)
+        let dirt_single = self.dirt_single_state
+        let dirt_st = self.dirt_state
+        let is_grass = block == self.grass
+        let is_mycelium = block == self.mycelium
         for _ in 0..4 {
             // `pos.offset(nextInt(3) - 1, nextInt(5) - 3, nextInt(3) - 1)`, its arguments drawn
             // in order.
             let tx = x + level.next_int_below(3) - 1
             let ty = y + level.next_int_below(5) - 3
             let tz = z + level.next_int_below(3) - 1
-            if not facts.is(level.spawn_state(tx, ty, tz), self.dirt) {
+            let target = level.spawn_state(tx, ty, tz)
+            if dirt_single {
+                if target != dirt_st {
+                    continue
+                }
+            } else if not facts.is(target, self.dirt) {
                 continue
             }
             let above = level.spawn_state(tx, ty + 1, tz)
-            if not self.stays_alive_under(facts, spreading, above) or facts.fluid_in(above, "minecraft:water") {
+            if not self.stays_alive_under(facts, spreading, above) or (self.fast_flags[usize(above)] & RT_WATER) != 0u8 {
                 continue
             }
-            let snowy = above != 0 and facts.in_set(above, self.snowy)
-            let placed = if block == self.grass {
+            let snowy = (self.fast_flags[usize(above)] & RT_SNOWY) != 0u8
+            let placed = if is_grass {
                 if snowy { self.grass_snowy } else { self.grass_plain }
-            } else if block == self.mycelium {
+            } else if is_mycelium {
                 if snowy { self.mycelium_snowy } else { self.mycelium_plain }
             } else {
                 facts.try_bool(spreading, String("snowy"), snowy)
@@ -912,10 +981,7 @@ impl RandomTicks {
     }
 
     fn stays_alive_under(self, facts: Facts, state: u32, above: u32) -> bool {
-        if above == 0 or above == self.snow_layer_1 {
-            return true
-        }
-        if facts.is(above, self.snow) and facts.get_int(above, String("layers")) == some(1) {
+        if above == 0 or above == self.snow_layer_1 or (self.fast_flags[usize(above)] & RT_SNOW_LAYER_1) != 0u8 {
             return true
         }
         if facts.fluid_amount(above) == 8 {
@@ -1255,7 +1321,7 @@ fn can_spread_mushroom<L: SpawnLevel + BlockAccess>(e: Env, level: L, x: i32, y:
         return false
     }
     let below = try level.state(f, x, y - 1, z)
-    if f.in_set(below, f.tag(String("minecraft:overrides_mushroom_light_requirement"))) {
+    if f.in_tag(below, "minecraft:overrides_mushroom_light_requirement") {
         return true
     }
     return level.raw_brightness(e.sky_light, x, y, z) < 13 and try sturdy_there(f, level, x, y - 1, z, UP, CENTER)
@@ -1532,7 +1598,7 @@ fn spread_vine<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockL
 fn chorus_joined<L: SpawnLevel>(f: Facts, level: L, plant: u32, flower: u32, x: i32, y: i32, z: i32) -> u32 {
     var s = f.default_state(plant)
     let down = level.spawn_state(x, y - 1, z)
-    s = f.try_bool(s, String("down"), f.is(down, plant) or f.is(down, flower) or f.in_set(down, f.tag(String("minecraft:supports_chorus_plant"))))
+    s = f.try_bool(s, String("down"), f.is(down, plant) or f.is(down, flower) or f.in_tag(down, "minecraft:supports_chorus_plant"))
     let up = level.spawn_state(x, y + 1, z)
     s = f.try_bool(s, String("up"), f.is(up, plant) or f.is(up, flower))
     for d in [NORTH, EAST, SOUTH, WEST] {

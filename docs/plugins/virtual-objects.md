@@ -62,8 +62,8 @@ Boss bars, sidebars, teams and tab entries are sent only to their viewers, in an
 Text fields take strings or text components. Updates can omit unchanged fields but cannot switch scoreboard modes.
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0–6, 0–4 and 0–7 respectively.
-- `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0–15), and up to 64 distinct score holder names in `members` (40 bytes each).
-- `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0.
+- `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0–15), and up to 64 distinct score holder names in `members` (40 bytes each). `mode: list` and `mode: below_name` take `title` and a `scores` compound of up to 64 score holder names (up to 40 bytes each) mapped to NBT ints. The highest handle wins independently per display slot. Removing it restores the next overlay or the current world objective.
+- `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
 
 ## Fake blocks
 
@@ -149,7 +149,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 A player is sent a fake entity they're shown once it's in a chunk their client has, and no further away across than its range or their view distance, whichever is less, as for a real entity. It's removed when it goes out of that, and sent again when it comes back. A move or a change to its values is sent as that, and a change of type or world removes it and sends it again.
 
-Only the client sees a fake entity. It doesn't move, fall or make sounds by itself, and the server ignores a player's attacks and uses on it. Its network ID is negative, so it never takes or shares one with a real entity. If a plugin's raw packet spawns a real entity with a fake entity's ID on a client, the fake one is moved to another ID on that client.
+Only the client sees a fake entity. It doesn't move, fall or make sounds by itself. Its network ID is negative, so it never takes or shares one with a real entity. If a plugin's raw packet spawns a real entity with a fake entity's ID on a client, the fake one is moved to another ID on that client.
+
+Subscribe to `virtual_interact` to receive attacks and uses on your own spawned fake entities. The event gives the player, the virtual object handle, and the action. A use also includes the hand, the hit position relative to the entity, and whether the player held sneak. These three values come from the client. No vanilla action runs, and clicks on a fake entity removed by a plugin reload are ignored.
 
 ## Reloads and restarts
 

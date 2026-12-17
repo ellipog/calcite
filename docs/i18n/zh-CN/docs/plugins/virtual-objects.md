@@ -62,8 +62,8 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 文本字段接受字符串或文本组件。更新可省略未更改的字段，但不能更改记分板模式。
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0～6、0～4、0～7。
-- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0～15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。
-- `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。
+- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0～15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
+- `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
 
 ## 假方块 {#fake-blocks}
 
@@ -149,7 +149,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 与真实实体一样，当假实体位于玩家客户端已有的区块中，且水平距离不超过其范围与玩家视距中较小的一个时，会发送给向其显示的玩家。超出后会被移除，回来时再次发送。移动或值的更改会照此发送，更改类型或世界则会先移除再重新发送。
 
-只有客户端能看到假实体。它不会自行移动、下落或发出声音，服务器会忽略玩家对它的攻击和使用。它的网络 ID 是负数，因此绝不会占用真实实体的 ID 或与之共用。如果插件的原始数据包在某个客户端上生成了一个带有假实体 ID 的真实实体，假实体会在该客户端上移到另一个 ID。
+只有客户端能看到假实体。它不会自行移动、下落或发出声音。它的网络 ID 是负数，因此绝不会占用真实实体的 ID 或与之共用。如果插件的原始数据包在某个客户端上生成了一个带有假实体 ID 的真实实体，假实体会在该客户端上移到另一个 ID。
+
+订阅 `virtual_interact` 即可接收玩家对你的插件向其显示的假实体发起的攻击和使用操作。事件包含玩家、虚拟对象句柄和操作类型。使用操作还包含所用的手、相对于实体的命中位置，以及玩家是否按住潜行键。这三个值由客户端提供。服务器不会执行原版操作，也会忽略对插件重载时已移除的假实体的点击。
 
 ## 重载和重启 {#reloads-and-restarts}
 

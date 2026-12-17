@@ -33,7 +33,7 @@ import std.path.{join}
 import std.process.{Command, current_exe}
 import storage.region.{RegionFile}
 import storage.regions.{read_root}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, packet, stopped}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{ChunkPos}
 
@@ -112,7 +112,9 @@ pub fn spawn_pig(ctx: RegionCtx, at: Vec3) -> Text {
 
 @command("zombie")
 pub fn spawn_zombie(ctx: RegionCtx, at: Vec3) -> Text {
-    return Text.plain(spawn(ctx, "minecraft:zombie", at, []))
+    let zombie = spawn(ctx, "minecraft:zombie", at, [])
+    let pig = spawn(ctx, "minecraft:pig", Vec3 { x: at.x, y: at.y, z: at.z + 3.0 }, [])
+    return Text.plain("{zombie}, {pig}")
 }
 
 // An ender dragon with no AI, so it neither flies nor shoots, and then a pig beside it, in one call.
@@ -159,7 +161,7 @@ fn wasmtime() -> bool {
 
 // A host for a copy of the plugins in `dir` of its own, `name`, as a native library binds to one
 // host in a process.
-fn host_for(v: Vanilla, dir: String, name: str, wasm: bool) -> PluginHost {
+fn host_for(dir: String, name: str, wasm: bool) -> PluginHost {
     let plugins = join(dir.copy(), "plugins-{name}")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
     var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"), trusted: [String(ID)], fault_limit: 5 }
@@ -171,16 +173,13 @@ fn host_for(v: Vanilla, dir: String, name: str, wasm: bool) -> PluginHost {
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
-    host.bind_registries(v.registries.copy())
     return host
 }
 
 // A server on the world in `dir`'s `world`, made anew where `wipe`, with the host `name`'s plugins
 // and their entity types, its new entities' seeds from `SEEDS`.
-fn started(v: Vanilla, dir: String, name: str, world: str, wipe: bool, wasm: bool) -> Rig {
-    let host = host_for(v.copy(), dir.copy(), name, wasm)
-    var with_types = v.copy()
-    with_types.world.custom_entities = some(host.bindings.custom.copy())
+fn started(dir: String, name: str, world: str, wipe: bool, wasm: bool) -> Rig {
+    let (with_types, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
     let net = Net.new()!
     var server = open_server(with_types, net, RsaKey.generate(1024), join(dir, String(world)), wipe)
     server.seed_entities_from(SEEDS)
@@ -316,9 +315,8 @@ fn exercise(dir: String, runtime: String) {
         println("no Wasmtime sidecar, skipping live WASM")
         return
     }
-    let v = load_vanilla_data()
-    var a = started(v.copy(), dir.copy(), "a", "world-a", true, wasm)
-    var b = started(v.copy(), dir.copy(), "b", "world-b", true, wasm)
+    var a = started(dir.copy(), "a", "world-a", true, wasm)
+    var b = started(dir.copy(), "b", "world-b", true, wasm)
     check(a.server.driver.value!.host.plugins[0].runtime == runtime, "spawner isn't on {runtime}")
     let kind = a.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String("spawner:wisp")) ?? panic("no spawner:wisp")
     let (steve, alex) = prepared(mut a)
@@ -347,7 +345,7 @@ fn exercise(dir: String, runtime: String) {
     a.tick_n(5)
     let zombie = said(mut a, steve, String("zombie 4.5 -60 3.5"))
     check(zombie.contains("refused {STATUS_DENIED}"), "a zombie on peaceful: {zombie}")
-    a.console(String("summon pig 4.5 -60 6.5"))
+    let after_refusal = spawned_id(String("pig after the refused zombie"), zombie[zombie.find(", ")! + 2..].copy())
     a.tick_n(5)
     a.send(steve, packet(ServerboundChatCommand { command: String("broken 2.5 -60 5.5") }, State.Play))
     a.tick_n(21)
@@ -383,7 +381,7 @@ fn exercise(dir: String, runtime: String) {
     check(ours[2].starts_with("{dragon} minecraft:ender_dragon ") and ours[3].starts_with("{beside} minecraft:pig "), "the dragon, then its pig: {ours}")
     check(beside == dragon + 9, "the dragon {dragon} and the pig after its eight parts {beside}")
     // The zombie on peaceful and the faulted call drew nothing.
-    check(ours[4].starts_with("{beside + 1} minecraft:pig ") and ours[5].starts_with("{beside + 2} minecraft:pig "), "the pigs after the zombie and the fault: {ours}")
+    check(after_refusal == beside + 1 and ours[4].starts_with("{after_refusal} minecraft:pig ") and ours[5].starts_with("{beside + 2} minecraft:pig "), "the pigs after the zombie and the fault: {ours}")
 
     // Steve's client has no ID for the wisp's type, so isn't shown it; Alex's is, by its own.
     check(not a.clients[steve].seen.contains(wisp) and a.clients[steve].seen.contains(pig), "Steve saw {a.clients[steve].seen}")
@@ -398,7 +396,7 @@ fn exercise(dir: String, runtime: String) {
     let folder = join(dir.copy(), "world-a")
     let m = saved(folder, "spawner:wisp")
     check(m["spawner:charge"] == Tag.Int(7) and m["Tags"] == Tag.List([Tag.Str(String("wisp"))]), "the wisp saved as {Tag.Compound(m.copy()).to_snbt()}")
-    var again = started(v, dir.copy(), "again", "world-a", false, wasm)
+    var again = started(dir.copy(), "again", "world-a", false, wasm)
     again.console(String("forceload add 0 0"))
     var found = false
     for _ in 0..200 {

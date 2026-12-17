@@ -8,6 +8,9 @@
 /// `place_liquid`.
 module world.flowing
 
+pub const FLUID_VANILLA: usize = 1
+pub const FLUID_ROUTED: usize = 2
+
 import random.source.{RandomSource}
 import world.block_level.{BlockLevel, LAVA_FIZZ, destroy_block}
 import world.event_source.{EventSource}
@@ -67,6 +70,38 @@ struct Flow {
     converts: bool
 }
 
+pub struct FluidCell {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: u32
+}
+
+pub enum FluidDecision {
+    Vanilla,
+    Keep,
+    Override(i32, i32, i32, bool),
+}
+
+pub interface FluidRules {
+    fn tick(mut self, here: u64, at: FluidCell, liquid: Liquid) -> FluidDecision
+    fn spread(mut self, here: u64, from: FluidCell, to: FluidCell, liquid: Liquid, direction: i32) -> bool
+}
+
+pub struct VanillaFluidRules {}
+
+impl FluidRules for VanillaFluidRules {
+    fn tick(mut self, here: u64, at: FluidCell, liquid: Liquid) -> FluidDecision {
+        _ = (here, at, liquid)
+        return FluidDecision.Vanilla
+    }
+
+    fn spread(mut self, here: u64, from: FluidCell, to: FluidCell, liquid: Liquid, direction: i32) -> bool {
+        _ = (here, from, to, liquid, direction)
+        return true
+    }
+}
+
 fn flow_of<L: BlockLevel>(level: L, fluid: u32) -> Flow {
     let lava = fluid == LAVA_FLUID
     let fast = lava and level.is_fast_lava()
@@ -104,13 +139,30 @@ fn horizontal(i: i32) -> i32 {
 /// `ServerLevel.tickFluid`: the tick of `fluid` at `x`, `y`, `z`, which runs `FlowingFluid.tick`
 /// if the block there still holds that fluid.
 pub fn tick_fluid<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, fluid: u32, x: i32, y: i32, z: i32) ! Thrown {
+    var rules = VanillaFluidRules {}
+    try tick_fluid_with<L, VanillaFluidRules, FLUID_VANILLA>(e, mut level, mut rules, fluid, x, y, z)
+}
+
+pub fn tick_fluid_with<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules, const ROUTED: usize>(e: Env, level: mut L, rules: mut R, fluid: u32, x: i32, y: i32, z: i32) ! Thrown {
     let Env { facts: f, .. } = e
     let state = try level.state(f, x, y, z)
     let here = liquid_of(f, state)
     if here.fluid != fluid or fluid == EMPTY_FLUID {
         return
     }
-    let w = flow_of(level, fluid)
+    var w = flow_of(level, fluid)
+    if ROUTED == FLUID_ROUTED {
+        match rules.tick(unsafe { u64(addr_of(mut level).addr()) }, FluidCell { x: x, y: y, z: z, state: state }, here) {
+            FluidDecision.Vanilla => {},
+            FluidDecision.Keep => return,
+            FluidDecision.Override(drop_off, slope, delay, converts) => {
+                w.drop_off = drop_off
+                w.slope = slope
+                w.delay = delay
+                w.converts = converts
+            },
+        }
+    }
     var now = state
     var fluid_now = here
     if not here.source {
@@ -127,7 +179,7 @@ pub fn tick_fluid<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut
             level.schedule_fluid_in(new.fluid, x, y, z, delay)
         }
     }
-    try spread(e, w, mut level, x, y, z, now, fluid_now)
+    try spread<L, R, ROUTED>(e, w, mut level, mut rules, x, y, z, now, fluid_now)
 }
 
 // `getSpreadDelay`: the tick delay, and for lava rising, four times it three times in four, drawn
@@ -181,7 +233,7 @@ fn new_liquid<L: BlockAccess>(f: Facts, w: Flow, level: L, x: i32, y: i32, z: i3
 
 // `spread`: down if it can, and then to the sides too where three sources of its own are beside
 // it; else to the sides if it's a source or isn't over a hole.
-fn spread<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, state: u32, here: Liquid) ! Thrown {
+fn spread<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules, const ROUTED: usize>(e: Env, w: Flow, level: mut L, rules: mut R, x: i32, y: i32, z: i32, state: u32, here: Liquid) ! Thrown {
     let Env { facts: f, .. } = e
     if here.fluid == EMPTY_FLUID {
         return
@@ -191,21 +243,23 @@ fn spread<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mu
     if can_maybe_pass(f, w, x, y, z, state, DOWN, below, under) {
         let new = try new_liquid(f, w, level, x, y - 1, z, below)
         if try replaced_with(f, level, under, x, y - 1, z, new, DOWN) and holds_this(f, below, new) {
-            try spread_to(e, w, mut level, x, y - 1, z, below, DOWN, new)
+            if ROUTED == FLUID_VANILLA or rules.spread(unsafe { u64(addr_of(mut level).addr()) }, FluidCell { x: x, y: y, z: z, state: state }, FluidCell { x: x, y: y - 1, z: z, state: below }, new, DOWN) {
+                try spread_to(e, w, mut level, x, y - 1, z, below, DOWN, new)
+            }
             if try source_neighbours(f, w, level, x, y, z) >= 3 {
-                try spread_to_sides(e, w, mut level, x, y, z, here, state)
+                try spread_to_sides<L, R, ROUTED>(e, w, mut level, mut rules, x, y, z, here, state)
             }
             return
         }
     }
     if here.source or not water_hole(f, w, x, y, z, state, below) {
-        try spread_to_sides(e, w, mut level, x, y, z, here, state)
+        try spread_to_sides<L, R, ROUTED>(e, w, mut level, mut rules, x, y, z, here, state)
     }
 }
 
 // `spreadToSides`: the fluid less its drop off, or 7 if it's falling, to each side `getSpread`
 // picks, in `Direction` order, unless that leaves none.
-fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, level: mut L, x: i32, y: i32, z: i32, here: Liquid, state: u32) ! Thrown {
+fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource, R: FluidRules, const ROUTED: usize>(e: Env, w: Flow, level: mut L, rules: mut R, x: i32, y: i32, z: i32, here: Liquid, state: u32) ! Thrown {
     let Env { facts: f, .. } = e
     let amount = if is_falling(here) { 7 } else { here.amount - w.drop_off }
     if amount <= 0 {
@@ -219,7 +273,10 @@ fn spread_to_sides<L: BlockAccess + BlockLevel + RandomSource>(e: Env, w: Flow, 
             let nx = x + step_x(d)
             let nz = z + step_z(d)
             let there = try level.state(f, nx, y, nz)
-            try spread_to(e, w, mut level, nx, y, nz, there, d, liquids[slot])
+            let new = liquids[slot]
+            if ROUTED == FLUID_VANILLA or rules.spread(unsafe { u64(addr_of(mut level).addr()) }, FluidCell { x: x, y: y, z: z, state: state }, FluidCell { x: nx, y: y, z: nz, state: there }, new, d) {
+                try spread_to(e, w, mut level, nx, y, nz, there, d, new)
+            }
         }
     }
 }
