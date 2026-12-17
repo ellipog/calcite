@@ -131,7 +131,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 177 | 1.0 | region | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);

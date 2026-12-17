@@ -88,6 +88,8 @@ cd server
 ./calcite
 ```
 
+On Windows, run `.\start.cmd` from the archive instead of `calcite.exe`. Keep both files together so the script can restore the executable after an interrupted update. If your service or panel needs an executable, run the script through `cmd.exe /c`. For an existing install, copy the script from a newer Windows archive; the in-server updater does not install it.
+
 The first time, it writes `server.properties` with every setting vanilla has, at its default, and `eula.txt`, and stops, as vanilla does. To agree to [Minecraft's EULA](https://aka.ms/MinecraftEULA), set `eula=true` in `eula.txt`, and start it again. Then it:
 
 - writes `calcite.properties` with Calcite's own settings ([Configuration](configuration.md));

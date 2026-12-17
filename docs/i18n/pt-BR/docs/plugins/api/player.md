@@ -537,13 +537,50 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 
 Retorna 0 se a operação for bem-sucedida.
 
+## player_prefix
+
+Lê o prefixo efetivo no snapshot do jogador, com as camadas temporárias antes do prefixo base. Não inclui a formatação da equipe nem alterações pendentes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+
+Resultado: `bytes`. O prefixo como componente de texto NBT, ou um componente vazio quando não houver prefixo.
+
+## player_set_prefix_layer
+
+Enfileira uma camada temporária do plugin que faz a chamada. A última camada adicionada aparece primeiro; atualizá-la não muda sua posição. As camadas vêm antes do prefixo base e são removidas na desconexão, no descarregamento ou no recarregamento bem-sucedido do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jogador conectado. |
+| `prefix` | `str` | Marcação de até 256 bytes, ou vazia para limpar apenas sua camada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## connection_player
 
 O jogador da conexão atual durante o jogo, como quem enviou um payload personalizado. O identificador dele tem o mesmo slot e a mesma geração da conexão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | net | nenhuma | `core` | independente da versão do protocolo |
+| 174 | 1.0 | net | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
@@ -561,7 +598,7 @@ O mercador cujo menu de troca um jogador tem aberto. `not_found` quando não há
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+| 175 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -579,7 +616,7 @@ Gera novas ofertas para o aldeão cujo menu de troca um jogador tem aberto, como
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 176 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
@@ -597,7 +634,7 @@ Após uma chamada bem-sucedida, dá pontos de experiência a um jogador vivo des
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+| 178 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);

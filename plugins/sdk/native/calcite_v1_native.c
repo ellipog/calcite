@@ -1399,9 +1399,33 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
     return t->world_open_state(t->host, ctx, world, out);
 }
 
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 171u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_register_namespace) + sizeof(t->permission_register_namespace) || t->permission_register_namespace == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_register_namespace(t->host, ctx, prefix_ptr, prefix_len, granted_to);
+}
+
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 172u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_prefix) + sizeof(t->player_prefix) || t->player_prefix == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_prefix(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 173u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_prefix_layer) + sizeof(t->player_set_prefix_layer) || t->player_set_prefix_layer == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_prefix_layer(t->host, ctx, player, prefix_ptr, prefix_len);
+}
+
 int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 171u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_player) + sizeof(t->connection_player) || t->connection_player == NULL) {
+    if (t == NULL || t->fn_count <= 174u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_player) + sizeof(t->connection_player) || t->connection_player == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->connection_player(t->host, ctx, connection, out);
@@ -1409,7 +1433,7 @@ int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t
 
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 172u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_merchant) + sizeof(t->player_merchant) || t->player_merchant == NULL) {
+    if (t == NULL || t->fn_count <= 175u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_merchant) + sizeof(t->player_merchant) || t->player_merchant == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->player_merchant(t->host, ctx, player, out_ptr, out_cap);
@@ -1417,7 +1441,7 @@ int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_p
 
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 173u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_merchant_reset) + sizeof(t->player_merchant_reset) || t->player_merchant_reset == NULL) {
+    if (t == NULL || t->fn_count <= 176u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_merchant_reset) + sizeof(t->player_merchant_reset) || t->player_merchant_reset == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->player_merchant_reset(t->host, ctx, player);
@@ -1425,7 +1449,7 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player) {
 
 int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 174u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_close) + sizeof(t->inventory_close) || t->inventory_close == NULL) {
+    if (t == NULL || t->fn_count <= 177u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_close) + sizeof(t->inventory_close) || t->inventory_close == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->inventory_close(t->host, ctx, inventory);
@@ -1433,7 +1457,7 @@ int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory) {
 
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 175u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_give_experience) + sizeof(t->player_give_experience) || t->player_give_experience == NULL) {
+    if (t == NULL || t->fn_count <= 178u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_give_experience) + sizeof(t->player_give_experience) || t->player_give_experience == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->player_give_experience(t->host, ctx, player, points);

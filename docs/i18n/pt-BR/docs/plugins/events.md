@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha não altera nada, e o seguinte roda. Um parado por falta de tempo também não altera nada e, como depois do `budget_exceeded` de uma chamada de serviço, nenhum handler posterior roda nesse disparo; sua próxima chamada roda como antes. Um plugin não recebe os próprios eventos. O host confere os nomes dos campos de um disparo, não seus tipos, então um handler que lê um campo como outro tipo recebe none de `e.get`. Se nenhum handler definir um campo, quem dispara recebe de volta os bytes que enviou.
+Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha não altera nada, e o seguinte roda. Um parado por falta de tempo também não altera nada e, como quando uma chamada de serviço esgota o orçamento de roteamento, nenhum handler posterior roda nesse disparo; sua próxima chamada roda como antes. Um plugin não recebe os próprios eventos. O host confere os nomes e os tipos NBT conhecidos ao disparar um evento, mesmo sem assinantes, e confere os tipos conhecidos ao alterar um campo. Um tipo incorreto, inclusive em um elemento de lista, retorna `bad_argument`. Os nomes de tipos personalizados não descrevem sua estrutura NBT. Se nenhum handler definir um campo, quem dispara recebe de volta os bytes que enviou.
 
 Uma recarga ao vivo mantém o ID do evento e seus inscritos. A nova versão pode adicionar campos, mas uma que remove um campo ou muda seu tipo ou se ele é mutável não é recarregada.
 
@@ -192,7 +192,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_move"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sim | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | não | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`* |
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`* |
@@ -277,7 +277,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 Hoje, `"container_close"` só dispara quando um [menu de plugin](inventories.md#plugin-menus) fecha, com o identificador dele em `inventory`.
 

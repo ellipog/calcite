@@ -537,13 +537,50 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 
 成功時は 0 を返します。
 
+## player_prefix
+
+プレイヤーのスナップショットから有効なプラグイン接頭辞を読み取ります。一時レイヤーは基本の接頭辞の前に付きます。スコアボードのチーム書式や保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+
+結果: `bytes`. NBT テキストコンポーネントの接頭辞。接頭辞がなければ空のコンポーネント。
+
+## player_set_prefix_layer
+
+呼び出したプラグインの一時レイヤーをキューに追加します。最後に追加したレイヤーが先頭になり、更新時は位置が変わりません。レイヤーは基本の接頭辞の前に付き、切断、アンロード、またはリロード成功時に削除されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `prefix` | `str` | 最大 256 バイトのマークアップ。空なら自分のレイヤーだけを消去します。 |
+
+成功時は 0 を返します。
+
 ## connection_player
 
 プレイ中の現在の接続のプレイヤー（カスタムペイロードの送信者など）。そのハンドルは接続と同じスロットと世代を持ちます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | net | なし | `core` | プロトコルバージョンに非依存 |
+| 174 | 1.0 | net | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
@@ -561,7 +598,7 @@ int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 175 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -579,7 +616,7 @@ int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 176 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
@@ -597,7 +634,7 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 178 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);

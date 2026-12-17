@@ -94,7 +94,7 @@ Fórmulas de dano, armadura, encantamento, repulsão, varredura, escudo e invuln
 
 ## physics
 
-Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projéteis.
+Deslocamento de criaturas reivindicadas e controladas pelo servidor. Gravidade, arrasto, empuxo de fluidos e voo de projéteis não têm pontos de extensão separados aqui.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projétei
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Move uma entidade por um tick. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O movimento a aplicar, como `Vec3`. |
+| `move` | 0 | Executa antes da colisão durante o deslocamento próprio de uma criatura reivindicada. O vanilla retorna o movimento pretendido e o host mantém as colisões e os efeitos da queda. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O deslocamento a tentar como um `Vec3` finito de até 10 blocos por eixo, salvo se não for alterado. |
 
 ## block_rules
 
@@ -116,7 +116,7 @@ Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um �
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | Um vizinho do bloco mudou: o `neighborChanged` do jogo vanilla, para cada atualização de vizinho. `set` define o bloco como `setBlock` com os sinalizadores 3. O modelo do bloco personalizado e depois seu callback `neighbor` só rodam com `vanilla`; com `keep` ou `set` nenhum dos dois roda. | O ID da operação como `u32` little-endian, seguido de um `BlockNeighborCall`. | Um `BlockRuleAnswer`. A resposta do jogo vanilla é `vanilla`. Uma ação desconhecida ou um `set` de um estado inexistente no servidor está fora do intervalo. |
 | `random_tick` | 1 | Um estado que já recebe ticks aleatórios recebeu um. A reivindicação não faz um estado receber ticks. `set` coloca o bloco com os indicadores 3. Em blocos personalizados, o modelo e o callback `random_tick` só rodam com `vanilla`. O fluido ainda recebe seu tick aleatório separado, com base no estado selecionado para o tick. | O ID da operação como `u32` little-endian, seguido de um `BlockTickCall`. | Um `BlockRuleAnswer`. A resposta vanilla é `vanilla`. Uma ação desconhecida ou um `set` para um estado que o servidor não tem fica fora do intervalo. |
-| `redstone_power` | 2 | A potência que o bloco emite em uma face. | O ID da operação, seguido de um composto NBT com `pos`, `state` e `face`. | A potência como `i32` little-endian. |
+| `redstone_power` | 2 | O sinal fraco ou direto que um bloco emite por uma face. A reivindicação não altera se o bloco é uma fonte de sinal ou se conduz redstone e nunca é executada durante a geração do mundo. | O ID da operação como `u32` em ordem little-endian, seguido de um `BlockPowerCall`. | Um `i32` em ordem little-endian de 0 a 15. A resposta do vanilla lê o sinal do próprio bloco sem entrar na cadeia novamente. |
 
 ## loot
 
@@ -152,7 +152,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Gera novas ofertas para um comerciante. | ID da operação, seguido de um composto NBT com `trader`, `profession` e `level`. | Lista NBT de ofertas. |
+| `offers` | 0 | Gera um lote quando o comerciante precisa de novas ofertas. Em caso de falha, usa as ofertas vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `trader` e `profession` são textos e `level` é um inteiro. | Uma lista NBT sem campo de nome de ofertas salvas. Uma lista vazia omite o lote. |
 
 ## auth
 
@@ -164,7 +164,7 @@ Identidade personalizada apenas para logins diretos no modo offline, com as capa
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` (long), `name` e `address` (strings). | Nada. Decida com `auth_complete` nesta chamada. |
+| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` e `token` (long), `name` e `address` (strings). | Decida com `auth_complete` nesta chamada ou retorne 1 e conclua depois em um callback global usando o token. Retornar sem fazer nenhuma das duas coisas recusa o login. |
 
 ## permissions
 

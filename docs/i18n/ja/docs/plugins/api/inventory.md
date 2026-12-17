@@ -131,7 +131,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 177 | 1.0 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);

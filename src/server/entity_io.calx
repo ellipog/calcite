@@ -282,6 +282,23 @@ impl PendingEntityWrites {
         return self.take_ready_all(false, 0)
     }
 
+    fn take_gated(mut self) -> List<PendingEntityWrite> {
+        var out = List<PendingEntityWrite>()
+        var wait = List<PendingEntityWrite>()
+        while let w = self.list.pop() {
+            if w.need != 0 {
+                out.push(w)
+            } else {
+                wait.push(w)
+            }
+        }
+        out.reverse()
+        wait.reverse()
+        self.list = wait
+        self.rebuild_index()
+        return out
+    }
+
     pub fn take_ready_all(mut self, gated: bool, durable: u64) -> List<PendingEntityWrite> {
         var out = List<PendingEntityWrite>()
         var wait = List<PendingEntityWrite>()
@@ -713,21 +730,21 @@ impl EntityIoState {
         return true
     }
 
-    // Drains every pending write (including held gated entries) on `Ask.Close`, mirroring
-    // `ChunkJobs`'s `write_out()` so shutdown never drops entity saves (CAL-1761).
-    fn write_all_unconditional(mut self) -> bool {
+    // On close, drain held gated writes even if the rescue journal fails. Keep the failure
+    // status for the remaining writes and outstanding probes.
+    fn write_all_on_close(mut self) -> bool {
         while self.flush_one_pending_region() {}
         if self.writes.is_empty() {
             return true
         }
-        if not self.journal_pending_with(true) {
+        let journaled = self.journal_pending_with(true)
+        let batch = if journaled { self.writes.take_all() } else if self.gated { self.writes.take_gated() } else {
             return false
         }
-        let batch = self.writes.take_all()
         if not batch.is_empty() {
             self.flush_batch(batch)
         }
-        return true
+        return journaled
     }
 
     // Caps `self.writes` at `WRITE_HARD_CAP` while `EntityGate` is in a latched failure state
@@ -1556,7 +1573,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             }
         },
         Ask.Close => {
-            let wrote = s.write_all_unconditional()
+            let wrote = s.write_all_on_close()
             let good = wrote and s.base_good()
             while let (need, wto) = s.waiting_flushes.pop() {
                 var wreply = wto

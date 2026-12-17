@@ -131,7 +131,7 @@ Fecha um menu que `inventory_open_virtual` abriu, como se o jogador o fechasse, 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | region | `virtual` | `virtual` | independente da versão do protocolo |
+| 177 | 1.0 | region | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);

@@ -126,6 +126,7 @@ Un jugador está a punto de teletransportarse.
 | `from` | `vec3` | no | La posición actual del jugador. |
 | `to` | `vec3` | sí | La posición a la que va el jugador. |
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
 
 ## player_change_world
 
@@ -168,6 +169,7 @@ Un jugador envió un mensaje de chat firmado. Se puede cancelar u ocultar con la
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `message` | `str` | no | El mensaje. |
 | `filter_mask` | `nbt` | sí | La máscara de filtro de vanilla: `type` y, si es parcial, `mask` como arreglo de enteros largos. Opcional. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Identificadores de jugadores que no deben recibir el mensaje. Una lista ausente o vacía no excluye a nadie. Reemplazarla sustituye las exclusiones anteriores. Se puede excluir al remitente. Los identificadores duplicados, caducados o que no correspondan a jugadores no tienen efecto. Opcional. |
 
 ## command_preprocess
 

@@ -537,13 +537,50 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 
 Devuelve 0 si la operación se completa correctamente.
 
+## player_prefix
+
+Lee el prefijo efectivo de la instantánea del jugador, con las capas temporales antes del prefijo base. No incluye el formato del equipo ni las escrituras pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+
+Resultado: `bytes`. El prefijo como componente de texto NBT, o un componente vacío si no hay prefijo.
+
+## player_set_prefix_layer
+
+Encola una capa temporal para el complemento que llama. La capa añadida más recientemente va primero; actualizarla no cambia su posición. Las capas preceden al prefijo base y se eliminan al desconectarse el jugador o al descargar o recargar correctamente el complemento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+| `prefix` | `str` | Marcado de hasta 256 bytes, o vacío para borrar solo tu capa. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## connection_player
 
 El jugador de la conexión actual durante el juego, por ejemplo quien envió una carga útil personalizada. Su identificador tiene la misma ranura y generación que la conexión.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 171 | 1.0 | net | ninguna | `core` | independiente de la versión del protocolo |
+| 174 | 1.0 | net | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
@@ -561,7 +598,7 @@ El comerciante cuyo menú de comercio tiene abierto un jugador. `not_found` si n
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 175 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -579,7 +616,7 @@ Genera ofertas nuevas para el aldeano cuyo menú de comercio tiene abierto un ju
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 176 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
@@ -597,7 +634,7 @@ Tras una llamada exitosa, da puntos de experiencia a un jugador vivo de esta reg
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 178 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);

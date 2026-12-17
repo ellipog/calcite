@@ -131,7 +131,7 @@ Closes a menu `inventory_open_virtual` opened, as the player closing it would, w
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+| 177 | 1.0 | region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);

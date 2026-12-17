@@ -88,6 +88,8 @@ cd server
 ./calcite
 ```
 
+在 Windows 上，请运行压缩包中的 `.\start.cmd`，不要直接运行 `calcite.exe`。将两个文件放在同一目录，以便脚本在更新中断后恢复可执行文件。如果服务或面板要求指定可执行程序，请通过 `cmd.exe /c` 运行脚本。已有安装需从较新的 Windows 压缩包复制该脚本，服务端内置更新程序不会安装它。
+
 首次启动时，服务端会生成包含全部原版默认项的 `server.properties` 和 `eula.txt`，随后退出（与原版行为一致）。同意 [Minecraft EULA](https://aka.ms/MinecraftEULA) 后，在 `eula.txt` 中设置 `eula=true` 并再次启动。此时服务端会：
 
 - 生成包含 Calcite 专用配置项的 `calcite.properties`（见[配置](configuration.md)）；
