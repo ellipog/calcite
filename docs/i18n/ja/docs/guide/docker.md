@@ -33,6 +33,8 @@ docker stop -t 60 calcite
 | `26.3` | 古い Minecraft バージョン向けのメンテナンスブランチで公開された最新のビルドを指します |
 | `26.3-2026-12-13` | メンテナンスブランチの特定のリリース |
 
+x86-64-v3（AVX2 を含む）に対応していない x86-64 ホストでは、`ghcr.io/ellipog/calcite:nightly-legacy` または `nightly-2026-12-16-legacy` のような日付付きタグを使います。`-legacy` は AMD64 専用で、Legacy（`x86-64-v2`）アーカイブがあるリリースにだけ公開されます。
+
 `latest` タグはありません。プレイヤーがいるサーバーでは日付付きのタグを使ってください。まったく同じイメージが必要な場合は、`ghcr.io/ellipog/calcite@sha256:<digest>` のようにイメージのダイジェストで固定してください。ナイトリーは Calcite のテストを通過しただけのビルドなので、新しいものに移る前にワールドをバックアップしてください。
 
 更新するには、コンテナを停止・削除し、新しいタグと同じボリュームで作り直します。
@@ -155,6 +157,9 @@ docker compose down
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`26.3` のように Calcite のビルドがある Minecraft バージョンを指定すると、そのバージョンの最新ビルドをインストールします。ビルドのないバージョンではインストールが失敗し、あるバージョンの一覧を表示します |
 | `CALCITE_BUILD` | `latest` | `nightly-2026-12-13` や `nightly-26.3` のようなリリースタグを指定すると、`MINECRAFT_VERSION` にかかわらずそのリリースをインストールします。`latest` では `MINECRAFT_VERSION` で決まります |
+| `CALCITE_CPU` | `auto` | x86-64 では、`auto` が x86-64-v3 への対応を確認し、非対応なら Legacy を選びます。`standard` は x86-64-v3、`legacy` は x86-64-v2 を指定します。ARM64 には影響しません |
+
+`CALCITE_CPU` を変更したら再インストールしてください。古い 26.3 ビルドなど、選んだリリースに Legacy アーカイブがない場合は、アーカイブのあるリリースを選ぶか、x86-64-v3 に対応するホストでのみ `standard` を使ってください。
 
 egg は起動のたびに `server.properties` の `server-ip` を `0.0.0.0` に、`server-port` と `query.port` をサーバーに割り当てられたポートに設定します。
 

@@ -33,10 +33,11 @@ import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
     return String(#"
-import calcite.{AbiError, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
 import calcite.attrs.{command, on, override, plugin}
-import calcite.kit.{Event, Text}
+import calcite.kit.{Event, Text, to_bytes}
 import std.bytes
+import std.nbt.{Tag}
 
 @plugin(id: "policy")
 pub struct Policy {
@@ -45,6 +46,43 @@ pub struct Policy {
     announce: Announce
     console: Console
     reject: Reject
+    preprocess: Preprocess
+    teleporting: Teleporting
+}
+
+@on("command_preprocess")
+pub fn preprocess(token: u64, event: Event) ! AbiError {
+    let Tag.String(line) = event.fields.find(String("command")) else return
+    if event.player("player") == none {
+        let ctx = GlobalCtx { token: token }
+        if line == "say hook-console-original" {
+            try ctx.event_set_field("command", to_bytes(Tag.String("say hook-console-rewritten")))
+        } else if line == "say hook-console-cancel" {
+            try Event.cancel(ctx, true)
+        }
+    } else {
+        let ctx = RegionCtx { token: token }
+        if line == "say hook-player-original" {
+            try ctx.event_set_field("command", to_bytes(Tag.String("say hook-player-rewritten")))
+        } else if line == "say hook-player-cancel" {
+            try Event.cancel(ctx, true)
+        }
+    }
+}
+
+@on("player_teleport")
+pub fn teleporting(ctx: RegionCtx, event: Event) ! AbiError {
+    let to: Vec3? = event.get("to")
+    let from: Vec3? = event.get("from")
+    let cause: i32? = event.get("cause")
+    if cause != some(i32.wrap(TELEPORT_CAUSE_COMMAND)) or from == none { return }
+    if let at = to {
+        if at.x == 5.0 {
+            try Event.cancel(ctx, true)
+        } else if at.x == 6.0 {
+            try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(7.0), Tag.Double(at.y), Tag.Double(at.z)])))
+        }
+    }
 }
 
 @command("announce")
@@ -90,6 +128,32 @@ pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
         return [0]
     }
     return if input[8..] == String("minecraft.command.give").to_bytes() { [1u8] } else { [0u8] }
+}
+"#)
+}
+
+fn events_only() -> String {
+    return String(#"
+import calcite.{GlobalCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "events_only")
+pub struct EventsOnly {
+    preprocess: Preprocess
+}
+
+@on("command_preprocess")
+pub fn preprocess(ctx: GlobalCtx, event: Event) {
+    let Tag.String(line) = event.fields.find(String("command")) else return
+    if line == "say hook-events-original" {
+        if let err(e) = ctx.event_set_field("command", to_bytes(Tag.String("say hook-events-rewritten"))) {
+            assert(e.code == STATUS_MISSING_CAPABILITY)
+        }
+    } else if line == "say hook-events-cancel" {
+        Event.cancel(ctx, true)!
+    }
 }
 "#)
 }
@@ -284,9 +348,10 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(scratch.copy(), "{id}.calx"), code.copy())!
-    let deps = if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
+    let deps = if id == "events_only" { "[dependencies]\npolicy = \"*\"\nranks = \"*\"\n" } else if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
     let command_caps = if id == "policy" { ", \"commands\", \"console\"" } else { "" }
-    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\", \"events\"{command_caps}]\n{deps}")!
+    let caps = if id == "events_only" { String(#""events""#) } else { "\"providers\", \"modded_clients\", \"events\"{command_caps}" }
+    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{deps}")!
     var args: List<String> = [String("build")]
     if wasm {
         args.push(String("--target"))
@@ -300,7 +365,7 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
 }
 
 fn exercise(scratch: String, wasm: bool, pinned: bool) {
-    var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy"] }
+    var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy", "events_only"] }
     settings.budgets.tick_ms = 5000
     if wasm {
         var notes = List<String>()
@@ -316,7 +381,7 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
     }
     var host = PluginHost.start(settings, [])
     if host.bindings.permissions == none { panic("provider failed to load: {host.take_notices()}") }
-    let order: List<String> = if wasm { ["ranks", "policy"] } else { ["policy", "ranks"] }
+    let order: List<String> = if wasm { ["ranks", "policy", "events_only"] } else { ["policy", "ranks", "events_only"] }
     assert(host.load_order == order, "claims must coexist: {host.take_notices()}")
     let winner = if pinned { String("ranks") } else { String("policy") }
     let other = if pinned { String("policy") } else { String("ranks") }
@@ -411,6 +476,7 @@ pub fn main() {
             make_dir_all(plugins.copy())!
             build(join(scratch.copy(), "ranks"), plugins, wasm, "ranks", provider(wasm))
             build(join(scratch.copy(), "policy"), plugins, wasm, "policy", sdk_provider())
+            build(join(scratch.copy(), "events_only"), plugins, wasm, "events_only", events_only())
             write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\", \"console\"]\n"))!
         }
         if let root = publish {
