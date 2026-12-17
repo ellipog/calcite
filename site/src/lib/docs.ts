@@ -2,6 +2,7 @@
 
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
 import { docs, GUIDE, type Doc } from '@/lib/repo';
+import { PLUGIN_DOCS } from '@/lib/site';
 
 export const docHref = (d: Doc, locale: Locale = DEFAULT_LOCALE) => localePath(locale, d.slug ? `/docs/${d.slug}` : '/docs');
 
@@ -10,7 +11,7 @@ export function routes(locale: Locale = DEFAULT_LOCALE): Record<string, string> 
 	const r: Record<string, string> = {
 		[GUIDE.replace(/\/README\.md$/, '')]: localePath(locale, '/docs'),
 		[GUIDE]: localePath(locale, '/docs'),
-		'plugins/samples/README.md': localePath(locale, '/plugins'),
+		'plugins/samples/README.md': localePath(locale, PLUGIN_DOCS),
 	};
 	for (const d of docs(locale)) {
 		r[d.path] = docHref(d, locale);
