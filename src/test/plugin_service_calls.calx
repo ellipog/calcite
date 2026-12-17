@@ -878,6 +878,14 @@ fn takes(host: mut PluginHost, id: str, before: u64, after: u64) {
     assert(host.set_call_time(id, before, after), "{id}: no set clock, or no such plugin")
 }
 
+fn service_calls(host: PluginHost, id: str) -> u64 {
+    return host.plugins[host.find(String(id))!].stats.value.handlers[SLOT_SERVICE].calls
+}
+
+fn desk_charge(host: PluginHost) -> u64 {
+    return host.plugins[host.find("desk")!].guard.metrics().busy_ns
+}
+
 // Each service in a chain on the same tick budget as the desk, the last with far more work than
 // that budget holds: it stops at the cap its callers' time leaves it and answers
 // `budget_exceeded`, and nobody is at fault, at any depth. Nor is anybody when the desk spends a
@@ -889,12 +897,18 @@ fn equal_budgets(dir: String, wasm: bool) {
     var lines = List<String>()
     var faulted = List<String>()
     takes(mut host, "bank", 0, 10000000)
+    var cap = 9000000u64
     for path in ["spin", "hop1,spin", "hop1,hop2,spin", "hop1,hop2,hop3,spin"] {
+        let calls = service_calls(host, "bank")
+        let charge = desk_charge(host)
         faulted.extend(task(mut host, 22, "{path},50000000".to_bytes(), mut lines))
+        assert(service_calls(host, "bank") - calls == 1, "{path}: bank was not called once")
+        let spent = desk_charge(host) - charge
+        assert(spent == cap, "{path}: desk charged {spent} ns, expected {cap}")
+        cap -= 1000000
     }
-    // The desk's fifth is two milliseconds on the set clock, and a fifth of its fuel's turns: a
-    // WASM desk's measured, as what a turn costs depends on how its module was built, and 1500000
-    // of a native desk's, one tick each wherever it's built.
+    // The desk spends two milliseconds on the set clock and 1500000 native fuel ticks.
+    // Measure the WASM turns for two milliseconds of fuel because their cost varies by build.
     var first = 1500000u64
     if wasm {
         takes(mut host, "bank", 0, 0)
@@ -902,7 +916,12 @@ fn equal_budgets(dir: String, wasm: bool) {
         takes(mut host, "bank", 0, 10000000)
     }
     takes(mut host, "desk", 2000000, 0)
+    let calls = service_calls(host, "bank")
+    let charge = desk_charge(host)
     faulted.extend(task(mut host, 28, "{first},50000000".to_bytes(), mut lines))
+    assert(service_calls(host, "bank") - calls == 1, "equal: bank was not called once after the desk spun")
+    let spent = desk_charge(host) - charge
+    assert(spent == 9000000, "equal: desk charged {spent} ns after spinning, expected 9000000")
     var wrong = List<String>()
     let want: List<String> = [String("spun [1, 15]"), "spun [1, 1, 15]", "spun [1, 1, 1, 15]", "spun [1, 1, 1, 1, 15]"]
     let last = if lines.len() == 5 { lines[4].copy() } else { String() }
@@ -924,8 +943,13 @@ fn relay(dir: String, wasm: bool) {
     takes(mut host, "bank", 0, 5000000)
     let turns = if wasm { "50000000" } else { "500000000" }
     var lines = List<String>()
+    let calls = service_calls(host, "bank")
+    let charge = desk_charge(host)
     let faulted = task(mut host, 22, "hop1,spin,{turns}".to_bytes(), mut lines)
     var wrong = List<String>()
+    if service_calls(host, "bank") - calls != 1 { wrong.push(String("bank was not called once")) }
+    let spent = desk_charge(host) - charge
+    if spent != 1000000 { wrong.push("desk charged {spent} ns, expected 1000000") }
     if lines != [String("spun [1, 1, 15]")] { wrong.push("answered: {lines}") }
     if not faulted.is_empty() { wrong.push("faulted: {faulted}") }
     let left = counts(host, ["desk", "hop1", "bank"])
@@ -1023,16 +1047,22 @@ fn timings(dir: String, wasm: bool) {
 
 // A service with far more work than its caller's ten milliseconds stops at its cap and answers
 // `budget_exceeded`, and nobody is at fault: no trap in a WASM caller, and the desk's next calls
-// reach the service (CAL-1760). On the set clock the stop takes 20 ms, past its cap and the grace,
+// reach the service (CAL-1760). On the set clock the stop takes 20 ms, past its cap and the 2 ms service grace,
 // as a stall might make it: stopped at its cap, it still isn't at fault (CAL-2049).
 fn capped(dir: String) {
     var host = budgeted(dir.copy(), "capped", [("desk", 10), ("bank", 1000)], set_clock: true)
     var lines = List<String>()
     takes(mut host, "bank", 0, 20000000)
+    let calls = service_calls(host, "bank")
+    let charge = desk_charge(host)
     var faulted = task(mut host, 22, "spin,50000000".to_bytes(), mut lines)
+    let capped_calls = service_calls(host, "bank") - calls
+    let spent = desk_charge(host) - charge
     takes(mut host, "bank", 0, 0)
     for _ in 0..3 { faulted.extend(task(mut host, 15, [], mut lines)) }
     var wrong = List<String>()
+    if capped_calls != 1 or service_calls(host, "bank") - calls != 4 { wrong.push(String("bank was not called once at the cap and three times afterward")) }
+    if spent != 9000000 { wrong.push("desk charged {spent} ns, expected 9000000") }
     if lines != [String("spun [1, 15]"), "bank [0]", "bank [0]", "bank [0]"] { wrong.push("answered: {lines}") }
     if not faulted.is_empty() { wrong.push("faulted: {faulted}") }
     let left = counts(host, ["desk", "bank"])
@@ -1181,8 +1211,8 @@ const WASM_ROUTE_PARTS: [str; 2] = ["routes-wasm-record", "routes-wasm-replay"]
 // the sleeper's write, which the sleeper's sleep takes past the backstop of the relay's cap, or
 // doesn't with `CALCITE_SLEEPER_FAST`; then read it back. The tight pair has a desk on ten
 // milliseconds ask the sleeper, then spend a fifth of its time, recorded on the set clock, where
-// that fifth is two milliseconds exactly (CAL-2049): replayed slow on the real clock, the desk is
-// charged what the recording charged it, not the sleep. The WASM pair has the bank on five
+// that fifth is two milliseconds exactly (CAL-2049). The replay gives the sleeper 200 ms on the
+// set clock too: the desk is charged what the recording charged it, not the sleep. The WASM pair has the bank on five
 // milliseconds of time, with fuel to spare, spin far longer replayed than recorded: the replay's
 // own clock doesn't stop it, the recording's verdict decides.
 fn routes(dir: String, name: str) {
@@ -1191,9 +1221,10 @@ fn routes(dir: String, name: str) {
     let log = join(dir.copy(), "routes{kind}.log")
     let seen = join(dir.copy(), "routes{kind}.txt")
     let budgets: List<(str, i32)> = if kind == "-tight" { [("desk", 10), ("sleeper", 1000)] } else if kind == "-wasm" { [("desk", 1000), ("bank", 5)] } else { [("desk", 1000), ("hop1", 5), ("sleeper", 1000)] }
-    let set_clock = kind == "-tight" and not replay
+    let set_clock = kind == "-tight"
     var host = budgeted(dir.copy(), name, budgets, if kind == "-wasm" { 1000000000000u64 } else { 0u64 }, set_clock)
     if set_clock { takes(mut host, "desk", 0, 2000000) }
+    if set_clock and replay { takes(mut host, "sleeper", 0, 200000000) }
     var link = if replay { Link.replay(read(log.copy())!)! } else { Link.record(Net.new()!) }
     // The clock's decisions of the desk's own calls go in the same log, beside the routes, as a
     // server's recording keeps them, and each replays as the other has it (CAL-1737).
@@ -1212,7 +1243,10 @@ fn routes(dir: String, name: str) {
     var faulted = List<String>()
     var ids: List<str> = ["desk", "hop1", "sleeper"]
     if kind == "-tight" {
+        let charge = desk_charge(host)
         faulted = task(mut host, 31, "1500000".to_bytes(), mut lines)
+        let spent = desk_charge(host) - charge
+        assert(spent == 2000000, "{name}: desk charged {spent} ns, expected 2000000")
         ids = ["desk", "sleeper"]
     } else if kind == "-wasm" {
         let turns = if replay { "50000000" } else { "1000" }
@@ -1403,6 +1437,8 @@ fn budget(dir: String, desk_ms: i32) {
     host.use_set_clock()
     let desk = host.find("desk")!
     let bank = host.find("bank")!
+    takes(mut host, "vault", 0, u64.wrap(desk_ms + 1) * 1000000)
+    let bank_calls = service_calls(host, "bank")
     var lines = List<String>()
     var desk_faults = List<String>()
     for target in [20u64, 21] {
@@ -1411,8 +1447,12 @@ fn budget(dir: String, desk_ms: i32) {
             takes(mut host, "desk", 0, 60000000)
         }
         host.new_tick()
+        let charge = desk_charge(host)
         let result = host.call(desk, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, [])
-        if let f = result.fault { desk_faults.push("{target} {kind_of(f.kind)} {f.message}") }
+        if target == 20 {
+            assert(desk_charge(host) == charge, "the desk was charged for the vault's fault")
+        }
+        if let f = result.fault { desk_faults.push("{target} {kind_of(f.kind)}") }
         for n in host.take_notices() {
             match n {
                 Notice.Log(_, _, text) => lines.push(text.copy()),
@@ -1427,7 +1467,8 @@ fn budget(dir: String, desk_ms: i32) {
     // it after.
     lines.retain(|l| l != "spent")
     assert(lines == [String("vault faulted: Panicked"), "report [20]"], "budget: {lines}")
-    assert(desk_faults.len() == 1 and desk_faults[0].starts_with("21 "), "the desk's faults: {desk_faults}")
+    assert(desk_faults == [String("21 OverBudget")] or desk_faults == [String("21 OutOfFuel")], "the desk's faults: {desk_faults}")
+    assert(service_calls(host, "bank") > bank_calls, "the desk's bank calls never entered the bank")
     let blamed = host.plugins[bank].guard.faults
     assert(blamed == 0 and not host.plugins[bank].guard.disabled and host.plugins[bank].enabled, "the bank was blamed: {blamed} faults")
     let left = host.plugins[bank].guard.budget_ms(Budget.Tick)
