@@ -10,7 +10,7 @@ import { useLocale } from '@/components/locale-provider';
 import { LangSwitcher } from '@/components/site/lang-switcher';
 import { cn } from '@/lib/cn';
 import { stripLocale } from '@/lib/i18n/config';
-import { SITE } from '@/lib/site';
+import { PLUGIN_STORE, SITE } from '@/lib/site';
 
 const on = (path: string, href: string) => path === href || path.startsWith(href + '/');
 
@@ -35,7 +35,7 @@ export function SiteHeader() {
 	const nav = [
 		{ base: '/docs', label: dict.nav.docs },
 		{ base: '/benchmarks', label: dict.nav.benchmarks },
-		{ base: '/plugins', label: dict.nav.plugins },
+		{ base: PLUGIN_STORE, label: dict.nav.plugins },
 		{ base: '/profile', label: dict.nav.profiler },
 		{ base: '/download', label: dict.nav.download },
 	] as const;

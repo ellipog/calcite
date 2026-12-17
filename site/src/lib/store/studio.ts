@@ -6,7 +6,7 @@
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
 import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -270,6 +270,7 @@ export interface Draft {
 	license: string;
 	/** Markdown, written to description_file. */
 	description: string;
+	translations: Translations;
 	/** How the plugin's commands are used, each from `/`. */
 	commands: string[];
 	trailer: string;
@@ -296,6 +297,7 @@ export const emptyDraft = (): Draft => ({
 	issues: '',
 	license: '',
 	description: '',
+	translations: {},
 	commands: [],
 	trailer: '',
 	calcite: '',
@@ -313,8 +315,9 @@ export const PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 export const TEXT_MAX = 256;
 export const NAME_MAX = 100;
 export const DESCRIPTION_FILE = 'assets/description.md';
+export const TRANSLATIONS_FILE = 'assets/translations.json';
 /** The Minecraft version this Calcite serves, and its protocol. */
-export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
+export const MINECRAFT = { version: '26.4.1', protocol: 779 } as const;
 
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
@@ -420,6 +423,7 @@ export function directoryToml(d: Draft): string {
 		if (d[key].trim()) lines.push(`${key} = ${tomlString(d[key].trim())}`);
 	}
 	if (d.description.trim()) lines.push(`description_file = ${tomlString(DESCRIPTION_FILE)}`);
+	if (Object.keys(translationsOf(d.translations)).length) lines.push(`translations_file = ${tomlString(TRANSLATIONS_FILE)}`);
 	if (d.commands.length) lines.push(`commands = ${tomlList(d.commands)}`);
 	if (d.trailer.trim()) lines.push(`trailer = ${tomlString(d.trailer.trim())}`);
 	if (d.port) {
@@ -453,6 +457,7 @@ export function draftOf(v: unknown): Draft | null {
 		issues: text(p.issues),
 		license: text(p.license),
 		description: text(p.description),
+		translations: translationsOf(p.translations),
 		commands: Array.isArray(p.commands) ? p.commands.filter((c): c is string => typeof c === 'string') : [],
 		trailer: text(p.trailer),
 		calcite: text(p.calcite),
@@ -469,6 +474,7 @@ export function draftOf(v: unknown): Draft | null {
  *  the revision it was read at. An empty field goes as null, which clears it. */
 export function fieldsOf(d: Draft): Record<string, unknown> {
 	const or = (s: string) => s.trim() || null;
+	const translations = translationsOf(d.translations);
 	return {
 		...(d.revision > 0 ? { revision: d.revision } : { kind: d.port ? 'port' : 'plugin' }),
 		name: d.name.trim(),
@@ -480,6 +486,7 @@ export function fieldsOf(d: Draft): Record<string, unknown> {
 		issues: or(d.issues),
 		license: or(d.license),
 		description: d.description.trim() ? d.description : null,
+		translations: Object.keys(translations).length ? translations : null,
 		commands: d.commands.length ? d.commands : null,
 		trailer: or(d.trailer),
 		calcite: or(d.calcite),
