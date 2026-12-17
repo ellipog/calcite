@@ -17,6 +17,14 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 - CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`, and fails when the PR text or a changed file names or links the private task tracker (write task IDs such as `CAL-163` as plain text); `Format` runs `calx fmt --check` on changed Calx files; `i18n parity` runs `calx tools/check_i18n.calx` across server translations, `calcite.properties` descriptions, console `Look.Words` logs, and translated docs; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
 - `Rig` CI runs against the newest complete `v*` release of `ellipog/calx` on both PRs and `main` pushes. If a PR needs a Calx commit that is newer than the newest complete release, put that commit's full 40-character lowercase hex SHA (alone, with an optional trailing newline) in `.github/calx-min-commit`. CI then builds that commit from source (cached per OS and SHA) until `ellipog/calx` publishes a complete `v*` release containing it, at which point `.github/calx-min-commit` retires automatically with no cleanup PR required. Any malformed file, unknown SHA, or failed comparison stops `Plan` with an error.
 
+### Group related changes
+
+- Aim for one PR per area or kind of fix, not one per call site. For example, group NBT numeric getter fixes, entity index lookups, or management WebSocket fixes. If you're preparing dozens of PRs, combine related changes into fewer PRs. There is no cap on open PRs, and a small PR is fine for a one-off bug.
+- Keep each PR focused on one theme. Test each behavior change, including the case where it differs from Vanilla. For parity claims, name the Vanilla class and method you checked in `## Details`.
+- Before opening a PR, check it against main and your other open PRs. Rebase if needed and combine overlapping work rather than opening competing PRs.
+- For performance changes, use a benchmark on a representative world or Rig fixture. A synthetic microbenchmark alone isn't enough to show a server-level improvement.
+- The same verification standards apply to AI-assisted changes. You are responsible for checking and testing what you submit.
+
 ## Performance charts
 
 `site/scripts/chart.tsx` renders Calcite-styled cobalt-on-paper PNG charts across 12 panel types (`bar`, `compare`, `line`, `columns`, `breakdown`, `range`, `delta`, `waterfall`, `scatter`, `heatmap`, `histogram`, `table`), with multi-panel layouts (`layout` or arbitrary `rowsLayout`), KPI stat strips, reference lines, log axes, spread bands, annotations, CSV input, and batch mode:
