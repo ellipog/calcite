@@ -880,7 +880,7 @@ fn wasm_clock_after_reload(run: String, fixtures: String, wasm: String) {
 // its own verdict, not the slow task's, and the tape keeps each call's own.
 fn verdicts_never_carry_over(run: String, fixtures: String) {
     let skipped = Clocked { ms: 0, fault: CLOCK_NONE }
-    let clean = Clocked { ms: 5, fault: CLOCK_NONE }
+    let clean = Clocked { ms: 50, fault: CLOCK_NONE }
     for taped in [true, false] {
         let name = if taped { "stall-taped" } else { "stall-live" }
         var host = scene_host(run.copy(), fixtures.copy(), String("stall"), name, none, 5, 1000, 60, false)
@@ -895,6 +895,7 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
         host.new_tick()
         let second = stall(mut host, staller, name)
         host.new_tick()
+        host.plugins[staller].guard.budgets.tick_ms = 50
         let mob_clean = mob_once(mut host, staller)
         assert(mob_clean.ms == clean.ms and mob_clean.fault == clean.fault, "{name}: a clean mob AI call's own record: {mob_clean.ms} ms, verdict {mob_clean.fault}")
         let tape = host.take_clocks()
@@ -1072,23 +1073,48 @@ fn mob_once(host: mut PluginHost, plugin: usize) -> Clocked {
 }
 
 fn verdicts_clear_after_return(host: mut PluginHost, plugin: usize, name: str, status: i32) {
-    host.new_tick()
-    // An over-budget verdict on a call that returns normally leaves the WASM instance usable.
-    host.force_clock(plugin, some(Clocked { ms: 50, fault: CLOCK_OVER }))
-    let slow = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
-    assert(slow.ran and slow.status == some(status) and slow.fault!.kind == FaultKind.OverBudget, "{name}: the first call must return but go over budget")
-    assert(host.plugins[plugin].guard.clock().fault == CLOCK_OVER)
+    host.use_set_clock()
+    host.plugins[plugin].guard.budgets.tick_ms = 50
+    let over = Clocked { ms: 50, fault: CLOCK_OVER }
+    let skipped = Clocked { ms: 0, fault: CLOCK_NONE }
+    let clean = Clocked { ms: 50, fault: CLOCK_NONE }
+    for taped in [false, true] {
+        if taped { host.record_clocks() }
+        host.new_tick()
+        // An over-budget verdict on a call that returns normally leaves the WASM instance usable.
+        assert(host.set_call_time(name, 0, 60000000))
+        let slow = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(slow.ran and slow.status == some(status) and slow.fault != none and slow.fault!.kind == FaultKind.OverBudget, "{name}: the first call must return but go over budget")
+        assert(host.plugins[plugin].guard.clock().fault == CLOCK_OVER)
 
-    // Do not take the first verdict: the skipped call must clear it itself.
-    let skipped = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
-    assert(not skipped.ran and skipped.fault == none, "{name}: expected the spent budget to skip the call")
-    let clock = host.plugins[plugin].guard.clock()
-    assert(clock.ms == 0 and clock.fault == CLOCK_NONE and clock.fuel == -1, "{name}: the skipped call kept the previous verdict")
+        // Do not take the first verdict: the skipped call must clear it itself.
+        let mob_skipped = mob_once(mut host, plugin)
+        assert(mob_skipped.ms == 0 and mob_skipped.fault == CLOCK_NONE and mob_skipped.fuel == -1, "{name}: the skipped mob AI call kept the previous verdict")
+        let spent = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(not spent.ran and spent.fault == none, "{name}: expected the spent budget to skip the call")
+        let clock = host.plugins[plugin].guard.clock()
+        assert(clock.ms == 0 and clock.fault == CLOCK_NONE and clock.fuel == -1, "{name}: the skipped call kept the previous verdict")
 
-    host.new_tick()
-    let clean = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
-    assert(clean.ran and clean.status == some(status) and clean.fault == none, "{name}: the next tick's call must run cleanly")
-    assert(host.take_clock(plugin).fault == CLOCK_NONE)
+        host.new_tick()
+        let again = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(again.ran and again.status == some(status) and again.fault != none and again.fault!.kind == FaultKind.OverBudget)
+        host.new_tick()
+        assert(host.set_call_time(name, 0, 0))
+        host.bindings.mob = some(mob_call())
+        let healthy = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        host.bindings.mob = none
+        assert(healthy.ran and healthy.status == some(status) and healthy.fault == none, "{name}: the next tick's call must run cleanly")
+        let mob_clean = host.take_clock(plugin)
+        assert(mob_clean.ms == 50 and mob_clean.fault == CLOCK_NONE and mob_clean.fuel == -1, "{name}: the next tick's mob AI call must run cleanly")
+        let tape = host.take_clocks()
+        if taped {
+            var want: List<u8> = [CPU_MARK]
+            want.extend(encode([Decision.Call(over), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(over), Decision.Call(clean)]))
+            assert(tape == want, "{name}: the tape doesn't keep each call's own verdict")
+        } else {
+            assert(tape.is_empty(), "{name}: a host with no tape kept verdicts")
+        }
+    }
 }
 
 fn foreign_verdicts(run: String) {
@@ -1147,7 +1173,7 @@ fn exercise(dir: String, runtime: String) {
         var host = scene_host(run.copy(), fixtures.copy(), "stall", "wasm-verdict", some(lib.copy()), 50, 1000, 60, false)
         let i = host.find("staller")!
         assert(host.plugins[i].runtime == "wasm")
-        verdicts_clear_after_return(mut host, i, "wasm", 0)
+        verdicts_clear_after_return(mut host, i, "staller", 0)
         host.shutdown()
         wasm_stall_backstop(run.copy(), fixtures.copy(), lib.copy())
         wasm_import_deadline(run.copy(), fixtures.copy(), lib.copy())
