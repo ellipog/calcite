@@ -96,7 +96,7 @@ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
-import plugin.abi_v1.{Abilities as PluginAbilities}
+import plugin.abi_v1.{Abilities as PluginAbilities, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
@@ -1591,6 +1591,7 @@ struct LentLevel {
 struct NavigationNotice {
     entities: LevelEntities
     living: LivingFacts
+    restore_living: bool = false
     movement: MovementStates
     min_y: i32
     recomputed: u32 = 0
@@ -1609,9 +1610,7 @@ fn notify_navigation(addr: u64, level: Level) {
     var notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
     if let shared = level.shared_env() {
         let min_y = notice.value.min_y
-        let living = notice.value.living.copy()
-        let movement = notice.value.movement.copy()
-        if notice.value.entities.list.renavigate_changed(living, shared.value.facts, movement, level, min_y) {
+        if notice.value.entities.list.renavigate_changed(notice.value.living, shared.value.facts, notice.value.movement, level, min_y) {
             notice.value.recomputed += 1
         }
     }
@@ -25349,6 +25348,7 @@ impl Network {
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
                     online[i].entity_id = c.player.entity_id
                 }
+                online[i].merchant = self.plugin_merchant(online_slots[i])
             }
             snapshot = some(Shared(Owners.of_layout(layout, placed)))
         }
@@ -28392,12 +28392,28 @@ impl Network {
                 let slot = self.plugin_slot(raw, leaving) else return
                 _ = self.change_mode(slot, mode, leaving == some(raw))
             },
+            PlayerChange.MerchantReset(raw) => {
+                if leaving == some(raw) { return }
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.reset_merchant(mut c)
+                self.connections[slot] = some(c)
+            },
             PlayerChange.Heal(raw, amount) => {
                 let slot = self.plugin_slot(raw) else return
                 if let c = mut self.connections[slot] {
                     let (max_health, _) = player_maxes(c.player.attributes)
                     heal(mut c.player.entity_data, amount, max_health)
                 }
+            },
+            // `/xp add <player> <points> points`.
+            PlayerChange.Experience(raw, points) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.give_experience(mut c, points)
+                let d = c.player.dim
+                self.connections[slot] = some(c)
+                self.send_level_events(d)
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -35748,6 +35764,47 @@ impl Network {
             }
         }
         return true
+    }
+
+    // The merchant whose trading menu the player in `slot` has open, as `player_merchant` gives it.
+    fn plugin_merchant(self, slot: usize) -> PluginMerchant? {
+        let c = self.connections[slot] else return none
+        let trader = trader_of(c) else return none
+        let d = c.player.dim
+        if d >= self.entities.len() { return none }
+        let es = self.entities[d] else return none
+        let (villager, level, xp, job_site) = es.list.merchant_state(trader) else return none
+        let flags = (if villager { 1u32 } else { 0u32 }) | (if job_site { 2u32 } else { 0u32 })
+        return some(PluginMerchant { entity: mob_handle(trader), xp: if villager { xp } else { 0 }, level: if villager { level } else { 0 }, flags: flags })
+    }
+
+    // `player_merchant_reset`: the villager whose menu `con` has open, still valid, draws its
+    // offers again as `make_offers` first drew them, then trades on with them as it did, and the
+    // menu is sent again with their prices.
+    fn reset_merchant(mut self, con: mut Connection) {
+        let trader = trader_of(con) else return
+        if not self.merchant_valid(con, trader) or not self.items_ready() { return }
+        let d = con.player.dim
+        var es = self.take_entities(d)
+        var mob = es.list.lend_mob(trader) else {
+            self.put_entities(d, es)
+            return
+        }
+        var drawn = false
+        if mob.villager_merchant() {
+            let offers = self.draw_offers(d, mob, none)
+            mob.set_offers(offers)
+            let who = player_id(con)
+            mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
+            drawn = true
+        }
+        es.list.give_back_mob(mob)
+        self.put_entities(d, es)
+        if not drawn { return }
+        let (offers, level, xp) = self.entities[d]!.list.merchant_offers(trader) else return
+        let effects = self.resold(mut con)
+        self.menu_effects(mut con, effects)
+        self.send_offers(mut con, offers, level, xp, true)
     }
 
     // `AbstractVillager.stillValid` of the merchant `trader`'s menu the player has open (CAL-160):
@@ -63068,10 +63125,14 @@ impl Network {
         if self.dry != none or d >= self.entities.len() or self.entities[d] == none {
             return scope
         }
-        let living = self.living_facts.copy() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none }) else return scope
-        let movement = self.movement.copy() else return scope
+        if self.movement == none { return scope }
+        // The level has the entities until this write ends. Lend it their navigation
+        // tables too. A caller already holding the living facts gets them back itself.
+        let restore = self.living_facts != none
+        let living = self.living_facts.take() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none }) else return scope
+        let movement = self.movement.take()!
         let min_y = self.world.dims[d].min_y
-        scope.push(NavigationNotice { entities: self.entities[d].take()!, living: living, movement: movement, min_y: min_y })
+        scope.push(NavigationNotice { entities: self.entities[d].take()!, living: living, restore_living: restore, movement: movement, min_y: min_y })
         let addr = unsafe { u64(scope.as_ptr().addr()) }
         self.levels[d].navigation_notice = some((addr, notify_navigation))
         return scope
@@ -63081,8 +63142,12 @@ impl Network {
         var held = scope
         let notice = held.pop() else return 0
         self.levels[d].navigation_notice = none
-        let NavigationNotice { entities: entities, recomputed: recomputed, .. } = notice
+        let NavigationNotice { entities: entities, living: living, restore_living: restore, movement: movement, recomputed: recomputed, .. } = notice
         self.entities[d] = some(entities)
+        self.movement = some(movement)
+        if restore {
+            self.living_facts = some(living)
+        }
         return recomputed
     }
 
@@ -80334,6 +80399,10 @@ impl Network {
     }
 
     fn inventory_click_cancelled(mut self, con: mut Connection, slot: i32, button: i32, action: i32, contents: own List<Tag?>) -> bool {
+        let carried = match con.player.container {
+            some(open) => open.menu.carried.copy(),
+            none => con.player.menu.carried.copy(),
+        }
         let lent = self.lend_player(con)
         if not lent { return false }
         var fields = JavaHashMap<String, Tag>()
@@ -80341,6 +80410,7 @@ impl Network {
         fields.insert(String("slot"), Tag.Int(slot))
         fields.insert(String("button"), Tag.Int(button))
         fields.insert(String("action"), Tag.Int(action))
+        if let item = carried { fields.insert(String("carried"), item) }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_INVENTORY_CLICK, fields, true, some(contents))
         self.take_lent(mut con, lent)
         return outcome.cancelled
