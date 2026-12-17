@@ -9,6 +9,8 @@ import std.time.{Timestamp}
 
 const DEFAULT_REPO: str = "/opt/calcite-store"
 const DEFAULT_STATE: str = "/var/lib/calcite-store"
+const SHARED_REPO: str = "/srv/calcite/store-src"
+const SHARED_STATE: str = "/srv/calcite/store-state"
 const PINNED_CALX: str = "/opt/calcite-store-calx/bin/calx"
 const UID_DIRECTORY: str = "10001:10001"
 const UID_SITE: str = "1000:1000"
@@ -24,6 +26,10 @@ struct Store {
     bind: String
     http: String
     https: String
+    shared: bool
+    site_port: i64
+    directory_port: i64
+    media_port: i64
     tls: String
     build: String
     private: bool
@@ -138,6 +144,13 @@ fn settings(repo: String, state: String) -> Store ! String {
     }
     let bind = get(e, "STORE_BIND", "127.0.0.1")
     if bind != "127.0.0.1" and bind != "0.0.0.0" { fail "STORE_BIND must be 127.0.0.1 or 0.0.0.0" }
+    let mode = get(e, "STORE_MODE", "standalone")
+    if mode != "standalone" and mode != "shared" { fail "STORE_MODE must be standalone or shared" }
+    let shared = mode == "shared"
+    let site_port = if shared { try integer(e, "STORE_SITE_PORT", "8200", 8200, 8299) } else { 3000 }
+    let directory_port = if shared { try integer(e, "STORE_DIRECTORY_PORT", "8201", 8200, 8299) } else { 8640 }
+    let media_port = if shared { try integer(e, "STORE_MEDIA_PORT", "8202", 8200, 8299) } else { 8641 }
+    if site_port == directory_port or site_port == media_port or directory_port == media_port { fail "use distinct Store upstream ports" }
     let target = get(e, "STORE_BACKUP_TARGET")
     if target.starts_with("-") or not safe(target.copy(), "_-/:.") { fail "invalid STORE_BACKUP_TARGET" }
     return Store {
@@ -145,6 +158,7 @@ fn settings(repo: String, state: String) -> Store ! String {
         site: site, downloads: downloads, media: media, bind: bind,
         http: "{try integer(e, "STORE_HTTP_PORT", "80", 1, 65535)}",
         https: "{try integer(e, "STORE_HTTPS_PORT", "443", 1, 65535)}",
+        shared: shared, site_port: site_port, directory_port: directory_port, media_port: media_port,
         tls: tls, build: build, private: private_flag == "1",
         id: try checked(get(e, "STORE_DIRECTORY_ID", "dev"), "_-", "STORE_DIRECTORY_ID"),
         online: try checked(get(e, "STORE_ONLINE_KEY_ID", "dev-online"), "_-", "STORE_ONLINE_KEY_ID"),
@@ -191,13 +205,15 @@ fn own_by(file: String, owner: str) ! String {
 }
 
 fn compose(s: Store, rev: String, argv: List<String>) -> Command {
+    let mode = if s.shared { String("shared") } else { String("standalone") }
     var all: List<String> = [String("compose"), String("--env-file"), String("/dev/null"), String("--project-name"), s.project.copy(),
-        String("-f"), "{s.repo}/deploy/store/compose.yaml"]
+        String("-f"), "{s.repo}/deploy/store/compose.yaml", String("-f"), "{s.repo}/deploy/store/compose.{mode}.yaml"]
     for arg in argv { all.push(arg.copy()) }
     var call = cmd("docker", all)
     call = call.env(String("STORE_STATE"), s.state.copy()).env(String("STORE_REVISION"), rev)
     call = call.env(String("STORE_BUILD"), s.build.copy())
     call = call.env(String("CALCITE_INTERNAL"), if s.build == "internal" { String("1") } else { String("0") })
+    call = call.env(String("STORE_SITE_PORT"), "{s.site_port}").env(String("STORE_DIRECTORY_PORT"), "{s.directory_port}").env(String("STORE_MEDIA_PORT"), "{s.media_port}")
     return call.env(String("STORE_BIND"), s.bind.copy()).env(String("STORE_HTTP_PORT"), s.http.copy()).env(String("STORE_HTTPS_PORT"), s.https.copy())
 }
 
@@ -248,11 +264,23 @@ fn render(s: Store) ! String {
     } else { String() }
     let mcp = 4 * ((s.bundle.min(16777216) + 2) / 3) + 16384
     var caddy = try read("{base}/Caddyfile.template")
-    caddy = caddy.replace("@SITE@", s.site.copy()).replace("@DOWNLOAD@", s.downloads.copy()).replace("@MEDIA@", s.media.copy())
-    caddy = caddy.replace("@TLS@", if s.tls == "internal" { String("tls internal") } else { String() })
+    let port = if s.shared and s.https != "443" { ":{s.https}" } else { String() }
+    caddy = caddy.replace("@SITE@", "{s.site}{port}").replace("@DOWNLOAD@", "{s.downloads}{port}").replace("@MEDIA@", "{s.media}{port}")
+    let tls = if s.tls == "internal" { String("tls internal") } else if s.shared { String("tls \{\n\t\ton_demand\n\t\}") } else { String() }
+    caddy = caddy.replace("@TLS@", tls)
+    let site_backend = if s.shared { String("127.0.0.1") } else { String("site") }
+    let directory_backend = if s.shared { String("127.0.0.1") } else { String("directory") }
+    caddy = caddy.replace("@SITE_UPSTREAM@", "{site_backend}:{s.site_port}").replace("@DIRECTORY_UPSTREAM@", "{directory_backend}:{s.directory_port}")
+    caddy = caddy.replace("@MEDIA_UPSTREAM@", "{directory_backend}:{s.media_port}")
     caddy = caddy.replace("@AUTH@", mut_auth).replace("@BUNDLE@", "{s.bundle}").replace("@MCP@", "{mcp}")
     try put(path(s.copy(), "directory/config/directory.toml"), settings_text, 0o644)
-    try put(path(s, "caddy/Caddyfile"), caddy, 0o600)
+    if s.shared {
+        try put(path(s.copy(), "caddy/calcite-store.caddy"), caddy, 0o600)
+        try put(path(s, "caddy/allowed-domains"), "domain={s.site} domain={s.downloads} domain={s.media}\n", 0o600)
+    } else {
+        let global = try read("{base}/Caddy-global.template")
+        try put(path(s, "caddy/Caddyfile"), "{global}\n{caddy}", 0o600)
+    }
 }
 
 fn layout(s: Store) ! String {
@@ -417,12 +445,16 @@ fn deploy(s: Store) ! String {
         try backup(s.copy(), old)
     }
     try render(s.copy())
-    try run(compose(s.copy(), tag.copy(), [String("run"), String("--rm"), String("--no-deps"), String("--entrypoint"), String("caddy"), String("caddy"), String("validate"), String("--config"), String("/etc/caddy/Caddyfile")]), "validate Caddy configuration")
+    if not s.shared {
+        try run(compose(s.copy(), tag.copy(), [String("run"), String("--rm"), String("--no-deps"), String("--entrypoint"), String("caddy"), String("caddy"), String("validate"), String("--config"), String("/etc/caddy/Caddyfile")]), "validate Caddy configuration")
+    }
     try run(compose(s.copy(), tag.copy(), [String("up"), String("-d"), String("--no-build"), String("--force-recreate"), String("--no-deps"), String("directory")]), "load the rendered directory configuration")
     try activate(s.copy(), tag.copy())
-    try run(compose(s.copy(), tag.copy(), [String("exec"), String("-T"), String("caddy"), String("caddy"), String("reload"), String("--config"), String("/etc/caddy/Caddyfile"), String("--force")]), "reload Caddy configuration")
-    if s.tls == "internal" {
-        try run(compose(s.copy(), tag.copy(), [String("cp"), String("caddy:/data/caddy/pki/authorities/local/root.crt"), path(s.copy(), "caddy-root.crt")]), "export the staging TLS trust anchor")
+    if not s.shared {
+        try run(compose(s.copy(), tag.copy(), [String("exec"), String("-T"), String("caddy"), String("caddy"), String("reload"), String("--config"), String("/etc/caddy/Caddyfile"), String("--force")]), "reload Caddy configuration")
+        if s.tls == "internal" {
+            try run(compose(s.copy(), tag.copy(), [String("cp"), String("caddy:/data/caddy/pki/authorities/local/root.crt"), path(s.copy(), "caddy-root.crt")]), "export the staging TLS trust anchor")
+        }
     }
     try put(path(s.copy(), "active-revision"), "{tag}\n", 0o600)
     if not is_file(path(s.copy(), "last-backup")) { try backup(s.copy(), tag) }
@@ -465,18 +497,24 @@ fn health(s: Store) ! String {
 }
 
 fn provision(s: Store) ! String {
-    if s.repo != DEFAULT_REPO or s.state != DEFAULT_STATE { fail "systemd provisioning needs /opt/calcite-store and /var/lib/calcite-store" }
+    let repo = if s.shared { String(SHARED_REPO) } else { String(DEFAULT_REPO) }
+    let state = if s.shared { String(SHARED_STATE) } else { String(DEFAULT_STATE) }
+    if s.repo != repo or s.state != state { fail "systemd provisioning needs {repo} and {state}" }
     let base = "{s.repo}/deploy/store"
     try run(calx([String("build"), String("--release"), String("--cpu"), String("x86-64-v2"), "{base}/store.calx", String("-o"), String("/usr/local/sbin/calcite-store")]), "build Store operator tool")
     for unit in ["calcite-store.service", "calcite-store-backup.service", "calcite-store-backup.timer"] {
-        try run(cmd("install", [String("-m"), String("0644"), "{base}/{unit}", "/etc/systemd/system/{unit}"]), "install systemd unit")
+        var contents = try read("{base}/{unit}")
+        if s.shared {
+            contents = contents.replace(DEFAULT_REPO, repo.copy()).replace(DEFAULT_STATE, state.copy()).replace("[Service]\n", "[Service]\nSlice=calcite.slice\n")
+        }
+        try put("/etc/systemd/system/{unit}", contents, 0o644)
     }
     try run(cmd("systemctl", [String("daemon-reload")]), "reload systemd")
     try deploy(s.copy())
 }
 
 fn execute(argv: List<String>) ! String {
-    if argv.len() < 3 { fail "usage: store.calx REPO STATE init|dev-keys|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|provision" }
+    if argv.len() < 3 { fail "usage: store.calx REPO STATE init [shared]|dev-keys|render|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|provision [shared]" }
     if not is_elevated() { fail "run as root (the directory and site containers use separate non-root users)" }
     let repo_arg = argv[0].copy()
     let state = argv[1].copy()
@@ -502,15 +540,21 @@ fn execute(argv: List<String>) ! String {
 fn operate(repo: String, state: String, argv: List<String>) ! String {
     if argv[2] == "init" {
         if is_file("{state}/.env") { fail ".env already exists" }
-        try put("{state}/.env", try read("{repo}/deploy/store/.env.example"), 0o600)
+        var contents = try read("{repo}/deploy/store/.env.example")
+        if argv.len() == 4 and argv[3] == "shared" { contents = contents.replace("STORE_MODE=standalone", "STORE_MODE=shared") }
+        try put("{state}/.env", contents, 0o600)
         println("Edit {state}/.env and install secrets before deployment")
         return
     }
     let s = try settings(repo, state)
     match argv[2] {
         "dev-keys" => { try layout(s.copy()); try dev_keys(s) },
+        "render" => { try layout(s.copy()); try render(s) },
         "deploy" => try deploy(s),
-        "provision" => try provision(s),
+        "provision" => {
+            if s.shared != (argv.len() == 4 and argv[3] == "shared") { fail "bootstrap mode must match STORE_MODE in .env" }
+            try provision(s)
+        },
         "up" => try activate(s.copy(), try active(s)),
         "stop" => try run(compose(s.copy(), try active(s), [String("stop")]), "stop Store stack"),
         "backup" => try backup(s.copy(), try active(s)),
