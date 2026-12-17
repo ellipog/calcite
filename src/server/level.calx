@@ -64,7 +64,7 @@ import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
-import server.layout.{TicketAnchor}
+import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
@@ -1756,22 +1756,81 @@ impl LevelRegistryFence {
     }
 }
 
+const READ_OWNER_SLOTS: usize = 64
+
+struct ReadOwnerSlot {
+    key: i64 = 0
+    index: usize = 0
+    valid: bool = false
+}
+
 struct RegionReadCaches {
     owners: Shared<Owners>
     dim: usize
     ids: List<u32>
     caches: List<ChunkReads>
+    owner_slots: List<ReadOwnerSlot>
+    owner_slot_ptr: *ReadOwnerSlot
 }
 
 impl RegionReadCaches {
+    fn new(owners: own Shared<Owners>, dim: usize, ids: own List<u32>, caches: own List<ChunkReads>) -> RegionReadCaches {
+        var slots = List<ReadOwnerSlot>()
+        for _ in 0..READ_OWNER_SLOTS {
+            slots.push(ReadOwnerSlot())
+        }
+        return unsafe { RegionReadCaches { owners: owners, dim: dim, ids: ids, caches: caches, owner_slot_ptr: slots.as_mut_ptr(), owner_slots: slots } }
+    }
+
     fn index(self, k: i64) -> usize {
         let p = unpacked(k)
+        // Path searches share this level with the cache set aside.
+        if self.caches[0].aside() {
+            return self.owner_index(p)
+        }
+        let slot = usize.wrap(i64(p.x) ^ (i64(p.z) * 7)) & (READ_OWNER_SLOTS - 1)
+        let last = unsafe { self.owner_slot_ptr.add(slot).read() }
+        if last.valid and last.key == k {
+            return last.index
+        }
+        let index = self.owner_index(p)
+        unsafe { self.owner_slot_ptr.add(slot).write(ReadOwnerSlot { key: k, index: index, valid: true }) }
+        return index
+    }
+
+    fn owner_index(self, p: ChunkPos) -> usize {
         let owner = self.owners.value.of(self.dim, p.x, p.z)
         for (i, id) in self.ids.enumerate() {
             if owner == id { return i }
         }
         return 0
     }
+}
+
+@test
+fn read_owner_slots_follow_layout() {
+    var layout = Layout.new()
+    let near = PlacedPlayer { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }
+    let far = PlacedPlayer { player: 2, dim: 0, x: 64, z: 0, simulation: 2 }
+    _ = layout.update([near, far])
+    let first = ChunkPos { x: 0, z: 0 }.pack()
+    let second = ChunkPos { x: 64, z: 0 }.pack()
+    let outside = ChunkPos { x: -64, z: 0 }.pack()
+    let ids: List<u32> = [GLOBAL, layout.regions[0].id, layout.regions[1].id]
+    let reads = RegionReadCaches.new(Shared(Owners.of_layout(layout, [near, far])), 0, ids.copy(), [ChunkReads.slots_only()])
+    assert(reads.index(first) == 1)
+    assert(reads.index(first) == 1)
+    assert(reads.index(second) == 2)
+    assert(reads.index(outside) == 0)
+    assert(reads.index(first) == 1)
+    reads.caches[0].set_aside(true)
+    assert(reads.index(second) == 2)
+    assert(reads.index(first) == 1)
+    let moved = PlacedPlayer { player: 2, dim: 0, x: 65, z: 0, simulation: 0 }
+    _ = layout.update([near, moved])
+    let next = RegionReadCaches.new(Shared(Owners.of_layout(layout, [near, moved])), 0, ids, [ChunkReads.slots_only()])
+    assert(next.index(second) == 0)
+    assert(next.index(ChunkPos { x: 65, z: 0 }.pack()) == 2)
 }
 
 pub struct Level {
@@ -2847,7 +2906,7 @@ impl Level {
             cache.set_aside(self.asked_chunks.aside())
             caches.push(cache)
         }
-        self.region_reads = some(RegionReadCaches { owners: owners, dim: dim, ids: ids, caches: caches })
+        self.region_reads = some(RegionReadCaches.new(owners, dim, ids, caches))
     }
 
     fn read_cache_hit(self, key: i64, status: i64, load: bool) -> bool {
