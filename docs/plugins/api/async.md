@@ -11,11 +11,11 @@ Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` 
 
 ## async_http
 
-Starts an HTTP or HTTPS request off the tick.
+Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's login callback may start one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 115 | 1.0 | region, global | `net_http` | `async_io` | version-resilient |
+| 115 | 1.0 | region, global, net | `net_http` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -51,11 +51,11 @@ Result: [`handle:async_op`](README.md#handles). The operation.
 
 ## async_sql
 
-Runs a statement on the plugin's own SQLite database, off the tick.
+Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the offline auth provider's login callback may start one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 117 | 1.0 | region, global | `sqlite` | `async_io` | version-resilient |
+| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);

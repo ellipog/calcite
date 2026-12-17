@@ -8,6 +8,7 @@
 # from the release list on calcitemc.com, so a new one needs no egg change.
 # CALCITE_BUILD: `latest`, or a release tag such as nightly-2026-12-13, which is installed in
 # place of what MINECRAFT_VERSION picks.
+# CALCITE_CPU: `auto`, `standard` or `legacy`, for the x86-64 archive.
 #
 # Both eggs embed this file as their install script. After editing it, update them with
 #   jq --indent 4 --rawfile s docker/eggs/install.sh '.scripts.installation.script = $s' <egg>
@@ -20,6 +21,7 @@ DOCS=https://calcitemc.com/docs/docker
 SERVER=/mnt/server
 BUILD="${CALCITE_BUILD:-latest}"
 VERSION="${MINECRAFT_VERSION:-latest}"
+CPU="${CALCITE_CPU-auto}"
 FEED=""     # the release feed on GitHub, once read
 LINES=""    # what version_lines found
 
@@ -167,8 +169,34 @@ has_version() {
     [ -n "$(version_tag "$1")" ]
 }
 
+case "$CPU" in
+    auto | standard | legacy) ;;
+    *) fail "CALCITE_CPU is \"$CPU\". Use auto, standard, or legacy." ;;
+esac
+
+supports_v3() {
+    awk -F ': *' '
+        $1 ~ /^flags[[:space:]]*$/ {
+            seen = 1
+            flags = " " $2 " "
+            if (flags !~ / avx2 / || flags !~ / bmi1 / || flags !~ / bmi2 / ||
+                flags !~ / fma / || flags !~ / movbe / || flags !~ / (lzcnt|abm) /) missing = 1
+        }
+        END { exit !seen || missing }
+    ' /proc/cpuinfo 2> /dev/null
+}
+
 case "$(uname -m)" in
-    x86_64 | amd64) ASSET=calcite-linux-x64.tar.gz ;;
+    x86_64 | amd64)
+        ASSET=calcite-linux-x64.tar.gz
+        if [ "$CPU" = legacy ]; then
+            echo "Using the Legacy x86-64 build because CALCITE_CPU=legacy."
+            ASSET=calcite-linux-x64-v2.tar.gz
+        elif [ "$CPU" = auto ] && ! supports_v3; then
+            echo "Using the Legacy x86-64 build because /proc/cpuinfo does not confirm x86-64-v3 support (including AVX2)."
+            ASSET=calcite-linux-x64-v2.tar.gz
+        fi
+        ;;
     aarch64 | arm64) ASSET=calcite-linux-arm64.tar.gz ;;
     *) fail "Calcite has no Linux build for $(uname -m)." ;;
 esac
@@ -224,8 +252,16 @@ if [ "$code" = 404 ]; then
 elif [ "$code" != 200 ]; then
     fail "could not download $URL/SHA256SUMS (HTTP $code)."
 fi
-curl -fsSL --retry 3 --max-time 600 -o "$WORK/$ASSET" "$URL/$ASSET" ||
-    fail "release $TAG has no $ASSET."
+if [ "$ASSET" = calcite-linux-x64-v2.tar.gz ]; then
+    legacy_unavailable="release $TAG has no Legacy archive ($ASSET). Choose a CALCITE_BUILD with a Legacy archive, or use CALCITE_CPU=standard only on an x86-64-v3 host."
+    code=$(curl -sSL --retry 3 --max-time 600 -o "$WORK/$ASSET" -w '%{http_code}' "$URL/$ASSET") ||
+        fail "could not download $URL/$ASSET."
+    if [ "$code" = 404 ]; then fail "$legacy_unavailable"; fi
+    if [ "$code" != 200 ]; then fail "could not download $URL/$ASSET (HTTP $code)."; fi
+else
+    curl -fsSL --retry 3 --max-time 600 -o "$WORK/$ASSET" "$URL/$ASSET" ||
+        fail "release $TAG has no $ASSET."
+fi
 
 grep -E "^[0-9a-f]{64}  $ASSET\$" "$WORK/SHA256SUMS" > "$WORK/sum" ||
     fail "SHA256SUMS of $TAG does not list $ASSET."

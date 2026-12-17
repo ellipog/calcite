@@ -4,11 +4,11 @@ module server.client_ids
 
 import json.tree.{Json}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH}
-import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
+import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION, STATUS_OK}
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.block_views.{BlockView}
 import plugin.net_hooks.{ConnHooks, NetHooks}
-import plugin.registries.{REGISTRY_COUNT, registry_name}
+import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
@@ -21,7 +21,7 @@ import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
 import registry.streams.{Stream, Streams, WirePart}
 import resources.identifier.{Identifier}
-import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS, BiomeContainer}
 import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, COMPONENT, DIRECTION, FLOAT, HUMANOID_ARM, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, PARTICLE, PARTICLES, POSE, QUATERNION, RESOLVABLE_PROFILE, STRING, VECTOR3, VILLAGER_DATA}
 import world.falling_block.{FallingBlock}
 import world.item_tracker.{Tracker}
@@ -278,8 +278,8 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
     // which custom ones can make the server's wider than.
     let width = if blocks and not local and c.viewed(h) {
         h.block_view.state_bits
-    } else if not blocks and not local and h.server_remap.biome_bits > bits {
-        h.server_remap.biome_bits
+    } else if not blocks and not local {
+        bits.max(h.server_remap.biome_bits)
     } else {
         bits
     }
@@ -315,6 +315,61 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
             out = 0
         }
     }
+}
+
+@test
+fn widen_loaded_biome_palette() {
+    var bases: List<u32> = [0u32; usize(REGISTRY_COUNT)]
+    bases[usize(REGISTRY_BIOME)] = 256
+    var registries = PluginRegistries.new(bases, 0)
+    for i in 0..256 {
+        let (status, _) = registries.register(1, "testmod", REGISTRY_BIOME, "biome_{i}", [])
+        assert(status == STATUS_OK)
+    }
+    registries.freeze()
+    assert(registries.server_remap.biome_bits == 9)
+    registries.check_reload(append: true)
+    for i in 0..256 {
+        let (status, _) = registries.register(1, "testmod", REGISTRY_BIOME, "biome_{i}", [])
+        assert(status == STATUS_OK)
+    }
+    let (status, _) = registries.register(1, "testmod", REGISTRY_BIOME, "added", [])
+    assert(status == STATUS_OK and registries.reload_matches(1) and registries.finish_reload())
+
+    var old = BiomeContainer.new(0, 512)
+    for i in 0usize..BIOME_ENTRIES {
+        old.set_at(i, u32.wrap(i % 512))
+    }
+    let packed = old.pack()
+    var local = BiomeContainer.new(3, 512)
+    local.set_at(1, 21)
+    var data = List<u8>()
+    old.write(mut data)
+    local.write(mut data)
+    assert(data[0] == 9)
+
+    var hooks = NetHooks()
+    hooks.server_remap = registries.server_remap
+    assert(hooks.server_remap.biome_bits == 10)
+    let bytes = sections(ConnHooks(), hooks, data.copy(), false)!
+    assert(bytes[0] == 10)
+    var pos = 0usize
+    let decoded = BiomeContainer.read(513, bytes, mut pos)!
+    let decoded_local = BiomeContainer.read(513, bytes, mut pos)!
+    for i in 0usize..BIOME_ENTRIES {
+        assert(decoded.get_at(i) == old.get_at(i))
+        assert(decoded_local.get_at(i) == local.get_at(i))
+    }
+    assert(pos == bytes.len())
+    assert(decoded.pack() == packed)
+
+    var con = ConnHooks()
+    assert(con.remap.set_for_client(hooks.server_remap, REGISTRY_BIOME, [0u8, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]) == STATUS_OK)
+    let translated = sections(con, hooks, data, false)!
+    pos = 0
+    let decoded_mapped = BiomeContainer.read(513, translated, mut pos)!
+    assert(decoded_mapped.get_at(0) == 512)
+    assert(decoded_mapped.get_at(1) == 1)
 }
 
 fn sections(c: ConnHooks, h: NetHooks, data: own List<u8>, blocks: bool) -> List<u8> ! DecodeError {

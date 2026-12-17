@@ -116,7 +116,7 @@ Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de u
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | Cambió un vecino del bloque: el `neighborChanged` de vanilla, para cada actualización de vecinos. `set` coloca el bloque como `setBlock` con los indicadores 3. La plantilla del bloque personalizado y luego su callback `neighbor` solo se ejecutan con `vanilla`; con `keep` o `set` no se ejecuta ninguno. | El ID de la operación como `u32` little-endian, seguido de un `BlockNeighborCall`. | Un `BlockRuleAnswer`. La respuesta de vanilla es `vanilla`. Una acción desconocida o un `set` a un estado inexistente en el servidor queda fuera de rango. |
 | `random_tick` | 1 | Un estado que ya recibe ticks aleatorios recibió uno. Una reclamación no hace que un estado reciba ticks. `set` coloca el bloque con los indicadores 3. En un bloque personalizado, la plantilla y la función de retorno `random_tick` solo se ejecutan con `vanilla`. El fluido conserva su tick aleatorio independiente, según el estado seleccionado para el tick. | El ID de la operación como `u32` little-endian, seguido de un `BlockTickCall`. | Un `BlockRuleAnswer`. La respuesta de vanilla es `vanilla`. Una acción desconocida o un `set` a un estado inexistente en el servidor queda fuera de rango. |
-| `redstone_power` | 2 | La potencia que emite el bloque por una cara. | El ID de la operación, seguido de un compuesto NBT con `pos`, `state` y `face`. | La potencia como `i32` little-endian. |
+| `redstone_power` | 2 | La señal débil o directa que un bloque emite por una cara. La reclamación no cambia si el bloque es una fuente de señal o conduce redstone, y nunca se ejecuta durante la generación del mundo. | El ID de operación como `u32` en orden little-endian, seguido de un `BlockPowerCall`. | Un `i32` en orden little-endian de 0 a 15. La respuesta de vanilla lee la señal del propio bloque sin volver a entrar en la cadena. |
 
 ## loot
 
@@ -164,7 +164,7 @@ Identidad personalizada solo para inicios de sesión directos en modo sin conexi
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` (long), `name` y `address` (cadenas). | Nada. Decide con `auth_complete` en esta llamada. |
+| `login` | 0 | Un cliente inicia sesión directamente en modo sin conexión. | ID de operación `u32` little-endian, seguido de un compuesto NBT sin nombre: `connection` y `token` (long), `name` y `address` (cadenas). | Decide con `auth_complete` en esta llamada o devuelve 1 y completa el inicio de sesión más tarde desde un callback global con el token. Volver sin hacer ninguna de las dos cosas rechaza el inicio de sesión. |
 
 ## permissions
 

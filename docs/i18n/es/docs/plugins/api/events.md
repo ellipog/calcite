@@ -126,6 +126,7 @@ Un jugador está a punto de teletransportarse.
 | `from` | `vec3` | no | La posición actual del jugador. |
 | `to` | `vec3` | sí | La posición a la que va el jugador. |
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
 
 ## player_change_world
 

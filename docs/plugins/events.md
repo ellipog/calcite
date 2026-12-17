@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Handlers run in the firer's scope, and only those whose context fits it: `RegionCtx` in a region, `GlobalCtx` in the global phase and `u64` in either. Each runs as a service call does, on what the firer's call has left, and together with the services they call they are at most 4 calls deep. A handler that fails changes nothing, and the next one runs. One stopped for time changes nothing either, and as after a service call's `budget_exceeded`, no later handler runs in that fire; its next call runs as before. A plugin doesn't hear its own events. The host checks a fire's field names, not their types, so a handler that reads a field as another type gets none from `e.get`. Where no handler sets a field, the firer gets back the bytes it sent.
+Handlers run in the firer's scope, and only those whose context fits it: `RegionCtx` in a region, `GlobalCtx` in the global phase and `u64` in either. Each runs as a service call does, on what the firer's call has left, and together with the services they call they are at most 4 calls deep. A handler that fails changes nothing, and the next one runs. One stopped for time changes nothing either, and as when a service call exhausts the routed budget, no later handler runs in that fire; its next call runs as before. A plugin doesn't hear its own events. The host checks a fire's field names, not their types, so a handler that reads a field as another type gets none from `e.get`. Where no handler sets a field, the firer gets back the bytes it sent.
 
 A live reload keeps an event's ID and subscribers. The new version may add fields, but one that drops a field or changes its type or whether it's mutable isn't reloaded.
 
@@ -192,7 +192,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_move"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | yes | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`* |
@@ -277,6 +277,6 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

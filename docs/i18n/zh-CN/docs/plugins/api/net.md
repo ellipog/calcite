@@ -229,11 +229,11 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 ## auth_complete
 
-在认证提供程序的调用期间作出决定。仅在回调成功时应用决定；未作出决定即返回将拒绝登录。
+决定是否允许离线登录。在提供程序调用中使用连接句柄。在后续全局回调中使用该调用提供的登录令牌。仅在回调成功时应用决定。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net | `auth` | `providers` | 不绑定协议版本 |
+| 134 | 1.0 | net, global | `auth` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -241,7 +241,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | 正在登录的连接，或当前连接的句柄。 |
+| `connection` | [`handle:connection`](README.md#handles) | net 作用域中的当前连接，或 global 作用域中的延迟登录令牌。 |
 | `accept` | `bool` | 是否允许登录。 |
 | `profile` | `bytes` | 无名 NBT 复合标签：`uuid`（四个整数的数组）、`name`（字符串）和 `properties`（复合标签列表，含字符串 `name`、`value` 和可选的 `signature`）；拒绝时在 `reason` 中提供文本组件。 |
 

@@ -126,6 +126,7 @@ A player is about to teleport.
 | `from` | `vec3` | no | Where they are. |
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
 
 ## player_change_world
 
