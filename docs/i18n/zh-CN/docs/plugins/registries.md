@@ -95,7 +95,7 @@ grant = ["registries"]
 | `REGISTRY_ITEM` | `max_stack`，1 到 99（默认 64）；`components`，每个物品堆叠默认带有的数据组件；`block`，它放置的方块；`base`，原版客户端看到的代替它的原版物品；`creative`，创造模式玩家能否制造它（默认 true）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`，它可以所在的方块；`ticks`；`sync`，是否将更改发送给该区块的玩家。 |
-| `REGISTRY_ENTITY_TYPE` | `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
+| `REGISTRY_ENTITY_TYPE` | `template`, 向不认识自定义类型的客户端显示的原版类型; `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
 | `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 到 8）、`source_conversion`。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
@@ -164,7 +164,7 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 生物群系、维度类型、魔咒和伤害类型是同步注册表：服务器在每个客户端配置时把它们发送给客户端，自定义条目会加入发送的内容中。
 
-其他注册表不会发送。客户端从自己的模组中得知这些注册表的条目，而服务器按数字 ID 发送自定义实体，因此没有添加相同条目的模组的客户端无法显示它们。方块和带有 `base` 的物品是例外（见下文），命令树也是：它们会用自定义参数类型的 `fallback` 代替该类型。对于模组编号方式不同的模组客户端，服务器会通过针对其连接的重映射发送该客户端自己的 ID，[原始数据包和模组客户端](raw-packets.md)介绍了这一点。
+其他注册表不会在配置阶段发送。方块、带有 `base` 的物品和带有 `template` 的实体都有原版视图。命令树使用自定义参数类型的 `fallback`。模组客户端可以通过连接的[重映射](raw-packets.md#registry-remapping)使用自己的 ID。
 
 ### 原版客户端上的方块 {#blocks-on-vanilla-clients}
 

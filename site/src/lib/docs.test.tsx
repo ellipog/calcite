@@ -5,8 +5,19 @@ import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown, resolve } from '@/components/markdown';
 import { docHref, routes } from '@/lib/docs';
-import { DOCS_DIR, LOCALES } from '@/lib/i18n/config';
+import { DOCS_DIR, localePath, LOCALES } from '@/lib/i18n/config';
 import { docs, ROOT } from '@/lib/repo';
+import { PLUGIN_DOCS } from '@/lib/site';
+import nextConfig from '../../next.config';
+
+test('old plugin overview URLs permanently redirect within their locale', async () => {
+	const redirects = await nextConfig('phase-production-build').redirects?.();
+	for (const locale of LOCALES) {
+		const source = localePath(locale, '/plugins');
+		assert.deepEqual(redirects?.find((r) => r.source === source), { source, destination: localePath(locale, PLUGIN_DOCS), permanent: true });
+	}
+	assert.deepEqual(redirects?.find((r) => r.source === '/en/plugins'), { source: '/en/plugins', destination: PLUGIN_DOCS, permanent: true });
+});
 
 // Use the generated files, not the index table that drives discovery.
 const dir = 'docs/plugins/api';
@@ -17,6 +28,10 @@ for (const locale of LOCALES) {
 	const pages = docs(locale);
 	const reference = pages.filter((page) => page.path.startsWith(`${dir}/`));
 	const links = routes(locale);
+
+	test(`${locale}: plugin samples resolve to the developer overview`, () => {
+		assert.equal(links['plugins/samples/README.md'], localePath(locale, PLUGIN_DOCS));
+	});
 
 	test(`${locale}: every generated ABI file has its own docs route`, () => {
 		assert.deepEqual(reference.map((page) => page.path).sort(), files.map((file) => `${dir}/${file}`).sort());

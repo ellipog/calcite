@@ -30,10 +30,11 @@ import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import std.bytes.{hex}
-import std.env.{variable}
+import std.c.{CLibrary}
+import std.env.{os, variable}
 import std.hash.{sha256}
 import std.path
-import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
+import std.fs.{FsError, append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, rename_synced, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
 import storage.pin.{pin_first}
 import storage.region.{Compression, External}
@@ -259,6 +260,11 @@ struct InstanceStores {
     block: List<String> = List<String>()
     blocked: List<String> = List<String>()
     steps: u32 = 0
+    rename_suffix: String = String()
+    rename_failures: u32 = 0
+    rename_attempts: u32 = 0
+    hold_rename: bool = false
+    rename_handle: usize? = none
     owners: StoreOwners
     ids: List<String>
     opened: List<DimensionStores>
@@ -343,6 +349,32 @@ impl RecoveryStores for InstanceStores {
                 self.blocked.push(p)
             }
         }
+    }
+
+    fn retry_recovery_renames(self) -> bool {
+        return self.rename_failures != 0 or os() == "windows"
+    }
+
+    fn rename_recovery(mut self, from: String, to: String) ! FsError {
+        if not self.rename_suffix.is_empty() and to.replace("\\", "/").ends_with(self.rename_suffix.copy()) {
+            self.rename_attempts += 1
+            if self.rename_attempts <= self.rename_failures {
+                fail FsError.Os(32)
+            }
+            if self.hold_rename {
+                if self.rename_attempts == 1 {
+                    self.rename_handle = some(hold_without_delete_share(from.copy()))
+                    match rename_synced(from, to) {
+                        ok => panic("cal_1876: a rename succeeded with the source held open"),
+                        err(e) => fail e,
+                    }
+                }
+                if let handle = self.rename_handle.take() {
+                    release_held_file(handle)
+                }
+            }
+        }
+        try rename_synced(from, to)
     }
 }
 
@@ -645,6 +677,91 @@ fn same_as(case: String, want: Recovered, what: String) {
     same_tree(tree("{case}/world"), want.world, "{what}: the world")
     same_tree(tree("{case}/store"), want.store, "{what}: the store")
     same_tree(applied_tree(case.copy(), what.copy()), want.applied, "{what}: the applied folder")
+}
+
+fn hold_without_delete_share(file: String) -> usize {
+    var wide = List<u16>()
+    for ch in file.replace("/", "\\").chars() {
+        let c = u32(ch)
+        if c <= 0xFFFF {
+            wide.push(u16.wrap(c))
+        } else {
+            wide.push(u16.wrap(0xD800 + ((c - 0x10000) >> 10)))
+            wide.push(u16.wrap(0xDC00 + ((c - 0x10000) & 0x3FF)))
+        }
+    }
+    wide.push(0)
+    let lib = unsafe { CLibrary.open("kernel32.dll") }!
+    let handle = unsafe {
+        let create = lib.symbol("CreateFileW").to_fn<extern "C" fn(*const u16, u32, u32, usize, u32, u32, usize) -> usize>()
+        create(wide.as_ptr(), 0x80000000, 3, 0, 3, 0x80, 0)
+    }
+    unsafe { lib.close() }
+    check(handle != ~0usize, "cal_1876: could not hold {file} open without delete sharing")
+    return handle
+}
+
+fn release_held_file(handle: usize) {
+    let lib = unsafe { CLibrary.open("kernel32.dll") }!
+    let closed = unsafe {
+        let close = lib.symbol("CloseHandle").to_fn<extern "C" fn(usize) -> i32>()
+        close(handle)
+    }
+    unsafe { lib.close() }
+    check(closed != 0, String("could not release the held file"))
+}
+
+fn retry_renames(dir: String, want: Recovered) {
+    let stamp = "2026-12-14_10-00-00"
+    for final_move in [false, true] {
+        for failures in [2u32, 9u32] {
+            let case = "{dir}/retry-renames-{final_move}-{failures}"
+            cut_world(case.copy())
+            let journals = tree("{case}/rescue")
+            let world = tree("{case}/world")
+            var stores = stores_for(case.copy(), true)
+            stores.rename_suffix = if final_move { "/applied-{stamp}" } else { String("/replaced/level.dat") }
+            stores.rename_failures = failures
+            var lines = List<Entry>()
+            let result = recover_case(case.copy(), mut stores, stamp, mut lines)
+            stores.let_go()
+            if failures == 2 {
+                let Recovery.Done(_) = result else panic("cal_1876: a transient rename stopped recovery: {lines}")
+                check(stores.rename_attempts == 3, "transient rename took {stores.rename_attempts} attempts")
+            } else {
+                let Recovery.Retry(why) = result else panic("cal_1876: recovery did not stop after persistent rename failures: {lines}")
+                check(why.replace("\\", "/").contains(stores.rename_suffix.copy()) and stores.rename_attempts == 5, "persistent rename: {stores.rename_attempts} attempts: {why}")
+                let kept = if final_move { attempt_dir(case.copy(), String("persistent rename")) } else { "{case}/rescue" }
+                for (name, bytes) in journals {
+                    check(read("{kept}/{name}")! == bytes, "persistent rename did not keep {name} intact")
+                }
+                if not final_move {
+                    same_tree(tree("{case}/world"), world, String("persistent rename before the world changes"))
+                }
+                _ = recover_healthy(case.copy(), true, stamp, String("rename next start"))
+            }
+            same_as(case, want, String("retry rescue rename"))
+        }
+    }
+    println("ok injected rescue rename retries")
+}
+
+fn held_rename(dir: String, want: Recovered) {
+    let case = "{dir}/held-rename"
+    cut_world(case.copy())
+    var stores = stores_for(case.copy(), true)
+    stores.rename_suffix = String("/replaced/level.dat")
+    stores.hold_rename = true
+    var lines = List<Entry>()
+    let result = recover_case(case.copy(), mut stores, "2026-12-14_10-00-00", mut lines)
+    stores.let_go()
+    if let handle = stores.rename_handle.take() {
+        release_held_file(handle)
+    }
+    let Recovery.Done(_) = result else panic("cal_1876: a held file stopped recovery: {lines}")
+    check(stores.rename_attempts == 2, "held rename took {stores.rename_attempts} attempts")
+    same_as(case, want, String("held-open rescue rename"))
+    println("ok Windows held-open rescue rename")
 }
 
 // The child that recovers `cut_world`, cut off before its `die_at`th change.
@@ -2034,6 +2151,10 @@ pub fn main() {
     folders()
     split_batches(dir.copy())
     let want = recovered_whole(dir.copy())
+    retry_renames(dir.copy(), want)
+    if os() == "windows" {
+        held_rename(dir.copy(), want)
+    }
     recovery_cut_off(dir.copy(), want)
     failing_store(dir.copy(), want)
     unopened_stores(dir.copy(), want)
