@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --physics | --fluid-rules | --spawning]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --physics | --fluid-rules | --spawning | --trades]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -832,7 +832,7 @@ fn free_port() -> i64 {
 /// Writes the server's settings in the world folder, for a session whose players see `view`
 /// chunks, the server on `port`, building and trusting the source of the plugins `loaded` says
 /// where there are any.
-fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?) {
+fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?, trades: bool) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
@@ -841,7 +841,8 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?) 
     // it had floated longer than it would fall, and which bot, if any, crossed that changed with
     // the server's timing from build to build (CAL-1958). The rig's `checks` sessions check the
     // kick itself against vanilla.
-    put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n")
+    let flat = if trades { "level-type=minecraft\\:flat\ngenerate-structures=false\n" } else { "" }
+    put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n{flat}")
     // Five faults in the session disable the terrain provider however slowly the bots get out to
     // them. The mob AI and combat layers keep the host's own limit, as none of theirs is meant. The
     // interceptions plugin has the most a tick allows, so a busy machine doesn't fault it out
@@ -932,7 +933,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn")
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -1022,7 +1023,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var lines: List<String> = []
     var srv_cmd = Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
     if args.raw {
-        srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics { 1 } else { args.pool })
+        srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics or args.trades { 1 } else { args.pool })
     }
     if args.actors {
         srv_cmd = srv_cmd.args(["--live-region-actors"])
@@ -1068,6 +1069,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var planted = false
     var spread = false
     var spawning_ready = false
+    var trade_setup = false
     loop {
         if let _ = b.try_wait() {
             break
@@ -1083,6 +1085,22 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
                     die("lockstep: enabling spawning: {e}")
                 }
                 spawning_ready = true
+            }
+            if args.trades and not trade_setup and line.contains("bot0[/") and line.contains(JOINED) {
+                let setup = #"
+gamerule spawn_mobs false
+gamerule advance_time false
+time set 3000
+forceload add -16 -16 15 15
+setblock 6 -60 7 minecraft:composter
+summon minecraft:villager 7.5 -60 7.5 {Tags:["lockstep_trader"],PersistenceRequired:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Brain:{memories:{"minecraft:job_site":{value:{pos:[I;6,-60,7],dimension:"minecraft:overworld"}}}}}
+attribute @e[tag=lockstep_trader,limit=1] minecraft:movement_speed base set 0
+"#
+                if let err(e) = p.write_text("{setup}\n") {
+                    p.kill()
+                    die("lockstep: creating the trader: {e}")
+                }
+                trade_setup = true
             }
             if args.split and not spread and line.contains("bot1[/") and line.contains(JOINED) {
                 if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
@@ -1262,6 +1280,8 @@ struct Args {
     physics: bool = false
     /// Runs a scheduled water source and its spread through a plugin on the tick thread.
     fluid_rules: bool = false
+    /// Runs a trade wrapper over a working villager's offer generation.
+    trades: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -1280,7 +1300,7 @@ pub fn main() {
     if (args.raw and args.pool < 2) or (args.split and (not args.raw or args.bots < 2)) {
         die("lockstep: --raw needs --pool >= 2; --split needs --raw and at least two bots")
     }
-    if args.workers < 2 and not args.physics {
+    if args.workers < 2 and not args.physics and not args.trades {
         die("lockstep: the recording needs at least 2 chunk workers, or there's nothing to compare")
     }
     var server = String("")
@@ -1311,11 +1331,11 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.physics, args.fluid_rules, args.spawning] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.physics, args.fluid_rules, args.spawning, args.trades] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --physics, --fluid-rules and --spawning are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --physics, --fluid-rules, --spawning and --trades are separate checks; run them one at a time")
     }
     if args.physics {
         fresh(world.copy(), args)
@@ -1425,6 +1445,37 @@ pub fn main() {
         println("same: fluid tick and spread replayed from {args.workers} chunk workers")
         return
     }
+    if args.trades {
+        let source = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_OK}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_TRADES, String("minecraft:villager"), PROVIDER_MODE_WRAP, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return -1 }
+    var offers = List<u8>()
+    let status = abi.provider_call_next(ctx, claim, input, mut offers)
+    if status < 0 { return status }
+    if abi.log(ctx, LOG_LEVEL_INFO, "trade offers drawn") != STATUS_OK { return -1 }
+    return abi.invocation_output(ctx, offers)
+}
+"#
+        let loaded = Loaded { calx: find_calx(), ids: [String("lockstep_trades")], terrain: false }
+        for session in 1..args.sessions + 1 {
+            fresh(world.copy(), args)
+            plugin_world(world.copy(), args.bots, loaded.ids, source)
+            check(server.copy(), swarm.copy(), world.copy(), args, session, 1, VIEW, ci_role, some(loaded.copy()))
+        }
+        println("same: trade offers replayed from one chunk worker")
+        return
+    }
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
         check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
@@ -1458,7 +1509,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         hooks = l.hooks
         virtual = l.virtual
         block_rules = l.block_rules
-        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning { layers = l.ids.copy() }
+        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.trades { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1467,9 +1518,14 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded)
+    settings(world.copy(), workers, view, port, loaded, args.trades)
     var began = unsafe { Instant.now() }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy())
+    if args.trades {
+        if not server_lines.any(|line| line.contains("trade offers drawn")) or server_lines.any(|line| line.contains(DISABLED)) {
+            die("lockstep: trade provider did not run successfully:\n{last(server_lines, 40)}")
+        }
+    }
     let recorded = unsafe { Instant.now() }.secs_since(began)
     let (started, joined) = joined_of(bots)
     if joined < started {
@@ -1626,7 +1682,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         die("lockstep: session {session}'s replay went another way than the recording")
     }
     if args.raw {
-        check_topology(server_lines, if args.physics { 1 } else { args.pool }, args.split, args.actors)
+        check_topology(server_lines, if args.physics or args.trades { 1 } else { args.pool }, args.split, args.actors)
         check_topology(tail, 1, args.split, args.actors)
         let many_pool = if args.spawning { 4i64 } else { args.pool }
         let (matched, many, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)

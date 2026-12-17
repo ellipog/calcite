@@ -152,7 +152,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | 为商人生成新交易。 | 操作 ID，后跟包含 `trader`、`profession` 和 `level` 的 NBT 复合标签。 | 交易的 NBT 列表。 |
+| `offers` | 0 | 在商人需要新报价时生成一批报价。失败时使用原版报价。 | 操作 ID 后跟不含名称字段的 NBT 复合标签，其中 `trader` 和 `profession` 为字符串，`level` 为整数。 | 不含名称字段的存档格式报价 NBT 列表。空列表取消本批报价。 |
 
 ## auth
 
