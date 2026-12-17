@@ -649,7 +649,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, flags) == 0, "CalciteV1Abi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, fly_speed) == 4, "CalciteV1Abilities.fly_speed is at 4");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, walk_speed) == 8, "CalciteV1Abilities.walk_speed is at 8");
 
-/* A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. */
+/* A custom block's `tick` or `random_tick` callback payload after the 4-byte callback bit, or the
+ * provider's `random_tick` input after the op ID.
+ */
 typedef struct CalciteV1BlockTickCall {
     uint64_t world;
     int32_t x;
@@ -930,7 +932,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1Knoc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
 
-/* What `block_rules`' `neighbor_changed` op answers. */
+/* What the `block_rules` ops `neighbor_changed` and `random_tick` answer. */
 typedef struct CalciteV1BlockRuleAnswer {
     uint32_t action;
     uint32_t state;
@@ -1637,7 +1639,9 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
  * differently. (ID 133)
  */
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
-/* Decides a login as the claimed authentication provider. (ID 134) */
+/* Decides a login during its auth provider call. The decision applies only if the callback
+ * succeeds; returning without a decision refuses the login. (ID 134)
+ */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
 /* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer
  * than its buffer, which the host kept, so the caller reads it without running the call again.

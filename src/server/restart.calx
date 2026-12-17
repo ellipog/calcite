@@ -42,7 +42,7 @@ import server.proxy.{Offer, split_offers}
 import server.start_pulse.{StartPulse}
 import server.log.{Entry, Level, Log, Look}
 import server.link.{Link}
-import server.network.{LoginSettings, Network, RestartHotbar, RestartSettle, StatusInfo}
+import server.network.{LoginSettings, Network, RestartDeadline, RestartHotbar, RestartSettle, StatusInfo}
 import server.play.{World}
 import server.properties.{load}
 import server.query.{Query, QueryInfo}
@@ -1287,6 +1287,7 @@ impl Restarter {
         net.flush()
         let frozen_ms = unsafe { Timestamp.now() }.unix_ms
         let frozen = unsafe { Instant.now() }
+        let deadline = RestartDeadline { frozen: frozen, budget_ns: u64.wrap(SAVE_MS) * 1000000 }
         let loc = out.locale()
         say(mut out, Level.Info, log_restart_into(loc, program.copy()))
         hotbar(mut network, config.restart_messages, config.restart_message_start.copy(), RestartHotbar.Start, 0, "gold")
@@ -1296,7 +1297,7 @@ impl Restarter {
         _ = net.pause_listening(self.port)
         network.freeze_for_restart(unsafe { Instant.now() }.nanos_since(start))
         flush_logs(mut network, mut out)
-        if let (why, words) = self.settle(net, mut network, save_ms, String("the world's save wasn't written in 30 seconds"), mut out) {
+        if let (why, words) = self.settle(net, mut network, deadline, save_ms, String("the world's save wasn't written in 30 seconds"), mut out) {
             self.failed_said(net, mut network, none, config.restart_messages, why, words, mut out)
             return none
         }
@@ -1304,7 +1305,7 @@ impl Restarter {
         // from here; then what's still queued for a client that reads slowly is taken with it.
         network.refresh_for_restart()
         let refreshed = unsafe { Instant.now() }
-        if let (why, words) = self.settle(net, mut network, 0, String("what the players were sent didn't go out"), mut out) {
+        if let (why, words) = self.settle(net, mut network, deadline, 0, String("what the players were sent didn't go out"), mut out) {
             self.failed_said(net, mut network, none, config.restart_messages, why, words, mut out)
             return none
         }
@@ -1784,15 +1785,15 @@ impl Restarter {
     // has one: `timeout` where it takes more than `SAVE_MS`; else the IO threads whose store said
     // it couldn't make their saves durable, or that didn't say they'd written them by then, which
     // the world isn't sealed over, its rescue journal kept (CAL-1974).
-    fn settle(mut self, net: Net, network: mut Network, at_least_ms: i64, timeout: String, out: mut Log) -> (String, String?)? {
+    fn settle(mut self, net: Net, network: mut Network, deadline: RestartDeadline, at_least_ms: i64, timeout: String, out: mut Log) -> (String, String?)? {
         let began = unsafe { Instant.now() }
         var fresh = began
         var events = List<Event>()
         loop {
-            let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
-            let left = if spent < SAVE_MS { u64.wrap(SAVE_MS - spent) * 1000000 } else { 0u64 }
-            match network.restart_settle(some(left)) {
+            match network.restart_settle(some(deadline)) {
                 RestartSettle.Settled => {
+                    if deadline.left_ns() == 0 { return some((timeout.copy(), none)) }
+                    let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
                     if spent >= at_least_ms {
                         return none
                     }
@@ -1810,7 +1811,7 @@ impl Restarter {
                 },
                 RestartSettle.Waiting => {},
             }
-            if spent >= SAVE_MS {
+            if deadline.left_ns() == 0 {
                 return some((timeout.copy(), none))
             }
             if i64.wrap(unsafe { Instant.now() }.nanos_since(fresh) / 1000000) >= FRESH_MS {
@@ -2449,6 +2450,25 @@ pub fn plugins_carried(handed: HandedServer) -> Carried? ! String {
         ok(c) => some(c),
         err(e) => fail e.message,
     }
+}
+
+@test
+fn both_settles_share_the_freeze_deadline() {
+    let net = Net.new()!
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    var restart = Restarter.new(String("calcite"), [], -1)
+    var out = Log.console()
+    let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: 1000000000 }
+    assert(restart.settle(net, mut network, deadline, 0, "saves", mut out) == none)
+    network.refresh_for_restart()
+    while deadline.left_ns() != 0 {
+        var events = List<Event>()
+        net.poll(10, mut events)
+    }
+    assert(restart.settle(net, mut network, deadline, 0, "sends", mut out) == some((String("sends"), none)))
 }
 
 @test

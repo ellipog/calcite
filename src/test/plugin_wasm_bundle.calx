@@ -5,10 +5,12 @@ module test.plugin_wasm_bundle
 import plugin.abi_v1.{LOG_LEVEL_INFO, SCOPE_GLOBAL}
 import plugin.bundle.{Kind, native_ext, target}
 import plugin.datapacks.{find_packs}
-import plugin.isolation.{Budget}
+import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.notices.{entries}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{SidecarPin, WASMTIME_VERSION, locate, pin_for, this_target}
+import server.i18n.{Locale}
 import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
@@ -19,6 +21,7 @@ import std.zip.{Writer}
 
 const GUEST: str = #"
 import calcite.abi
+import std.random.{Random}
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
@@ -30,6 +33,11 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     // Whether it's granted `console`, bit 12, which it asks for and isn't given by default.
     if kind == 2 and target == 41 {
         return abi.invocation_output(ctx, [u8.wrap(abi.has_capability(ctx, 12))])
+    }
+    if kind == 2 and target == 42 {
+        var rng = Random.system()
+        println("SDK guest draw: {rng.next_u64()}")
+        panic("SDK guest panic")
     }
     var input = List<u8>()
     if kind != 2 or target != 40 or input_len != 2 or abi.invocation_input(ctx, mut input) != 2 {
@@ -149,7 +157,7 @@ fn exercise(dir: String, wasm: List<u8>) -> String? {
     bundle(settings.dir, "matching", wasm, some("{target()}.{native_ext()}"))
     settings.wasm = some(WasmConfig { library: some(library.copy()) })
     settings.budgets.tick_ms = 500
-    var host = PluginHost.start(settings, [])
+    var host = PluginHost.start(settings.copy(), [])
     let startup = host.take_notices()
     check(startup.contains(Notice.Refused("matching", Problem.UntrustedBinary)), "no fallback from untrusted native: {startup}")
     let ids: List<String> = ["foreign", "portable"]
@@ -167,6 +175,12 @@ fn exercise(dir: String, wasm: List<u8>) -> String? {
     for id in ids {
         check(shutdown.contains(Notice.Log(id.copy(), LOG_LEVEL_INFO, "stopped")), "{id} on_unload")
     }
+    var faulting = PluginHost.start(settings, [])
+    let guest = faulting.find("portable")!
+    let called = faulting.call(guest, "panic", SCOPE_GLOBAL, Budget.Tick, 2, 42, [])
+    let fault = called.fault else panic("the SDK guest did not fault")
+    check(fault.kind == FaultKind.Panicked and fault.message.contains("SDK guest panic") and fault.message.contains("guest.calx"), "SDK guest panic: {fault.message}")
+    faulting.shutdown()
     return some(library)
 }
 
@@ -232,10 +246,19 @@ fn forced(dir: String, builds: Builds, library: String) {
     package(named.dir.copy(), "matching", wasm.copy(), native.copy())
     package(named.dir.copy(), "kept", wasm.copy(), native.copy())
     named.trusted = ["kept"]
-    named.wasm_only = ["matching", "kept"]
+    named.wasm_only = ["matching", "missing", "kept"]
     host = PluginHost.start(named, [])
     let second = host.take_notices()
     check(host.load_order.len() == 2 and count_native(second).is_empty(), "both named bundles load: {second}")
+    var unknown = List<String>()
+    for notice in second {
+        if let Notice.UnknownWasmPlugin(id) = notice {
+            let lines = entries(notice.copy(), Locale.En, 0, 0)
+            check(lines.len() == 1 and lines[0].message.contains("wasm-plugins") and lines[0].message.contains(id.copy()), "missing plugin warning: {lines}")
+            unknown.push(id.copy())
+        }
+    }
+    check(unknown == [String("missing")], "only the missing ID warns once: {unknown}")
     // The untrusted one isn't granted `console`; the trusted one keeps its grants on WASM.
     check(second.contains(Notice.Denied("matching", ["console"], [])), "matching's grants: {second}")
     runs(mut host, "matching", "wasm", false, 0)

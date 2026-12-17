@@ -16,7 +16,7 @@ import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVE
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
-import plugin.reload.{FOLDER, copy_library, lock_run, prune_copies}
+import plugin.reload.{FOLDER, MOST_NATIVE_RELOADS, copy_library, lock_run, prune_copies}
 import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
@@ -43,6 +43,20 @@ import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_
 const ID: str = "keeper"
 const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"management_rpc\", \"modded_clients\", \"persistence\", \"providers\""
 const RUNTIMES: [str; 2] = ["native", "wasm"]
+
+const LOOSE: str = #"
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "keeper")
+pub struct Keeper {
+    idle: Idle
+}
+
+pub struct Idle {}
+
+impl Part for Idle {}
+"#
 
 const SYNCED: str = #"
 import calcite.{AbiError, GlobalCtx, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK}
@@ -396,6 +410,13 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         copy(join(join(at, "plugins"), "{ID}.{ext}"), join(out.copy(), "{ID}.{ext}"))!
         write_text(join(out, "{ID}.toml"), manifest(version, "1.0", synced: stage.starts_with("synced-")))!
     }
+    if not wasm {
+        let at = join(work.copy(), "loose")
+        assert(build_plugin(at.copy(), ID, String(LOOSE), ""), "building the loose reload fixture needs calx")
+        let out = join(from.copy(), "loose")
+        make_dir_all(out.copy())!
+        copy(join(at, "plugins/{ID}.{ext}"), join(out, "{ID}.{ext}"))!
+    }
     let future = join(from.copy(), "future")
     make_dir_all(future.copy())!
     copy(join(join(from.copy(), "v2"), "{ID}.{ext}"), join(future.copy(), "{ID}.{ext}"))!
@@ -589,6 +610,38 @@ fn reloaded(notices: List<Notice>, from_version: str, to_version: str, runtime: 
     assert(notices.len() == 1, "{notices}")
     let Notice.Reloaded(id, from, to, ran, _) = notices[0] else panic("expected a reload, got {notices}")
     assert(id == ID and from == from_version and to == to_version and ran == runtime, "{notices}")
+}
+
+fn reload_loose(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver.value {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(ID)]), false) else panic("not readying the loose library")
+    } else { panic("no plugin host") }
+    return settled(mut rig)
+}
+
+fn loose_reload(dir: String, fixtures: String) {
+    let home = join(dir, "loose")
+    let plugins = join(home.copy(), "plugins")
+    let config_dir = join(plugins.copy(), String(ID))
+    make_dir_all(config_dir.copy())!
+    let library = "{ID}.{native_ext()}"
+    copy(join(fixtures, "native/loose/{library}"), join(plugins, library))!
+    let config = join(config_dir, "config.toml")
+    write_text(config.copy(), String("n = 1\n"))!
+    var rig = server(home, "native")
+    let version = "{rig.server.driver.value!.host.plugins[0].manifest.version}"
+    assert(version == "1.0.0", "the loose library's initial version: {version}")
+    write_text(config.copy(), String("n = ["))!
+    let notices = reload_loose(mut rig)
+    assert(notices.len() == 1, "{notices}")
+    let Notice.NotReloaded(_, _, Problem.ReloadConfig(_)) = notices[0] else panic("expected a config refusal: {notices}")
+    write_text(config, String("n = 1\n"))!
+    for _ in 0..MOST_NATIVE_RELOADS {
+        reloaded(reload_loose(mut rig), "1.0.0", "1.0.0", "native")
+    }
+    not_reloaded(reload_loose(mut rig), Problem.ReloadLimit(MOST_NATIVE_RELOADS))
+    stopped(mut rig)
+    println("ok loose native reload")
 }
 
 fn synced_reload(dir: String, fixtures: String, runtime: str) {
@@ -1199,6 +1252,7 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_RELOAD_DIR") {
         let fixtures = join(dir.copy(), "fixtures")
+        loose_reload(dir.copy(), fixtures.copy())
         for runtime in RUNTIMES {
             if is_dir(join(fixtures.copy(), String(runtime))) {
                 live(dir.copy(), fixtures.copy(), runtime)

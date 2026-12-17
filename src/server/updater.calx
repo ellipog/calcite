@@ -31,7 +31,7 @@ import server.i18n.{
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
     updater_plugins_install_failed, updater_plugins_installed, updater_plugins_recovery,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
-    updater_plugins_setting_stopped, updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_rollback_undone,
+    updater_plugins_setting_stopped, updater_plugins_stopped, updater_refuse_downgrade, updater_restart_busy, updater_rollback_failed, updater_rollback_ok, updater_rollback_undone,
     updater_same_mc_use_update,
     updater_staged, updater_staged_upgrade, updater_swap_finished, updater_swap_mixed_restart, updater_swap_mixed_stop,
     updater_swap_settle_failed, updater_swap_undone, updater_swap_unsettled, updater_up_to_date, updater_update_failed,
@@ -1498,6 +1498,8 @@ struct UpdaterWorker {
     setup: UpdaterSetup
     inbox: Receiver<UpdateMsg>
     out: Sender<UpdateEvent>
+    permit: Receiver<bool>
+    release: Sender<bool>
     staged_tag: String = String()
     staged_commit: String = String()
 }
@@ -1984,9 +1986,23 @@ impl UpdaterWorker {
         }
     }
 
+    fn change(mut self, msg: UpdateMsg, auto: bool) {
+        if self.permit.next() == none {
+            if not auto { self.log(Level.Warn, updater_restart_busy(self.setup.locale)) }
+            return
+        }
+        match msg {
+            UpdateMsg.ApplyUpdate { tag, include_plugins, force } => self.handle_apply_update(tag, include_plugins, force, auto),
+            UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => self.handle_apply_upgrade(target_version, backup, include_plugins, force),
+            UpdateMsg.Rollback => self.handle_rollback(),
+            _ => {},
+        }
+        self.release.send(true)
+    }
+
     fn run_auto_tick(mut self) {
         if self.setup.auto_update == "apply" {
-            self.handle_apply_update(String(), false, false, true)
+            self.change(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false }, true)
         } else if self.setup.auto_update == "check" {
             self.handle_check_update(true)
         }
@@ -2027,13 +2043,11 @@ impl Task for UpdaterWorker {
                 UpdateMsg.SetLocale(loc) => me.setup.locale = loc,
                 UpdateMsg.CheckUpdate => me.handle_check_update(false),
                 UpdateMsg.CheckUpgrade => me.handle_check_upgrade(),
-                UpdateMsg.ApplyUpdate { tag, include_plugins, force } => me.handle_apply_update(tag, include_plugins, force, false),
-                UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => me.handle_apply_upgrade(target_version, backup, include_plugins, force),
-                UpdateMsg.Rollback => me.handle_rollback(),
                 UpdateMsg.RememberStaged { tag, commit } => {
                     me.staged_tag = tag
                     me.staged_commit = commit
                 },
+                _ => me.change(m, false),
             }
         }
     }
@@ -2044,6 +2058,10 @@ pub struct Updater {
     to: Sender<UpdateMsg>
     from: Receiver<UpdateEvent>
     worker: Thread
+    permit: Receiver<bool>
+    release: Sender<bool>
+    restarting: bool
+    pending: UpdateEvent? = none
 }
 
 impl Updater {
@@ -2054,7 +2072,7 @@ impl Updater {
 
     /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
     /// directory that calcite.properties' settings in `plugins` pick.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale, plugins: DirectorySettings) -> Updater {
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale, plugins: DirectorySettings, restarting: bool = false) -> Updater {
         let setup = UpdaterSetup {
             manifest_url: String(DEFAULT_MANIFEST_URL),
             release_base: String(DEFAULT_RELEASE_BASE),
@@ -2074,17 +2092,40 @@ impl Updater {
             // updates the binary only.
             plugin_state_dir: plugin_state_beside(world_dir),
         }
-        return Updater.start_with(setup.with_plugin_directory(plugins))
+        return Updater.start_with(setup.with_plugin_directory(plugins), restarting)
     }
 
     /// Spawns the background updater thread with explicit setup (for tests).
-    pub fn start_with(setup: own UpdaterSetup) -> Updater {
+    pub fn start_with(setup: own UpdaterSetup, restarting: bool = false) -> Updater {
         let inbox = Receiver<UpdateMsg>()
         let to = inbox.sender()
         let from = Receiver<UpdateEvent>()
         let out = from.sender()
-        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out }) }
-        return Updater { to: to, from: from, worker: worker }
+        let permit = Receiver<bool>()
+        var release = permit.sender()
+        if not restarting { release.send(true) }
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, permit: permit.share(), release: release.share() }) }
+        return Updater { to: to, from: from, worker: worker, permit: permit, release: release, restarting: restarting }
+    }
+
+    /// Holds the swap permit until the child is done starting or the server takes back.
+    pub fn begin_restart(mut self) -> bool {
+        if self.restarting or self.pending != none or self.permit.next() == none { return false }
+        // Process a completed swap before choosing the restart program.
+        self.pending = self.from.next()
+        if self.pending != none {
+            self.release.send(true)
+            return false
+        }
+        self.restarting = true
+        return true
+    }
+
+    pub fn end_restart(mut self) {
+        if self.restarting {
+            self.restarting = false
+            self.release.send(true)
+        }
     }
 
     /// Queues a command for the background updater thread.
@@ -2094,7 +2135,7 @@ impl Updater {
 
     /// Takes the next completed event without blocking.
     pub fn next_event(mut self) -> UpdateEvent? {
-        return self.from.next()
+        return self.pending.take() ?? self.from.next()
     }
 
     /// Signals the background worker to exit and joins it cleanly.

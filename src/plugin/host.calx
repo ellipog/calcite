@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
+import chat.component.{Component}
 import command.block_state.{parse_for_block}
 import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
@@ -16,8 +18,10 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
+import plugin.abi_v1.{PROVIDER_TRADES}
+import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
@@ -26,6 +30,8 @@ import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, SPECIAL_TARGETS, spawn_ch
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
 import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
+import plugin.abi_v1.{PROVIDER_PHYSICS}
+import plugin.physics.{move_answer, vanilla_move}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
@@ -34,8 +40,8 @@ import plugin.abi_v1.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
-import plugin.permissions.{Answer, PermissionProvider}
-import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
+import plugin.permissions.{Answer, PermissionProvider, valid_node}
+import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, valid_console_line}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
@@ -209,17 +215,20 @@ pub struct Registration {
     pub mob_ai: Map<String, Claim> = Map<String, Claim>()
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
     pub combat: Map<String, Claim> = Map<String, Claim>()
+    pub physics: Map<String, Claim> = Map<String, Claim>()
     /// Its `block_rules` claims, by block ID, vanilla or custom, resolved once every plugin's
     /// registries are in (CAL-2203).
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
     pub spawning: Map<String, Claim> = Map<String, Claim>()
     pub fluid_rules: Map<String, Claim> = Map<String, Claim>()
+    pub trades: Map<String, Claim> = Map<String, Claim>()
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
     /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
     pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
+    pub auth_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -242,6 +251,7 @@ impl Registration {
         if kind == PROVIDER_BLOCK_RULES { return limit_in(mut self.block_rules, handle, ops) }
         if kind == PROVIDER_SPAWNING { return limit_in(mut self.spawning, handle, ops) }
         if kind == PROVIDER_FLUID_RULES { return limit_in(mut self.fluid_rules, handle, ops) }
+        if kind == PROVIDER_TRADES { return limit_in(mut self.trades, handle, ops) }
         return false
     }
 }
@@ -264,6 +274,7 @@ pub struct NetCall {
     pub state: u32 = 0
     pub kind: u32 = 0
     pub target: u64 = 0
+    pub auth: bool = false
     /// A packet call for a packet the server sends, and whether `packet_cancel` or
     /// `packet_replace` gives `denied` for it (CAL-2072).
     pub outbound: bool = false
@@ -345,6 +356,7 @@ pub struct MobCall {
     /// Which of `provider_call_next`, `MOB_CALLED_NEXT`, and `provider_call_vanilla`,
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
+    pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
 }
 
 /// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
@@ -580,6 +592,40 @@ pub struct SpawnOrder {
     pub parts: List<(i32, i64)>
 }
 
+pub enum AuthDecision {
+    Accept(GameProfile)
+    Refuse(Component)
+}
+
+fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
+    if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    let ok(Tag.Compound(fields)) = component_tag(bytes) else fail STATUS_BAD_ARGUMENT
+    if not accept {
+        let reason = fields.find("reason") else fail STATUS_BAD_ARGUMENT
+        let ok(text) = Component.from_nbt(reason) else fail STATUS_BAD_ARGUMENT
+        return AuthDecision.Refuse(text)
+    }
+    let Tag.IntArray(id) = fields.find("uuid") else fail STATUS_BAD_ARGUMENT
+    let Tag.Str(name) = fields.find("name") else fail STATUS_BAD_ARGUMENT
+    let Tag.List(given) = fields.find("properties") else fail STATUS_BAD_ARGUMENT
+    if id.len() != 4 or name.is_empty() or not is_valid_name(name) or given.len() > 16 { fail STATUS_BAD_ARGUMENT }
+    var properties = List<ProfileProperty>()
+    for property in given {
+        let Tag.Compound(p) = property else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = p.find("name") else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(value) = p.find("value") else fail STATUS_BAD_ARGUMENT
+        if key.utf16_len() > 64 or value.utf16_len() > 32767 { fail STATUS_BAD_ARGUMENT }
+        var signature: String? = none
+        if let raw = p.find("signature") {
+            let Tag.Str(text) = raw else fail STATUS_BAD_ARGUMENT
+            if text.utf16_len() > 1024 { fail STATUS_BAD_ARGUMENT }
+            signature = some(text.copy())
+        }
+        properties.push(ProfileProperty { name: key.copy(), value: value.copy(), signature: signature })
+    }
+    return AuthDecision.Accept(GameProfile { id: ProfileId.from_ints(id), name: name.copy(), properties: properties })
+}
+
 pub struct Effects {
     pub world_opens: List<OpenRequest> = []
     pub world_unloads: List<(u64, bool)> = []
@@ -598,6 +644,7 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
+    pub auth: AuthDecision? = none
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
@@ -931,6 +978,7 @@ pub struct Bindings {
     pub region_world: u64 = 0
     pub region_player: u64 = 0
     pub permissions: u32? = none
+    pub auth_owner: u32? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
     /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
@@ -1117,6 +1165,7 @@ impl Bindings {
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
         self.path_edits = Shared(registration.paths)
+        if registration.auth_claimed { self.auth_owner = some(self.plugin) }
     }
 
     /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
@@ -1573,6 +1622,7 @@ fn absorb(into: mut Effects, from: Routed) {
 const WORLDGEN_STAGE_CLAIMS: u32 = 0x300000
 
 // The first generation of `mob_ai` claims' handles, apart from worldgen's from 2 (CAL-1568).
+pub const AUTH_CLAIM: u32 = 0x800000
 const MOB_AI_CLAIMS: u32 = 0x400000
 
 // The first generation of `combat` claims' handles, apart from `mob_ai`'s (CAL-2186).
@@ -1597,7 +1647,9 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if combat_claim(provider) { return some(PROVIDER_COMBAT) }
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
     if spawning_claim(provider) { return some(PROVIDER_SPAWNING) }
+    if physics_claim(provider) { return some(PROVIDER_PHYSICS) }
     if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
+    if trade_claim(provider) { return some(PROVIDER_TRADES) }
     return none
 }
 
@@ -1605,7 +1657,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 4] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS)]
+pub const CLAIM_OPS: [(u32, u32); 5] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -1630,6 +1682,19 @@ const FLUID_CLAIMS: u32 = 0x900000
 fn fluid_claim(provider: AbiHandle) -> bool {
     let generation = provider.generation()
     return provider.kind() == HANDLE_PROVIDER and generation >= FLUID_CLAIMS and generation < 0xa00000
+}
+const PHYSICS_CLAIMS: u32 = 0xb00000
+
+fn physics_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= PHYSICS_CLAIMS and generation < PHYSICS_CLAIMS + 0x100000
+}
+
+const TRADE_CLAIMS: u32 = 0xfffffe
+
+fn trade_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= TRADE_CLAIMS
 }
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
@@ -2181,12 +2246,13 @@ impl CoreHost {
         var status = if claim_kind(provider) != none { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
+        let same_input = if trade_claim(provider) { input == s.value.input } else { false }
         if let b = mut s.value.bindings {
             let elsewhere = b.serving or b.subject != none
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
                 status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else if m.provider == PROVIDER_SPAWNING and not same_spawn_input { STATUS_BAD_LAYOUT } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
@@ -2198,7 +2264,13 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let call = running else return status
         out = []
-        if call.provider == PROVIDER_COMBAT {
+        if call.provider == PROVIDER_PHYSICS {
+            let answer = vanilla_move(input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                out = answer
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_COMBAT {
             // A `combat` op hands on its own op's whole input, which vanilla's answer is worked out
             // from alone (CAL-2186, D2374).
             let answer = vanilla_answer(call.op, input) else return STATUS_BAD_LAYOUT
@@ -2225,6 +2297,13 @@ impl CoreHost {
                 out = answer
                 return STATUS_OK
             }
+        } else if call.provider == PROVIDER_TRADES {
+            if not same_input { return STATUS_BAD_LAYOUT }
+            if vanilla or not call.layered() {
+                let base = call.trade_fallback else return STATUS_BAD_LAYOUT
+                out = base.value.0.copy()
+                return STATUS_OK
+            }
         } else if vanilla or not call.layered() {
             if not call.acting { return STATUS_OK }
             return self.order(AbiHandle { raw: call.entity }, MobOrder.Goals, true, STATUS_WRONG_PHASE)
@@ -2243,9 +2322,20 @@ impl CoreHost {
             out = []
             return STATUS_SERVICE_FAILED
         }
+        if taken == STATUS_OK and call.provider == PROVIDER_PHYSICS and move_answer(out, vanilla_move(input)!) == none {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
         if taken == STATUS_OK and call.provider == PROVIDER_FLUID_RULES and not fluid_answer_valid(call.op, out) {
             out = []
             return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_TRADES {
+            let base = call.trade_fallback else return STATUS_BAD_LAYOUT
+            if out != base.value.0 and trade_answer(out, base.value.1) == none {
+                out = []
+                return STATUS_SERVICE_FAILED
+            }
         }
         return taken
     }
@@ -2838,6 +2928,19 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Send(player.raw, checked, overlay), bytes)
     }
 
+    fn server_broadcast(mut self, ctx: CtxToken, text: List<u8>, permission: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if not permission.is_empty() and not valid_node(permission) { return STATUS_BAD_ARGUMENT }
+        let ok((checked, bytes)) = checked_wire(text, self.message_codecs()) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes + permission.len()) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
+        var h = unsafe { services_at(at) }
+        h.value.stage_broadcast(token, checked, permission)
+        unsafe { _ = h.into_ptr() }
+        return STATUS_OK
+    }
+
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {
         if not valid_team(team) { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Create(team.copy()), team.len())
@@ -2917,6 +3020,24 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let status = gen.value.write(mut e.value.sections, section_y, section)
         return leave(s, e, status)
+    }
+
+    fn auth_complete(mut self, ctx: CtxToken, connection: AbiHandle, accept: bool, profile: List<u8>) -> i32 {
+        _ = ctx
+        let s = unsafe { state_at(self.state) }
+        let auth_net = s.value.bindings!.net
+        let owner = s.value.bindings!.auth_owner == some(s.value.bindings!.plugin)
+        unsafe { _ = s.into_ptr() }
+        if not auth_net.auth or not owner { return STATUS_WRONG_PHASE }
+        let checked = auth_net.check(connection)
+        if checked != STATUS_OK { return checked }
+        let ok(decision) = auth_decision(accept, profile) else return STATUS_BAD_ARGUMENT
+        var state = unsafe { state_at(self.state) }
+        if not state.value.reserve(profile.len()) { return exhausted(state) }
+        var e = state.value.changes()
+        if e.value.auth != none { return leave(state, e, STATUS_CONFLICT) }
+        e.value.auth = some(decision)
+        return leave(state, e, STATUS_OK)
     }
 
     fn worldgen_sections_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
@@ -3027,10 +3148,14 @@ impl HostV1 for CoreHost {
         let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let trades = provider == PROVIDER_TRADES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning { return STATUS_UNSUPPORTED }
+        let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not auth { return STATUS_UNSUPPORTED }
+        if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         var spawn_ops = 0u32
         if spawning {
@@ -3041,6 +3166,9 @@ impl HostV1 for CoreHost {
         } else if fluids {
             if key != "minecraft:water" and key != "minecraft:lava" { return STATUS_UNSUPPORTED }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if trades {
+            if key != TRADE_TARGETS[0] and key != TRADE_TARGETS[1] { return STATUS_UNSUPPORTED }
+            if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
         } else if rules {
             // One block, vanilla or custom, replaced or wrapped. Whether it's a block waits for
             // every plugin's registries, so a custom block can be claimed before its plugin
@@ -3048,6 +3176,9 @@ impl HostV1 for CoreHost {
             if key == "*" { return STATUS_UNSUPPORTED }
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if physics {
+            if not valid_target(key) { return STATUS_BAD_ARGUMENT }
+            if species_named(key) == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
         } else if combat {
             // Every type, players, or one mob type, as the subject of the ops, replaced or wrapped
             // (CAL-2186).
@@ -3070,7 +3201,7 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules or fluids or spawning) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
         if spawning {
             if e.value.load!.spawning.contains(key) { return leave(s, e, STATUS_CONFLICT) }
@@ -3078,10 +3209,33 @@ impl HostV1 for CoreHost {
             if let reg = mut e.value.load { reg.spawning.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP, ops: spawn_ops }) }
             return leave(s, e, STATUS_OK)
         }
+        if physics {
+            if e.value.load!.physics.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, PHYSICS_CLAIMS + u32.wrap(e.value.load!.physics.len()))
+            if let reg = mut e.value.load { reg.physics.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
         if fluids {
             if e.value.load!.fluid_rules.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, FLUID_CLAIMS + u32.wrap(e.value.load!.fluid_rules.len()))
             if let reg = mut e.value.load { reg.fluid_rules.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if auth {
+            let owner = s.value.bindings!.auth_owner
+            let reload = s.value.bindings!.check_reload
+            if e.value.load!.auth_claimed or (owner != none and (not reload or owner != some(plugin))) {
+                return leave(s, e, STATUS_CONFLICT)
+            }
+            if reload and owner == none { return leave(s, e, STATUS_WRONG_PHASE) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
+            if let reg = mut e.value.load { reg.auth_claimed = true }
+            return leave(s, e, STATUS_OK)
+        }
+        if trades {
+            if e.value.load!.trades.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, TRADE_CLAIMS + u32.wrap(e.value.load!.trades.len()))
+            if let reg = mut e.value.load { reg.trades.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
             return leave(s, e, STATUS_OK)
         }
         if rules {
@@ -4287,6 +4441,18 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.permission_register_namespace(token, prefix, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(line.len()) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.command_run_console(token, line)
         unsafe { _ = h.into_ptr() }
         return status
     }
