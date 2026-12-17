@@ -95,7 +95,7 @@ grant = ["registries"]
 | `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（設置するブロック）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
-| `REGISTRY_ENTITY_TYPE` | `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`data`（独自の同期データスロット）。 |
+| `REGISTRY_ENTITY_TYPE` | `template`, カスタムの種類を知らないクライアントに表示するバニラの種類; `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`data`（独自の同期データスロット）。 |
 | `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 から 8）、`source_conversion`。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
@@ -164,7 +164,7 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
 
-ほかのレジストリは送られません。クライアントはそれらのエントリを自身の Mod から知っており、サーバーはカスタムのエンティティを数値 ID で送るため、同じエントリを追加する Mod のないクライアントはそれを表示できません。例外はブロックと `base` を持つアイテム（下記）と、コマンドツリーです。コマンドツリーはカスタムの引数の種類の代わりにその `fallback` を指定します。Mod がエントリに異なる番号を付けている Mod 入りクライアントには、その接続用のリマップを通してクライアント自身の ID が送られます。これは[生のパケットと Mod 入りクライアント](raw-packets.md)で説明しています。
+その他のレジストリは設定時に送信されません。ブロック、`base` を持つアイテム、`template` を持つエンティティにはバニラ向けの表示があります。コマンドツリーではカスタムの引数の種類の代わりに `fallback` を指定します。Mod 入りクライアントは接続の[リマップ](raw-packets.md#registry-remapping)で独自の ID を使えます。
 
 ### バニラのクライアントでのブロック {#blocks-on-vanilla-clients}
 
