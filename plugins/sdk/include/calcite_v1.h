@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 177u
+#define CALCITE_V1_FN_COUNT 179u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1218,6 +1218,8 @@ typedef struct CalciteHostV1 {
     int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
     int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
     int32_t (*permission_register_namespace)(void* host, uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+    int32_t (*player_prefix)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_prefix_layer)(void* host, uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
     int32_t (*storage_file_read)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*storage_file_replace)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
     int32_t (*storage_file_rename)(void* host, uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -1904,15 +1906,24 @@ CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64
  * 171)
  */
 CALCITE_V1_IMPORT("permission_register_namespace") int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
-/* Reads a regular file in the current store. A missing file returns not_found. (ID 172) */
+/* Reads the effective plugin prefix from the player snapshot, with temporary layers before the
+ * base prefix. Does not include any scoreboard team formatting or look at queued writes. (ID 172)
+ */
+CALCITE_V1_IMPORT("player_prefix") int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Queues a temporary layer for the calling plugin. The most recently added layer is first;
+ * updating a layer keeps its position. Layers precede the base prefix and are removed on
+ * disconnect, plugin unload or successful plugin reload. (ID 173)
+ */
+CALCITE_V1_IMPORT("player_set_prefix_layer") int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+/* Reads a regular file in the current store. A missing file returns not_found. (ID 174) */
 CALCITE_V1_IMPORT("storage_file_read") int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
-/* Atomically replaces a regular file in the current store. (ID 173) */
+/* Atomically replaces a regular file in the current store. (ID 175) */
 CALCITE_V1_IMPORT("storage_file_replace") int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
-/* Atomically moves a regular file within the current store. (ID 174) */
+/* Atomically moves a regular file within the current store. (ID 176) */
 CALCITE_V1_IMPORT("storage_file_rename") int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
-/* Removes a regular file in the current store. (ID 175) */
+/* Removes a regular file in the current store. (ID 177) */
 CALCITE_V1_IMPORT("storage_file_remove") int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
-/* Makes a store file or directory durable. (ID 176) */
+/* Makes a store file or directory durable. (ID 178) */
 CALCITE_V1_IMPORT("storage_file_sync") int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with

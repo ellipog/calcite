@@ -7,16 +7,20 @@
 /// block's level, only for a game master.
 module test.block_use
 
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.registries.{PluginRegistries}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{Heard, Level, SPAWN_RADIUS}
 import storage.chunk.{ChunkFormat}
 import world.block_use.{Handed, Used, User, use_item_on, use_without_item}
+import world.blocks.{STATE_COUNT}
 import world.containers.{opening}
 import world.digging.{AdventureKept}
 import world.chunk.{BlockStates}
@@ -43,7 +47,7 @@ fn full(name: String) -> Identifier {
     return Identifier { namespace: "minecraft", path: name.copy() }
 }
 
-fn context() -> ChunkContext {
+fn context(table: BlockStates) -> ChunkContext {
     var builtin = List<Registry>()
     let names = builtin_names()
     for i in 0..names.len() {
@@ -56,11 +60,11 @@ fn context() -> ChunkContext {
     var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
     let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
-    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
 }
 
-fn flat_chunk() -> FlatChunk {
-    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+fn flat_chunk(table: BlockStates) -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table.copy())
     let made = world.take_chunk() else panic("the flat world has no chunk")
     return made
 }
@@ -82,8 +86,8 @@ fn facts() -> Facts {
 
 fn flat_level(f: Facts) -> Level {
     var level = Level.new(10, 10)
-    level.ground(flat_chunk())
-    level.open(none, context(), none)
+    level.ground(flat_chunk(f.table))
+    level.open(none, context(f.table), none)
     let spawn = ChunkPos { x: 0, z: 0 }
     level.load_spawn(spawn)
     let reach = SPAWN_RADIUS + 1
@@ -201,9 +205,72 @@ fn sounds(level: mut Level) -> String {
     return out
 }
 
+fn custom_powered(vanilla: Facts) {
+    for modded in [false, true] {
+        var r = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, STATE_COUNT)
+        let variants: List<(str, str)> = [
+            ("_ordered", #", powered: ["true", "false"]"#), ("_reversed", #", powered: ["false", "true"]"#),
+            ("_single", #", powered: ["true"]"#), ("_missing", ""),
+        ]
+        for template in ["lever", "stone_button"] {
+            for (suffix, powered) in variants {
+                let id = "{template}{suffix}"
+                let definition = parse("\{template: \"minecraft:{template}\", properties: \{face: [\"floor\", \"wall\", \"ceiling\"], facing: [\"north\", \"south\", \"west\", \"east\"]{powered}\}\}")!
+                var bytes = List<u8>()
+                definition.write_any(mut bytes)!
+                var left = 4000000usize
+                let (status, _) = r.register_budgeted(7, "testmod", REGISTRY_BLOCK, id.copy(), bytes, mut left, none, modded)
+                if modded or suffix == "_ordered" {
+                    assert(status == STATUS_OK, "{id}: {r.last_error}")
+                } else {
+                    assert(status == STATUS_BAD_ARGUMENT and r.last_error.contains("which a vanilla client predicts"), "{id}: {status} {r.last_error}")
+                }
+            }
+        }
+        r.freeze()
+        let codec = r.states_codec(vanilla.codec)
+        let f = r.world_facts(vanilla, codec, r.states_table(vanilla.table, codec))
+        let p = PlaceFacts.build(none, some(f.copy()))
+        var level = flat_level(f)
+        for template in ["lever", "stone_button"] {
+            for (suffix, _) in variants {
+                if not modded and suffix != "_ordered" { continue }
+                let id = "testmod:{template}{suffix}"
+                let block = f.block_named(id.copy())!
+                let base = f.default_state(block)
+                let changes = suffix == "_ordered" or suffix == "_reversed"
+                let initial = if changes { with(f, base, "powered", "false") } else { base }
+                let x = if template == "lever" { 0 } else { 2 }
+                assert(level.set_block(x, -60, 0, initial, UPDATE_ALL), "{id}: placement failed")
+                _ = level.take_heard()
+                assert(done(used(f, p, mut level, x, -60, 0, hand(UP))), "{id}: did not handle use")
+                if changes {
+                    let on = with(f, base, "powered", "true")
+                    assert(f.get_bool(on, "powered") and not f.get_bool(initial, "powered"), "{id}: boolean property read")
+                    assert(level.spawn_state(x, -60, 0) == on, "{id}: use did not turn it on")
+                    if template == "lever" {
+                        _ = used(f, p, mut level, x, -60, 0, hand(UP))
+                    } else {
+                        run(mut level, 20)
+                    }
+                    assert(level.spawn_state(x, -60, 0) == initial, "{id}: did not return to powered=false")
+                } else {
+                    assert(level.spawn_state(x, -60, 0) == initial and sounds(mut level) == "", "{id}: an unavailable transition was not a no-op")
+                    if template == "stone_button" and suffix == "_single" {
+                        level.schedule_block_tick(block, x, -60, 0, 1, 0)
+                        run(mut level, 1)
+                        assert(level.spawn_state(x, -60, 0) == initial and sounds(mut level) == "", "{id}: the button cannot release")
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn main() {
     let f = facts()
     let p = PlaceFacts.new()
+    custom_powered(f)
     var level = flat_level(f)
 
     // A door opened from its bottom, the top following, its sound for all but the player; shut.
