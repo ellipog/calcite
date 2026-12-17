@@ -33,7 +33,7 @@ done
 
 # Calx selects MinGW if its sysroot is beside clang. Keep only LLVM tools and resources
 # so native builds still use the runner's MSVC and Windows SDK installation.
-/usr/bin/tar -xJf "$archive" -C "$root" toolchain/VERSION toolchain/bin/clang.exe toolchain/bin/ld.lld.exe toolchain/lib/clang
+/usr/bin/tar --force-local -xJf "$archive" -C "$root" toolchain/VERSION toolchain/bin/clang.exe toolchain/bin/ld.lld.exe toolchain/lib/clang
 toolchain="$root/toolchain"
 if [ "$(tr -d '\r' < "$toolchain/VERSION")" != "$name" ]; then
   echo "::error::$file unpacked a toolchain that isn't $name."
