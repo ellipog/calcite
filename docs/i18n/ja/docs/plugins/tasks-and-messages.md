@@ -73,7 +73,7 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `message_send(target, key, channel, payload, flags)` | プラグイン自身のインスタンスの 1 つに、チャンネルでペイロードを送ります。`target` は `MESSAGE_TARGET_*` で、`key` はそのハンドル、グローバルインスタンスなら 0 です。`flags` は `Delivery` のもので、1 はオフラインのプレイヤー向けに保持、2 はチャンクの読み込みです。`send(ctx, to, channel, payload, how)` と `@message` 構造体の `send` がこれをラップしています。リージョンまたはグローバルインスタンス。 | 不明な宛先、3 を超える `flags`、1 MiB を超えるペイロードは `bad_argument`。`bad_handle` と `stale_handle` は `task_schedule` と同じ。 |
+| `message_send(target, key, channel, payload, flags)` | プラグイン自身のインスタンスの 1 つに、チャンネルでペイロードを送ります。`target` は `MESSAGE_TARGET_*` で、`key` はそのハンドル、グローバルインスタンスなら 0 です。`flags` は `Delivery` のもので、1 はオフラインのプレイヤー向けに保持、2 はチャンクの読み込みです。`send(ctx, to, channel, payload, how)` と `@message` 構造体の `send` がこれをラップしています。リージョン、グローバルインスタンス、またはネット呼び出し。ネット呼び出しからは、呼び出しが成功して戻ったときにだけ送られます。 | 不明な宛先、3 を超える `flags`、1 MiB を超えるペイロードは `bad_argument`。`bad_handle` と `stale_handle` は `task_schedule` と同じ。 |
 | `message_send_plugin(plugin, channel, payload)` | ほかのプラグインのグローバルインスタンスに、その ID を指定してチャンネルでペイロードを送ります。要求すれば付与される `messaging` が必要です。`send_plugin(ctx, plugin, channel, payload)` がこれをラップしています。リージョンまたはグローバルインスタンス。 | `messaging` がなければ `missing_capability`。読み込まれていないプラグインは `not_found`。1 MiB を超えるペイロードは `bad_argument`。 |
 
 受信するプラグインは、自身のメッセージと同じように、グローバルインスタンスでそのチャンネルのペイロードを受け取ります。そこで明示的な `channel:` と `global` ハンドラーを持つ `@message` 構造体がそれを読み取るため、送信側はそのチャンネルと、同じフィールドを持つ構造体の NBT を渡します：`send_plugin(ctx, String("other"), 7, to_bytes(m.to_nbt()))`。
