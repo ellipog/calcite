@@ -22,9 +22,9 @@ on:
     workflows: [rig]
     types: [completed]
     branches: ['26.*']
-  # For a day when no rig-deep run completes on main after 03:00 UTC.
+  # Retry the daily release if no deep run triggered it or the first check was too early.
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
       branch:
@@ -93,6 +93,12 @@ jobs:
         run: |
           set -euo pipefail
           skip() {
+            if [ "$EVENT" = "schedule" ] && [ "${KIND:-}" = "nightly" ]; then
+              if [ -z "${latest_published:-}" ] || [ "$(( $(date -u +%s) - $(date -u -d "$latest_published" +%s) ))" -gt 86400 ]; then
+                echo "::error::$1 Last nightly publication: ${latest_published:-none}."
+                exit 1
+              fi
+            fi
             echo "::notice::$1"
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -152,7 +158,7 @@ jobs:
           else
             KIND="custom"
           fi
-          releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null | jq -s 'add // []') || releases_json='[]'
+          releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []')
           tag_exists() {
             local t="$1"
             if jq -e --arg t "$t" '.[] | select(.tag_name == $t)' <<< "$releases_json" > /dev/null 2>&1; then
@@ -216,6 +222,17 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/commits/$t" --jq .sha
           }
           current=$(tag_sha "$latest_tag")
+          # Compare the workflows that produced the required checks, not unrelated workflows.
+          # The packaging jobs themselves use the workflow revision that started this run.
+          gate_workflows() {
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows?ref=$1" --jq '
+              map(select(.name == "rig.yml" or .name == "rig-deep.yml")) |
+              sort_by(.name) | map([.name, .sha]) | @json
+            '
+          }
+          workflow_ref="$BRANCH"
+          if [ "$KIND" = "nightly" ]; then workflow_ref="$WORKFLOW_SHA"; fi
+          release_workflows=$(gate_workflows "$workflow_ref")
           # Filter out failed and cancelled runs at the API, so bursts of merges cannot hide a green run.
           runs_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/runs?branch=$BRANCH&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
           run=""
@@ -345,6 +362,11 @@ jobs:
                 continue
               fi
             fi
+            candidate_workflows=$(gate_workflows "$cand_sha")
+            if [ "$candidate_workflows" != "$release_workflows" ]; then
+              echo "::notice::${cand_sha:0:7} passed on different Rig workflows; checking the next candidate."
+              continue
+            fi
             run="$cand_run"
             sha="$cand_sha"
             plan_job="$cand_plan_job"
@@ -352,18 +374,7 @@ jobs:
             break
           done <<< "$runs_json"
           if [ -z "$run" ]; then
-            skip "No newer commit on $BRANCH has passing full Rig and deep checks."
-          fi
-          # The release's tag is made on the commit built, which GitHub refused this workflow's
-          # token for 865b8b4 because its workflow files differed. Compare against the pinned
-          # main workflow revision, not a mutable branch tip.
-          workflows() { gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
-          candidate_workflows=$(workflows "$sha")
-          workflow_ref="$BRANCH"
-          if [ "$KIND" = "nightly" ]; then workflow_ref="$WORKFLOW_SHA"; fi
-          release_workflows=$(workflows "$workflow_ref")
-          if [ -z "$candidate_workflows" ] || [ "$candidate_workflows" != "$release_workflows" ]; then
-            skip "${sha:0:7}, the newest commit with passing checks, has different workflows than this release run, so it waits for a newer one to pass."
+            skip "No newer commit on $BRANCH has passing full Rig and deep checks with matching Rig workflows."
           fi
           if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
             skip "The newest release on $BRANCH ($latest_tag) is already ${sha:0:7}, the newest commit with a passing rig run."
