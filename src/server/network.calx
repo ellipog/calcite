@@ -182,7 +182,7 @@ import server.i18n.{log_queue_too_deep, log_sets_too_deep}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
 import plugin.callbacks.{delay_of, handled as answered_handled}
-import plugin.stats.{SLOT_CALLBACK}
+import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_INTERACT, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
@@ -12108,6 +12108,12 @@ impl Network {
         return self.link.report()
     }
 
+    pub fn auth_provider_calls_for_test(self) -> u64 {
+        let d = self.driver.value else return 0
+        let owner = d.host.bindings.auth_owner else return 0
+        return d.host.plugins[usize(owner)].stats.value.handlers[SLOT_OTHER].calls
+    }
+
     pub fn lockstep_region_counts(self) -> (usize, usize) {
         return (self.regions.entity_owners.total_regions(), self.live_actor_count())
     }
@@ -23526,12 +23532,30 @@ impl Network {
     fn offline_auth(mut self, con: mut Connection, plugin: u32) {
         let handle = connection_handle(con.conn.slot(), con.accepted).raw
         let token = AbiHandle.make(HANDLE_CONNECTION, u32.wrap(con.accepted), u32.wrap(con.accepted >> 32)).raw
+        if self.link.replaying() {
+            if let (verdict, payload, effects) = self.link.replay_auth_login(token) {
+                let restored = if let d = mut self.driver.value { d.host.replay_auth_effects(effects) } else { false }
+                if restored {
+                    if verdict == 0 {
+                        self.defer_offline_auth(mut con, token, plugin)
+                    } else {
+                        self.finish_offline_auth(mut con, verdict, payload)
+                    }
+                    return
+                }
+                self.link.bad_auth_record()
+            }
+            self.finish_offline_auth(mut con, 4, [])
+            return
+        }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("connection"), Tag.Long(i64.wrap(handle)))
         fields.insert(String("token"), Tag.Long(i64.wrap(token)))
         fields.insert(String("name"), Tag.Str(con.name.copy() ?? String()))
         fields.insert(String("address"), Tag.Str(con.ip.copy()))
-        var decision: AuthDecision? = none
+        var verdict: u8 = 4
+        var payload = List<u8>()
+        let before = if self.link.recording() { self.driver.value.map(|d| d.host.auth_replay_mark()) } else { none }
         if let ok(bytes) = frame_event(fields) {
             var input = List<u8>()
             put_u32_le(mut input, PROVIDER_AUTH_OP_LOGIN)
@@ -23547,34 +23571,39 @@ impl Network {
                 if let fault = out.fault {
                     if fault.disabled { d.disabled_during_dispatch = true }
                 } else if out.status != none and out.code() >= 0 {
-                    decision = out.effects.auth.copy()
-                    if decision == none and out.code() == 1 {
-                        let timeout = self.settings.plugin_auth_timeout_ticks
-                        let wait = if timeout <= 0 { 100 } else if timeout > MAX_LOGIN_TICKS { MAX_LOGIN_TICKS } else { timeout }
-                        con.deferred_auth = some(DeferredAuth {
-                            token: token,
-                            plugin: plugin,
-                            revision: d.host.auth_revision,
-                            faults: d.host.plugins[usize(plugin)].guard.faults,
-                            deadline: con.login_ticks + wait,
-                        })
-                        con.login = LoginState.Authenticating
-                        d.host.defer_auth(token)
-                        return
+                    if let answer = out.effects.auth {
+                        verdict = if answer.accept { 1 } else { 2 }
+                        payload = answer.bytes.copy()
+                    } else if out.code() == 1 {
+                        verdict = 0
                     }
                 }
             }
         }
-        match decision {
-            some(AuthDecision.Accept(profile)) => {
-                con.profile = some(profile)
-                con.login = LoginState.Verifying
-                return
-            },
-            some(AuthDecision.Refuse(reason)) => self.disconnect(mut con, reason),
-            none => self.disconnect(mut con, Component.translatable("multiplayer.disconnect.unverified_username", [])),
+        if let mark = before {
+            let effects = if let d = self.driver.value { d.host.auth_replay_effects(mark) } else { [] }
+            self.link.record_auth_login(token, verdict, payload, effects)
         }
-        self.close(mut con)
+        if verdict == 0 {
+            self.defer_offline_auth(mut con, token, plugin)
+        } else {
+            self.finish_offline_auth(mut con, verdict, payload)
+        }
+    }
+
+    fn defer_offline_auth(mut self, con: mut Connection, token: u64, plugin: u32) {
+        let d = mut self.driver.value else return
+        let timeout = self.settings.plugin_auth_timeout_ticks
+        let wait = if timeout <= 0 { 100 } else if timeout > MAX_LOGIN_TICKS { MAX_LOGIN_TICKS } else { timeout }
+        con.deferred_auth = some(DeferredAuth {
+            token: token,
+            plugin: plugin,
+            revision: d.host.auth_revision,
+            faults: d.host.plugins[usize(plugin)].guard.faults,
+            deadline: con.login_ticks + wait,
+        })
+        con.login = LoginState.Authenticating
+        d.host.defer_auth(token)
     }
 
     fn drop_deferred_auth(mut self, con: mut Connection) {
@@ -23584,6 +23613,13 @@ impl Network {
     }
 
     fn tick_deferred_auth(mut self, con: mut Connection, wait: DeferredAuth) {
+        if self.link.replaying() {
+            if let (verdict, payload) = self.link.replay_auth_completion(wait.token) {
+                self.drop_deferred_auth(mut con)
+                self.finish_offline_auth(mut con, verdict, payload)
+            }
+            return
+        }
         var verdict: u8 = 0
         var bytes = List<u8>()
         if con.login_ticks >= wait.deadline or con.login_ticks >= MAX_LOGIN_TICKS {
@@ -23602,24 +23638,27 @@ impl Network {
         }
         if verdict == 0 { return }
         self.drop_deferred_auth(mut con)
-        let checked = self.link.auth_completion(wait.token, verdict, bytes)
-        if checked {
-            if verdict == 1 or verdict == 2 {
-                if let ok(answer) = auth_decision(verdict == 1, bytes) {
-                    match answer {
-                        AuthDecision.Accept(profile) => {
-                            con.profile = some(profile)
-                            con.login = LoginState.Verifying
-                            return
-                        },
-                        AuthDecision.Refuse(reason) => {
-                            self.disconnect(mut con, reason)
-                            self.close(mut con)
-                            return
-                        },
-                    }
+        self.link.record_auth_completion(wait.token, verdict, bytes)
+        self.finish_offline_auth(mut con, verdict, bytes)
+    }
+
+    fn finish_offline_auth(mut self, con: mut Connection, verdict: u8, bytes: List<u8>) {
+        if verdict == 1 or verdict == 2 {
+            if let ok(answer) = auth_decision(verdict == 1, bytes) {
+                match answer {
+                    AuthDecision.Accept(profile) => {
+                        con.profile = some(profile)
+                        con.login = LoginState.Verifying
+                        return
+                    },
+                    AuthDecision.Refuse(reason) => {
+                        self.disconnect(mut con, reason)
+                        self.close(mut con)
+                        return
+                    },
                 }
             }
+            if self.link.replaying() { self.link.bad_auth_record() }
         }
         let reason = if verdict == 3 { "multiplayer.disconnect.slow_login" } else { "multiplayer.disconnect.unverified_username" }
         self.disconnect(mut con, Component.translatable(reason, []))
