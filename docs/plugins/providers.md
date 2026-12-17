@@ -391,7 +391,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Natural and special spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
-| `"physics"` | `providers` | 0 `move` | Entity movement, gravity, drag and projectile flight. |
+| `"physics"` | `providers` | 0 `move` | Pre-collision travel of claimed server-controlled mobs. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Scheduled water and lava spread. See [Fluid rules](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. |
@@ -403,16 +403,11 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` and `random_tick` are called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` and `random_tick` are called.
 
 Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Calls happen only on eligible categories or due special attempts. Caps are read-only. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla; delegation returns the marker without spawning inside the call. Blocks, trial spawners, minecarts, raids and chunk-generation spawning are not routed.
 
 For a patrol replacement, the first accepted pillager leads the patrol; the server applies vanilla patrol setup to the pillagers. For each accepted wandering trader in a trader replacement, the server sets its home, looks for places for its two leashed llamas, and resets the trader spawn chance.
 
-## Trades {#trades}
-
-Provider 10, op 0 (`offers`), runs only when the server draws new offers. Claim `minecraft:villager` or `minecraft:wandering_trader`. Wrappers run by descending priority, then load order, followed by the winning replacement. Delegate once with the original input: `provider_call_next` goes to the next layer or to vanilla; `provider_call_vanilla` returns the same vanilla batch without drawing again.
-
-The little-endian `u32` op ID precedes an unnamed-on-the-wire NBT compound with `trader` and `profession` strings and a `level` int. Wandering traders use `minecraft:none` and level 1. Return a nameless NBT list of saved offer compounds (`buy`, `sell`, optional `buyB`, and saved price, stock and XP fields). An empty list suppresses the batch; a fault or invalid list falls back to vanilla. The server still owns restock, prices, payments and XP.
-
+`"physics"` runs `move` before collision during a claimed, server-controlled mob’s own travel. Claim a concrete vanilla mob type; wraps run by priority, then load order, followed by the winning replacement. The read-only call receives the live subject snapshot and desired displacement. Return a finite vector up to 10 blocks on each axis or hand the original motion on unchanged. Invalid answers use vanilla. Collision, fall damage, block effects and the motion of players, vehicles and projectiles stay vanilla.
 Reference: [provider](api/provider.md), [providers](api/providers.md).

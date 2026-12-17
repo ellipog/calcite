@@ -94,7 +94,7 @@ Damage, armor, enchantment, knockback, sweep, shield and invulnerability formula
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+Travel displacement for claimed server-controlled mobs. Gravity, drag, fluid pushing and projectile flight are not separate hooks here.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Entity movement, gravity, drag, fluid pushing and projectile flight.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | Runs before collision during a claimed mob's own travel. Vanilla returns the wanted motion. The host retains collision and fall effects. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The displacement to try as a finite `Vec3`, at most 10 blocks per axis unless unchanged. |
 
 ## block_rules
 

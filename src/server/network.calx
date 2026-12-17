@@ -104,6 +104,11 @@ import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_O
 import plugin.block_rules.{neighbor_input, random_tick_input, rule_answer, rule_handler}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
 import plugin.spawning.{NATURAL_TARGETS, SPECIAL_TARGETS, SpawnChoice, spawn_choices, spawning_handler, spawning_input}
+import plugin.abi_v1.{PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
+import plugin.physics.{move_answer, move_input, vanilla_move}
+import plugin.stats.{SLOT_PHYSICS_MOVE}
+import world.collision.{TravelCalls}
+import world.living_view.{LivingView}
 import plugin.stats.{SLOT_TRADE_OFFERS}
 import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
@@ -1382,6 +1387,64 @@ struct GoalTurn {
     next: usize = 0
     clocks: List<(i64, u8)> = []
     calls: u64 = 0
+}
+
+struct PhysicsCaller {
+    at: u64
+    lent: LentLevel
+    d: usize
+    seed: u64
+    time: i64
+    world: u64
+    owners: Shared<Owners>
+    kinds: Shared<Map<u32, List<(usize, u64)>>>
+}
+
+impl TravelCalls for PhysicsCaller {
+    fn move(self, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+        let chain = self.kinds.value.find(subject.kind) else return none
+        var turn = unsafe { turn_at(self.at) }
+        let answer = physics_call(mut turn.value.driver, self, chain, subject, wanted)
+        unsafe { _ = turn.into_ptr() }
+        return answer
+    }
+}
+
+fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>, subject: Victim, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+    let (i, claim) = chain[0]
+    if not dr.host.plugins[i].enabled { return none }
+    if dr.physics_time != caller.time {
+        dr.physics_time = caller.time
+        dr.physics_count = 0
+    }
+    let n = dr.physics_count
+    dr.physics_count += 1
+    let entity = mob_handle(subject.id)
+    let snapshot = victim_snapshot(subject, entity, entry_handle(REGISTRY_ENTITY_TYPE, subject.kind).raw)
+    let input = move_input(snapshot, wanted)
+    let op = PROVIDER_PHYSICS_OP_MOVE
+    var layers = List<MobLayer>()
+    for (slot, handle) in chain {
+        let seed = seed_mix(caller.seed, "{dr.host.plugins[slot].manifest.id}\0physics {op} {caller.d} {entity} {caller.time} {n}")
+        layers.push(MobLayer { slot: slot, claim: handle, seed: seed })
+    }
+    let seed = layers[0].seed
+    let nested = if layers.len() > 1 { some(Shared(layers)) } else { none }
+    let region = caller.owners.value.of(caller.d, i32.saturate(subject.x.floor()) >> 4, i32.saturate(subject.z.floor()) >> 4)
+    dr.host.bindings.owners = some(caller.owners.copy())
+    dr.host.bindings.region = region
+    dr.host.bindings.region_world = caller.world
+    dr.host.bindings.blocks = some(caller.lent)
+    var index = Map<u64, usize>()
+    index.insert(entity, 0)
+    let views: List<MobView> = [MobView { snapshot: snapshot, region: region, owned: false }]
+    dr.host.bindings.mob = some(MobCall { provider: PROVIDER_PHYSICS, op: op, entity: entity, acting: false, seed: seed, mobs: Shared(views), index: Shared(index), claim: claim, chain: nested })
+    let out = dr.host.call(i, String("physics.move"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input.copy(), slot: SLOT_PHYSICS_MOVE)
+    _ = dr.host.take_clock(i)
+    var answer: (f64, f64, f64)? = none
+    if out.fault == none and out.status != none and out.code() >= 0 { answer = move_answer(dr.host.output(i), vanilla_move(input)!) }
+    unbind_mob_ai(mut dr.host)
+    return answer
 }
 
 /// The calls of plugin goals for one entity's turn, on the server's thread (CAL-1853): set in its
@@ -5741,6 +5804,9 @@ pub struct Network {
     // registry, as a claim on players names it (CAL-2186). `combat_moved` is the players whose
     // entity handle changed since the frames were made, `CombatFrame.moved`.
     combat_frames: Map<usize, CombatFrame> = Map<usize, CombatFrame>()
+    physics_version: u64 = 0
+    physics_host: u64 = 0
+    physics_types: Shared<Map<u32, List<(usize, u64)>>>? = none
     combat_moved: Shared<Map<i32, u64>>? = none
     combat_calls: u64 = 0
     combat_time: i64 = -1
@@ -12873,6 +12939,7 @@ impl Network {
         // tick runs none of.
         self.set_in_tick(true)
         self.park_light(true)
+        if self.driver.value != none or self.physics_types != none { self.refresh_physics() }
         // What plugins' `combat` calls read this tick, as it starts, before its packets (CAL-2186),
         // and the blocks plugins' `block_rules` claim (CAL-2203).
         self.frame_combat()
@@ -25072,6 +25139,32 @@ impl Network {
     // cut, the owners its horses have in other dimensions and what its mobs sense, sees the same
     // claims. A mob whose type's claim ended lets go of the target its plugin gave it. With no
     // claim, it only clears what an earlier tick claimed.
+    fn refresh_physics(mut self) {
+        let version = if let driver = self.driver.value { driver.host.physics_version } else { 0u64 }
+        let changed = version != self.physics_version or self.physics_host != self.plugin_hosts
+        if changed {
+            self.physics_version = version
+            self.physics_host = self.plugin_hosts
+            var types = Map<u32, List<(usize, u64)>>()
+            if let driver = self.driver.value {
+                for (target, chain) in driver.host.physics_chains() {
+                    let kind = self.entity_type_id(target) else continue
+                    var raw = List<(usize, u64)>()
+                    for (slot, handle) in chain { raw.push((slot, handle.raw)) }
+                    types.insert(kind, raw)
+                }
+            }
+            self.physics_types = if types.is_empty() { none } else { some(Shared(types)) }
+        }
+        if changed or self.physics_types != none {
+            for d in 0..self.levels.len() {
+                if changed or self.levels[d].physics_types == none {
+                    self.levels[d].physics_types = self.physics_types.copy()
+                }
+            }
+        }
+    }
+
     fn set_mob_claims(mut self) {
         var claimed = List<(i32, MobClaims)>()
         if let driver = self.driver.value {
@@ -25222,6 +25315,16 @@ impl Network {
         return Shared(out)
     }
 
+    fn physics_turn(self, d: usize, es: LevelEntities, ids: List<i32?>) -> bool {
+        for id in ids {
+            let active = id else continue
+            if let kind = es.list.mob_kind(active) {
+                if self.levels[d].serial_travel(kind) { return true }
+            }
+        }
+        return false
+    }
+
     // Whether the turn about to run in the level `d`, of the first of `ids` that's there, may call
     // plugin goals: a mob's of a type plugins add goals to, in a level with a goal frame
     // (CAL-1853).
@@ -25242,7 +25345,7 @@ impl Network {
     // alone, so no other mob's call, event, permission vote, service or terrain call can use the
     // driver or move the level. A hurt the network deals, `hurt_mob` and `shoot_mob`, is lent
     // its `combat` calls the same way.
-    fn lend_goal_turn(mut self, d: usize, goals: bool = true) -> bool {
+    fn lend_goal_turn(mut self, d: usize, goals: bool = true, physics: bool = false) -> bool {
         var found: GoalFrame? = none
         var with_goals = false
         if goals {
@@ -25263,7 +25366,8 @@ impl Network {
                 }
             }
         }
-        if not with_goals and not with_combat { return false }
+        let kinds = if physics { self.physics_types.copy() } else { none }
+        if not with_goals and not with_combat and kinds == none { return false }
         let driver = self.driver.value.take() else return false
         let forced = if with_goals { self.link.mob_ai_clocks() } else { none }
         self.combat_clock()
@@ -25273,6 +25377,10 @@ impl Network {
         let time = self.world.game_time
         if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
         if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        if let active = kinds {
+            let world = self.plugin_world_handle(d)
+            self.levels[d].plugin_physics = some(PhysicsCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active })
+        }
         // The levels' `block_rules` calls go through the turn while it has the driver: no level
         // call ran since it left the box, and a caller not pointed again finds the count moved
         // on (CAL-2203).
@@ -25288,9 +25396,11 @@ impl Network {
     fn end_goal_turn(mut self, d: usize) {
         self.levels[d].plugin_goals = none
         self.levels[d].plugin_combat = none
+        self.levels[d].plugin_physics = none
         let turn = self.goal_turn.pop() else return
         self.levels[turn.d].plugin_goals = none
         self.levels[turn.d].plugin_combat = none
+        self.levels[turn.d].plugin_physics = none
         if turn.frame != none { self.link.keep_mob_ai_clocks(turn.clocks) }
         self.combat_calls = turn.calls
         self.driver.value = some(turn.driver)
@@ -39346,6 +39456,7 @@ impl Network {
         if let actors = self.live_actors {
             actors.require_owners(self.entities[d]!.regions!.value.ids)
         }
+        let physics = self.physics_types != none
         loop {
             var ready = List<usize>()
             var coordinator: usize? = none
@@ -39353,7 +39464,7 @@ impl Network {
                 for k in 0..size {
                     es.list.begin_owner(k)
                     if es.list.has_work_before(before) {
-                        if es.list.worker_head(before, self.levels[d]) {
+                        if es.list.worker_head(before, self.levels[d], physics) {
                             ready.push(k)
                         } else if coordinator == none {
                             coordinator = some(k)
@@ -39980,6 +40091,7 @@ impl Network {
         // plugins' `combat` ops (CAL-2186).
         let goals_here = not self.goal_frames.is_empty() and self.goal_frames.contains(d)
         let combat_here = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
+        let physics_here = self.physics_types != none
         loop {
             let resuming = fast_es.list.resuming_id()
             if resuming != none {
@@ -40025,7 +40137,8 @@ impl Network {
             // plugin driver lent to that turn alone (CAL-1853): leaving this path for `tick_one`
             // cost each such mob several times its plugin calls.
             let goal_turn = if let id = ticking { goals_here and fast_es.list.asks_plugins(id) } else { false }
-            let lent_turn = (goal_turn or combat_here) and self.lend_goal_turn(d, goal_turn)
+            let physics = physics_here and self.physics_turn(d, fast_es, [ticking])
+            let lent_turn = (goal_turn or combat_here or physics) and self.lend_goal_turn(d, goal_turn, physics)
             let going = fast_es.list.tick_next(before, f, m, t, fast_lf, codecs, self.levels[d], min_y, fast, players, mut pending_sounds)
             if lent_turn { self.end_goal_turn(d) }
             if self.profiler.active {
@@ -40253,7 +40366,8 @@ impl Network {
         // And any turn in a level with a combat frame lends its hurts their `combat` calls
         // (CAL-2186).
         let combat_turn = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
-        let lent_turn = (goal_turn or combat_turn) and self.lend_goal_turn(d, goal_turn)
+        let physics = self.physics_types != none and self.physics_turn(d, es, [ticking, riding_next, resuming])
+        let lent_turn = (goal_turn or combat_turn or physics) and self.lend_goal_turn(d, goal_turn, physics)
         let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
         if lent_turn { self.end_goal_turn(d) }
         if self.profiler.active {
