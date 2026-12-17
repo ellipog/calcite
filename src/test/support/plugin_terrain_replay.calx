@@ -5,7 +5,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
-import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY}
+import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import plugin.abi_v1.{EVENT_TICK_START, LOG_LEVEL_WARN, SCOPE_GLOBAL}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
@@ -1961,6 +1961,21 @@ fn replay_lifecycle(ctx: u64, failed: bool) -> i32 {
     return STATUS_OK
 }
 
+fn slow_open(ctx: u64, tick: i64) -> i32 {
+    let name = String("ridge:moon")
+    if tick == 4000 {
+        var world = 0u64
+        if create(ctx, name, String("minecraft:overworld"), mut world) != STATUS_OK { return -108 }
+        if let err(_) = remember(ctx, String("world"), world) { return -109 }
+    } else if tick <= 4003 {
+        let world = recall(ctx, String("world")) ?? 0
+        var out = List<u8>()
+        if abi.world_name(ctx, world, mut out) != (if tick < 4003 { STATUS_PENDING } else { i32.wrap(name.len()) }) { return -110 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "slow open tick_start {tick}")
+    }
+    return STATUS_OK
+}
+
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     if kind == CALL_KIND_PROVIDER {
@@ -2001,6 +2016,7 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     let ok(Tag.Compound(fields)) = from_bytes(input) else return -3
     let Tag.Long(tick) = fields.find(String("tick")) else return -4
     if tick < 1000 { return STATUS_OK }
+    if tick >= 4000 { return slow_open(ctx, tick) }
     if tick >= 2000 { return replay_lifecycle(ctx, tick < 3000) }
     let step = recall(ctx, String("step")) ?? 0
     let name = String("ridge:moon")
@@ -2128,6 +2144,8 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     rig.server.set_game_time_for_test(0, 1000)
     for at in 1u64..5 {
         _ = rig.server.take_logs()
+        if at == 2 { rig.server.await_anvil_opens_for_test(2) }
+        if at == 4 { rig.server.await_anvil_opens_for_test(1) }
         rig.tick()
         let logged = rig.server.take_logs()
         let notices = if let driver = mut rig.server.driver.value { driver.host.take_notices() } else { [] }
@@ -2209,7 +2227,7 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     terrain_server_halt(mut rig.server, net)
 }
 
-fn assert_lifecycle_notice(rig: mut Rig, kind: str, expected: str) {
+fn assert_lifecycle_notice(rig: mut Rig, kind: str, expected: String) {
     let notices = if let driver = mut rig.server.driver.value { driver.host.take_notices() } else { [] }
     assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == expected, _ => false }), "{kind}: missing {expected}: {notices}")
 }
@@ -2229,6 +2247,7 @@ fn exercise_lifecycle_replay(world: World, dir: String, builds: Builds, wasm: St
     _ = server.take_logs()
     var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
     rig.tick()
+    rig.server.await_anvil_opens_for_test(1)
     _ = rig.server.take_logs()
     let blocked = "{path}/save/dimensions/ridge/moon/data/minecraft/world_border.dat"
     if failed {
@@ -2265,6 +2284,53 @@ fn all_replay_sources() -> List<(str, String)> {
     return sources
 }
 
+fn exercise_slow_open(world: World, dir: String, builds: Builds, wasm: String?) {
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/slow-open-{kind}"
+    let net = Net.new()!
+    let host = lifecycle_host(world, path, builds, wasm, false, false)
+    let (opened, _) = terrain_server("{path}/save", world.setup, world.regs, Link.record(net), host)
+    var server = opened
+    var lines = List<Entry>()
+    let root = WorldFolder.open(path, "save", mut lines)!
+    server.open_saving(PlayerFiles.open(root), root.path.copy())
+    server.set_game_time_for_test(0, 4000)
+    _ = server.take_logs()
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    var release = rig.server.hold_anvil_open_for_test()
+    rig.tick()
+    _ = rig.server.take_logs()
+    for game_tick in 4001..4003 {
+        rig.now += 50000000
+        rig.server.tick(rig.now, some((unsafe { Instant.now() }, 50000000)))
+        _ = rig.server.take_logs()
+        assert_lifecycle_notice(mut rig, kind, "slow open tick_start {game_tick}")
+        assert(rig.server.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(1)) == some(WORLD_OPEN_STATE_PENDING))
+    }
+    release.send(true)
+    rig.server.await_anvil_opens_for_test(1)
+    rig.tick()
+    _ = rig.server.take_logs()
+    assert_lifecycle_notice(mut rig, kind, "slow open tick_start 4003")
+    assert(rig.server.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(1)) == some(WORLD_OPEN_STATE_READY))
+    terrain_server_halt(mut rig.server, net)
+    _ = rig.server.take_logs()
+    let absent = "{dir}/slow-open-replay-{kind}"
+    let replay_host = lifecycle_host(world, absent, builds, wasm, false, true)
+    let (again, _) = terrain_server("{absent}/save", world.setup, world.regs, Link.replay(rig.server.take_log())!, replay_host)
+    var replay = again
+    replay.set_game_time_for_test(0, 4000)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same(), "{kind}: slow open replay diverged: {report.to_string()}")
+    assert(replay.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(1)) == some(WORLD_OPEN_STATE_READY))
+    let notices = if let driver = mut replay.driver.value { driver.host.take_notices() } else { [] }
+    for game_tick in 4001..4004 {
+        assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == "slow open tick_start {game_tick}", _ => false }),
+            "{kind}: replay missed slow open tick_start {game_tick}: {notices}")
+    }
+}
+
 pub fn run_replay_core() {
     if not in_child() {
         run_child("plugin_terrain_replay")
@@ -2274,6 +2340,7 @@ pub fn run_replay_core() {
     if let (dir, builds) = child_builds(all_replay_sources(), extra_wasm: stages) {
         exercise_core(dir, builds)
         exercise_lifecycle(make_world_only(), dir, builds, none)
+        exercise_slow_open(make_world_only(), dir, builds, none)
         for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, none, failed) }
         exercise_lifecycle(make_world_only(), dir, builds, none, rescue: true)
         if let wasm = wasm_builds(dir, builds, stages) {
@@ -2281,6 +2348,7 @@ pub fn run_replay_core() {
             pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
             generation_commands(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm.copy()))
+            exercise_slow_open(make_world_only(), dir, builds, some(wasm.copy()))
             for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, some(wasm.copy()), failed) }
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm), rescue: true)
         } else {
