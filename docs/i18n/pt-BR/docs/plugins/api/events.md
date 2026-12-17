@@ -300,6 +300,7 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `slot` | `i32` | não | O slot, ou -999 se o clique foi fora da janela. |
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
 
 ## container_open
 
