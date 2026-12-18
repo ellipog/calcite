@@ -43,6 +43,28 @@ WHOLE had the lowest median at every reported percentile. No split pool reached 
 
 [Light chart](https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/split-realistic/split-realistic.png) · [Dark chart](https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/split-realistic/split-realistic-dark.png)
 
+### 40-bot run
+
+Use a separate fixture to measure 40 bots on terrain pregenerated to a 512-block radius (4,096 chunks per site). This changes both the bot count and pregeneration radius compared with the table above.
+
+```sh
+calx run --release bench/split_realistic.calx -- prepare "$out/fixture-wide" "$out/bench-server" 512
+CALCITE_REALISTIC_BOTS=40 calx run --release bench/split_realistic.calx -- run "$out/timing-40" "$out/fixture-wide" "$out/bench-server" "$out/swarm"
+CALCITE_REALISTIC_BOTS=40 calx run --release bench/split_realistic.calx -- profile "$out/profile-40" "$out/fixture-wide" "$out/bench-server" "$out/swarm"
+```
+
+Five rotating rounds, in ms/tick. Values are the median per-leg statistic (minimum to maximum).
+
+| Mode | Mean | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| WHOLE | 76.49 (74.97–78.09) | 73.50 (72.19–75.04) | 94.34 (89.89–95.75) | 107.21 (97.93–116.16) |
+| Split 1 | 120.35 (116.64–123.80) | 115.18 (113.61–117.32) | 142.75 (135.39–162.17) | 159.60 (147.92–222.17) |
+| Split 2 | 120.07 (118.17–121.27) | 115.41 (114.92–117.79) | 141.77 (137.63–144.73) | 163.71 (161.32–208.71) |
+| Split 4 | 120.51 (114.37–134.33) | 116.86 (110.31–128.04) | 149.14 (137.87–175.94) | 162.74 (154.61–259.35) |
+| Split 8 (shared CPUs) | 124.46 (115.41–132.48) | 119.95 (112.09–129.04) | 153.38 (136.36–155.01) | 168.22 (153.50–178.35) |
+
+Neither layout reached the 50 ms tick budget, even at 40 bots. In the separate 40-bot profiles, chunk ticking took 15.082 ms/tick in WHOLE and 46.657 at split pool 4. Random ticks and precipitation (8.305 vs 29.372) and natural spawning (3.999 vs 13.688) accounted for most of that gap. Both profiles recorded zero world generation time.
+
 ### Phase profile
 
 Separate profiler runs covered 227 WHOLE ticks and 213 split pool 4 ticks. Values are wall-clock ms per profiled tick. Chunk subphases are included in chunk ticking, not additive to it.

@@ -1,6 +1,6 @@
 module bench.split_realistic
 
-import std.env.{args}
+import std.env.{args, variable}
 import std.fs.{absolute, append_text, copy_dir_all, exists, glob, make_dir_all, metadata, read_text, write_text}
 import std.io.{flush}
 import std.json
@@ -17,11 +17,17 @@ const WARMUP: f64 = 20.0
 const SAMPLE_TICKS: i64 = 200
 const MODES: [(str, usize); 5] = [("whole", 4), ("split-1", 1), ("split-2", 2), ("split-4", 4), ("split-8-shared", 8)]
 
+fn bot_count() -> usize {
+    let count = if let value = variable("CALCITE_REALISTIC_BOTS") { usize.parse(value)! } else { BOTS }
+    assert(count >= 8 and count <= BOTS, "CALCITE_REALISTIC_BOTS must be between 8 and {BOTS}")
+    return count
+}
+
 fn center(owner: usize) -> usize {
     return 512 + owner * 1024
 }
 
-fn log_until(server: Child, file: String, needle: str, count: usize = 1) -> String {
+fn log_until(server: Child, file: String, needle: String, count: usize = 1) -> String {
     let began = unsafe { Instant.now() }
     var seen = 0usize
     while unsafe { Instant.now() }.secs_since(began) < 300.0 {
@@ -45,7 +51,7 @@ fn send(server: Child, text: String) {
 
 fn command(server: Child, file: String, text: String, reply: str) {
     send(server, text)
-    _ = log_until(server, file, reply)
+    _ = log_until(server, file, String(reply))
 }
 
 fn pause(server: Child, file: String, seconds: f64) {
@@ -86,18 +92,20 @@ fn start(binary: String, dir: String, pool: usize, split: bool, recording: bool)
     return cmd.dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
 }
 
-fn prepare(dir: String, binary: String) {
+fn prepare(dir: String, binary: String, radius: usize) {
     assert(not exists(dir.copy()), "fixture already exists: {dir}")
     make_dir_all(dir.copy())!
     properties(dir.copy(), false, fixture: true)
     let file = "{dir}/console.txt"
     let server = start(binary, dir, 4, false, false)
     _ = log_until(server, file.copy(), "Done (")
+    let width = radius / 8usize
+    let chunks = width * width
     for owner in 0usize..8 {
         let x = center(owner)
-        send(server, "pregen center {x} 128\npregen radius 256\npregen start")
-        _ = log_until(server, file.copy(), "Pregenerating 1024 chunks")
-        _ = log_until(server, file.copy(), "done: 1024 chunks")
+        send(server, "pregen center {x} 128\npregen radius {radius}\npregen start")
+        _ = log_until(server, file.copy(), "Pregenerating {chunks} chunks")
+        _ = log_until(server, file.copy(), "done: {chunks} chunks")
         send(server, "forceload add {x - 32} 96 {x + 32} 160")
         _ = log_until(server, file.copy(), "force loaded")
         pause(server, file.copy(), 2.0)
@@ -150,11 +158,11 @@ fn sample(server: Child, file: String) {
     }
 }
 
-fn validate_swarm(report: String) {
+fn validate_swarm(report: String, count: usize) {
     let lines = report.trim().lines()
     let json_line = lines[lines.len() - 1].copy()
     let data = json.parse(json_line)!
-    assert(data.get("joined") == some(Json.Int(i64.wrap(BOTS))) and data.get("closed") == some(Json.Int(0)), report)
+    assert(data.get("joined") == some(Json.Int(i64.wrap(count))) and data.get("closed") == some(Json.Int(0)), report)
 }
 
 fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize, split: bool, profile: bool, record: bool) -> String {
@@ -167,12 +175,13 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize,
     _ = log_until(server, file.copy(), "Done (")
     let cpu = if pool == 8 { "0-7" } else { "4-7" }
     let swarm_log = "{dir}/swarm.txt"
-    var bots = Command.new("/usr/bin/taskset").args(["-c", String(cpu), swarm.copy(), "{PORT}", "{BOTS}", "40", "600", "{VIEW}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
-    _ = log_until(server, file.copy(), "logged in with entity id", BOTS)
-    for i in 0..BOTS {
+    let count = bot_count()
+    var bots = Command.new("/usr/bin/taskset").args(["-c", String(cpu), swarm.copy(), "{PORT}", "{count}", "40", "600", "{VIEW}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
+    _ = log_until(server, file.copy(), "logged in with entity id", count)
+    for i in 0..count {
         send(server, "tp bot{i} {center(i % 8)}.5 128 128.5")
     }
-    _ = log_until(server, file.copy(), "Teleported bot", BOTS)
+    _ = log_until(server, file.copy(), "Teleported bot", count)
     pause(server, file.copy(), WARMUP)
     if profile {
         command(server, file.copy(), "profile start --local", "Profiler started")
@@ -187,7 +196,7 @@ fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize,
     }
     write_text("{dir}/swarm.stop", "")!
     assert(bots.wait().status.success(), "{swarm_log}: swarm failed")
-    validate_swarm(read_text(swarm_log)!!)
+    validate_swarm(read_text(swarm_log)!!, count)
     stop(server, file, split)
     return mspt
 }
@@ -244,12 +253,14 @@ fn replay(dir: String, binary: String, pool: usize, split: bool) {
 
 pub fn main() {
     let argv = args()
-    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER")
+    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER [RADIUS] | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER")
     let out = absolute(argv[1])!
     assert(not exists(out.copy()), "{out} already exists")
     if argv[0] == "prepare" {
-        assert(argv.len() == 3, "prepare FIXTURE SERVER")
-        prepare(out, absolute(argv[2])!)
+        assert(argv.len() <= 4, "prepare FIXTURE SERVER [RADIUS]")
+        let radius = if argv.len() == 4 { usize.parse(argv[3])! } else { 256usize }
+        assert(radius == 256 or radius == 512, "radius must be 256 or 512 blocks")
+        prepare(out, absolute(argv[2])!, radius)
         return
     }
     assert(argv.len() >= 5, "OUT FIXTURE BENCH_SERVER SWARM required")
