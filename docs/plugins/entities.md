@@ -61,10 +61,10 @@ It fails with `stale_handle` for an entity it can't find, and `out_of_region` fo
 | `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `unsupported`. |
-| `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. Needs `world_write`. | `unsupported`. |
+| `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `stale_handle`, `out_of_region`. |
+| `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. Needs `world_write`. | `stale_handle`, `out_of_region`, `denied`. |
 
-Not in the host yet: `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
+Reads include player NBT and custom entities’ retained keys. Merges preserve the entity’s UUID and, like the command, cannot change players. Selectors accept registered types, for example `@e[type=my_plugin:wisp]`. A retained key with the same name as a custom data slot supplies that slot’s value if it matches the slot’s codec.
 
 ## Custom entity types
 
