@@ -110,13 +110,14 @@ import plugin.combat.{AttackStrength, attack_strength_answer, attack_strength_in
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
 import plugin.block_rules.{neighbor_input, power_answer, power_input, random_tick_input, rule_answer, rule_handler}
-import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPAWNER_BLOCK, PROVIDER_SPAWNING_OP_SPECIAL, PROVIDER_SPAWNING_OP_TRIAL_SPAWNER}
-import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, SPAWNER_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_RAID_WAVE, PROVIDER_SPAWNING_OP_SPAWNER_BLOCK, PROVIDER_SPAWNING_OP_SPECIAL, PROVIDER_SPAWNING_OP_TRIAL_SPAWNER}
+import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, RAID_CHAIN, RaidWaveAnswer, RaidWaveLimits, SPAWNER_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
 import plugin.abi_v1.{PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
 import plugin.abi_v1.{BLOCK_POS_SIZE, PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
 import plugin.pathfinding.{is_vanilla_path, node_price, path_answer_valid, path_handler, path_input}
 import plugin.physics.{move_answer, move_input, vanilla_move}
 import plugin.stats.{SLOT_PHYSICS_MOVE}
+import plugin.stats.{SLOT_SPAWNING_RAID_WAVE}
 import world.collision.{PathCalls, PathSubject, TravelCalls}
 import world.living_view.{LivingView}
 import plugin.stats.{SLOT_TRADE_OFFERS}
@@ -414,7 +415,7 @@ import world.maps.{Carrier, MapData, MapLoan, collect_map_ids, decoration_name, 
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_enabled, rule_is_number, rule_range}
-import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id}
+import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id, ravager_rider}
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
@@ -2455,6 +2456,45 @@ impl SpawningCaller {
         if let on = ominous { fields.insert(String("ominous"), Tag.Byte(if on { 1 } else { 0 })) }
         let op = if trial { PROVIDER_SPAWNING_OP_TRIAL_SPAWNER } else { PROVIDER_SPAWNING_OP_SPAWNER_BLOCK }
         return spawner_answer(self.ask(op, chain, fields)) ?? SpawnerAnswer.Vanilla
+    }
+
+    fn raid_wave(mut self, raid: Raid, at: (i32, i32, i32), difficulty: i32, chain: List<(usize, u64)>) -> RaidWaveAnswer {
+        let wave = raid.groups_spawned + 1
+        let bonus = raid.bonus_group_due()
+        let counts = raid.max_wave_spawns(wave, difficulty, bonus)
+        let limits = RaidWaveLimits { wave: wave, counts: counts }
+        let (x, y, z) = at
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.world)))
+        fields.insert(String("raid"), Tag.Int(raid.id))
+        fields.insert(String("wave"), Tag.Int(wave))
+        fields.insert(String("difficulty"), Tag.Int(difficulty))
+        fields.insert(String("omen"), Tag.Int(raid.omen))
+        fields.insert(String("bonus"), Tag.Byte(if bonus { 1 } else { 0 }))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("limits"), Tag.IntArray([counts[0], counts[1], counts[2], counts[3], counts[4]]))
+        self.seed = seed_mix(self.seed, "raid {raid.id} wave {wave}")
+        var driver = unsafe { driver_at(self.driver_addr) }
+        var answer = RaidWaveAnswer.Vanilla
+        if let dr = mut driver.value {
+            let op = PROVIDER_SPAWNING_OP_RAID_WAVE
+            let key = "{self.d} {self.time} {self.calls}"
+            self.calls += 1
+            let (i, claim) = chain[0]
+            let (first, layers) = spawning_layers(dr.host, chain, self.seed, key)
+            dr.host.bindings.mob = some(MobCall {
+                provider: PROVIDER_SPAWNING, op: op, entity: 0, acting: false, seed: first,
+                mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: layers,
+            })
+            let out = dr.host.call(i, String("spawning.raid_wave"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, spawning_input(op, fields), slot: SLOT_SPAWNING_RAID_WAVE)
+            _ = dr.host.take_clock(i)
+            dr.host.bindings.mob = none
+            if out.fault == none and out.status != none and out.code() >= 0 {
+                answer = raid_wave_answer(dr.host.output(i), limits) ?? RaidWaveAnswer.Vanilla
+            }
+        }
+        unsafe { _ = driver.into_ptr() }
+        return answer
     }
 
     fn caps(mut self, state: SpawnState, regional: bool) -> List<SpawnCaps> {
@@ -21630,7 +21670,7 @@ impl Network {
             if ROUTED == 2 {
                 if let active = mut caller {
                     let regional = if let es = self.entities[d] { es.regions != none } else { false }
-                    if active.chains.value[CAPS_CHAIN..].any(|chain| not chain.is_empty()) {
+                    if active.chains.value[CAPS_CHAIN..RAID_CHAIN].any(|chain| not chain.is_empty()) {
                         caps = active.caps(state, regional)
                         state.apply_caps(caps)
                     }
@@ -55775,7 +55815,9 @@ impl Network {
                     // changes before the horn.
                     self.send_boss(sent.copy())
                     sent.clear()
-                    if not self.spawn_raid_group(d, mut raid, at, mut sent) {
+                    let raid_claimed = if let dr = self.driver.value { dr.host.may_have_raid_wave_claims() } else { false }
+                    let handled = raid_claimed and self.try_spawn_claimed_raid_group(d, mut raid, at, mut sent)
+                    if not handled and not self.spawn_raid_group(d, mut raid, at, mut sent) {
                         break
                     }
                     if not heard {
@@ -55967,6 +56009,123 @@ impl Network {
         self.update_raid_bar(d, mut raid, mut sent)
         self.world.dims[d].raids.dirty = true
         return true
+    }
+
+    fn try_spawn_claimed_raid_group(mut self, d: usize, raid: mut Raid, at: (i32, i32, i32), sent: mut List<BossSent>) -> bool {
+        if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() { return false }
+        var caller = self.spawning_caller(d) else return false
+        let chain = caller.chains.value[RAID_CHAIN].copy()
+        if chain.is_empty() { return false }
+        match caller.raid_wave(raid, at, self.world.settings.difficulty.id(), chain) {
+            RaidWaveAnswer.Vanilla => return false,
+            RaidWaveAnswer.Skip => {
+                raid.total_health = 0.0f32
+                self.finish_raid_wave(d, mut raid, mut sent)
+                if raid.more_waves() {
+                    raid.cooldown = PRE_RAID_TICKS
+                    raid.bar.set_name(raid_name(), mut sent)
+                }
+            },
+            RaidWaveAnswer.Replace(choices) => self.spawn_replaced_raid_mobs(d, mut raid, at, mut sent, choices),
+        }
+        return true
+    }
+
+    fn spawn_replaced_raid_mobs(mut self, d: usize, raid: mut Raid, at: (i32, i32, i32), sent: mut List<BossSent>, choices: List<List<(f32, f32)>>) {
+        let wave = raid.groups_spawned + 1
+        raid.total_health = 0.0f32
+        let (sx, sy, sz) = at
+        let local = self.difficulty_at(d, sx, sy, sz)
+        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, natural: false, event: true, game_time: self.levels[d].game_time }
+        let types = raider_types()
+        var kinds = List<i32>()
+        for t in types {
+            kinds.push(self.entity_type(t))
+        }
+        var leader_set = false
+        // Each rider made with what it rides, which it gets on once both are added.
+        var mounts = List<(i32, i32)>()
+        var maker = self.mob_making(d)
+        maker.ids = self.lend_ids()
+        maker.seeds = self.lend_seeds()
+        maker.lf = self.living_facts.take()
+        maker.facts = self.mob_facts.take()
+        var random = self.levels[d].lend_random()
+        for kind in 0..types.len() {
+            var ravagers = 0
+            for (dx, dz) in choices[kind] {
+                let made = maker.make(kinds[kind], 0.0, 0.0, 0.0) else break
+                var mob = made
+                let leads = not leader_set and mob.species != WITCH and mob.species != RAVAGER
+                if leads {
+                    leader_set = true
+                    raid.leaders.push((wave, mob.living.body.id))
+                }
+                mob.join_raid(raid.id, wave, leads)
+                raid.raiders.push((wave, mob.living.body.id))
+                raid.total_health += mob.living.health()
+                // `setPos`, which keeps the turn its constructor drew (CAL-405).
+                let (turned, tilted) = (mob.living.body.y_rot, mob.living.body.x_rot)
+                mob.living.snap_to(f64(sx) + f64(dx), f64(sy) + 1.0, f64(sz) + f64(dz), turned, tilted)
+                _ = mob.finalize_spawn(none, o, mut maker, mut random)
+                mob.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
+                mob.living.body.on_ground = true
+                let ravager = if mob.species == RAVAGER { some(mob.living.body.id) } else { none }
+                maker.add(mob)
+                if let vehicle = ravager {
+                    let rider = ravager_rider(wave, ravagers)
+                    ravagers += 1
+                    if rider >= 0 {
+                        // Joined as the ravager was, `joinRaid`, a block up and turned as it was
+                        // made, and added riding nothing; then put at the bottom middle of `at`,
+                        // turned to 0, and on the ravager, once both are in the level (CAL-1071).
+                        if let made_rider = maker.make(kinds[usize.wrap(rider)], 0.0, 0.0, 0.0) {
+                            var r = made_rider
+                            r.join_raid(raid.id, wave, false)
+                            raid.raiders.push((wave, r.living.body.id))
+                            raid.total_health += r.living.health()
+                            let (r_turned, r_tilted) = (r.living.body.y_rot, r.living.body.x_rot)
+                            r.living.snap_to(f64(sx) + f64(dx), f64(sy) + 1.0, f64(sz) + f64(dz), r_turned, r_tilted)
+                            _ = r.finalize_spawn(none, o, mut maker, mut random)
+                            r.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
+                            r.living.body.on_ground = true
+                            mounts.push((r.living.body.id, vehicle))
+                            maker.add(r)
+                        }
+                    }
+                }
+            }
+        }
+        self.levels[d].give_back_random(random)
+        self.give_back_ids(maker.ids)
+        self.give_back_seeds(maker.seeds)
+        self.living_facts = maker.lf.take()
+        self.mob_facts = maker.facts.take()
+        for m in maker.made {
+            let id = m.living.body.id
+            self.add_mob(d, m.copy())
+            for (r, vehicle) in mounts {
+                if r == id {
+                    var es = self.take_entities(d)
+                    if let lent = es.list.lend_mob(r) {
+                        var on = lent
+                        let (rx, rz) = (on.living.body.x, on.living.body.z)
+                        on.living.snap_to(rx, f64(sy), rz, 0.0f32, 0.0f32)
+                        es.list.give_back_mob(on)
+                    }
+                    _ = es.list.start_riding(r, vehicle, false)
+                    self.put_entities(d, es)
+                }
+            }
+        }
+        self.finish_raid_wave(d, mut raid, mut sent)
+    }
+
+    fn finish_raid_wave(mut self, d: usize, raid: mut Raid, sent: mut List<BossSent>) {
+        raid.wave_spawn = none
+        raid.groups_spawned += 1
+        self.update_raid_bar(d, mut raid, mut sent)
+        self.world.dims[d].raids.dirty = true
     }
 
     // `Raider.hurtServer`'s start (CAL-397): where the raider `id` of the level `d`, of `health`
