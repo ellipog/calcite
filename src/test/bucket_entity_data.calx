@@ -1,0 +1,129 @@
+/// Checks what a fish bucket's `bucket_entity_data` loads when an entity comes out, as vanilla's
+/// `Bucketable.loadDefaultDataFromBucketTag`, `SulfurCube`, `Axolotl` and `Tadpole`
+/// `loadFromBucketTag` read it: a missing or non-number value leaves a flag or health as it is,
+/// numeric ages round down, and a non-number hunting cooldown forgets the memory.
+module test.bucket_entity_data
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import rig.registries.{load_vanilla}
+import server.log.{Entry}
+import world.chunk.{BlockStates}
+import world.living.{LivingFacts}
+import world.mob.{Mob}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn compound(text: str) -> JavaHashMap<String, Tag> {
+    return match parse(String(text)) {
+        ok(Tag.Compound(m)) => m.copy(),
+        ok(_) => panic("the SNBT isn't a compound"),
+        err(e) => panic("the SNBT: {e}"),
+    }
+}
+
+fn entity_kind(name: str) -> u32 {
+    let entries = builtin_entries(7)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return u32.wrap(i)
+        }
+    }
+    panic("no entity_type {name}")
+}
+
+fn loaded(lf: LivingFacts, mf: MobFacts, kind: u32, text: str) -> Mob {
+    var lines = List<Entry>()
+    return Mob.loaded(lf, mf, kind, 23, 23i64, compound(text), mut lines) ?? panic("mob not read: {text}")
+}
+
+fn bucket_components(data: str) -> JavaHashMap<String, Tag> {
+    var parts = JavaHashMap<String, Tag>()
+    parts.insert(String("minecraft:bucket_entity_data"), Tag.Compound(compound(data)))
+    return parts
+}
+
+fn bucket_data(stack: Tag) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(s) = stack else panic("a bucket stack isn't a compound")
+    let Tag.Compound(parts) = s["components"] else panic("a bucket stack has no components")
+    let Tag.Compound(data) = parts["minecraft:bucket_entity_data"] else panic("a bucket stack has no entity data")
+    return data.copy()
+}
+
+fn saved_age(lf: LivingFacts, mf: MobFacts, kind: u32, entity: str, data: str, key: str) -> i32 {
+    var mob = loaded(lf, mf, kind, entity)
+    mob.let_out_of_bucket(lf, bucket_components(data))
+    let saved = bucket_data(mob.bucket_stack())
+    return saved[key].int_value() ?? panic("no {key} saved")
+}
+
+fn saved_axolotl(lf: LivingFacts, mf: MobFacts, kind: u32, data: str) -> JavaHashMap<String, Tag> {
+    var mob = loaded(lf, mf, kind, #"{id:"minecraft:axolotl",Pos:[0.5d,64.0d,0.5d]}"#)
+    mob.let_out_of_bucket(lf, bucket_components(data))
+    return bucket_data(mob.bucket_stack())
+}
+
+pub fn main() {
+    let loaded_reg = load_vanilla()!
+    let reg = loaded_reg.registries.copy()
+    let f = match Facts.new(reg.builtin[5].copy(), reg.builtin[2].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+    let axolotl = entity_kind("axolotl")
+    let tadpole = entity_kind("tadpole")
+    let sulfur = entity_kind("sulfur_cube")
+    let sulfur_entity = #"{id:"minecraft:sulfur_cube",Pos:[0.5d,64.0d,0.5d]}"#
+    let axolotl_entity = #"{id:"minecraft:axolotl",Pos:[0.5d,64.0d,0.5d]}"#
+    let tadpole_entity = #"{id:"minecraft:tadpole",Pos:[0.5d,64.0d,0.5d]}"#
+
+    // SulfurCube reads age with getIntOr: a fraction floors to -1 and a text age is 0.
+    check(saved_age(lf, mf, sulfur, sulfur_entity, #"{age:-0.5d}"#, "age") == -1, "a sulfur cube's fractional age didn't floor to -1")
+    check(saved_age(lf, mf, sulfur, sulfur_entity, #"{age:"old"}"#, "age") == 0, "a sulfur cube's text age isn't 0")
+
+    // Axolotl reads Age with getIntOr: a fraction floors to -1.
+    check(saved_age(lf, mf, axolotl, axolotl_entity, #"{Age:-0.5d}"#, "Age") == -1, "an axolotl's fractional age didn't floor to -1")
+    // HuntingCooldown uses getLong: a present number sets the expiry with the long value (a double
+    // floors), while a present non-number erases the memory.
+    let cooled = saved_axolotl(lf, mf, axolotl, #"{HuntingCooldown:-0.5d}"#)
+    check(cooled.contains("HuntingCooldown") and cooled["HuntingCooldown"].long_value() == some(-1), "an axolotl's fractional hunting cooldown didn't floor to -1")
+    let cleared = saved_axolotl(lf, mf, axolotl, #"{HuntingCooldown:"soon"}"#)
+    check(not cleared.contains("HuntingCooldown"), "an axolotl kept a hunting cooldown from a text value")
+
+    // Tadpole reads Age with getInt: a fraction floors to -1, and a non-number leaves its
+    // existing age (100) alone instead of resetting it to 0.
+    check(saved_age(lf, mf, tadpole, tadpole_entity, #"{Age:-0.5d}"#, "Age") == -1, "a tadpole's fractional age didn't floor to -1")
+    check(saved_age(lf, mf, tadpole, #"{id:"minecraft:tadpole",Pos:[0.5d,64.0d,0.5d],Age:100}"#, #"{Age:"old"}"#, "Age") == 100, "a tadpole's text age reset its existing age")
+
+    // Bucketable's flags and health use optional getters: non-number values leave each as it
+    // was. A numeric false flag still clears it.
+    var flags = loaded(lf, mf, axolotl, #"{id:"minecraft:axolotl",Pos:[0.5d,64.0d,0.5d],NoAI:1b,Silent:1b,NoGravity:1b,Glowing:1b,Invulnerable:1b,Health:5.0f}"#)
+    flags.let_out_of_bucket(lf, bucket_components(#"{NoAI:"x",Silent:"x",NoGravity:"x",Glowing:"x",Invulnerable:"x",Health:"x"}"#))
+    let kept = bucket_data(flags.bucket_stack())
+    check(kept.contains("NoAI") and kept.contains("Silent") and kept.contains("NoGravity") and kept.contains("Glowing") and kept.contains("Invulnerable"), "non-number bucket flags cleared a flag")
+    check(kept["Health"].number_float() == some(5.0f32), "non-number bucket health changed a fish's health")
+
+    var cleared_flags = loaded(lf, mf, axolotl, #"{id:"minecraft:axolotl",Pos:[0.5d,64.0d,0.5d],NoAI:1b}"#)
+    cleared_flags.let_out_of_bucket(lf, bucket_components(#"{NoAI:0b}"#))
+    let cleared_data = bucket_data(cleared_flags.bucket_stack())
+    check(not cleared_data.contains("NoAI"), "a numeric false NoAI flag didn't clear the flag")
+
+    // Wide float and double boolean flags floor and saturate to byte range (not wrap mod 256),
+    // while fractional values in [0, 1) floor to 0 and clear the flag.
+    var wide_flags = loaded(lf, mf, axolotl, #"{id:"minecraft:axolotl",Pos:[0.5d,64.0d,0.5d],NoGravity:1b}"#)
+    wide_flags.let_out_of_bucket(lf, bucket_components(#"{NoAI:256.0f,Silent:-256.0d,NoGravity:0.5f}"#))
+    let wide_data = bucket_data(wide_flags.bucket_stack())
+    check(wide_data.contains("NoAI"), "a wide float NoAI flag didn't saturate to true")
+    check(wide_data.contains("Silent"), "a wide negative double Silent flag didn't saturate to true")
+    check(not wide_data.contains("NoGravity"), "a fractional float NoGravity flag didn't floor to false")
+    println("ok")
+}
