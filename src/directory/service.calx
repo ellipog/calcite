@@ -63,7 +63,7 @@ import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
 import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
@@ -189,7 +189,7 @@ fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
 // What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
 // are the loop's clock, read when the request came.
 enum StoreAsk {
-    // The published blob under this digest, or only its size, for `HEAD`.
+    // The published blob under this digest, or only its metadata, for `HEAD`.
     Download(u64, String, i64)
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
@@ -263,9 +263,9 @@ enum StoreAsk {
 // What the store thread answers, each with the ticket it was asked with but `Index`, `Unsigned`
 // and `Event`.
 enum StoreAnswer {
-    // The blob's bytes, or its size, or none when nothing is published under its digest.
-    Blob(u64, List<u8>?)
-    Size(u64, i64?)
+    // The published blob or its metadata, or none when nothing is published under its digest.
+    Blob(u64, Download?)
+    BlobHead(u64, (i64, String, String)?)
     Staged(u64, Staged)
     Mcp(u64, McpResult)
     // The review asked for, or none when there's none the asker may see, with the feedback its
@@ -313,7 +313,7 @@ impl StoreAnswer {
     fn ticket(self) -> u64 {
         return match self {
             StoreAnswer.Blob(t, _) => t,
-            StoreAnswer.Size(t, _) => t,
+            StoreAnswer.BlobHead(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
             StoreAnswer.Mcp(t, _) => t,
             StoreAnswer.Review(t, _, _) => t,
@@ -451,13 +451,13 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(some(d)) => {
                 // A count that fails doesn't keep the bytes from the client.
                 if let err(_) = store.count_download(d.release.copy(), now) {}
-                [StoreAnswer.Blob(t, some(d.bytes))]
+                [StoreAnswer.Blob(t, some(d))]
             },
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Head(t, digest) => match store.published_size(digest) {
-            ok(size) => [StoreAnswer.Size(t, size)],
+        StoreAsk.Head(t, digest) => match store.published_blob(digest) {
+            ok(info) => [StoreAnswer.BlobHead(t, info)],
             err(e) => [failed(t, e)],
         },
         StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc, draft) => {
@@ -547,7 +547,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_size(digest.copy()) {
+            match store.published_blob(digest.copy()) {
                 ok(was) => match store.publish(digest.copy(), signer, now) {
                     ok(true) => changed(store, signer, lifetime, t, digest, now, was == none, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
@@ -561,7 +561,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_size(digest.copy()) {
+            match store.published_blob(digest.copy()) {
                 ok(was) => match store.revoke(digest.copy(), admin, reason, now) {
                     ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
@@ -576,7 +576,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_size(digest.copy()) {
+            match store.published_blob(digest.copy()) {
                 ok(was) => match store.take_down(digest.copy(), admin, reason, now) {
                     ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
@@ -2850,8 +2850,8 @@ impl Loop {
                     _ => self.unavailable(at),
                 }
             },
-            StoreAnswer.Blob(_, some(b)) => self.send(at, blob(b)),
-            StoreAnswer.Size(_, some(size)) => self.send(at, blob_head(size)),
+            StoreAnswer.Blob(_, some(b)) => self.send(at, blob(b.bytes, b.release.id, b.release.version)),
+            StoreAnswer.BlobHead(_, some(info)) => self.send(at, blob_head(info.0, info.1, info.2)),
             StoreAnswer.Staged(_, s) => {
                 match then {
                     Then.Staged(account, size) => self.staged(at, account, size, s, now, none),
