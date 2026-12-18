@@ -65,7 +65,7 @@ import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -28422,6 +28422,51 @@ impl Network {
         }
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
+        return outcome
+    }
+
+    // `player_death` for `con`, about to drop `stacks` and `xp` as they die, in the region holding
+    // them: what its handlers left of both.
+    fn player_death_event(mut self, con: mut Connection, stacks: List<Tag>, xp: i32) -> EventOutcome {
+        let lent = self.lend_player(con)
+        if not lent { return EventOutcome() }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let worlds = Shared(self.plugin_worlds())
+        self.bind_player_inventories(directory.value)
+        var outcome = EventOutcome()
+        if let d = mut self.driver.value {
+            for p in directory.value {
+                if p.info.player != plugin_player(con) { continue }
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("player"), Tag.Long(i64.wrap(p.info.player)))
+                fields.insert(String("pos"), Tag.IntArray([i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor())]))
+                fields.insert(String("drops"), Tag.List(stacks.copy()))
+                fields.insert(String("xp"), Tag.Int(xp))
+                let ok(input) = frame_event(fields) else break
+                d.host.bindings.worlds = some(worlds.copy())
+                d.host.bindings.levels = some(LentLevels.of(self.levels))
+                d.host.bindings.owners = owners
+                d.host.bindings.online = some(directory.copy())
+                d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+                d.host.bindings.region_player = p.info.player
+                d.host.bindings.region = p.region
+                d.host.bindings.region_world = p.info.world
+                d.host.client = p.info.player
+                outcome = d.host.dispatch_fields(EVENT_PLAYER_DEATH, SCOPE_REGION, input)
+                d.host.clear_region()
+                d.host.bindings.online = none
+                d.host.bindings.profiles = none
+                d.host.bindings.owners = none
+                d.host.bindings.worlds = none
+                d.host.bindings.levels = none
+                break
+            }
+            d.host.bindings.inventories = none
+        }
+        self.queue_plugin_writes()
+        self.take_lent(mut con, lent)
         return outcome
     }
 
@@ -133582,11 +133627,36 @@ impl Network {
             if self.world.mob_drops {
                 self.player_death_loot(mut con, d, blow.copy())
             }
-            if not self.world.keep_inventory {
-                self.drop_all(mut con)
-            }
             let base = if self.world.keep_inventory { 0 } else { (con.player.status.xp_level * 7).min(100) }
-            let reward = if caught { 0 } else { self.player_experience(mut con, d, base) }
+            var edited: i32? = none
+            if not self.world.keep_inventory {
+                let xp = if self.plugins_listen(EVENT_PLAYER_DEATH) { some(if caught { 0 } else { self.player_experience(mut con, d, base) }) } else { none }
+                edited = self.drop_all(mut con, xp)
+            } else if self.plugins_listen(EVENT_PLAYER_DEATH) {
+                let outcome = self.player_death_event(mut con, [], 0)
+                if outcome.changed("xp") {
+                    if let Tag.Int(value) = outcome.field("xp") ?? Tag.End {
+                        edited = some(value.max(0))
+                    }
+                }
+                if outcome.changed("drops") {
+                    if let Tag.List(items) = outcome.field("drops") ?? Tag.End {
+                        if not items.is_empty() {
+                            let d_drop = con.player.dim
+                            for n in 0..items.len() {
+                                var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+                                let made = self.made_drop_around(con.player, mut random, items[n].copy())
+                                con.player.random = some(random)
+                                let e = made else continue
+                                let id = e.body.id
+                                self.add_item(d_drop, e, some(con.player.entity_id))
+                                self.item_sees(d_drop, id, mut con)
+                            }
+                        }
+                    }
+                }
+            }
+            let reward = if caught { 0 } else if let amount = edited { amount } else { self.player_experience(mut con, d, base) }
             if reward > 0 and not caught {
                 let (x, y, z) = (con.player.x, con.player.y, con.player.z)
                 for value in orb_values(reward) {
@@ -133595,6 +133665,8 @@ impl Network {
                 }
                 self.make_drops_for(mut con)
             }
+        } else if self.plugins_listen(EVENT_PLAYER_DEATH) {
+            _ = self.player_death_event(mut con, [], 0)
         }
         // Their scores of `deathCount` one more (CAL-164).
         self.score_criteria(mut con, String("deathCount"), 1, none)
@@ -134836,8 +134908,10 @@ impl Network {
     // `Inventory.dropAll` of a dead player (D427): the stacks with the curse of vanishing gone
     // first, `destroyVanishingCursedItems`, each whose enchantments prevent its drop; then each
     // stack of the 36 slots, then of the equipment, in `EquipmentSlot`'s order, dropped around
-    // them, `createItemStackToDrop(stack, true, false)`, and taken out.
-    fn drop_all(mut self, con: mut Connection) {
+    // them, `createItemStackToDrop(stack, true, false)`, and taken out. With `xp`, the experience
+    // they'd drop, `player_death` sees the stacks and it first, and may change both: the
+    // experience it leaves is returned.
+    fn drop_all(mut self, con: mut Connection, xp: i32?) -> i32? {
         // What's taken from the main hand is kept, and the item it's dropped as, for the attack
         // that may be wearing it (D450).
         let hand = usize.wrap(con.player.selected)
@@ -134925,13 +134999,31 @@ impl Network {
         for n in 5usize..46 {
             con.player.inventory.forget_pick(n)
         }
+        var reward = xp
+        if let amount = xp {
+            let outcome = self.player_death_event(mut con, stacks.copy(), amount)
+            if outcome.changed("xp") {
+                if let Tag.Int(value) = outcome.field("xp") ?? Tag.End { reward = some(value.max(0)) }
+            }
+            if outcome.changed("drops") {
+                if let Tag.List(items) = outcome.field("drops") ?? Tag.End {
+                    if not Tag.List(items.copy()).java_equals(Tag.List(stacks.copy())) {
+                        stacks = items
+                        picks.clear()
+                        hand_at = none
+                        offhand_at = none
+                        spin_at = none
+                    }
+                }
+            }
+        }
         let d = con.player.dim
         for n in 0..stacks.len() {
             var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
             let made = self.made_drop_around(con.player, mut random, stacks[n].copy())
             con.player.random = some(random)
             var e = made else continue
-            if picks[n] >= 0 {
+            if n < picks.len() and picks[n] >= 0 {
                 e.stack = bundle_marked(e.stack.copy(), picks[n])
             }
             let id = e.body.id
@@ -134947,6 +135039,7 @@ impl Network {
             self.add_item(d, e, some(con.player.entity_id))
             self.item_sees(d, id, mut con)
         }
+        return reward
     }
 
     // Whether `stack` goes as its holder dies, `vanishing` (D427).
