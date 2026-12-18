@@ -177,6 +177,7 @@ import world.warden.{Anger, Suspect, ANGRY, SUSPECT_VALID, SUSPECT_GONE, warden_
 import world.brain.{warden_sensors, warden_memories, warden_activities, MEMORY_ROAR_TARGET, MEMORY_DISTURBANCE_LOCATION, MEMORY_RECENT_PROJECTILE, MEMORY_IS_SNIFFING, MEMORY_IS_EMERGING, MEMORY_ROAR_SOUND_DELAY, MEMORY_DIG_COOLDOWN, MEMORY_ROAR_SOUND_COOLDOWN, MEMORY_TOUCH_COOLDOWN, MEMORY_VIBRATION_COOLDOWN, MEMORY_SONIC_BOOM_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_DELAY, ACTIVITY_EMERGE, ACTIVITY_ROAR, ACTIVITY_INVESTIGATE, SENSOR_WARDEN_ENTITY, LOOK_TARGET_ONLY, STOP_WARDEN}
 import world.entity_data.{FALL_FLYING_FLAG, ROARING, SNIFFING, EMERGING, DIGGING, warden_data, creaking_data, copper_golem_data}
 import world.brain.{creaking_sensors, creaking_activities, STOP_CREAKING, FIND_CREAKING, WHO_CAN_MOVE}
+import world.brain.{BrainEdit}
 import world.brain.{copper_golem_sensors, copper_golem_activities, MEMORY_TRANSPORT_ITEMS_COOLDOWN_TICKS, MEMORY_VISITED_BLOCK_POSITIONS, MEMORY_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, TRANSPORT_TRAVELLING, TRANSPORT_QUEUING, TRANSPORT_INTERACTING, CONTAINER_PICKUP_ITEM, CONTAINER_PICKUP_NO_ITEM, CONTAINER_PLACE_ITEM, CONTAINER_PLACE_NO_ITEM}
 import storage.poi.{PoiRecord}
 import world.villager_brain.{held_sites, job_kinds, job_site_of, profession_at, FARMER, NITWIT, NO_PROFESSION, villager_activities}
@@ -343,7 +344,6 @@ struct HeldBrain {
     runs: List<Run>
     at: usize
     old: Brain?
-    order: List<usize>? = none
     ticking: List<usize>? = none
     tick_at: usize = 0
 }
@@ -1660,6 +1660,7 @@ struct LiveMobAi {
     held_brain: Box<HeldBrain>? = none
     brain_after: List<MobOrder>? = none
     brain_post_hit: bool = false
+    brain_order: List<usize>? = none
 }
 
 struct SelfHurt {
@@ -14774,9 +14775,159 @@ impl Mob {
             }
         }
         self.steer(true)
+        let stopped = self.brain_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
+        self.steer(false)
+        if not self.near_idx.is_empty() {
+            self.near_idx.clear()
+        }
+        return stopped
+    }
+
+    // `tick_brain`'s tick, with what it steers' navigation and move control where it steers.
+    fn brain_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        var brain = self.live_ai[0].brain.take() else return false
+        let lent = self.level_random.take()
+        let had = lent != none
+        if not had {
+            self.living.show(Shown.Missing(String("A brain's tick without its level's random")), sounds.len())
+        }
+        var random = lent ?? TapedRandom.new(0i64)
+        let now = self.game_time
+        // A stop of its sleep since its last tick, where the blocks around it weren't there.
+        self.wake_if_due(mut brain, lf, f, m, mut blocks, now, sounds, mut rows, mut wake_ctx)
+        var runs = List<Run>()
+        // The brain its behaviors were taken from, once a behavior's made it again, `refreshBrain`:
+        // as vanilla's `Brain.tick` goes on over its own behaviors by its own activities, which
+        // read and change the mob's new brain, `getBrain`.
+        var old: Brain? = none
+        var from: usize = 0
+        var ticking: List<usize>? = none
+        var tick_from: usize = 0
+        if let held = self.live_ai[0].held_brain.take() {
+            runs = held.value.runs.copy()
+            old = held.value.old.copy()
+            from = held.value.at
+            ticking = held.value.ticking.copy()
+            tick_from = held.value.tick_at
+        } else {
+            brain.forget_outdated()
+            for i in 0..brain.sensors.len() {
+                if brain.sensor_due(i) {
+                    let kind = brain.sensors[i].kind
+                    if kind == SENSOR_NEAREST_BED {
+                        // `Sensor.tick`'s `updateTargetingConditionRanges` before its `doTick`, a
+                        // grown villager's too, whose scan does nothing (CAL-1331).
+                        self.sensor_range = self.living.cached_follow_range_val(lf)
+                        self.sense_bed(mut brain, i, now, mut random, lf, f, m, blocks, mut wake_ctx.cache, min_y)
+                    } else {
+                        self.sense(mut brain, kind, lf, f, m, blocks, players, sounds)
+                    }
+                }
+            }
+            runs = brain.take_runs()
+        }
+        for i in from..runs.len() {
+            let on = if let o = old { o.is_active(runs[i].activity) } else { brain.is_active(runs[i].activity) }
+            if not runs[i].deed.running and on {
+                // Its target as the behaviors before left it, `getTargetFromBrain` (CAL-1136).
+                self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
+                _ = self.try_start(mut brain, mut runs[i].deed, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx)
+                if self.refresh_due {
+                    self.refresh_due = false
+                    // `refreshBrain`: its behaviors running stopped, `stopAll`, and a brain made
+                    // for its profession now with its memories, its schedule's activity on.
+                    for j in 0..runs.len() {
+                        if runs[j].deed.running {
+                            self.do_stop(mut brain, mut runs[j].deed, mut random, mut sounds)
+                        }
+                    }
+                    self.wake_if_due(mut brain, lf, f, m, mut blocks, now, sounds, mut rows, mut wake_ctx)
+                    var made = self.villager_brain()
+                    made.unpack(brain.packed())
+                    let scheduled = made.scheduled(self.villager_activity, self.baby_activity)
+                    made.update_from_schedule(now, scheduled)
+                    old = some(brain)
+                    brain = made
+                }
+                if self.stop_due {
+                    self.stop_due = false
+                    // A behavior that asked its level something starts again once it's answered
+                    // (CAL-206).
+                    let next = if self.again_due { i } else { i + 1 }
+                    self.again_due = false
+                    self.live_ai[0].held_brain = some(box_held_brain(HeldBrain { runs: runs, at: next, old: old }))
+                    self.live_ai[0].brain = some(brain)
+                    if had {
+                        self.level_random = some(random)
+                    }
+                    return true
+                }
+            }
+        }
+        var running = List<usize>()
+        if let held = ticking {
+            running = held
+        } else {
+            for i in 0..runs.len() {
+                if runs[i].deed.running {
+                    running.push(i)
+                }
+            }
+        }
+        for k in tick_from..running.len() {
+            let i = running[k]
+            self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
+            self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut wake_ctx.cache, min_y, mut sounds)
+            self.wake_if_due(mut brain, lf, f, m, mut blocks, now, sounds, mut rows, mut wake_ctx)
+            if self.stop_due {
+                // A behavior's tick broke a block, which its level breaks then and there, its
+                // drops drawn, before the next running behavior ticks (CAL-160).
+                self.stop_due = false
+                let all = runs.len()
+                let next = if self.again_due { k } else { k + 1 }
+                self.again_due = false
+                self.live_ai[0].held_brain = some(box_held_brain(HeldBrain { runs: runs, at: all, old: old, ticking: some(running), tick_at: next }))
+                self.live_ai[0].brain = some(brain)
+                if had {
+                    self.level_random = some(random)
+                }
+                return true
+            }
+        }
+        if old == none {
+            brain.give_back_runs(runs)
+        }
+        self.live_ai[0].brain = some(brain)
+        if had {
+            self.level_random = some(random)
+        }
+        return false
+    }
+
+    fn brain_tick<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+        let edits = blocks.brain_edits_for(self.species)
+        if self.ai_claimed or self.ai_wrapped or edits != none {
+            return self.tick_plugin_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx, edits)
+        }
+        return self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
+    }
+
+    fn tick_plugin_brain<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>, edits: List<BrainEdit>?) -> bool {
+        // Its behaviors steer what it rides, where it does, with that one's navigation and move
+        // control, `getNavigation` and `getMoveControl`, as its goals do (D710, CAL-713); its own
+        // back after, for its own controls' tick.
+        if self.near.len() >= 8 {
+            self.near_idx.clear()
+            for k in 0..self.near.len() {
+                if not self.near_idx.contains(self.near[k].id) {
+                    self.near_idx.insert(self.near[k].id, k)
+                }
+            }
+        }
+        self.steer(true)
         let claimed = self.ai_claimed or self.ai_wrapped
         let stopped = if not claimed or self.live_ai[0].brain_after != none {
-            self.brain_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
+            self.plugin_brain_step(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx, edits)
         } else { false }
         var ordered_hit = false
         if not stopped {
@@ -14794,7 +14945,7 @@ impl Mob {
     }
 
     // `tick_brain`'s tick, with what it steers' navigation and move control where it steers.
-    fn brain_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
+    fn plugin_brain_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>, edits: List<BrainEdit>?) -> bool {
         var brain = self.live_ai[0].brain.take() else return false
         let lent = self.level_random.take()
         let had = lent != none
@@ -14820,10 +14971,10 @@ impl Mob {
             from = held.value.at
             ticking = held.value.ticking.copy()
             tick_from = held.value.tick_at
-            order = held.value.order.copy()
+            order = self.live_ai[0].brain_order.take()
         } else {
             brain.forget_outdated()
-            let schedule = if let edits = lf.brain_edits.edits.find(self.species) { some(brain.schedule_for(edits)) } else { none }
+            let schedule = if let entries = edits { some(brain.schedule_for(entries)) } else { none }
             let sensor_count = if let s = schedule { s.sensors.len() } else { brain.sensors.len() }
             for pos in 0..sensor_count {
                 let i = if let s = schedule { s.sensors[pos] } else { pos }
@@ -14880,7 +15031,8 @@ impl Mob {
                     // (CAL-206).
                     let next = if self.again_due { pos } else { pos + 1 }
                     self.again_due = false
-                    self.live_ai[0].held_brain = some(box_held_brain(HeldBrain { runs: runs, at: next, old: old, order: order }))
+                    self.live_ai[0].brain_order = order
+                    self.live_ai[0].held_brain = some(box_held_brain(HeldBrain { runs: runs, at: next, old: old }))
                     self.live_ai[0].brain = some(brain)
                     if had {
                         self.level_random = some(random)
@@ -14911,7 +15063,8 @@ impl Mob {
                 self.stop_due = false
                 let next = if self.again_due { k } else { k + 1 }
                 self.again_due = false
-                self.live_ai[0].held_brain = some(box_held_brain(HeldBrain { runs: runs, at: all, old: old, order: order, ticking: some(running), tick_at: next }))
+                self.live_ai[0].brain_order = order
+                self.live_ai[0].held_brain = some(box_held_brain(HeldBrain { runs: runs, at: all, old: old, ticking: some(running), tick_at: next }))
                 self.live_ai[0].brain = some(brain)
                 if had {
                     self.level_random = some(random)
@@ -20825,7 +20978,7 @@ impl Mob {
     // and its time drawn again (CAL-275, CAL-877).
     fn armadillo_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) {
         // Its brain swings no doors, so its tick never stops.
-        _ = self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
+        _ = self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
         if let held = self.live_ai[0].brain.take() {
             var brain = held
             let order: List<i32> = [ACTIVITY_PANIC, ACTIVITY_IDLE]
@@ -21532,7 +21685,7 @@ impl Mob {
     // ram's hit then and there, `RamTarget.tick`; then its activity, `GoatAi.updateActivity`, ram,
     // else long jump, else idle; then `Animal`'s. Whether its brain's tick stopped.
     fn goat_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21553,7 +21706,7 @@ impl Mob {
     // makes once its tick's done, of it as it is now, `converted_living`; else those back to 0.
     // Whether its brain's tick stopped.
     fn hoglin_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21593,7 +21746,7 @@ impl Mob {
     // has a target, else idle, its angry sound made where it's come to fight, `playAngrySound`, and
     // aggressive while it has a target. Whether its brain's tick stopped.
     fn zoglin_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21620,7 +21773,7 @@ impl Mob {
     // level's random, `maybePlayActivitySound`; then `AbstractPiglin`'s, `piglin_converting_step`.
     // Whether its brain's tick stopped.
     fn brute_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -21741,7 +21894,7 @@ impl Mob {
             self.piglin_converting_step(blocks, mut sounds)
             return false
         }
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
@@ -23030,7 +23183,7 @@ impl Mob {
     // a raid there is on; and its trading stopped where it has no offers, `stopTrading`.
     // Whether its brain's tick stopped for its level to swing a door, to go on from there.
     fn villager_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let who = self.last_traded.take() {
@@ -24500,7 +24653,7 @@ impl Mob {
         } else if self.species == CREAKING {
             // `Creaking.customServerAiStep` (CAL-412): its brain's tick, then, where it may not move,
             // its default activity, idle, else fighting, else idle, `CreakingAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24516,7 +24669,7 @@ impl Mob {
         } else if self.species == COPPER_GOLEM {
             // `CopperGolem.customServerAiStep` (CAL-317): its brain's tick, then idle,
             // `CopperGolemAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24528,7 +24681,7 @@ impl Mob {
         } else if self.species == BREEZE {
             // `Breeze.customServerAiStep` (CAL-207): its brain's tick, then fighting, else idle,
             // `BreezeAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24542,7 +24695,7 @@ impl Mob {
             // within 20 every 120 ticks, by its ID, `applyDarknessAround`; its anger a tick calmer
             // every 20, its client's anger synced, `syncClientAngerLevel`; then its activity,
             // `WardenAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if (self.living.body.tick_count + self.living.body.id) % 120 == 0 {
@@ -24562,7 +24715,7 @@ impl Mob {
             }
         } else if self.species == ALLAY {
             // `Allay.customServerAiStep` (CAL-207): its brain's tick, then idle, `updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24586,7 +24739,7 @@ impl Mob {
         } else if camel_kind(self.species) {
             // `Camel.customServerAiStep` (CAL-207): its brain's tick, which swings no doors, then
             // its activity, idle, `CamelAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24598,7 +24751,7 @@ impl Mob {
         } else if self.species == FROG {
             // `Frog.customServerAiStep` (CAL-207): its brain's tick, then its activity, its tongue,
             // else laying spawn, else a long jump, else swimming, else idle, `FrogAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24612,7 +24765,7 @@ impl Mob {
             // plays dead, playing dead, else fighting, else idle, off hunting for 2400 ticks where
             // it stops fighting, `AxolotlAi.updateActivity`; then, with its AI, playing dead while
             // it has ticks of it left.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24634,7 +24787,7 @@ impl Mob {
         } else if self.species == TADPOLE {
             // `Tadpole.customServerAiStep` (CAL-207): its brain's tick, then its activity, idle,
             // `TadpoleAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -24646,7 +24799,7 @@ impl Mob {
         } else if self.species == SNIFFER {
             // `Sniffer.customServerAiStep` (CAL-207): its brain's tick, then its activity, dig, else
             // sniff, else idle, `SnifferAi.updateActivity`.
-            if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+            if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
                 return true
             }
             if let held = self.live_ai[0].brain.take() {
@@ -25233,7 +25386,7 @@ impl Mob {
         if self.baby() {
             // Its brain swings no doors, so its tick never stops; then panic where it panics, else
             // idle, `HappyGhastAi.updateActivity`.
-            _ = self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
+            _ = self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx)
             if let held = self.live_ai[0].brain.take() {
                 var brain = held
                 let order: List<i32> = [ACTIVITY_PANIC, ACTIVITY_IDLE]
@@ -25313,7 +25466,7 @@ impl Mob {
     // 32 about a grown one with no saddle, else 16, where it had none, it's 8 or more past that
     // from it, or its radius isn't that. Whether its brain's tick stopped.
     fn nautilus_step<C, B: CollisionBlocks + MobLight + NavLevel, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, rows: mut C, wake_ctx: mut WakeCtx<B, C>) -> bool {
-        if self.tick_brain(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
+        if self.brain_tick(lf, f, m, mut blocks, items, players, min_y, mut sounds, mut rows, mut wake_ctx) {
             return true
         }
         if let held = self.live_ai[0].brain.take() {
