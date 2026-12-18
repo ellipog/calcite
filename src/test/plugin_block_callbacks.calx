@@ -27,7 +27,7 @@ import plugin.wasm_sidecar.{locate}
 import protocol.ids.{packet_names}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundSelectKnownPacks}
-import protocol.play.{ClientboundLevelChunkWithLight, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.play.{ClientboundLevelChunkWithLight, ServerboundAttack, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import pack.resources.{KnownPack}
@@ -56,7 +56,7 @@ const ID: str = "ticker"
 const SEEDS: i64 = 7919
 
 const TICKER: str = #"
-import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROVIDER_COMBAT_OP_DAMAGE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, CooldownOut, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, Vec3, World}
 import calcite.attrs.{block, entity, override, plugin}
 import calcite.kit.{Part, matches_target}
 import std.bytes.{put_f32_le, put_u32_le, u32_le}
@@ -238,8 +238,14 @@ fn overlap_test(ctx: RegionCtx, call: EntityCollideCall) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "overlap {call.entity} {call.other} {call.other_kind}")
 }
 
-@override("combat", ops: 1)
-fn adjust_hurt(_ctx: RegionCtx, op: u32, _in: List<u8>) -> List<u8> {
+@override("combat", ops: 5)
+fn adjust_hurt(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op == PROVIDER_COMBAT_OP_INVULNERABILITY {
+        let out = try AdjustHurt.call_vanilla(ctx, op, input)
+        let result = CooldownOut.decode(out)!
+        try ctx.log(LOG_LEVEL_INFO, "cooldown {result.outcome}")
+        return out
+    }
     assert(op == PROVIDER_COMBAT_OP_DAMAGE)
     var out = List<u8>()
     put_f32_le(mut out, 3.0f32)
@@ -699,7 +705,7 @@ fn lamp_world(v: Vanilla, dir: String, host: own PluginHost, s: States) -> Strin
 }
 
 // The lamps ticking randomly, with a wisp beside each region's.
-fn lamp_scene(rig: mut Rig) {
+fn lamp_scene(rig: mut Rig, steve: usize) {
     let commands = [
         "gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 1024",
         "forceload add -16 -16 31 31", "forceload add 1024 1024 1039 1039",
@@ -717,7 +723,43 @@ fn lamp_scene(rig: mut Rig) {
     rig.tick_n(1)
     rig.console("damage @e[type=ticker:mover,limit=1] 7 minecraft:generic by @e[type=ticker:wisp,sort=nearest,limit=1]")
     rig.console("damage @e[type=ticker:mover,limit=1] 1 minecraft:generic")
-    rig.tick_n(60)
+    rig.tick_n(20)
+    rig.console("tp Steve 11.5 -60 6.5")
+    rig.accept_pending(steve)
+    let mover = rig.server.entity_turns(0).find(|p| p.0.kind == "ticker:mover")!.0.id
+    for _ in 0..2 {
+        rig.send(steve, packet(ServerboundAttack { entity_id: mover }, State.Play))
+        rig.tick()
+    }
+    rig.tick_n(38)
+}
+
+fn without_plugin(v: Vanilla, dir: String, exercise: bool) -> (i32, (i64, i64)) {
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), dir, true)
+    server.seed_entities_from(SEEDS)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    let steve = rig.join("Steve")
+    rig.console("summon ticker:mover 0.5 -60 2.5")
+    rig.console("summon ticker:wisp 0.5 -60 2.5")
+    rig.tick_n(5)
+    let mover = rig.server.entity_turns(0).find(|p| p.0.kind == "ticker:mover")!.0.id
+    if exercise {
+        rig.send(steve, packet(ServerboundAttack { entity_id: mover }, State.Play))
+        rig.console("damage @e[type=ticker:mover,limit=1] 7 minecraft:generic")
+        check(rig.server.rcon_reply().contains("invulnerable"), "damage without a plugin: {rig.server.rcon_reply()}")
+    }
+    rig.tick_n(5)
+    check(rig.server.driver.value == none, "no-plugin control has a driver")
+    check(rig.server.entity_turns(0).any(|p| p.0.id == mover and p.0.x == 0.5 and p.0.z == 2.5), "custom entity moved without a plugin")
+    rig.console("summon minecraft:marker 0.5 -60 2.5")
+    let probe = rig.server.entity_turns(0).find(|p| p.0.kind == "minecraft:marker")!.0
+    let drawn = (probe.id, probe.uuid)
+    stopped(mut rig)
+    return drawn
 }
 
 // The scene recorded on a copy of `world`: what the plugin logged, and the recording.
@@ -732,8 +774,8 @@ fn recorded(v: Vanilla, dir: String, host: own PluginHost, world: String) -> (Li
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    _ = rig.join("Steve")
-    lamp_scene(mut rig)
+    let steve = rig.join("Steve")
+    lamp_scene(mut rig, steve)
     let got = said(mut rig)
     check(got.faults.is_empty(), "recorded: {got.shown()}")
     for (kind, x) in [("ticker:mover", 12.75), ("ticker:point", 12.5), ("ticker:wisp", 11.5)] {
@@ -789,6 +831,11 @@ fn exercise(dir: String, runtime: String) {
     // each host after it does too.
     let (v, host) = load_vanilla_data_for(host_for(dir.copy(), String("live"), wasm, 100, false, false))
     check(host.plugins[0].runtime == runtime, "ticker isn't on {runtime}")
+    if not wasm {
+        let control = without_plugin(v.copy(), join(dir.copy(), "without-plugin-control"), false)
+        let attacked = without_plugin(v.copy(), join(dir.copy(), "without-plugin-attacked"), true)
+        check(control == attacked, "without a plugin, attack or damage changed the next entity ID or seed: {control} vs {attacked}")
+    }
     let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp"), counter: state_of(host, "ticker:counter") }
     live(v.copy(), dir.copy(), host, s, wasm)
 
@@ -819,9 +866,12 @@ fn exercise(dir: String, runtime: String) {
     }
     check(randoms.len() >= 3 and ticks >= 4, "recorded: random ticks at x {randoms}, {ticks} wisp ticks: {lines}")
     let overlaps = lines.filter(|line| line.starts_with("overlap "))
-    let hurts = lines.filter(|line| line.starts_with("hurt "))
+    let combat = lines.filter(|line| line.starts_with("hurt ") or line.starts_with("cooldown "))
     check(overlaps.len() == 1 and not overlaps[0].ends_with(" 0"), "expected one typed overlap: {overlaps}")
-    check(hurts.len() == 1 and hurts[0].ends_with(" 3.0") and hurts[0].split_whitespace()[3] != "0", "expected one hit resolved by the combat chain, with an attacker: {hurts}")
+    check(combat.len() == 6 and combat[0] == "cooldown 2" and combat[2] == "cooldown 0" and combat[3] == "cooldown 2" and combat[5] == "cooldown 0", "expected accepted then cooldown-ignored command and melee hits: {combat}")
+    let command = combat[1].split_whitespace()
+    let melee = combat[4].split_whitespace()
+    check(command.len() == 5 and melee.len() == 5 and command[0] == "hurt" and melee[0] == "hurt" and command[1] == melee[1] and command[2] != melee[2] and command[3] != "0" and melee[3] != "0" and command[3] != melee[3] and command[4] == "3.0" and melee[4] == "3.0", "expected combat-adjusted damage with distinct command and melee attackers and damage types: {combat}")
     for threads in [1usize, 4] {
         var replayer = host_for(dir.copy(), "replayed-{threads}", wasm, 5000, true, true)
         replayer.bind_registries(v.registries.copy())
