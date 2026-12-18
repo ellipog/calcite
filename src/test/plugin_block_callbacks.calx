@@ -25,8 +25,14 @@ import plugin.registries.{Def}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.play.{ClientboundLevelChunkWithLight, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import pack.resources.{KnownPack}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.network.{Network}
@@ -39,6 +45,7 @@ import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.block_entity_updates.{block_entity_ids}
 import world.digging.{START_DESTROY_BLOCK}
 import world.orientation.{Orientation}
 import world.pos.{BlockPos}
@@ -49,8 +56,11 @@ const ID: str = "ticker"
 const SEEDS: i64 = 7919
 
 const TICKER: str = #"
-import calcite.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, EntityInteractCall, EntityTickCall, LOG_LEVEL_INFO, RegionCtx, World}
+import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, EntityInteractCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, NetCtx, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, World}
 import calcite.attrs.{block, entity, plugin}
+import calcite.kit.{Part, matches_target}
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 @plugin(id: "ticker", name: "Ticker", version: "1.0.0")
 pub struct Ticker {
@@ -59,6 +69,69 @@ pub struct Ticker {
     spinner: Spinner
     namesake: Namesake
     wisp: Wisp
+    counter: Counter
+}
+
+pub struct Counter {}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+impl Part for Counter {
+    fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+        let entry = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "counter", nbt("\{blocks:['ticker:counter'],ticks:1b\}"))
+        targets.insert(String("counter"), entry.raw)
+        _ = try ctx.registry_register(REGISTRY_BLOCK, "counter", nbt("\{template:'minecraft:stone',block_entity:'ticker:counter'\}"))
+        let chest = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "chest_counter", nbt("\{blocks:['ticker:chest_counter'],ticks:1b\}"))
+        targets.insert(String("chest_counter"), chest.raw)
+        _ = try ctx.registry_register(REGISTRY_BLOCK, "chest_counter", nbt("\{template:'minecraft:chest',block_entity:'ticker:chest_counter'\}"))
+        _ = try ctx.config_task_register(String("counter"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind == CALL_KIND_CONFIG_TASK {
+            return match configure_counter(NetCtx { token: token }, ConfigTask { raw: target }, data) {
+                ok => some(0),
+                err(e) => some(e.code),
+            }
+        }
+        if kind != CALL_KIND_CALLBACK { return none }
+        let name = if matches_target(token, String("counter"), target) { "counter" }
+            else if matches_target(token, String("chest_counter"), target) { "chest_counter" }
+            else { return none }
+        if data.len() != 4 + BLOCK_TICK_CALL_SIZE or u32_le(data, 0) != BLOCK_CALLBACK_TICK { return some(-1) }
+        return match count(RegionCtx { token: token }, BlockTickCall.read(data, 4), name) {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+
+fn configure_counter(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
+    let current = Connection { raw: 0x0900000000000000 }
+    if channels == "ticker:counter".to_bytes() {
+        let id = try ctx.id_resolve(REGISTRY_BLOCK_ENTITY_TYPE, String("ticker:counter"))
+        var mapping = List<u8>()
+        put_u32_le(mut mapping, u32.wrap(id.raw))
+        put_u32_le(mut mapping, 100)
+        try ctx.registry_remap(current, REGISTRY_BLOCK_ENTITY_TYPE, mapping)
+    }
+    try ctx.config_task_finish(current, task, true, [])
+}
+
+fn count(ctx: RegionCtx, call: BlockTickCall, name: str) ! AbiError {
+    let world = World { raw: call.world }
+    let pos = BlockPos { x: call.x, y: call.y, z: call.z }
+    let bytes = try ctx.block_entity_nbt_read(world, pos)
+    var at: usize = 0
+    let Tag.Compound(saved) = decode_any(bytes, mut at)! else fail AbiError { code: -1 }
+    assert(saved["id"] == Tag.String("ticker:{name}") and saved["x"] == Tag.Int(pos.x))
+    let previous = if let Tag.Int(n) = saved.find(String("count")) { n } else { 0 }
+    try ctx.log(LOG_LEVEL_INFO, "{name} {pos.x} {previous}")
+    try ctx.block_entity_nbt_merge(world, pos, nbt("\{count:{previous + 1}\}"))
 }
 
 // Placed, it ticks 2 ticks on and then each 5; placed at y 100, it answers past the cap.
@@ -189,6 +262,7 @@ struct States {
     jelly: u32
     spinner: u32
     namesake: u32
+    counter: u32
 }
 
 fn state_of(host: PluginHost, name: str) -> u32 {
@@ -289,6 +363,72 @@ fn wisps(server: Network) -> List<i32> {
         if p.kind == "ticker:wisp" { out.push(p.id) }
     }
     return out
+}
+
+fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest_state: u32) {
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world-counter-sync"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.tick_n(20)
+    let plain = rig.join(String("Plain"))
+    let mapped = rig.begin_configuration(String("Mapped"))
+    rig.send(mapped, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+    rig.send(mapped, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "ticker:counter".to_bytes() }, State.Configuration))
+    rig.send(mapped, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+    rig.until_finished(mapped)
+    rig.finish_join(mapped)
+    rig.clients[plain].listening = true
+    rig.clients[mapped].listening = true
+    rig.tick_n(5)
+    set(mut rig, 9, -60, 9, state)
+    set(mut rig, 10, -60, 9, chest_state)
+    rig.tick_n(5)
+    var merged = false
+    let pos = BlockPos { x: 9, y: -60, z: 9 }
+    for update in rig.clients[mapped].block_entities {
+        if update.pos != pos { continue }
+        check(update.kind == 100, "mapped client received type {update.kind}")
+        let Tag.Compound(fields) = update.tag else panic("counter update wasn't a compound")
+        if fields.contains("count") { merged = true }
+    }
+    let got = said(mut rig)
+    check(merged, "mapped client did not receive the counter's merge: {got.shown()}, position {rig.clients[mapped].at}")
+    let chest_kind = block_entity_ids().get("minecraft:chest")!
+    var chest_update = false
+    for update in rig.clients[plain].block_entities {
+        check(update.pos != pos, String("unmapped client received a counter update"))
+        if update.pos == (BlockPos { x: 10, y: -60, z: 9 }) {
+            check(update.kind == chest_kind, "vanilla client received chest type {update.kind}")
+            let Tag.Compound(fields) = update.tag else panic("chest update wasn't a compound")
+            if fields.contains("count") { chest_update = true }
+        }
+    }
+    check(chest_update, String("vanilla client did not receive the chest counter's merge"))
+
+    let late = rig.configure(String("Late"))
+    rig.clients[late].chunk_packets = some([])
+    rig.finish_join(late)
+    rig.tick_n(5)
+    var chest_info = false
+    for bytes in rig.clients[late].chunk_packets! {
+        var r = Reader.new(bytes.copy())
+        let chunk = ClientboundLevelChunkWithLight.read(mut r)!
+        if chunk.x != 0 or chunk.z != 0 { continue }
+        for info in chunk.chunk.block_entities {
+            if info.y != -60 { continue }
+            check(info.packed_xz != 0x99, String("unmapped client received a counter in its chunk"))
+            if info.packed_xz != 0xa9 { continue }
+            check(info.kind == chest_kind, "vanilla chunk received chest type {info.kind}")
+            let Tag.Compound(fields) = info.data! else panic("chest chunk data wasn't a compound")
+            if fields.contains("count") { chest_info = true }
+        }
+    }
+    check(chest_info, String("vanilla chunk did not include the chest counter's data"))
+    check(got.faults.is_empty(), "counter sync: {got.shown()}")
+    stopped(mut rig)
 }
 
 // The scene with one player, Steve, on a server with the host `host`, its tick budget short.
@@ -505,9 +645,18 @@ fn lamp_world(v: Vanilla, dir: String, host: own PluginHost, s: States) -> Strin
     for (x, z) in [(2, 2), (20, 5), (-10, 25), (1030, 1030), (1036, 1027)] {
         set(mut rig, x, -60, z, s.lamp)
     }
+    set(mut rig, 9, -60, 9, s.counter)
+    set(mut rig, 8, -60, 9, s.counter)
     rig.tick_n(5)
     let made = said(mut rig)
     check(made.starting("place").len() == 5 and made.faults.is_empty(), "the lamps: {made.shown()}")
+    let counts = made.starting("counter")
+    var expected = List<String>()
+    for n in 0..5 {
+        expected.push("counter 9 {n}")
+        expected.push("counter 8 {n}")
+    }
+    same_lines(counts, expected, String("new block entities in placement order"))
     stopped(mut rig)
     return folder
 }
@@ -582,8 +731,13 @@ fn exercise(dir: String, runtime: String) {
     // each host after it does too.
     let (v, host) = load_vanilla_data_for(host_for(dir.copy(), String("live"), wasm, 100, false, false))
     check(host.plugins[0].runtime == runtime, "ticker isn't on {runtime}")
-    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp") }
+    let s = States { lamp: state_of(host, "ticker:lamp"), jelly: state_of(host, "ticker:jelly"), spinner: state_of(host, "ticker:spinner"), namesake: state_of(host, "ticker:wisp"), counter: state_of(host, "ticker:counter") }
     live(v.copy(), dir.copy(), host, s, wasm)
+
+    var sync_host = host_for(dir.copy(), String("counter-sync"), wasm, 5000, false, false)
+    sync_host.bind_registries(v.registries.copy())
+    let chest_state = state_of(sync_host, "ticker:chest_counter")
+    counter_sync(v.copy(), dir.copy(), sync_host, s.counter, chest_state)
 
     var maker = host_for(dir.copy(), String("lamps"), wasm, 5000, false, false)
     maker.bind_registries(v.registries.copy())
@@ -591,6 +745,14 @@ fn exercise(dir: String, runtime: String) {
     var recorder = host_for(dir.copy(), String("recorded"), wasm, 5000, true, false)
     recorder.bind_registries(v.registries.copy())
     let (lines, log) = recorded(v.copy(), dir.copy(), recorder, world)
+    var counts = List<String>()
+    for line in lines {
+        if line.starts_with("counter ") { counts.push(line.copy()) }
+    }
+    check(counts.len() >= 4, "reopened counters didn't tick: {counts}")
+    for line in counts[..2] {
+        check(line.ends_with(" 5"), "reopened counter didn't keep its count: {line}")
+    }
     var randoms = List<String>()
     var ticks = 0
     for line in lines {
@@ -621,7 +783,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\"", runtime == "wasm"), String("building ticker needs calx"))
+            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\", \"world_write\"", runtime == "wasm"), String("building ticker needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
