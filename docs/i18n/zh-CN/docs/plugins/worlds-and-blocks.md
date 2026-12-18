@@ -53,7 +53,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 要克隆模板，请在 `calcite.properties` 中将 `world-templates` 设为绝对目录或相对于服务器存档目录的路径。将离线 Anvil 世界放在子目录中，并将子目录名称作为可选 NBT 字符串 `source` 传给 `world_create`。名称只能含 ASCII 小写字母、数字、`_` 和 `-`。Calcite 在 tick 线程之外复制 `region`、`entities`、`poi` 和 `data`，并在 tick 屏障发布世界。目标已存在时直接重新打开，不会覆盖。不会复制 `level.dat` 或玩家文件；维度和生成器仍由创建设置决定。
 
-`world_snapshot(world)` 保存并卸载空世界，然后替换其唯一的快照。`world_rollback(world)` 卸载世界并恢复快照。`world_delete(world)` 卸载并删除实例和快照，不改变模板。这些操作需要动态 Anvil 世界和 `rescue-journal=false`。收到 `pending` 后重复调用查询结果。`conflict` 表示世界中有玩家或仍在处理任务，不会移动玩家。关闭后，用 `world_create` 按名称重新打开以获取新句柄。回放使用已记录的结果，不执行文件操作。
+`world_snapshot(world)` 保存并卸载空世界，然后替换其唯一的快照。`world_rollback(world)` 卸载世界并恢复快照。`world_delete(world)` 卸载并删除实例和快照，不改变模板。这些操作需要动态 Anvil 世界和 `rescue-journal=false`，仅适用于服务器新建或从模板克隆的世界。收到 `pending` 后重复调用查询结果。已有文件夹没有服务器的所有权标记时会返回 `conflict`。世界中有玩家或仍在处理任务时也会返回 `conflict`，不会移动玩家。关闭后，用 `world_create` 按名称重新打开以获取新句柄。回放使用已记录的结果，不执行文件操作。
 
 ## 真实世界边界 {#real-world-borders}
 
