@@ -276,6 +276,42 @@ fn delivering() {
     remove_dir_all(dir)!
 }
 
+fn response_queue() {
+    let dir = temp_dir()!
+    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    let (paused, _) = added(db, "paused", [EventKind.ProjectCreated].to_list())
+    let (redirect, _) = added(db, "redirect", [EventKind.ProjectCreated].to_list())
+    let (no_answer, _) = added(db, "no-answer", [EventKind.ProjectCreated].to_list())
+    check(db.set_paused(paused, true)!, "pause the first receiver")
+    let event = db.emit(EventKind.ProjectCreated, project_data(String("sample"), alice(), none), NOW)!
+    check(db.take_due(NOW, 0)!.is_empty(), "no free send slots leaves every delivery untouched")
+    check(delivery(db, redirect, event.copy()).attempts == 0 and db.next_due()! == some(NOW), "the first active delivery is still due")
+
+    let first = db.take_due(NOW, 1)!
+    check(first.len() == 1 and first[0].hook == redirect, "one slot leases the first active receiver")
+    let second = db.take_due(NOW, 1)!
+    check(second.len() == 1 and second[0].hook == no_answer, "the next slot skips the already leased receiver")
+    check(db.take_due(NOW, 1)!.is_empty(), "neither leased delivery goes out twice")
+
+    db.finish(redirect, event.copy(), some(302u32), NOW + 1)!
+    db.finish(no_answer, event.copy(), none, NOW + 2)!
+    let redirected = delivery(db, redirect, event.copy())
+    let unanswered = delivery(db, no_answer, event.copy())
+    check(redirected.status == some(302) and redirected.due == some(NOW + 61), "a redirect status is stored and retried")
+    check(unanswered.status == some(0) and unanswered.due == some(NOW + 62), "no HTTP answer is stored separately and retried")
+    check(db.next_due()! == some(NOW + 61) and db.take_due(NOW + 60, 2)!.is_empty(), "only the next active retry sets the wakeup time")
+
+    let retried = db.take_due(NOW + 61, 2)!
+    check(retried.len() == 1 and retried[0].hook == redirect, "only the earlier retry is due")
+    db.finish(redirect, event.copy(), some(299u32), NOW + 61)!
+    check(delivery(db, redirect, event.copy()).due == none and db.next_due()! == some(NOW + 62), "the last 2xx status delivers the event")
+    check(db.set_paused(paused, false)! and db.next_due()! == some(NOW), "resuming makes the held delivery due again")
+    let resumed = db.take_due(NOW + 62, 2)!
+    check(resumed.len() == 2 and resumed[0].hook == paused and resumed[1].hook == no_answer, "the older held delivery goes before the unanswered retry")
+    db.close()!
+    remove_dir_all(dir)!
+}
+
 // Events and finished deliveries go after 30 days; ones still due stay.
 fn pruning() {
     let dir = temp_dir()!
@@ -325,6 +361,7 @@ pub fn main() {
     destinations()
     saving()
     delivering()
+    response_queue()
     pruning()
     pruning_paused()
     println("ok")
