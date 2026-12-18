@@ -1201,6 +1201,7 @@ pub struct Entities {
     // region and a row in that region, never to a second live copy.
     home: List<usize> = List<usize>()
     offset: List<usize> = List<usize>()
+    hot: List<EntityHot> = List<EntityHot>()
     stores: List<EntityStore> = [EntityStore()]
     width: usize = 1
     running: usize? = none
@@ -1808,7 +1809,25 @@ impl Entities {
         }
     }
 
+    fn invalidate_hot(mut self, i: usize) {
+        if i < self.hot.len() {
+            self.hot[i].valid = false
+        }
+    }
+
+    fn refresh_hot_at(mut self, i: usize) {
+        if i >= self.hot.len() or self.cut_active {
+            return
+        }
+        var next = EntityHot()
+        if let e = self.stores[self.home[i]].rows[self.offset[i]] {
+            next = hot_of_entity(e.value!)
+        }
+        self.hot[i] = next
+    }
+
     fn take_live_row(mut self, i: usize) -> Box<Entity?>? {
+        self.invalidate_hot(i)
         let k = self.home[i]
         let off = self.offset[i]
         if self.cut_active {
@@ -2255,6 +2274,9 @@ impl Entities {
             let k = homes.get(id) ?? 0
             self.home[w] = k
             self.offset[w] = next[k].rows.len()
+            if w < self.hot.len() and i < self.hot.len() {
+                self.hot[w] = self.hot[i]
+            }
             if i != w {
                 self.at.live.insert(id, w)
             }
@@ -2263,6 +2285,7 @@ impl Entities {
         }
         self.home.truncate(w)
         self.offset.truncate(w)
+        self.hot.truncate(w)
         self.empty = 0
         self.stores = next
         self.width = size
@@ -3848,6 +3871,7 @@ impl Entities {
                 if in_place {
                     self.ensure_frozen_handle(idx)
                     var key: i64 = 0
+                    self.invalidate_hot(idx)
                     if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                         if let cx_ev = mut slot.value {
                             match mut cx_ev {
@@ -4126,7 +4150,17 @@ impl Entities {
     /// `requiresCustomPersistence`, in the order they came, as `createState` counts them.
     pub fn counted(self) -> List<(i32, i32, f64, f64, f64, i32)> {
         var out = List<(i32, i32, f64, f64, f64, i32)>()
+        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
+            if use_hot {
+                let h = self.hot[row]
+                if h.valid {
+                    if h.counted_mob and not self.hidden(h.entity_id) {
+                        out.push((h.category, h.kind_id, h.x, h.y, h.z, h.entity_id))
+                    }
+                    continue
+                }
+            }
             if let e = self.stores[self.source(row)].rows[self.offset[row]] {
                 if let Entity.Mob(m) = e.value {
                     if not m.persistence_required and not m.custom_persistence() and not m.living.body.removed and not self.hidden(m.living.body.id) {
@@ -4768,6 +4802,7 @@ impl Entities {
         if self.source(i) != self.home[i] {
             return false
         }
+        self.invalidate_hot(i)
         if let row = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let Entity.Mob(m) = mut row.value {
                 if let a = aheads {
@@ -5142,6 +5177,7 @@ impl Entities {
     pub fn seat_made(mut self, rider: i32, vehicle: i32) {
         let i = self.at.get(vehicle) else return
         self.ensure_frozen_handle(i)
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 match mut e {
@@ -6203,10 +6239,12 @@ impl Entities {
                 self.by_uuid.insert(new_body.uuid, id)
             }
         }
+        let hot_entry = hot_of_entity(e)
         self.at.live.insert(id, place)
         let k = self.running ?? 0
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
+        self.hot.push(hot_entry)
         self.stores[k].rows.push(some(box_entity(e)))
         if self.cut_active {
             self.stores[self.width + k].rows.push(none)
@@ -6529,6 +6567,7 @@ impl Entities {
                 self.at.departed_uuid.insert(u, (id, i))
             }
         }
+        self.invalidate_hot(i)
         if existed_at_cut and self.stores[self.width + k].rows[off] == none {
             if let removed_bx = self.stores[k].rows[off].take() {
                 var moved = removed_bx
@@ -6894,6 +6933,7 @@ impl Entities {
         var removed = false
         var is_cat = false
         var ok_mob = false
+        var hot_entry = EntityHot()
         if let e = bx.value {
             if let Entity.Mob(m) = e {
                 id = m.living.body.id
@@ -6901,6 +6941,9 @@ impl Entities {
                 removed = m.living.body.removed
                 is_cat = m.species == CAT
                 ok_mob = true
+                if not self.cut_active {
+                    hot_entry = hot_of_entity(e)
+                }
             }
         }
         if not ok_mob or not self.at.contains(id) {
@@ -6908,6 +6951,9 @@ impl Entities {
         }
         let i = self.at[id]
         self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
+        if not self.cut_active and i < self.hot.len() {
+            self.hot[i] = hot_entry
+        }
         if is_cat {
             self.place_dirty = true
         }
@@ -6953,7 +6999,11 @@ impl Entities {
         let key = section_key(m.living.body.x, m.living.body.y, m.living.body.z)
         let removed = m.living.body.removed
         let is_cat = m.species == CAT
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Mob(m)))
+        let wrapped = Entity.Mob(m)
+        if not self.cut_active and i < self.hot.len() {
+            self.hot[i] = hot_of_entity(wrapped)
+        }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(wrapped))
         if is_cat {
             self.place_dirty = true
         }
@@ -7071,6 +7121,7 @@ impl Entities {
                 continue
             }
             self.ensure_frozen_handle(i)
+            self.invalidate_hot(i)
             let bx = mut self.stores[self.home[i]].rows[self.offset[i]] else continue
             let e = mut bx.value else continue
             match mut e {
@@ -7773,6 +7824,12 @@ impl Entities {
     /// (`needs_sync`, plus `effects_dirty` for living entities), for fast-skipping idle trackers.
     pub fn track_state(self, id: i32) -> (i32, i32, i32, bool)? {
         let idx = self.at.get(id) else return none
+        if not self.cut_active and idx < self.hot.len() {
+            let h = self.hot[idx]
+            if h.valid {
+                return some((i32.saturate(h.x.floor()) >> 4, i32.saturate(h.y.floor()) >> 4, i32.saturate(h.z.floor()) >> 4, h.needs_sync))
+            }
+        }
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let (x, y, z, dirty) = match e.value! {
             Entity.Item(i) => (i.body.x, i.body.y, i.body.z, i.body.needs_sync),
@@ -7857,6 +7914,7 @@ impl Entities {
             return List<Snapshot>()
         }
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -7878,6 +7936,7 @@ impl Entities {
         var packed: List<u8>? = none
         var attrs = List<Snapshot>()
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -7950,6 +8009,7 @@ impl Entities {
         let idx = self.at.get(id) else return false
         var handled = false
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -7979,6 +8039,7 @@ impl Entities {
         var handled = false
         var packed: List<u8>? = none
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -8037,6 +8098,7 @@ impl Entities {
         var packed: List<u8>? = none
         var key: i64 = 0
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -8697,6 +8759,13 @@ impl Entities {
     /// Combined `(x, z, needs_settle)` lookup for `items_see` fast scan.
     pub fn track_place(self, id: i32) -> (f64, f64, bool)? {
         let idx = self.at.get(id) else return none
+        if not self.cut_active and idx < self.hot.len() {
+            let h = self.hot[idx]
+            if h.valid {
+                let needs = not h.removed and self.section_of.get(id) != some(section_key(h.x, h.y, h.z))
+                return some((h.x, h.z, needs))
+            }
+        }
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
         let (x, y, z, removed) = settled_place(e.value!) else return none
         let needs = not removed and self.section_of.get(id) != some(section_key(x, y, z))
@@ -8745,6 +8814,7 @@ impl Entities {
         let i = self.at.get(id) else return
         self.ensure_frozen_handle(i)
         var is_hopper = false
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 is_hopper = match e {
@@ -10864,6 +10934,7 @@ impl Entities {
         let (sx, sy, sz) = (ax + ex, ay + ey, az + ez)
         var moved_key: i64? = none
         self.ensure_frozen_handle(ri)
+        self.invalidate_hot(ri)
         if let bx = mut self.stores[self.home[ri]].rows[self.offset[ri]] {
             if let e = mut bx.value {
                 let (rb_y_rot, h_off) = (body_y_rot_of(e), held_at(e, vb.width))
@@ -12489,6 +12560,7 @@ impl Entities {
     pub fn push_entity(mut self, id: i32, x: f64, y: f64, z: f64) {
         let i = self.at.get(id) else return
         self.ensure_frozen_handle(i)
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 push_in_place(mut ent, x, y, z)
@@ -12499,6 +12571,7 @@ impl Entities {
     pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
         let i = self.at.get(id) else return true
         self.ensure_frozen_handle(i)
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 if let Entity.Tnt(p) = mut ent {
@@ -12516,6 +12589,7 @@ impl Entities {
     pub fn push_tnt_free_at(mut self, idx: usize, id: i32, x: f64, y: f64, z: f64) -> bool {
         if idx < self.home.len() {
             self.ensure_frozen_handle(idx)
+            self.invalidate_hot(idx)
             if let bx = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let ent = mut bx.value {
                     if let Entity.Tnt(p) = mut ent {
@@ -12803,6 +12877,7 @@ impl Entities {
     pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
         let i = self.at.get(id) else return none
         self.ensure_frozen_handle(i)
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let ent = mut bx.value {
                 if let Entity.Item(item) = mut ent {
@@ -13873,6 +13948,15 @@ impl Entities {
             if nonlocal != remote {
                 continue
             }
+            if not self.cut_active and idx < self.hot.len() {
+                let h = self.hot[idx]
+                if h.valid {
+                    if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
+                        out.push(id)
+                    }
+                    continue
+                }
+            }
             let store = if plain_source { self.home[idx] } else { self.source(idx) }
             let e = self.stores[store].rows[self.offset[idx]] else {
                 if kinds & LENT != 0 {
@@ -14241,6 +14325,13 @@ impl Entities {
         self.end = self.tick_list.len()
         self.near_players_ready = false
         self.player_idx_ready = false
+        if self.width == 1 {
+            for i in 0..self.hot.len() {
+                if not self.hot[i].valid {
+                    self.refresh_hot_at(i)
+                }
+            }
+        }
         if self.width > 1 {
             self.cut_active = true
             self.cut_chunks_saved.clear()
@@ -14853,6 +14944,12 @@ impl Entities {
     }
 
     fn classify_fast_row(self, id: i32, idx: usize, need_type: bool, codecs: ItemCodecs) -> (i32, bool, i32, i32, i32, usize)? {
+        if not self.cut_active and not need_type and idx < self.hot.len() {
+            let h = self.hot[idx]
+            if h.valid and h.fast_not_slow {
+                return some((id, false, -1, i32.saturate(h.x.floor()) >> 4, i32.saturate(h.z.floor()) >> 4, idx))
+            }
+        }
         let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return some((id, true, -1, 0, 0, idx))
         let (x, _, z) = place_of(e.value!)
         let slow = self.is_slow_row(e.value!, id, codecs)
@@ -15427,6 +15524,7 @@ impl Entities {
         if boat_top != none {
             if let ridx = self.at.get(rider) {
                 self.ensure_frozen_handle(ridx)
+                self.invalidate_hot(ridx)
                 if let bx = mut self.stores[self.home[ridx]].rows[self.offset[ridx]] {
                     if let e = mut bx.value {
                         set_boat_top_in_place(mut e, none)
@@ -15462,6 +15560,7 @@ impl Entities {
         let vi = self.at.get(vehicle) else return
         var to: Follower? = none
         self.ensure_frozen_handle(ri)
+        self.invalidate_hot(ri)
         if let bx = mut self.stores[self.home[ri]].rows[self.offset[ri]] {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
@@ -15473,6 +15572,7 @@ impl Entities {
         }
         let p = to else return
         self.ensure_frozen_handle(vi)
+        self.invalidate_hot(vi)
         if let bx = mut self.stores[self.home[vi]].rows[self.offset[vi]] {
             if let e = mut bx.value {
                 if let Entity.Mob(v) = mut e {
@@ -15488,6 +15588,7 @@ impl Entities {
         let i = self.at.get(id) else return
         var from: Body? = none
         self.ensure_frozen_handle(i)
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 if let Entity.Mob(a) = mut e {
@@ -15622,6 +15723,7 @@ impl Entities {
     fn steered_back(mut self, vehicle: i32, s: Steering) {
         let i = self.at.get(vehicle) else return
         self.ensure_frozen_handle(i)
+        self.invalidate_hot(i)
         if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
             if let e = mut bx.value {
                 if let Entity.Mob(t) = mut e {
@@ -15691,6 +15793,7 @@ impl Entities {
             let (turn, pathfinder) = self.body_turn_of(rode)
             if let i = self.at.get(id) {
                 self.ensure_frozen_handle(i)
+                self.invalidate_hot(i)
                 if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
                     if let e = mut bx.value {
                         match mut e {
@@ -16782,6 +16885,7 @@ impl Entities {
             }
             if live_cart {
                 self.ensure_frozen_handle(idx)
+                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -16919,6 +17023,7 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var edited = false
                 var at: (f64, f64, f64) = (0.0, 0.0, 0.0)
+                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -16974,6 +17079,7 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var was: (f64, f64, f64)? = none
                 var edited = false
+                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -17027,6 +17133,7 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var edited = false
                 var at: (f64, f64, f64) = (0.0, 0.0, 0.0)
+                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -17826,6 +17933,7 @@ impl Entities {
         xa = xa * pow * f64(0.1f32) * 0.5
         za = za * pow * f64(0.1f32) * 0.5
         self.ensure_frozen_handle(cidx)
+        self.invalidate_hot(cidx)
         if let bx = mut self.stores[self.home[cidx]].rows[self.offset[cidx]] {
             if let e = mut bx.value {
                 if let Entity.Cart(c) = mut e {
@@ -17839,6 +17947,7 @@ impl Entities {
         }
         // An armor stand's or mob's push in place (CAL-490, CAL-589).
         self.ensure_frozen_handle(oidx)
+        self.invalidate_hot(oidx)
         if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
             if let e = mut bx.value {
                 match mut e {
@@ -18082,6 +18191,7 @@ impl Entities {
         let (xa, za) = q
         if b_empty {
             self.ensure_frozen_handle(bidx)
+            self.invalidate_hot(bidx)
             if let bx = mut self.stores[self.home[bidx]].rows[self.offset[bidx]] {
                 if let e = mut bx.value {
                     if let Entity.Boat(b) = mut e {
@@ -18094,6 +18204,7 @@ impl Entities {
             self.player_pushes.push((other, xa, za))
         } else {
             self.ensure_frozen_handle(oidx)
+            self.invalidate_hot(oidx)
             if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let e = mut bx.value {
                     match mut e {
@@ -18230,6 +18341,7 @@ impl Entities {
             }
             if has_no_passengers {
                 self.ensure_frozen_handle(oidx)
+                self.invalidate_hot(oidx)
                 if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -20036,7 +20148,14 @@ impl Entities {
         var hurters = List<(i64, i64)>()
         var seeking = List<(i32, (i32, i32, i32))>()
         var has_thrown = false
+        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
+            if use_hot {
+                let h = self.hot[row]
+                if h.valid and not h.begin_scan_interesting {
+                    continue
+                }
+            }
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(o) => {
@@ -20073,13 +20192,26 @@ impl Entities {
     pub fn targets_away(mut self) -> List<i32> {
         var out = List<i32>()
         self.dependency_rows += self.home.len()
+        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
+            if use_hot {
+                let h = self.hot[row]
+                if h.valid and not h.has_target {
+                    continue
+                }
+            }
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(o) = e.value else continue
-            for held in [o.target, o.defended()] {
-                let wanted = held else continue
+            if let wanted = o.target {
                 if not self.at.contains(wanted) and not out.contains(wanted) {
                     out.push(wanted)
+                }
+            }
+            if o.species == IRON_GOLEM {
+                if let wanted = o.defended() {
+                    if not self.at.contains(wanted) and not out.contains(wanted) {
+                        out.push(wanted)
+                    }
                 }
             }
         }
@@ -20094,7 +20226,14 @@ impl Entities {
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
+        let use_hot = not self.cut_active and self.hot.len() == self.home.len()
         for row in 0..self.home.len() {
+            if use_hot {
+                let h = self.hot[row]
+                if h.valid and not h.owner_away_maybe {
+                    continue
+                }
+            }
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             // Split projectiles use the UUID directory built by observe_foreign.
             if self.width > 1 {
@@ -20770,7 +20909,13 @@ impl Entities {
                 },
                 _ => none,
             }
+            let hot_done = if paused == none and not self.cut_active { some(hot_of_entity(bx.value!)) } else { none }
             self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
+            if let he = hot_done {
+                if i < self.hot.len() {
+                    self.hot[i] = he
+                }
+            }
             let res = paused else return
             if self.stores[self.home[i]].worker {
                 self.yield_turn(i, res, sounds)
@@ -24086,6 +24231,7 @@ impl Entities {
     fn panda_rolls(mut self, id: i32) {
         let idx = self.at.get(id) else return
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -24175,6 +24321,7 @@ impl Entities {
         }
         if has_push_box {
             self.ensure_frozen_handle(idx)
+            self.invalidate_hot(idx)
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -24245,6 +24392,7 @@ impl Entities {
             var drew = false
             var crams = false
             self.ensure_frozen_handle(midx)
+            self.invalidate_hot(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -24341,6 +24489,7 @@ impl Entities {
             var pushed_player: (f64, f64)? = none
             var found_mob = false
             self.ensure_frozen_handle(midx)
+            self.invalidate_hot(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -24577,6 +24726,7 @@ impl Entities {
         let idx = self.at.get(id) else return false
         var vex = false
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -24647,6 +24797,7 @@ impl Entities {
         let range = self.sensor_range
         var result: bool? = none
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -24762,6 +24913,7 @@ impl Entities {
     fn unclimbing_in_place<B: CollisionBlocks>(mut self, idx: usize, state: u32, lf: LivingFacts, f: Facts, blocks: B) -> bool {
         let range = self.sensor_range
         self.ensure_frozen_handle(idx)
+        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -24894,6 +25046,7 @@ impl Entities {
             let range = self.sensor_range
             var player_push: (f64, f64)? = none
             self.ensure_frozen_handle(oidx)
+            self.invalidate_hot(oidx)
             if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -26891,6 +27044,9 @@ impl Entities {
             self.cut_sections_saved.clear()
             self.left_section.clear()
             self.cut_active = false
+            for hi in 0..self.hot.len() {
+                self.hot[hi].valid = false
+            }
             for k in 0..self.width {
                 let dirty = self.stores[k].dirty.copy()
                 for off in dirty {
@@ -27281,16 +27437,21 @@ impl Entities {
         var w: usize = 0
         self.at.live.clear()
         for i in 0..self.home.len() {
+            let was_hot = if i < self.hot.len() { self.hot[i] } else { EntityHot() }
             if let e_bx = self.take_live_row(i) {
-                let e = unbox_entity(e_bx)
-                self.at.live.insert(id_of(e), w)
-                self.stores[self.home[w]].rows[self.offset[w]] = some(box_entity(e))
+                let id = id_of(e_bx.value!)
+                self.at.live.insert(id, w)
+                self.stores[self.home[w]].rows[self.offset[w]] = some(e_bx)
+                if w < self.hot.len() {
+                    self.hot[w] = was_hot
+                }
                 w += 1
             }
         }
         self.stores[0].rows.truncate(w)
         self.home.truncate(w)
         self.offset.truncate(w)
+        self.hot.truncate(w)
         self.empty = 0
     }
 }
@@ -29366,6 +29527,140 @@ fn section(v: f64) -> i32 {
 
 // Body.bounding_box().intersects for a section scan. Ordinary dimensions already
 // give ordered endpoints, and most neighbours miss on the horizontal axes.
+struct EntityHot {
+    valid: bool = false
+    kind_bit: i32 = 0
+    removed: bool = false
+    needs_sync: bool = false
+    counted_mob: bool = false
+    fast_not_slow: bool = false
+    has_target: bool = false
+    owner_away_maybe: bool = false
+    begin_scan_interesting: bool = false
+    category: i32 = 0
+    kind_id: i32 = 0
+    entity_id: i32 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    min_x: f64 = 0.0
+    min_y: f64 = 0.0
+    min_z: f64 = 0.0
+    max_x: f64 = 0.0
+    max_y: f64 = 0.0
+    max_z: f64 = 0.0
+}
+
+fn equipment_all_none(equip: List<Tag?>) -> bool {
+    for s in equip {
+        if s != none {
+            return false
+        }
+    }
+    return true
+}
+
+fn hot_from_body(body: Body, kind_bit: i32, needs_sync: bool, fast_not_slow: bool) -> EntityHot {
+    var min_x = 0.0
+    var min_y = 0.0
+    var min_z = 0.0
+    var max_x = 0.0
+    var max_y = 0.0
+    var max_z = 0.0
+    if body.own_box != none or body.width < 0.0f32 or body.height < 0.0f32 {
+        let bb = body.bounding_box()
+        min_x = bb.min_x
+        min_y = bb.min_y
+        min_z = bb.min_z
+        max_x = bb.max_x
+        max_y = bb.max_y
+        max_z = bb.max_z
+    } else {
+        let half = f64(body.width / 2.0f32)
+        let bottom = body.y - body.sunk
+        min_x = body.x - half
+        min_y = bottom
+        min_z = body.z - half
+        max_x = body.x + half
+        max_y = bottom + f64(body.height)
+        max_z = body.z + half
+    }
+    return EntityHot {
+        valid: true,
+        kind_bit: kind_bit,
+        removed: body.removed,
+        needs_sync: needs_sync,
+        fast_not_slow: fast_not_slow,
+        entity_id: body.id,
+        x: body.x,
+        y: body.y,
+        z: body.z,
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: max_x,
+        max_y: max_y,
+        max_z: max_z,
+    }
+}
+
+fn hot_of_entity(e: Entity) -> EntityHot {
+    return match e {
+        Entity.Mob(m) => {
+            var h = hot_from_body(
+                m.living.body,
+                8,
+                m.living.body.needs_sync or m.living.effects_dirty,
+                m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment),
+            )
+            h.counted_mob = not m.persistence_required and not m.custom_persistence() and not m.living.body.removed
+            h.has_target = m.target != none or m.species == IRON_GOLEM
+            h.owner_away_maybe = m.tamable() or ((m.ai_claimed or m.ai_wrapped) and m.equine()) or m.species == WARDEN
+            h.begin_scan_interesting = m.living.hurt_by_mob != none or m.species == DOLPHIN
+            h.category = m.category
+            h.kind_id = i32.wrap(m.living.kind)
+            h
+        },
+        Entity.Item(i) => hot_from_body(i.body, 1, i.body.needs_sync, i.body.portal_process == none),
+        Entity.Orb(o) => hot_from_body(o.body, 2, o.body.needs_sync, o.body.portal_process == none),
+        Entity.Stand(a) => {
+            var h = hot_from_body(a.living.body, 4, a.living.body.needs_sync or a.living.effects_dirty, a.living.body.portal_process == none and equipment_all_none(a.living.equipment))
+            h.begin_scan_interesting = a.living.hurt_by_mob != none
+            h
+        },
+        Entity.Arrow(a) => {
+            var h = hot_from_body(a.body, 16, a.body.needs_sync, false)
+            h.owner_away_maybe = a.owner != none
+            h
+        },
+        Entity.Thrown(p) => {
+            var h = hot_from_body(p.body, 32, p.body.needs_sync, false)
+            h.owner_away_maybe = p.owner != none
+            h.begin_scan_interesting = true
+            h
+        },
+        Entity.Cloud(c) => hot_from_body(c.body, 64, c.body.needs_sync, c.body.portal_process == none),
+        Entity.Crystal(c) => hot_from_body(c.body, 128, c.body.needs_sync, c.body.portal_process == none),
+        Entity.Eye(eye) => hot_from_body(eye.body, 256, eye.body.needs_sync, eye.body.portal_process == none),
+        Entity.Fireball(b) => {
+            var h = hot_from_body(b.body, 512, b.body.needs_sync, false)
+            h.owner_away_maybe = b.owner != none
+            h
+        },
+        Entity.Tnt(p) => hot_from_body(p.body, 1024, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Falling(p) => hot_from_body(p.body, FALLING, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Boat(p) => hot_from_body(p.body, BOATS, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Cart(p) => hot_from_body(p.body, CARTS, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Knot(p) => hot_from_body(p.body, 2048, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Hanging(p) => hot_from_body(p.body, HANGING, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Fangs(p) => hot_from_body(p.body, 8192, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Bolt(p) => hot_from_body(p.body, 32768, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Omen(p) => hot_from_body(p.body, OMENS, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Prop(p) => hot_from_body(p.body, PROPS, p.body.needs_sync, p.body.portal_process == none),
+        Entity.Custom(p) => hot_from_body(p.body, PROPS, p.body.needs_sync, p.body.portal_process == none),
+    }
+}
+
 fn mob_intersects(body: Body, b: Aabb) -> bool {
     if body.own_box != none or body.width < 0.0f32 or body.height < 0.0f32 {
         return body.bounding_box().intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z)
