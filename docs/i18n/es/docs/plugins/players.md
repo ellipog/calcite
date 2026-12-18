@@ -107,4 +107,12 @@ Usa `player_prefix(player)` para leer el prefijo efectivo de plugins del jugador
 
 `session_op` nunca se concede al solicitarla, ni siquiera a un plugin de confianza. La concede el operador en `plugins/capabilities.toml`.
 
+## Títulos, alimento y libros
+
+Con la ABI 1.1, `player_send_title` envía los tiempos en ticks, el subtítulo y el título. Usa componentes de texto NBT; los bytes vacíos dejan esa línea sin cambios. `player_clear_title` borra ambas líneas y puede restablecer los tiempos.
+
+`player_food` devuelve el alimento (0 a 20) y la saturación (0 hasta el nivel de alimento), incluidos los cambios de la llamada actual. `player_set_food` requiere `world_write`, sincroniza el cliente y no cambia el agotamiento.
+
+Con `virtual`, `player_open_book` abre un libro escrito codificado como un objeto NBT sin cambiar el inventario. El cliente no notifica el cambio de página ni el cierre. Usa un [diálogo](virtual-objects.md) si necesitas confirmar una acción.
+
 Referencia (en inglés): [jugador](../../../../../docs/plugins/api/player.md).

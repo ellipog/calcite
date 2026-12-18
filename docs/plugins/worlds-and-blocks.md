@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-The host looks worlds up, reads blocks and heightmaps in region calls, and sets blocks in region calls other than a [mob AI](providers.md#mob-ai), [combat](providers.md#combat) or [block rules](providers.md#block-rules) provider's. A [permission check](providers.md#permission-checks) does neither, and those calls return `wrong_phase` there. Every other block, chunk, sound and particle call returns `unsupported`.
+The host looks worlds up, reads blocks and heightmaps in region calls, and sets blocks in region calls other than a [mob AI](providers.md#mob-ai), [combat](providers.md#combat) or [block rules](providers.md#block-rules) provider's. A [permission check](providers.md#permission-checks) does neither, and those calls return `wrong_phase` there.
 
 ## Worlds
 
@@ -51,6 +51,12 @@ Both calls need the `dynamic_worlds` feature and capability. An untrusted plugin
 
 In a pinned provider callback, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, and `storage_file_sync` use the opaque handle from the open request. They are available only on the storage worker with that instance's live handle. Names are relative to the store directory and follow the plugin file sandbox rules.
 
+## Real world borders {#real-world-borders}
+
+Call `world_border(world)` from a global context to read the real border's center, current and target diameters, and remaining transition ticks. With `world_write`, call `world_set_border_center(world, x, z)` and `world_set_border_size(world, diameter, ticks)`. For a 30-second shrink to 40 blocks, pass `40.0, 600`; pass zero ticks to resize immediately. Neither call needs `console`. The setters validate and queue the change; it takes effect at the tick barrier after a successful plugin call, and is dropped if the call faults. Only that world changes. Unlike the virtual border, the real border applies to gameplay.
+
+With `world_write`, a global plugin can also change the selected world's PvP (`world_set_pvp`), mob-spawning rule (`world_set_spawning`), difficulty (`world_set_difficulty`), default clock (`world_set_time`), and weather (`world_set_weather`). These changes also apply at the tick barrier after a successful call.
+
 ## Blocks
 
 Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBlock` does. The usual value is `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Writes need `world_write`.
@@ -61,8 +67,8 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_set(world, pos, state, flags)` | Sets the block state at a position, as vanilla's `setBlock` does with `flags`, once the call has succeeded. See [When blocks are set](#when-blocks-are-set). | `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag. `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `budget_exceeded` past 32,768 blocks in one call, its services' included. `stale_handle` for a world that isn't loaded. `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. |
 | `blocks_read(world, box)` | Every state in a `BlockBox`, both corners included, as little-endian `u32`s in Y, then Z, then X order, so X changes fastest. At most 4,096 blocks, such as a 16 by 16 by 16 cube. Each block as `block_get` reads it. | `bad_argument` for more than 4,096 blocks or a side the wrong way round. `out_of_region` for another world or a box reaching a chunk outside the calling region. `not_found`, with nothing read, where a chunk in the box isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
 | `blocks_write(world, box, states, flags)` | Sets every state in a box, in the same order, each as `block_set` sets it. At most 4,096 blocks. | `bad_argument` for more than 4,096 blocks, a side the wrong way round or states that aren't 4 bytes a block. Any refusal `block_set` would give one of the blocks refuses the whole box, and nothing is set. |
-| `block_entity_nbt_read(world, pos)` | A block entity's NBT, as `/data get block` shows it. | `unsupported`. |
-| `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `unsupported`. |
+| `block_entity_nbt_read(world, pos)` | A block entity's NBT, as `/data get block` shows it. | `out_of_region`, `not_found`. |
+| `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`, `not_found`. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
 
 ## When blocks are set
@@ -77,13 +83,13 @@ So neither the call nor the handlers after it in the same step read its writes: 
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `unsupported`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `unsupported`. |
-| `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT. | `unsupported`. |
-| `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `unsupported`. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | A whole section's states and biomes, as a `ChunkSection`. | `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT. | `out_of_region`, `not_found`. |
+| `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. |
 
 `player_play_sound` and `player_particles` send only to the chosen player, without a server-side distance check. Both particle calls accept only types without options.
 
-Not in the host yet: `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. They return `unsupported`.
+Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A chunk handle can be kept across calls; each read checks that the chunk is still fully loaded in the caller’s region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
 
 Reference: [world](api/world.md), [block](api/block.md).
