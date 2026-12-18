@@ -60,6 +60,7 @@ Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito
 | --- | --- | --- |
 | `worldgen_stage()` | Un `StageInfo`: el handle del mundo, el tipo de dimensión, `chunk_x`, `chunk_z`, los valores `min_y` y `height` del mundo, y la `stage`. | |
 | `worldgen_seed()` | Una semilla `u64` derivada de la semilla del mundo, el ID del plugin, el chunk y la etapa, igual cada vez que se genera el chunk. | |
+| `worldgen_raw_seed()` | La semilla original del mundo (`i64`). Las dimensiones de Vanilla la comparten; los mundos dinámicos usan la semilla de `world_create`. | |
 | `worldgen_section_read(section_y)` | Una `ChunkSection`: 4096 IDs de estado de bloque en el índice `(y * 16 + z) * 16 + x`, 64 IDs de bioma y el número de bloques que no son aire. `section_y` es el índice de la sección, la Y del bloque dividida entre 16. | `bad_argument` para una sección fuera del mundo. |
 | `worldgen_section_write(section_y, section)` | Nada. El host vuelve a contar `non_air`. | `bad_argument` para una sección fuera del mundo o un ID de estado o de bioma desconocido. `bad_layout` si `states` o `biomes` tienen una longitud incorrecta o `reserved` no es 0. |
 | `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian del primer bloque libre, en orden `z * 16 + x`, entre `min_y` y `min_y + height`, ambos incluidos. |

@@ -205,3 +205,17 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `stages` | `u32` | Um bit por `WorldgenStage`, o bit 7 para a posição inicial e o bit 8 para a busca de estruturas. O bit 4 não representa uma etapa separada. Zero e bits desconhecidos são inválidos. Há conflito se o mesmo plugin reivindicar novamente uma etapa ou operação já reivindicada para o mesmo alvo. |
 
 Resultado: [`handle:provider`](README.md#handles). O identificador da reivindicação.
+
+## worldgen_raw_seed
+
+A seed original do mundo em geração. As dimensões do Vanilla compartilham a seed do mundo; mundos dinâmicos usam sua própria seed configurada. Ao contrário de `worldgen_seed`, não depende do plugin, do chunk nem do estágio.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | worldgen | nenhuma | `worldgen` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
+```
+
+Resultado: `i64`. A seed do mundo, um inteiro de 64 bits com sinal.

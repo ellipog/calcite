@@ -205,3 +205,17 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `stages` | `u32` | One bit per `WorldgenStage`, bit 7 for spawn position, and bit 8 for structure lookup. Bit 4 is not a separate stage. Zero and unknown bits are invalid. A second claim by this plugin for an already claimed stage or operation on the same target conflicts. |
 
 Result: [`handle:provider`](README.md#handles). The claim.
+
+## worldgen_raw_seed
+
+The unmodified seed of the world being generated. Vanilla dimensions share the world seed; dynamic worlds use their own configured seed. Unlike `worldgen_seed`, this value does not depend on the plugin, chunk or stage.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
+```
+
+Result: `i64`. The signed 64-bit world seed.
