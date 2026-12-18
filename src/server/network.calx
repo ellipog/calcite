@@ -3093,22 +3093,22 @@ struct SeeEntHot {
 }
 
 struct PlayerSnap {
-    x: f64
-    z: f64
-    anchor_x: f64
-    anchor_z: f64
-    chunk: i64
-    view: i32
-    spec: bool
-    cam_none: bool
-    in_world: bool
-    sender_gen: u64
-    sender_full_gen: u64
-    sender_change_seq: u64
-    slot: usize
-    tick_id: i32
-    tick_disp: f64
-    seen_sync: u64
+    x: f64 = 0.0
+    z: f64 = 0.0
+    anchor_x: f64 = 0.0
+    anchor_z: f64 = 0.0
+    chunk: i64 = 0
+    view: i32 = 0
+    spec: bool = false
+    cam_none: bool = true
+    in_world: bool = false
+    sender_gen: u64 = 0
+    sender_full_gen: u64 = 0
+    sender_change_seq: u64 = 0
+    slot: usize = 0
+    tick_id: i32 = 0
+    tick_disp: f64 = 0.0
+    seen_sync: u64 = 0
 }
 
 struct DirtySee {
@@ -3160,6 +3160,8 @@ struct TrackSeeState {
     player_sync_epoch: u64 = 0
     player_sync_seq: u64 = 0
     player_snap: OpenHashMap<i32, PlayerSnap> = OpenHashMap<i32, PlayerSnap>()
+    player_snap_slots: List<i32> = List<i32>()
+    player_snap_slot_vals: List<PlayerSnap> = List<PlayerSnap>()
     dirty_seq: u64 = 0
     dirty_ring: List<DirtySee> = List<DirtySee>()
     ents: List<SeeEntHot> = List<SeeEntHot>()
@@ -3197,11 +3199,25 @@ impl TrackSeeState {
         self.push_dirty_entry(DirtySee { id: id, is_player: is_player, force: true })
     }
 
+    fn remove_player_snap(mut self, id: i32) {
+        if let prev = self.player_snap.remove(id) {
+            if prev.slot < self.player_snap_slots.len() and self.player_snap_slots[prev.slot] == id {
+                self.player_snap_slots[prev.slot] = -1
+            }
+        }
+    }
+
     fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, chunk: i64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender: ChunkSender, slot: usize) {
         self.roll_player_tick(tick)
         let sender_gen = sender.gen
         let sender_full_gen = sender.full_gen
         let sender_change_seq = sender.change_seq
+        if slot < self.player_snap_slots.len() and self.player_snap_slots[slot] == id {
+            let prev = self.player_snap_slot_vals[slot]
+            if prev.view == view and prev.spec == spec and prev.cam_none == cam_none and prev.in_world == in_w and prev.slot == slot and prev.sender_gen == sender_gen and prev.chunk == chunk and prev.x == x and prev.z == z and (sync_seq == 0 or prev.seen_sync == sync_seq) {
+                return
+            }
+        }
         var push_mode: u8 = 0u8
         var prev_seq: u64 = 0
         var prev_chunk_changed = false
@@ -3210,7 +3226,77 @@ impl TrackSeeState {
         var old_ax = 0.0
         var old_az = 0.0
         var found = false
-        if let prev = mut self.player_snap.find(id) {
+        if slot < self.player_snap_slots.len() and self.player_snap_slots[slot] == id {
+            found = true
+            var prev = self.player_snap_slot_vals[slot]
+            let non_pos_meta = prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.slot != slot
+            let sender_changed = prev.sender_gen != sender_gen
+            let sender_full_changed = sender_changed and (prev.sender_full_gen != sender_full_gen or view >= 33)
+            let sender_seq_changed = sender_changed and not sender_full_changed and prev.sender_change_seq != sender_change_seq
+            let chunk_changed = prev.chunk != chunk
+            let meta_changed = non_pos_meta or chunk_changed
+            var disp = if prev.tick_id == tick { prev.tick_disp } else { 0.0 }
+            var dirty = meta_changed
+            var ax = prev.anchor_x
+            var az = prev.anchor_z
+            if prev.x != x or prev.z != z {
+                let dx = x - prev.x
+                let dz = z - prev.z
+                let d2 = dx * dx + dz * dz
+                if not dirty {
+                    if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
+                        dirty = true
+                    } else {
+                        disp += d2.sqrt()
+                        if disp > SEE_STEP_CAP {
+                            dirty = true
+                        } else if disp > self.tick_max_player_step {
+                            self.tick_max_player_step = disp
+                        }
+                    }
+                    let adx = x - ax
+                    let adz = z - az
+                    if adx * adx + adz * adz > SEE_ANCHOR_R * SEE_ANCHOR_R {
+                        dirty = true
+                    }
+                }
+            }
+            prev_seq = prev.sender_change_seq
+            prev_chunk_changed = chunk_changed
+            prev_sender_seq_changed = sender_seq_changed
+            prev_sender_full_changed = sender_full_changed
+            old_ax = ax
+            old_az = az
+            if dirty {
+                push_mode = if non_pos_meta { 1u8 } else { 2u8 }
+                disp = 0.0
+                ax = x
+                az = z
+            } else if sender_full_changed {
+                push_mode = 3u8
+            } else if sender_seq_changed {
+                push_mode = 4u8
+            }
+            prev.x = x
+            prev.z = z
+            prev.anchor_x = ax
+            prev.anchor_z = az
+            prev.chunk = chunk
+            prev.view = view
+            prev.spec = spec
+            prev.cam_none = cam_none
+            prev.in_world = in_w
+            prev.sender_gen = sender_gen
+            prev.sender_full_gen = sender_full_gen
+            prev.sender_change_seq = sender_change_seq
+            prev.slot = slot
+            prev.tick_id = tick
+            prev.tick_disp = disp
+            if sync_seq != 0 {
+                prev.seen_sync = sync_seq
+            }
+            self.player_snap_slot_vals[slot] = prev
+        } else if let prev = mut self.player_snap.find(id) {
             found = true
             let non_pos_meta = prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.slot != slot
             let sender_changed = prev.sender_gen != sender_gen
@@ -3219,6 +3305,12 @@ impl TrackSeeState {
             let chunk_changed = prev.chunk != chunk
             let meta_changed = non_pos_meta or chunk_changed
             if not meta_changed and not sender_changed and prev.x == x and prev.z == z and (sync_seq == 0 or prev.seen_sync == sync_seq) {
+                while self.player_snap_slots.len() <= slot {
+                    self.player_snap_slots.push(-1)
+                    self.player_snap_slot_vals.push(PlayerSnap())
+                }
+                self.player_snap_slots[slot] = id
+                self.player_snap_slot_vals[slot] = prev
                 return
             }
             var disp = if prev.tick_id == tick { prev.tick_disp } else { 0.0 }
@@ -3281,9 +3373,22 @@ impl TrackSeeState {
             if sync_seq != 0 {
                 prev.seen_sync = sync_seq
             }
+            while self.player_snap_slots.len() <= slot {
+                self.player_snap_slots.push(-1)
+                self.player_snap_slot_vals.push(PlayerSnap())
+            }
+            self.player_snap_slots[slot] = id
+            self.player_snap_slot_vals[slot] = prev
         }
         if not found {
-            self.player_snap.insert(id, PlayerSnap { x: x, z: z, anchor_x: x, anchor_z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, sender_full_gen: sender_full_gen, sender_change_seq: sender_change_seq, slot: slot, tick_id: tick, tick_disp: 0.0, seen_sync: sync_seq })
+            let ps = PlayerSnap { x: x, z: z, anchor_x: x, anchor_z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, sender_full_gen: sender_full_gen, sender_change_seq: sender_change_seq, slot: slot, tick_id: tick, tick_disp: 0.0, seen_sync: sync_seq }
+            self.player_snap.insert(id, ps)
+            while self.player_snap_slots.len() <= slot {
+                self.player_snap_slots.push(-1)
+                self.player_snap_slot_vals.push(PlayerSnap())
+            }
+            self.player_snap_slots[slot] = id
+            self.player_snap_slot_vals[slot] = ps
             self.push_dirty(id, true)
             return
         }
@@ -4173,7 +4278,7 @@ impl LevelEntities {
             self.tracked_gen += 1
             if let state = mut self.see_state {
                 if was_player {
-                    _ = state.value.player_snap.remove(id)
+                    state.value.remove_player_snap(id)
                     state.value.push_dirty(id, true)
                 }
             }
@@ -7185,6 +7290,9 @@ pub struct Network {
     waypoint_defaults_dim: List<bool> = List<bool>()
     waypoint_bounds_dim: List<DimBounds?> = List<DimBounds?>()
     waypoint_defaults_valid: bool = false
+    flat_plain_unit_state: u32 = u32.MAX
+    flat_plain_unit_tag_gen: u64 = 0
+    flat_plain_unit_ok: bool = false
     pub see_cache_enabled: bool = true
     pub items_see_full_scans: u64 = 0
     pub items_see_snap_scans: u64 = 0
@@ -68182,12 +68290,17 @@ impl Network {
                     if present != state_box.value.player_snap.len() {
                         var gone = List<i32>()
                         for (pid, snap) in state_box.value.player_snap {
-                            if snap.seen_sync != seq {
+                            let seen_s = if snap.slot < state_box.value.player_snap_slots.len() and state_box.value.player_snap_slots[snap.slot] == pid {
+                                state_box.value.player_snap_slot_vals[snap.slot].seen_sync
+                            } else {
+                                snap.seen_sync
+                            }
+                            if seen_s != seq {
                                 gone.push(pid)
                             }
                         }
                         for pid in gone {
-                            _ = state_box.value.player_snap.remove(pid)
+                            state_box.value.remove_player_snap(pid)
                             state_box.value.push_dirty(pid, true)
                         }
                     }
@@ -84575,15 +84688,30 @@ impl Network {
     // before their steps are heard (CAL-174). Their effects travel with their body, slow falling,
     // levitation and dolphin's grace (D515).
     // Nothing where the level hasn't its facts or the living's aren't ready.
+    fn is_flat_plain_unit_surface(mut self, d: usize, top_st: u32) -> bool {
+        let tg = if let lf = self.living_facts { lf.tag_gen } else { 0u64 }
+        if self.flat_plain_unit_state == top_st and self.flat_plain_unit_tag_gen == tg and tg != 0u64 {
+            return self.flat_plain_unit_ok
+        }
+        let shared = self.levels[d].shared_env() else return false
+        let Env { facts: f, .. } = shared.value
+        let moving = self.shared_moving_facts(f) else return false
+        let MovingFacts { lf: lf, m: m, t: t } = moving.value
+        let plain_ok = m.is_unit_no_face(top_st) and lf.is_plain_flat_surface(f, m, t, top_st)
+        self.flat_plain_unit_state = top_st
+        self.flat_plain_unit_tag_gen = lf.tag_gen
+        self.flat_plain_unit_ok = plain_ok
+        return plain_ok
+    }
+
     fn player_travel_and_steps(mut self, con: mut Connection) {
         let d = con.player.dim
         if not self.living_ready(d) {
             return
         }
-        let shared = self.levels[d].shared_env() else return
-        let Env { facts: f, .. } = shared.value
-        let moving = self.shared_moving_facts(f) else return
-        let MovingFacts { lf: lf, m: m, t: t } = moving.value
+        if not self.levels[d].has_env() {
+            return
+        }
         if con.player.on_ground and con.player.vx == 0.0 and con.player.vz == 0.0 and con.player.vy <= 0.0 and con.player.vy > -1.0 and not con.player.no_physics and not con.player.shift and con.player.vehicle == none and not con.player.abilities.flying and not con.player.in_water and not (con.player.based and con.player.lava > 0.0) and con.player.mode != GameType.Spectator and not con.player.removed and con.player.effects.list.is_empty() and con.player.fire <= 0 and not self.levels[d].place.raining and not self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS) and not self.has_boat_colliders(d) {
             let sf = i32(con.player.entity_data.byte(SHARED_FLAGS))
             if (sf & (FALL_FLYING_FLAG | SWIMMING_FLAG)) == 0 and not con.player.entity_data.flag(NO_GRAVITY) and con.player.entity_data.number(TICKS_FROZEN) <= 0 {
@@ -84613,7 +84741,7 @@ impl Network {
                             let z0 = i32.saturate((min_z - 1.0e-7).floor()) - 1
                             let z1 = i32.saturate((max_z + 1.0e-7).floor()) + 1
                             if let (surf_i, top_st) = self.levels[d].flat_box_surface(x0, z0, x1, z1) {
-                                if con.player.y == f64(surf_i) and m.is_unit_no_face(top_st) and lf.is_plain_flat_surface(f, m, t, top_st) {
+                                if con.player.y == f64(surf_i) and self.is_flat_plain_unit_surface(d, top_st) {
                                     let vy = con.player.vy
                                     if vy < 0.0 {
                                         con.player.vertical_collision = true
@@ -84642,6 +84770,10 @@ impl Network {
                 }
             }
         }
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        let moving = self.shared_moving_facts(f) else return
+        let MovingFacts { lf: lf, m: m, t: t } = moving.value
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         if swimming(con) {
             let look = f64(-table_sin(f64(con.player.x_rot * 0.017453292f32)))
@@ -105020,9 +105152,12 @@ impl Network {
                         if not open {
                             self.close(mut con)
                         }
-                        keep_see_sync = keeps_player_sync and open and not con.closing and not con.gone and con.player.dim == wp_dim and con.player.mode == wp_mode and con.player.view == wp_view and (con.player.camera == none) == wp_cam_none and con.player.sender.gen == wp_sender_gen and not self.has_pending_cleanup()
+                        keep_see_sync = keeps_player_sync and open and not con.closing and not con.gone and con.player.dim == wp_dim and con.player.mode == wp_mode and con.player.view == wp_view and (con.player.camera == none) == wp_cam_none and not self.has_pending_cleanup()
                         keep_wp_cache = keep_see_sync and (con.player.vehicle == none) == wp_veh_none and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con)
-                        if keep_see_sync and is_move_packet {
+                        if keep_wp_cache and con.player.sender.gen != wp_sender_gen {
+                            self.expand_waypoint_bounds(wp_dim, con)
+                        }
+                        if keep_see_sync and (is_move_packet or con.player.sender.gen != wp_sender_gen) {
                             self.note_player_tracking(con)
                         }
                     } else {
@@ -126161,8 +126296,9 @@ impl Network {
     // hasn't its facts.
     fn meets_new(self, con: Connection, old: Aabb, x: f64, y: f64, z: f64) -> bool {
         let d = con.player.dim
-        let shared = self.levels[d].shared_env() else return false
-        let Env { facts: f, .. } = shared.value
+        if not self.levels[d].has_env() {
+            return false
+        }
         if let m = self.movement {
             let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
             let now = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, px, py, pz)
@@ -126186,6 +126322,8 @@ impl Network {
                     return false
                 }
             }
+            let shared = self.levels[d].shared_env() else return false
+            let Env { facts: f, .. } = shared.value
             let mover = Mover { y: old.min_y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con), placement: true }
             let c = m.colliders(f, self.levels[d], deflated, mover)
             var start = 0usize
@@ -126723,18 +126861,11 @@ impl Network {
             self.moved_from(mut con, was)
             return
         }
-        let shared = self.levels[d].shared_env() else {
+        if not self.levels[d].has_env() {
             uncollided(mut con, dx, dy, dz)
             self.moved_from(mut con, was)
             return
         }
-        let Env { facts: f, .. } = shared.value
-        let moving = self.shared_moving_facts(f) else {
-            uncollided(mut con, dx, dy, dz)
-            self.moved_from(mut con, was)
-            return
-        }
-        let MovingFacts { lf: lf, m: m, t: t } = moving.value
         if dy == 0.0 and con.player.on_ground and ground and not con.player.no_physics and not con.player.shift and con.player.vehicle == none and not con.player.abilities.flying and not con.player.in_water and con.player.fall == 0.0 and con.player.mode != GameType.Spectator and not con.player.removed and con.player.effects.list.is_empty() and not self.has_boat_colliders(d) {
             let sf = i32(con.player.entity_data.byte(SHARED_FLAGS))
             if (sf & (FALL_FLYING_FLAG | SWIMMING_FLAG)) == 0 {
@@ -126754,7 +126885,7 @@ impl Network {
                         let z0 = i32.saturate((min_z - 1.0e-7).floor()) - 1
                         let z1 = i32.saturate((max_z + 1.0e-7).floor()) + 1
                         if let (surf_i, top_st) = self.levels[d].flat_box_surface(x0, z0, x1, z1) {
-                            if con.player.y == f64(surf_i) and m.is_unit_no_face(top_st) and lf.is_plain_flat_surface(f, m, t, top_st) {
+                            if con.player.y == f64(surf_i) and self.is_flat_plain_unit_surface(d, top_st) {
                                 var fast_moved = false
                                 if let body_box = mut con.player.body {
                                     fast_moved = body_box.value.try_player_flat_client_move(con.player.attributes.version(), con.player.x, con.player.y, con.player.z, dx, dz)
@@ -126766,7 +126897,9 @@ impl Network {
                                     con.player.horizontal_collision = false
                                     self.levels[d].note_block_read(i32.saturate(nx.floor()), surf_i - 1, i32.saturate(nz.floor()))
                                     if ground and not stands_on_something {
-                                        self.send_support(mut con, f)
+                                        if let shared_s = self.levels[d].shared_env() {
+                                            self.send_support(mut con, shared_s.value.facts)
+                                        }
                                     }
                                     self.moved_from(mut con, was)
                                     return
@@ -126777,6 +126910,18 @@ impl Network {
                 }
             }
         }
+        let shared = self.levels[d].shared_env() else {
+            uncollided(mut con, dx, dy, dz)
+            self.moved_from(mut con, was)
+            return
+        }
+        let Env { facts: f, .. } = shared.value
+        let moving = self.shared_moving_facts(f) else {
+            uncollided(mut con, dx, dy, dz)
+            self.moved_from(mut con, was)
+            return
+        }
+        let MovingFacts { lf: lf, m: m, t: t } = moving.value
         if con.player.on_ground and not ground and dy > 0.0 {
             self.jump(mut con, f, m, t)
         }
