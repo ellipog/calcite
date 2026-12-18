@@ -763,3 +763,61 @@ int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t*
 | `player` | [`handle:player`](README.md#handles) | The player, in this region. |
 
 Result: `u32`. The selected hotbar slot index, 0 through 8.
+
+## player_ban_create
+
+Creates a player ban after a successful global command or scheduled callback. An active ban or another pending change for this player returns conflict.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+| `name` | `str` | The player's name. |
+| `expires` | `i64` | Expiry as Unix milliseconds, or zero for a permanent ban. The saved deadline rounds up to a whole second. |
+| `reason` | `str` | The ban reason, or an empty string for the default. |
+
+Returns 0 on success.
+
+## player_ban_read
+
+Reads the current active player ban during a global command or scheduled callback, without pending changes. Returns not_found if no ban is active.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+
+Result: `bytes`. An NBT compound with entry, name and source strings, created as Unix milliseconds, optional expires as Unix milliseconds, and optional reason. The entry string is valid only until server restart.
+
+## player_ban_pardon
+
+Removes a player ban after a successful global command or scheduled callback only if the same entry is still active. Returns not_found for no active ban and conflict for a different entry or another pending change.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+| `entry` | `str` | The entry string returned by player_ban_read. |
+
+Returns 0 on success.

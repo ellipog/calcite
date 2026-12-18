@@ -64,6 +64,7 @@ import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
+import server.access.{Ban, active_entry}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
@@ -741,8 +742,26 @@ impl WorldChange {
     }
 }
 
+pub enum BanAction {
+    Create(Ban)
+    Pardon(u64)
+}
+
+pub struct BanChange {
+    pub id: ProfileId
+    pub action: BanAction
+}
+
+pub struct BanFrame {
+    pub entries: Shared<JavaHashMap<String, Ban>>
+    pub epoch: String
+    pub now: i64
+    pub pending: Set<String> = Set<String>()
+}
+
 pub struct Effects {
     pub world_changes: List<(u64, WorldChange)> = []
+    pub ban_changes: List<BanChange> = []
     pub world_opens: List<OpenRequest> = []
     pub world_unloads: List<(u64, bool)> = []
     pub world_lifecycle: List<(u64, u8, bool)> = []
@@ -1060,6 +1079,7 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub bans: BanFrame? = none
     pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
     pub world_clocks: Shared<Map<u64, bool>>? = none
     pub world_weather: Shared<Map<u64, bool>>? = none
@@ -2024,6 +2044,37 @@ impl CoreHost {
         if not s.value.reserve(48) { return exhausted(s) }
         var e = s.value.changes()
         e.value.world_changes.push((world.raw, change))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn ban_view(self, id: ProfileId, write: bool) -> (Ban?, String, i64, String) ! i32 {
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var result: (Ban?, String, i64, String)? = none
+        if let b = s.value.bindings {
+            if not b.serving and b.subject == none {
+                if let frame = b.bans {
+                    status = STATUS_OK
+                    if write and frame.pending.contains(id.to_string()) { status = STATUS_CONFLICT }
+                    result = some((active_entry(frame.entries.value, id, frame.now), frame.epoch.copy(), frame.now, s.value.id.copy()))
+                }
+            }
+        }
+        if write and status == STATUS_OK and s.value.effects != 0 {
+            let e = s.value.changes()
+            if e.value.ban_changes.any(|c| c.id == id) { status = STATUS_CONFLICT }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { fail status }
+        return result!
+    }
+
+    fn keep_ban_change(self, id: ProfileId, action: own BanAction, bytes: usize) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.ban_changes.push(BanChange { id: id, action: action })
         return leave(s, e, STATUS_OK)
     }
 
@@ -5368,6 +5419,46 @@ impl HostV1 for CoreHost {
         let status = h.value.command_run_console(token, line)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn player_ban_create(mut self, ctx: CtxToken, uuid: Uuid, name: String, expires: i64, reason: String) -> i32 {
+        if name.is_empty() or not is_valid_name(name) or reason.len() > 4096 { return STATUS_BAD_ARGUMENT }
+        let id = ProfileId.new(i64.wrap(uuid.most), i64.wrap(uuid.least))
+        let (existing, _, now, source) = match self.ban_view(id, true) { ok(v) => v, err(e) => return e }
+        if expires != 0 and (expires <= now or expires < 0 or expires > 253402300799000) { return STATUS_BAD_ARGUMENT }
+        if existing != none { return STATUS_CONFLICT }
+        let ban = Ban {
+            name: name.copy(), created: (now / 1000) * 1000, source: source,
+            expires: if expires == 0 { none } else { some(((expires + 999) / 1000) * 1000) },
+            reason: if reason.is_empty() { none } else { some(reason.copy()) },
+        }
+        return self.keep_ban_change(id, BanAction.Create(ban), name.len() + reason.len())
+    }
+
+    fn player_ban_read(mut self, ctx: CtxToken, uuid: Uuid, out: mut List<u8>) -> i32 {
+        let id = ProfileId.new(i64.wrap(uuid.most), i64.wrap(uuid.least))
+        let (existing, epoch, _, _) = match self.ban_view(id, false) { ok(v) => v, err(e) => return e }
+        let ban = existing else return STATUS_NOT_FOUND
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entry"), Tag.Str("{epoch}:{id.to_string()}:{ban.revision}"))
+        fields.insert(String("name"), Tag.Str(ban.name.copy()))
+        fields.insert(String("source"), Tag.Str(ban.source.copy()))
+        fields.insert(String("created"), Tag.Long(ban.created))
+        if let expires = ban.expires { fields.insert(String("expires"), Tag.Long(expires)) }
+        if let reason = ban.reason { fields.insert(String("reason"), Tag.Str(reason.copy())) }
+        match frame_event(fields) {
+            ok(bytes) => out = bytes,
+            err(e) => return e,
+        }
+        return STATUS_OK
+    }
+
+    fn player_ban_pardon(mut self, ctx: CtxToken, uuid: Uuid, entry: String) -> i32 {
+        let id = ProfileId.new(i64.wrap(uuid.most), i64.wrap(uuid.least))
+        let (existing, epoch, _, _) = match self.ban_view(id, true) { ok(v) => v, err(e) => return e }
+        let ban = existing else return STATUS_NOT_FOUND
+        if entry != "{epoch}:{id.to_string()}:{ban.revision}" { return STATUS_CONFLICT }
+        return self.keep_ban_change(id, BanAction.Pardon(ban.revision), 0)
     }
 
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {

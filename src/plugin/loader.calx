@@ -47,7 +47,7 @@ import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_ass
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, services_at}
 import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
-import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, PROVIDER_MOB_AI}
+import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -56,7 +56,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{WorldChange}
+import plugin.host.{BanChange, WorldChange}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -2576,6 +2576,7 @@ fn provider_conflict_ops() {
 pub struct PluginHost {
     pub world_open_requests: List<OpenRequest> = []
     pub world_changes: List<(u64, WorldChange)> = []
+    pub ban_changes: List<BanChange> = []
     pub world_unload_requests: List<u64> = []
     pub world_lifecycle_requests: List<(u64, u8)> = []
     pub player_changes: List<(usize, PlayerChange)> = []
@@ -4386,6 +4387,12 @@ impl PluginHost {
         }
         if out.fault == none and out.status != none and out.code() >= 0 {
             self.world_changes.extend(out.effects.world_changes)
+            for change in out.effects.ban_changes {
+                if let frame = mut self.bindings.bans {
+                    frame.pending.insert(change.id.to_string())
+                }
+                self.ban_changes.push(change.copy())
+            }
             if not out.effects.world_unloads.is_empty() {
                 var statuses = if let active = self.bindings.world_unloads { active.value.copy() } else { Map<u64, i32>() }
                 for (handle, acknowledge) in out.effects.world_unloads {
@@ -5513,6 +5520,13 @@ impl PluginHost {
         return self.services != none and not self.load_order.is_empty()
     }
 
+    pub fn has_moderation(self) -> bool {
+        for p in self.plugins {
+            if p.enabled and p.granted & (1u64 << CAP_MODERATION) != 0 { return true }
+        }
+        return false
+    }
+
     /// The packet-only objects' changes kept since the last time, in order, for the server to
     /// send (CAL-2074). Empty where no plugin made one.
     pub fn take_virtual_ops(mut self) -> List<VirtualOp> {
@@ -5914,11 +5928,13 @@ impl PluginHost {
             s.value.global_tick(elapsed, now_ms, game_time)
             firings = s.value.ready_for_play(self.awaiting_play)
         }
+        let bans = self.bindings.bans.take()
         self.route_mail(world)
         for _ in 0..self.mail.len() {
             let d = self.mail.pop_first()!
             if d.to == Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
         }
+        self.bindings.bans = bans
         for (id, global) in firings {
             if global { self.fire(id) } else if not self.due.contains(id) { self.due.push(id) }
         }
