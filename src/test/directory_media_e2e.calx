@@ -13,7 +13,7 @@ module test.directory_media_e2e
 
 import directory.settings.{MediaSettings}
 import std.bytes.{hex}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -173,6 +173,30 @@ fn uncached_image(port: u16, url: String, sha: String) {
     check(wildcard.status == 304 and wildcard.body.is_empty() and header(wildcard.headers.copy(), "Content-Range") == none, "the wildcard on HEAD takes precedence over an unsatisfiable range")
 }
 
+fn failed_media_fills(port: u16, url: String, sha: String, origin: String, cached: String, fake: mut Fake) {
+    let original = read(origin.copy())!
+    var corrupt = original.copy()
+    corrupt[0] = corrupt[0] ^ 1
+    write(origin.copy(), corrupt)!
+    _ = requests(mut fake)
+    for _ in 0..33 {
+        let failed = at_media("GET", port, url.copy(), [])
+        check(failed.status == 503 and header(failed.headers.copy(), "Cache-Control") == some(String("no-store")), "a failed fill is not cacheable: HTTP {failed.status}")
+    }
+    let get = "GET /dav/media/{sha}.jpg anonymous"
+    let attempts = requests(mut fake)
+    check(attempts.len() == 33 and attempts.all(|request| request == get), "every failed fill reached WebDAV")
+    check(not exists(cached.copy()), "no corrupt image was cached")
+
+    write(origin, original.copy())!
+    let recovered = at_media("GET", port, url.copy(), [])
+    check(recovered.status == 200 and recovered.body == original, "the media host serves the restored image")
+    check(read(cached)! == original, "the recovered fill caches the restored bytes")
+    let warm = at_media("GET", port, url, [])
+    check(warm.status == 200 and warm.body == original, "the next request serves the cached image")
+    check(requests(mut fake) == [get], "only the recovered fill reached WebDAV")
+}
+
 fn no_stale_media(port: u16, url: String, sha: String, what: str) {
     let tag = "\"{sha}\""
     let revalidated = at_media("GET", port, url.copy(), [h("If-None-Match", tag.copy())])
@@ -305,7 +329,11 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
         remove_dir_all(cache_path.copy())!
         let refilled = at_media("GET", mport, photo_url.copy(), [])
         check(refilled.status == 200 and digest(refilled.body.copy()) == photo_sha, "the next request serves the verified photo")
-        check(read(cache_path)! == refilled.body, "the cache fills once its destination is free")
+        check(read(cache_path.copy())! == refilled.body, "the cache fills once its destination is free")
+        remove_file(cache_path.copy())!
+        if let pair = mut remote {
+            failed_media_fills(mport, photo_url.copy(), photo_sha.copy(), "{media_dir}/{photo_sha}.jpg", cache_path, mut pair.0)
+        }
     }
     check(at_media("GET", mport, photo_url.copy(), []).status == 200, "the photo public")
 
