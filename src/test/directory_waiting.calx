@@ -1,4 +1,4 @@
-/// Checks that signed-in requests waiting for the directory store share the waiting bound, so a
+/// Checks that public and signed-in requests waiting for the directory store share the waiting bound, so a
 /// store lock cannot grow the waiting list without limit.
 module test.directory_waiting
 
@@ -8,7 +8,7 @@ import std.http
 import std.sqlite.{Database}
 import std.thread.{sleep}
 import std.time.{Instant}
-import test.support.directory_web.{DISK_BLOBS, h, json_of, service_settings, sign_in_as, started}
+import test.support.directory_web.{DISK_BLOBS, h, header, json_of, service_settings, sign_in_as, started}
 import test.support.fake_github.{FakeGitHub}
 
 fn check(good: bool, what: String) {
@@ -17,16 +17,13 @@ fn check(good: bool, what: String) {
     }
 }
 
-pub fn main() {
-    let gh = FakeGitHub.start("kid-1")
-    let dir = temp_dir()!
-    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
-    let session = sign_in_as(svc.port, "4242")
-    let db = Database.open("{dir}/store/catalog.sqlite")!
+fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
+    let db = Database.open(catalog)!
     _ = db.execute(String("BEGIN EXCLUSIVE"))!
     var requests = List<http.Request>()
     for _ in 0..40 {
-        requests.push(http.request(String("GET"), "http://127.0.0.1:{svc.port}/api/v1/uploads", [h("Cookie", "{SESSION_COOKIE}={session}")], [], 10000, 1 << 20, http.Version.Http1, 0))
+        let headers: List<http.Header> = if let cookie = session { [h("Cookie", "{SESSION_COOKIE}={cookie}")] } else { [] }
+        requests.push(http.request(String("GET"), "http://127.0.0.1:{port}{path}", headers, [], 10000, 1 << 20, http.Version.Http1, 0))
     }
     let start = unsafe { Instant.now() }
     var ready = 0
@@ -45,17 +42,31 @@ pub fn main() {
     _ = db.execute(String("ROLLBACK"))!
     db.close()!
     var busy = 0
-    var rest = 0
+    var answered = 0
     for r in requests {
         var req = r
         let resp = req.wait()!
         if resp.status == 503 and (json_of(resp).get(String("error"))?.as_str() ?? String()) == "busy" {
+            check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "{what}: busy response has no Retry-After: 10")
             busy += 1
         } else {
-            rest += 1
+            if session == none {
+                check(resp.status == 200, "{what}: queued request returned HTTP {resp.status}")
+            }
+            answered += 1
         }
     }
-    check(busy == 8 and rest == 32, "signed-in store waiting: {busy} busy, {rest} other")
+    check(busy == 8 and answered == 32, "{what}: {busy} busy, {answered} other")
+}
+
+pub fn main() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let session = sign_in_as(svc.port, "4242")
+    let catalog = "{dir}/store/catalog.sqlite"
+    waiting(svc.port, catalog.copy(), "/api/v1/uploads", some(session), "signed-in store waiting")
+    waiting(svc.port, catalog, "/api/v1/listings", none, "public store waiting")
     svc.stop()
     gh.stop()
     remove_dir_all(dir)!
