@@ -89,7 +89,7 @@ O mesmo pacote também pode levar builds nativos em `native/`, como mostra [Como
 | --- | --- |
 | Um `.wasm` avulso, ou um pacote cujo único build é `plugin.wasm` | Em WASM |
 | `plugin.wasm` e builds nativos só para outros sistemas | Em WASM |
-| `plugin.wasm` e um build nativo para o sistema operacional e a CPU do servidor | De forma nativa quando o ID está em `trusted-plugins`. Caso contrário, é recusado, a menos que `wasm-plugins` o cite ou seja `*` |
+| `plugin.wasm` e um build nativo para o sistema operacional e a CPU do servidor | Nativo para IDs em `trusted-plugins`, WASM por padrão para os demais. Com `require-trusted-plugins=true`, o pacote fora da lista é recusado, a menos que `wasm-plugins` selecione WASM |
 | `plugin.wasm`, com o ID em `wasm-plugins`, ou `wasm-plugins=*` | Em WASM, confiável ou não |
 
 O [guia de configuração](../guide/configuration.md#plugins) explica `trusted-plugins` e `wasm-plugins`.

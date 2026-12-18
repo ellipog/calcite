@@ -71,6 +71,7 @@ import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
@@ -80,7 +81,7 @@ import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
@@ -133,6 +134,7 @@ pub struct Settings {
     pub trusted_source: List<String> = List<String>()
     /// `trusted-plugins`.
     pub trusted: List<String> = List<String>()
+    pub require_trusted: bool = false
     /// `wasm-plugins` (CAL-2091): the plugins that run their `plugin.wasm` even where they have a
     /// native build or aren't trusted, refused where they have none; and with `*`, `wasm_all`,
     /// every other plugin that has one, the rest loading as they would without it.
@@ -327,6 +329,7 @@ pub enum Notice {
     /// A plugin, by ID, that `wasm-plugins=*` would run as WASM has no `plugin.wasm`, so it runs
     /// its native build (CAL-2091).
     RunsNative(String)
+    AutoNative(String)
     UnknownWasmPlugin(String)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
@@ -441,6 +444,12 @@ pub struct Plugin {
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
+}
+
+impl Plugin {
+    pub fn replay_hash(self) -> String {
+        return if self.artifact.kind == Kind.Source { self.cache_entry.copy() } else { self.artifact.hash.copy() }
+    }
 }
 
 const MAX_TERRAIN_WORKERS: usize = 16
@@ -578,6 +587,7 @@ struct StagePlan {
     vanilla: List<u8>
     base: Chunk? = none
     registries: TerrainRegistries?
+    density: DensitySource?
 }
 
 impl WorldgenContinuation for StageChain {
@@ -628,7 +638,7 @@ impl StageChain {
         var next = self.copy()
         next.index += 1
         worker.bindings.worldgen = some(WorldgenCall.new(worker.claim, next))
-        let (status, out, logs) = match worker.run_ready(x, z, states, mut chunk, true, serial, mut store) {
+        let (status, out, logs) = match worker.run_ready(x, z, states, mut chunk, serial, mut store) {
             ok((outcome, lines)) => (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines),
             err(code) => (code, none, List<LogLine>()),
         }
@@ -670,7 +680,7 @@ impl StagePlan {
                 self.release(mut frame.value)
                 return none
             }
-            var worker = slot.value.worker(guard!, self.registries)
+            var worker = slot.value.worker(guard!, self.registries, self.density)
             if slot.value.terrain_inputs { worker.guard.input_time(0) }
             var store: WasmInstance? = none
             if let stores = worker.stores() {
@@ -768,8 +778,8 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?) -> StartOutput? {
-        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy() }
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy() }
         let answer = chain.run() else return none
         if answer.status >= 0 and answer.output.bytes == vanilla { return none }
         if answer.status < 0 {
@@ -787,11 +797,11 @@ impl TerrainProvider for TerrainChain {
         return self.chunk_stage(stage).any(|c| not c.pool.account.disabled())
     }
 
-    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?) -> TerrainResult {
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
         vanilla = true
         let choices = self.chunk_stage(stage)
         if choices.is_empty() { return TerrainResult.Vanilla }
-        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy() }
+        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
         let answer = chain.run() else return TerrainResult.Vanilla
         if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
         let next = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
@@ -801,25 +811,21 @@ impl TerrainProvider for TerrainChain {
         return TerrainResult.Replaced(answer.output.id.copy())
     }
 
-    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
-        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy() }
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
         let answer = chain.run() else return TerrainResult.Vanilla
         if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
         chunk = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
         return TerrainResult.Replaced(answer.output.id.copy())
     }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
-        return self.run(x, z, states, mut chunk, none)
-    }
-
-    fn replace_with_registries(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries) -> TerrainResult {
-        return self.run(x, z, states, mut chunk, some(registries.copy()))
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        return self.run(x, z, states, mut chunk, registries, density)
     }
 }
 
 impl TerrainChain {
-    fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
+    fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
         for choice in self.choices {
             if choice.pool.account.disabled() { continue }
             var permits = choice.pool.permits.value.share()
@@ -833,7 +839,7 @@ impl TerrainChain {
             // permit before propagating one to the generator's normal retry.
             // Only a native stage took a scratch heap to give back.
             let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, registries)) {
+            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, registries, density)) {
                 ok(generated) => generated,
                 err(p) => {
                     if native { self.scratch.release() }
@@ -1204,6 +1210,7 @@ pub struct TerrainWorker {
     info: StageInfo
     seed: i64
     bindings: Bindings
+    density: DensitySource?
     runner: StageRunner
     guard: Guard
     host: HostBox
@@ -1218,7 +1225,7 @@ const STORE_UNAVAILABLE: i32 = i32.MIN
 impl TerrainSlot {
     pub fn start(own self) -> TerrainWorker? {
         let guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: self.native()) else return none
-        var worker = self.worker(guard, none)
+        var worker = self.worker(guard, none, none)
         worker.owner = self.owner
         return some(worker)
     }
@@ -1231,15 +1238,15 @@ impl TerrainSlot {
         }
     }
 
-    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?) -> (i32, Chunk, List<u8>)? {
+    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (i32, Chunk, List<u8>)? {
         // A WASM stage runs in its store's own memory, with no scratch heap.
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
-        var worker = self.worker(guard, registries)
+        var worker = self.worker(guard, registries, density)
         worker.guard.stages = some(self.account.copy())
         if self.terrain_inputs { worker.guard.input_time(0) }
         var candidate = chunk.copy()
-        let (out, logs) = match worker.run(x, z, states, mut candidate, true) {
+        let (out, logs) = match worker.run(x, z, states, mut candidate) {
             ok(result) => result,
             err(code) => {
                 if code == STORE_UNAVAILABLE { return none }
@@ -1250,7 +1257,7 @@ impl TerrainSlot {
         return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
     }
 
-    fn worker(self, given: own Guard, registries: TerrainRegistries?) -> TerrainWorker {
+    fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
         guard.reports_out = self.reports_out.copy()
@@ -1277,7 +1284,7 @@ impl TerrainSlot {
         }
         bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
-        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, runner: self.runner.copy(), guard: guard, host: host, table: words }
+        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
 }
 
@@ -1307,7 +1314,7 @@ impl TerrainWorker {
     }
 
     pub fn stage(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> (Outcome, List<LogLine>) ! i32 {
-        return try self.run(x, z, states, mut chunk, false)
+        return try self.run(x, z, states, mut chunk)
     }
 
     /// Makes its next stage decide as `clocked` says, whatever its clock reads, a WASM stage
@@ -1320,22 +1327,22 @@ impl TerrainWorker {
         return if let stores = self.stores() { stores.kept() } else { 0 }
     }
 
-    fn run(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool) -> (Outcome, List<LogLine>) ! i32 {
+    fn run(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> (Outcome, List<LogLine>) ! i32 {
         if self.stopped() { fail STATUS_STALE_HANDLE }
         let serial = self.account.next_invocation()
         var reserved: WasmInstance? = none
-        let (out, logs) = try self.run_ready(x, z, states, mut chunk, compact, serial, mut reserved)
+        let (out, logs) = try self.run_ready(x, z, states, mut chunk, serial, mut reserved)
         if out.fault == none and out.code() >= 0 and self.stopped() { fail STATUS_STALE_HANDLE }
         return (out, logs)
     }
 
-    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, compact: bool, serial: u64, reserved: mut WasmInstance?) -> (Outcome, List<LogLine>) ! i32 {
+    fn run_ready(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, serial: u64, reserved: mut WasmInstance?) -> (Outcome, List<LogLine>) ! i32 {
         var info = self.info
         info.chunk_x = x
         info.chunk_z = z
         var bindings = self.bindings.copy()
         var generation = try Generation.bind(info, bindings.worlds, bindings.custom.value, states, chunk)
-        generation.compact_terrain = compact
+        generation.density = self.density.copy()
         generation.seed_stage(self.seed, self.guard.id)
         bindings.generation = some(Shared(generation))
         let target = self.claim.raw
@@ -2969,20 +2976,20 @@ impl PluginHost {
                 continue
             }
             var art = a.copy()
-            let pick = pick_wasm(mut art, m.id.copy(), self.settings)
+            let trusted = policy.is_trusted(m.id.copy())
+            let pick = pick_wasm(mut art, m.id.copy(), self.settings, trusted)
             if pick == WasmPick.Missing {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.NoWasmBuild))
                 refused += 1
                 continue
             }
-            let trusted = policy.is_trusted(m.id.copy())
-            if not trusted and (art.kind == Kind.Native or not art.native_entry.is_empty()) {
+            if self.settings.require_trusted and not trusted and prebuilt_native(art) {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.UntrustedBinary))
                 refused += 1
                 continue
             }
             if peek_native and art.kind == Kind.Native and art.manifest == none {
-                if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted) {
+                if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted or not self.settings.require_trusted) {
                     if let ok(v) = Version.parse(d.version.copy()) {
                         m.version = v
                     }
@@ -3046,7 +3053,7 @@ impl PluginHost {
                 if map_native {
                     if let ready = input {
                         let id = c.manifest.id.copy()
-                        match MappedLib.open(ready, id, c.trusted, s.trusted_source.contains(id.copy())) {
+                        match MappedLib.open(ready, id, native_authorized(c.artifact, s, c.trusted), s.trusted_source.contains(id.copy())) {
                             ok(lib) => c.mapped = some(lib),
                             err(e) => c.problem = some(open_problem(e)),
                         }
@@ -3252,7 +3259,9 @@ impl PluginHost {
             self.posts.extend(out.effects.posts)
             p.enabled = true
             let total = p.ready_micros + p.load_micros
-            if c.wasm_missed and runtime == "native" {
+            if runtime == "native" and not c.trusted and prebuilt_native(c.artifact) {
+                self.notices.push(Notice.AutoNative(id.copy()))
+            } else if c.wasm_missed and runtime == "native" {
                 self.notices.push(Notice.RunsNative(id.copy()))
             }
             self.notices.push(Notice.Loaded(id.copy(), "{p.manifest.version}", runtime, total))
@@ -6073,12 +6082,11 @@ enum WasmPick {
     Native
 }
 
-// What `wasm-plugins` in `s` makes of plugin `id`, found as `a`, and `a` as it then loads: a
-// bundle made to run its `plugin.wasm` drops its native library and its source, so it's neither
-// refused as an untrusted binary nor mapped or built, at boot and on a reload alike.
-fn pick_wasm(a: mut Artifact, id: String, s: Settings) -> WasmPick {
+// A bundle selected for WASM drops its native library and source at boot and on reload.
+fn pick_wasm(a: mut Artifact, id: String, s: Settings, trusted: bool) -> WasmPick {
     let named = s.wasm_only.contains(id)
-    if not named and not s.wasm_all {
+    let prefer = not s.require_trusted and not trusted and a.kind == Kind.Bundle and a.wasm and prebuilt_native(a)
+    if not named and not s.wasm_all and not prefer {
         return WasmPick.Unchanged
     }
     if a.kind == Kind.Wasm {
@@ -6090,6 +6098,14 @@ fn pick_wasm(a: mut Artifact, id: String, s: Settings) -> WasmPick {
         return WasmPick.Wasm
     }
     return if named { WasmPick.Missing } else { WasmPick.Native }
+}
+
+fn prebuilt_native(a: Artifact) -> bool {
+    return a.kind == Kind.Native or not a.native_entry.is_empty()
+}
+
+fn native_authorized(a: Artifact, s: Settings, trusted: bool) -> bool {
+    return trusted or (not s.require_trusted and prebuilt_native(a))
 }
 
 // Whether candidate `c` is source to build, which `s` lets it be, or its problem where it isn't.
@@ -6280,7 +6296,6 @@ fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstanc
     inst.time_by_fuel(false, -1)
     guard.end_call()
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
-    if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
     let ns = guard.took(start)
     pop_context()
     var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch)
@@ -6643,11 +6658,11 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
         return (r, calx_text)
     }
     var c = chosen!
-    if pick_wasm(mut c.artifact, id.copy(), s) == WasmPick.Missing {
+    if pick_wasm(mut c.artifact, id.copy(), s, c.trusted) == WasmPick.Missing {
         r.problem = some(Problem.NoWasmBuild)
         return (r, calx_text)
     }
-    if not c.trusted and (c.artifact.kind == Kind.Native or not c.artifact.native_entry.is_empty()) {
+    if s.require_trusted and not c.trusted and prebuilt_native(c.artifact) {
         r.problem = some(Problem.UntrustedBinary)
         return (r, calx_text)
     }
@@ -6864,7 +6879,7 @@ impl PluginHost {
         }
         self.count_mapping(r.id.copy())
         r.mapped = true
-        if let ok(some(d)) = peek(copied, r.id.copy(), r.trusted) {
+        if let ok(some(d)) = peek(copied, r.id.copy(), r.trusted or not self.settings.require_trusted) {
             if let ok(v) = Version.parse(d.version.copy()) {
                 if let m = mut r.manifest { m.version = v }
             }
@@ -6928,7 +6943,7 @@ impl PluginHost {
         if let input = r.input.copy() {
             // Mapped from here on, part way or whole, so it counts whether the open works or not.
             if not r.mapped { self.count_mapping(id.copy()) }
-            let mapped = match MappedLib.open(input, id.copy(), r.trusted, self.settings.trusted_source.contains(id.copy())) {
+            let mapped = match MappedLib.open(input, id.copy(), native_authorized(a, self.settings, r.trusted), self.settings.trusted_source.contains(id.copy())) {
                 ok(lib) => lib,
                 err(e) => return self.refused(r, from, open_problem(e)),
             }

@@ -170,14 +170,16 @@ export function trailerProblem(
 	return null;
 }
 
-/** The gallery's SHA-256s with the one at `from` moved by `by` places. */
-export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] {
+/** The gallery's SHA-256s with the one at `from` moved to `to`. */
+export function moveGallery(gallery: MediaItem[], from: number, to: number): string[] {
 	const order = gallery.map((m) => m.sha256);
-	const to = from + by;
 	if (from < 0 || from >= order.length || to < 0 || to >= order.length) return order;
-	[order[from], order[to]] = [order[to], order[from]];
+	const [item] = order.splice(from, 1);
+	order.splice(to, 0, item);
 	return order;
 }
+
+export const moved = (gallery: MediaItem[], from: number, by: -1 | 1) => moveGallery(gallery, from, from + by);
 
 /** The side a 2:1 banner frame cuts from a `width` by `height` image: x when it's wider, y when
  *  it's taller, or null when it fits. */

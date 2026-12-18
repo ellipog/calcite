@@ -3,13 +3,20 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
-import { CreatorPage } from '@/components/store/creators';
+import { CreatorList, CreatorPage } from '@/components/store/creators';
+import { StoreAccountActions } from '@/components/store/header';
+import { SaveButton } from '@/components/store/parts';
+import { StoreImage } from '@/components/store/store-image';
 import { Rich } from '@/components/store/rich';
 import { projectMetadata } from '@/components/store/routes';
+import { Shop } from '@/components/store/shop';
+import { IssuedKey } from '@/components/store/studio/publishing';
+import { StudioNav } from '@/components/store/studio/shell';
 import { STORE_EN } from '@/lib/i18n/store-en';
+import { session } from '@/lib/store/admin';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
-import { catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
-import { avatarOf, creatorsOf, displayName, publisherOf } from '@/lib/store/creators';
+import { bundleUrl, catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
+import { avatarOf, creatorsOf, displayName, githubAvatar, publisherOf } from '@/lib/store/creators';
 import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
@@ -24,18 +31,65 @@ const entry = (id: string, version: string, targets: Entry['targets']): Entry =>
 	targets,
 });
 
+test('session reads share in-flight work but do not cache the result', async () => {
+	const real = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = (async () => {
+		calls++;
+		return Response.json({}, { status: 401 });
+	}) as typeof fetch;
+	try {
+		assert.deepEqual(await Promise.all([session(), session()]), [null, null]);
+		assert.equal(calls, 1);
+		assert.equal(await session(), null);
+		assert.equal(calls, 2);
+	} finally {
+		globalThis.fetch = real;
+	}
+});
+
+test('Store images size original off-host assets and only eagerly load priority images', () => {
+	const image = { url: `${MEDIA_HOST}media/still.png`, alt: '', width: 1600, height: 900 };
+	const render = (priority: boolean) => renderToStaticMarkup(createElement(StoreImage, { image, alt: 'Still', sizes: '120px', priority }));
+	assert.match(render(false), /loading="lazy"[^>]*width="1600"[^>]*height="900"/);
+	assert.match(render(false), /src="https:\/\/media\.example\.invalid\/media\/still\.png"/);
+	assert.match(render(true), /<img [^>]*loading="eager"/);
+	assert.match(render(true), /<img [^>]*fetchPriority="high"/i);
+});
+
+test('the project save control labels both states and exposes its pressed state', () => {
+	const project = catalogueOf(NEWEST).plugins[0];
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	for (const saved of [false, true]) {
+		const html = renderToStaticMarkup(createElement(StoreProvider, store,
+			createElement(SaveButton, { project, saved, onToggle: () => {}, text: true })));
+		assert.match(html, new RegExp(`aria-pressed="${saved}"`));
+		assert.match(html, saved ? />Saved<\/button>/ : />Save<\/button>/);
+	}
+});
+
+test('bundle downloads use the selected published release digest on the official host', () => {
+	const [release] = catalogueOf(NEWEST).plugins[0].releases;
+	for (const sha256 of ['a'.repeat(64), 'b'.repeat(64)]) {
+		const selected = { ...release, entry: { ...release.entry, approval: { ...release.entry.approval, sha256 } } };
+		assert.equal(bundleUrl(selected), `https://plugins.calcitemc.com/blobs/${sha256}.calcite`);
+		assert.equal(bundleUrl({ ...selected, published: '' }), null);
+	}
+	assert.equal(bundleUrl({ ...release, entry: { ...release.entry, approval: { ...release.entry.approval, sha256: '../file' } } }), null);
+});
+
 test('a listing shows the weakest badge of any build', () => {
 	assert.equal(weakestBadge(entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed' })), 'WASM Sandboxed');
 	assert.equal(weakestBadge(entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed', 'linux-x64': 'Safe Native Calx' })), 'Safe Native Calx');
 	assert.equal(weakestBadge(entry('a', '1.0.0', { 'linux-x64': 'Safe Native Calx', 'windows-x64': 'Trusted Native' })), 'Trusted Native');
 });
 
-test('WASM Sandboxed shows only for systems with no native build beside it', () => {
+test('WASM Sandboxed is available even on systems with a native build', () => {
 	const both = entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed', 'linux-x64': 'Trusted Native' });
 	assert.equal(buildFor(both, 'linux-x64'), 'Trusted Native');
 	assert.equal(buildFor(both, 'windows-x64'), 'WASM Sandboxed');
 	assert.deepEqual(runsOn(both, 'Trusted Native'), ['linux-x64']);
-	assert.deepEqual(runsOn(both, 'WASM Sandboxed'), ['linux-arm64', 'windows-x64', 'windows-arm64', 'macos-arm64', 'macos-x64']);
+	assert.deepEqual(runsOn(both, 'WASM Sandboxed'), ['plugin.wasm']);
 	assert.deepEqual(loadedBadges(both), ['WASM Sandboxed', 'Trusted Native']);
 
 	const wasmOnly = entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed' });
@@ -51,21 +105,21 @@ test('WASM Sandboxed shows only for systems with no native build beside it', () 
 		'macos-arm64': 'Safe Native Calx',
 		'macos-x64': 'Trusted Native',
 	});
-	assert.deepEqual(loadedBadges(everywhere), ['Safe Native Calx', 'Trusted Native']);
-	assert.deepEqual(runsOn(everywhere, 'WASM Sandboxed'), []);
+	assert.deepEqual(loadedBadges(everywhere), ['WASM Sandboxed', 'Safe Native Calx', 'Trusted Native']);
+	assert.deepEqual(runsOn(everywhere, 'WASM Sandboxed'), ['plugin.wasm']);
 
 	const { plugins } = catalogueOf(NEWEST);
 	const latest = plugins[0].releases[0];
 	const project = { ...plugins[0], releases: [{ ...latest, entry: everywhere }, ...plugins[0].releases.slice(1)] };
 	const none = new Set<string>();
-	assert.ok(!matches(project, { trust: 'WASM Sandboxed' }, none), 'a WASM build no server loads');
+	assert.ok(matches(project, { trust: 'WASM Sandboxed' }, none));
 	assert.ok(matches(project, { trust: 'Trusted Native', target: 'macos-x64' }, none));
-	assert.ok(!matches(project, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
-	assert.ok(!matches(project, { target: 'plugin.wasm' }, none), 'the WASM filter, with a native build on every platform');
-	assert.ok(!matches(project, { trust: 'WASM Sandboxed', target: 'plugin.wasm' }, none));
+	assert.ok(matches(project, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
+	assert.ok(matches(project, { target: 'plugin.wasm' }, none), 'the WASM filter, with a native build on every platform');
+	assert.ok(matches(project, { trust: 'WASM Sandboxed', target: 'plugin.wasm' }, none));
 	const mixed = { ...project, releases: [{ ...latest, entry: both }] };
 	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'windows-x64' }, none));
-	assert.ok(!matches(mixed, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
+	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
 	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'plugin.wasm' }, none));
 	assert.ok(!matches({ ...project, releases: [{ ...latest, entry: entry('a', '1.0.0', { 'linux-x64': 'Safe Native Calx' }) }] }, { target: 'plugin.wasm' }, none));
 });
@@ -387,6 +441,27 @@ test('without a directory address the store is empty, and with one it reads /api
 	}
 });
 
+test('directory reads retry a transient failure without treating it as an empty catalogue', async () => {
+	const real = globalThis.fetch;
+	const get = directory('https://directory.example.invalid');
+	assert.ok(get);
+	const hits: RequestInit[] = [];
+	const responses = [new Response(null, { status: 503 }), Response.json({ listings: [] })];
+	globalThis.fetch = (async (_: string, init: RequestInit) => {
+		hits.push(init);
+		return responses.shift() ?? new Response(null, { status: 403 });
+	}) as typeof fetch;
+	try {
+		assert.deepEqual(await get('/listings'), { listings: [] });
+		assert.equal(hits.length, 2);
+		assert.ok(hits.every((init) => init.signal instanceof AbortSignal));
+		await assert.rejects(get('/listings'), /HTTP 403/);
+		assert.equal(hits.length, 3, 'do not retry an authentication failure');
+	} finally {
+		globalThis.fetch = real;
+	}
+});
+
 test('filters, search and order', () => {
 	const { plugins, ports } = catalogueOf(NEWEST);
 	const none = new Set<string>();
@@ -469,6 +544,49 @@ test('creators group the catalogue by publisher, most downloaded first', () => {
 	assert.notDeepEqual(avatarOf({ provider: 'github', account_id: '4243' }), a);
 });
 
+test('GitHub avatars use the verified account ID on a fixed host', () => {
+	assert.equal(githubAvatar({ provider: 'github', account_id: '4242' }), 'https://avatars.githubusercontent.com/u/4242?s=192&v=4');
+	assert.equal(githubAvatar({ provider: 'github', account_id: '4242/other' }), null);
+	assert.equal(githubAvatar({ provider: 'other', account_id: '4242' }), null);
+});
+
+test('a newly issued creator key starts masked with reveal and copy controls', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	const token = 'synthetic-key-value';
+	const html = renderToStaticMarkup(createElement(StoreProvider, store, createElement(IssuedKey, { value: token })));
+	assert.ok(!html.includes(token));
+	assert.match(html, /value="••••••••••••••••"/);
+	assert.match(html, />Reveal<\/button>/);
+	assert.match(html, />Copy<\/button>/);
+});
+
+test('plugins, mod ports and creators have the same browse tabs without counts', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
+	for (const tab of ['plugins', 'ports', 'creators'] as const) {
+		const html = render(tab === 'creators' ? createElement(CreatorList, { creators: [] }) :
+			createElement(Shop, { tab, projects: [], shelves: [], event: null }));
+		const nav = html.match(/<nav class="tabs"[^>]*>.*?<\/nav>/)?.[0] ?? '';
+		const active = tab === 'plugins' ? '/store' : `/store/${tab}`;
+		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
+		assert.match(nav, />Plugins<\/a>.*>Mod Ports<\/a>.*>Creators<\/a>/);
+		assert.doesNotMatch(nav, /<small|target="_blank"/);
+		assert.doesNotMatch(html, /<h1>Browse.*?<small|class="btn saved-filter"[^>]*>.*?<small/);
+	}
+});
+
+test('the Store account menu and Studio link to Admin only for an admin session', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	for (const admin of [false, true]) {
+		const current = { account: { provider: 'github' as const, account_id: '4242' }, admin, form_token: '', expires: 0 };
+		const account = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StoreAccountActions, { current })));
+		const studio = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StudioNav, { current: '/store/studio', admin })));
+		assert.ok(account.includes('href="/store/studio"'));
+		assert.equal(account.includes('<details'), admin);
+		for (const html of [account, studio]) assert.equal(html.includes('href="/store/admin"'), admin);
+	}
+});
+
 test('a creator page shows the profile as text, with tabs only when there are both kinds', () => {
 	const { plugins, ports } = catalogueOf(NEWEST);
 	const render = (projects: Project[], record: unknown) => {
@@ -485,4 +603,10 @@ test('a creator page shows the profile as text, with tabs only when there are bo
 	assert.ok(html.includes('aria-pressed="true"'), 'tabs for plugins and ports');
 	const one = render([plugins[0]], { ...RECORD, profile: { name: '', bio: '' } });
 	assert.ok(one.includes('<h1>some-one</h1>') && !one.includes('@some-one') && !one.includes('class="tabs"'), one);
+	assert.match(one, /class="creator-profile".*class="project-nav".*class="creator-header".*class="portfolio"/);
+	assert.match(one, /src="https:\/\/avatars\.githubusercontent\.com\/u\//);
+	const empty = render([], RECORD);
+	assert.match(empty, /0 downloads/);
+	assert.match(empty, /No published plugins yet/);
+	assert.doesNotMatch(empty, /class="portfolio"/);
 });

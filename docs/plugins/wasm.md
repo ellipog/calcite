@@ -89,7 +89,7 @@ The same bundle can also hold native builds under `native/`, as [Packaging a nat
 | --- | --- |
 | A loose `.wasm`, or a bundle whose only build is `plugin.wasm` | On WASM |
 | `plugin.wasm` and native builds for other systems only | On WASM |
-| `plugin.wasm` and a native build for the server's OS and CPU | Native when its ID is in `trusted-plugins`. Otherwise it's refused, unless `wasm-plugins` names it or is `*` |
+| `plugin.wasm` and a native build for the server's OS and CPU | Native for an ID in `trusted-plugins`, otherwise WASM by default. With `require-trusted-plugins=true`, an unlisted bundle is refused unless `wasm-plugins` selects WASM |
 | `plugin.wasm`, with its ID in `wasm-plugins`, or `wasm-plugins=*` | On WASM, trusted or not |
 
 The [configuration guide](../guide/configuration.md#plugins) explains `trusted-plugins` and `wasm-plugins`.

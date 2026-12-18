@@ -8,7 +8,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { hostOf } from '@/lib/store/safe';
 import { BIO_MAX, NAME_MAX, profileProblems, type Profile as ProfileValue, type ProfileField } from '@/lib/store/studio';
 import { Problems, Requirement } from '../admin/shell';
-import { Avatar } from '../art';
+import { Avatar } from '../avatar';
 import { useStore } from '../context';
 import { useStudio } from './shell';
 
@@ -68,7 +68,7 @@ export function Profile() {
 				</div>
 			</form>
 			<section className="profile-card">
-				<Avatar seed={`${account.provider}:${account.account_id}`} />
+				<Avatar account={account} />
 				<h2>{value.name.trim() || accountName}</h2>
 				{value.name.trim() && <small>{accountName}</small>}
 				{value.bio.trim() && <p>{value.bio.trim()}</p>}

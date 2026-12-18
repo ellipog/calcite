@@ -7,7 +7,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { size } from '@/lib/store/format';
 import type { ProjectStatus, Said, Staged } from '@/lib/store/studio';
 import { Requirement } from '../admin/shell';
-import { Avatar } from '../art';
+import { Identicon } from '../art';
 import { useStore } from '../context';
 import { Icon } from '../icons';
 import { useStudio } from './shell';
@@ -26,7 +26,7 @@ export function Mark({ id, src }: { id: string; src?: string | null }) {
 	if (src) return <img className="emblem" alt="" src={src} />;
 	return (
 		<span className="mark">
-			<Avatar seed={id} />
+			<Identicon seed={id} />
 		</span>
 	);
 }
