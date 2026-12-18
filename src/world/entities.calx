@@ -1071,13 +1071,58 @@ impl EntityStore {
 // still follow a reference into the frozen rows until the end of the tick.
 struct Handles {
     live: Map<i32, usize> = Map<i32, usize>()
+    fast: List<i32> = List<i32>()
     departed: Map<i32, (usize, usize)> = Map<i32, (usize, usize)>()
     departed_uuid: Map<(i64, i64), (i32, usize)> = Map<(i64, i64), (i32, usize)>()
     reader: usize? = none
 }
 
 impl Handles {
+    fn put_live(mut self, id: i32, i: usize) {
+        self.live.insert(id, i)
+        if id >= 0 {
+            let u = usize.wrap(id)
+            if u < 8192usize {
+                while self.fast.len() <= u {
+                    self.fast.push(-1)
+                }
+                self.fast[u] = i32.wrap(i)
+            }
+        }
+    }
+
+    fn remove_live(mut self, id: i32) {
+        _ = self.live.remove(id)
+        if id >= 0 {
+            let u = usize.wrap(id)
+            if u < self.fast.len() {
+                self.fast[u] = -1
+            }
+        }
+    }
+
+    fn clear_live(mut self) {
+        self.live.clear()
+        for i in 0..self.fast.len() {
+            self.fast[i] = -1
+        }
+    }
+
     fn get(self, id: i32) -> usize? {
+        if id >= 0 {
+            let u = usize.wrap(id)
+            if u < 8192usize {
+                if u < self.fast.len() {
+                    let v = self.fast[u]
+                    if v >= 0 {
+                        return some(usize.wrap(v))
+                    }
+                }
+                let k = self.reader else return none
+                let (owner, i) = self.departed.get(id) else return none
+                return if owner != k { some(i) } else { none }
+            }
+        }
         if let i = self.live.get(id) {
             return some(i)
         }
@@ -1294,6 +1339,7 @@ pub struct Entities {
     near_max_z: f64 = 0.0
     player_idx_ready: bool = false
     player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
+    player_idx_fast: List<i32> = List<i32>()
     player_push_boxes: List<Aabb?> = List<Aabb?>()
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     llama_ids: List<i32> = List<i32>()
@@ -2287,7 +2333,7 @@ impl Entities {
                 self.hot[w] = self.hot[i]
             }
             if i != w {
-                self.at.live.insert(id, w)
+                self.at.put_live(id, w)
             }
             next[k].rows.push(some(row))
             w += 1
@@ -4164,8 +4210,11 @@ impl Entities {
             if use_hot {
                 let h = self.hot[row]
                 if h.valid {
-                    if h.counted_mob and not self.hidden(h.entity_id) {
-                        out.push((h.category, h.kind_id, h.x, h.y, h.z, h.entity_id))
+                    if h.counted_mob {
+                        let is_hidden = if h.has_sec { not self.chunk_accessible(section_chunk(h.sec_key).pack()) } else { self.hidden(h.entity_id) }
+                        if not is_hidden {
+                            out.push((h.category, h.kind_id, h.x, h.y, h.z, h.entity_id))
+                        }
                     }
                     continue
                 }
@@ -6249,7 +6298,7 @@ impl Entities {
             }
         }
         let hot_entry = hot_of_entity(e)
-        self.at.live.insert(id, place)
+        self.at.put_live(id, place)
         let k = self.running ?? 0
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
@@ -6589,7 +6638,7 @@ impl Entities {
         } else {
             self.stores[k].rows[off] = none
         }
-        _ = self.at.live.remove(id)
+        self.at.remove_live(id)
         _ = self.arrival.remove(id)
         self.empty += 1
         self.out_of_tick_list(id)
@@ -13979,8 +14028,21 @@ impl Entities {
                 continue
             }
             if fast_local_player_push {
-                if let pi = self.player_idx_by_id.get(id) {
-                    if let pb = self.player_push_boxes[pi] {
+                var p_hit = -1
+                if id >= 0 {
+                    let u = usize.wrap(id)
+                    if u < 8192usize {
+                        if u < self.player_idx_fast.len() {
+                            p_hit = self.player_idx_fast[u]
+                        }
+                    } else if let pi = self.player_idx_by_id.get(id) {
+                        p_hit = i32.wrap(pi)
+                    }
+                } else if let pi = self.player_idx_by_id.get(id) {
+                    p_hit = i32.wrap(pi)
+                }
+                if p_hit >= 0 {
+                    if let pb = self.player_push_boxes[usize.wrap(p_hit)] {
                         if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                             out.push(id)
                         }
@@ -18414,7 +18476,6 @@ impl Entities {
             }
             if has_no_passengers {
                 self.ensure_frozen_handle(oidx)
-                self.invalidate_hot(oidx)
                 if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -21263,10 +21324,23 @@ impl Entities {
             return
         }
         self.player_idx_by_id.clear()
+        for j in 0..self.player_idx_fast.len() {
+            self.player_idx_fast[j] = -1
+        }
         self.player_push_boxes.clear()
         self.player_push_boxes.reserve(players.len())
         for i in 0..players.len() {
-            self.player_idx_by_id.insert(players[i].id, i)
+            let pid = players[i].id
+            self.player_idx_by_id.insert(pid, i)
+            if pid >= 0 {
+                let u = usize.wrap(pid)
+                if u < 8192usize {
+                    while self.player_idx_fast.len() <= u {
+                        self.player_idx_fast.push(-1)
+                    }
+                    self.player_idx_fast[u] = i32.wrap(i)
+                }
+            }
             self.player_push_boxes.push(players[i].pushable)
         }
         self.player_idx_ready = true
@@ -24406,7 +24480,6 @@ impl Entities {
         }
         if has_push_box {
             self.ensure_frozen_handle(idx)
-            self.invalidate_hot(idx)
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -24477,7 +24550,6 @@ impl Entities {
             var drew = false
             var crams = false
             self.ensure_frozen_handle(midx)
-            self.invalidate_hot(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -24574,7 +24646,6 @@ impl Entities {
             var pushed_player: (f64, f64)? = none
             var found_mob = false
             self.ensure_frozen_handle(midx)
-            self.invalidate_hot(midx)
             if let slot = mut self.stores[self.home[midx]].rows[self.offset[midx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -24882,7 +24953,6 @@ impl Entities {
         let range = self.sensor_range
         var result: bool? = none
         self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -24998,7 +25068,6 @@ impl Entities {
     fn unclimbing_in_place<B: CollisionBlocks>(mut self, idx: usize, state: u32, lf: LivingFacts, f: Facts, blocks: B) -> bool {
         let range = self.sensor_range
         self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -25131,7 +25200,6 @@ impl Entities {
             let range = self.sensor_range
             var player_push: (f64, f64)? = none
             self.ensure_frozen_handle(oidx)
-            self.invalidate_hot(oidx)
             if let slot = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -27535,12 +27603,12 @@ impl Entities {
     // Drops the empty places in place, keeping insertion order and allocated capacity.
     fn compact(mut self) {
         var w: usize = 0
-        self.at.live.clear()
+        self.at.clear_live()
         for i in 0..self.home.len() {
             let was_hot = if i < self.hot.len() { self.hot[i] } else { EntityHot() }
             if let e_bx = self.take_live_row(i) {
                 let id = id_of(e_bx.value!)
-                self.at.live.insert(id, w)
+                self.at.put_live(id, w)
                 self.stores[self.home[w]].rows[self.offset[w]] = some(e_bx)
                 if w < self.hot.len() {
                     self.hot[w] = was_hot
