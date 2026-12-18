@@ -56,7 +56,9 @@ It may not hold files, sockets, processes or threads of its own, since the host 
 - **An Anvil world's name** is its folder's name, the level name. Nothing is minted or written for it. It is not claimed stable: a renamed folder changes it, and a copy in another folder has another.
 - **Copies.** `StoreOwners`, which lets each world and dimension open once at a time, and the rescue journal stay keyed by the world's folder. A copy of a provider world's folder carries its pin record, and so its ID, and the provider keys the world's records by that ID. So within one server, which opens every world through one `StoreOwners`, a world whose ID is already open for a world in another folder is refused, with a translated line naming both folders, until the other's stores are closed. The host can't see the same copy opened by another process or on another machine, so a provider whose records more than one process or machine can reach holds its own lock. Giving a copy its own ID when it is made is P3's (CAL-1719).
 
-**Store.** The host places and opens each instance's store: a folder named for the provider's ID under `storage/` in the dimension's folder, beside `region/`, `entities/` and `poi/`, so a copy of the world folder carries it and the world lock covers it. Open gives the instance a handle to the store, never a path. The provider reads and writes only through that handle and the handles it opens under it: whole reads and writes of named files, rename, removal and sync, inside the store. P1 adds random and vectored I/O, locks and batches. A provider that keeps no files, such as an ephemeral one, ignores the store. A host path is not offered: it would reach past the provider's store, differ between a world and its copy, and mean nothing to a WASM provider.
+**Store.** The host places and opens each instance's store: a folder named for the provider's ID under `storage/` in the dimension's folder, beside `region/`, `entities/` and `poi/`, so a copy of the world folder carries it and the world lock covers it. Open gives the instance a handle to the store, never a path. The provider reads and writes only through that handle: whole reads and writes of named files, positional reads and writes, file size, rename, removal and sync, inside the store. A provider that keeps no files, such as an ephemeral one, ignores the store. A host path is not offered: it would reach past the provider's store, differ between a world and its copy, and mean nothing to a WASM provider.
+
+**Positional I/O (D2310).** `storage_file_read_at` reads up to the requested length from a byte offset, returning fewer bytes at EOF and no bytes at or beyond it. `storage_file_write_at` creates a missing file, leaves bytes outside the written range unchanged and fills gaps with zeros. `storage_file_size` returns the file length in bytes. The existing store handle, relative-path and drain rules apply. Each positional transfer is capped at 16 MiB. A positional write is not atomic and is not durable until synced. The provider detects a torn record and reports it as `corrupt`; the rescue journal still redelivers unflushed saves.
 
 **Selection.** Storage is chosen explicitly per world: in configuration for ordinary worlds and by `world_create`'s `storage` setting for dynamic ones. Claiming `chunk_storage` only offers a store under the claim's target name, which configuration or `world_create` then names for a world. A claim never moves a world onto a provider. An empty target, which other providers use for everything, is refused for storage. Claim priority never changes the provider a world is pinned to. The world records the provider's ID and format version in its pin record, with its new world ID, the first time it selects one (Identity above). On a later start:
 
@@ -141,7 +143,7 @@ Unmentioned sections and fields stay unchanged. A metadata-only edit needs no se
 
 **Bounded I/O.** The storage context offers, for the provider's own store only:
 
-- scoped random and vectored reads and writes, through handles that are closed at drain;
+- vectored reads and writes, through handles that are closed at drain (positional I/O is P0);
 - sync, and locks held only within the context;
 - batches, with limits the host sets on outstanding requests and bytes per provider, and cancellation;
 - bounded queues: when full, the host holds back saves and keeps records dirty. It never drops a record or stalls the tick.
@@ -152,7 +154,7 @@ Memory mapping is not part of the contract. A host may use it where the platform
 
 ## 5. Gate G7.9
 
-G7.9 in [`docs/PLAN.md`](../PLAN.md) stays unchecked until P0 and P1 pass together on one build:
+G7.9 in [`docs/PLAN.md`](../PLAN.md) stays unchecked until P0 and the P1 section-delta path pass together on one build. P1 bounded I/O is tracked separately in CAL-2448 and does not block this gate:
 
 - Anvil parity with no storage provider, and identical results from native and WASM providers;
 - crash recovery through the rescue journal for chunk, entity, POI and player changes;

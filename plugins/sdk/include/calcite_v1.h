@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 205u
+#define CALCITE_V1_FN_COUNT 208u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1316,6 +1316,9 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ban_create)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
     int32_t (*player_ban_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_ban_pardon)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+    int32_t (*storage_file_read_at)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*storage_file_write_at)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*storage_file_size)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2121,6 +2124,16 @@ CALCITE_V1_IMPORT("player_ban_read") int32_t calcite_v1_player_ban_read(uint64_t
  * another pending change. (ID 204)
  */
 CALCITE_V1_IMPORT("player_ban_pardon") int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+/* Reads up to `len` bytes from a regular store file at `offset`. A missing file returns not_found.
+ * (ID 205)
+ */
+CALCITE_V1_IMPORT("storage_file_read_at") int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+/* Writes at `offset` without truncating the file. Creates a missing file and fills gaps with
+ * zeros. The write is not atomic or synced. (ID 206)
+ */
+CALCITE_V1_IMPORT("storage_file_write_at") int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+/* Returns the size of a regular store file. A missing file returns not_found. (ID 207) */
+CALCITE_V1_IMPORT("storage_file_size") int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
