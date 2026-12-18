@@ -710,6 +710,7 @@ pub struct SpawnState {
     cap_gen: u32 = 0u32
     all_counts: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     all_dirty: bool = false
+    partial_chunks: OpenHashMap<i64, [i32; 8]> = OpenHashMap<i64, [i32; 8]>()
     // The spawn potential, `PotentialCalculator` (CAL-482): each charge at its block, in the order
     // they came; and the place, type and charge `can_spawn` last checked.
     charges: List<(i32, i32, i32, f64)> = List<(i32, i32, i32, f64)>()
@@ -1009,49 +1010,200 @@ impl SpawnState {
         let c = usize.wrap(category)
         let cx = bx >> 4
         let cz = bz >> 4
-        if c < 8usize and self.chunk_near_all_players(cx, cz) and level.players_near(cx, cz) {
-            self.counts[c] += 1
-            self.all_counts[c] += 1
-            self.all_dirty = true
-            return
+        if c < 8usize and self.grid_active and not self.active_players.is_empty() {
+            if self.chunk_near_all_players(cx, cz) {
+                if level.players_near(cx, cz) {
+                    self.counts[c] += 1
+                    self.all_counts[c] += 1
+                    self.all_dirty = true
+                    return
+                }
+                self.counts[c] += 1
+                return
+            }
+            if self.grid_flat {
+                self.counts[c] += 1
+                if not level.players_near(cx, cz) {
+                    return
+                }
+                let k = (i64(cz) << 32) | (i64(cx) & 4294967295)
+                if let arr = mut self.partial_chunks.find(k) {
+                    arr[c] += 1
+                } else {
+                    var fresh: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                    fresh[c] = 1
+                    self.partial_chunks.insert(k, fresh)
+                }
+                return
+            }
         }
         self.add_mob(mut level, category, x, z)
     }
 
     pub fn finish_count(mut self) {
-        if not self.all_dirty {
+        if not self.all_dirty and self.partial_chunks.is_empty() {
             return
         }
         let stride = self.cat_count
         var any_cap = false
-        for c in 0..8usize {
-            let add = self.all_counts[c]
-            if add == 0 {
-                continue
+        if not self.partial_chunks.is_empty() {
+            let cells = self.grid_cell_mask.len()
+            var cell_counts = List<i32>()
+            cell_counts.reserve(cells * 8usize)
+            for _ in 0..cells * 8usize {
+                cell_counts.push(0)
             }
-            self.all_counts[c] = 0
-            let cap = max_per_chunk(i32.wrap(c))
-            let bit = 1u32 << u32.wrap(c)
-            for (p, _, _) in self.active_players {
-                self.local_has[p] = true
-                let slot = p * stride + c
-                let prev = self.local[slot]
-                let next = prev + add
-                self.local[slot] = next
-                if cap > 0 and prev < cap and next >= cap {
-                    self.player_under_mask[p] = self.player_under_mask[p] & ~bit
-                    self.under_cap[c] -= 1
-                    any_cap = true
-                    if self.under_cap[c] == 0usize {
-                        self.under_cap_mask = self.under_cap_mask & ~bit
+            var cell_dirty = List<bool>()
+            cell_dirty.reserve(cells)
+            for _ in 0..cells {
+                cell_dirty.push(false)
+            }
+            for (k, arr) in self.partial_chunks {
+                let chunk_x = i32.wrap(k)
+                let chunk_z = i32.wrap(k >> 32)
+                let mid_x = f64(chunk_x * 16 + 8)
+                let mid_z = f64(chunk_z * 16 + 8)
+                if mid_x < self.grid_min_x - 128.0 or mid_x > self.grid_max_x + 128.0 or mid_z < self.grid_min_z - 128.0 or mid_z > self.grid_max_z + 128.0 {
+                    continue
+                }
+                var cx0 = (chunk_x * 16 + 8 - 128) >> 6
+                var cx1 = (chunk_x * 16 + 8 + 128) >> 6
+                var cz0 = (chunk_z * 16 + 8 - 128) >> 6
+                var cz1 = (chunk_z * 16 + 8 + 128) >> 6
+                if cx0 < self.grid_min_cx { cx0 = self.grid_min_cx }
+                if cx1 > self.grid_max_cx { cx1 = self.grid_max_cx }
+                if cz0 < self.grid_min_cz { cz0 = self.grid_min_cz }
+                if cz1 > self.grid_max_cz { cz1 = self.grid_max_cz }
+                var cz = cz0
+                while cz <= cz1 {
+                    let cmin_z = f64(cz << 6)
+                    let cmax_z = f64((cz + 1) << 6)
+                    let cdz = if mid_z < cmin_z { cmin_z - mid_z } else if mid_z > cmax_z { mid_z - cmax_z } else { 0.0 }
+                    let cdz2 = cdz * cdz
+                    if cdz2 < 16384.0 {
+                        let row = (cz - self.grid_min_cz) * self.grid_w
+                        var cx = cx0
+                        while cx <= cx1 {
+                            let cmin_x = f64(cx << 6)
+                            let cmax_x = f64((cx + 1) << 6)
+                            let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
+                            if cdx * cdx + cdz2 < 16384.0 {
+                                let cslot = usize.wrap(row + (cx - self.grid_min_cx))
+                                var gi = self.grid_offsets[cslot]
+                                let gend = self.grid_offsets[cslot + 1]
+                                if gi < gend {
+                                    let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
+                                    let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
+                                    if fdx * fdx + fdz * fdz < 16384.0 {
+                                        let base = cslot * 8usize
+                                        for c in 0..8usize {
+                                            if arr[c] > 0 {
+                                                cell_counts[base + c] += arr[c]
+                                            }
+                                        }
+                                        cell_dirty[cslot] = true
+                                    } else {
+                                        while gi < gend {
+                                            let (p, px, pz) = self.grid_players[gi]
+                                            let dx = mid_x - px
+                                            let dz = mid_z - pz
+                                            if dx * dx + dz * dz < 16384.0 {
+                                                self.local_has[p] = true
+                                                let pbase = p * stride
+                                                for c in 0..8usize {
+                                                    let add = arr[c]
+                                                    if add > 0 {
+                                                        let prev = self.local[pbase + c]
+                                                        let next = prev + add
+                                                        self.local[pbase + c] = next
+                                                        let cap = max_per_chunk(i32.wrap(c))
+                                                        if cap > 0 and prev < cap and next >= cap {
+                                                            let bit = 1u32 << u32.wrap(c)
+                                                            self.player_under_mask[p] = self.player_under_mask[p] & ~bit
+                                                            self.under_cap[c] -= 1
+                                                            any_cap = true
+                                                            if self.under_cap[c] == 0usize {
+                                                                self.under_cap_mask = self.under_cap_mask & ~bit
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            gi += 1
+                                        }
+                                    }
+                                }
+                            }
+                            cx += 1
+                        }
+                    }
+                    cz += 1
+                }
+            }
+            for cslot in 0..cells {
+                if not cell_dirty[cslot] {
+                    continue
+                }
+                let base = cslot * 8usize
+                var gi = self.grid_offsets[cslot]
+                let gend = self.grid_offsets[cslot + 1]
+                while gi < gend {
+                    let p = self.grid_players[gi].0
+                    self.local_has[p] = true
+                    let pbase = p * stride
+                    for c in 0..8usize {
+                        let add = cell_counts[base + c]
+                        if add > 0 {
+                            let prev = self.local[pbase + c]
+                            let next = prev + add
+                            self.local[pbase + c] = next
+                            let cap = max_per_chunk(i32.wrap(c))
+                            if cap > 0 and prev < cap and next >= cap {
+                                let bit = 1u32 << u32.wrap(c)
+                                self.player_under_mask[p] = self.player_under_mask[p] & ~bit
+                                self.under_cap[c] -= 1
+                                any_cap = true
+                                if self.under_cap[c] == 0usize {
+                                    self.under_cap_mask = self.under_cap_mask & ~bit
+                                }
+                            }
+                        }
+                    }
+                    gi += 1
+                }
+            }
+            self.partial_chunks.clear()
+        }
+        if self.all_dirty {
+            for c in 0..8usize {
+                let add = self.all_counts[c]
+                if add == 0 {
+                    continue
+                }
+                self.all_counts[c] = 0
+                let cap = max_per_chunk(i32.wrap(c))
+                let bit = 1u32 << u32.wrap(c)
+                for (p, _, _) in self.active_players {
+                    self.local_has[p] = true
+                    let slot = p * stride + c
+                    let prev = self.local[slot]
+                    let next = prev + add
+                    self.local[slot] = next
+                    if cap > 0 and prev < cap and next >= cap {
+                        self.player_under_mask[p] = self.player_under_mask[p] & ~bit
+                        self.under_cap[c] -= 1
+                        any_cap = true
+                        if self.under_cap[c] == 0usize {
+                            self.under_cap_mask = self.under_cap_mask & ~bit
+                        }
                     }
                 }
             }
+            self.all_dirty = false
         }
         if any_cap {
             self.cap_gen += 1
         }
-        self.all_dirty = false
     }
 
     fn chunk_near_all_players(self, chunk_x: i32, chunk_z: i32) -> bool {
@@ -2823,6 +2975,22 @@ impl SpawnPlayerIndex {
         return not self.nodes.is_empty()
     }
 
+    pub fn root_dist_bounds(self, x: f64, y: f64, z: f64) -> (f64, f64)? {
+        if self.nodes.is_empty() {
+            return none
+        }
+        let r = self.nodes[0]
+        let dx_lo = if x < r.min_x { r.min_x - x } else if x > r.max_x { x - r.max_x } else { 0.0 }
+        let dy_lo = if y < r.min_y { r.min_y - y } else if y > r.max_y { y - r.max_y } else { 0.0 }
+        let dz_lo = if z < r.min_z { r.min_z - z } else if z > r.max_z { z - r.max_z } else { 0.0 }
+        let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
+        let dx_hi = (x - r.min_x).abs().max((x - r.max_x).abs())
+        let dy_hi = (y - r.min_y).abs().max((y - r.max_y).abs())
+        let dz_hi = (z - r.min_z).abs().max((z - r.max_z).abs())
+        let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
+        return some((lb, ub))
+    }
+
     pub fn hint_dist_sq(self, hint: usize, x: f64, y: f64, z: f64) -> f64 {
         if hint >= self.players.len() {
             return f64.INFINITY
@@ -3620,8 +3788,9 @@ fn spawn_category_choices<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: Rando
 // a height from the world's bottom up to one above the column's top. One at the bottom spawns
 // nothing.
 fn spawn_category_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, player_hint: mut usize, safe: mut SafeSphere, r: mut T) ! Thrown {
-    let x = chunk_x * 16 + r.next_int_below(16)
-    let z = chunk_z * 16 + r.next_int_below(16)
+    let (rx, rz) = r.next_xz_16()
+    let x = chunk_x * 16 + rx
+    let z = chunk_z * 16 + rz
     let surface = level.surface(WORLD_SURFACE, x, z)
     let y = r.next_int_below(surface - place.min_y + 1) + place.min_y
     if y < place.min_y + 1 {
@@ -3631,8 +3800,9 @@ fn spawn_category_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
 }
 
 fn spawn_category_for_chunk_limited<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, category: i32, player_hint: mut usize, safe: mut SafeSphere, r: mut T, remaining: i32, cap: i32) ! Thrown {
-    let x = chunk_x * 16 + r.next_int_below(16)
-    let z = chunk_z * 16 + r.next_int_below(16)
+    let (rx, rz) = r.next_xz_16()
+    let x = chunk_x * 16 + rx
+    let z = chunk_z * 16 + rz
     let surface = level.surface(WORLD_SURFACE, x, z)
     let y = r.next_int_below(surface - place.min_y + 1) + place.min_y
     if y < place.min_y + 1 {
@@ -3687,8 +3857,9 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
         var size = ceil_float(r.next_float() * 4.0f32)
         var step = 0
         while step < size {
-            px += r.next_int_below(6) - r.next_int_below(6)
-            pz += r.next_int_below(6) - r.next_int_below(6)
+            let (sdx, sdz) = r.next_pack_step()
+            px += sdx
+            pz += sdz
             step += 1
             if data != none and level.has_no_structure_refs(px, pz) {
                 if data_placement == IN_WATER and not n.is_water(level.spawn_state(px, y, pz)) {
@@ -3747,6 +3918,19 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                         let r_far = safe.d_root - f64(cat_far) - 1.0e-6
                         if move_sq < r_far * r_far {
                             d = cat_far_sq + 1.0
+                            got_d = true
+                        }
+                    }
+                }
+            }
+            if not got_d {
+                if let idx = place.player_index {
+                    if let (lb, ub) = idx.root_dist_bounds(fx, fy, fz) {
+                        if lb > cat_far_sq {
+                            d = lb
+                            got_d = true
+                        } else if lb > 576.0 and ub <= cat_far_sq {
+                            d = ub
                             got_d = true
                         }
                     }
@@ -3894,8 +4078,9 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
         var size = ceil_float(r.next_float() * 4.0f32)
         var step = 0
         while step < size {
-            px += r.next_int_below(6) - r.next_int_below(6)
-            pz += r.next_int_below(6) - r.next_int_below(6)
+            let (sdx, sdz) = r.next_pack_step()
+            px += sdx
+            pz += sdz
             step += 1
             if data != none and level.has_no_structure_refs(px, pz) {
                 if data_placement == IN_WATER and not n.is_water(level.spawn_state(px, y, pz)) {
@@ -3954,6 +4139,19 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
                         let r_far = safe.d_root - f64(cat_far) - 1.0e-6
                         if move_sq < r_far * r_far {
                             d = cat_far_sq + 1.0
+                            got_d = true
+                        }
+                    }
+                }
+            }
+            if not got_d {
+                if let idx = place.player_index {
+                    if let (lb, ub) = idx.root_dist_bounds(fx, fy, fz) {
+                        if lb > cat_far_sq {
+                            d = lb
+                            got_d = true
+                        } else if lb > 576.0 and ub <= cat_far_sq {
+                            d = ub
                             got_d = true
                         }
                     }
