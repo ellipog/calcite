@@ -1,0 +1,202 @@
+module test.support.plugin_player_input_events
+
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack}
+import plugin.loader.{Notice, PluginHost, Settings}
+import server.link.{Link}
+import plugin.wasm.{WasmConfig}
+import protocol.common.{ResourcePackAction, ServerboundResourcePack}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.play.{ClientboundSetHeldSlot, ServerboundPlayerInput, ServerboundPunch, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const ID: str = "input_events"
+const GUEST: str = #"
+import calcite.{AbiError, BlockPos, Entity, HAND_MAIN, LOG_LEVEL_INFO, NetCtx, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_required}
+
+@plugin(id: "input_events")
+pub struct InputEvents {
+    swing: Swing
+    slot: Slot
+    land: Land
+    pack: Pack
+}
+
+@on("player_swing")
+pub fn swing(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(e.get<u32>("hand") == some(HAND_MAIN))
+    let player = e.player("player")!
+    let holding = e.fields.contains(String("item"))
+    let sneaking = e.get<bool>("sneaking")!
+    try ctx.log(LOG_LEVEL_INFO, "swing {try ctx.player_name(player)} {holding} {sneaking}")
+}
+
+@on("player_slot_change")
+pub fn slot(ctx: RegionCtx, e: Event) ! AbiError {
+    let old = e.get<i32>("old_slot")!
+    let next = e.get<i32>("new_slot")!
+    try ctx.log(LOG_LEVEL_INFO, "slot {old} {next}")
+    if next == 1 { try Event.cancel(ctx, true) }
+}
+
+@on("falling_block_land")
+pub fn land(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity")!
+    let snapshot = try ctx.entity_snapshot(Entity { raw: raw })
+    assert(snapshot.entity == raw and snapshot.health == 0.0f32)
+    let pos = e.get<BlockPos>("pos")!
+    assert(e.get<u64>("world") != none)
+    assert(e.get<u32>("state") != none)
+    try ctx.log(LOG_LEVEL_INFO, "land {pos.x} {pos.y} {pos.z} {e.get<bool>("dropped")!}")
+}
+
+@on("resource_pack_status")
+pub fn pack(token: u64, e: Event) ! AbiError {
+    let id = str_required(e.fields, ["pack"])!
+    let action = e.get<u32>("action")!
+    if e.get<u64>("connection") != none {
+        assert(e.player("player") == none)
+        try NetCtx { token: token }.log(LOG_LEVEL_INFO, "config pack {id} {action}")
+    } else {
+        let ctx = RegionCtx { token: token }
+        let player = e.player("player")!
+        try ctx.log(LOG_LEVEL_INFO, "play pack {try ctx.player_name(player)} {id} {action}")
+    }
+}
+"#
+
+fn notices(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("no plugin host")
+    var lines = List<String>()
+    for notice in driver.host.take_notices() {
+        match notice {
+            Notice.Log(_, _, line) => lines.push(line.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return lines
+}
+
+fn exercise(dir: String, runtime: String, step: String) {
+    let replay = step != "record"
+    let subscribed = step != "unsubscribed"
+    let workers = if step == "4" { 4usize } else { 1usize }
+    set_workers(workers)
+    let plugins = if subscribed { "plugins" } else { "no-plugins" }
+    var settings = Settings { dir: join(dir.copy(), plugins), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: [String(ID)], replays: replay and subscribed }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    let host = PluginHost.start(settings, [])
+    assert(if subscribed { host.load_order == [String(ID)] and host.plugins[0].runtime == runtime } else { host.load_order.is_empty() })
+    let net = Net.new()!
+    let tape = join(dir.copy(), "input-events.inputs")
+    let link = if replay and subscribed { Link.replay(read(tape.copy())!)! } else { Link.record(net) }
+    var server = open_server_on(load_vanilla_data(), link, join(dir, "world-{step}"), true, not replay)
+    server.install_plugins(host)
+    if replay and subscribed {
+        _ = server.take_logs()
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        println("{runtime} player input events replay on {workers} workers: {report.to_string()}")
+        if let d = mut server.driver.value { d.host.shutdown() }
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let pack = Uuid.new(1, 2)
+    let steve = rig.begin_configuration(String("Steve"))
+    rig.send(steve, packet(ServerboundResourcePack { pack: pack, action: ResourcePackAction.Accepted }, State.Configuration))
+    rig.send(steve, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+    rig.until_finished(steve)
+    rig.clients[steve].play_bytes = some([])
+    rig.finish_join(steve)
+    let config = notices(mut rig)
+    assert(config == (if subscribed { ["config pack {pack.to_string()} 3"] } else { [] }), "{config}")
+    let actions: List<ResourcePackAction> = [ResourcePackAction.SuccessfullyLoaded, ResourcePackAction.Declined, ResourcePackAction.FailedDownload, ResourcePackAction.Accepted, ResourcePackAction.Downloaded, ResourcePackAction.InvalidUrl, ResourcePackAction.FailedReload, ResourcePackAction.Discarded]
+    var expected = List<String>()
+    for i in 0..actions.len() {
+        rig.send(steve, packet(ServerboundResourcePack { pack: pack, action: actions[i] }, State.Play))
+        expected.push("play pack Steve {pack.to_string()} {i}")
+    }
+    rig.tick()
+    let play = notices(mut rig)
+    assert(play == (if subscribed { expected } else { [] }), "{play}")
+    _ = answer(mut rig, String("item replace entity Steve hotbar.0 with minecraft:stone 4"))
+    let start = rig.clients[steve].play_bytes!.len()
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.send(steve, packet(ServerboundPunch {}, State.Play))
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.send(steve, packet(ServerboundPunch {}, State.Play))
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.send(steve, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.send(steve, packet(ServerboundPunch {}, State.Play))
+    rig.tick()
+    let heard = notices(mut rig)
+    assert(heard == (if subscribed { ["swing Steve true true", "slot 0 1", "swing Steve true true", "slot 0 2", "swing Steve false false"] } else { [] }), "{heard}")
+    var slots = List<i32>()
+    let raw = rig.clients[steve].play_bytes.copy()!
+    for i in start..raw.len() {
+        let (pid, bytes) = raw[i].copy()
+        if pid == ClientboundSetHeldSlot.id(State.Play) {
+            var reader = Reader.new(bytes)
+            slots.push(ClientboundSetHeldSlot.read(mut reader)!.slot)
+        }
+    }
+    assert(slots == (if subscribed { [0] } else { [] }), "slot resync: {slots}")
+    _ = answer(mut rig, String("setblock 1 -60 2 minecraft:stone_pressure_plate"))
+    _ = answer(mut rig, String(#"summon minecraft:falling_block 0.5 -59.5 2.5 {BlockState:{Name:"minecraft:sand"},Time:1}"#))
+    _ = answer(mut rig, String(#"summon minecraft:falling_block 1.5 -59.5 2.5 {BlockState:{Name:"minecraft:sand"},Time:1}"#))
+    rig.tick_n(30)
+    let lands = notices(mut rig)
+    assert(if subscribed { lands.len() == 2 and lands.contains("land 0 -60 2 false") and lands.contains("land 1 -60 2 true") } else { lands.is_empty() }, "{lands}")
+    if subscribed {
+        _ = rig.server.take_logs()
+        write(tape, rig.server.take_log())!
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime} {step}: swing, slot selection, both landing outcomes, configuration and play resource pack status")
+}
+
+pub fn input_events_child(dir: String) {
+    exercise(dir, variable("CALCITE_INPUT_EVENTS_RUNTIME")!, variable("CALCITE_INPUT_EVENTS_STEP")!)
+}
+
+pub fn input_events(prebuilt_root: String?, publish_root: String?) {
+    let prebuilt = prebuilt_root.map(|root| join(root, "input-events"))
+    for runtime in fixture_runtimes(prebuilt.copy(), "CALCITE_BUILD_EVENT_FIXTURES", [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(GUEST), "\"events\"", runtime == "wasm"))
+        }
+        if let root = publish_root {
+            let fixture = join(root.copy(), "input-events")
+            make_dir_all(fixture.copy())!
+            copy_dir_all(plugins, join(fixture, String(runtime)))!
+        } else {
+            for step in ["record", "1", "4", "unsubscribed"] {
+                if step == "unsubscribed" and runtime != "native" { continue }
+                let child = Command.new(current_exe()).arg("plugin_events").env("CALCITE_INPUT_EVENTS_DIR", dir.copy()).env("CALCITE_INPUT_EVENTS_RUNTIME", String(runtime)).env("CALCITE_INPUT_EVENTS_STEP", String(step)).output()!
+                assert(child.status.success(), "{runtime} {step}: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+}

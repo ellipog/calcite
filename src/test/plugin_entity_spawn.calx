@@ -13,13 +13,14 @@ module test.plugin_entity_spawn
 
 import nbt.tag.{Tag}
 import plugin.abi_v1.{AbiHandle, REGISTRY_ENTITY_TYPE, STATUS_DENIED, STATUS_OUT_OF_REGION}
+import plugin.host.{mob_handle}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundSetEntityData, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -30,7 +31,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, current_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.net.{Net}
 import std.path.{join}
-import std.pool.{set_workers}
+import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
 import storage.region.{RegionFile}
 import storage.regions.{read_root}
@@ -44,10 +45,10 @@ const SEEDS: i64 = 7919
 // The ID a mapped client knows the plugin's type by.
 const MAPPED: u32 = 7777
 
-const SPAWNER: str = #"
-import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_WRONG_PHASE, Vec3}
+const SPAWNER: str = ##"
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
 import calcite.attrs.{command, entity, on, plugin, task}
-import calcite.kit.{Event, TaskOn, Text, to_bytes}
+import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "spawner", name: "Spawner", version: "1.0.0")
@@ -66,6 +67,7 @@ pub struct Spawner {
     health: CheckHealth
     handover: Handover
     died: Died
+    nbt: EntityNbt
 }
 
 @entity("spawner:wisp")
@@ -75,6 +77,7 @@ pub struct Wisp {
     pub tracking_range: i32 = 4
     pub update_interval: i32 = 1
     pub summonable: bool = true
+    pub data: String = #"[{name:'spawner:charge',index:8,serializer:1,codec:'varint',default:0}]"#
 }
 
 // The wisp's NBT: a tag, and a key of the plugin's own.
@@ -235,16 +238,54 @@ pub fn ordered(ctx: RegionCtx, at: Vec3) -> Text {
 }
 
 @command("handover")
-pub fn handover(ctx: RegionCtx) -> Text {
+pub fn handover(ctx: RegionCtx, handle: String) -> Text {
     let player = ctx.player_by_name("Steve")!
     let avatar = ctx.player_entity(player)!
+    let remote = Entity { raw: u64.parse(handle)! }
+    let err(read) = ctx.entity_nbt_read(remote) else panic("read an entity in another region")
+    assert(read.code == STATUS_OUT_OF_REGION)
+    let err(merge) = ctx.entity_nbt_merge(remote, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged an entity in another region")
+    assert(merge.code == STATUS_OUT_OF_REGION)
     let at = ctx.player_location(player)!
     ctx.entity_teleport(avatar, Location { world: at.world, x: 4098.5, y: -60.0, z: 4096.5 })!
     let still = ctx.player_location(player)!
     assert(still.x == at.x and still.y == at.y and still.z == at.z)
     return Text.plain("handover queued")
 }
-"#
+
+@command("entity-nbt")
+pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let avatar = ctx.player_entity(ctx.player_by_name("Steve")!)!
+    let here = ctx.player_location(ctx.player_by_name("Steve")!)!
+    let stale = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!, Vec3 { x: here.x, y: here.y, z: here.z }, [])!
+    let err(read) = ctx.entity_nbt_read(stale) else panic("read a not yet published entity")
+    assert(read.code == STATUS_STALE_HANDLE)
+    ctx.entity_remove(stale)!
+    assert(from_bytes(ctx.entity_nbt_read(avatar)!)!.to_snbt().contains("Inventory"))
+    let err(denied) = ctx.entity_nbt_merge(avatar, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged player NBT")
+    assert(denied.code == STATUS_DENIED)
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let box = BlockBox { min_x: x, min_y: y - 2, min_z: z, max_x: x + 3, max_y: y + 2, max_z: z + 1 }
+    for e in ctx.entities_in_box(world, box)! {
+        let target = Entity { raw: e.entity }
+        let before = from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt()
+        var patch = LinkedMap<String, Tag>()
+        patch.insert(String("UUID"), Tag.IntArray([0, 0, 0, 0]))
+        if before.contains("spawner:charge") {
+            patch.insert(String("spawner:charge"), Tag.Int(9))
+            patch.insert(String("Glowing"), Tag.Byte(1i8))
+            patch.insert(String("Tags"), Tag.List([Tag.String(String("wisp")), Tag.String(String("nbt_probe"))]))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+            assert(from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt() == before)
+        } else if e.kind == ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!.raw {
+            patch.insert(String("Tags"), Tag.List([Tag.String(String("nbt_probe"))]))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+        }
+    }
+    return Text.plain("entity NBT queued")
+}
+"##
 
 fn check(okay: bool, reason: String) {
     if not okay {
@@ -432,7 +473,14 @@ fn handover_tape(dir: String, runtime: String) {
     let origin = rig.server.entity_region(0, travelers.0)!
     let destination = rig.server.entity_region(0, travelers.1)!
     assert(origin != destination, "Steve and Alex must start in distinct regions")
-    let reply = said(mut rig, steve, "spawner:handover", 0)
+    rig.console(#"summon spawner:wisp 0.5 -60 3.5 {"spawner:charge":7}"#)
+    rig.tick_n(1)
+    check(said(mut rig, steve, "entity-nbt 0.5 -60 3.5").contains("entity NBT queued"), "recording did not merge NBT")
+    let wisp = rig.server.entity_turns(0).find(|row| row.0.kind == "spawner:wisp")!.0.id
+    rig.console("summon marker 4096.5 -60 4096.5")
+    rig.tick_n(1)
+    let marker = rig.server.entity_turns(0).find(|row| row.0.kind == "minecraft:marker")!.0.id
+    let reply = said(mut rig, steve, "spawner:handover {mob_handle(marker)}", 0)
     check(reply.contains("handover queued"), "entity_teleport did not queue: {reply}")
     assert(rig.clients[steve].at == (4098.5, -60.0, 4096.5), "no position packet at the barrier")
     let owner = rig.server.entity_region(0, travelers.1)
@@ -444,16 +492,23 @@ fn handover_tape(dir: String, runtime: String) {
     write(tape.copy(), rig.server.take_log())!
     stopped(mut rig)
 
-    let (replay_vanilla, replay_host) = load_vanilla_data_for(host_for(dir.copy(), "handover-replay", wasm, true))
-    var replay = open_server_on(replay_vanilla, Link.replay(read(tape)!)!, join(dir, "handover-replay-world"), true, false)
-    replay.install_plugins(replay_host)
-    _ = replay.take_logs()
-    let report = replay.replay_all()
-    assert(report.same() and report.compared > 0, report.to_string())
-    let replay_owner = replay.entity_region(0, travelers.1)
-    assert(replay_owner != none and replay.entity_region(0, travelers.0) == replay_owner, "replay did not move Steve into Alex's region")
-    println("{runtime} entity teleport handover replay: {report.to_string()}")
-    if let d = mut replay.driver.value { d.host.shutdown() }
+    let original = unsafe { workers() }
+    let log = read(tape)!
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (replay_vanilla, replay_host) = load_vanilla_data_for(host_for(dir.copy(), if threads == 1 { "handover-replay-one" } else { "handover-replay-four" }, wasm, true))
+        var replay = open_server_on(replay_vanilla, Link.replay(log.copy())!, join(dir.copy(), "handover-replay-world-{threads}"), true, false)
+        replay.install_plugins(replay_host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let replay_owner = replay.entity_region(0, travelers.1)
+        assert(replay_owner != none and replay.entity_region(0, travelers.0) == replay_owner, "replay did not move Steve into Alex's region")
+        assert(replay.entity_turns(0).any(|row| row.0.id == wisp and row.0.kind == "spawner:wisp" and row.0.tags.contains("nbt_probe")), "replay lost the wisp's merged tag")
+        println("{runtime} entity NBT and teleport replay on {threads} workers: {report.to_string()}")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+    }
+    set_workers(original)
 }
 
 fn death_draws(dir: String, wasm: bool) {
@@ -539,8 +594,9 @@ fn exercise(dir: String, runtime: String) {
     check(a.server.driver.value!.host.plugins[0].runtime == runtime, "spawner isn't on {runtime}")
     let kind = a.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String("spawner:wisp")) ?? panic("no spawner:wisp")
     let (steve, alex) = prepared(mut a)
-    _ = prepared(mut b)
+    let (_, twin_alex) = prepared(mut b)
     check(a.server.remap_entity_types(String("Alex"), mapping(kind)) == 0, String("Alex's map of entity types"))
+    check(b.server.remap_entity_types(String("Alex"), mapping(kind)) == 0, String("Twin Alex's map of entity types"))
 
     // The plugin spawns where the twin summons; it also runs a command that spawns nothing, two
     // refused out of the region, a zombie refused on peaceful, and last, as a WebAssembly plugin
@@ -608,6 +664,30 @@ fn exercise(dir: String, runtime: String) {
     check(added_type(a, alex, wisp) == some(i32.wrap(MAPPED)), "Alex was told the wisp is {added_type(a, alex, wisp)}")
     check(added_type(a, steve, wisp) == none, String("Steve was told of the wisp"))
     let wisp_uuid = uuid_of(a, wisp)
+    b.console("summon marker 1.5 -60 3.5")
+    b.tick_n(1)
+    let marker = b.server.entity_turns(0).find(|row| row.0.kind == "minecraft:marker")!.0.id
+    let marker_uuid = uuid_of(b, marker)
+    check(said(mut b, 0, "entity-nbt 0.5 -60 3.5").contains("entity NBT queued"), "NBT command failed")
+    let packet_kinds = packet_names(State.Play, Bound.Clientbound)
+    let mut_slot = b.clients[twin_alex].play_bytes!.any(|row| {
+        if packet_kinds[usize.wrap(row.0)] == "set_entity_data" {
+            var r = Reader.new(row.1.copy())
+            let update = ClientboundSetEntityData.read(mut r)!
+            update.entity_id == wisp and update.items == [8u8, 1u8, 9u8, 255u8]
+        } else { false }
+    })
+    check(mut_slot, "mapped client did not receive the merged slot")
+    check(uuid_of(b, wisp) == wisp_uuid and uuid_of(b, marker) == marker_uuid, "NBT merge changed a UUID")
+    check(said(mut b, 0, #"data get entity @e[type=spawner:wisp,limit=1] "spawner:charge""#).contains("9"), "custom key wasn't merged")
+    let glowing = said(mut b, 0, "data get entity @e[type=spawner:wisp,limit=1] Glowing")
+    check(glowing.contains("commands.data.entity.query") and glowing.contains(#""text":"1","color":"gold""#) and glowing.contains(#""text":"b","color":"red""#), "custom Glowing wasn't merged: {glowing}")
+    check(entities(b).any(|e| e.starts_with("{marker} minecraft:marker ") and e.ends_with(" nbt_probe")), "vanilla entity NBT wasn't merged")
+    _ = said(mut b, 0, "tp @e[type=spawner:wisp] 3.5 -60 3.5")
+    check(b.server.entity_turns(0).any(|row| row.0.uuid == wisp_uuid and row.0.x == 3.5), "tp didn't select the wisp")
+    _ = said(mut b, 0, "kill @e[type=spawner:wisp]")
+    check(not entities(b).any(|e| e.contains("spawner:wisp")), "kill didn't select the wisp")
+    check(entities(b).any(|e| e.starts_with("{pig} minecraft:pig ")), "kill selected a vanilla pig")
     a.console(String(#"summon tnt 2.5 -59.5 3.5 {fuse:1s,NoGravity:1b,Motion:[0.0d,0.0d,0.0d]}"#))
     a.tick_n(5)
     stopped(mut a)

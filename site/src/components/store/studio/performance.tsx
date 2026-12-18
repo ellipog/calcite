@@ -27,6 +27,7 @@ import {
 } from '@/lib/store/analytics';
 import { utc } from '@/lib/store/admin';
 import { number } from '@/lib/store/format';
+import { directoryText } from '@/lib/store/safe';
 import { SOURCES, type Source } from '@/lib/store/visits';
 import { Select } from '../parts';
 import { useStore } from '../context';
@@ -116,7 +117,7 @@ export function Performance() {
 				<Select
 					label={a.project}
 					value={project}
-					options={[['', a.allProjects], ...projects.filter((p) => p.releases.length).map((p): [string, string] => [p.id, p.name])]}
+					options={[['', a.allProjects], ...projects.filter((p) => p.releases.length).map((p): [string, string] => [p.id, directoryText(p.name)])]}
 					onChange={setProject}
 				/>
 				<Select label={a.period} value={String(period)} options={PERIODS.map((n): [string, string] => [String(n), fill(a.days, { n })])} onChange={(v) => setPeriod(Number(v) as Period)} />
