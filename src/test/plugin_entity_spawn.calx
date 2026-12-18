@@ -27,7 +27,6 @@ import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
 import std.bytes.{put_u32_le}
-import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, current_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.net.{Net}
@@ -36,7 +35,7 @@ import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
 import storage.region.{RegionFile}
 import storage.regions.{read_root}
-import test.support.hostile.{Rig, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{ChunkPos}
 
@@ -47,7 +46,7 @@ const SEEDS: i64 = 7919
 const MAPPED: u32 = 7777
 
 const SPAWNER: str = ##"
-import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, Vec3}
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
 import calcite.attrs.{command, entity, on, plugin, task}
 import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -67,6 +66,7 @@ pub struct Spawner {
     ordered: Ordered
     health: CheckHealth
     handover: Handover
+    died: Died
     nbt: EntityNbt
 }
 
@@ -173,6 +173,22 @@ pub fn joined(ctx: RegionCtx, event: Event) ! AbiError {
     try ctx.entity_add_effect(mob, effect, 100, 0, 6)
     try ctx.entity_set_velocity(mob, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
     _ = try Later.after(ctx, TaskOn.Player(player), 8, 0, [])
+}
+
+@on("player_death")
+pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
+    let Tag.IntArray(pos) = event.fields["pos"] else panic("no death position")
+    if pos[0] != 2 { return }
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")
+    let at = Vec3 { x: 2.5, y: -60.0, z: 3.5 }
+    match ctx.entity_spawn(world, kind, at, []) {
+        ok(_) => assert(pos[2] != 5, "spawned during an entity turn"),
+        err(refused) => {
+            assert(pos[2] == 5 and refused.code == STATUS_WRONG_PHASE)
+            try ctx.log(LOG_LEVEL_INFO, "death during entity turn refused spawn")
+        },
+    }
 }
 
 @task
@@ -307,10 +323,12 @@ fn host_for(dir: String, name: str, wasm: bool, replays: bool = false) -> Plugin
 
 // A server on the world in `dir`'s `world`, made anew where `wipe`, with the host `name`'s plugins
 // and their entity types, its new entities' seeds from `SEEDS`.
-fn started(dir: String, name: str, world: str, wipe: bool, wasm: bool) -> Rig {
+fn started(dir: String, name: str, world: str, wipe: bool, wasm: bool, record: bool = false) -> Rig {
     let (with_types, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
     let net = Net.new()!
-    var server = open_server(with_types, net, RsaKey.generate(1024), join(dir, String(world)), wipe)
+    var link = if record { Link.record(net) } else { Link.live(net) }
+    if record { link.dump_packets(join(dir.copy(), "death-recorded.packets"))! }
+    var server = open_server_on(with_types, link, join(dir, String(world)), wipe)
     server.seed_entities_from(SEEDS)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
@@ -493,6 +511,78 @@ fn handover_tape(dir: String, runtime: String) {
     set_workers(original)
 }
 
+fn death_draws(dir: String, wasm: bool) {
+    var a = started(dir.copy(), "death-event", "world-death-event", true, wasm, record: true)
+    var b = started(dir.copy(), "death-summon", "world-death-summon", true, wasm)
+    let (_, alex) = prepared(mut a)
+    let (_, twin) = prepared(mut b)
+    var control = b.server.driver.value.take()
+    for p in ["gamerule keep_inventory true", "gamerule mob_drops false", "tp Steve 0.5 -60 3.5", "kill Steve", "summon marker 0.5 -60 3.5"] {
+        a.console(String(p))
+        b.console(String(p))
+    }
+    a.tick_n(1)
+    b.tick_n(1)
+    check(entities(a).len() == 1 and entities(a) == entities(b), "passive death callback changed the next ID or seed")
+    a.console("tp Alex 2.5 -60 3.5")
+    b.console("tp Alex 2.5 -60 3.5")
+    a.accept_pending(alex)
+    b.accept_pending(twin)
+    a.tick_n(1)
+    b.tick_n(1)
+    a.console("kill Alex")
+    b.console("summon marker 2.5 -60 3.5")
+    b.console("kill Alex")
+    a.console("summon marker 4.5 -60 3.5")
+    b.console("summon marker 4.5 -60 3.5")
+    a.tick_n(1)
+    b.tick_n(1)
+    let actual = entities(a)
+    let expected = entities(b)
+    check(actual.len() == 3 and actual == expected, "death markers were {actual}, summons were {expected}")
+    check(not faulted(mut a), "death callback faulted")
+    let victim = a.join(String("Victim"))
+    a.console("tp Victim 2.5 -60 5.5")
+    a.accept_pending(victim)
+    a.tick_n(1)
+    a.console(#"summon falling_block 2.5 -54 5.5 {BlockState:{Name:"minecraft:anvil"},HurtEntities:1b,FallHurtAmount:10f,FallHurtMax:40}"#)
+    a.tick_n(30)
+    var refused = false
+    if let d = mut a.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = n {
+                if line == "death during entity turn refused spawn" { refused = true }
+            }
+        }
+    }
+    check(refused, "falling anvil did not trigger a wrong_phase death spawn")
+    b.server.driver.value = control.take()
+    a.server.finish_lockstep_dump()!
+    _ = a.server.take_logs()
+    write(join(dir, "death.inputs"), a.server.take_log())!
+    stopped(mut a)
+    stopped(mut b)
+}
+
+fn replay_death(dir: String, runtime: String, threads: usize) {
+    set_workers(threads)
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "death-replay", runtime == "wasm", true))
+    var link = Link.replay(read(join(dir.copy(), "death.inputs"))!)!
+    let packets = join(dir.copy(), "death-replay-{threads}.packets")
+    link.dump_packets(packets.copy())!
+    var server = open_server_on(vanilla, link, join(dir.copy(), "death-replay-{threads}"), true, false)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    _ = server.take_logs()
+    let report = server.replay_all()
+    check(report.same() and report.compared > 0, "{runtime} death replay on {threads} workers: {report.to_string()}")
+    server.finish_lockstep_dump()!
+    let recorded = read(join(dir, "death-recorded.packets"))!
+    check(not recorded.is_empty() and recorded == read(packets)!, "{runtime} death replay packets differ on {threads} workers")
+    if let d = mut server.driver.value { d.host.shutdown() }
+    println("{runtime} death replay on {threads} workers: {report.to_string()}, {recorded.len()} raw packet bytes identical")
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -637,13 +727,19 @@ fn exercise(dir: String, runtime: String) {
     check(said(mut regional, probe, "ordered 0.5 -60 3.5").contains("ordered"), "ordered command did not complete")
     check(not faulted(mut regional) and entities(regional).is_empty(), "spawn then remove was not applied in order")
     stopped(mut regional)
+    death_draws(dir.copy(), wasm)
     handover_tape(dir, runtime.copy())
     println("{runtime}: spawned as summoned, a dragon's parts drawn in the call, refused out of the region and on peaceful, shown to the mapped client, saved and loaded")
 }
 
 pub fn main() {
     if let dir = variable("CALCITE_SPAWN_DIR") {
-        exercise(dir, variable("CALCITE_SPAWN_RUNTIME") ?? String("native"))
+        let runtime = variable("CALCITE_SPAWN_RUNTIME") ?? String("native")
+        if let threads = variable("CALCITE_SPAWN_REPLAY") {
+            replay_death(dir, runtime, usize.parse(threads)!)
+        } else {
+            exercise(dir, runtime)
+        }
         return
     }
     let prebuilt = variable("CALCITE_SPAWN_FIXTURES")
@@ -667,6 +763,13 @@ pub fn main() {
         let child = Command.new(current_exe()).arg("plugin_entity_spawn").env("CALCITE_SPAWN_DIR", dir.copy()).env("CALCITE_SPAWN_RUNTIME", String(runtime)).output()!
         check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
         print(child.text())
+        if runtime != "wasm" or wasmtime() {
+            for threads in [1, 4] {
+                let replay = Command.new(current_exe()).arg("plugin_entity_spawn").env("CALCITE_SPAWN_DIR", dir.copy()).env("CALCITE_SPAWN_RUNTIME", String(runtime)).env("CALCITE_SPAWN_REPLAY", "{threads}").output()!
+                check(replay.status.success(), "{runtime}: {replay.text()}{replay.error_text()}")
+                print(replay.text())
+            }
+        }
         remove_dir_all(dir)!
     }
     println("ok")

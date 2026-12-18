@@ -121,7 +121,7 @@ El host llama al plugin que registró un bloque o un tipo de entidad personaliza
 | `tick` de entidad | Después de su propio tick, al terminar su turno. | Nada. |
 | `interact` de entidad | Antes del predeterminado, cuando un jugador la usa. | 1 si el plugin lo manejó, y entonces el predeterminado no se ejecuta, o nada. |
 
-`physics`, `collide` y `hurt` se aceptan, pero aún no se llaman.
+`physics`: Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. `collide`: Solo notifica solapamientos; no empuja. `hurt`: Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora.
 
 Un retardo es un `u32` little-endian de 1 a 72000 ticks, tras los cuales el bloque vuelve a recibir un tick si sigue en el mismo estado. Cualquier otra respuesta hace fallar la llamada, y una llamada que falla no cambia nada.
 
