@@ -68,21 +68,21 @@ Vanilla lets an address try to log in as often as it likes. On a public server, 
 
 ## Anti-xray
 
-An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `anti-xray=true`.
+An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.
 
-- `anti-xray=true` sends each block worth finding, an ore, a chest or other container, a spawner and the like, that's walled in on all six sides by full opaque blocks as the stone around it: an ore in granite as granite, one in deepslate as deepslate. What isn't walled in is sent as it is. When a block beside a hidden one is broken, burnt, blown up or pushed away, the hidden one is sent as it is in the same tick, so players never see anything wrong. A hidden chest's block entity isn't sent either, and a section's palette never names a hidden kind.
-- `anti-xray-fake-ores=veins` adds small veins of fake ore here and there deep in the rock, of the kinds that generate at that height; `full` sends every block of rock deep enough as an ore, the real ones among them, so an x-ray client sees a wall of ore. Nothing within 5 blocks of air, a fluid or a block a player can see through is ever a fake, and the fakes a dig comes near are sent as what they are before the player reaches them, so mining never shows one.
-- `anti-xray-line-of-sight=true` hides the same kinds of block on cave walls too, where no daylight reaches them. Each player is sent those within 3 sections (48 blocks) of theirs only while a line from their eyes reaches them, and past that, out to their view distance, those in the caves joined to theirs. It runs for every player every tick, on two background threads, so it's the costly layer.
-- `anti-xray-extra-blocks` names more blocks to hide, by ID, separated by commas.
+- `hide-ores=true` sends each block worth finding, an ore, a chest or other container, a spawner and the like, that's walled in on all six sides by full opaque blocks as the stone around it: an ore in granite as granite, one in deepslate as deepslate. What isn't walled in is sent as it is. When a block beside a hidden one is broken, burnt, blown up or pushed away, the hidden one is sent as it is in the same tick, so players never see anything wrong. A hidden chest's block entity isn't sent either, and a section's palette never names a hidden kind.
+- `hide-ores-decoys=veins` adds small veins of fake ore here and there deep in the rock, of the kinds that generate at that height; `full` sends every block of rock deep enough as an ore, the real ones among them, so an x-ray client sees a wall of ore. Nothing within 5 blocks of air, a fluid or a block a player can see through is ever a fake, and the fakes a dig comes near are sent as what they are before the player reaches them, so mining never shows one.
+- `hide-ores-raycast=true` hides the same kinds of block on cave walls too, where no daylight reaches them. Each player is sent those within 3 sections (48 blocks) of theirs only while a line from their eyes reaches them, and past that, out to their view distance, those in the caves joined to theirs. It runs for every player every tick, on two background threads, so it's the costly layer.
+- `hide-ores-extra-blocks` names more blocks to hide, by ID, separated by commas.
 
 What a chunk hides depends only on its blocks, never on who's looking, so its packet is worked out once, on the threads that encode packets, and shared by every player it's sent to. With anti-xray off, every packet is byte for byte what it was before.
 
 | Setting | Default | What it sets |
 | --- | --- | --- |
-| `anti-xray` | `false` | Sends walled-in ores, chests, spawners and the like as the stone around them |
-| `anti-xray-fake-ores` | `false` | `false`, `veins` or `full`: fake ores deep in the rock. `true` is read as `veins` |
-| `anti-xray-line-of-sight` | `false` | Hides them on dark cave walls too, till a player can see them |
-| `anti-xray-extra-blocks` | empty | More blocks to hide, by ID, separated by commas, as `vault,trial_spawner` |
+| `hide-ores` | `false` | Sends walled-in ores, chests, spawners and the like as the stone around them |
+| `hide-ores-decoys` | `false` | `false`, `veins` or `full`: fake ores deep in the rock. `true` is read as `veins` |
+| `hide-ores-raycast` | `false` | Hides them on dark cave walls too, till a player can see them |
+| `hide-ores-extra-blocks` | empty | More blocks to hide, by ID, separated by commas, as `vault,trial_spawner` |
 
 A change takes effect at the next start, and the server says what's on as it starts. While anti-xray is on, `/mspt` has a line with its time.
 
