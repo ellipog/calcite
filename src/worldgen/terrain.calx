@@ -242,7 +242,7 @@ pub fn read_shape(functions: mut Functions, zip: Data, members: List<Member>, co
     let stone_block = try codec.blocks.parse(String("minecraft:stone"))
     let default_block = codec.default_state(stone_block)
     let fluid = get(members, "default_fluid") else fail "missing `default_fluid`"
-    let default_fluid = try terrain_state(codec, fluid, "default_fluid")
+    let default_fluid = try codec.decode(Tag.from_json(fluid))
     let sea_level = try int_member(members, "sea_level")
     functions.set_anchors(GenContext { min_y: min_y, depth: height, sea: sea_level })
     let router = match get(members, String("noise_router")) {
@@ -290,34 +290,13 @@ fn int_member(members: List<Member>, key: str) -> i32 ! String {
     return v
 }
 
-/// Noise, material rules and decoration write into Filled.states, unlike the storage codec.
-pub fn terrain_state(codec: StateCodec, value: Json, key: str) -> u32 ! String {
-    return try compact_state(try codec.decode(Tag.from_json(value)), key)
-}
-
-pub fn compact_state(state: u32, key: str) -> u32 ! String {
-    if u16.try_from(state) == none {
-        fail "`{key}` block state {state} exceeds the terrain limit of 65535"
-    }
-    return state
-}
-
-/// Placement can compute a different state from the one in the pack.
-pub fn placed_state(state: u32, key: str) -> u32 ! Thrown {
-    return match compact_state(state, key) {
-        ok(s) => s,
-        err(message) => fail Thrown { exception: "IllegalArgumentException", message: message },
-    }
-}
-
 fn function_member(functions: mut Functions, zip: Data, members: List<Member>, key: str) -> usize ! String {
     let value = get(members, String(key)) else fail "the aquifers have no `{key}`"
     return try functions.read(zip, value)
 }
 
 /// A chunk filled before its surface: its blocks from the bottom of the world up, each section
-/// in y, z, x order, as `u16` to halve buffer memory. All vanilla states fit; the host
-/// rejects wider terrain replacements before commit. The two `_WG` heightmaps use x + 16z,
+/// in y, z, x order, as `u16` until a state needs `u32`. The two `_WG` heightmaps use x + 16z,
 /// and each section holds post-processing marks packed as `ProtoChunk.packOffsetCoordinates`.
 pub struct Filled {
     pub terrain_edits: Shared<TerrainEdits>? = none
@@ -328,6 +307,7 @@ pub struct Filled {
     pub min_y: i32
     pub height: i32
     pub states: List<u16>
+    pub wide_states: List<u32> = List<u32>()
     pub ocean_floor: List<i32>
     pub world_surface: List<i32>
     pub marked: List<List<u16>>
@@ -343,6 +323,77 @@ pub struct Filled {
     pub noise_height: i32 = 0
     /// Sorted `NoiseColumn.fluidUpdates` keys `(x*16+z) << 32 | (noise_height - 1 - y) << 16 | packed`.
     pub fluid_marks: List<u64> = List<u64>()
+}
+
+pub struct StateReader {
+    narrow: *const u16
+    wide: *const u32
+    is_wide: bool
+}
+
+interface StateWidth {
+    const wide: bool
+}
+
+struct NarrowStates {}
+
+struct WideStates {}
+
+impl StateWidth for NarrowStates {
+    const wide = false
+}
+
+impl StateWidth for WideStates {
+    const wide = true
+}
+
+impl StateReader {
+    pub unsafe fn at(self, i: usize) -> u32 {
+        return unsafe { if self.is_wide { self.wide.add(i).read() } else { u32(self.narrow.add(i).read()) } }
+    }
+}
+
+impl Filled {
+    pub fn state_len(self) -> usize {
+        return if self.wide_states.is_empty() { self.states.len() } else { self.wide_states.len() }
+    }
+
+    pub fn is_wide(self) -> bool {
+        return not self.wide_states.is_empty()
+    }
+
+    pub unsafe fn state_reader(self) -> StateReader {
+        return unsafe { StateReader { narrow: self.states.as_ptr(), wide: self.wide_states.as_ptr(), is_wide: not self.wide_states.is_empty() } }
+    }
+
+    pub fn state_at(self, i: usize) -> u32 {
+        return if self.wide_states.is_empty() { u32(self.states[i]) } else { self.wide_states[i] }
+    }
+
+    pub fn set_state(mut self, i: usize, state: u32) {
+        if self.wide_states.is_empty() {
+            if state <= u32(u16.MAX) {
+                self.states[i] = u16.wrap(state)
+                return
+            }
+            self.promote_states()
+        }
+        self.wide_states[i] = state
+    }
+
+    fn promote_states(mut self) {
+        self.wide_states.reserve(self.states.len())
+        for value in self.states { self.wide_states.push(u32(value)) }
+        self.states = List<u16>()
+    }
+
+    pub fn extend_wide(mut self, to: usize, state: u32) {
+        while self.wide_states.len() < to { self.wide_states.push(state) }
+    }
+
+    pub fn truncate_wide(mut self, to: usize) {
+        self.wide_states.truncate(to)
+    }
 }
 
 /// `BelowZeroRetrogen.UPGRADE_HEIGHT_ACCESSOR`: the part of a chunk saved before the world grew
@@ -442,8 +493,12 @@ pub fn air_filled_from(level_min: i32, level_height: i32, reused: own List<u16>?
 pub fn padded(f: own Filled) -> Filled {
     var out = f
     let count = usize.wrap(out.height) / 16
-    while out.states.len() < count * 4096 {
-        out.states.push(u16.wrap(AIR_STATE))
+    if out.wide_states.is_empty() {
+        while out.states.len() < count * 4096 {
+            out.states.push(u16.wrap(AIR_STATE))
+        }
+    } else {
+        out.extend_wide(count * 4096, AIR_STATE)
     }
     while out.marked.len() < count {
         out.marked.push(List<u16>())
@@ -481,7 +536,17 @@ pub fn fill_noise_with(functions: mut Functions, s: Shape, states: BlockStates, 
 
 /// Read-only `fill_noise_with` using a precompiled `Shape` and immutable `Program`.
 pub fn fill_noise_with_program(p: Program, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels, states_pool: own List<u16>?) -> (Filled, Aquifer) ! Thrown {
+    if s.default_block > u32(u16.MAX) or s.default_fluid > u32(u16.MAX) {
+        return try fill_noise_impl<WideStates>(p, s, states, mut ctx, cx, cz, level_min, level_height, levels, states_pool)
+    }
+    return try fill_noise_impl<NarrowStates>(p, s, states, mut ctx, cx, cz, level_min, level_height, levels, states_pool)
+}
+
+fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels, states_pool: own List<u16>?) -> (Filled, Aquifer) ! Thrown {
     var out = air_filled_from(level_min, level_height, states_pool)
+    if W.wide {
+        out.promote_states()
+    }
     let (low, height) = clamped(s, level_min, level_height)
     out.noise_low = low
     out.noise_height = height
@@ -793,7 +858,8 @@ pub fn fill_noise_with_program(p: Program, s: Shape, states: BlockStates, ctx: m
             while highest >= 0 and rows[usize.wrap(highest)] == SKY_AIR_Y {
                 highest -= 1
             }
-            if tile == 4 and highest >= 0 {
+            let prewritten = tile == 4 and not W.wide
+            if prewritten and highest >= 0 {
                 var next_y = -1
                 var clears = 0u8
                 unsafe {
@@ -822,7 +888,7 @@ pub fn fill_noise_with_program(p: Program, s: Shape, states: BlockStates, ctx: m
             // contiguous 4-block u64 stores before descending columns for heightmaps and FILLED_Y.
             let tile_x0 = tx * tile
             let tile_z0 = tz * tile
-            if tile == 4 and highest >= 0 {
+            if prewritten and highest >= 0 {
                 let def_u16 = u16.wrap(s.default_block)
                 let def_air = s.default_block == AIR_STATE
                 unsafe {
@@ -861,7 +927,7 @@ pub fn fill_noise_with_program(p: Program, s: Shape, states: BlockStates, ctx: m
                 for lx in 0..tile {
                     let x = tile_x0 + lx
                     let z = tile_z0 + lz
-                    try fill_column(mut out, mut aquifer, mut marks, p, mut ctx, s, states, density, tv, rows, row_fluids, skip_to, skip_clear, highest, tile == 4, lx, lz, x, z, cx, cz, low, height, level_min)
+                    try fill_column<W>(mut out, mut aquifer, mut marks, p, mut ctx, s, states, density, tv, rows, row_fluids, skip_to, skip_clear, highest, prewritten, lx, lz, x, z, cx, cz, low, height, level_min)
                 }
             }
         }
@@ -963,7 +1029,7 @@ fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut
 // `tv` and what `rows` says is proven of each height outside it, from `highest`, above which it's
 // air: a solid block wherever the density is above 0, else what the aquifer says. Each fluid to
 // update is noted in `marks` by its column, `z` first, then from the top down.
-fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, row_fluids: List<u32>, skip_to: List<i32>, skip_clear: List<u8>, highest: i32, prewritten: bool, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
+fn fill_column<W: StateWidth>(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: Program, ctx: mut Context, s: Shape, states: BlockStates, density: List<f32>, tv: Volume, rows: List<u8>, row_fluids: List<u32>, skip_to: List<i32>, skip_clear: List<u8>, highest: i32, prewritten: bool, lx: i32, lz: i32, x: i32, z: i32, cx: i32, cz: i32, low: i32, height: i32, level_min: i32) ! Thrown {
     let column = usize.wrap(x + z * 16)
     let mark_col = u64.wrap(x * 16 + z)
     // The air above the highest isn't set, and `substance` would only have said so.
@@ -973,7 +1039,6 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
     var y = highest
     let column_at = tv.index(lx, 0, lz) - tv.min_y
     let def_block = s.default_block
-    let def_u16 = u16.wrap(def_block)
     let def_air = def_block == AIR_STATE
     let def_of = not def_air and states.counts_in(OCEAN_FLOOR_WG, def_block)
     let def_ws = not def_air and states.counts_in(WORLD_SURFACE_WG, def_block)
@@ -985,7 +1050,8 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
     var need_of = true
     var need_ws = true
     unsafe {
-        let states_ptr = out.states.as_mut_ptr()
+        let narrow = out.states.as_mut_ptr()
+        let wide = out.wide_states.as_mut_ptr()
         let ep = states.entries_ptr()
         let rows_ptr = rows.as_ptr()
         let rf_ptr = row_fluids.as_ptr()
@@ -1011,7 +1077,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                             let d0 = dens_ptr.add(di).read()
                             let st = if d0 > 0.0f32 { def_block } else { rf_ptr.add(yi).read() }
                             if st != AIR_STATE {
-                                states_ptr.add(si).write(u16.wrap(st))
+                                if W.wide { wide.add(si).write(st) } else { narrow.add(si).write(u16.wrap(st)) }
                             }
                             y -= 1
                             if y < 0 {
@@ -1033,7 +1099,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                                 var si = (usize.wrap(base_off + y) << 8) | xz_off
                                 var di = usize.wrap(dens_base + y)
                                 var yi = yu
-                                states_ptr.add(si).write(def_u16)
+                                if W.wide { wide.add(si).write(def_block) } else { narrow.add(si).write(u16.wrap(def_block)) }
                                 y -= 1
                                 while y >= 0 {
                                     yi = yi.wrapping_sub(1usize)
@@ -1042,7 +1108,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                                         break
                                     }
                                     si = si.wrapping_sub(256usize)
-                                    states_ptr.add(si).write(def_u16)
+                                    if W.wide { wide.add(si).write(def_block) } else { narrow.add(si).write(u16.wrap(def_block)) }
                                     y -= 1
                                 }
                             } else {
@@ -1061,13 +1127,12 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                             aquifer.schedule = false
                             let s_lvl = aquifer.safe_level
                             let s_fl = aquifer.safe_fluid
-                            let s_fl16 = u16.wrap(s_fl)
                             let s_lo_y = (aquifer.safe_y_lo - low).max(0)
                             var si = (usize.wrap(base_off + y) << 8) | xz_off
                             var di = usize.wrap(dens_base + y)
                             var yi = yu
                             if by < s_lvl and s_fl != AIR_STATE {
-                                states_ptr.add(si).write(s_fl16)
+                                if W.wide { wide.add(si).write(s_fl) } else { narrow.add(si).write(u16.wrap(s_fl)) }
                             }
                             y -= 1
                             while y >= s_lo_y {
@@ -1079,10 +1144,10 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                                 si = si.wrapping_sub(256usize)
                                 if dens_ptr.add(di).read() > 0.0f32 {
                                     if not def_air {
-                                        states_ptr.add(si).write(def_u16)
+                                        if W.wide { wide.add(si).write(def_block) } else { narrow.add(si).write(u16.wrap(def_block)) }
                                     }
                                 } else if low + y < s_lvl and s_fl != AIR_STATE {
-                                    states_ptr.add(si).write(s_fl16)
+                                    if W.wide { wide.add(si).write(s_fl) } else { narrow.add(si).write(u16.wrap(s_fl)) }
                                 }
                                 y -= 1
                             }
@@ -1096,7 +1161,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                             }
                         }
                         if state != AIR_STATE {
-                            states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(state))
+                            if W.wide { wide.add(usize.wrap((base_off + y) << 8) | xz_off).write(state) } else { narrow.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(state)) }
                             if may_mark and aquifer.schedule and (ep.add(usize(state)).read() & FLUID) != 0 {
                                 let packed = x | ((by & 15) << 4) | (z << 8)
                                 marks.push((mark_col << 32) | (u64.wrap(height - 1 - y) << 16) | u64.wrap(packed))
@@ -1115,7 +1180,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                     let by = low + y
                     if row == SOLID_Y {
                         if not prewritten and not def_air {
-                            states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(def_u16)
+                            if W.wide { wide.add(usize.wrap((base_off + y) << 8) | xz_off).write(def_block) } else { narrow.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(def_block)) }
                         }
                         y -= 1
                         continue
@@ -1132,7 +1197,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                             aquifer.schedule = false
                         }
                         if not prewritten {
-                            states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(rf_ptr.add(yu).read()))
+                            if W.wide { wide.add(usize.wrap((base_off + y) << 8) | xz_off).write(rf_ptr.add(yu).read()) } else { narrow.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(rf_ptr.add(yu).read())) }
                         }
                         y -= 1
                         continue
@@ -1142,7 +1207,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                     }
                     let state = s.global(by).at(by)
                     if state != AIR_STATE {
-                        states_ptr.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(state))
+                        if W.wide { wide.add(usize.wrap((base_off + y) << 8) | xz_off).write(state) } else { narrow.add(usize.wrap((base_off + y) << 8) | xz_off).write(u16.wrap(state)) }
                     }
                     y -= 1
                 }
@@ -1158,7 +1223,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 }
                 let state = if d0 > 0.0f32 { def_block } else { rf_ptr.add(yu).read() }
                 if state != AIR_STATE {
-                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                    if W.wide { wide.add(usize.wrap((by - level_min) << 8) | xz_off).write(state) } else { narrow.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state)) }
                     let entry = ep.add(usize(state)).read()
                     if need_of and (entry & m_of) != 0 {
                         out.ocean_floor[column] = by + 1
@@ -1178,7 +1243,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 let d = f64(dens_ptr.add(usize.wrap(column_at + by)).read())
                 if d > 0.0 {
                     if not def_air {
-                        states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_u16)
+                        if W.wide { wide.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_block) } else { narrow.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(def_block)) }
                         if need_of and def_of {
                             out.ocean_floor[column] = by + 1
                             need_of = false
@@ -1209,7 +1274,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                     }
                 }
                 if state != AIR_STATE {
-                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                    if W.wide { wide.add(usize.wrap((by - level_min) << 8) | xz_off).write(state) } else { narrow.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state)) }
                     let entry = ep.add(usize(state)).read()
                     if need_of and (entry & m_of) != 0 {
                         out.ocean_floor[column] = by + 1
@@ -1238,7 +1303,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
             let by = low + y
             if row == SOLID_Y {
                 if not prewritten and not def_air {
-                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_u16)
+                    if W.wide { wide.add(usize.wrap((by - level_min) << 8) | xz_off).write(def_block) } else { narrow.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(def_block)) }
                 }
                 if need_of and def_of {
                     out.ocean_floor[column] = by + 1
@@ -1265,7 +1330,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
                 }
                 let state = rf_ptr.add(yu).read()
                 if not prewritten {
-                    states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                    if W.wide { wide.add(usize.wrap((by - level_min) << 8) | xz_off).write(state) } else { narrow.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state)) }
                 }
                 let entry = ep.add(usize(state)).read()
                 if need_of and (entry & m_of) != 0 {
@@ -1286,7 +1351,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
             }
             let state = s.global(by).at(by)
             if state != AIR_STATE {
-                states_ptr.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state))
+                if W.wide { wide.add(usize.wrap((by - level_min) << 8) | xz_off).write(state) } else { narrow.add(usize.wrap((by - level_min) << 8) | xz_off).write(u16.wrap(state)) }
                 let entry = ep.add(usize(state)).read()
                 if need_of and (entry & m_of) != 0 {
                     out.ocean_floor[column] = by + 1
@@ -1304,7 +1369,7 @@ fn fill_column(out: mut Filled, aquifer: mut Aquifer, marks: mut List<u64>, p: P
 }
 
 /// `Heightmap.update` of a column of `filled`, after the block at `y` became `state`.
-pub fn update(heights: mut List<i32>, filled: List<u16>, states: BlockStates, kind: i32, column: usize, x: i32, z: i32, y: i32, state: u32, level_min: i32) {
+pub fn update(heights: mut List<i32>, filled: StateReader, states: BlockStates, kind: i32, column: usize, x: i32, z: i32, y: i32, state: u32, level_min: i32) {
     let first = heights[column]
     if y <= first - 2 {
         return
@@ -1316,7 +1381,8 @@ pub fn update(heights: mut List<i32>, filled: List<u16>, states: BlockStates, ki
     } else if first - 1 == y {
         var below = y - 1
         while below >= level_min {
-            if states.counts_in(kind, u32(filled[usize.wrap(((below - level_min) << 8) | (z << 4) | x)])) {
+            let previous = unsafe { filled.at(usize.wrap(((below - level_min) << 8) | (z << 4) | x)) }
+            if states.counts_in(kind, previous) {
                 heights[column] = below + 1
                 return
             }
@@ -1382,6 +1448,23 @@ pub fn base_height(column: Column?, states: BlockStates, kind: i32, level_min: i
 /// `ChunkStatusTasks.buildTerrain`: primes `WORLD_SURFACE` and `OCEAN_FLOOR` from the final blocks
 /// and copies them to `WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG`.
 pub fn reprime_wg_heightmaps(f: mut Filled, states: BlockStates) {
+    if not f.wide_states.is_empty() {
+        for col in 0..256usize {
+            var ws = f.min_y
+            var of = f.min_y
+            var y = f.wide_states.len() / 256
+            while y > 0 and (ws == f.min_y or of == f.min_y) {
+                y -= 1
+                let state = f.wide_states[y * 256 + col]
+                let height = f.min_y + i32.wrap(y) + 1
+                if ws == f.min_y and states.counts_in(WORLD_SURFACE, state) { ws = height }
+                if of == f.min_y and states.counts_in(OCEAN_FLOOR, state) { of = height }
+            }
+            f.world_surface[col] = ws
+            f.ocean_floor[col] = of
+        }
+        return
+    }
     let min_y = f.min_y
     let top_y = f.states.len() / 256
     let m_ws = heightmap_mask(WORLD_SURFACE)
