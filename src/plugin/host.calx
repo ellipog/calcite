@@ -458,6 +458,7 @@ pub struct EventEntity {
     pub snapshot: EntitySnapshot
     pub region: u32
     pub world: u64
+    pub owned: bool = false
 }
 
 pub struct EventCall {
@@ -621,6 +622,22 @@ pub struct SpawnOrder {
     pub parts: List<(i32, i64)>
 }
 
+pub enum EntityAction {
+    Spawn(SpawnOrder)
+    Modify(MobOrder)
+    Remove
+    Teleport(Location)
+}
+
+pub struct EntityOrder {
+    pub world: u64
+    pub region: u32
+    pub owners: Shared<Owners>
+    pub target: u64
+    pub player: u64 = 0
+    pub action: EntityAction
+}
+
 pub enum AuthDecision {
     Accept(GameProfile)
     Refuse(Component)
@@ -691,7 +708,7 @@ pub struct Effects {
     /// The orders a `mob_ai` `act` gave its mob, in call order (CAL-1568).
     pub orders: List<MobOrder> = List<MobOrder>()
     /// The entities the call spawned, in call order (CAL-1592).
-    pub spawns: List<SpawnOrder> = List<SpawnOrder>()
+    pub entity_orders: List<EntityOrder> = List<EntityOrder>()
     /// The IDs and seeds lent to the call as its last spawn left them, none where it spawned
     /// nothing (CAL-1592).
     pub draws: EntityDraws? = none
@@ -1055,6 +1072,7 @@ pub struct Bindings {
     pub service_ctx: u64 = 0
     /// The `mob_ai` call this is, if it's one.
     pub mob: MobCall? = none
+    pub region_entities: Shared<List<EventEntity>>? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
     /// The entity IDs and seeds the call's world lent it, in a call that may spawn entities
@@ -2084,20 +2102,96 @@ impl CoreHost {
         return got
     }
 
+    fn region_entities(self) -> (Shared<List<EventEntity>>, u32, u64) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        var found: (Shared<List<EventEntity>>, u32, u64)? = none
+        if let b = s.value.bindings {
+            if b.subject != none or b.serving or b.mob != none {
+                status = STATUS_WRONG_PHASE
+            } else if (CtxToken { raw: s.value.live }).scope() == SCOPE_REGION {
+                if let entities = b.region_entities { found = some((entities.copy(), b.region, b.region_world)) }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let view = found else fail status
+        return view
+    }
+
+    fn region_entity(self, entity: AbiHandle, attacker: bool = false) -> (u64, u32, u64) ! i32 {
+        let (entities, region, world) = try self.region_entities()
+        if region == 0 or world == 0 { fail STATUS_OUT_OF_REGION }
+        if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
+        if entity.generation() == MOB_HANDLE_GENERATION {
+            if let target = entities.value.find(|v| v.snapshot.entity == entity.raw) {
+                if target.region != region or target.world != world { fail STATUS_OUT_OF_REGION }
+                if attacker and target.owned { fail STATUS_BAD_ARGUMENT }
+                return (world, region, 0)
+            }
+            // A spawn staged by this invocation can be acted on after its spawn applies.
+            var s = unsafe { state_at(self.state) }
+            var staged = false
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                for order in e.value.entity_orders {
+                    if order.world != world or order.region != region or order.target != entity.raw { continue }
+                    if let EntityAction.Spawn(_) = order.action { staged = true }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+            unsafe { _ = s.into_ptr() }
+            if staged and not attacker { return (world, region, 0) }
+        } else if let players = self.directory() {
+            for p in players.value {
+                if p.snapshot.entity != entity.raw { continue }
+                if p.removed or p.departing { fail STATUS_STALE_HANDLE }
+                if p.region != region or p.info.world != world { fail STATUS_OUT_OF_REGION }
+                if attacker { fail STATUS_BAD_ARGUMENT }
+                return (world, region, p.info.player)
+            }
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
+        let (world, region, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        if not valid { return STATUS_BAD_ARGUMENT }
+        if player != 0 {
+            if let EntityAction.Remove = action { return STATUS_DENIED }
+        }
+        var s = unsafe { state_at(self.state) }
+        let owners = s.value.bindings!.owners.copy() else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(MOB_ORDER_BYTES + extra) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, action: action })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn order_entity_effect(self, entity: AbiHandle, order: own MobOrder, valid: bool, extra: usize = 0) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return self.order(entity, order, valid, STATUS_UNSUPPORTED, extra) }
+        return self.queue_entity(entity, EntityAction.Modify(order), valid, extra)
+    }
+
     fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
         var found: (i32, EntitySnapshot)? = none
         if let b = s.value.bindings {
             if let e = b.event {
                 if let target = e.entity {
-                    let status = if entity.raw != target.snapshot.entity {
-                        STATUS_STALE_HANDLE
-                    } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
-                        b.region != target.region or b.region_world == 0 or b.region_world != target.world or
-                        (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
-                        STATUS_OUT_OF_REGION
-                    } else { STATUS_OK }
-                    found = some((status, target.snapshot))
+                    if entity.raw == target.snapshot.entity or b.region_entities == none {
+                        let status = if entity.raw != target.snapshot.entity {
+                            STATUS_STALE_HANDLE
+                        } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
+                            b.region != target.region or b.region_world == 0 or b.region_world != target.world or
+                            (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
+                            STATUS_OUT_OF_REGION
+                        } else { STATUS_OK }
+                        found = some((status, target.snapshot))
+                    }
                 }
             }
         }
@@ -3589,14 +3683,20 @@ impl HostV1 for CoreHost {
                 if status == STATUS_OK { out = snapshot }
                 return status
             }
-            let (call, region, _) = self.mob_call() else return STATUS_UNSUPPORTED
-            if call.acting and entity.raw == call.entity {
-                out = call.live
+            if let (call, region, _) = self.mob_call() {
+                if call.acting and entity.raw == call.entity {
+                    out = call.live
+                    return STATUS_OK
+                }
+                let v = call.view(entity.raw) else return STATUS_STALE_HANDLE
+                if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
+                out = v.snapshot
                 return STATUS_OK
             }
-            let v = call.view(entity.raw) else return STATUS_STALE_HANDLE
-            if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
-            out = v.snapshot
+            let (entities, region, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
+            let target = entities.value.find(|v| v.snapshot.entity == entity.raw) else return STATUS_STALE_HANDLE
+            if region == 0 or target.region != region or target.world != world { return STATUS_OUT_OF_REGION }
+            out = target.snapshot
             return STATUS_OK
         }
         let online = self.directory() else return STATUS_UNSUPPORTED
@@ -3652,15 +3752,42 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         var e = s.value.changes()
-        e.value.spawns.push(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts })
+        let region = s.value.bindings!.region
+        let owners = s.value.bindings!.owners.copy()!
+        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id),
+            action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
     }
 
-    // Only `mob_ai` calls read a box, its players first and then its mobs (CAL-1568).
+    fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
+        return self.queue_entity(entity, EntityAction.Remove, true)
+    }
+
+    fn entity_teleport(mut self, ctx: CtxToken, entity: AbiHandle, to: Location) -> i32 {
+        let world = AbiHandle { raw: to.world }
+        if not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        if world_slot(worlds.value, world) == none { return STATUS_STALE_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let event = s.value.event()
+        unsafe { _ = s.into_ptr() }
+        if let e = event {
+            if e.event == EVENT_PLAYER_TELEPORT { return STATUS_DENIED }
+        }
+        let valid = in_world(Vec3 { x: to.x, y: to.y, z: to.z }) and to.yaw.is_finite() and to.pitch.is_finite()
+        return self.queue_entity(entity, EntityAction.Teleport(to), valid)
+    }
+
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
-        let (call, region, region_world) = self.mob_call() else return STATUS_UNSUPPORTED
+        let provider = self.mob_call()
+        var normal: Shared<List<EventEntity>>? = none
+        let (region, region_world) = if let (_, r, w) = provider { (r, w) } else {
+            let (entities, r, w) = match self.region_entities() { ok(v) => v, err(e) => return e }
+            normal = some(entities)
+            (r, w)
+        }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         if region == 0 or world.raw != region_world { return STATUS_OUT_OF_REGION }
@@ -3684,8 +3811,14 @@ impl HostV1 for CoreHost {
                 if in_box(box, p.snapshot.x, p.snapshot.y, p.snapshot.z) { out.push(p.snapshot) }
             }
         }
-        for v in call.mobs.value {
-            if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
+        if let (call, _, _) = provider {
+            for v in call.mobs.value {
+                if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
+            }
+        } else if let entities = normal {
+            for v in entities.value {
+                if v.region == region and v.world == region_world and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
+            }
         }
         return STATUS_OK
     }
@@ -3826,7 +3959,7 @@ impl HostV1 for CoreHost {
     fn entity_set_velocity(mut self, ctx: CtxToken, entity: AbiHandle, velocity: Vec3) -> i32 {
         let valid = velocity.x.is_finite() and velocity.y.is_finite() and velocity.z.is_finite() and
             velocity.x.abs() <= MAX_MOB_SPEED and velocity.y.abs() <= MAX_MOB_SPEED and velocity.z.abs() <= MAX_MOB_SPEED
-        return self.order(entity, MobOrder.Velocity(velocity.x, velocity.y, velocity.z), valid, STATUS_UNSUPPORTED)
+        return self.order_entity_effect(entity, MobOrder.Velocity(velocity.x, velocity.y, velocity.z), valid)
     }
 
     fn mob_navigate(mut self, ctx: CtxToken, entity: AbiHandle, to: Vec3, speed: f64) -> i32 {
@@ -3866,19 +3999,25 @@ impl HostV1 for CoreHost {
         if self.goal_op() { return STATUS_WRONG_PHASE }
         var by: i32? = none
         if not attacker.is_null() {
-            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
+            let (mob, _) = self.mob_phase()
+            if mob {
+                by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
+            } else {
+                if let err(e) = self.region_entity(attacker, true) { return e }
+                by = some(i32.wrap(attacker.index()))
+            }
         }
         let name = self.entry_name(source, REGISTRY_DAMAGE_TYPE)
         let valid = name != none and amount.is_finite() and amount >= 0.0f32
         let named = name ?? String()
         let extra = named.len()
-        return self.order(entity, MobOrder.Hurt(named, amount, by), valid, STATUS_UNSUPPORTED, extra)
+        return self.order_entity_effect(entity, MobOrder.Hurt(named, amount, by), valid, extra)
     }
 
     fn entity_heal(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32) -> i32 {
         if self.goal_op() { return STATUS_WRONG_PHASE }
         let valid = amount.is_finite() and amount >= 0.0f32
-        return self.order(entity, MobOrder.Heal(amount), valid, STATUS_UNSUPPORTED)
+        return self.order_entity_effect(entity, MobOrder.Heal(amount), valid)
     }
 
     fn entity_add_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle, duration: i32, amplifier: i32, flags: u32) -> i32 {
@@ -3887,7 +4026,7 @@ impl HostV1 for CoreHost {
         let valid = name != none and (duration == -1 or duration >= 1) and amplifier >= 0 and amplifier <= 255 and flags < 8
         let named = name ?? String()
         let extra = named.len()
-        return self.order(entity, MobOrder.Effect(named, duration, amplifier, flags), valid, STATUS_UNSUPPORTED, extra)
+        return self.order_entity_effect(entity, MobOrder.Effect(named, duration, amplifier, flags), valid, extra)
     }
 
     fn entity_remove_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle) -> i32 {
@@ -3896,7 +4035,7 @@ impl HostV1 for CoreHost {
         let valid = name != none
         let named = name ?? String()
         let extra = named.len()
-        return self.order(entity, MobOrder.RemoveEffect(named), valid, STATUS_UNSUPPORTED, extra)
+        return self.order_entity_effect(entity, MobOrder.RemoveEffect(named), valid, extra)
     }
 
     fn world_play_sound(mut self, ctx: CtxToken, world: AbiHandle, sound: AbiHandle, at: Vec3, volume: f32, pitch: f32) -> i32 {

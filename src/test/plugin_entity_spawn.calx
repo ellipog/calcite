@@ -44,9 +44,9 @@ const SEEDS: i64 = 7919
 const MAPPED: u32 = 7777
 
 const SPAWNER: str = #"
-import calcite.{RegionCtx, REGISTRY_ENTITY_TYPE, Vec3}
-import calcite.attrs.{command, entity, plugin}
-import calcite.kit.{Text, to_bytes}
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, Vec3}
+import calcite.attrs.{command, entity, on, plugin, task}
+import calcite.kit.{Event, TaskOn, Text, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "spawner", name: "Spawner", version: "1.0.0")
@@ -59,6 +59,10 @@ pub struct Spawner {
     spawn_dragon: SpawnDragon
     far: Far
     broken: Broken
+    joined: Joined
+    later: Later
+    ordered: Ordered
+    health: CheckHealth
 }
 
 @entity("spawner:wisp")
@@ -139,6 +143,76 @@ pub fn broken(ctx: RegionCtx, at: Vec3) -> Text {
         panic("spawner broke")
     }
     return Text.plain(got)
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, event: Event) ! AbiError {
+    let player = event.player("player") else return
+    if try ctx.player_name(player) != "EntityProbe" { return }
+    let at = try ctx.player_location(player)
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+    var nbt = LinkedMap<String, Tag>()
+    nbt.insert(String("NoAI"), Tag.Byte(1i8))
+    nbt.insert(String("Tags"), Tag.List([Tag.String(String("entity_probe"))]))
+    let mob = try ctx.entity_spawn(world, kind, Vec3 { x: at.x, y: at.y, z: at.z }, to_bytes(Tag.Compound(nbt)))
+    try ctx.entity_teleport(mob, Location { world: at.world, x: at.x + 1.0, y: at.y, z: at.z, yaw: 0.0f32, pitch: 0.0f32 })
+    let avatar = try ctx.player_entity(player)
+    let err(denied) = ctx.entity_remove(avatar) else panic("removed the player")
+    assert(denied.code == STATUS_DENIED)
+    let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    let source = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    try ctx.entity_damage(mob, 3.0f32, source, none)
+    try ctx.entity_heal(mob, 1.0f32)
+    try ctx.entity_add_effect(mob, effect, 100, 0, 6)
+    try ctx.entity_set_velocity(mob, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    _ = try Later.after(ctx, TaskOn.Player(player), 8, 0, [])
+}
+
+@task
+pub fn later(ctx: RegionCtx, _data: List<u8>) ! AbiError {
+    let player = try ctx.player_by_name("EntityProbe")
+    let avatar = try ctx.player_entity(player)
+    let at = try ctx.player_location(player)
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let box = BlockBox { min_x: x - 2, min_y: y - 2, min_z: z - 2, max_x: x + 2, max_y: y + 2, max_z: z + 2 }
+    let first = try ctx.entities_in_box(world, box)
+    let second = try ctx.entities_in_box(world, box)
+    assert(first.map(|s| s.entity) == second.map(|s| s.entity))
+    let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+    assert(first[0].flags & 128 != 0)
+    let found = first.find(|s| s.kind == pig.raw and s.x == at.x + 1.0) else panic("missing teleported pig")
+    assert(found.health == 8.0f32, "pig health: {found.health}")
+    let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    let source = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    try ctx.entity_damage(avatar, 3.0f32, source, none)
+    try ctx.entity_heal(avatar, 1.0f32)
+    try ctx.entity_add_effect(avatar, effect, 100, 0, 6)
+    try ctx.entity_set_velocity(avatar, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    _ = try CheckHealth.after(ctx, TaskOn.Player(player), 1, 0, [])
+    let mob = Entity { raw: found.entity }
+    try ctx.entity_remove_effect(mob, effect)
+    try ctx.entity_remove(mob)
+}
+
+@task
+pub fn check_health(ctx: RegionCtx, _data: List<u8>) ! AbiError {
+    let player = try ctx.player_by_name("EntityProbe")
+    let avatar = try ctx.player_entity(player)
+    let health = (try ctx.entity_snapshot(avatar)).health
+    assert(health == 18.0f32, "player health: {health}")
+    let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    try ctx.entity_remove_effect(avatar, effect)
+}
+
+@command("ordered")
+pub fn ordered(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let kind = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")!
+    let mob = ctx.entity_spawn(world, kind, at, [])!
+    ctx.entity_remove(mob)!
+    return Text.plain("ordered")
 }
 "#
 
@@ -408,6 +482,23 @@ fn exercise(dir: String, runtime: String) {
     }
     check(found, "the wisp wasn't loaded again: {entities(again)}")
     stopped(mut again)
+    var regional = started(dir.copy(), "regional", "world-regional", true, wasm)
+    regional.console(String("gamerule spawn_mobs false"))
+    regional.console(String("gamerule natural_health_regeneration false"))
+    let probe = regional.configure(String("EntityProbe"))
+    regional.clients[probe].play_bytes = some([])
+    regional.finish_join(probe)
+    regional.console(String("op EntityProbe"))
+    regional.tick_n(30)
+    check(not faulted(mut regional), "region event or task faulted")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let seen = regional.clients[probe].play_bytes!.map(|p| names[usize.wrap(p.0)].copy())
+    check(seen.contains("damage_event") and seen.contains("set_health") and seen.contains("set_entity_motion"), "missing player damage, health or velocity")
+    check(seen.contains("update_mob_effect") and seen.contains("remove_mob_effect"), "missing player effect update")
+    check(not entities(regional).any(|e| e.contains("entity_probe")), "the task did not remove the pig")
+    check(said(mut regional, probe, "ordered 0.5 -60 3.5").contains("ordered"), "ordered command did not complete")
+    check(not faulted(mut regional) and entities(regional).is_empty(), "spawn then remove was not applied in order")
+    stopped(mut regional)
     println("{runtime}: spawned as summoned, a dragon's parts drawn in the call, refused out of the region and on peaceful, shown to the mapped client, saved and loaded")
 }
 
@@ -424,7 +515,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\"", runtime == "wasm"), String("building spawner needs calx"))
+            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\", \"events\"", runtime == "wasm"), String("building spawner needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

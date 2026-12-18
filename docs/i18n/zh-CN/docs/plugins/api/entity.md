@@ -11,7 +11,7 @@ description: calcite_v1 实体组中的函数。
 
 ## entity_snapshot
 
-实体的位置、速度、生命值和标志。玩家在任何上下文均可读取。在 `mob_ai` 中，读取当前行动生物的即时状态，其他生物取本刻开始调用 `sense` 时的状态；在 `combat` 中由 `combat` 提供程序决定。其他上下文的生物句柄返回 `unsupported`。
+实体的位置、速度、生命值和标志。玩家在任何上下文均可读取。在 `mob_ai` 中，读取当前行动生物的即时状态，其他生物取本刻开始调用 `sense` 时的状态；在 `combat` 中由 `combat` 提供程序决定。普通区域调用从调用快照中读取本区域的实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 ## entity_spawn
 
-调用返回后像 `/summon` 一样生成实体。调用中按 `/summon` 的顺序分配 ID 和 UUID；末影龙的部位占用接下来的 ID。由 `/summon` 同时添加的坐骑或乘客（如蜘蛛骑士）在调用的其他生成请求之后取得 ID。仅在命令调用中可用，其他场合返回 `wrong_phase`。对其他世界或调用区域外的位置返回 `out_of_region`，在全局命令中返回 `wrong_scope`，不可召唤的类型或在和平难度下被 `/summon` 拒绝的类型返回 `denied`。调用异常终止则不生成任何实体。
+调用返回后像 `/summon` 一样生成实体。调用中按 `/summon` 的顺序分配 ID 和 UUID；末影龙的部位占用接下来的 ID。由 `/summon` 同时添加的坐骑或乘客（如蜘蛛骑士）在调用的其他生成请求之后取得 ID。普通区域事件、任务和命令可在能预留 ID 时生成实体，否则返回 `wrong_phase`。对其他世界或调用区域外的位置返回 `out_of_region`，在全局命令中返回 `wrong_scope`，不可召唤的类型或在和平难度下被 `/summon` 拒绝的类型返回 `denied`。调用异常终止则不生成任何实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 
 ## entity_remove
 
-移除实体而不是杀死它，不产生掉落物。
+移除实体而不是杀死它，不产生掉落物。普通区域调用将此操作加入队列。不能移除玩家（`denied`）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 
 ## entity_teleport
 
-请求传送实体。若离开区域，在屏障处移交。
+请求传送实体。若离开区域，在屏障处移交。普通区域调用将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t*
 
 ## entity_set_velocity
 
-设置实体速度。在 `mob_ai` 的 `act` 及目标的 `start`、`stop`、`tick` 中，仅对当前生物可用，与其他指令一起在它移动前执行。在 `sense`、`can_use` 和 `can_continue` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
+设置实体速度。在 `mob_ai` 的 `act` 及目标的 `start`、`stop`、`tick` 中，仅对当前生物可用，与其他指令一起在它移动前执行。在 `sense`、`can_use` 和 `can_continue` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 
 ## entity_damage
 
-按原版伤害规则和所有战斗提供程序对实体造成伤害。在 `mob_ai` 的 `act` 中仅可作用于当前生物，返回时按 `/damage` 的方式结算。伤害不归功于玩家，所以攻击者若为玩家、有主人的驯养动物或马则返回 `bad_argument`。若生物最近 100 刻内受过玩家伤害，其死亡仍计为该玩家击杀，与原版 `/damage` 相同。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
+按原版伤害规则和所有战斗提供程序对实体造成伤害。在 `mob_ai` 的 `act` 中仅可作用于当前生物，返回时按 `/damage` 的方式结算。伤害不归功于玩家，所以攻击者若为玩家、有主人的驯养动物或马则返回 `bad_argument`。若生物最近 100 刻内受过玩家伤害，其死亡仍计为该玩家击杀，与原版 `/damage` 相同。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 
 ## entity_heal
 
-治疗活体实体，不超过其最大生命值。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
+治疗活体实体，不超过其最大生命值。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 
 ## entity_add_effect
 
-给活体实体施加状态效果。在 `mob_ai` 的 `act` 中仅可作用于当前生物，调用返回时按 `/effect give` 的规则生效。在 `sense` 与 `goal` 返回 `wrong_phase`，目标为其他实体时返回 `denied`，其他场合返回 `unsupported`。
+给活体实体施加状态效果。在 `mob_ai` 的 `act` 中仅可作用于当前生物，调用返回时按 `/effect give` 的规则生效。在 `sense` 与 `goal` 返回 `wrong_phase`，目标为其他实体时返回 `denied`。普通区域调用将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t
 
 ## entities_in_box
 
-一次调用返回位置落在方框内的全部实体的快照。在 `mob_ai` 调用中，先列玩家，再按刻更新顺序列生物；快照取自 `sense` 开始、任何实体移动前。在 `combat` 调用中由 `combat` 提供程序决定。其他场合返回 `unsupported`。
+一次调用返回位置落在方框内的全部实体的快照。在 `mob_ai` 调用中，先列玩家，再按刻更新顺序列生物；快照取自 `sense` 开始、任何实体移动前。在 `combat` 调用中由 `combat` 提供程序决定。普通区域调用按加入顺序列出玩家，再按实体 ID 顺序列出其他实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 ## entity_remove_effect
 
-移除活体实体的状态效果。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`，其他场合返回 `unsupported`。
+移除活体实体的状态效果。在 `mob_ai` 的 `act` 中仅对当前生物可用，调用返回时生效。在 `sense` 和 `goal` 返回 `wrong_phase`，对其他实体返回 `denied`。普通区域调用将此操作加入队列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
