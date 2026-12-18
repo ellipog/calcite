@@ -772,6 +772,13 @@ struct Connection {
     listed: bool
     // The state of what the server sends, which is play's once configuration is done.
     outbound: State
+    conn: Conn
+    // The last packet sent it and the last it sent, each its state and ID, -1 for none, which a
+    // client's close is logged with, as nothing else says why it went (#10).
+    last_sent: (State, i32) = (State.Handshake, -1)
+    last_received: (State, i32) = (State.Handshake, -1)
+    // What it's to send, and whether it's on the list of connections to flush.
+    out: Outbox
     // What a hot restart carries of it: the boss bars its client shows, and, as a new process
     // adopts it, the join run without a word to the client (CAL-909).
     carried: Carried = Carried()
@@ -784,10 +791,7 @@ struct Connection {
     command_access: CommandAccess? = none
     command_sync: Resync? = none
     command_grants: Set<String> = Set<String>()
-    conn: Conn
     codec: Decoder
-    // What it's to send, and whether it's on the list of connections to flush.
-    out: Outbox
     // Whether anything has arrived yet, since only the first read can be an old ping.
     started: bool
     status_requested: bool
@@ -853,10 +857,6 @@ struct Connection {
     // on it sends no keep-alive, and times the client out 15 seconds after, `checkIfClosed`
     // (CAL-1151). Play's listener is a new one, which isn't closed.
     closed_at: i64? = none
-    // The last packet sent it and the last it sent, each its state and ID, -1 for none, which a
-    // client's close is logged with, as nothing else says why it went (#10).
-    last_sent: (State, i32) = (State.Handshake, -1)
-    last_received: (State, i32) = (State.Handshake, -1)
     // The ticks it's had, the packets it was handled since its last second, and their average
     // a second, as vanilla's `Connection` counts them for `rate-limit`.
     ticks: i32 = 0
@@ -16305,7 +16305,7 @@ impl Network {
                 _ = es.list.take_gone()
                 _ = es.track_remove(id)
                 if let tr = es.trackers.remove(id) {
-                    self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+                    self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
                 }
                 fight.dragon = none
             }
@@ -18546,7 +18546,7 @@ impl Network {
                 tr.section_changed = false
                 for s in out {
                     let packet = self.sent_packet(id, s)
-                    self.send_to_seen(tr.seen_by, packet)
+                    self.send_to_viewers(tr, packet)
                 }
             }
         }
@@ -18601,7 +18601,7 @@ impl Network {
                 tr.section_changed = false
                 for s in out {
                     let packet = self.sent_packet(id, s)
-                    self.send_to_seen(tr.seen_by, packet)
+                    self.send_to_viewers(tr, packet)
                 }
             }
         }
@@ -18655,12 +18655,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = a.data.pack_dirty() {
                                 tr.values = a.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, s)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -18720,12 +18720,12 @@ impl Network {
                                 let packed = rocket_values(self.thrown_dirty(base, p.item, set), if set { p.attached } else { none }, set and p.at_angle)
                                 p.item_dirty = false
                                 tr.values = if p.spit or p.bobber { p.data.pack_non_default() } else { some(rocket_values(self.thrown_values(p.data.pack_non_default(), p.item), p.attached, p.at_angle)) }
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, s)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -18782,12 +18782,12 @@ impl Network {
                                 let packed = self.thrown_dirty(base, e.item, e.item_dirty)
                                 e.item_dirty = false
                                 tr.values = some(self.thrown_values(e.data.pack_non_default(), e.item))
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, s)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -18850,24 +18850,24 @@ impl Network {
                             b.item_dirty = false
                             if let p = packed {
                                 tr.values = match b.item { some(stack) => some(self.thrown_values(b.data.pack_non_default(), stack.copy())), none => b.data.pack_non_default() }
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: p }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: p }))
                             }
                         },
                         Sent.Motion(x, y, z) => {
                             if b.kind == SHULKER_BULLET {
                                 // A shulker's bullet doesn't hurt as it goes, so its motion goes alone
                                 // (CAL-200).
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
                             } else {
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundBundleDelimiter {}))
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundProjectilePower { entity_id: id, power: b.acceleration }))
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundBundleDelimiter {}))
+                                self.send_to_viewers(tr, encode_play(ClientboundBundleDelimiter {}))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }))
+                                self.send_to_viewers(tr, encode_play(ClientboundProjectilePower { entity_id: id, power: b.acceleration }))
+                                self.send_to_viewers(tr, encode_play(ClientboundBundleDelimiter {}))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -18921,12 +18921,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = p.data.pack_dirty() {
                                 tr.values = p.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -18980,12 +18980,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = b.data.pack_dirty() {
                                 tr.values = b.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -19047,12 +19047,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = b.data.pack_dirty() {
                                 tr.values = b.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -19137,12 +19137,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = p.data.pack_dirty() {
                                 tr.values = p.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -19196,12 +19196,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = c.data.pack_dirty() {
                                 tr.values = c.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -19257,12 +19257,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = c.data.pack_dirty() {
                                 tr.values = c.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -19375,12 +19375,12 @@ impl Network {
                             match s {
                                 Sent.Dirty => {
                                     if let changed = send_attrs.take() {
-                                        self.send_to_seen(tr.seen_by, encode_play(attributes_packet(id, changed)))
+                                        self.send_to_viewers(tr, encode_play(attributes_packet(id, changed)))
                                     }
                                 },
                                 _ => {
                                     let packet = self.sent_packet(id, s)
-                                    self.send_to_seen(tr.seen_by, packet)
+                                    self.send_to_viewers(tr, packet)
                                 },
                             }
                         }
@@ -19487,18 +19487,18 @@ impl Network {
                             if let packed = l.data.pack_dirty() {
                                 tr.values = l.data.pack_non_default()
                                 if has_viewers {
-                                    self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                    self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                                 }
                             }
                             let changed = l.attributes.take_synced()
                             if has_viewers and not changed.is_empty() {
-                                self.send_to_seen(tr.seen_by, encode_play(attributes_packet(id, changed)))
+                                self.send_to_viewers(tr, encode_play(attributes_packet(id, changed)))
                             }
                         },
                         _ => {
                             if has_viewers {
                                 let packet = self.sent_packet(id, s)
-                                self.send_to_seen(tr.seen_by, packet)
+                                self.send_to_viewers(tr, packet)
                             }
                         },
                     }
@@ -32350,7 +32350,7 @@ impl Network {
                 if needs_struct {
                     if not struct_checked {
                         struct_checked = true
-                        cur_no_structs = self.levels[d].has_no_structure_refs(bx, bz)
+                        cur_no_structs = self.levels[d].has_no_any_structure_refs(bx, bz)
                     }
                     if cur_no_structs {
                         continue
@@ -32563,7 +32563,7 @@ impl Network {
                 if needs_struct {
                     if not struct_checked {
                         struct_checked = true
-                        cur_no_structs = self.levels[d].has_no_structure_refs(bx, bz)
+                        cur_no_structs = self.levels[d].has_no_any_structure_refs(bx, bz)
                     }
                     if cur_no_structs {
                         continue
@@ -64683,7 +64683,7 @@ impl Network {
         _ = es.track_remove(id)
         if let tr = es.trackers.remove(id) {
             self.bar_gone(tr.seen_by, tr.bar)
-            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+            self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         }
         // Then its waypoint, `onRemoval` (CAL-490).
         self.waypoint_gone(mut es, id)
@@ -64718,7 +64718,7 @@ impl Network {
         let theirs = es.trackers.remove(id)
         self.put_entities(d, es)
         if let tr = theirs {
-            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+            self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         }
         return out
     }
@@ -67366,6 +67366,7 @@ impl Network {
                 let threshold = fan.threshold
                 let pid = fan.pid
                 let fake_add = fan.fake_add
+                let can_fake = packet_can_fake(pid, fake_add)
                 let n = tr.seen_by.len()
                 let conns_len = self.connections.len()
                 var fallbacks = List<i32>()
@@ -67379,7 +67380,7 @@ impl Network {
                             if c.player.entity_id == id and in_world(c) {
                                 if c.gone or c.closing {
                                     handled = true
-                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid, fake_add) {
+                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
                                     c.last_sent = (State.Play, pid)
                                     if c.out.push_preframed_wire(f, threshold) {
                                         if not c.listed {
@@ -67430,6 +67431,7 @@ impl Network {
                 let threshold = fan.threshold
                 let pid = fan.pid
                 let fake_add = fan.fake_add
+                let can_fake = packet_can_fake(pid, fake_add)
                 let fast_len = self.entity_slot_fast.len()
                 let conns_len = self.connections.len()
                 var fallbacks = List<i32>()
@@ -67447,7 +67449,7 @@ impl Network {
                                         if c.player.entity_id == p and in_world(c) {
                                             if c.gone or c.closing {
                                                 handled = true
-                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid, fake_add) {
+                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
                                                 c.last_sent = (State.Play, pid)
                                                 if c.out.push_preframed_wire(f, threshold) {
                                                     if not c.listed {
@@ -71471,7 +71473,7 @@ impl Network {
         }
         for (id, tr) in removed {
             self.bar_gone(tr.seen_by, tr.bar)
-            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+            self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         }
     }
 
@@ -71501,7 +71503,7 @@ impl Network {
         }
         if let tr = dropped {
             self.bar_gone(tr.seen_by, tr.bar)
-            self.send_to_seen(tr.seen_by, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+            self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         }
     }
 
@@ -73681,12 +73683,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = p.data.pack_dirty() {
                                 tr.values = p.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -73784,12 +73786,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = p.data.pack_dirty() {
                                 tr.values = p.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -73896,12 +73898,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = p.data.pack_dirty() {
                                 tr.values = p.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -74054,12 +74056,12 @@ impl Network {
                             if let packed = c.data.pack_dirty() {
                                 // Only Entity's shared slots are mutable; custom slots are sent at pairing.
                                 tr.values = self.custom_values(c)
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -74953,12 +74955,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = p.data.pack_dirty() {
                                 tr.values = p.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -75158,14 +75160,14 @@ impl Network {
                 tr.send_passengers(h.body, mut riders)
                 for sent in riders {
                     let packet = self.sent_packet(id, sent)
-                    self.send_to_seen(tr.seen_by, packet)
+                    self.send_to_viewers(tr, packet)
                 }
                 var out = List<Sent>()
                 if h.is_frame() and tr.runs() % 10 == 0 {
                     self.framed_map(d, h)
                     if let packed = h.data.pack_dirty() {
                         tr.values = h.data.pack_non_default()
-                        self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                        self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                     }
                 }
                 let dirty = h.data.is_dirty()
@@ -75185,12 +75187,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = h.data.pack_dirty() {
                                 tr.values = h.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -76443,12 +76445,12 @@ impl Network {
                         Sent.Dirty => {
                             if let packed = k.data.pack_dirty() {
                                 tr.values = k.data.pack_non_default()
-                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
                             }
                         },
                         _ => {
                             let packet = self.sent_packet(id, sent)
-                            self.send_to_seen(tr.seen_by, packet)
+                            self.send_to_viewers(tr, packet)
                         },
                     }
                 }
@@ -144631,6 +144633,12 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
 // `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
 // `fake_add` where it spawns an entity with one of their IDs, noted on every connection
 // (CAL-2156).
+fn packet_can_fake(pid: i32, fake_add: bool) -> bool {
+    if fake_add { return true }
+    let play = State.Play
+    return overlaid(pid) or border_update(pid) or type_block_packet(pid) or pid == ClientboundSetCamera.id(play) or pid == ClientboundSetDisplayObjective.id(play) or pid == ClientboundSetPlayerTeam.id(play) or pid == ClientboundTabList.id(play) or pid == ClientboundResetScore.id(play) or pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play) or pid == ClientboundAddEntity.id(play)
+}
+
 fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
     if fake_add { return true }

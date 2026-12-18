@@ -308,8 +308,8 @@ struct Columns {
     flat_tick_flags_ready: bool = false
     flat_has_fluids: bool = true
     flat_uniform_heights: List<i32> = List<i32>()
-    flat_around_ok: OpenHashSet<i64> = OpenHashSet<i64>()
-    flat_slots: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Per-chunk bitmask: CF_FLAT (1), CF_FLAT_AROUND (2), CF_LIGHT_NON_FLAT (4), CF_LIGHT_MATCHES_FLAT (8).
+    chunk_flags: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
     non_flat_biomes: bool = false
     has_saved_or_loading: bool = false
     read_ok: bool = false
@@ -628,12 +628,168 @@ impl TerrainColumns {
     }
 }
 
+const CF_FLAT: u8 = 1u8
+const CF_FLAT_AROUND: u8 = 2u8
+const CF_LIGHT_NON_FLAT: u8 = 4u8
+const CF_LIGHT_MATCHES_FLAT: u8 = 8u8
+
+fn cf_set(m: mut OpenHashMap<i64, u8>, k: i64, bit: u8) {
+    let cur = m.get(k) ?? 0u8
+    let next = cur | bit
+    if next != cur {
+        m.insert(k, next)
+    }
+}
+
+fn cf_clear(m: mut OpenHashMap<i64, u8>, k: i64, bit: u8) {
+    if let cur = m.get(k) {
+        let next = cur & ~bit
+        if next != cur {
+            if next == 0u8 {
+                _ = m.remove(k)
+            } else {
+                m.insert(k, next)
+            }
+        }
+    }
+}
+
+fn cf_set_light(m: mut OpenHashMap<i64, u8>, k: i64, matches_flat: bool) {
+    let cur = m.get(k) ?? 0u8
+    let base = cur & ~(CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
+    let next = base | (if matches_flat { CF_LIGHT_MATCHES_FLAT } else { CF_LIGHT_NON_FLAT })
+    if next != cur {
+        m.insert(k, next)
+    }
+}
+
+fn compact_layer_matches_slice(layer: CompactLayer, expected: List<u8>, base: usize) -> bool {
+    match layer {
+        CompactLayer.Uniform(b) => {
+            let v = b & 15u8
+            if (u32(b) >> 4) != u32(v) {
+                return false
+            }
+            for ly in 0..16usize {
+                if expected[base + ly] != v {
+                    return false
+                }
+            }
+            return true
+        },
+        CompactLayer.Sliced(sl) => {
+            let zm = sl.value.zero_mask
+            let fm = sl.value.full_mask
+            for ly in 0..16usize {
+                let bit = u16.wrap(1u32 << ly)
+                if (zm & bit) != 0u16 {
+                    if expected[base + ly] != 0u8 {
+                        return false
+                    }
+                } else if (fm & bit) != 0u16 {
+                    if expected[base + ly] != 15u8 {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+            return true
+        },
+        CompactLayer.Data(_) => return false,
+    }
+}
+
+fn compact_layer_y0_uniform(layer: CompactLayer) -> u8? {
+    match layer {
+        CompactLayer.Uniform(b) => {
+            let v = b & 15u8
+            return if (u32(b) >> 4) == u32(v) { some(v) } else { none }
+        },
+        CompactLayer.Sliced(sl) => {
+            if (sl.value.zero_mask & 1u16) != 0u16 {
+                return some(0u8)
+            }
+            if (sl.value.full_mask & 1u16) != 0u16 {
+                return some(15u8)
+            }
+            return none
+        },
+        CompactLayer.Data(_) => return none,
+    }
+}
+
+fn compact_matches_flat(data: CompactLight, sections: i32, sky_layers: List<u8>, block_layers: List<u8>) -> bool {
+    if sections <= 0 {
+        return false
+    }
+    let count = sections + 2
+    if sky_layers.len() < usize.wrap(sections) * 16usize or block_layers.len() < usize.wrap(sections) * 16usize {
+        return false
+    }
+    var b_at: usize = if mask_has(data.block_mask, 0) { 1usize } else { 0usize }
+    var s_at: usize = if mask_has(data.sky_mask, 0) { 1usize } else { 0usize }
+    for s in 0..sections {
+        let sec_i = s + 1
+        let base = usize.wrap(s) * 16usize
+        if mask_has(data.block_mask, sec_i) {
+            if b_at >= data.block.len() or not compact_layer_matches_slice(data.block[b_at], block_layers, base) {
+                return false
+            }
+            b_at += 1
+        } else {
+            for ly in 0..16usize {
+                if block_layers[base + ly] != 0u8 {
+                    return false
+                }
+            }
+        }
+        if mask_has(data.sky_mask, sec_i) {
+            if s_at >= data.sky.len() or not compact_layer_matches_slice(data.sky[s_at], sky_layers, base) {
+                return false
+            }
+            s_at += 1
+        } else if mask_has(data.empty_sky_mask, sec_i) {
+            for ly in 0..16usize {
+                if sky_layers[base + ly] != 0u8 {
+                    return false
+                }
+            }
+        } else {
+            var up = sec_i + 1
+            let up_at = s_at
+            var inherited = 15u8
+            while up < count {
+                if mask_has(data.sky_mask, up) {
+                    if up_at >= data.sky.len() {
+                        return false
+                    }
+                    let uv = compact_layer_y0_uniform(data.sky[up_at]) else return false
+                    inherited = uv
+                    break
+                }
+                if mask_has(data.empty_sky_mask, up) {
+                    inherited = 0u8
+                    break
+                }
+                up += 1
+            }
+            for ly in 0..16usize {
+                if sky_layers[base + ly] != inherited {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
 impl Columns {
     fn is_flat_template_k(self, k: i64) -> bool {
         if self.has_live(k) {
             return false
         }
-        return self.flat_slots.contains(k)
+        return ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8
     }
 
     fn update_flat_around(mut self, k: i64) {
@@ -642,7 +798,7 @@ impl Columns {
         if not self.is_flat_template_k(k) {
             for x in cx - 1..cx + 2 {
                 for z in cz - 1..cz + 2 {
-                    self.flat_around_ok.remove(ChunkPos { x: x, z: z }.pack())
+                    cf_clear(mut self.chunk_flags, ChunkPos { x: x, z: z }.pack(), CF_FLAT_AROUND)
                 }
             }
             return
@@ -652,9 +808,9 @@ impl Columns {
                 let np = ChunkPos { x: x, z: z }
                 let nk = np.pack()
                 if flat_columns(self, np) {
-                    self.flat_around_ok.insert(nk)
+                    cf_set(mut self.chunk_flags, nk, CF_FLAT_AROUND)
                 } else {
-                    self.flat_around_ok.remove(nk)
+                    cf_clear(mut self.chunk_flags, nk, CF_FLAT_AROUND)
                 }
             }
         }
@@ -1046,9 +1202,9 @@ impl Columns {
                 }
                 saved.flat_template = is_flat
                 if is_flat {
-                    self.flat_slots.insert(k)
+                    cf_set(mut self.chunk_flags, k, CF_FLAT)
                 } else {
-                    self.flat_slots.remove(k)
+                    cf_clear(mut self.chunk_flags, k, CF_FLAT)
                 }
                 if is_flat {
                     if exact_flat {
@@ -1100,12 +1256,12 @@ impl Columns {
             },
             Body.Loading => {
                 self.has_saved_or_loading = true
-                self.flat_slots.remove(k)
+                cf_clear(mut self.chunk_flags, k, CF_FLAT)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Loading)
             },
             Body.Flat => {
-                self.flat_slots.insert(k)
+                cf_set(mut self.chunk_flags, k, CF_FLAT)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Flat)
             },
@@ -1118,7 +1274,7 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
-        self.flat_slots.remove(k)
+        cf_clear(mut self.chunk_flags, k, CF_FLAT)
         self.update_flat_around(k)
         _ = self.flush_hoppers()
         self.invalidate_rtick()
@@ -4362,6 +4518,30 @@ impl Level {
             self.flat_block_layers = blk_l
             self.flat_light_uniform = true
         }
+        var lkeys = List<i64>()
+        for (k, _) in self.light_data {
+            lkeys.push(k)
+        }
+        for k in lkeys {
+            var mf = false
+            var found_l = false
+            if let ld = self.light_data.find(k) {
+                found_l = true
+                mf = self.flat_light_uniform and compact_matches_flat(ld.value, self.sections, self.flat_sky_layers, self.flat_block_layers)
+            }
+            if found_l {
+                cf_set_light(mut self.columns.chunk_flags, k, mf)
+            }
+        }
+    }
+
+    fn note_light_flag(mut self, k: i64, ld: CompactLight) {
+        let mf = self.flat_light_uniform and compact_matches_flat(ld, self.sections, self.flat_sky_layers, self.flat_block_layers)
+        cf_set_light(mut self.columns.chunk_flags, k, mf)
+    }
+
+    fn clear_light_flag(mut self, k: i64) {
+        cf_clear(mut self.columns.chunk_flags, k, CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
     }
 
     /// Gives the level the light of a flat chunk among flat ones, which theirs is, for natural
@@ -4515,12 +4695,16 @@ impl Level {
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
-        if self.terrain == none and self.columns.rtick_flat_light and self.flat_light_uniform and (self.columns.rtick_key == k or ((pos.x - self.columns.rtick_cx).abs() <= 1 and (pos.z - self.columns.rtick_cz).abs() <= 1 and not self.light_data.contains(k))) {
-            let idx = y - self.min_section * 16
-            if idx >= 0 and usize.wrap(idx) < self.flat_sky_layers.len() {
-                return i32(if sky { self.flat_sky_layers[usize.wrap(idx)] } else { self.flat_block_layers[usize.wrap(idx)] })
+        let flat_idx = y - self.min_section * 16
+        if self.terrain == none and self.flat_light_uniform and flat_idx >= 0 and usize.wrap(flat_idx) < self.flat_sky_layers.len() {
+            if self.columns.rtick_flat_light and self.columns.rtick_key == k {
+                return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
             }
-            return if sky { 15 } else { 0 }
+            if let cf = self.columns.chunk_flags.get(k) {
+                if (cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or ((cf & CF_LIGHT_NON_FLAT) == 0u8 and (cf & CF_FLAT_AROUND) != 0u8) {
+                    return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
+                }
+            }
         }
         if let t = self.terrain {
             if let ld = t.value.columns.light_of(k) {
@@ -4536,11 +4720,10 @@ impl Level {
         if let ld = self.light_data.find(k) {
             return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
         }
-        if self.columns.flat_around_ok.contains(k) {
+        if ((self.columns.chunk_flags.get(k) ?? 0u8) & CF_FLAT_AROUND) != 0u8 {
             if self.flat_light_uniform {
-                let idx = y - self.min_section * 16
-                if idx >= 0 and usize.wrap(idx) < self.flat_sky_layers.len() {
-                    return i32(if sky { self.flat_sky_layers[usize.wrap(idx)] } else { self.flat_block_layers[usize.wrap(idx)] })
+                if flat_idx >= 0 and usize.wrap(flat_idx) < self.flat_sky_layers.len() {
+                    return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
                 }
             }
             if let f = self.flat_light {
@@ -7469,7 +7652,8 @@ impl Level {
         var n: usize = 0
         var mask = 0u64
         var sbiome = -1
-        if self.columns.flat_uniform_blocks and self.columns.flat_slots.contains(k) {
+        let cf = self.columns.chunk_flags.get(k) ?? 0u8
+        if self.columns.flat_uniform_blocks and (cf & CF_FLAT) != 0u8 {
             min_y = self.columns.flat_min_y
             n = usize.wrap(self.sections)
             mask = self.columns.flat_tick_mask
@@ -7527,10 +7711,10 @@ impl Level {
         self.columns.rtick_single_biome = sbiome
         self.columns.rtick_cx = i32.wrap(k)
         self.columns.rtick_cz = i32.wrap(k >> 32)
-        let flat_around = found_kind == RTICK_FLAT and self.columns.flat_uniform_blocks and self.columns.flat_around_ok.contains(k)
+        let flat_around = found_kind == RTICK_FLAT and self.columns.flat_uniform_blocks and (cf & CF_FLAT_AROUND) != 0u8
         self.columns.rtick_flat_around = flat_around
-        self.columns.rtick_flat_light = flat_around and self.flat_light_uniform and (self.light_data.is_empty() or not self.light_data.contains(k))
-        self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or not self.columns.rests.index.contains(k)
+        self.columns.rtick_flat_light = self.flat_light_uniform and ((cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or (flat_around and (cf & CF_LIGHT_NON_FLAT) == 0u8))
+        self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
         return true
     }
 
@@ -7875,7 +8059,7 @@ impl Level {
                     }
                 }
             }
-            if not found and (not self.columns.has_saved_or_loading or (self.columns.flat_uniform_blocks and self.columns.flat_slots.contains(k))) {
+            if not found and (not self.columns.has_saved_or_loading or (self.columns.flat_uniform_blocks and ((self.columns.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8)) {
                 if self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
                     sec_count = usize.wrap(self.sections)
                     min_y = self.columns.flat_min_y
@@ -8028,10 +8212,11 @@ impl Level {
                     self.columns.rtick_single_biome = self.columns.flat_single_biome
                     self.columns.rtick_cx = pos.x
                     self.columns.rtick_cz = pos.z
-                    let flat_around = self.columns.flat_around_ok.contains(k)
+                    let cf = self.columns.chunk_flags.get(k) ?? 0u8
+                    let flat_around = (cf & CF_FLAT_AROUND) != 0u8
                     self.columns.rtick_flat_around = flat_around
-                    self.columns.rtick_flat_light = flat_around and self.flat_light_uniform and not self.light_data.contains(k)
-                    self.columns.rtick_no_refs = not self.columns.rests.index.contains(k)
+                    self.columns.rtick_flat_light = self.flat_light_uniform and ((cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or (flat_around and (cf & CF_LIGHT_NON_FLAT) == 0u8))
+                    self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
                 } else {
                     _ = self.cache_rtick_chunk(k)
                 }
@@ -19617,7 +19802,9 @@ impl Level {
             if (self.told_full.contains(n) or self.lit.contains(n)) and not self.watching.contains(n) {
                 if not self.light_data.contains(n) {
                     if let f = self.flat_light.copy() {
-                        self.light_data.insert(n, Shared(CompactLight.of(f)))
+                        let cl = CompactLight.of(f)
+                        self.note_light_flag(n, cl)
+                        self.light_data.insert(n, Shared(cl))
                         if not self.columns.terrain_dirty_all {
                             self.columns.terrain_dirty.insert(n)
                         }
@@ -21209,6 +21396,7 @@ impl Level {
         _ = self.came_at.remove(k)
         _ = self.watching.remove(k)
         _ = self.light_data.remove(k)
+        self.clear_light_flag(k)
         self.kept_light.remove(k)
         if self.kept_ticking_light.contains(k) {
             self.kept_ticking_light.remove(k)
@@ -21416,6 +21604,7 @@ impl Level {
             return
         }
         if self.light_data.remove(k) != none {
+            self.clear_light_flag(k)
             self.mark_terrain_dirty(k)
         }
         self.send_light(LightAsk.Release(k))
@@ -21621,6 +21810,7 @@ impl Level {
                 return self.light_data[k].value.to_wire()
             }
             if let l = self.light_data.remove(k) {
+                self.clear_light_flag(k)
                 self.mark_terrain_dirty(k)
                 return l.value.to_wire()
             }
@@ -21727,6 +21917,7 @@ impl Level {
             let (k, light) = entry
             let from = self.watching.get(k) ?? (covered + 1)
             if self.current(k, covered) and from <= covered and not self.relighting.contains(k) {
+                self.note_light_flag(k, light)
                 self.light_data.insert(k, Shared(light))
                 if not self.columns.terrain_dirty_all {
                     self.columns.terrain_dirty.insert(k)
@@ -23228,6 +23419,13 @@ impl Level {
     /// vanilla's `NaturalSpawner.isInNetherFortressBounds` and `ChunkGenerator.getMobsAt`: checks
     /// `mobs.structures[id].overrides[category]` before copying references, recording
     /// `READ_STARTS`, or invoking `start_in` / `load_starts_now` (CAL-1845).
+    pub fn has_no_any_structure_refs(self, x: i32, z: i32) -> bool {
+        if self.columns.rests.index.is_empty() {
+            return true
+        }
+        return not self.columns.rests.index.contains(pack_chunk(x >> 4, z >> 4))
+    }
+
     pub fn structure_mobs_for(mut self, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
         if self.columns.rests.index.is_empty() {
             self.read_references(x, z)
@@ -23238,9 +23436,20 @@ impl Level {
             var any = false
             for (_, entry) in self.columns.rests.index {
                 for (id, _) in entry.references {
-                    if mobs.structures.contains(id) {
+                    if id == "minecraft:fortress" {
                         any = true
                         break
+                    }
+                    if let s = mobs.structures.find(id) {
+                        for ov in s.overrides {
+                            if ov != none {
+                                any = true
+                                break
+                            }
+                        }
+                        if any {
+                            break
+                        }
                     }
                 }
                 if any {
@@ -29054,7 +29263,7 @@ impl Columns {
         if let idx = self.live_idx.get(k) {
             return some(self.live_chunks[idx].height(kind, x & 15, z & 15))
         }
-        if not is_wg and self.flat_slots.contains(k) and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+        if not is_wg and ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8 and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
             let h = self.flat_uniform_heights[usize.wrap(kind)]
             if h != i32.MIN {
                 return some(h)
@@ -29092,7 +29301,7 @@ impl Columns {
                 return chunk_fluid_sections(self.live_chunks[idx], y0, y1)
             }
         }
-        if not self.flat_has_fluids and self.flat_slots.contains(k) {
+        if not self.flat_has_fluids and ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8 {
             return false
         }
         let slot = self.slots.find(k) else return false
@@ -29130,7 +29339,7 @@ impl Columns {
                 return some(self.live_chunks[idx].block(x & 15, y, z & 15))
             }
         }
-        if self.flat_uniform_blocks and self.flat_slots.contains(k) {
+        if self.flat_uniform_blocks and ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8 {
             let ly = y - self.flat_min_y
             if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
                 return some(self.flat_layer_states[usize.wrap(ly)])
