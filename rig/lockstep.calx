@@ -59,7 +59,9 @@ module rig.lockstep
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
 
-import rig.runner.servers.{DATA_VERSION, players_json}
+import rig.runner.servers.{DATA_VERSION, Server, players_json}
+import rig.runner.session_configs.{base}
+import rig.runner.sessions.{bot_argv, prepare as prepare_session}
 import std.cli.{cli}
 import std.env.{variable}
 import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, open_read, read_text, remove_dir_all, write_text}
@@ -1437,6 +1439,46 @@ fn given(p: String) -> String {
     }
 }
 
+fn portal_riders(server: String, world: String, ci_role: bool, workers: i64) {
+    let calx = find_calx()
+    make_dir_all(build_dir())!
+    let bot = path.join(build_dir(), "session{exe()}")
+    Command.new(calx.copy()).args(["build", "--release", "src/rig/session.calx", "-o", bot.copy()]).dir(root()).run()!
+    let scenario = "portal-riders"
+    let config = base([("level-type", "minecraft:flat"), ("level-seed", "2460"), ("generate-structures", "false"), ("difficulty", "normal")]).seen(4).with_ops(["Bot"])
+    let port = free_port()
+    prepare_session(world.copy(), config, port, false)
+    put(path.join(world.copy(), "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\nlevel-random-seed=1103\nchunk-send-boost=1\nchunk-send-batches=1\nplayer-chunk-loads=4\nrig-gate=true\ncrash-guard=false\nrescue-journal=false\nchunk-workers={workers}\n")
+    var envs: List<(String, String)> = [(String("CALCITE_LOCKSTEP_PACKETS"), String("recorded.packets")), (String("CALCITE_LOCKSTEP_POOL"), String("4"))]
+    if ci_role {
+        envs.push((String("CALCITE_CI_ROLE"), String("server")))
+    }
+    var live = Server.try_start_env([server.copy()], world.copy(), String(scenario), envs)!
+    let ready = live.wait_for("Done (", 0, 180)
+    _ = live.wait_for("Server empty for 2 seconds, pausing", ready, 120)
+    let ran = live.beside(bot_argv(bot, config, port, scenario, world.copy()), 180)
+    if ran.code != some(0i32) or not ran.stdout.contains("left at game time") or ran.stdout.contains("timed out") {
+        let tail = live.tail(20)
+        live.abort("lockstep: {scenario} failed:\n{ran.stdout}{ran.stderr}\n{tail}")
+    }
+    _ = live.wait_for("Bot has made the advancement [We Need to Go Deeper]", ready, 30)
+    live.stop()
+    println("{scenario}: {ran.stdout.trim()}")
+    let logs = glob(path.join(world.copy(), "recordings/*.inputs"))!
+    if logs.len() != 1 {
+        die("lockstep: {scenario} expected one input log, found {logs.len()}")
+    }
+    for (pool, dump) in [(1i64, "replayed-one.packets"), (4i64, "replayed-many.packets")] {
+        let (same, lines, _, _) = replay(server.copy(), world.copy(), logs[0].copy(), ci_role, some(calx.copy()), dump, pool)
+        println(lines.join("\n"))
+        if not same or not lines.any(|line| line.contains("Replayed ")) {
+            die("lockstep: {scenario} replay at pool={pool} did not match")
+        }
+        check_topology(lines, pool, false, false)
+        compare_packets(world.copy(), dump)
+    }
+}
+
 /// Checks that one thread and many give the same packets and lines.
 @cli(name: "lockstep")
 struct Args {
@@ -1492,6 +1534,8 @@ struct Args {
     fluid_rules: bool = false
     /// Runs a trade wrapper over a working villager's offer generation.
     trades: bool = false
+    /// Records portal-riders with the Rig gate and compares replays at pools 1 and 4.
+    portal_riders: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -1541,11 +1585,15 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades, args.portal_riders] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids and --trades are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids, --trades and --portal-riders are separate checks; run them one at a time")
+    }
+    if args.portal_riders {
+        portal_riders(server, world, ci_role, args.workers)
+        return
     }
     if args.physics {
         fresh(world.copy(), args)
