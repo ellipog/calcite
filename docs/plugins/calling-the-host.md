@@ -82,6 +82,6 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
 | `text_plain` | A component's plain text. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
 
-Not in the host yet: `scratch_free`, `server_protocol`, `server_game_version`, `id_in_tag`. They return `unsupported`.
+Not in the host yet: `server_protocol`, `server_game_version`, `id_in_tag`. They return `unsupported`.
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

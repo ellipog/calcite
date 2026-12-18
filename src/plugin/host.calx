@@ -15,9 +15,10 @@ import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import world.implicit_components.{op_only}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
@@ -58,6 +59,7 @@ import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORL
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
+import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
@@ -72,6 +74,7 @@ import std.thread.{sleep}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
+import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
@@ -419,6 +422,8 @@ pub struct BlockWrite {
     pub state: u32
     pub flags: i32
     pub loot: (String, i64)? = none
+    pub nbt: (String, Tag)? = none
+    pub biomes: List<u32>? = none
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -439,6 +444,18 @@ pub interface LentWorlds {
     /// How many block states there are in world `dim`, vanilla's and any custom blocks'.
     fn states(self, dim: usize) -> u32
     fn loot_container(self, dim: usize, state: u32) -> bool
+    fn block_entity(self, dim: usize, pos: BlockPos) -> Tag? {
+        return none
+    }
+    fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
+        return none
+    }
+    fn biome_count(self, dim: usize) -> u32 {
+        return 0
+    }
+    fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
+        return none
+    }
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -500,6 +517,10 @@ pub enum PlayerChange {
     Heal(u64, f32)
     // Experience points, as `/xp add <player> <points> points` gives them.
     Experience(u64, i32)
+    Food(u64, FoodStatus)
+    Title(u64, List<u8>, List<u8>, i32, i32, i32)
+    ClearTitle(u64, bool)
+    OpenBook(u64, SentStack)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -863,6 +884,7 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
 
 pub struct OnlinePlayer {
     pub abilities: Abilities = Abilities()
+    pub food: FoodStatus = FoodStatus { food: 20, saturation: 5.0f32 }
     pub snapshot: EntitySnapshot = EntitySnapshot {}
     pub region: u32 = 0
     pub info: PlayerInfo
@@ -1092,6 +1114,7 @@ pub struct Bindings {
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
+    pub load_clocks: u64 = 0
     /// On a test's host, how long each `server_tick` call sleeps before it answers, 0 for none: the
     /// host's thread held up inside a plugin's call, which the call's wall time counts and its CPU
     /// time doesn't (CAL-1967).
@@ -1106,12 +1129,17 @@ impl Bindings {
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Mode(id, _) => id,
             PlayerChange.Abilities(id, _) => id,
+            PlayerChange.Food(id, _) => id,
             _ => return,
         }
         let directory = self.online.copy() else return
         var players = directory.value.copy()
         for p in mut players {
             if p.info.player != raw { continue }
+            if let PlayerChange.Food(_, status) = change {
+                p.food = status
+                break
+            }
             if let PlayerChange.Abilities(_, a) = change {
                 p.abilities = a
                 break
@@ -1263,6 +1291,8 @@ pub struct CoreState {
     // serials (which start at one in every host). Only current grants resolve.
     next_inventory: u64 = 0
     inventory_grants: List<(AbiHandle, u64)> = []
+    scratch: Map<u64, List<u8>> = Map<u64, List<u8>>()
+    scratch_left: usize = 0
     input: List<u8> = List<u8>()
     out: List<u8> = List<u8>()
     targets: List<u8> = List<u8>()
@@ -1338,6 +1368,7 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        self.scratch_left = EFFECT_BYTES
         self.effect_left = EFFECT_BYTES
         if not self.input.is_empty() { self.input.clear() }
         if not input.is_empty() { self.input.extend(input) }
@@ -1366,6 +1397,7 @@ impl CoreState {
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.scratch.is_empty() { self.scratch.clear() }
         if self.kept_set {
             self.kept.clear()
             self.kept_set = false
@@ -1379,6 +1411,11 @@ impl CoreState {
         }
         self.effect_left -= EFFECT_OVERHEAD + bytes
         return true
+    }
+
+    fn scratch_handle(mut self) -> AbiHandle {
+        self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        return AbiHandle.make(HANDLE_SCRATCH, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32) | 0x800000u32)
     }
 
     // `bytes` more for an effect whose overhead the call already reserved, as each block it sets
@@ -2330,19 +2367,25 @@ impl CoreHost {
     // `write_status` refuses, or that takes the call past `MAX_BLOCK_WRITES` or its effect bytes,
     // keeps nothing. The call's blocks cost `BLOCK_WRITE_BYTES` each and one `EFFECT_OVERHEAD`
     // for them all, so `MAX_BLOCK_WRITES` set one at a time fit as they do in boxes.
-    fn keep_writes(self, world: AbiHandle, box: BlockBox, states: List<u32>, flags: u32) -> i32 {
+    fn keep_writes(self, world: AbiHandle, box: BlockBox, states: List<u32>, flags: u32, biomes: List<u32> = []) -> i32 {
         var s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
-        if let b = s.value.bindings { status = write_status(b, world, box, states) }
+        if let b = s.value.bindings {
+            status = write_status(b, world, box, states)
+            if status == STATUS_OK and not biomes.is_empty() {
+                let count = b.levels!.biome_count(world_slot(b.worlds!.value, world)!)
+                if biomes.any(|id| id >= count) { status = STATUS_BAD_ARGUMENT }
+            }
+        }
         if status != STATUS_OK {
             unsafe { _ = s.into_ptr() }
             return status
         }
         var e = s.value.changes()
-        if e.value.blocks.len() + states.len() > MAX_BLOCK_WRITES {
+        if e.value.blocks.len() + states.len() + (if biomes.is_empty() { 0 } else { 1 }) > MAX_BLOCK_WRITES {
             return leave(s, e, STATUS_BUDGET_EXCEEDED)
         }
-        let bytes = states.len() * BLOCK_WRITE_BYTES
+        let bytes = states.len() * BLOCK_WRITE_BYTES + (if biomes.is_empty() { 0 } else { BLOCK_WRITE_BYTES + 256 })
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved {
             return leave(s, e, STATUS_BUDGET_EXCEEDED)
@@ -2355,6 +2398,9 @@ impl CoreHost {
                     i += 1
                 }
             }
+        }
+        if not biomes.is_empty() {
+            e.value.blocks.push(BlockWrite { world: world.raw, x: box.min_x, y: box.min_y, z: box.min_z, state: 0, flags: i32.wrap(flags), biomes: some(biomes.copy()) })
         }
         return leave(s, e, STATUS_OK)
     }
@@ -2842,6 +2888,65 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>)
     return STATUS_UNSUPPORTED
 }
 
+fn block_entity_data(b: Bindings, world: AbiHandle, pos: BlockPos) -> Tag ! i32 {
+    let box = BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }
+    let status = write_status(b, world, box, [])
+    if status != STATUS_OK { fail status }
+    let dim = world_slot(b.worlds!.value, world)!
+    let found = b.levels!.block_entity(dim, pos) else fail STATUS_NOT_FOUND
+    return found
+}
+
+fn chunk_box(cx: i32, sy: i32, cz: i32) -> BlockBox? {
+    let low = (-2147483647 - 1) >> 4
+    let high = 2147483647 >> 4
+    if cx < low or cx > high or sy < low or sy > high or cz < low or cz > high { return none }
+    return some(BlockBox { min_x: cx * 16, min_y: sy * 16, min_z: cz * 16, max_x: cx * 16 + 15, max_y: sy * 16 + 15, max_z: cz * 16 + 15 })
+}
+
+fn level_section(b: Bindings, world: AbiHandle, box: BlockBox) -> ChunkSection ! i32 {
+    let status = write_status(b, world, box, [])
+    if status != STATUS_OK { fail status }
+    let dim = world_slot(b.worlds!.value, world)!
+    let section = b.levels!.section(dim, box.min_x >> 4, box.min_y >> 4, box.min_z >> 4) else fail STATUS_NOT_FOUND
+    return section
+}
+
+fn full_chunk(b: Bindings, world: AbiHandle, box: BlockBox) -> String ! i32 {
+    let status = block_status(b, world, box)
+    if status != STATUS_OK { fail status }
+    if b.mob != none { fail STATUS_WRONG_PHASE }
+    let levels = b.levels else fail STATUS_UNSUPPORTED
+    let dim = world_slot(b.worlds!.value, world)!
+    if not levels.full(dim, box.min_x >> 4, box.min_z >> 4) { fail STATUS_NOT_FOUND }
+    return b.worlds!.value[dim].1.copy()
+}
+
+fn loaded_chunk_nbt(b: Bindings, world: String, x: i32, z: i32) -> List<u8> ! i32 {
+    if b.mob != none or b.subject != none { fail STATUS_WRONG_PHASE }
+    let worlds = b.worlds else fail STATUS_WRONG_PHASE
+    let levels = b.levels else fail STATUS_UNSUPPORTED
+    for dim in 0..worlds.value.len() {
+        let (raw, name) = worlds.value[dim]
+        if raw == 0 or name != world { continue }
+        let box = chunk_box(x, 0, z) else fail STATUS_STALE_HANDLE
+        let status = block_status(b, AbiHandle { raw: raw }, box)
+        if status != STATUS_OK { fail status }
+        let bytes = levels.chunk_nbt(dim, x, z) else fail STATUS_NOT_FOUND
+        return bytes
+    }
+    fail STATUS_NOT_FOUND
+}
+
+fn scratch_slice(data: List<u8>, offset: u64, len: u32, out: mut List<u8>) {
+    out.clear()
+    let size = u64(data.len())
+    if offset < size {
+        let end = (offset + u64(len)).min(size)
+        out = data[usize.wrap(offset)..usize.wrap(end)].copy()
+    }
+}
+
 // Whether the blocks a service's call set would take the blocks the call `st` keeps past
 // `MAX_BLOCK_WRITES` (CAL-2200).
 fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
@@ -3227,6 +3332,58 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
     }
 
+    fn player_send_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>, subtitle: List<u8>, fade_in: i32, stay: i32, fade_out: i32) -> i32 {
+        if fade_in < 0 or stay < 0 or fade_out < 0 { return STATUS_BAD_ARGUMENT }
+        if i64(fade_in) + i64(stay) + i64(fade_out) > 2147483647 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let codecs = self.message_codecs()
+        let (main, main_cost) = if title.is_empty() { (List<u8>(), 0usize) } else {
+            match checked_wire(title, codecs) { ok(checked) => checked, err(status) => return status }
+        }
+        let (sub, sub_cost) = if subtitle.is_empty() { (List<u8>(), 0usize) } else {
+            match checked_wire(subtitle, codecs) { ok(checked) => checked, err(status) => return status }
+        }
+        return self.queue_player(PlayerChange.Title(player.raw, main, sub, fade_in, stay, fade_out), main_cost + sub_cost, some(player))
+    }
+
+    fn player_clear_title(mut self, ctx: CtxToken, player: AbiHandle, reset: bool) -> i32 {
+        if let err(e) = self.local_player(player) { return e }
+        return self.queue_player(PlayerChange.ClearTitle(player.raw, reset), 0, some(player))
+    }
+
+    fn player_food(mut self, ctx: CtxToken, player: AbiHandle, out: mut FoodStatus) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        out = p.food
+        return STATUS_OK
+    }
+
+    fn player_set_food(mut self, ctx: CtxToken, player: AbiHandle, food: i32, saturation: f32) -> i32 {
+        if food < 0 or food > 20 or not (saturation >= 0.0f32 and saturation <= f32.nearest(f64(food))) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.Food(player.raw, FoodStatus { food: food, saturation: saturation }), 0, some(player))
+    }
+
+    fn player_open_book(mut self, ctx: CtxToken, player: AbiHandle, book: List<u8>) -> i32 {
+        if book.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        let (status, stack) = read_stack(book, some(codecs.copy()))
+        if status != STATUS_OK { return status }
+        let given = stack else return STATUS_BAD_ARGUMENT
+        let Tag.Compound(fields) = given else return STATUS_BAD_ARGUMENT
+        if not fields.contains("id") or fields["id"] != Tag.Str(String("minecraft:written_book")) { return STATUS_BAD_ARGUMENT }
+        let content = codecs.value.component(given.copy(), String("minecraft:written_book_content")) else return STATUS_BAD_ARGUMENT
+        let Tag.Compound(_) = content else return STATUS_BAD_ARGUMENT
+        var bytes = List<u8>()
+        if let err(_) = given.write_any(mut bytes) { return STATUS_BAD_ARGUMENT }
+        if bytes.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let registries = codecs.value.item_registries()
+        let encoded = ItemStack.from_saved(given).sent(Streams.new(), registries.value)
+        let size = encoded.encoded_size() else return STATUS_BAD_ARGUMENT
+        if size > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.OpenBook(player.raw, encoded), book.len().max(bytes.len()).max(size), some(player))
+    }
+
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -3302,16 +3459,22 @@ impl HostV1 for CoreHost {
     // plugin's host, not the current invocation or the shared bindings.
     fn scratch_read(mut self, ctx: CtxToken, buffer: AbiHandle, offset: u64, len: u32, out: mut List<u8>) -> i32 {
         _ = ctx
-        if buffer.raw != AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw { return STATUS_BAD_HANDLE }
         let s = unsafe { state_at(self.state) }
-        let size = u64(s.value.targets.len())
-        out.clear()
-        if offset < size {
-            let end = (offset + u64(len)).min(size)
-            out = s.value.targets[usize.wrap(offset)..usize.wrap(end)].copy()
-        }
+        let target = buffer.raw == AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw
+        var status = STATUS_OK
+        if target { scratch_slice(s.value.targets, offset, len, mut out) }
+        else if let data = s.value.scratch.find(buffer.raw) { scratch_slice(data, offset, len, mut out) }
+        else { status = if buffer.generation() & 0x800000u32 != 0 { STATUS_STALE_HANDLE } else { STATUS_BAD_HANDLE } }
         unsafe { _ = s.into_ptr() }
-        return STATUS_OK
+        return status
+    }
+
+    fn scratch_free(mut self, ctx: CtxToken, buffer: AbiHandle) -> i32 {
+        if buffer.raw == AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        let removed = s.value.scratch.remove(buffer.raw) != none
+        unsafe { _ = s.into_ptr() }
+        return if removed { STATUS_OK } else { STATUS_STALE_HANDLE }
     }
 
     fn worldgen_stage(mut self, ctx: CtxToken, out: mut StageInfo) -> i32 {
@@ -3947,6 +4110,45 @@ impl HostV1 for CoreHost {
         return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
     }
 
+    fn block_entity_nbt_read(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let status = match block_entity_data(b, world, pos) {
+            err(status) => status,
+            ok(tag) => if let err(_) = tag.write_any(mut out) { STATUS_INTERNAL }
+            else if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED }
+            else { STATUS_OK },
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn block_entity_nbt_merge(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, nbt: List<u8>) -> i32 {
+        if nbt.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let patch = match generation_nbt(nbt) {
+            ok(fields) => fields,
+            err(status) => return status,
+        }
+        var s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let data = match block_entity_data(b, world, pos) {
+            ok(tag) => tag,
+            err(status) => { unsafe { _ = s.into_ptr() }; return status },
+        }
+        var e = s.value.changes()
+        let Tag.Compound(fields) = data else return leave(s, e, STATUS_INTERNAL)
+        let Tag.Str(kind) = fields.find("id") else return leave(s, e, STATUS_NOT_FOUND)
+        if op_only(kind) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+            return leave(s, e, STATUS_DENIED)
+        }
+        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let bytes = BLOCK_WRITE_BYTES + nbt.len()
+        let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
+        if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.blocks.push(BlockWrite { world: world.raw, x: pos.x, y: pos.y, z: pos.z, state: 0, flags: 0, nbt: some((kind.copy(), Tag.Compound(patch))) })
+        return leave(s, e, STATUS_OK)
+    }
+
     fn container_set_loot_table(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, table: String, seed: i64) -> i32 {
         let ok(id) = Identifier.parse(table) else return STATUS_BAD_ARGUMENT
         if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
@@ -3969,7 +4171,7 @@ impl HostV1 for CoreHost {
         var i = e.value.blocks.len()
         while i > 0 {
             i -= 1
-            if e.value.blocks[i].loot == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
+            if e.value.blocks[i].loot == none and e.value.blocks[i].nbt == none and e.value.blocks[i].biomes == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
                 state = some(e.value.blocks[i].state)
                 break
             }
@@ -3998,6 +4200,70 @@ impl HostV1 for CoreHost {
             at += 4
         }
         return self.keep_writes(world, box, each, flags)
+    }
+
+    fn chunk_section_read(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, section_y: i32, chunk_z: i32, out: mut ChunkSection) -> i32 {
+        let box = chunk_box(chunk_x, section_y, chunk_z) else return STATUS_BAD_ARGUMENT
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let status = match level_section(b, world, box) {
+            ok(section) => { out = section; STATUS_OK },
+            err(status) => status,
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn chunk_section_write(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, section_y: i32, chunk_z: i32, section: ChunkSection, flags: u32) -> i32 {
+        let box = chunk_box(chunk_x, section_y, chunk_z) else return STATUS_BAD_ARGUMENT
+        if section.states.len() != 4096 or section.biomes.len() != 64 or section.reserved != 0 { return STATUS_BAD_LAYOUT }
+        return self.keep_writes(world, box, section.states, flags, section.biomes)
+    }
+
+    fn chunk_at(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32, out: mut AbiHandle) -> i32 {
+        let box = chunk_box(chunk_x, 0, chunk_z) else return STATUS_BAD_ARGUMENT
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else return STATUS_UNSUPPORTED
+        let name = match full_chunk(b, world, box) {
+            ok(name) => name,
+            err(status) => return status,
+        }
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let handle = h.value.remember_chunk(name, chunk_x, chunk_z)
+        unsafe { _ = h.into_ptr() }
+        let found = handle else return STATUS_BUDGET_EXCEEDED
+        out = found
+        return STATUS_OK
+    }
+
+    fn chunk_nbt_read(mut self, ctx: CtxToken, chunk: AbiHandle, out: mut AbiHandle) -> i32 {
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let location = h.value.chunk_location(chunk)
+        unsafe { _ = h.into_ptr() }
+        let (world, x, z) = location else return STATUS_STALE_HANDLE
+        var s = unsafe { state_at(self.state) }
+        if s.value.scratch_left == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_BUDGET_EXCEEDED
+        }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let bytes = match loaded_chunk_nbt(b, world, x, z) {
+            ok(bytes) => bytes,
+            err(status) => { unsafe { _ = s.into_ptr() }; return status },
+        }
+        if bytes.len() > s.value.scratch_left {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_BUDGET_EXCEEDED
+        }
+        s.value.scratch_left -= bytes.len()
+        out = s.value.scratch_handle()
+        s.value.scratch.insert(out.raw, bytes)
+        unsafe { _ = s.into_ptr() }
+        return STATUS_OK
     }
 
     // A world's chunks keep four of vanilla's heightmaps; the two a chunk has while it generates

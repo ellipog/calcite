@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 0u
-#define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 185u
+#define CALCITE_V1_ABI_MINOR 1u
+#define CALCITE_V1_ABI_VERSION 0x10001u
+#define CALCITE_V1_FN_COUNT 190u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1053,6 +1053,15 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, level) == 12, "CalciteV1Mer
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, flags) == 16, "CalciteV1Merchant.flags is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Merchant, reserved) == 20, "CalciteV1Merchant.reserved is at 20");
 
+/* A player's food level and saturation. */
+typedef struct CalciteV1FoodStatus {
+    int32_t food;
+    float saturation;
+} CalciteV1FoodStatus;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FoodStatus) == 8, "CalciteV1FoodStatus is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodStatus, food) == 0, "CalciteV1FoodStatus.food is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodStatus, saturation) == 4, "CalciteV1FoodStatus.saturation is at 4");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1249,6 +1258,11 @@ typedef struct CalciteHostV1 {
     int32_t (*storage_file_rename)(void* host, uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
     int32_t (*storage_file_remove)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
     int32_t (*storage_file_sync)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*player_send_title)(void* host, uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+    int32_t (*player_clear_title)(void* host, uint64_t ctx, uint64_t player, uint32_t reset);
+    int32_t (*player_food)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_food)(void* host, uint64_t ctx, uint64_t player, int32_t food, float saturation);
+    int32_t (*player_open_book)(void* host, uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1487,7 +1501,7 @@ CALCITE_V1_IMPORT("chunk_section_read") int32_t calcite_v1_chunk_section_read(ui
 CALCITE_V1_IMPORT("chunk_section_write") int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
 /* The chunk at chunk coordinates, for chunk data and chunk tasks. (ID 66) */
 CALCITE_V1_IMPORT("chunk_at") int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
-/* A chunk's NBT as Anvil saves it, in a scratch buffer. (ID 67) */
+/* A chunk's uncompressed Anvil NBT in file format, in a scratch buffer. (ID 67) */
 CALCITE_V1_IMPORT("chunk_nbt_read") int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 /* How many slots an inventory has. (ID 68) */
 CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -1984,6 +1998,22 @@ CALCITE_V1_IMPORT("storage_file_rename") int32_t calcite_v1_storage_file_rename(
 CALCITE_V1_IMPORT("storage_file_remove") int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 /* Makes a store file or directory durable. (ID 184) */
 CALCITE_V1_IMPORT("storage_file_sync") int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+/* Sends title timings, then the subtitle and title, to one player after a successful call. (ID
+ * 185)
+ */
+CALCITE_V1_IMPORT("player_send_title") int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+/* Clears one player's title and subtitle after a successful call. (ID 186) */
+CALCITE_V1_IMPORT("player_clear_title") int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+/* Reads a player's food level and saturation, including changes staged by this call. (ID 187) */
+CALCITE_V1_IMPORT("player_food") int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Sets food and saturation after a successful call and synchronizes the client. Does not change
+ * exhaustion. (ID 188)
+ */
+CALCITE_V1_IMPORT("player_set_food") int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+/* Opens a written book for one player after a successful call without changing their inventory.
+ * The client sends no page-turn or close event. (ID 189)
+ */
+CALCITE_V1_IMPORT("player_open_book") int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
