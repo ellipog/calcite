@@ -327,7 +327,7 @@ Removes or reorders a named native sensor in a Brain-driven mob type. Edits are 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global, load phase only | `providers` | `providers` | version-resilient |
+| 202 | 1.1 | global, load phase only | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
@@ -347,7 +347,7 @@ Removes or reorders a named native behavior within one activity of a Brain-drive
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global, load phase only | `providers` | `providers` | version-resilient |
+| 203 | 1.1 | global, load phase only | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);

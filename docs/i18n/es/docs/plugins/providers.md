@@ -134,7 +134,7 @@ Las órdenes que se aplican al volver la llamada van en el orden de sus últimas
 
 Cuando ningún plugin reemplaza ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Un cambio solo en los envoltorios de un tipo no suelta nada, porque sus metas siguen ejecutándose. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
-Ninguna de las dos llamadas puede llamar a un servicio: `service_call` devuelve `denied`.
+`sense` y `act` pueden llamar a [servicios de solo lectura](services.md). Los servicios normales devuelven `denied`.
 
 ### Envoltorios {#wraps}
 

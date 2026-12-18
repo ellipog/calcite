@@ -327,7 +327,7 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
+| 202 | 1.1 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
@@ -347,7 +347,7 @@ int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
+| 203 | 1.1 | global, 仅加载阶段 | `providers` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);

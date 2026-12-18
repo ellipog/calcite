@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed` and optional string `storage` (defaults to `anvil`, the only supported store). |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (defaults to `anvil`), and optional string `source` (an Anvil template name, used only when the destination does not exist). |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -318,5 +318,59 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
 | `weather` | `i32` | 0 clear, 1 rain, or 2 thunder. |
 | `ticks` | `i32` | Positive duration in ticks. |
+
+Returns 0 on success.
+
+## world_snapshot
+
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
+## world_rollback
+
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
+## world_delete
+
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
 
 Returns 0 on success.

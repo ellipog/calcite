@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 201u
+#define CALCITE_V1_FN_COUNT 204u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -276,6 +276,7 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_RPC 10u
 #define CALCITE_V1_CALL_KIND_CALLBACK 11u
 #define CALCITE_V1_CALL_KIND_DIALOG 12u
+#define CALCITE_V1_CALL_KIND_SERVICE_UNDO 13u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
 #define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
@@ -818,7 +819,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, x) == 32, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, y) == 40, "CalciteV1EntityInteractCall.y is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, z) == 48, "CalciteV1EntityInteractCall.z is at 48");
 
-/* A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `physics` callback, after the 4-byte callback bit. Runs after `tick`; answer
+ * with a `Vec3` for collision-aware movement or nothing to stay still.
+ */
 typedef struct CalciteV1EntityPhysicsCall {
     uint64_t entity;
     uint64_t world;
@@ -843,7 +846,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vz) == 56, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, flags) == 64, "CalciteV1EntityPhysicsCall.flags is at 64");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, reserved) == 68, "CalciteV1EntityPhysicsCall.reserved is at 68");
 
-/* A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `collide` callback, after the 4-byte callback bit. Reports overlaps only,
+ * without pushes.
+ */
 typedef struct CalciteV1EntityCollideCall {
     uint64_t entity;
     uint64_t world;
@@ -856,7 +861,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, world) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other) == 16, "CalciteV1EntityCollideCall.other is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other_kind) == 24, "CalciteV1EntityCollideCall.other_kind is at 24");
 
-/* A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1
+ * accepts the hit, and 0 or no answer ignores it.
+ */
 typedef struct CalciteV1EntityHurtCall {
     uint64_t entity;
     uint64_t world;
@@ -1302,6 +1309,9 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_time)(void* host, uint64_t ctx, uint64_t world, int32_t ticks);
     int32_t (*world_set_weather)(void* host, uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
     int32_t (*player_selected_slot)(void* host, uint64_t ctx, uint64_t player, uint32_t* out);
+    int32_t (*world_snapshot)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*world_rollback)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*world_delete)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*brain_sensor_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
     int32_t (*brain_behavior_edit)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
 } CalciteHostV1;
@@ -1421,8 +1431,10 @@ CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t
  * spawns. Normal region events, tasks and commands can spawn when they can reserve IDs; otherwise
  * this returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the
  * calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be
- * summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. (ID
- * 41)
+ * summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. In a
+ * `player_death` handler, spawning is allowed outside entity turns. If a death occurs during an
+ * entity tick or while a cross-region entity effect is delivered, the handler still runs but
+ * `entity_spawn` returns `wrong_phase`. (ID 41)
  */
 CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
 /* Removes an entity without killing it, dropping nothing. Normal region calls queue this
@@ -2081,14 +2093,27 @@ CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint
  * `player_inventory`). (ID 198)
  */
 CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+/* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
+ * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
+ * 199)
+ */
+CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+/* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
+ * after `pending`. Reopen the world by name after completion. (ID 200)
+ */
+CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+/* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
+ * after `pending`. The template is unchanged. (ID 201)
+ */
+CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 /* Removes or reorders a named native sensor in a Brain-driven mob type. Edits are applied in
  * registration order. An edit with no matching entry or an out-of-range destination has no effect
- * on that Brain. Goal-driven types are unsupported. (ID 199)
+ * on that Brain. Goal-driven types are unsupported. (ID 202)
  */
 CALCITE_V1_IMPORT("brain_sensor_edit") int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
 /* Removes or reorders a named native behavior within one activity of a Brain-driven mob type.
  * Edits are applied in registration order. An edit with no matching entry or an out-of-range
- * destination has no effect on that Brain. Goal-driven types are unsupported. (ID 200)
+ * destination has no effect on that Brain. Goal-driven types are unsupported. (ID 203)
  */
 CALCITE_V1_IMPORT("brain_behavior_edit") int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
 

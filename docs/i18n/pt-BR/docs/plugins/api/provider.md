@@ -327,7 +327,7 @@ Remove ou reordena um sensor nativo pelo nome em um tipo de criatura que usa Bra
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global, somente durante o carregamento | `providers` | `providers` | independente da versão do protocolo |
+| 202 | 1.1 | global, somente durante o carregamento | `providers` | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
@@ -347,7 +347,7 @@ Remove ou reordena um comportamento nativo pelo nome dentro de uma atividade de 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global, somente durante o carregamento | `providers` | `providers` | independente da versão do protocolo |
+| 203 | 1.1 | global, somente durante o carregamento | `providers` | `providers` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);

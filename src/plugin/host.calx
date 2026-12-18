@@ -68,6 +68,7 @@ import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
 import server.world_opens.{OpenRequest, WorldOpens}
+import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
 import std.bytes.{i32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
@@ -746,6 +747,7 @@ pub struct Effects {
     pub world_changes: List<(u64, WorldChange)> = []
     pub world_opens: List<OpenRequest> = []
     pub world_unloads: List<(u64, bool)> = []
+    pub world_lifecycle: List<(u64, u8, bool)> = []
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
     /// The player changes the services this call called made, each owned by the plugin whose
@@ -1067,6 +1069,7 @@ pub struct Bindings {
     pub dynamic_worlds_refusal: String? = none
     pub world_opens: Shared<WorldOpens>? = none
     pub world_unloads: Shared<Map<u64, i32>>? = none
+    pub world_lifecycle: Shared<Map<u64, (u8, i32)>>? = none
     pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen: WorldgenCall? = none
@@ -1110,6 +1113,7 @@ pub struct Bindings {
     pub nest: u64 = 0
     /// Whether this is a service's call, in which `mob_ai` orders get `wrong_phase`.
     pub serving: bool = false
+    pub query_service: bool = false
     /// Whether a service frame lent this call its plugin, a service's or a `mob_ai` layer's
     /// (CAL-1800), which `service_fuel` and `service_cap_ns` cap.
     pub lent: bool = false
@@ -1887,6 +1891,46 @@ impl CoreHost {
         let enabled = if let b = s.value.bindings { b.anvil_worlds } else { false }
         unsafe { _ = s.into_ptr() }
         return enabled
+    }
+
+    fn world_lifecycle_call(self, ctx: CtxToken, world: AbiHandle, op: u8) -> i32 {
+        if not self.anvil_worlds() { return STATUS_UNSUPPORTED }
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let status = self.world_open_status(world)
+        var s = unsafe { state_at(self.state) }
+        let (allowed, name, result, unloading) = if let b = s.value.bindings {
+            let name = if let opens = b.world_opens { opens.value.name(world) } else { none }
+            let result = if let jobs = b.world_lifecycle { jobs.value.get(world.raw) } else { none }
+            let unloading = if let jobs = b.world_unloads { jobs.value.get(world.raw) == some(STATUS_PENDING) } else { false }
+            (not b.serving and b.subject == none, name, result, unloading)
+        } else { (false, none, none, false) }
+        let access = if not allowed { STATUS_WRONG_PHASE }
+        else if let id = name { if id.namespace == s.value.id { STATUS_OK } else { STATUS_DENIED } }
+        else { status }
+        if access != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return access
+        }
+        var answer = STATUS_PENDING
+        if let (asked, settled) = result {
+            if asked != op or settled == STATUS_PENDING {
+                unsafe { _ = s.into_ptr() }
+                return if asked == op { settled } else { STATUS_CONFLICT }
+            }
+            answer = settled
+        } else if status != STATUS_OK or unloading {
+            unsafe { _ = s.into_ptr() }
+            return if unloading { STATUS_CONFLICT } else { status }
+        }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        if e.value.world_unloads.any(|queued| queued.0 == world.raw) {
+            return leave(s, e, STATUS_CONFLICT)
+        }
+        if e.value.world_lifecycle.any(|queued| queued.0 == world.raw and queued.1 != op) { return leave(s, e, STATUS_CONFLICT) }
+        if e.value.world_lifecycle.any(|queued| queued.0 == world.raw) { return leave(s, e, answer) }
+        e.value.world_lifecycle.push((world.raw, op, result != none))
+        return leave(s, e, answer)
     }
 
     fn dynamic_world_refused(mut self, ctx: CtxToken) -> bool {
@@ -4633,6 +4677,11 @@ impl HostV1 for CoreHost {
                     anvil = false
                 }
             }
+            if let given = fields.find(String("source")) {
+                let Tag.Str(template) = given else return STATUS_BAD_ARGUMENT
+                if not template_name(template) { return STATUS_BAD_ARGUMENT }
+                if not anvil { return STATUS_UNSUPPORTED }
+            }
             if anvil and self.dynamic_world_refused(ctx) { return STATUS_UNSUPPORTED }
         }
         if not same_ns or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
@@ -4743,8 +4792,27 @@ impl HostV1 for CoreHost {
         if e.value.world_unloads.any(|queued| queued.0 == world.raw) {
             return leave(s, e, result ?? STATUS_PENDING)
         }
+        let lifecycle = if let b = s.value.bindings {
+            if let active = b.world_lifecycle {
+                active.value.get(world.raw) != none
+            } else { false }
+        } else { false }
+        if lifecycle and result == none { return leave(s, e, STATUS_CONFLICT) }
+        if e.value.world_lifecycle.any(|queued| queued.0 == world.raw) { return leave(s, e, STATUS_CONFLICT) }
         e.value.world_unloads.push((world.raw, result != none))
         return leave(s, e, result ?? STATUS_PENDING)
+    }
+
+    fn world_snapshot(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
+        return self.world_lifecycle_call(ctx, world, SNAPSHOT)
+    }
+
+    fn world_rollback(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
+        return self.world_lifecycle_call(ctx, world, ROLLBACK)
+    }
+
+    fn world_delete(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
+        return self.world_lifecycle_call(ctx, world, DELETE)
     }
 
     fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {
@@ -5590,7 +5658,7 @@ impl HostV1 for CoreHost {
         }
         let id = bound.value.id.copy()
         unsafe { _ = bound.into_ptr() }
-        // A `mob_ai` call fires nothing, as it calls no service.
+        // A `mob_ai` call does not fire events.
         if mob { return STATUS_DENIED }
         if at == 0 { return STATUS_UNSUPPORTED }
         let token = CtxToken { raw: token_raw }
@@ -5672,10 +5740,6 @@ impl HostV1 for CoreHost {
     // router (CAL-1760). Its effects join this call's and stand only if this call does.
     fn service_call(mut self, ctx: CtxToken, service: AbiHandle, function: u32, input: List<u8>, out: mut List<u8>) -> i32 {
         if input.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
-        // A `mob_ai` call calls no service: the route decides by the clock, which a replay of the
-        // mob's tick doesn't record (CAL-1760).
-        let (mob, _) = self.mob_phase()
-        if mob { return STATUS_DENIED }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let h = unsafe { services_at(at) }
         let owner = h.value.service_owner(service)
@@ -5770,13 +5834,14 @@ impl HostV1 for CoreHost {
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         let s = unsafe { state_at(self.state) }
         let live = s.value.live
+        let query = if let b = s.value.bindings { b.query_service } else { false }
         unsafe {
             _ = s.into_ptr()
         }
         if live == 0 or ctx.raw != live {
             return none
         }
-        return some(Invocation { token: ctx, granted: self.granted, features: self.features })
+        return some(Invocation { token: ctx, granted: self.granted, features: self.features, query: query })
     }
 
     fn feature_refused(mut self, ctx: CtxToken, id: u32) {
