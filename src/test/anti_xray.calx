@@ -1,0 +1,1146 @@
+/// Checks `world.anti_xray`: which blocks of a section are covered, worked out 64 at a time,
+/// against a block-at-a-time reading of the same rule over random sections and faces; what a
+/// hidden block is sent as; that a chunk's ores beside air are sent as stone too, for the level to
+/// send each player as they come to see them; and that a section with nothing to hide is left
+/// alone.
+module test.anti_xray
+
+import protocol.play.{LightData, LightLayer}
+import protocol.wire.{DecodeError, Reader}
+import server.sending.{ChunkReveal, Hiding, PendingChunk, compact_sky, encode_pending, side_sky, sky_of}
+import registry.builtin.{builtin_entries}
+import std.palette.{BitStorage, PalettedContainer, Strategy}
+import world.anti_xray.{AIRY, AntiXray, COVERS, HIDES, Scratch, Setup, Sky, TRACED, bits_of, covered, dark_kept, kind_of, look_ahead, swap, unmask}
+import world.block_flags.{AIR, BLOCK_ENTITY, LIGHT_EMISSION_SHIFT, SOLID_RENDER, state_flags}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.block_palette.{BlockContainer}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
+import world.light.{CompactLight}
+import world.pos.{BlockPos, ChunkPos}
+
+fn check(got: i64, want: i64, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_true(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+// The index of x, y, z in a section.
+fn at(x: usize, y: usize, z: usize) -> usize {
+    return (y << 8) | (z << 4) | x
+}
+
+// `n` words with every bit set.
+fn ones(n: usize) -> List<u64> {
+    var out = List<u64>()
+    for _ in 0usize..n {
+        out.push(0xFFFFFFFFFFFFFFFFu64)
+    }
+    return out
+}
+
+// Stafford's variant 13 of the SplitMix64 finalizer.
+fn mix(z: u64) -> u64 {
+    var x = z
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBu64
+    return x ^ (x >> 31)
+}
+
+// A cheap random, a step of SplitMix64.
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.s = self.s + 0x9E3779B97F4A7C15u64
+        return mix(self.s)
+    }
+
+    // True one time in `n`.
+    fn one_in(mut self, n: u64) -> bool {
+        return self.next() % n == 0u64
+    }
+}
+
+// Whether bit `i` of `words` is set.
+fn bit(words: List<u64>, i: usize) -> bool {
+    return (words[i >> 6] >> u64(i & 63usize)) & 1u64 != 0u64
+}
+
+// The face lanes' bit for `y` and `t`, `t` its z, or x for north and south.
+fn face(faces: List<u64>, side: usize, y: usize, t: usize) -> bool {
+    return (faces[side * 4 + (y >> 2)] >> u64((y & 3usize) * 16 + t)) & 1u64 != 0u64
+}
+
+// A block at a time: whether the block at `i` is hidden.
+fn slow_hidden(classes: List<u8>, below: List<u64>, above: List<u64>, faces: List<u64>, top: i32, i: usize) -> bool {
+    if classes[i] & HIDES == 0u8 {
+        return false
+    }
+    let x = i & 15usize
+    let z = (i >> 4) & 15usize
+    let y = i >> 8
+    if i32.wrap(y) >= top {
+        return false
+    }
+    let west = if x > 0 { classes[i - 1] & COVERS != 0u8 } else { face(faces, 0, y, z) }
+    let east = if x < 15 { classes[i + 1] & COVERS != 0u8 } else { face(faces, 1, y, z) }
+    let north = if z > 0 { classes[i - 16] & COVERS != 0u8 } else { face(faces, 2, y, x) }
+    let south = if z < 15 { classes[i + 16] & COVERS != 0u8 } else { face(faces, 3, y, x) }
+    let down = if y > 0 { classes[i - 256] & COVERS != 0u8 } else { bit(below, (z << 4) | x) }
+    let up = if y < 15 { classes[i + 256] & COVERS != 0u8 } else { bit(above, (z << 4) | x) }
+    return west and east and north and south and down and up
+}
+
+fn random_words(d: mut Dice, n: usize, dense: u64) -> List<u64> {
+    var out = List<u64>()
+    for _ in 0usize..n {
+        // Mostly set, as stone is, so blocks are often covered.
+        var w = 0xFFFFFFFFFFFFFFFFu64
+        for _ in 0u64..dense {
+            w = w & d.next()
+        }
+        out.push(w | (d.next() & d.next()))
+    }
+    return out
+}
+
+// Random sections: the fast rule matches the slow one at every block.
+fn matches_slow() {
+    var d = Dice { s: 42u64 }
+    for round in 0..200 {
+        var classes = List<u8>()
+        for _ in 0usize..4096 {
+            var c = 0u8
+            if not d.one_in(6u64) {
+                c = c | COVERS
+            }
+            if d.one_in(3u64) {
+                c = c | HIDES
+            }
+            classes.push(c)
+        }
+        let below = random_words(mut d, 4, 1u64)
+        let above = random_words(mut d, 4, 1u64)
+        let faces = random_words(mut d, 16, 1u64)
+        let top = if round % 5 == 0 { round % 17 } else { 16 }
+        var covers = List<u64>()
+        var hides = List<u64>()
+        _ = bits_of(classes, 0u64, mut covers)
+        _ = bits_of(classes, 1u64, mut hides)
+        for i in 0usize..4096 {
+            check_true(bit(covers, i) == (classes[i] & COVERS != 0u8), "covers bit {i}")
+            check_true(bit(hides, i) == (classes[i] & HIDES != 0u8), "hides bit {i}")
+        }
+        var out = List<u64>()
+        let any = covered(hides, covers, below, above, faces, top, mut out)
+        var slow_any = false
+        for i in 0usize..4096 {
+            let want = slow_hidden(classes, below, above, faces, top, i)
+            slow_any = slow_any or want
+            if bit(out, i) != want {
+                panic("round {round}: block {i} (x {i & 15usize}, z {(i >> 4) & 15usize}, y {i >> 8}) hidden {bit(out, i)}, want {want}")
+            }
+        }
+        check_true(any == slow_any, "round {round}: any")
+    }
+}
+
+// A section of stone with an ore in its middle, one at its edge, one beside air, and a chest.
+fn hosts() {
+    // States: 0 air, 1 stone, 2 granite, 3 deepslate, 4 diamond ore, 5 chest, 6 iron ore.
+    let flags: List<u32> = [1u32, 128u32, 128u32, 128u32, 128u32, 256u32, 128u32]
+    let hide = AntiXray.new(Setup { max_y: 64, hidden: [4u32, 5u32, 6u32], lava: [], low: 3u32, high: 1u32, split: 0 }, flags)
+    check_true(hide.covers(1u32) and hide.covers(4u32) and not hide.covers(0u32) and not hide.covers(5u32), "covers")
+    check_true(hide.hides(4u32) and hide.hides(5u32) and not hide.hides(1u32) and not hide.hides(0u32), "hides")
+    check_true(hide.class(0u32) & AIRY != 0u8, "air")
+    check(i64(hide.class(99u32)), 0, String("a state past the table"))
+    // Granite around (5, 5, 5): it's sent as the dimension's stone all the same.
+    var states: List<u32> = [1u32; 4096]
+    states[at(5, 5, 5)] = 4u32
+    states[at(4, 5, 5)] = 2u32
+    states[at(6, 5, 5)] = 2u32
+    states[at(5, 4, 5)] = 2u32
+    // An ore with only ores beside it. The ores around it have stone beside them.
+    for dy in 1usize..4 {
+        for dz in 8usize..11 {
+            for dx in 8usize..11 {
+                states[at(dx, dy, dz)] = 6u32
+            }
+        }
+    }
+    states[at(9, 2, 9)] = 4u32
+    // An ore beside air isn't covered.
+    states[at(12, 8, 12)] = 4u32
+    states[at(12, 9, 12)] = 0u32
+    // A chest in stone: hidden, though it covers nothing itself, with its entity.
+    states[at(2, 12, 2)] = 5u32
+    var classes = List<u8>()
+    for s in states {
+        classes.push(hide.class(s))
+    }
+    var covers = List<u64>()
+    var hides = List<u64>()
+    _ = bits_of(classes, 0u64, mut covers)
+    check_true(bits_of(classes, 1u64, mut hides), "something to hide")
+    let below = ones(4)
+    let above = ones(4)
+    let faces = ones(16)
+    var out = List<u64>()
+    check_true(covered(hides, covers, below, above, faces, 16, mut out), "covered")
+    check_true(bit(out, at(5, 5, 5)) and bit(out, at(9, 2, 9)) and bit(out, at(8, 2, 9)), "ores covered")
+    check_true(not bit(out, at(12, 8, 12)), "ore beside air")
+    check_true(bit(out, at(2, 12, 2)), "chest in stone")
+    check_true(not bit(out, at(2, 13, 2)) and not bit(out, at(3, 12, 2)), "stone isn't hidden")
+    var sent = states.copy()
+    var entities = List<i32>()
+    let (gone, drained) = swap(hide, out, mut sent, classes, 16, 1000, mut entities)
+    check(i64(gone), 0, String("no block sent as air"))
+    check(i64(drained), 0, String("no fluid"))
+    check(i64(sent[at(5, 5, 5)]), 1, String("an ore in granite is sent as the dimension's stone"))
+    check(i64(sent[at(9, 2, 9)]), 1, String("an ore with only ores beside it is sent as stone"))
+    check(i64(sent[at(8, 2, 9)]), 1, String("an ore beside stone is sent as stone"))
+    check(i64(sent[at(12, 8, 12)]), 4, String("an ore beside air isn't covered"))
+    check(i64(sent[at(2, 12, 2)]), 1, String("a chest in stone is sent as stone"))
+    check(i64.wrap(entities.len()), 1, String("the chest's entity left out"))
+    check(i64(entities[0]), i64.wrap(1000 + at(2, 12, 2)), String("its key"))
+}
+
+// Above `max_y`'s layer nothing is hidden, and a hidden block with an entity is listed for its
+// entity to be left out.
+fn tops_and_entities() {
+    let flags: List<u32> = [1u32, 128u32, 128u32 | 256u32]
+    let xray = AntiXray.new(Setup { max_y: 64, hidden: [2u32], lava: [], low: 1u32, high: 1u32, split: 0 }, flags)
+    var states: List<u32> = [1u32; 4096]
+    states[(3usize << 8) | (3usize << 4) | 3usize] = 2u32
+    states[(12usize << 8) | (3usize << 4) | 3usize] = 2u32
+    var classes = List<u8>()
+    for s in states {
+        classes.push(xray.class(s))
+    }
+    var covers = List<u64>()
+    var hides = List<u64>()
+    _ = bits_of(classes, 0u64, mut covers)
+    _ = bits_of(classes, 1u64, mut hides)
+    let planes = ones(16)
+    var out = List<u64>()
+    check_true(covered(hides, covers, planes, planes, planes, 8, mut out), "the lower one")
+    check_true(bit(out, (3usize << 8) | (3usize << 4) | 3usize), "below the top")
+    check_true(not bit(out, (12usize << 8) | (3usize << 4) | 3usize), "above the top")
+    var entities = List<i32>()
+    _ = swap(xray, out, mut states, classes, 0, 4096, mut entities)
+    check(i64.wrap(entities.len()), 1, String("one entity left out"))
+    check(i64(entities[0]), i64(4096 + ((3 << 8) | (3 << 4) | 3)), String("its key"))
+}
+
+fn block_id(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn state(name: str) -> u32 {
+    let b = block_id(name)
+    return first_states()[b] + default_offsets()[b]
+}
+
+// Every state of the block `name`.
+fn states_of(name: str) -> List<u32> {
+    let b = block_id(name)
+    let firsts = first_states()
+    var out = List<u32>()
+    for s in firsts[b]..firsts[b + 1] {
+        out.push(s)
+    }
+    return out
+}
+
+// Each section's counts and block states, read back from a chunk packet's sections.
+fn read_sections(data: own List<u8>, registry: u32) -> List<(i32, i32, List<u32>)> ! DecodeError {
+    var r = Reader.new(data)
+    var out = List<(i32, i32, List<u32>)>()
+    while r.left() != 0 {
+        let non_empty = i32(try r.i16())
+        let fluid = i32(try r.i16())
+        let blocks = try read_container(mut r, 4096usize, 8, registry)
+        _ = try read_container(mut r, BIOME_ENTRIES, BIOME_MAX_BITS, 1u32 << 20)
+        out.push((non_empty, fluid, blocks))
+    }
+    return out
+}
+
+// A paletted container of `size` entries, as a chunk packet sends it.
+fn read_container(r: mut Reader, size: usize, most_local: i32, registry: u32) -> List<u32> ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        return [v; size]
+    }
+    var palette = List<u32>()
+    let local = i32(bits) <= most_local
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(st) => st,
+        err(_) => fail DecodeError { message: "a container doesn't read" },
+    }
+    var values = storage.values()
+    if local {
+        for i in 0..values.len() {
+            values[i] = palette[usize(values[i])]
+        }
+    }
+    for v in values {
+        if v >= registry {
+            fail DecodeError { message: "a state {v} past the registry" }
+        }
+    }
+    return values
+}
+
+// A chunk of stone from the bottom of the world to y 15, at `cx`, `cz`.
+fn stone_chunk(table: BlockStates, stone: u32) -> Chunk {
+    var c = Chunk.new(table, -64, 24, 0)
+    for y in -64..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                _ = c.set_block(table, x, y, z, stone)
+            }
+        }
+    }
+    return c
+}
+
+// A whole chunk hidden as a packet sends it, with chunks beside it on two sides of four, read
+// back block by block.
+fn chunk_hiding() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let stone = state("stone")
+    let deepslate = state("deepslate")
+    let granite = state("granite")
+    let diamond = state("diamond_ore")
+    let chest = state("chest")
+    var hidden = states_of("diamond_ore")
+    hidden.extend(states_of("chest"))
+    let xray = AntiXray.new(Setup { max_y: 16, hidden: [], traced: hidden, lava: [], low: deepslate, high: stone, split: 0, near: 3 }, flags)
+    var c = stone_chunk(table, stone)
+    // Covered in stone: hidden, sent as stone.
+    _ = c.set_block(table, 5, -30, 5, diamond)
+    // At the west side, beside the west chunk's stone: hidden.
+    _ = c.set_block(table, 0, 10, 7, diamond)
+    // At the east side, where there's no chunk: covered, so hidden.
+    _ = c.set_block(table, 15, 10, 7, diamond)
+    // At the north side, beside air in the north chunk: not covered, but sent as stone till a
+    // player sees it.
+    _ = c.set_block(table, 7, 10, 0, diamond)
+    // At the bottom of the world, which covers it: hidden.
+    _ = c.set_block(table, 8, -64, 8, diamond)
+    // Under the air above y 15: the same.
+    _ = c.set_block(table, 8, 15, 8, diamond)
+    // At the bottom of a section, under stone of the one below: hidden.
+    _ = c.set_block(table, 4, 0, 4, diamond)
+    // A chest in stone: hidden, its entity left out.
+    _ = c.set_block(table, 3, 3, 3, chest)
+    let west = stone_chunk(table, stone)
+    var north = stone_chunk(table, stone)
+    _ = north.set_block(table, 7, 10, 15, AIR_STATE)
+    var around = List<Shared<Chunk>?>()
+    around.push(some(Shared(west)))
+    around.push(none)
+    around.push(some(Shared(north)))
+    around.push(none)
+    var out = List<u8>()
+    var scratch = Scratch()
+    let entities = c.write_sections_hidden(mut out, xray, around, mut scratch, Sky())
+    var plain = List<u8>()
+    c.write_sections(mut plain)
+    let got = read_sections(out, table.len())!
+    let want = read_sections(plain, table.len())!
+    check(i64.wrap(got.len()), 24, String("sections"))
+    let hidden_at: List<(i32, i32, i32)> = [(5, -30, 5), (0, 10, 7), (15, 10, 7), (7, 10, 0), (8, -64, 8), (8, 15, 8), (4, 0, 4), (3, 3, 3)]
+    for i in 0usize..24 {
+        let (ne, fl, blocks) = got[i].copy()
+        let (wne, wfl, wblocks) = want[i].copy()
+        check(i64(ne), i64(wne), "section {i}'s blocks")
+        check(i64(fl), i64(wfl), "section {i}'s fluids")
+        for j in 0usize..4096 {
+            let x = i32.wrap(j & 15usize)
+            let z = i32.wrap((j >> 4) & 15usize)
+            let y = -64 + i32.wrap(i) * 16 + i32.wrap(j >> 8)
+            var is_hidden = false
+            for (hx, hy, hz) in hidden_at {
+                if hx == x and hy == y and hz == z {
+                    is_hidden = true
+                }
+            }
+            if is_hidden {
+                // The dimension's stone for its height: deepslate below the split, y 0.
+                let host = if y < 0 { deepslate } else { stone }
+                check(i64(blocks[j]), i64(host), "the block at {x}, {y}, {z} sent as the dimension's stone")
+            } else {
+                check(i64(blocks[j]), i64(wblocks[j]), "the block at {x}, {y}, {z} sent as it is")
+            }
+        }
+    }
+    check(i64.wrap(entities.len()), 1, String("one entity left out"))
+    let chest_key = 4 * 4096 + ((3 << 8) | (3 << 4) | 3)
+    check(i64(entities[0]), i64(chest_key), String("the chest's"))
+    // Nothing to hide: the same blocks as the plain packet.
+    let plain_chunk = stone_chunk(table, stone)
+    var a = List<u8>()
+    var b = List<u8>()
+    _ = plain_chunk.write_sections_hidden(mut a, xray, around, mut scratch, Sky())
+    plain_chunk.write_sections(mut b)
+    check_true(a == b, "a chunk with nothing to hide is sent as it is, byte for byte")
+    // A section that hides nothing is sent as it is, its palette in its own order.
+    var first = stone_chunk(table, stone)
+    _ = first.set_block(table, 1, 1, 1, granite)
+    _ = first.set_block(table, 2, 2, 2, deepslate)
+    // The section from y 0 up only, so the rest are the same.
+    var second = stone_chunk(table, stone)
+    for put in [deepslate, granite] {
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    _ = second.set_block(table, x, y, z, put)
+                }
+            }
+        }
+    }
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let put = if x == 1 and y == 1 and z == 1 { granite } else if x == 2 and y == 2 and z == 2 { deepslate } else { stone }
+                _ = second.set_block(table, x, y, z, put)
+            }
+        }
+    }
+    var fa = List<u8>()
+    var fb = List<u8>()
+    _ = first.write_sections_hidden(mut fa, xray, around, mut scratch, Sky())
+    _ = second.write_sections_hidden(mut fb, xray, around, mut scratch, Sky())
+    var pa = List<u8>()
+    var pb = List<u8>()
+    first.write_sections(mut pa)
+    second.write_sections(mut pb)
+    check_true(fa == pa and fb == pb, "a section that hides nothing wasn't sent as it is")
+    check_true(fa != fb, "the two orders should give two palettes")
+}
+
+// The blocks of `c`'s sections as a packet sends them:
+// each hidden block's index set to its stone's in the section as it's kept, or the section written
+// from its values where that can't be. Read back, they're `plain`'s, but those at `swaps`, as
+// the block given; the counts are `plain`'s too, as only ores and a chest are hidden here.
+fn sent_as(c: Chunk, plain: Chunk, xray: AntiXray, table: BlockStates, swaps: List<(i32, i32, i32, u32)>) -> List<i32> {
+    var around = List<Shared<Chunk>?>()
+    for _ in 0..4 {
+        around.push(none)
+    }
+    var out = List<u8>()
+    var scratch = Scratch()
+    let entities = c.write_sections_hidden(mut out, xray, around, mut scratch, Sky())
+    var want = List<u8>()
+    plain.write_sections(mut want)
+    let got = read_sections(out, table.len())!
+    let wanted = read_sections(want, table.len())!
+    check(i64.wrap(got.len()), i64.wrap(wanted.len()), String("sections"))
+    for i in 0usize..got.len() {
+        let (ne, fl, blocks) = got[i].copy()
+        let (wne, wfl, wblocks) = wanted[i].copy()
+        check(i64(ne), i64(wne), "section {i}'s blocks")
+        check(i64(fl), i64(wfl), "section {i}'s fluids")
+        for j in 0usize..4096 {
+            let x = i32.wrap(j & 15usize)
+            let z = i32.wrap((j >> 4) & 15usize)
+            let y = -64 + i32.wrap(i) * 16 + i32.wrap(j >> 8)
+            var want_here = wblocks[j]
+            for (sx, sy, sz, put) in swaps {
+                if sx == x and sy == y and sz == z {
+                    want_here = put
+                }
+            }
+            check(i64(blocks[j]), i64(want_here), "the block at {x}, {y}, {z}")
+        }
+    }
+    return entities
+}
+
+// A section that hides something is sent as it's kept,
+// its hidden blocks as stone, and a kind only hidden blocks were of left out of its palette, so
+// it's the same bytes as the section with stone there; one whose palette has no stone it needs,
+// or that would be left with 16 kinds at 8 bits, written from its values instead.
+fn patched() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let stone = state("stone")
+    let deepslate = state("deepslate")
+    let granite = state("granite")
+    let diamond = state("diamond_ore")
+    let chest = state("chest")
+    let air = AIR_STATE
+    var hidden = states_of("diamond_ore")
+    hidden.extend(states_of("chest"))
+    let xray = AntiXray.new(Setup { max_y: 64, hidden: hidden, lava: [], low: deepslate, high: stone, split: 0 }, flags)
+    // A diamond and a chest covered in stone from y 0 up: the same bytes as granite and stone.
+    var c = stone_chunk(table, stone)
+    var p = stone_chunk(table, stone)
+    _ = c.set_block(table, 1, 1, 1, granite)
+    _ = c.set_block(table, 8, 8, 8, diamond)
+    _ = c.set_block(table, 3, 3, 3, chest)
+    _ = p.set_block(table, 1, 1, 1, granite)
+    var around = List<Shared<Chunk>?>()
+    for _ in 0..4 {
+        around.push(none)
+    }
+    var got = List<u8>()
+    var want = List<u8>()
+    var scratch = Scratch()
+    let entities = c.write_sections_hidden(mut got, xray, around, mut scratch, Sky())
+    p.write_sections(mut want)
+    check_true(got == want, "a section hiding a diamond and a chest wasn't the bytes of one with stone there")
+    check(i64.wrap(entities.len()), 1, String("one entity left out"))
+    check(i64(entities[0]), i64(4 * 4096 + ((3 << 8) | (3 << 4) | 3)), String("the chest's"))
+    // Below 0, where deepslate is the stone: a section with deepslate and one diamond seen and
+    // one covered keeps the diamond; one with no deepslate is written from its values; one of 23
+    // kinds at 8 bits keeps them less the diamond, and one of 17 is written from its values.
+    var d = stone_chunk(table, stone)
+    var q = stone_chunk(table, stone)
+    var swaps = List<(i32, i32, i32, u32)>()
+    for (x, y, z, put) in [(0, -48, 0, deepslate), (8, -40, 9, air), (8, -40, 8, diamond), (2, -36, 2, granite)] {
+        _ = d.set_block(table, x, y, z, put)
+        _ = q.set_block(table, x, y, z, put)
+    }
+    _ = d.set_block(table, 4, -44, 4, diamond)
+    swaps.push((4, -44, 4, deepslate))
+    // No deepslate in the section from y -64.
+    _ = d.set_block(table, 5, -60, 5, diamond)
+    swaps.push((5, -60, 5, deepslate))
+    let names: [str; 20] = ["granite", "diorite", "andesite", "tuff", "calcite", "dirt", "gravel", "sand", "cobblestone", "oak_planks", "spruce_planks", "birch_planks", "bricks", "clay", "terracotta", "white_wool", "orange_wool", "magenta_wool", "netherrack", "end_stone"]
+    for k in 0..20 {
+        let put = state(names[usize.wrap(k)])
+        _ = d.set_block(table, k % 16, -32, k / 16, put)
+        _ = q.set_block(table, k % 16, -32, k / 16, put)
+        // 14 of them, with stone, deepslate and a diamond, in the section from y -16.
+        if k < 14 {
+            _ = d.set_block(table, k, -16, 0, put)
+            _ = q.set_block(table, k, -16, 0, put)
+        }
+    }
+    for (x, y, z) in [(0, -30, 0), (0, -14, 0)] {
+        _ = d.set_block(table, x, y, z, deepslate)
+        _ = q.set_block(table, x, y, z, deepslate)
+    }
+    _ = d.set_block(table, 8, -24, 8, diamond)
+    swaps.push((8, -24, 8, deepslate))
+    _ = d.set_block(table, 8, -8, 8, diamond)
+    swaps.push((8, -8, 8, deepslate))
+    _ = sent_as(d, q, xray, table, swaps)
+}
+
+// A section of 5 to 8 kinds, kept at 3 bits a block, 21 a word, read a word at a time: its
+// values, its classes and the 4-bit longs it's sent as are those of the container it was made
+// from.
+fn three_bits() {
+    let registry = 30000u32
+    let strategy = Strategy.block_states(registry)
+    var d = Dice { s: 0x3B1Du64 }
+    var table = List<u8>()
+    for v in 0u32..registry {
+        table.push(u8.wrap(v % 251u32))
+    }
+    for many in 5u64..9u64 {
+        var values = List<u32>()
+        for _ in 0usize..4096 {
+            values.push(u32.wrap(100u64 + (d.next() % many) * 977u64))
+        }
+        let made = PalettedContainer.from_values(values[0], strategy, values)
+        let c = BlockContainer.from_paletted(made, strategy)
+        check(i64(c.bits()), 3, "{many} kinds' bits")
+        var got = List<u32>()
+        c.values_into(mut got)
+        check_true(got == values, "{many} kinds' values")
+        var mapped = List<u8>()
+        c.map_into(table, mut mapped)
+        for i in 0usize..4096 {
+            check(i64(mapped[i]), i64(table[usize(values[i])]), "{many} kinds' class at {i}")
+        }
+        var sent = List<u8>()
+        c.write_aligned(mut sent)
+        var r = Reader.new(sent)
+        check_true(read_container(mut r, 4096usize, 8, registry)! == values, "{many} kinds as sent")
+    }
+}
+
+// What `kind_of` hides: terrain never, anything else where it's covered, and what gives something
+// away where it's seen too.
+fn kinds() {
+    let solid = SOLID_RENDER
+    check(i64(kind_of(String("minecraft:stone"), solid, false)), 0, String("stone"))
+    check(i64(kind_of(String("minecraft:red_terracotta"), solid, false)), 0, String("terracotta"))
+    check(i64(kind_of(String("minecraft:air"), AIR, false)), 0, String("air"))
+    check(i64(kind_of(String("minecraft:water"), 0u32, false)), 0, String("water"))
+    check(i64(kind_of(String("minecraft:oak_planks"), solid, false)), i64(HIDES), String("planks, hidden only where covered"))
+    check(i64(kind_of(String("minecraft:white_glazed_terracotta"), solid, false)), i64(HIDES), String("glazed terracotta"))
+    let both = i64(HIDES | TRACED)
+    for name in ["minecraft:coal_ore", "minecraft:deepslate_diamond_ore", "minecraft:ancient_debris", "minecraft:raw_iron_block", "minecraft:amethyst_cluster", "minecraft:budding_amethyst", "minecraft:waxed_oxidized_copper_bulb", "minecraft:prismarine_bricks", "minecraft:sea_lantern", "minecraft:sculk_sensor", "minecraft:sculk_catalyst", "minecraft:sculk_shrieker", "minecraft:tuff_brick_stairs", "minecraft:chiseled_tuff", "minecraft:wall_torch", "minecraft:soul_lantern", "minecraft:candle", "minecraft:powered_rail", "minecraft:ladder", "minecraft:cobweb", "minecraft:mossy_cobblestone", "minecraft:obsidian", "minecraft:end_portal_frame", "minecraft:bookshelf"] {
+        check(i64(kind_of(String(name), 0u32, false)), both, String(name))
+    }
+    check(i64(kind_of(String("minecraft:decorated_pot"), BLOCK_ENTITY, false)), both, String("a block with an entity"))
+    check(i64(kind_of(String("minecraft:emerald_block"), solid, true)), both, String("a tagged block"))
+    check(i64(kind_of(String("minecraft:torchflower"), 0u32, false)), i64(HIDES), String("a torchflower isn't a torch"))
+    // Sculk, its veins and a geode's amethyst blocks, hidden only where covered: the deep dark's
+    // biomes are in every chunk's packet, and a geode's budding amethyst is still traced.
+    for name in ["minecraft:sculk", "minecraft:sculk_vein", "minecraft:amethyst_block"] {
+        check(i64(kind_of(String(name), SOLID_RENDER, false)), i64(HIDES), String(name))
+    }
+    // The Nether's open ores, hidden only where covered, though one is in a tag of ores.
+    check(i64(kind_of(String("minecraft:nether_quartz_ore"), solid, false)), i64(HIDES), String("nether quartz ore"))
+    check(i64(kind_of(String("minecraft:nether_gold_ore"), solid, true)), i64(HIDES), String("nether gold ore"))
+    check(i64(kind_of(String("minecraft:moving_piston"), BLOCK_ENTITY, false)), 0, String("a moving piston"))
+    check(i64(kind_of(String("minecraft:infested_stone"), solid, false)), 0, String("an infested block, which takes the plain one's class"))
+}
+
+// What's still hidden where it's seen in a dimension without sky light: the ores but the
+// Nether's own, the containers and the spawners; the rest is sent as it is where it's open.
+fn dark_kinds() {
+    for name in ["minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest", "minecraft:copper_chest", "minecraft:barrel", "minecraft:red_shulker_box", "minecraft:hopper", "minecraft:spawner", "minecraft:trial_spawner", "minecraft:vault", "minecraft:ancient_debris", "minecraft:diamond_ore", "minecraft:decorated_pot", "minecraft:oak_shelf"] {
+        check(i64(if dark_kept(String(name)) { 1 } else { 0 }), 1, "{name} kept in the dark")
+    }
+    for name in ["minecraft:obsidian", "minecraft:crying_obsidian", "minecraft:end_gateway", "minecraft:end_portal", "minecraft:end_portal_frame", "minecraft:gilded_blackstone", "minecraft:lantern", "minecraft:soul_lantern", "minecraft:gold_block", "minecraft:nether_quartz_ore", "minecraft:nether_gold_ore", "minecraft:bookshelf", "minecraft:oak_sign"] {
+        check(i64(if dark_kept(String(name)) { 1 } else { 0 }), 0, "{name} sent as it is in the dark")
+    }
+}
+
+// A block that isn't covered and isn't a full cube is sent as air, or water where it holds a
+// fluid; a full cube as its host.
+fn open_blocks() {
+    // States: 0 air, 1 stone, 2 chest, 3 waterlogged chest, 4 diamond ore, 5 water.
+    let flags: List<u32> = [1u32, 128u32, 256u32, 256u32 | 4u32, 128u32, 4u32]
+    let xray = AntiXray.new(Setup { hidden: [], traced: [2u32, 3u32, 4u32], lava: [], low: 1u32, high: 1u32, split: 0, near: 3, water: 5u32 }, flags)
+    var states: List<u32> = [1u32; 4096]
+    states[at(1, 1, 1)] = 2u32
+    states[at(3, 3, 3)] = 3u32
+    states[at(5, 5, 5)] = 4u32
+    var classes = List<u8>()
+    for s in states {
+        classes.push(xray.class(s))
+    }
+    var seen: List<u64> = [0u64; 64]
+    for i in [at(1, 1, 1), at(3, 3, 3), at(5, 5, 5)] {
+        seen[i >> 6] = seen[i >> 6] | (1u64 << u64(i & 63usize))
+    }
+    var entities = List<i32>()
+    let (gone, drained) = swap(xray, seen, mut states, classes, 0, 0, mut entities, true)
+    check(i64(states[at(1, 1, 1)]), 0, String("a chest in the open sent as air"))
+    check(i64(states[at(3, 3, 3)]), 5, String("a waterlogged chest sent as water"))
+    check(i64(states[at(5, 5, 5)]), 1, String("an ore in the open sent as stone"))
+    check(i64(gone), 1, String("one block fewer"))
+    check(i64(drained), 0, String("the fluids as they were"))
+    check(i64.wrap(entities.len()), 2, String("both chests' entities left out"))
+}
+
+// No state that gives off light is hidden, though it's named to be, everywhere and where it's
+// seen: its block light's peak in its block would give it away under any disguise. Every state of
+// every block, by the generated flags, each named hidden and traced: those that give off light
+// are neither, and those that don't, air aside, are both, so a furnace or redstone ore unlit, a
+// trial spawner inactive, stays hidden.
+fn lights_shown() {
+    let flags = state_flags()
+    var all = List<u32>()
+    for i in 0usize..flags.len() {
+        all.push(u32.wrap(i))
+    }
+    let xray = AntiXray.new(Setup { hidden: all.copy(), traced: all.copy(), lava: [], low: 1u32, high: 1u32, split: 0, near: 1, water: 1u32 }, flags.copy())
+    var lit = 0
+    for i in 0usize..flags.len() {
+        let c = xray.class(u32.wrap(i))
+        if (flags[i] >> LIGHT_EMISSION_SHIFT) & 15u32 != 0u32 {
+            lit += 1
+            check(i64(c & (HIDES | TRACED)), 0, "state {i}, which gives off light, hidden")
+        } else if flags[i] & AIR == 0u32 {
+            check(i64(c & (HIDES | TRACED)), i64(HIDES | TRACED), "state {i}, which gives off no light, not hidden")
+        }
+    }
+    check_true(lit > 0, String("no state gives off light"))
+    let unlit = state("furnace")
+    check_true(xray.hides(unlit), String("an unlit furnace not hidden"))
+    check_true(not xray.hides(unlit - 1u32), String("a lit furnace hidden"))
+    // The blocks an operator named hidden in every state, those that give off light too; every
+    // other state that does still not, and air still never.
+    var named = states_of("vault")
+    named.extend(states_of("trial_spawner"))
+    let naming = AntiXray.new(Setup { hidden: all.copy(), traced: all.copy(), named: named.copy(), lava: [], low: 1u32, high: 1u32, split: 0, near: 1, water: 1u32 }, flags.copy())
+    var named_lit = 0
+    for i in 0usize..flags.len() {
+        let c = naming.class(u32.wrap(i))
+        if flags[i] & AIR != 0u32 {
+            check(i64(c & (HIDES | TRACED)), 0, "air state {i} hidden with blocks named")
+        } else if named.contains(u32.wrap(i)) {
+            if (flags[i] >> LIGHT_EMISSION_SHIFT) & 15u32 != 0u32 {
+                named_lit += 1
+            }
+            check(i64(c & (HIDES | TRACED)), i64(HIDES | TRACED), "state {i} of a block named not hidden")
+        } else if (flags[i] >> LIGHT_EMISSION_SHIFT) & 15u32 != 0u32 {
+            check(i64(c & (HIDES | TRACED)), 0, "state {i}, which gives off light and isn't named, hidden")
+        } else {
+            check(i64(c & (HIDES | TRACED)), i64(HIDES | TRACED), "state {i}, which gives off no light, not hidden with blocks named")
+        }
+    }
+    check_true(named_lit > 0, String("no state of a vault or trial spawner gives off light"))
+    check_true(not naming.hides(unlit - 1u32), String("a lit furnace hidden with vaults and trial spawners named"))
+    // The same with nothing named: no state of either that gives off light hidden.
+    for st in named {
+        if (flags[usize(st)] >> LIGHT_EMISSION_SHIFT) & 15u32 != 0u32 {
+            check_true(not xray.hides(st), "state {st} of a vault or trial spawner, which gives off light, hidden with nothing named")
+        }
+    }
+}
+
+// A trial spawner in a state that gives off light, covered and beside a dark pocket: with it
+// named, both hidden, the covered one sent as the ground and the open one as another but to a
+// player near, and sent as it is in daylight; with nothing named, both sent as they are.
+fn named_lights() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let stone = state("stone")
+    let water = state("water")
+    var lit = AIR_STATE
+    for st in states_of("trial_spawner") {
+        if lit == AIR_STATE and (flags[usize(st)] >> LIGHT_EMISSION_SHIFT) & 15u32 != 0u32 {
+            lit = st
+        }
+    }
+    check_true(lit != AIR_STATE, String("no trial spawner state gives off light"))
+    var c = stone_chunk(table, stone)
+    _ = c.set_block(table, 7, 10, 7, AIR_STATE)
+    _ = c.set_block(table, 6, 10, 7, lit)
+    _ = c.set_block(table, 3, 3, 3, lit)
+    var around = List<Shared<Chunk>?>()
+    for _ in 0..4 {
+        around.push(none)
+    }
+    let spawners = states_of("trial_spawner")
+    for named in [true, false] {
+        let xray = AntiXray.new(Setup { hidden: [], traced: spawners.copy(), named: if named { spawners.copy() } else { List<u32>() }, lava: [], low: stone, high: stone, split: 0, near: 3, air: AIR_STATE, water: water }, flags.copy())
+        var scratch = Scratch()
+        var out = List<u8>()
+        _ = c.write_sections_hidden(mut out, xray, around, mut scratch, sky_with(5usize, 0u8))
+        var got = read_sections(out.copy(), table.len())!
+        let buried = got[4].2[at(3usize, 3usize, 3usize)]
+        let open = got[4].2[at(6usize, 10usize, 7usize)]
+        if named {
+            check(i64(buried), i64(stone), String("the named trial spawner, covered, not sent as the ground"))
+            check_true(open != lit, String("the named trial spawner beside the dark pocket sent as it is"))
+            check_true(scratch.opened.contains(4 * 4096 + i32.wrap(at(6usize, 10usize, 7usize))), String("the named trial spawner in the dark wasn't noted for a player near"))
+            out.clear()
+            _ = c.write_sections_hidden(mut out, xray, around, mut scratch, sky_with(5usize, 1u8))
+            got = read_sections(out.copy(), table.len())!
+            check(i64(got[4].2[at(6usize, 10usize, 7usize)]), i64(lit), String("the named trial spawner in daylight not sent as it is"))
+            check(i64(got[4].2[at(3usize, 3usize, 3usize)]), i64(stone), String("the named trial spawner, covered, in daylight not sent as the ground"))
+        } else {
+            check(i64(buried), i64(lit), String("a lit trial spawner, covered, hidden with nothing named"))
+            check(i64(open), i64(lit), String("a lit trial spawner beside the dark pocket hidden with nothing named"))
+        }
+    }
+    println("ok named_lights")
+}
+
+// What a covered block is sent as: the dimension's stone for its height, wherever it is, the
+// lower one below the split and the upper from it, in a section the split runs through too.
+fn host_fallbacks() {
+    // States: 0 air, 1 stone, 2 sand, 3 deepslate, 4 chest, 5 oak planks, hidden where covered.
+    let flags: List<u32> = [1u32, 128u32, 128u32, 128u32, 256u32, 128u32]
+    let xray = AntiXray.new(Setup { hidden: [4u32, 5u32], lava: [], low: 3u32, high: 1u32, split: 8 }, flags)
+    check_true(xray.host(7) == 3u32 and xray.host(8) == 1u32 and xray.host(-60) == 3u32 and xray.host(100) == 1u32, "the stone by height")
+    // Chests in sand, from y 0: those below y 8 sent as deepslate, those from it as stone.
+    var beach: List<u32> = [2u32; 4096]
+    beach[at(4, 4, 4)] = 4u32
+    beach[at(4, 12, 4)] = 4u32
+    var classes = List<u8>()
+    for st in beach {
+        classes.push(xray.class(st))
+    }
+    var out: List<u64> = [0u64; 64]
+    for i in [at(4, 4, 4), at(4, 12, 4)] {
+        out[i >> 6] = out[i >> 6] | (1u64 << u64(i & 63usize))
+    }
+    var sent = beach.copy()
+    var entities = List<i32>()
+    _ = swap(xray, out, mut sent, classes, 0, 0, mut entities)
+    check(i64(sent[at(4, 4, 4)]), 3, String("a chest below the split is sent as deepslate"))
+    check(i64(sent[at(4, 12, 4)]), 1, String("a chest above the split is sent as stone"))
+    check(i64.wrap(entities.len()), 2, String("both chests' entities left out"))
+    // A section wholly below the split, and one wholly above it.
+    var low = beach.copy()
+    _ = swap(xray, out, mut low, classes, -64, 0, mut entities)
+    check_true(low[at(4, 4, 4)] == 3u32 and low[at(4, 12, 4)] == 3u32, "a section below the split")
+    var high = beach.copy()
+    _ = swap(xray, out, mut high, classes, 64, 0, mut entities)
+    check_true(high[at(4, 4, 4)] == 1u32 and high[at(4, 12, 4)] == 1u32, "a section above the split")
+}
+
+// An infested block is sent as the plain one wherever it is, and takes the plain one's class.
+fn infested() {
+    // States: 0 air, 1 stone, 2 infested stone, 3 diamond ore.
+    let flags: List<u32> = [1u32, 128u32, 128u32, 128u32]
+    let xray = AntiXray.new(Setup { hidden: [3u32], lava: [], plain: [(2u32, 1u32)], low: 1u32, high: 1u32, split: 0 }, flags)
+    check_true(xray.disguises and xray.plain_of(2u32) == 1u32 and xray.plain_of(3u32) == 3u32, "plain_of")
+    check_true(xray.class(2u32) & COVERS != 0u8 and not xray.hides(2u32), "an infested block's class")
+    var states: List<u32> = [1u32; 4096]
+    states[at(3, 3, 3)] = 2u32
+    states[at(4, 3, 3)] = 3u32
+    var classes = List<u8>()
+    for st in states {
+        classes.push(xray.class(st))
+    }
+    var disguised = List<u64>()
+    check_true(bits_of(classes, 7u64, mut disguised), "the infested block found")
+    // The diamond beside it, walled in by it and stone, is sent as stone, never as the infested one.
+    var covers = List<u64>()
+    var hides = List<u64>()
+    _ = bits_of(classes, 0u64, mut covers)
+    _ = bits_of(classes, 1u64, mut hides)
+    var out = List<u64>()
+    _ = covered(hides, covers, ones(4), ones(4), ones(16), 16, mut out)
+    var entities = List<i32>()
+    _ = swap(xray, out, mut states, classes, 0, 0, mut entities)
+    unmask(xray, disguised, mut states)
+    check(i64(states[at(3, 3, 3)]), 1, String("the infested block is sent as stone"))
+    check(i64(states[at(4, 3, 3)]), 1, String("the diamond beside it is sent as stone"))
+}
+
+// Every built-in block whose ID names a torch (not a torchflower), a chest, a ladder or a mossy
+// block (not an infested one, which is sent as the plain one) is hidden where it's seen, in each
+// of its states, as `kind_of` sorts it from its name and flags.
+fn variants() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let entries = builtin_entries(5)
+    let firsts = first_states()
+    var named = List<String>()
+    for b in 0usize..entries.len() {
+        let path = entries[b].copy()
+        let torch = path.contains("torch") and not path.contains("torchflower")
+        let mossy = path.contains("mossy") and not path.contains("infested")
+        if not (torch or mossy or path.contains("chest") or path.contains("ladder")) {
+            continue
+        }
+        for st in firsts[b]..firsts[b + 1] {
+            let k = kind_of("minecraft:{path}", table.flags(st), false)
+            check_true(k & TRACED != 0u8 and k & HIDES != 0u8, "{path}, state {st}, isn't hidden where it's seen")
+        }
+        named.push(path)
+    }
+    check_true(named.len() >= 28, "only {named.len()} torches, chests, ladders and mossy blocks were found")
+    println("variants: {named.len()} blocks: {named}")
+}
+
+// A chunk's sky light with every block of the light section `l` at `level`, and none sent for the
+// others, so those below it read as it does and those above as the open sky.
+fn sky_with(l: usize, level: u8) -> Sky {
+    var sky = Sky()
+    for k in 0usize..26 {
+        if k == l {
+            var bytes = List<u8>()
+            for _ in 0..2048 {
+                bytes.push(level | u8.wrap(u32(level) << 4))
+            }
+            sky.layers.push(bytes)
+        } else {
+            sky.layers.push(List<u8>())
+        }
+        sky.dark.push(false)
+    }
+    return sky
+}
+
+// With `near` (D2490), the traced kinds that aren't covered and no daylight reaches are sent as
+// another: a diamond beside a closed pocket of air as the ground, a chest beside it as air with
+// its block entity left out; any daylight at all sends both as they are; a covered diamond is
+// hidden either way; `Chunk.exposed` gives a player near the two and not the covered one; and a
+// chunk with nothing to hide is still sent as it is, byte for byte.
+fn near_hiding() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let stone = state("stone")
+    let deepslate = state("deepslate")
+    let diamond = state("diamond_ore")
+    let chest = state("chest")
+    var traced = states_of("diamond_ore")
+    traced.extend(states_of("chest"))
+    let water = state("water")
+    let xray = AntiXray.new(Setup { hidden: [], traced: traced, lava: [], low: deepslate, high: stone, split: 0, near: 3, air: AIR_STATE, water: water }, flags)
+    check_true(xray.open_too() and xray.near == 3 and xray.lit == 1, String("near's settings"))
+    var c = stone_chunk(table, stone)
+    _ = c.set_block(table, 7, 10, 7, AIR_STATE)
+    _ = c.set_block(table, 6, 10, 7, diamond)
+    _ = c.set_block(table, 8, 10, 7, chest)
+    _ = c.set_block(table, 3, 3, 3, diamond)
+    var around = List<Shared<Chunk>?>()
+    for _ in 0..4 {
+        around.push(none)
+    }
+    let chest_key = 4 * 4096 + i32.wrap(at(8usize, 10usize, 7usize))
+    var scratch = Scratch()
+    // In the dark.
+    var out = List<u8>()
+    let left = c.write_sections_hidden(mut out, xray, around, mut scratch, sky_with(5usize, 0u8))
+    var got = read_sections(out.copy(), table.len())!
+    check(i64(got[4].2[at(6usize, 10usize, 7usize)]), i64(stone), String("the diamond beside the dark pocket sent as the ground"))
+    check(i64(got[4].2[at(8usize, 10usize, 7usize)]), i64(AIR_STATE), String("the chest beside the dark pocket sent as air"))
+    check(i64(got[4].2[at(3usize, 3usize, 3usize)]), i64(stone), String("the covered diamond sent as the ground"))
+    check_true(left.contains(chest_key), String("the hidden chest's block entity was sent"))
+    // In the sky's dimmest light.
+    out.clear()
+    let lit_left = c.write_sections_hidden(mut out, xray, around, mut scratch, sky_with(5usize, 1u8))
+    got = read_sections(out.copy(), table.len())!
+    check(i64(got[4].2[at(6usize, 10usize, 7usize)]), i64(diamond), String("the diamond in daylight sent as it is"))
+    check(i64(got[4].2[at(8usize, 10usize, 7usize)]), i64(chest), String("the chest in daylight sent as it is"))
+    check(i64(got[4].2[at(3usize, 3usize, 3usize)]), i64(stone), String("the covered diamond in daylight sent as the ground"))
+    check_true(not lit_left.contains(chest_key), String("the chest in daylight had its block entity left out"))
+    // What a player near is sent.
+    // What the dark write noted as sent as another but to a player near, with the states.
+    out.clear()
+    _ = c.write_sections_hidden(mut out, xray, around, mut scratch, sky_with(5usize, 0u8))
+    check(i64.wrap(scratch.opened.len()), 2, String("blocks noted as sent as another"))
+    check_true(scratch.opened.contains(chest_key) and scratch.opened.contains(4 * 4096 + i32.wrap(at(6usize, 10usize, 7usize))), String("the blocks beside the pocket weren't noted"))
+    for k in 0usize..scratch.opened.len() {
+        check_true(scratch.opened_states[k] == (if scratch.opened[k] == chest_key { chest } else { diamond }), String("a block noted with another's state"))
+    }
+    let near = c.exposed(4usize, xray, around, mut scratch, sky_with(5usize, 0u8))
+    check_true(c.exposed(4usize, xray, around, mut scratch, sky_with(5usize, 1u8)).is_empty(), String("a block in daylight was found for a player near"))
+    check_true(near.contains(u16.wrap(at(6usize, 10usize, 7usize))) and near.contains(u16.wrap(at(8usize, 10usize, 7usize))), String("the blocks beside the pocket weren't sent a player near"))
+    check_true(not near.contains(u16.wrap(at(3usize, 3usize, 3usize))), String("the covered diamond was sent a player near"))
+    check(i64.wrap(near.len()), 2, String("blocks sent a player near"))
+    // As the section's kept, patched, the counts and every block those of the chunk with what
+    // they're sent as there; a waterlogged chest beside water sent as water; and a chest beside
+    // glass, in a section with no air, written from its values.
+    var wet_chest = chest
+    for st in states_of("chest") {
+        if xray.class(st) & 8u8 != 0u8 {
+            wet_chest = st
+        }
+    }
+    check_true(wet_chest != chest, String("no waterlogged chest"))
+    var plain = stone_chunk(table, stone)
+    _ = plain.set_block(table, 7, 10, 7, AIR_STATE)
+    _ = plain.set_block(table, 6, 10, 7, stone)
+    _ = plain.set_block(table, 8, 10, 7, AIR_STATE)
+    _ = c.set_block(table, 12, 12, 12, water)
+    _ = c.set_block(table, 13, 12, 12, wet_chest)
+    _ = plain.set_block(table, 12, 12, 12, water)
+    _ = plain.set_block(table, 13, 12, 12, water)
+    let left_out = sent_as(c, plain, xray, table, [(3, 3, 3, stone)])
+    check_true(left_out.contains(chest_key), String("the chest beside the pocket had its block entity sent"))
+    check_true(left_out.contains(4 * 4096 + i32.wrap(at(13usize, 12usize, 12usize))), String("the waterlogged chest had its block entity sent"))
+    var glassed = stone_chunk(table, stone)
+    var glassed_plain = stone_chunk(table, stone)
+    _ = glassed.set_block(table, 7, 5, 7, state("glass"))
+    _ = glassed.set_block(table, 8, 5, 7, chest)
+    _ = glassed_plain.set_block(table, 7, 5, 7, state("glass"))
+    _ = glassed_plain.set_block(table, 8, 5, 7, AIR_STATE)
+    let glass_left = sent_as(glassed, glassed_plain, xray, table, [])
+    check_true(glass_left.contains(4 * 4096 + i32.wrap(at(8usize, 5usize, 7usize))), String("the chest beside glass had its block entity sent"))
+    // Nothing to hide.
+    let plain_chunk = stone_chunk(table, stone)
+    var a = List<u8>()
+    var b = List<u8>()
+    _ = plain_chunk.write_sections_hidden(mut a, xray, around, mut scratch, sky_with(5usize, 0u8))
+    plain_chunk.write_sections(mut b)
+    check_true(a == b, String("a chunk with nothing to hide wasn't sent as it is, byte for byte"))
+    println("ok near_hiding")
+}
+
+// A packet's light: its sky's light section `l` sent, every block of it at `level` but the one
+// at `i`, at `lit`, and none sent for the others.
+fn light_with(l: usize, level: u8, i: usize, lit: u8) -> LightData {
+    var layer = List<u8>()
+    for _ in 0..2048 {
+        layer.push(level | u8.wrap(u32(level) << 4))
+    }
+    let b = i >> 1
+    layer[b] = if i & 1usize == 0 { (layer[b] & 0xF0u8) | lit } else { (layer[b] & 0x0Fu8) | u8.wrap(u32(lit) << 4) }
+    var mask = List<u8>()
+    while mask.len() <= l / 8usize {
+        mask.push(0u8)
+    }
+    mask[l / 8usize] = mask[l / 8usize] | u8.wrap(1u32 << u32.wrap(l % 8usize))
+    return LightData { sky_mask: mask, block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [LightLayer { data: layer }], block: [] }
+}
+
+// With `near` (D2490), an ore open to the air only past its chunk's side is sent as an ore open
+// to the air in its own chunk is: as it is where daylight's there, and as the ground where it's
+// dark; the light past the side read from the chunk beside's, as the level holds it, and taken as
+// full where the level holds that chunk neither's light nor the chunk.
+fn edge_light() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let stone = state("stone")
+    let diamond = state("diamond_ore")
+    let xray = AntiXray.new(Setup { hidden: [], traced: states_of("diamond_ore"), lava: [], low: state("deepslate"), high: stone, split: 0, near: 3, air: AIR_STATE }, flags)
+    var scratch = Scratch()
+    var out = List<u8>()
+    let past = at(0usize, 10usize, 7usize)
+    // At the east side, open to the air past it.
+    var c = stone_chunk(table, stone)
+    _ = c.set_block(table, 15, 10, 7, diamond)
+    var east = stone_chunk(table, stone)
+    _ = east.set_block(table, 0, 10, 7, AIR_STATE)
+    let around: List<Shared<Chunk>?> = [none, some(Shared(east)), none, none]
+    var sky = sky_of(light_with(5usize, 0u8, 0usize, 0u8))
+    sky.sides = [Sky(), sky_of(light_with(5usize, 0u8, past, 15u8)), Sky(), Sky()]
+    _ = c.write_sections_hidden(mut out, xray, around, mut scratch, sky)
+    var got = read_sections(out.copy(), table.len())!
+    check(i64(got[4].2[at(15usize, 10usize, 7usize)]), i64(diamond), String("the ore at the side in daylight past it sent as it is"))
+    sky.sides = [Sky(), sky_of(light_with(5usize, 0u8, past, 0u8)), Sky(), Sky()]
+    out.clear()
+    _ = c.write_sections_hidden(mut out, xray, around, mut scratch, sky)
+    got = read_sections(out.copy(), table.len())!
+    check(i64(got[4].2[at(15usize, 10usize, 7usize)]), i64(stone), String("the ore at the side in the dark past it sent as the ground"))
+    // In the middle, open to the air beside it.
+    var m = stone_chunk(table, stone)
+    _ = m.set_block(table, 7, 10, 7, diamond)
+    _ = m.set_block(table, 8, 10, 7, AIR_STATE)
+    let alone: List<Shared<Chunk>?> = [none, none, none, none]
+    out.clear()
+    _ = m.write_sections_hidden(mut out, xray, alone, mut scratch, sky_of(light_with(5usize, 0u8, at(8usize, 10usize, 7usize), 15u8)))
+    got = read_sections(out.copy(), table.len())!
+    check(i64(got[4].2[at(7usize, 10usize, 7usize)]), i64(diamond), String("the ore in the middle in daylight beside it sent as it is"))
+    out.clear()
+    _ = m.write_sections_hidden(mut out, xray, alone, mut scratch, sky_of(light_with(5usize, 0u8, 0usize, 0u8)))
+    got = read_sections(out.copy(), table.len())!
+    check(i64(got[4].2[at(7usize, 10usize, 7usize)]), i64(stone), String("the ore in the middle in the dark beside it sent as the ground"))
+    // Past a side, as the codec threads read it.
+    let held = CompactLight.of(light_with(5usize, 0u8, past, 9u8))
+    check(i64(compact_sky(held, 5usize, past)), 9, String("the light held past a side"))
+    check(i64(compact_sky(held, 6usize, past)), 15, String("the open sky above the light held"))
+    check(i64(compact_sky(held, 4usize, past)), 0, String("below the light held, its bottom's"))
+    check(i64(side_sky([], [], 1usize, 5usize, past)), 15, String("past a side the level doesn't hold, full"))
+    let empty: List<Shared<Chunk>?> = []
+    check(i64(side_sky([some(Shared(held.copy()))], empty, 0usize, 5usize, past)), 9, String("past a side whose light's held"))
+    println("ok edge_light")
+}
+
+// With `near` (D2490), what a chunk's packet sends as another but to a player near, as its
+// encoding gives it back to the level: a section's update packet with each such block as it is,
+// and those with a block entity; none where its `Hiding` didn't ask.
+fn near_reveal() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    let stone = state("stone")
+    let diamond = state("diamond_ore")
+    let chest = state("chest")
+    var traced = states_of("diamond_ore")
+    traced.extend(states_of("chest"))
+    let xray = AntiXray.new(Setup { hidden: [], traced: traced, lava: [], low: state("deepslate"), high: stone, split: 0, near: 3, air: AIR_STATE, water: state("water") }, flags)
+    var c = stone_chunk(table, stone)
+    _ = c.set_block(table, 7, 10, 7, AIR_STATE)
+    _ = c.set_block(table, 6, 10, 7, diamond)
+    _ = c.set_block(table, 8, 10, 7, chest)
+    let pos = ChunkPos { x: 2, z: -1 }
+    var sec = List<u8>()
+    var scratch = Scratch()
+    var reveals = List<ChunkReveal>()
+    let asked = Hiding { xray: Shared(xray.copy()), around: [none, none, none, none], stamp: 7u64 }
+    _ = encode_pending(Shared(PendingChunk { pos: pos, chunk: Shared(c.copy()), light: light_with(5usize, 0u8, 0usize, 0u8), block_entities: [], hiding: some(asked) }), mut sec, mut scratch, mut reveals)
+    check(i64.wrap(reveals.len()), 1, String("reveals given back"))
+    check(i64.wrap(reveals[0].stamp), 7, String("the stamp given back"))
+    check(i64.wrap(reveals[0].sections.len()), 1, String("sections with any"))
+    let r = reveals[0].sections[0].copy()
+    check(i64.wrap(r.index), 4, String("the section's index"))
+    var rd = Reader.new(r.packet.value.copy())
+    _ = rd.varint()!
+    let section = rd.i64()!
+    check(section, ((2i64 & 4194303) << 42) | (0i64 & 1048575) | ((-1i64 & 4194303) << 20), String("the section's place"))
+    let n = rd.varint()!
+    var entries = List<i64>()
+    for _ in 0..n {
+        entries.push(rd.varlong()!)
+    }
+    check(i64(n), 2, String("blocks in the section's update"))
+    check_true(entries.contains((i64(diamond) << 12) | i64((6 << 8) | (7 << 4) | 10)), String("the diamond as it is"))
+    check_true(entries.contains((i64(chest) << 12) | i64((8 << 8) | (7 << 4) | 10)), String("the chest as it is"))
+    check(i64.wrap(r.entities.len()), 1, String("block entities to send after"))
+    check_true(r.entities[0].0 == BlockPos { x: 40, y: 10, z: -9 } and r.entities[0].1 == chest, String("the chest's block entity"))
+    let not_asked = Hiding { xray: Shared(xray.copy()), around: [none, none, none, none] }
+    _ = encode_pending(Shared(PendingChunk { pos: pos, chunk: Shared(c.copy()), light: light_with(5usize, 0u8, 0usize, 0u8), block_entities: [], hiding: some(not_asked) }), mut sec, mut scratch, mut reveals)
+    check(i64.wrap(reveals.len()), 1, String("a packet not asked gave reveals back"))
+    println("ok near_reveal")
+}
+
+// How far a player's eyes are looked ahead (D2490): their latency in ticks and 2 more, the
+// latency at most 250 ms, so 2 ticks at none, 7 at 250 ms and still 7 at 2,000.
+fn ahead() {
+    if look_ahead(0) != 2.0 or look_ahead(-40) != 2.0 {
+        panic("no latency isn't 2 ticks ahead")
+    }
+    if look_ahead(250) != 7.0 {
+        panic("250 ms isn't 7 ticks ahead")
+    }
+    if look_ahead(2000) != 7.0 {
+        panic("a client slow to answer is looked further ahead than 250 ms buys")
+    }
+    println("ok ahead")
+}
+
+pub fn main() {
+    ahead()
+    variants()
+    kinds()
+    lights_shown()
+    named_lights()
+    dark_kinds()
+    host_fallbacks()
+    infested()
+    open_blocks()
+    matches_slow()
+    hosts()
+    tops_and_entities()
+    chunk_hiding()
+    near_hiding()
+    edge_light()
+    near_reveal()
+    patched()
+    three_bits()
+    println("ok")
+}

@@ -66,6 +66,26 @@ Os jogadores recebem as mesmas mensagens que o vanilla mostra: que estão banido
 
 O vanilla deixa um endereço tentar fazer login quantas vezes quiser. Em um servidor público, `login-throttle=4000` em `calcite.properties` recusa a tentativa de um endereço que tentou há menos de 4 segundos e pede ao jogador que espere um pouco.
 
+## Anti-xray {#anti-xray}
+
+Um cliente de x-ray desenha o mundo sem a pedra, então mostra cada minério e cada baú enterrado que o servidor envia. O anti-xray do Calcite para de enviar o que nenhum jogador consegue ver. Vem desligado e funciona em camadas, cada uma ligada em `calcite.properties`; as outras precisam de `hide-ores=true`.
+
+- `hide-ores=true` envia cada bloco que vale a pena achar (um minério, um baú ou outro contêiner, um spawner e afins) cercado pelos seis lados por blocos opacos inteiros como a pedra ao redor: um minério no granito como granito, um na ardósia profunda como ardósia profunda. O que não está cercado é enviado como é. Quando um bloco ao lado de um oculto é quebrado, queimado, explodido ou empurrado, o oculto é enviado como é no mesmo tick, então os jogadores nunca veem nada estranho. A entidade de bloco de um baú oculto também não é enviada, e a paleta de uma seção nunca cita um tipo oculto.
+- `hide-ores-decoys=veins` acrescenta pequenos veios de minério falso aqui e ali no fundo da rocha, dos tipos que surgem naquela altura; `full` envia como minério todo bloco de rocha fundo o bastante, os verdadeiros entre eles, e um cliente de x-ray vê uma parede de minério. Nunca há um falso a menos de 5 blocos de ar, de um fluido ou de um bloco que deixa ver através, e os falsos de que uma escavação se aproxima são enviados como são antes que o jogador chegue a eles, então minerar nunca mostra um.
+- `hide-ores-raycast=true` também oculta os mesmos blocos nas paredes de cavernas que a luz do dia não alcança. Cada jogador recebe os que estão a até 3 seções (48 blocos) da sua só enquanto uma linha dos seus olhos chega a eles, e além disso, até a distância de visão, os das cavernas ligadas à sua. Trabalha para cada jogador a cada tick, em duas threads em segundo plano, por isso é a camada mais cara.
+- `hide-ores-extra-blocks` lista mais blocos para ocultar, por ID, separados por vírgulas.
+
+O que um chunk oculta depende só dos seus blocos, nunca de quem está olhando, então o pacote dele é calculado uma vez, nas threads que codificam pacotes, e compartilhado por todos os jogadores que o recebem. Com o anti-xray desligado, cada pacote é byte a byte o de antes.
+
+| Configuração | Padrão | O que faz |
+| --- | --- | --- |
+| `hide-ores` | `false` | Envia minérios, baús, spawners e afins cercados como a pedra ao redor |
+| `hide-ores-decoys` | `false` | `false`, `veins` ou `full`: minérios falsos no fundo da rocha. `true` vale como `veins` |
+| `hide-ores-raycast` | `false` | Também os oculta em paredes escuras de cavernas, até que um jogador consiga vê-los |
+| `hide-ores-extra-blocks` | vazio | Mais blocos para ocultar, por ID, separados por vírgulas, como `vault,trial_spawner` |
+
+Uma mudança vale a partir da próxima inicialização, e o servidor diz ao iniciar o que está ligado. Enquanto o anti-xray está ligado, o `/mspt` tem uma linha com o tempo dele.
+
 ## Idioma {#language}
 
 Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`) e português do Brasil (`pt`).
