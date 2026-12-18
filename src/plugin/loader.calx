@@ -45,7 +45,7 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, services_at}
-import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder, WorldgenCall, WorldgenContinuation}
+import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -86,6 +86,8 @@ import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
+import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
+import plugin.pathfinding.{path_handler}
 import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_TRADE_OFFERS}
 import plugin.abi_v1.{PROVIDER_SPAWNING}
 import plugin.spawning.{SPAWNING_OPS, spawning_handler, spawning_routes}
@@ -426,6 +428,7 @@ pub struct Plugin {
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
     physics: Map<String, Claim> = Map<String, Claim>()
+    pathfinding: Map<String, Claim> = Map<String, Claim>()
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
     spawning: Shared<Map<String, Claim>>? = none
@@ -1828,6 +1831,10 @@ impl ServiceRouter for Router {
         } else if call.provider == PROVIDER_PHYSICS {
             handler = String("physics.move")
             stat = SLOT_PHYSICS_MOVE
+        } else if call.provider == PROVIDER_PATHFINDING {
+            let (name, slot) = path_handler(call.op)
+            handler = String(name)
+            stat = slot
         } else if call.provider == PROVIDER_FLUID_RULES {
             let (name, slot) = fluid_handler(call.op)
             handler = String(name)
@@ -2439,9 +2446,7 @@ pub struct PluginHost {
     pub world_unload_requests: List<u64> = []
     pub world_lifecycle_requests: List<(u64, u8)> = []
     pub player_changes: List<(usize, PlayerChange)> = []
-    /// The entities the calls spawned, in the order they spawned them, which the network adds
-    /// after the call (CAL-1592).
-    pub spawns: List<SpawnOrder> = []
+    pub entity_orders: List<EntityOrder> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
     pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
@@ -2481,6 +2486,7 @@ pub struct PluginHost {
     /// edits' (CAL-2138).
     pub path_version: u64 = 0
     pub physics_version: u64 = 0
+    pub pathfinding_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2556,6 +2562,7 @@ pub struct PluginHost {
     // replaying (CAL-1737), in a box of its own so the address `bindings.clocks` hands each call
     // stays put; none otherwise.
     clocks: Box<ClockTape>? = none
+    load_clocks: Box<ClockTape>? = none
     // The last tick's time, as `tick_time` was given it.
     tick_ns: u64 = 0
     // Live reloads (CAL-1734).
@@ -2697,6 +2704,7 @@ impl PluginHost {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
         }
+        host.setup_load_clocks(tape.records_load_clocks(), tape.take_load_clocks())
         if host.settings.dynamic_worlds_blocked_by_journal {
             host.bindings.dynamic_worlds_refusal = some(dynamic_worlds_need_journal_support(host.settings.locale))
         }
@@ -3096,6 +3104,8 @@ impl PluginHost {
                 }
                 p.physics = registration.physics.copy()
                 if not p.physics.is_empty() { self.physics_version += 1 }
+                p.pathfinding = registration.pathfinding.copy()
+                if not p.pathfinding.is_empty() { self.pathfinding_version += 1 }
                 if not registration.fluid_rules.is_empty() {
                     p.fluid_rules = some(Shared(registration.fluid_rules.copy()))
                     self.fluid_dirty = true
@@ -3404,6 +3414,28 @@ impl PluginHost {
         for key in ordered {
             let chain = selection.op_chain(key.copy(), PROVIDER_PHYSICS_OP_MOVE, enabled)
             if not chain.is_empty() { result.push((key.copy(), chain)) }
+        }
+        return result
+    }
+
+    pub fn pathfinding_chains(self) -> List<(String, List<(usize, AbiHandle)>, List<(usize, AbiHandle)>)> {
+        var selection = Selection()
+        var keys = Set<String>()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.pathfinding.is_empty() { continue }
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.pathfinding.copy() })
+            enabled.insert(i)
+            for (key, _) in p.pathfinding { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var result = List<(String, List<(usize, AbiHandle)>, List<(usize, AbiHandle)>)>()
+        for key in ordered {
+            let find = selection.op_chain(key.copy(), PROVIDER_PATHFINDING_OP_FIND_PATH, enabled)
+            let price = selection.op_chain(key.copy(), PROVIDER_PATHFINDING_OP_NODE_COST, enabled)
+            if not find.is_empty() or not price.is_empty() { result.push((key.copy(), find, price)) }
         }
         return result
     }
@@ -3735,6 +3767,27 @@ impl PluginHost {
 
     // --- What the clock decides of calls (CAL-1737) -------------------------------------------
 
+    fn setup_load_clocks(mut self, record: bool, replay: own List<u8>?) {
+        var tape = ClockTape.new()
+        if let bytes = replay {
+            tape.replay(bytes)
+        } else if record {
+            tape.record(false)
+        } else {
+            return
+        }
+        unsafe {
+            let p = Box(tape).into_ptr()
+            self.bindings.load_clocks = u64(p.addr())
+            self.load_clocks = some(p.to_box())
+        }
+    }
+
+    pub fn take_load_clocks(mut self) -> List<u8> {
+        let t = mut self.load_clocks else return []
+        return t.value.take()
+    }
+
     fn clock_tape(mut self) {
         if self.clocks != none { return }
         unsafe {
@@ -3786,17 +3839,27 @@ impl PluginHost {
     }
 
     pub fn clocks_damaged(self) -> bool {
-        let t = self.clocks else return false
-        return t.value.damaged()
+        if let t = self.load_clocks { if t.value.damaged() { return true } }
+        if let t = self.clocks { return t.value.damaged() }
+        return false
     }
 
     pub fn clocks_summary(self) -> (bool, u64, usize) {
-        let t = self.clocks else return (true, 0, 0)
-        return t.value.summary()
+        let (intact, missing, left) = if let t = self.clocks { t.value.summary() } else { (true, 0u64, 0usize) }
+        if let t = self.load_clocks {
+            let (load_intact, load_missing, load_left) = t.value.summary()
+            return (intact and load_intact, missing + load_missing, left + load_left)
+        }
+        return (intact, missing, left)
     }
 
     /// Takes over `from`'s tape, recording or replaying, as a host replacing it does.
     pub fn adopt_clocks(mut self, from: mut PluginHost) {
+        if self.load_clocks == none {
+            self.load_clocks = from.load_clocks.take()
+            self.bindings.load_clocks = from.bindings.load_clocks
+            from.bindings.load_clocks = 0
+        }
         self.clocks = from.clocks.take()
         self.bindings.clocks = from.bindings.clocks
         from.bindings.clocks = 0
@@ -4232,7 +4295,7 @@ impl PluginHost {
         // The IDs and seeds a call that spawned drew are drawn for the calls after it; a call that
         // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
         if let draws = out.effects.draws.take() { self.bindings.draws = some(draws) }
-        if not out.effects.spawns.is_empty() { self.spawns.extend(out.effects.spawns) }
+        if not out.effects.entity_orders.is_empty() { self.entity_orders.extend(out.effects.entity_orders) }
         // In place: taking the plugin out and back moves every plugin after it, twice.
         drain_logs_into(mut self.notices, mut self.plugins[i])
         if let f = out.fault {
@@ -4328,6 +4391,7 @@ impl PluginHost {
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
         if not self.plugins[i].physics.is_empty() { self.physics_version += 1 }
+        if not self.plugins[i].pathfinding.is_empty() { self.pathfinding_version += 1 }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         if self.plugins[i].spawning != none { self.spawning_dirty = true }
@@ -5008,7 +5072,7 @@ impl PluginHost {
             }
             let (virtual_next, virtual_eids, virtuals) = s.value.virtuals.snapshot()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids })
+            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids, chunks: s.value.carried_chunks() })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -5021,6 +5085,7 @@ impl PluginHost {
         var missed = List<String>()
         services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
         services.virtuals.restore(carried.virtual_next, carried.virtual_eids, carried.virtuals, carried.trimmed)
+        services.restore_chunks(carried.chunks)
         self.carried_streams = carried.streams
         self.carried_due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
@@ -5434,6 +5499,23 @@ impl PluginHost {
         return self.bind_session(raw)
     }
 
+    fn bind_chunk(mut self, world: String, x: i32, z: i32) -> bool {
+        let worlds = self.bindings.worlds.copy() else return false
+        let owners = self.bindings.owners.copy() else return false
+        let levels = self.bindings.levels.copy() else return false
+        for d in 0..worlds.value.len() {
+            let (handle, name) = worlds.value[d]
+            if handle == 0 or name != world { continue }
+            let region = owners.value.of(d, x, z)
+            if region == 0 or not levels.full(d, x, z) { return false }
+            self.bindings.region = region
+            self.bindings.region_world = handle
+            self.bindings.region_player = 0
+            return true
+        }
+        return false
+    }
+
     fn bind_session(mut self, raw: u64) -> bool {
         let directory = self.bindings.online.copy() else return true
         for p in directory.value {
@@ -5641,6 +5723,10 @@ impl PluginHost {
             Follows.Global => SCOPE_GLOBAL,
             Follows.Player(id) => {
                 if not self.bind_target(id) { return }
+                SCOPE_REGION
+            },
+            Follows.Chunk(w, x, z) => {
+                if not self.bind_chunk(w, x, z) { return }
                 SCOPE_REGION
             },
             _ => return,
@@ -6230,10 +6316,16 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
 /// stats with its self time: its wall time less that of the plugin calls nested in it, which the
 /// cell at `bindings.nest` gathers. Nothing here allocates (CAL-1733, D2317).
 fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, slot: usize, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
+    let force = p.guard.forced_clock()
+    let taped = if budget == Budget.Load { call_begin(bindings.load_clocks, mut p.guard, force) } else { none }
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
     let out = invoke_backend(mut p, mut runtimes, bindings, handler, entry, scope, load, budget, kind, subject, input, statuses_fault)
+    if taped != none {
+        call_end(bindings.load_clocks, taped, p.guard)
+        p.guard.force_clock(none)
+    }
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
@@ -6878,6 +6970,7 @@ impl PluginHost {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
             fresh.physics = reg.physics.copy()
+            fresh.pathfinding = reg.pathfinding.copy()
             fresh.mob_ai = not reg.mob_ai.is_empty()
             if fresh.mob_ai {
                 var place = 0usize
@@ -6931,6 +7024,7 @@ impl PluginHost {
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
         if not old.physics.is_empty() or not fresh.physics.is_empty() { self.physics_version += 1 }
+        if not old.pathfinding.is_empty() or not fresh.pathfinding.is_empty() { self.pathfinding_version += 1 }
         let is_trades = fresh.trades
         let claims_now = fresh.permission_priority != none
         old.enabled = false
@@ -7140,6 +7234,8 @@ pub struct Driver {
     pub rule_count: u64 = 0
     pub physics_time: i64 = -1
     pub physics_count: u64 = 0
+    pub pathfinding_time: i64 = -1
+    pub pathfinding_count: u64 = 0
 }
 
 impl NetPlugins for Driver {
