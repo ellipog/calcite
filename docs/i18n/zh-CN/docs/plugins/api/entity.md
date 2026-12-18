@@ -29,7 +29,7 @@ int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 ## entity_spawn
 
-调用返回后像 `/summon` 一样生成实体。调用中按 `/summon` 的顺序分配 ID 和 UUID；末影龙的部位占用接下来的 ID。由 `/summon` 同时添加的坐骑或乘客（如蜘蛛骑士）在调用的其他生成请求之后取得 ID。普通区域事件、任务和命令可在能预留 ID 时生成实体，否则返回 `wrong_phase`。对其他世界或调用区域外的位置返回 `out_of_region`，在全局命令中返回 `wrong_scope`，不可召唤的类型或在和平难度下被 `/summon` 拒绝的类型返回 `denied`。调用异常终止则不生成任何实体。
+调用返回后像 `/summon` 一样生成实体。调用中按 `/summon` 的顺序分配 ID 和 UUID；末影龙的部位占用接下来的 ID。由 `/summon` 同时添加的坐骑或乘客（如蜘蛛骑士）在调用的其他生成请求之后取得 ID。普通区域事件、任务和命令可在能预留 ID 时生成实体，否则返回 `wrong_phase`。对其他世界或调用区域外的位置返回 `out_of_region`，在全局命令中返回 `wrong_scope`，不可召唤的类型或在和平难度下被 `/summon` 拒绝的类型返回 `denied`。调用异常终止则不生成任何实体。 `player_death` 处理器可以在实体处理回合之外生成实体。如果死亡发生在实体刻更新期间，或在传递跨区域实体效果时，处理器仍会运行，但 `entity_spawn` 会返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
