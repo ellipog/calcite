@@ -327,6 +327,8 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 操作 1 の `attack_strength` はプレイヤーとモブの近接攻撃で、対象の被ダメージ処理が始まる前に呼ばれます。対象ではなく攻撃側の種類のチェーンを使います。`damage` は計算済みの基礎ダメージを置き換えます。別に計算されるエンチャントの追加ダメージはバニラのままです。プレイヤーでは `sweep` と `critical` がなぎ払いとクリティカルの判定を上書きし、なぎ払いは置き換え後の基礎ダメージを使います。モブにはその判定がないため、両方のフィールドが入力で 0 になり、応答の値は無視されます。各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md#combat)にあります。
 
+`sweep`（操作 5）は副対象の除外やエンチャントと攻撃強度の補正前の基本ダメージの変更ができます。対象の追加やチームと PvP の規則の回避はできません。
+
 操作 4 の `shield` は、使用条件の確認後、アイテムが消耗する前に、防御側プレイヤーのチェーンを使います。防ぐダメージと無効化の基本時間を変更できます。消耗、攻撃側の反応、押し出し、クールダウン、効果音はサーバーが処理します。
 
 各操作は、攻撃を受けた種類の連鎖を実行します。まず種類と `*` に対するラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ（その操作を含む種類そのものへの取得があればその中から、なければ `*` への取得から）、最後にバニラが続きます。`plugins/overrides.toml` の `[combat]` は、`"minecraft:zombie" = "tough"` のように、種類または `*` に置き換えを指定します。種類への指定は、その種類そのものを取得しているプラグインがなければ `*` への取得の中から選び、`*` への指定は、そのプラグインが別に取得している種類には適用されません。レイヤーは、部品の `call_next` か `call_vanilla` のどちらか一方で、変更の有無にかかわらず操作の入力全体を渡して、操作を 1 回だけ次に渡します。2 回目の呼び出しは `wrong_phase` になります。バニラの答えはその入力だけから計算されるので、ラップは次に渡す内容を変えることで攻撃を変えられます。`@override` の `ops:`、または `provider_claim_ops` は、取得を一部の操作（それぞれ `1 << op`）に限定します。それ以外の操作では、連鎖はその取得がないものとして実行されます。
@@ -404,7 +406,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然スポーンと特殊スポーン。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`, 4 `shield` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`, 4 `shield`、5 `sweep` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
 | `"physics"` | `providers` | 0 `move` | プロバイダーがクレームしたサーバー制御の Mob の、衝突判定前の移動。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水と溶岩の予定された拡散。[流体のルール](#fluid-rules)を参照してください。 |
@@ -417,7 +419,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed`、`random_tick` と `redstone_power` だけです。
+現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`attack_strength`、`invulnerability`、`knockback`、`shield`、`sweep` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed`、`random_tick` と `redstone_power` だけです。
 
 `natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコとチャンク生成時のスポーンは対象外です。
 

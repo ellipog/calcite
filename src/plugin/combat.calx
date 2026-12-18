@@ -9,10 +9,10 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{COOLDOWN_IN_SIZE, CooldownIn, CooldownOut, DAMAGE_IN_SIZE, DAMAGE_SOURCE_SIZE, DamageIn, DamageSource, ENTITY_SNAPSHOT_SIZE, EntitySnapshot}
 import plugin.abi_v1.{HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, HIT_COOLDOWN_IGNORE, KNOCKBACK_IN_SIZE, KnockbackIn, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_KNOCKBACK, Vec3}
-import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD, PROVIDER_COMBAT_OP_SWEEP}
 import plugin.stats.{SLOT_COMBAT_ATTACK_STRENGTH, SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE, SLOT_COMBAT_KNOCKBACK}
-import plugin.stats.{SLOT_COMBAT_SHIELD}
-import std.bytes.{f32_le, put_f32_le, put_u32_le, u32_le}
+import plugin.stats.{SLOT_COMBAT_SHIELD, SLOT_COMBAT_SWEEP}
+import std.bytes.{f32_le, put_f32_le, put_u32_le, put_u64_le, u32_le}
 import world.damage.{BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_RESISTANCE, Damage, DamageTypes, IS_EXPLOSION, IS_PROJECTILE, NO_KNOCKBACK}
 import world.entity_data.{CROUCHING_FLAG, GLOWING_FLAG, INVISIBLE_FLAG, SPRINTING_FLAG}
 import world.living.{Knock, Reductions, Victim, cooldown_rule, knock_motion, reduced_damage}
@@ -20,7 +20,7 @@ import world.living.{Knock, Reductions, Victim, cooldown_rule, knock_motion, red
 /// The `combat` ops this server runs, as bits `1 << op`.
 pub const COMBAT_RUNS: u32 = COMBAT_NAMED
 /// How many `combat` ops the ABI names, its last op's ID and one.
-pub const COMBAT_OPS: u32 = PROVIDER_COMBAT_OP_SHIELD + 1
+pub const COMBAT_OPS: u32 = PROVIDER_COMBAT_OP_SWEEP + 1
 /// Every `combat` op the ABI names, as bits.
 pub const COMBAT_NAMED: u32 = (1u32 << COMBAT_OPS) - 1
 
@@ -58,6 +58,7 @@ pub fn op_handler(op: u32) -> (str, usize) {
     if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH { return ("combat.attack_strength", SLOT_COMBAT_ATTACK_STRENGTH) }
     if op == PROVIDER_COMBAT_OP_KNOCKBACK { return ("combat.knockback", SLOT_COMBAT_KNOCKBACK) }
     if op == PROVIDER_COMBAT_OP_SHIELD { return ("combat.shield", SLOT_COMBAT_SHIELD) }
+    if op == PROVIDER_COMBAT_OP_SWEEP { return ("combat.sweep", SLOT_COMBAT_SWEEP) }
     return ("combat.invulnerability", SLOT_COMBAT_COOLDOWN)
 }
 
@@ -156,11 +157,14 @@ impl AttackStrength {
     }
 }
 
-pub fn attack_strength_input(attacker: u64, weapon: own Tag?, vanilla: AttackStrength) -> List<u8>? {
+pub fn attack_strength_input(attacker: u64, weapon: own Tag?, vanilla: AttackStrength, sprint_knockback: bool? = none) -> List<u8>? {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker)))
     fields.insert(String("weapon"), weapon ?? Tag.Compound(JavaHashMap<String, Tag>()))
     fields.insert(String("vanilla"), vanilla.tag())
+    if let sprint = sprint_knockback {
+        fields.insert(String("sprint_knockback"), Tag.Byte(if sprint { 1 } else { 0 }))
+    }
     var input = List<u8>()
     put_u32_le(mut input, PROVIDER_COMBAT_OP_ATTACK_STRENGTH)
     if let err(_) = Tag.Compound(fields).write_any(mut input) { return none }
@@ -232,6 +236,13 @@ pub fn knock_of(k: KnockbackIn) -> Knock {
 /// Vanilla's answer to the op `op` from `input` alone, as a plugin's `provider_call_vanilla`
 /// gets it; none where `input` isn't that op's whole input.
 pub fn vanilla_answer(op: u32, input: List<u8>) -> List<u8>? {
+    if op == PROVIDER_COMBAT_OP_SWEEP {
+        if input.len() != 24 or u32_le(input, 0) != op { return none }
+        var out = List<u8>()
+        put_u32_le(mut out, 1)
+        put_f32_le(mut out, f32_le(input, 20))
+        return some(out)
+    }
     if op == PROVIDER_COMBAT_OP_SHIELD {
         let (warded, seconds) = shield_fallback(input) else return none
         var out = List<u8>()
@@ -314,6 +325,7 @@ pub fn answer_in_range(op: u32, input: List<u8>, out: List<u8>) -> bool {
     if op == PROVIDER_COMBAT_OP_DAMAGE { return damage_answer(out) != none }
     if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH { return attack_strength_answer(out) != none }
     if op == PROVIDER_COMBAT_OP_KNOCKBACK { return knockback_answer(out) != none }
+    if op == PROVIDER_COMBAT_OP_SWEEP { return sweep_answer(out) != none }
     if op == PROVIDER_COMBAT_OP_SHIELD {
         let fields = strength_fields(input, 4) else return false
         let Tag.Float(damage) = fields.find(String("damage")) else return false
@@ -327,6 +339,23 @@ pub fn answer_in_range(op: u32, input: List<u8>, out: List<u8>) -> bool {
         return cooldown_answer(out, c.amount, c.last_hurt) != none
     }
     return false
+}
+
+pub fn sweep_input(attacker: u64, target: u64, damage: f32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, PROVIDER_COMBAT_OP_SWEEP)
+    put_u64_le(mut out, attacker)
+    put_u64_le(mut out, target)
+    put_f32_le(mut out, damage)
+    return out
+}
+
+pub fn sweep_answer(out: List<u8>) -> (bool, f32)? {
+    if out.len() != 8 { return none }
+    let hit = u32_le(out, 0)
+    let damage = f32_le(out, 4)
+    if hit > 1 or not damage.is_finite() or damage < 0.0f32 { return none }
+    return some((hit == 1, damage))
 }
 
 pub fn shield_input(victim: u64, damage: f32, angle: f64, reductions: List<JavaHashMap<String, Tag>>, warded: f32, seconds: f32) -> List<u8>? {
