@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 201u
+#define CALCITE_V1_FN_COUNT 202u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1287,6 +1287,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_difficulty)(void* host, uint64_t ctx, uint64_t world, int32_t difficulty);
     int32_t (*world_set_time)(void* host, uint64_t ctx, uint64_t world, int32_t ticks);
     int32_t (*world_set_weather)(void* host, uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+    int32_t (*player_selected_slot)(void* host, uint64_t ctx, uint64_t player, uint32_t* out);
     int32_t (*world_snapshot)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*world_rollback)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*world_delete)(void* host, uint64_t ctx, uint64_t world);
@@ -2063,17 +2064,21 @@ CALCITE_V1_IMPORT("world_set_difficulty") int32_t calcite_v1_world_set_difficult
 CALCITE_V1_IMPORT("world_set_time") int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
 /* Sets the selected world's weather. Applied at the tick barrier. (ID 197) */
 CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+/* The hotbar slot the player currently has selected (0 to 8, matching the hotbar slots of
+ * `player_inventory`). (ID 198)
+ */
+CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
  * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
- * 198)
+ * 199)
  */
 CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 /* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
- * after `pending`. Reopen the world by name after completion. (ID 199)
+ * after `pending`. Reopen the world by name after completion. (ID 200)
  */
 CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 /* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
- * after `pending`. The template is unchanged. (ID 200)
+ * after `pending`. The template is unchanged. (ID 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 
