@@ -90,6 +90,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 宿主尚未实现：`player_kick`。它返回 `unsupported`。
 
+## 玩家封禁 {#player-bans}
+
+在全局命令和定时回调中，拥有 `moderation` 权限的插件可用 `player_ban_create` 按 UUID 封禁玩家。临时封禁到期后的首次登录会继续进行其余的访问检查。用 `player_ban_read` 读取当前生效的封禁，再将其条目令牌传给 `player_ban_pardon`，仅在该条封禁仍然生效时解除。
+
 ## 队伍、前缀和管理员等级 {#teams-prefixes-and-operator-levels}
 
 这些调用在区域或全局实例中可用，适用于任何在线玩家。

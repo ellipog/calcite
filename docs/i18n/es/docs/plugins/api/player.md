@@ -763,3 +763,61 @@ int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t*
 | `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
 Resultado: `u32`. El índice de la ranura seleccionada de la barra rápida, de 0 a 8.
+
+## player_ban_create
+
+Crea un veto de jugador tras un comando global o una llamada programada que termine correctamente. Si ya hay un veto activo u otro cambio pendiente para este jugador, devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+| `name` | `str` | El nombre del jugador. |
+| `expires` | `i64` | Vencimiento en milisegundos Unix, o cero para un veto permanente. El vencimiento que se guarda se redondea al segundo entero siguiente. |
+| `reason` | `str` | Motivo del veto, o una cadena vacía para usar el predeterminado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_ban_read
+
+Lee el veto activo durante un comando global o una llamada programada, sin incluir cambios pendientes. Si no hay veto activo, devuelve `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+
+Resultado: `bytes`. Un compuesto NBT con las cadenas `entry`, `name` y `source`, `created` en milisegundos Unix y los campos opcionales `expires` en milisegundos Unix y `reason`. La cadena `entry` solo vale hasta que se reinicie el servidor.
+
+## player_ban_pardon
+
+Elimina el veto tras un comando global o una llamada programada que termine correctamente, solo si la misma entrada sigue activa. Devuelve `not_found` si no hay veto activo y `conflict` si la entrada cambió o hay otro cambio pendiente.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+| `entry` | `str` | La cadena `entry` que devuelve `player_ban_read`. |
+
+Devuelve 0 si la operación se completa correctamente.

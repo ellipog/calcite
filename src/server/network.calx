@@ -77,7 +77,7 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{NetCall, NetSubject, Post}
-import plugin.host.{WorldChange}
+import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
@@ -6471,6 +6471,7 @@ pub struct Network {
     last_logins: Map<String, u64>
     // Who may join: the whitelist, ops and bans.
     access: Access
+    ban_epoch: String? = none
     // The server is stopping: its players have been told, and it ticks no more.
     halted: bool
     // What restarts by transfer keep: the secret, the tokens used (CAL-910).
@@ -9655,6 +9656,7 @@ impl Network {
 
     pub fn set_access(mut self, access: own Access) {
         self.access = access
+        self.ban_epoch = none
     }
 
     /// Turns the rig's gate and its `rig-unpaced` on, as a test does once its players have
@@ -27730,6 +27732,7 @@ impl Network {
         let features = if borders != none { some(self.plugin_world_features()) } else { none }
         let entities = if regional or not joined.is_empty() { some(self.region_entities_view(snapshot.copy())) } else { none }
         let draws = if entities != none { some(self.lend_draws()) } else { none }
+        let bans = if phase == PluginPhase.Global { self.plugin_ban_frame() } else { none }
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
@@ -27761,7 +27764,11 @@ impl Network {
                 d.host.bindings.online = some(directory)
                 _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
             }
-            if phase == PluginPhase.Global { d.host.global_services(i64(self.ticks), self.world.game_time, self.clock.unix_ms, view) }
+            if phase == PluginPhase.Global {
+                d.host.bindings.bans = bans
+                d.host.global_services(i64(self.ticks), self.world.game_time, self.clock.unix_ms, view)
+                d.host.bindings.bans = none
+            }
             if phase == PluginPhase.World { d.host.world_services(view) }
             d.host.bindings.inventories = none
             d.host.bindings.owners = none
@@ -27782,6 +27789,7 @@ impl Network {
         // queued, as it ends, ahead of the callbacks its player changes queue, as they come after
         // the calls (CAL-2200, D2372).
         self.queue_plugin_writes()
+        if phase == PluginPhase.Global { self.apply_plugin_bans() }
         self.apply_player_changes(pending, slots)
         self.drain_between()
     }
@@ -27820,6 +27828,7 @@ impl Network {
         // A command, but not its suggestions, may spawn entities (CAL-1592).
         let lent: EntityDraws? = if suggesting { none } else { some(self.lend_draws()) }
         let entities: Shared<List<RegionEntity>>? = if call.global or suggesting { none } else { some(self.region_entities_view(snapshot.copy(), world)) }
+        let bans = if call.global and not suggesting { self.plugin_ban_frame() } else { none }
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
@@ -27833,6 +27842,7 @@ impl Network {
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory)
+            d.host.bindings.bans = bans
             d.host.bindings.region = region
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
@@ -27846,6 +27856,7 @@ impl Network {
             let budget = if d.host.client != 0 { PluginBudget.Client } else { PluginBudget.Tick }
             let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, budget, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
             d.host.client = 0
+            d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
@@ -27867,6 +27878,7 @@ impl Network {
         self.give_back_draws(drawn)
         // Set when the command ends, with what else it queued (CAL-2200, D2372).
         self.queue_plugin_writes()
+        if call.global and not suggesting { self.apply_plugin_bans() }
         self.apply_player_changes(pending, slots)
         return result
     }
@@ -30767,6 +30779,36 @@ impl Network {
         let world = self.plugin_snapshot()
         if let d = mut self.driver.value { d.host.barrier_services(world) }
         self.plugin_broadcasts()
+    }
+
+    fn plugin_ban_frame(mut self) -> BanFrame? {
+        let enabled = if let d = self.driver.value { d.host.has_moderation() } else { false }
+        if not enabled { return none }
+        if self.ban_epoch == none { self.ban_epoch = some(bytes_hex(self.link.random(16))) }
+        return some(BanFrame { entries: self.access.ban_snapshot(), epoch: self.ban_epoch!.copy(), now: self.clock.unix_ms })
+    }
+
+    fn apply_plugin_bans(mut self) {
+        let changes = if let d = mut self.driver.value {
+            if d.host.ban_changes.is_empty() { return }
+            let pending = d.host.ban_changes.copy()
+            d.host.ban_changes.clear()
+            pending
+        } else { return }
+        if changes.is_empty() { return }
+        for change in changes {
+            match change.action {
+                BanAction.Create(ban) => {
+                    if self.access.active_ban(change.id, self.clock.unix_ms) != none { continue }
+                    self.access.ban(change.id, ban.copy())
+                    if let slot = self.player_with(change.id) {
+                        self.kick_slot(slot, Component.translatable("multiplayer.disconnect.banned", []))
+                    }
+                },
+                BanAction.Pardon(revision) => { _ = self.access.pardon_if(change.id, revision, self.clock.unix_ms) },
+            }
+        }
+        self.list_warnings()
     }
 
     fn plugin_border_view(self) -> Shared<Map<u64, WorldBorderState>> {
