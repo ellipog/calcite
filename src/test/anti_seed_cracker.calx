@@ -1,0 +1,346 @@
+/// Checks `seed-protection` on the Overworld's generator (D2491), from vanilla's data as the
+/// server keeps it in cache/: with the same secret, the same chunks; with another, or with none,
+/// the same terrain and biomes but other ores and other structures, those of the seed alone
+/// overlapping the keyed ones no more than chance would; `/locate`'s answer is where the keyed
+/// generator starts the structure, and where the seed alone doesn't; and the secret is saved and
+/// read back the same, and a file that isn't one is refused.
+module test.anti_seed_cracker
+
+import json.tree.{Json, get, parse}
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{data_path, vanilla_data, vanilla_language, vanilla_only}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import server.log.{Entry}
+import server.play.{block_states, gen_setup, mob_facts_of}
+import std.zip.{Zip}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import storage.regions.{StartsScan}
+import storage.saved.{SavedFiles}
+import storage.worldgen_secret.{secret_id, secret_of, secret_tag}
+import world.chunk.{BlockStates}
+import worldgen.density.{Functions, data_json}
+import worldgen.locate.{Reach, Saved, SavedLook, SavedSource, Wanted}
+import worldgen.sampler.{Context, sample}
+import worldgen.scheduler.{Generator}
+import worldgen.secret.{Keyed, VEIN_NOISES, WorldSecret}
+
+const SEED: i64 = 20261216
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+struct Loaded {
+    zip: Zip
+    registries: Registries
+    table: BlockStates
+}
+
+fn load() -> Loaded {
+    var logs = List<Entry>()
+    let zip = vanilla_data(data_path(), mut logs)!
+    let lang = vanilla_language(zip, mut logs)!
+    let registries = load_registries(vanilla_only(zip.copy()), some(lang), mut logs) ?? panic("the registries didn't load")
+    let table = block_states(registries)!
+    return Loaded { zip: zip, registries: registries, table: table }
+}
+
+fn secret(fill: u8) -> WorldSecret {
+    var b = List<u8>()
+    for i in 0..32usize {
+        b.push(fill ^ u8.wrap(i * 13 + 1))
+    }
+    return WorldSecret.of(b) ?? panic("no secret")
+}
+
+// The Overworld's generator, the normal preset's, keyed by `s` where there's one.
+fn generator(l: Loaded, s: WorldSecret?) -> Generator {
+    var setup = gen_setup(l.registries, l.table.copy(), String("minecraft:overworld"), SEED)!
+    setup.source = some(parse(String(#"{"type":"minecraft:multi_noise","preset":"minecraft:overworld"}"#)) ?? Json.Null)
+    setup.dimension = String("minecraft:overworld")
+    // As the server gives its generators: the registries structures' items are read against,
+    // and what their mobs are made with.
+    setup.registries = some(Shared(l.registries.copy()))
+    setup.mob_facts = some(mob_facts_of(l.registries)!)
+    if let k = s {
+        setup.keyed = some(k.keyed(String("minecraft:overworld")))
+    }
+    return Generator.new(Data.of_zip(l.zip.copy()), setup)!
+}
+
+// Ores a vein in the terrain never makes, so only features place them.
+const ORES: [str; 12] = ["minecraft:coal_ore", "minecraft:deepslate_coal_ore", "minecraft:gold_ore", "minecraft:deepslate_gold_ore", "minecraft:redstone_ore", "minecraft:deepslate_redstone_ore", "minecraft:lapis_ore", "minecraft:deepslate_lapis_ore", "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore", "minecraft:emerald_ore", "minecraft:deepslate_emerald_ore"]
+
+struct Seen {
+    // Each ore block, as x, y, z packed.
+    ores: Set<i64>
+    // Each chunk's blocks and biomes, hashed.
+    blocks: List<u64>
+    // The biomes and the bedrock, which follow the seed either way.
+    terrain: List<u64>
+}
+
+fn pack(x: i32, y: i32, z: i32) -> i64 {
+    return (i64(x & 0x3FFFFFF) << 38) | (i64(z & 0x3FFFFFF) << 12) | i64(y & 0xFFF)
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    return (h ^ v) * 0x100000001b3
+}
+
+fn seen(l: Loaded, g: mut Generator, chunks: List<(i32, i32)>) -> Seen {
+    var ore_ids = Set<u32>()
+    let b = l.registries.find_builtin(String("block")) ?? panic("no block registry")
+    for name in ORES {
+        ore_ids.insert(u32.wrap(l.registries.builtin[b].id_named(String(name)) ?? panic("no {name}")))
+    }
+    let bedrock = u32.wrap(l.registries.builtin[b].id_named(String("minecraft:bedrock")) ?? panic("no bedrock"))
+    var out = Seen { ores: Set<i64>(), blocks: List<u64>(), terrain: List<u64>() }
+    for (cx, cz) in chunks {
+        let (c, _) = g.full(cx, cz)!
+        var h: u64 = 0xcbf29ce484222325
+        var t: u64 = 0xcbf29ce484222325
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in -64..320 {
+                    let state = c.block(x, y, z)
+                    h = mix(h, u64(state))
+                    let block = l.table.block_of(state)
+                    if ore_ids.contains(block) {
+                        out.ores.insert(pack(cx * 16 + x, y, cz * 16 + z))
+                    }
+                    if y < -59 {
+                        t = mix(t, if block == bedrock { 1 } else { 0 })
+                    }
+                    if y % 16 == 0 {
+                        t = mix(t, u64(c.biome_at(x, y, z)))
+                    }
+                }
+            }
+        }
+        out.blocks.push(h)
+        out.terrain.push(t)
+    }
+    return out
+}
+
+fn shared(a: Set<i64>, b: Set<i64>) -> usize {
+    var n = 0usize
+    for p in a {
+        if b.contains(p) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// A source of saved starts with none saved, as a new world's.
+struct Unsaved {}
+
+impl SavedSource for Unsaved {
+    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+        return StartsScan {}
+    }
+}
+
+fn look() -> SavedLook {
+    return SavedLook.new(Map<i64, Saved>(), Unsaved {})
+}
+
+// Where `/locate structure` finds the nearest `id` from 0, 0, as its chunk, or none.
+fn locate(g: mut Generator, id: str) -> (i32, i32)? {
+    var l = look()
+    let found = g.locate(Wanted.One(String(id)), 0, 64, 0, Reach.Sectors(100), mut l)
+    let (x, _, z) = found.at else return none
+    return some((x >> 4, z >> 4))
+}
+
+// Whether the starts of the chunk the generator makes have one of `id`.
+fn starts_there(g: mut Generator, x: i32, z: i32, id: str) -> bool {
+    let tag = g.starts_at(x, z) else return false
+    let Tag.Compound(root) = tag else return false
+    let starts_tag = root.find("starts") else return false
+    let Tag.Compound(starts) = starts_tag else return false
+    let start_tag = starts.find(id) else return false
+    let Tag.Compound(start) = start_tag else return false
+    let kind_tag = start.find("id") else return false
+    let Tag.Str(kind) = kind_tag else return false
+    return kind != "INVALID"
+}
+
+fn ores_and_terrain(l: Loaded) {
+    let chunks: List<(i32, i32)> = [(0, 0), (1, 0), (0, 1), (1, 1)]
+    var plain = generator(l, none)
+    var keyed = generator(l, some(secret(1)))
+    var again = generator(l, some(secret(1)))
+    var other = generator(l, some(secret(2)))
+    let p = seen(l, mut plain, chunks)
+    let k = seen(l, mut keyed, chunks)
+    let a = seen(l, mut again, chunks)
+    let o = seen(l, mut other, chunks)
+    for g in [plain.problems, keyed.problems, again.problems, other.problems] {
+        for e in g {
+            panic("generating went wrong: {e.message}")
+        }
+    }
+    check(k.blocks == a.blocks, String("the same secret made other chunks"))
+    check(k.terrain == p.terrain and o.terrain == p.terrain, String("the key changed the biomes or the bedrock, which follow the seed"))
+    check(k.blocks != p.blocks, String("the keyed chunks are the seed's alone"))
+    check(k.ores.len() > 200 and p.ores.len() > 200 and o.ores.len() > 200, "too few ores to compare: {k.ores.len()}, {p.ores.len()}, {o.ores.len()}")
+    // The seed alone, or another key, finds about as many of the keyed ores as ores spread at
+    // random would: a few percent, where it's every one with the key.
+    let by_seed = shared(k.ores, p.ores)
+    let by_other = shared(k.ores, o.ores)
+    check(by_seed * 10 < k.ores.len(), "the seed alone placed {by_seed} of the {k.ores.len()} keyed ores")
+    check(by_other * 10 < k.ores.len(), "another key placed {by_other} of the {k.ores.len()} keyed ores")
+    check(shared(k.ores, a.ores) == k.ores.len(), String("the same key placed other ores"))
+    println("ores: {k.ores.len()} keyed, {by_seed} where the seed alone puts one, {by_other} where another key does")
+}
+
+fn structures(l: Loaded) {
+    var plain = generator(l, none)
+    var keyed = generator(l, some(secret(1)))
+    var again = generator(l, some(secret(1)))
+    var other = generator(l, some(secret(2)))
+    var differ = 0
+    let ids: [str; 5] = ["minecraft:buried_treasure", "minecraft:village_plains", "minecraft:stronghold", "minecraft:mineshaft", "minecraft:ruined_portal"]
+    for id in ids {
+        let p = locate(mut plain, id)
+        let k = locate(mut keyed, id)
+        let a = locate(mut again, id)
+        let o = locate(mut other, id)
+        check(k == a, "the same key located {id} elsewhere")
+        let (kx, kz) = k ?? panic("the keyed world has no {id} within 100 sectors")
+        // What `/locate` says is what the keyed generator starts there.
+        check(starts_there(mut keyed, kx, kz, id), "/locate's {id} at chunk {kx}, {kz} isn't started there")
+        if k != p {
+            differ += 1
+        }
+        if k != o {
+            differ += 1
+        }
+        // The seed alone starts none there, unless by chance where it places one too.
+        if p != k {
+            check(not starts_there(mut plain, kx, kz, id), "the seed alone starts {id} where the key does, at chunk {kx}, {kz}")
+        }
+        println("{id}: keyed at {kx}, {kz}; the seed alone's nearest is {p}; another key's {o}")
+    }
+    // Each of the five is somewhere else with the seed alone and with another key; one by chance
+    // in the same place is let pass.
+    check(differ >= 9, "only {differ} of 10 located structures moved")
+}
+
+fn saved() {
+    let folder = "{temp_dir()!}/calcite-seed-protection"
+    if let err(_) = remove_dir_all(folder) {}
+    make_dir_all(folder)!
+    let files = SavedFiles.at(folder)
+    var lines = List<Entry>()
+    files.save(secret_id(), secret_tag(secret(7)), mut lines)!
+    check(lines.is_empty(), String("saving the secret logged"))
+    let root = files.load(secret_id(), mut lines) ?? panic("the saved secret didn't read")
+    let back = secret_of(root)!
+    check(back.bytes() == secret(7).bytes(), String("the secret read back isn't the one saved"))
+    // A key read back draws what the one saved drew.
+    check(back.keyed(String("minecraft:overworld")).feature(1, 2, 3, 4) == secret(7).keyed(String("minecraft:overworld")).feature(1, 2, 3, 4), String("the secret read back draws otherwise"))
+    var short_data = JavaHashMap<String, Tag>()
+    short_data.insert(String("secret"), Tag.ByteArray([1, 2, 3]))
+    var short_root = JavaHashMap<String, Tag>()
+    short_root.insert(String("data"), Tag.Compound(short_data))
+    if let ok(_) = secret_of(short_root) {
+        panic("a secret of 3 bytes was taken")
+    }
+    if let ok(_) = secret_of(JavaHashMap<String, Tag>()) {
+        panic("a file without a secret was taken")
+    }
+    remove_dir_all(folder)!
+}
+
+// The Overworld's density function `value` sampled at `points` with the functions of the seed,
+// keyed by `keyed` where there's one, as the generator's terrain and structures make theirs.
+fn sampled(l: Loaded, keyed: Keyed?, value: Json, points: List<(i32, i32, i32)>) -> List<u32> {
+    var f = Functions.new(false, SEED)
+    f.keyed = keyed
+    let zip = Data.of_zip(l.zip.copy())
+    let node = f.read(zip, value)!
+    let s = f.sampler(node)!
+    var ctx = Context.new(false)
+    var out = List<u32>()
+    for (x, y, z) in points {
+        out.push(sample(f.program, mut ctx, s, x, y, z)!.to_bits())
+    }
+    return out
+}
+
+fn differing(a: List<u32>, b: List<u32>) -> usize {
+    var n = 0usize
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The large ore veins: their noises are named only by the veins' own density functions, and those
+// only by the veins' material rules, so drawing them from the key can't change the terrain; with
+// a key, the terrain's final density is the seed's to the bit while where veins run, and their
+// gaps, is the key's.
+fn veins(l: Loaded) {
+    let zip = l.zip.copy()
+    for i in 0..zip.len() {
+        let name = zip.name(i)
+        if not name.starts_with("data/minecraft/worldgen/") or not name.ends_with(".json") {
+            continue
+        }
+        let text = String.from_utf8(zip.read(i)!) ?? panic("{name} isn't UTF-8")
+        for noise in VEIN_NOISES {
+            if text.contains("\"{noise}\"") {
+                check(name.starts_with("data/minecraft/worldgen/density_function/overworld/ore_vein/"), "{name} names the vein noise {noise}")
+            }
+        }
+        if text.contains("minecraft:overworld/ore_vein/") {
+            check(name.starts_with("data/minecraft/worldgen/density_function/overworld/ore_vein/") or name.starts_with("data/minecraft/worldgen/material_rule/overworld/"), "{name} names a vein density function")
+        }
+    }
+    var points = List<(i32, i32, i32)>()
+    for i in 0..1500 {
+        points.push(((i * 7919) % 20000 - 10000, (i * 104729) % 180 - 60, (i * 1299709) % 20000 - 10000))
+    }
+    let settings = data_json(Data.of_zip(l.zip.copy()), String("minecraft:overworld"), String("noise_settings"))!
+    let Json.Object(members) = settings else panic("the noise settings aren't an object")
+    let router_value = get(members, String("noise_router")) ?? panic("no router")
+    let Json.Object(router) = router_value else panic("the router isn't an object")
+    let a = secret(1).keyed(String("minecraft:overworld"))
+    let b = secret(2).keyed(String("minecraft:overworld"))
+    for field in ["final_density", "chunk_surface_level", "continents", "erosion", "depth", "ridges", "temperature", "vegetation"] {
+        let value = get(router, String(field)) ?? panic("the router has no {field}")
+        let plain = sampled(l, none, value, points)
+        check(sampled(l, some(a), value, points) == plain and sampled(l, some(b), value, points) == plain, "the key changed the terrain's {field}")
+    }
+    for name in ["minecraft:overworld/ore_vein/toggle", "minecraft:overworld/ore_vein/mask", "minecraft:overworld/ore_vein/gap"] {
+        let value = Json.Str(String(name))
+        let plain = sampled(l, none, value, points)
+        let keyed = sampled(l, some(a), value, points)
+        check(sampled(l, some(a), value, points) == keyed, "the same key gave other {name}")
+        let by_seed = differing(keyed, plain)
+        let by_other = differing(keyed, sampled(l, some(b), value, points))
+        // The toggle is a constant above y 57, and the mask where the toggle is near zero too,
+        // the same for every key there: a fifth of the points is enough to say they're the key's.
+        check(by_seed * 5 > points.len() and by_other * 5 > points.len(), "{name}: only {by_seed} of {points.len()} differ from the seed's, {by_other} from another key's")
+        println("{name}: {by_seed} of {points.len()} differ from the seed's, {by_other} from another key's")
+    }
+}
+
+pub fn main() {
+    let l = load()
+    saved()
+    veins(l)
+    ores_and_terrain(l)
+    structures(l)
+    println("ok")
+}
