@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 180u
+#define CALCITE_V1_FN_COUNT 185u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -105,6 +105,7 @@ extern "C" {
 #define CALCITE_V1_SCOPE_GLOBAL 2u
 #define CALCITE_V1_SCOPE_WORLDGEN 3u
 #define CALCITE_V1_SCOPE_NET 4u
+#define CALCITE_V1_SCOPE_STORAGE 5u
 
 #define CALCITE_V1_FEATURE_CORE 0u
 #define CALCITE_V1_FEATURE_WORLDGEN 1u
@@ -1243,6 +1244,11 @@ typedef struct CalciteHostV1 {
     int32_t (*player_give_experience)(void* host, uint64_t ctx, uint64_t player, int32_t points);
     int32_t (*player_data_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_data_write)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+    int32_t (*storage_file_read)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*storage_file_replace)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*storage_file_rename)(void* host, uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+    int32_t (*storage_file_remove)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*storage_file_sync)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1968,6 +1974,16 @@ CALCITE_V1_IMPORT("player_data_read") int32_t calcite_v1_player_data_read(uint64
  * create a player profile or session. (ID 179)
  */
 CALCITE_V1_IMPORT("player_data_write") int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+/* Reads a regular file in the current store. A missing file returns not_found. (ID 180) */
+CALCITE_V1_IMPORT("storage_file_read") int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Atomically replaces a regular file in the current store. (ID 181) */
+CALCITE_V1_IMPORT("storage_file_replace") int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+/* Atomically moves a regular file within the current store. (ID 182) */
+CALCITE_V1_IMPORT("storage_file_rename") int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+/* Removes a regular file in the current store. (ID 183) */
+CALCITE_V1_IMPORT("storage_file_remove") int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+/* Makes a store file or directory durable. (ID 184) */
+CALCITE_V1_IMPORT("storage_file_sync") int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

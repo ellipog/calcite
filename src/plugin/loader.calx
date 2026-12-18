@@ -39,6 +39,7 @@ import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
+import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
@@ -106,6 +107,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
+import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
@@ -159,6 +161,7 @@ pub struct Settings {
     /// as its recording did (CAL-1967).
     pub wall_clock: bool = false
     pub game_time: i64 = 0
+    pub recovered_data: Shared<Map<String, List<u8>>>? = none
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
     pub probation: bool = false
@@ -167,11 +170,7 @@ pub struct Settings {
 impl Settings {
     pub fn configure_dynamic_worlds(mut self, rescue_journal: bool) {
         self.dynamic_worlds_blocked_by_journal = rescue_journal
-        if rescue_journal {
-            self.features &= ~(1u64 << FEATURE_DYNAMIC_WORLDS)
-        } else {
-            self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
-        }
+        self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
     }
 }
 
@@ -1342,13 +1341,13 @@ impl TerrainWorker {
         put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
         var out = if let inst = mut reserved {
-            wasm_stage(mut self.guard, self.host.wasm_host(), mut inst, state, token, target)
+            wasm_worker_call(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, 4, String("worldgen.stage"))
         } else if let stores = self.stores() {
             let api = self.host.wasm_host()
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_stage(mut self.guard, api, mut ready, state, token, target)
+                    let called = wasm_worker_call(mut self.guard, api, mut ready, state, token, target, 4, String("worldgen.stage"))
                     stores.give(ready)
                     called
                 },
@@ -3611,6 +3610,75 @@ impl PluginHost {
         return offer
     }
 
+    pub fn storage_factory(mut self, target: String, format: u32, root: String) -> StorageFactory ! String {
+        let (index, claim) = try self.storage_provider(target)
+        if claim.format != format { fail "the storage plugin does not offer pinned format {format}" }
+        return try self.storage_factory_for(index, claim, root)
+    }
+
+    pub fn dynamic_storage_factory(mut self, folder: String, target: String) -> (Pin, StorageFactory) ! String {
+        let loc = self.settings.locale
+        let existing = match pin_read(folder.copy()) {
+            ok(pin) => pin,
+            err(problem) => fail problem.words(loc),
+        }
+        if let pin = existing {
+            for i in 0..self.plugins.len() {
+                if self.plugins[i].manifest.id != pin.provider or not self.plugins[i].enabled { continue }
+                let claim = self.plugins[i].storage.get(target) else fail "{pin.provider} no longer claims {target}"
+                if claim.format != pin.format { fail "{pin.provider} does not offer pinned format {pin.format} for {target}" }
+                let factory = try self.storage_factory_for(i, claim, join(folder, "storage/{pin.provider}"))
+                return (pin, factory)
+            }
+            fail "the pinned storage plugin {pin.provider} is not enabled"
+        }
+        let (index, claim) = try self.storage_provider(target)
+        let provider = self.plugins[index].manifest.id.copy()
+        let factory = try self.storage_factory_for(index, claim, join(folder.copy(), "storage/{provider}"))
+        let pin = match pin_first(folder.copy(), provider.copy(), claim.format) {
+            ok(saved) => saved,
+            err(problem) => fail problem.words(loc),
+        }
+        if pin.provider != provider or pin.format != claim.format { fail "the storage pin changed before selection" }
+        return (pin, factory)
+    }
+
+    pub fn pinned_storage_factory(mut self, provider: String, format: u32) -> StorageFactory ! String {
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].manifest.id != provider or not self.plugins[i].enabled { continue }
+            var found: StorageClaim? = none
+            for (_, claim) in self.plugins[i].storage {
+                if claim.format != format { continue }
+                if found != none { fail "{provider} has more than one claim for pinned format {format}" }
+                found = some(claim)
+            }
+            let claim = found else fail "{provider} does not offer pinned format {format}"
+            return try self.storage_factory_for(i, claim, String())
+        }
+        fail "the pinned storage plugin {provider} is not enabled"
+    }
+
+    fn storage_factory_for(mut self, index: usize, claim: StorageClaim, root: String) -> StorageFactory ! String {
+        let limit = self.settings.fault_limit
+        let seconds = self.settings.fault_window_seconds
+        let (runner, features) = match self.plugins[index].backend {
+            Backend.Native(lib) => {
+                let setter = lib.worker_setter()
+                if setter == 0 { fail "the storage plugin has no worker table" }
+                let slots = self.plugins[index].guard.registrations() else fail "the storage plugin has no worker registrations"
+                (StorageRunner.Native(WorkerScope { slots: slots, setter: setter }, lib.call_entry()), lib.features)
+            },
+            Backend.Wasm(wasm, host) => (StorageRunner.Wasm(wasm.worker_stores(), wasm_worker_call), host.features()),
+            _ => fail "the storage plugin cannot run on the storage worker",
+        }
+        let account = self.plugins[index].guard.share_stages()
+        return StorageFactory {
+            runner: runner, plugin: self.plugins[index].manifest.id.copy(), root: root.copy(), target: claim.handle.raw, format: claim.format,
+            granted: self.plugins[index].granted, features: features, budgets: self.plugins[index].guard.budgets, limit: limit, seconds: seconds,
+            watch: self.plugins[index].guard.deadline_watch.copy(), account: account,
+        }
+    }
+
     /// Each mob type whose AI an enabled plugin runs, in name order: the type, the plugin's
     /// index and its claim's handle (CAL-1568).
     pub fn mob_ai_claims(self) -> List<(String, usize, AbiHandle)> {
@@ -4862,6 +4930,7 @@ impl PluginHost {
     fn open_services<T: IoTape>(mut self, tape: mut T) {
         let replay = self.settings.replays or tape.tape_replays()
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
+        services.use_recovered_data(self.settings.recovered_data.copy())
         services.player_files = tape.player_file_tape()
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
@@ -5253,6 +5322,11 @@ impl PluginHost {
 
     pub fn service_clock(mut self, game_time: i64, now_ms: i64) {
         if let s = mut self.services { s.value.clock.begin(game_time, now_ms) }
+    }
+
+    pub fn clear_recovered_data(mut self) {
+        self.settings.recovered_data = none
+        if let s = mut self.services { s.value.use_recovered_data(none) }
     }
 
     pub fn start_service_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
@@ -5924,12 +5998,12 @@ fn unmade_store(guard: mut Guard, e: WasmError) -> Outcome {
 // Runs a WASM plugin's terrain stage on a chunk worker in `inst`, as a native stage runs in a
 // scratch heap: what it came to, with what it wrote kept only if
 // it returned a status of 0 or more within its budget, and rejected as a native stage's is.
-fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64) -> Outcome {
+fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
     if ms <= 0 {
         return Outcome { status: none, fault: none, micros: 0 }
     }
-    push_plugin_context(guard.id, "worldgen.stage")
+    push_plugin_context(guard.id, handler)
     // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
     // (CAL-1967).
     let start = guard.begin_call(Budget.Worldgen)
@@ -5945,7 +6019,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
     }
     inst.time_by_fuel(forced != none, fuel)
     var epoch = false
-    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, 4], u32.wrap(ms)) {
+    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
         ok(status) => returned = some(status),
         err(f) => {
             if let WasmFault.Time(_) = f.kind { epoch = true }
@@ -5958,7 +6032,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
     if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
     let ns = guard.took(start)
     pop_context()
-    var out = guard.settle("worldgen.stage", Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch)
+    var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch)
     if out.fault == none and out.code() >= 0 { out.effects = effects }
     return out
 }

@@ -15,7 +15,7 @@ Ticks since the world was created, vanilla's game time.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 10 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -76,7 +76,7 @@ The protocol version this server speaks.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 14 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ The Minecraft version this server runs, such as `26.4`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 15 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

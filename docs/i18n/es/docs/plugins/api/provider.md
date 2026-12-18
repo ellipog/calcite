@@ -36,7 +36,7 @@ Ejecuta el siguiente proveedor de la cadena para la operación actual: un envolt
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net | ninguna | `providers` | independiente de la versión del protocolo |
+| 100 | 1.0 | region, global, worldgen, net, storage | ninguna | `providers` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Ejecuta la implementación de vanilla de la operación actual y omite el resto d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net | ninguna | `providers` | independiente de la versión del protocolo |
+| 101 | 1.0 | region, global, worldgen, net, storage | ninguna | `providers` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -223,3 +223,100 @@ int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t
 | `format` | `u32` | Versión no nula del formato de almacenamiento registrado en la fijación. |
 
 Resultado: [`handle:provider`](README.md#handles). Declaración que se usa al abrir una instancia de almacenamiento.
+
+## storage_file_read
+
+Lee un archivo regular del almacén actual. Si no existe, devuelve `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo. |
+
+Resultado: `bytes`. Contenido del archivo.
+
+## storage_file_replace
+
+Reemplaza atómicamente un archivo regular del almacén actual.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo. |
+| `data` | `bytes` | Contenido de reemplazo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## storage_file_rename
+
+Mueve atómicamente un archivo regular dentro del almacén actual.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `from` | `str` | Nombre de origen. |
+| `to` | `str` | Nombre de destino. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## storage_file_remove
+
+Elimina un archivo regular del almacén actual.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 183 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## storage_file_sync
+
+Hace persistente un archivo o directorio del almacén.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 184 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo, o vacío para sincronizar el directorio del almacén. |
+
+Devuelve 0 si la operación se completa correctamente.
