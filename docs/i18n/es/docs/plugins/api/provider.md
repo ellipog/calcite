@@ -320,3 +320,45 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | Nombre de archivo relativo, o vacío para sincronizar el directorio del almacén. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## brain_sensor_edit
+
+Quita o reordena un sensor nativo por su nombre en un tipo de criatura con Brain. Aplica las ediciones en orden de registro. Si no hay coincidencia o la posición queda fuera de la lista, no cambia ese Brain. No admite tipos que usan objetivos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global, solo durante la carga | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `target` | `str` | El tipo de criatura, por ejemplo `minecraft:villager`. |
+| `sensor` | `str` | El nombre del sensor nativo, por ejemplo `nearest_living_entities`. |
+| `order` | `i32` | La posición de destino desde cero en la lista de sensores, o -1 para quitarlo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## brain_behavior_edit
+
+Quita o reordena un comportamiento nativo por su nombre dentro de una actividad de un tipo de criatura con Brain. Aplica las ediciones en orden de registro. Si no hay coincidencia o la posición queda fuera de la lista, no cambia ese Brain. No admite tipos que usan objetivos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global, solo durante la carga | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `target` | `str` | El tipo de criatura, por ejemplo `minecraft:villager`. |
+| `activity` | `str` | El nombre de la actividad nativa, por ejemplo `core`. |
+| `behavior` | `str` | El nombre del comportamiento nativo, por ejemplo `move_to_target`. |
+| `occurrence` | `u32` | La aparición del nombre en la actividad, contando desde cero. |
+| `order` | `i32` | La posición de destino desde cero en la actividad, o -1 para quitarlo. |
+
+Devuelve 0 si la operación se completa correctamente.

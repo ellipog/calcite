@@ -320,3 +320,45 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | 相対ファイル名。空の場合はストアのディレクトリを同期します。 |
 
 成功時は 0 を返します。
+
+## brain_sensor_edit
+
+Brain で動くモブの種類について、名前で指定した既存のセンサーを削除または並べ替えます。編集は登録順に適用されます。対象が見つからない場合や移動先が範囲外の場合、その Brain は変更されません。ゴールで動く種類には対応しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global, ロード時のみ | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `target` | `str` | モブの種類。例: `minecraft:villager`。 |
+| `sensor` | `str` | 既存のセンサー名。例: `nearest_living_entities`。 |
+| `order` | `i32` | センサー一覧での移動先 (0 始まり)。削除する場合は -1。 |
+
+成功時は 0 を返します。
+
+## brain_behavior_edit
+
+Brain で動くモブの種類について、指定したアクティビティ内の既存の行動を名前で削除または並べ替えます。編集は登録順に適用されます。対象が見つからない場合や移動先が範囲外の場合、その Brain は変更されません。ゴールで動く種類には対応しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global, ロード時のみ | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `target` | `str` | モブの種類。例: `minecraft:villager`。 |
+| `activity` | `str` | 既存のアクティビティ名。例: `core`。 |
+| `behavior` | `str` | 既存の行動名。例: `move_to_target`。 |
+| `occurrence` | `u32` | アクティビティ内で同名の行動が現れる順番 (0 始まり)。 |
+| `order` | `i32` | アクティビティ内での移動先 (0 始まり)。削除する場合は -1。 |
+
+成功時は 0 を返します。

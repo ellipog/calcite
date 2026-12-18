@@ -1623,4 +1623,20 @@ int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t*
     return t->player_selected_slot(t->host, ctx, player, out);
 }
 
+int32_t calcite_v1_brain_sensor_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* sensor_ptr, size_t sensor_len, int32_t order) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 199u || (size_t)t->struct_size < offsetof(CalciteHostV1, brain_sensor_edit) + sizeof(t->brain_sensor_edit) || t->brain_sensor_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->brain_sensor_edit(t->host, ctx, target_ptr, target_len, sensor_ptr, sensor_len, order);
+}
+
+int32_t calcite_v1_brain_behavior_edit(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, const uint8_t* activity_ptr, size_t activity_len, const uint8_t* behavior_ptr, size_t behavior_len, uint32_t occurrence, int32_t order) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 200u || (size_t)t->struct_size < offsetof(CalciteHostV1, brain_behavior_edit) + sizeof(t->brain_behavior_edit) || t->brain_behavior_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->brain_behavior_edit(t->host, ctx, target_ptr, target_len, activity_ptr, activity_len, behavior_ptr, behavior_len, occurrence, order);
+}
+
 #endif

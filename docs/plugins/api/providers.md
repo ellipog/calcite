@@ -39,7 +39,7 @@ The legacy whole-chunk ABI. It cannot open a pinned world. Use `storage_claim` t
 
 ## mob_ai
 
-A mob type's AI, in two phases so crowded regions can run the first in parallel (CAL-1561). Replacing a goal-driven type, such as `minecraft:zombie`, runs `sense` and `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its sensing. A `wrap` claim runs around the type's AI, and each layer hands its op on with `provider_call_next` or `provider_call_vanilla`, as the Wraps section of the providers guide has it. `*`, types that aren't mobs and brain-driven types such as villagers and piglins return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one type. `goal` runs the goals plugins add to a type's own with `goal_add`, without a claim.
+A mob type's AI, in two phases so crowded regions can run the first in parallel (CAL-1561). Replacing a mob type runs `sense` and `act` in place of its goals or Brain tick; vanilla still handles movement and vehicles. A `wrap` claim runs around the type's AI, and each layer hands its op on with `provider_call_next` or `provider_call_vanilla`, as the Wraps section of the providers guide has it. `*`, non-mobs and mobs without a supported scheduler return `unsupported`. Brain mobs use `brain_sensor_edit` and `brain_behavior_edit` to edit native schedules without claiming the type. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one type. `goal` runs the goals plugins add to a type's own with `goal_add`, without a claim.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
