@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: `dimension_type` e `generator` como strings (`generator` é um ID de configuração de ruído do jogo base), `seed` como inteiro longo e `storage` como string opcional (o padrão é `anvil`, o único armazenamento compatível). |
+| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (padrão `anvil`) e string opcional `source` (nome do modelo Anvil, usado somente se o destino não existir). |
 
 Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
@@ -318,5 +318,59 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 | `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
 | `weather` | `i32` | 0 limpo, 1 chuva ou 2 tempestade. |
 | `ticks` | `i32` | Duração positiva em ticks. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_snapshot
+
+Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitui seu único snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo Anvil dinâmico do plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_rollback
+
+Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. Repita a chamada após `pending`. Reabra o mundo pelo nome após a conclusão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo Anvil dinâmico do plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_delete
+
+Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. Repita a chamada após `pending`. O modelo não é alterado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo Anvil dinâmico do plugin. |
 
 Retorna 0 se a operação for bem-sucedida.

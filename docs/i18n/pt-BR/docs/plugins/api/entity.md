@@ -29,7 +29,7 @@ Resultado: [`layout:EntitySnapshot`](types.md#entitysnapshot). O instantâneo.
 
 ## entity_spawn
 
-Gera uma entidade no retorno da chamada, como em `/summon`. Reserva o ID e o UUID na chamada na ordem de `/summon`; as partes do dragão do End usam os próximos. Uma montaria ou um cavaleiro que `/summon` inclui, como no jóquei de aranha, recebe os seus depois dos outros surgimentos da chamada. Eventos, tarefas e comandos regionais normais podem gerar entidades quando podem reservar IDs; caso contrário, retorna `wrong_phase`. Retorna `out_of_region` para outro mundo ou fora da região, `wrong_scope` em comando global e `denied` para tipos não invocáveis, inclusive os recusados por `/summon` no Pacífico. Se a chamada falhar, nada surge.
+Gera uma entidade no retorno da chamada, como em `/summon`. Reserva o ID e o UUID na chamada na ordem de `/summon`; as partes do dragão do End usam os próximos. Uma montaria ou um cavaleiro que `/summon` inclui, como no jóquei de aranha, recebe os seus depois dos outros surgimentos da chamada. Eventos, tarefas e comandos regionais normais podem gerar entidades quando podem reservar IDs; caso contrário, retorna `wrong_phase`. Retorna `out_of_region` para outro mundo ou fora da região, `wrong_scope` em comando global e `denied` para tipos não invocáveis, inclusive os recusados por `/summon` no Pacífico. Se a chamada falhar, nada surge. Um manipulador de `player_death` pode gerar entidades fora do turno de uma entidade. Se a morte ocorrer durante o tick de uma entidade ou na entrega de um efeito entre regiões, o manipulador ainda é executado, mas `entity_spawn` retorna `wrong_phase`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
