@@ -44,6 +44,7 @@ export const STORE_ZH: StoreDict = {
 	card: { downloads: '下载次数', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
 	clients: { vanilla: '原版客户端' },
 	port: { unofficial: '非官方', confirmed: '已确认为官方' },
+	byline: '{name} 发布的插件和模组移植。',
 	badges: { 'WASM Sandboxed': 'WASM 沙盒', 'Safe Native Calx': '安全原生 Calx', 'Trusted Native': '受信任原生', 'Verified CI Build': '已验证 CI 构建' },
 	page: {
 		source: '源代码',
