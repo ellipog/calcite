@@ -15,8 +15,10 @@ import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{Level as GameLevel, SPAWN_RADIUS}
 import storage.chunk.{ChunkFormat}
+import world.block_level.{MovingPiston}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
+import world.containers.{shulker_event, shulker_tick}
 import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATH_FIRE_IN_NEIGHBOR, PATH_WALKABLE, path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
 import world.flat.{FlatBlocks, FlatWorld}
 import world.level_writer.{UPDATE_ALL}
@@ -24,8 +26,9 @@ import world.movement.{MovementStates}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, take_ahead}
 import world.path_finder.{Path, Seeker, default_maluses, find_path, floor_at}
 import world.paths.{PathStates, PathTypeCache}
+import world.pos.{BlockPos}
 import world.pos.{ChunkPos}
-import worldgen.facts.{Facts}
+import worldgen.facts.{EAST, Facts}
 import worldgen.providers.{GenContext}
 import worldgen.survive.{Env}
 
@@ -160,6 +163,33 @@ fn custom_paths(vanilla: Facts, plain: PathStates, grass: u32) {
     }
 }
 
+fn moving_path(f: Facts, p: PathStates, m: MovementStates, level: mut GameLevel, ask: PathAsk, stone: u32) {
+    let moving = default_of(f, "minecraft:moving_piston")
+    check(level.set_block(6, -60, 8, moving, UPDATE_ALL), "the moving piston was not placed")
+    var motion = MovingPiston { moved: stone, facing: EAST, extending: true, source: false }
+    level.put_moving_piston(6, -60, 8, motion)
+    let before = level.begin_paths_ahead(1)!
+    var cache = PathTypeCache.new()
+    let before_cache = cache.snapshot_for_test()
+    var lane = PathTypeCache.lane()
+    lane.freeze(cache)
+    level.set_reads_aside(true)
+    let ahead = find_ahead(p, m, f, level, mut lane, cache, ask.copy(), before)!
+    level.set_reads_aside(false)
+    var control: List<PathAhead> = [ahead.copy()]
+    var control_cache = cache.copy()
+    check(take_ahead(p, m, f, mut control, level, mut control_cache, ask.copy()) != none, "the unchanged piston refused the precomputed search")
+    motion.progress = 0.5f32
+    level.put_moving_piston(6, -60, 8, motion)
+    check(level.moving_piston(6, -60, 8)!.progress == 0.5f32, "the moving piston did not advance")
+    let after = level.read_stamp()!
+    check(after.pass == before.pass and after.shapes != before.shapes, "advancing the piston did not change the shapes revision within the pass")
+    var stale: List<PathAhead> = [ahead]
+    check(take_ahead(p, m, f, mut stale, level, mut cache, ask) == none, "the advanced piston accepted the old search")
+    check(cache.snapshot_for_test() == before_cache, "the rejected piston search wrote to the live cache")
+    check(level.set_block(6, -60, 8, AIR_STATE, UPDATE_ALL), "the moving piston was not removed")
+}
+
 fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u32) {
     var biomes = Registry.new(full("minecraft:worldgen/biome"), true)
     biomes.add(full("plains"), some(0))
@@ -169,6 +199,12 @@ fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u
     var level = GameLevel.new(10, 10)
     level.ground(flat.take_chunk()!)
     level.open(none, ctx, none)
+    let cached_pos = BlockPos { x: 4, y: -61, z: 8 }
+    check(level.state_here(cached_pos.x, cached_pos.y, cached_pos.z) == none, "the chunk was already full")
+    var unloaded_cache = PathTypeCache.new()
+    level.set_reads_aside(true)
+    check(unloaded_cache.get_or_compute(p, level, cached_pos.x, cached_pos.y, cached_pos.z) == p.of(AIR_STATE), "the unloaded block was not cached as air")
+    level.set_reads_aside(false)
     let spawn = ChunkPos { x: 0, z: 0 }
     level.load_spawn(spawn)
     let reach = SPAWN_RADIUS + 1
@@ -179,7 +215,8 @@ fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u
     }
     level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
     let ask = PathAsk { seeker: zombie(3.5, -60.0, 8.5), min_y: -64, targets: [(9, -60, 8)], max_length: 16.0f32, reach: 1, max_visited: 256, multiplier: 1.0f32 }
-    let stamp = level.begin_paths_ahead(1)!
+    moving_path(f, p, m, mut level, ask.copy(), stone)
+    let stamp = level.begin_paths_ahead(2)!
     var cache = PathTypeCache.new()
     var lane = PathTypeCache.lane()
     lane.freeze(cache)
@@ -191,13 +228,62 @@ fn changed_path(f: Facts, p: PathStates, m: MovementStates, grass: u32, stone: u
     var control: List<PathAhead> = [ahead.copy()]
     var control_cache = cache.copy()
     check(take_ahead(p, m, f, mut control, level, mut control_cache, ask.copy()) != none, "the unchanged level refused the path")
+    var direct_cache = cache.copy()
+    var direct_random = LegacyRandom.new(0)
+    let direct = find_path(p, m, f, level, mut direct_cache, mut direct_random, ask.seeker.copy(), ask.min_y, ask.targets.copy(), ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    check(direct == some(straight.copy()), "the precomputed path differs from the direct search")
+    let empty = cache.snapshot_for_test()
+    let filled = direct_cache.snapshot_for_test()
+    check(filled != empty, "the direct search did not fill the cache")
+    check(control_cache.snapshot_for_test() == filled, "the accepted path did not leave the direct search's cache")
     check(level.set_block(6, -60, 8, stone, UPDATE_ALL), "the block on the path did not change")
     check(level.read_stamp() != some(stamp), "changing a block did not invalidate the level stamp")
     var stale: List<PathAhead> = [ahead]
     check(take_ahead(p, m, f, mut stale, level, mut cache, ask.copy()) == none, "the changed level accepted the old path")
+    check(cache.snapshot_for_test() == empty, "the rejected path wrote to the live cache")
     var random = LegacyRandom.new(0)
-    let fresh = find_path(p, m, f, level, mut cache, mut random, ask.seeker, ask.min_y, ask.targets, ask.max_length, ask.reach, ask.max_visited, ask.multiplier) ?? panic("no path after the block changed")
+    let fresh = find_path(p, m, f, level, mut cache, mut random, ask.seeker.copy(), ask.min_y, ask.targets.copy(), ask.max_length, ask.reach, ask.max_visited, ask.multiplier) ?? panic("no path after the block changed")
     check(fresh.reached and nodes_of(fresh) != nodes_of(straight), "the fresh search did not find a different path to the target")
+
+    let box = default_of(f, "minecraft:shulker_box")
+    check(level.set_block(5, -61, 8, box, UPDATE_ALL), "the shulker box was not placed")
+    let before_open = level.begin_paths_ahead(2)!
+    var box_cache = PathTypeCache.new()
+    lane.freeze(box_cache)
+    level.set_reads_aside(true)
+    let closed = find_ahead(p, m, f, level, mut lane, box_cache, ask.copy(), before_open)!
+    level.set_reads_aside(false)
+    var closed_control: List<PathAhead> = [closed.copy()]
+    var closed_cache = box_cache.copy()
+    check(take_ahead(p, m, f, mut closed_control, level, mut closed_cache, ask.copy()) != none, "a closed lid refused the precomputed path")
+    check(shulker_event(mut level, 5, -61, 8, 1, 1), "the lid did not start opening")
+    shulker_tick(f, mut level, box, 5, -61, 8)!
+    check(level.shulker_progress(5, -61, 8) > 0.0f32, "the lid stayed closed")
+    let opened = level.read_stamp()!
+    check(opened.pass == before_open.pass and opened.terrain == before_open.terrain and opened.shapes != before_open.shapes, "opening the lid did not change only the shapes revision")
+    var stale_lid: List<PathAhead> = [closed]
+    check(take_ahead(p, m, f, mut stale_lid, level, mut box_cache, ask.copy()) == none, "the open lid accepted the closed-lid search")
+    check(box_cache.snapshot_for_test() == empty, "the rejected closed-lid search wrote to the live cache")
+    stale_chunk_path(f, p, m, mut level, ask, unloaded_cache, cached_pos)
+}
+
+fn stale_chunk_path(f: Facts, p: PathStates, m: MovementStates, level: mut GameLevel, ask: PathAsk, frozen: PathTypeCache, pos: BlockPos) {
+    let loaded = level.state_here(pos.x, pos.y, pos.z) else panic("the chunk did not become full")
+    check(p.of(loaded) != p.of(AIR_STATE), "the loaded block has the path type of air")
+    let stamp = level.begin_paths_ahead(3)!
+    var lane = PathTypeCache.lane()
+    lane.freeze(frozen)
+    level.set_reads_aside(true)
+    let stale = find_ahead(p, m, f, level, mut lane, frozen, ask.copy(), stamp)!
+    level.set_reads_aside(false)
+    check(stale.firsts.contains((pos.pack(), p.of(AIR_STATE), true)), "the search did not read the stale type from the frozen cache")
+
+    var cache = PathTypeCache.new()
+    let empty = cache.snapshot_for_test()
+    check(level.read_stamp() == some(stamp), "the stamp changed after the search")
+    var candidates: List<PathAhead> = [stale]
+    check(take_ahead(p, m, f, mut candidates, level, mut cache, ask) == none, "the live level accepted a stale path type from an unloaded chunk")
+    check(cache.snapshot_for_test() == empty, "the rejected stale search wrote to the live cache")
 }
 
 pub fn main() {

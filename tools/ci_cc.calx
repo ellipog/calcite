@@ -1,13 +1,11 @@
 module tools.ci_cc
 
-// Compiler wrapper for CI release runs (ci-cc-v3). It reads the `#line` paths of the `.c` file it
+// Compiler wrapper for CI release runs. It reads the `#line` paths of the `.c` file it
 // compiles and turns `-O3` into:
 // - `-O0`, dropping `-include-pch`, for generated files that merge two or more of Calcite's large
 //   modules (`__cx_gen__s*.c`), which take longest to optimize and run little of the tests' time.
-// - for the server suite (`CI_CC_PROFILE` unset or `server`): `-O0` without the PCH for test
-//   harness modules (`src/test/`) and `src/server/network.calx`, else `-O1`.
-// - for the unit suite (`CI_CC_PROFILE=unit`): `-O1` for the hot worldgen and chunk modules the
-//   unit tests spend their time in, else `-O0` without the PCH.
+// - `-O0` without the PCH for test harness modules (`src/test/`) and `src/server/network.calx`,
+//   else `-O1`. Both suites must use the same flags for a given file in the shared object cache.
 // `-O1` keeps Calx's wrapping and strict-FP release semantics. Nightly release builds run without
 // this wrapper at full `-O3` + ThinLTO.
 
@@ -33,11 +31,6 @@ fn is_large_module(p: String) -> bool {
         }
     }
     return false
-}
-
-/// The modules the unit suite optimizes.
-fn is_unit_hot(p: String) -> bool {
-    return p.contains("/src/worldgen/") or p.ends_with("/src/world/chunk.calx") or p.ends_with("/src/world/light.calx") or p.ends_with("/src/world/palette.calx")
 }
 
 /// The path of a `#line N "path"` directive, with `/` separators, or "" for any other line.
@@ -66,15 +59,13 @@ fn line_path(bytes: List<u8>, from: usize, to: usize) -> String {
 
 /// The optimization mode for a `.c` file: 0 is `-O0` without the PCH, 2 is `-O1`. Reads at most
 /// 8 MiB of `#line` directives, in 256 KiB chunks, stopping once the answer is known.
-fn opt_mode_for(c_path: String, profile: String) -> i32 {
-    let unit = profile == "unit"
+fn opt_mode_for(c_path: String) -> i32 {
     let chunk: usize = 262144
     let overlap: usize = 256
     let limit: u64 = 8388608
     var offset: u64 = 0
     var first = String()
     var large: List<String> = []
-    var hot = false
     var done = false
     while offset < limit and not done {
         let bytes = match read_part(c_path.copy(), offset, chunk) {
@@ -99,7 +90,7 @@ fn opt_mode_for(c_path: String, profile: String) -> i32 {
             if not p.is_empty() {
                 if first.is_empty() {
                     first = p.copy()
-                    if not unit and (first.contains("/src/test/") or first.ends_with("/src/server/network.calx")) {
+                    if first.contains("/src/test/") or first.ends_with("/src/server/network.calx") {
                         return 0
                     }
                 }
@@ -108,9 +99,6 @@ fn opt_mode_for(c_path: String, profile: String) -> i32 {
                     if large.len() >= 2 {
                         return 0
                     }
-                }
-                if is_unit_hot(p) {
-                    hot = true
                 }
             }
             pos = end + 1
@@ -122,9 +110,6 @@ fn opt_mode_for(c_path: String, profile: String) -> i32 {
             offset += u64(if consumed > 0 { consumed } else { bytes.len() - overlap })
         }
     }
-    if unit {
-        return if hot { 2 } else { 0 }
-    }
     return 2
 }
 
@@ -134,7 +119,6 @@ fn main() {
         eprintln("ci_cc: CI_REAL_CLANG is not set")
         exit(2)
     }
-    let profile = variable("CI_CC_PROFILE") ?? String("server")
     let argv = args()
     var has_o3 = false
     var c_file = String("")
@@ -145,7 +129,7 @@ fn main() {
             c_file = a.copy()
         }
     }
-    let mode = if has_o3 and not c_file.is_empty() { opt_mode_for(c_file, profile) } else { 2 }
+    let mode = if has_o3 and not c_file.is_empty() { opt_mode_for(c_file) } else { 2 }
     var forwarded: List<String> = []
     var i: usize = 0
     while i < argv.len() {
@@ -184,29 +168,22 @@ fn write_c(dir: String, name: String, sources: List<String>) -> String {
 }
 
 @test
-fn server_profile_modes() {
+fn release_optimization_modes() {
     let dir = temp_dir()!
     let co = "/w/calcite"
-    assert(opt_mode_for(write_c(dir.copy(), String("t.c"), ["{co}/src/test/anvil.calx", "{co}/src/world/chunk.calx"]), String("server")) == 0)
-    assert(opt_mode_for(write_c(dir.copy(), String("n.c"), ["{co}/src/server/network.calx"]), String("server")) == 0)
-    assert(opt_mode_for(write_c(dir.copy(), String("g.c"), ["{co}/src/world/mob.calx", "{co}/src/worldgen/noise.calx"]), String("server")) == 0)
-    assert(opt_mode_for(write_c(dir.copy(), String("s.c"), ["{co}/src/worldgen/noise.calx", "/calx/std/list.calx", "{co}/src/worldgen/noise.calx"]), String("server")) == 2)
-    assert(opt_mode_for(write_c(dir.copy(), String("c.c"), ["{co}/src/world/chunk.calx"]), String("server")) == 2)
-    assert(opt_mode_for(write_c(dir.copy(), String("l.c"), ["{co}/src/server/level.calx"]), String("server")) == 2)
-    assert(opt_mode_for(write_c(dir.copy(), String("l2.c"), ["{co}/src/server/level.calx"]), String("")) == 2, "unset profile is server")
-    assert(opt_mode_for(path.join(dir.copy(), "missing.c"), String("server")) == 2)
-    remove_dir_all(dir)!
-}
-
-@test
-fn unit_profile_modes() {
-    let dir = temp_dir()!
-    let co = "/w/calcite"
-    assert(opt_mode_for(write_c(dir.copy(), String("n.c"), ["{co}/src/worldgen/noise.calx"]), String("unit")) == 2)
-    assert(opt_mode_for(write_c(dir.copy(), String("c.c"), ["/calx/std/list.calx", "{co}/src/world/chunk.calx"]), String("unit")) == 2)
-    assert(opt_mode_for(write_c(dir.copy(), String("g.c"), ["{co}/src/worldgen/noise.calx", "{co}/src/world/mob.calx"]), String("unit")) == 0)
-    assert(opt_mode_for(write_c(dir.copy(), String("p.c"), ["{co}/src/protocol/play.calx"]), String("unit")) == 0)
-    assert(opt_mode_for(write_c(dir.copy(), String("t.c"), ["{co}/src/test/anvil.calx"]), String("unit")) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("t.c"), ["{co}/src/test/anvil.calx", "{co}/src/world/chunk.calx"])) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("n.c"), ["{co}/src/server/network.calx"])) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("g.c"), ["{co}/src/world/mob.calx", "{co}/src/worldgen/noise.calx"])) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("s.c"), ["{co}/src/worldgen/noise.calx", "/calx/std/list.calx", "{co}/src/worldgen/noise.calx"])) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("c.c"), ["{co}/src/world/chunk.calx"])) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("l.c"), ["{co}/src/server/level.calx"])) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("n.c"), ["{co}/src/worldgen/noise.calx"])) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("c.c"), ["/calx/std/list.calx", "{co}/src/world/chunk.calx"])) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("g.c"), ["{co}/src/worldgen/noise.calx", "{co}/src/world/mob.calx"])) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("p.c"), ["{co}/src/protocol/play.calx"])) == 2)
+    assert(opt_mode_for(write_c(dir.copy(), String("t.c"), ["{co}/src/test/anvil.calx"])) == 0)
+    assert(opt_mode_for(write_c(dir.copy(), String("empty.c"), [])) == 2)
+    assert(opt_mode_for(path.join(dir.copy(), "missing.c")) == 2)
     remove_dir_all(dir)!
 }
 
@@ -214,9 +191,9 @@ fn unit_profile_modes() {
 fn windows_paths_and_long_files() {
     let dir = temp_dir()!
     let win = write_c(dir.copy(), String("w.c"), [#"C:\\a\\calcite\\src\\server\\network.calx"#])
-    assert(opt_mode_for(win, String("server")) == 0)
+    assert(opt_mode_for(win) == 0)
     let win_hot = write_c(dir.copy(), String("wh.c"), [#"C:\\a\\calcite\\src\\worldgen\\noise.calx"#])
-    assert(opt_mode_for(win_hot, String("unit")) == 2)
+    assert(opt_mode_for(win_hot) == 2)
     // A second large module past the first 256 KiB chunk still marks a generated file.
     var lines: List<String> = [String(#"#line 1 "/w/calcite/src/world/mob.calx""#)]
     for i in 0..20000 {
@@ -225,7 +202,6 @@ fn windows_paths_and_long_files() {
     lines.push(String(#"#line 9 "/w/calcite/src/storage/chunk.calx""#))
     let long = path.join(dir.copy(), "long.c")
     write_text(long.copy(), "{lines.join("\n")}\n")!
-    assert(opt_mode_for(long.copy(), String("server")) == 0)
-    assert(opt_mode_for(long, String("unit")) == 0)
+    assert(opt_mode_for(long) == 0)
     remove_dir_all(dir)!
 }
