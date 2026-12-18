@@ -1273,7 +1273,10 @@ fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) 
     }
     // A listener installed after the join still gets the callback, not another announcement.
     let deferred = c.player.join_message != none
-    let taken_msg = c.player.join_message.take()
+    let taken_msg = match c.player.join_message.take() {
+        some(b) => some(b.value.copy()),
+        none => none,
+    }
     let message = player_message(mut host, EVENT_PLAYER_JOIN, player, taken_msg) else return none
     // Adoption has finished by the time the callback runs, even if it replaced the message.
     if not deferred or c.player.join_silent { return none }
@@ -2372,7 +2375,7 @@ struct Player {
     join_refused: bool = false
     join_sent: bool = false
     // The message that they joined, held for the plugins' `player_join` to change or drop.
-    join_message: Component? = none
+    join_message: Box<Component>? = none
     join_silent: bool = false
     // How a hot restart carried them over, an `Adoption`, where one did: the plugins get
     // `hot_restart_adopt` in place of `player_join` then (D2336).
@@ -2644,13 +2647,13 @@ struct Player {
     // container's own slot, that container and slot, where the world holds them.
     spin_drop_due: bool = false
     spin_drop: i32? = none
-    spin_kept: (Opening, usize)? = none
+    spin_kept: Box<(Opening, usize)>? = none
     vertical_below: bool = false
     // Whether they move without meeting blocks, `noPhysics`: whether they were a spectator as
     // their last own tick began, `Player.tick`, so a move their client makes after their game
     // mode changes and before their next tick goes as their mode was (CAL-804).
     no_physics: bool = false
-    body: Living? = none
+    body: Box<Living>? = none
     damage_cooldown: i32 = 0
     // `hurtTime`, 10 as a hurt takes its whole damage and counted down in `baseTick`; and
     // `Entity`'s `permanentlyInvulnerable` and `invulnerableTime`, as their data had them, the
@@ -2689,7 +2692,7 @@ struct Player {
     // isn't in lava (CAL-470).
     lava_ride_start: (f64, f64, f64)? = none
     blast_at: (f64, f64, f64)? = none
-    blast_cause: (i32, LootEntity)? = none
+    blast_cause: Box<(i32, LootEntity)>? = none
     // What's hurt them lately, `CombatTracker`, and where they were last on what's climbable since
     // they were on the ground, `lastClimbablePos`; dead, the ticks since, `deathTime`, whether
     // they're out of their level, as they are 20 ticks after, and whether their client's waiting
@@ -2700,7 +2703,7 @@ struct Player {
     // (D442).
     combat: CombatTracker = CombatTracker()
     hurt_by_mob: (i32, i32)? = none
-    hurt_by_mob_name: Component? = none
+    hurt_by_mob_name: Box<Component>? = none
     // Its UUID, `EntityReference`'s, which their data saves, and which, read back, finds it again
     // as it's in their level (CAL-219).
     hurt_by_mob_uuid: (i64, i64)? = none
@@ -3083,6 +3086,18 @@ struct PlayerSnap {
     seen_sync: u64
 }
 
+struct DirtySee {
+    id: i32 = 0
+    is_player: bool = false
+    force: bool = true
+    same_chunk: bool = false
+    old_x: f64 = 0.0
+    old_z: f64 = 0.0
+    new_x: f64 = 0.0
+    new_z: f64 = 0.0
+    reach: i32 = 0
+}
+
 struct TrackSeeState {
     mut_epoch: u64 = 1
     snap_epoch: u64 = 0
@@ -3097,7 +3112,7 @@ struct TrackSeeState {
     player_sync_seq: u64 = 0
     player_snap: OpenHashMap<i32, PlayerSnap> = OpenHashMap<i32, PlayerSnap>()
     dirty_seq: u64 = 0
-    dirty_ring: List<(i32, bool)> = List<(i32, bool)>()
+    dirty_ring: List<DirtySee> = List<DirtySee>()
 }
 
 impl TrackSeeState {
@@ -3113,20 +3128,26 @@ impl TrackSeeState {
         return if self.dirty_seq > u64(SEE_DIRTY_RING) { self.dirty_seq - u64(SEE_DIRTY_RING) } else { 0u64 }
     }
 
-    fn push_dirty(mut self, id: i32, is_player: bool) {
+    fn push_dirty_entry(mut self, entry: DirtySee) {
         if self.dirty_ring.len() < SEE_DIRTY_RING {
             while self.dirty_ring.len() < SEE_DIRTY_RING {
-                self.dirty_ring.push((0, false))
+                self.dirty_ring.push(DirtySee())
             }
         }
         self.dirty_seq += 1
-        self.dirty_ring[usize.wrap(self.dirty_seq & SEE_DIRTY_MASK)] = (id, is_player)
+        self.dirty_ring[usize.wrap(self.dirty_seq & SEE_DIRTY_MASK)] = entry
+    }
+
+    fn push_dirty(mut self, id: i32, is_player: bool) {
+        self.push_dirty_entry(DirtySee { id: id, is_player: is_player, force: true })
     }
 
     fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, chunk: i64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender_gen: u64, slot: usize) {
         self.roll_player_tick(tick)
         if let prev = self.player_snap.get(id) {
-            let meta_changed = prev.chunk != chunk or prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.sender_gen != sender_gen or prev.slot != slot
+            let non_pos_meta = prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.sender_gen != sender_gen or prev.slot != slot
+            let chunk_changed = prev.chunk != chunk
+            let meta_changed = non_pos_meta or chunk_changed
             if not meta_changed and prev.x == x and prev.z == z and (sync_seq == 0 or prev.seen_sync == sync_seq) {
                 return
             }
@@ -3157,7 +3178,11 @@ impl TrackSeeState {
                 }
             }
             if dirty {
-                self.push_dirty(id, true)
+                if non_pos_meta {
+                    self.push_dirty(id, true)
+                } else {
+                    self.push_dirty_entry(DirtySee { id: id, is_player: true, force: false, same_chunk: not chunk_changed, old_x: ax, old_z: az, new_x: x, new_z: z, reach: view })
+                }
                 disp = 0.0
                 ax = x
                 az = z
@@ -3218,6 +3243,12 @@ struct SeeCache {
     v_inner: f64
     v_travel0: f64
     v_drift_inner0: f64
+    scratch_extra_e: List<i32> = List<i32>()
+    scratch_extra_p: List<i32> = List<i32>()
+    scratch_extra_v: List<i32> = List<i32>()
+    scratch_dwe: List<i32> = List<i32>()
+    scratch_dwp: List<i32> = List<i32>()
+    scratch_dwv: List<i32> = List<i32>()
 }
 
 // A level's item entities and its entities' trackers (CAL-148): the items, as `world.entities`
@@ -5595,6 +5626,14 @@ struct CachedCondition {
     player: PlayerCondition
 }
 
+struct SimpleTriggerPlan {
+    always: List<(usize, Listener)> = List<(usize, Listener)>()
+    by_biome: Map<i32, List<(usize, Listener)>> = Map<i32, List<(usize, Listener)>>()
+    complex_biomes: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
+    by_dim_general: Map<String, List<(usize, Listener, Shared<CachedCondition>)>> = Map<String, List<(usize, Listener, Shared<CachedCondition>)>>()
+    any_dim_general: List<(usize, Listener, Shared<CachedCondition>)> = List<(usize, Listener, Shared<CachedCondition>)>()
+}
+
 struct CondReqs {
     asks: Asks
     entities_needed: bool
@@ -5676,6 +5715,8 @@ pub struct Network {
     entity_slot_fast: List<usize> = List<usize>()
     cond_reqs_epoch: i64 = -1
     cond_reqs_cache: Map<String, Shared<CachedCondition>> = Map<String, Shared<CachedCondition>>()
+    simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
+    biomes_set_cache: List<List<u8>> = List<List<u8>>()
     status: StatusInfo
     settings: LoginSettings
     // Parsed `_id` entries from `settings.allowed_connection_ids`, or `none` when the setting is
@@ -12404,6 +12445,8 @@ impl Network {
             if not any_chunks {
                 self.world.advancements = none
                 self.cond_reqs_cache.clear()
+                self.simple_trigger_plans.clear()
+                self.biomes_set_cache.clear()
                 self.world.recipes = none
                 self.commands = none
                 self.living_facts = none
@@ -17268,8 +17311,8 @@ impl Network {
                         } else if not c.player.effects.dirty and not c.player.needs_sync and not c.player.sync_velocity and not c.player.entity_data.is_dirty() and not c.player.attributes.has_synced() {
                             var body_clean = true
                             if let l = c.player.body {
-                                let (px, py, pz) = l.body.predicted
-                                if l.body.sync_position or px != 0.0 or py != 0.0 or pz != 0.0 {
+                                let (px, py, pz) = l.value.body.predicted
+                                if l.value.body.sync_position or px != 0.0 or py != 0.0 or pz != 0.0 {
                                     body_clean = false
                                 }
                             }
@@ -17569,12 +17612,12 @@ impl Network {
         var b = tracked_body(con)
         if let kept = con.player.body.take() {
             var l = kept
-            b.sync_position = l.body.sync_position
-            l.body.sync_position = false
+            b.sync_position = l.value.body.sync_position
+            l.value.body.sync_position = false
             // What their client predicted of their moves since, their own, pistons', shulker box
             // lids' and shulkers', which moves their path's steps (CAL-1091).
-            b.predicted = l.body.predicted
-            l.body.predicted = (0.0, 0.0, 0.0)
+            b.predicted = l.value.body.predicted
+            l.value.body.predicted = (0.0, 0.0, 0.0)
             con.player.body = some(l)
         }
         let dirty = con.player.entity_data.is_dirty()
@@ -18014,7 +18057,7 @@ impl Network {
                     let tx = con.player.attributes.value(WAYPOINT_TRANSMIT_RANGE_ID)
                     let rx = con.player.attributes.value(WAYPOINT_RECEIVE_RANGE_ID)
                     let has_pass = es_ref.list.has_passengers(con.player.entity_id)
-                    if not es_ref.list.has_any_riders() and es_ref.waypoints.same_block_noop(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
+                    if not es_ref.list.has_any_riders() and es_ref.waypoints.same_block_noop_view(con.player.entity_id, now_bx, now_by, now_bz, con.player.center_x, con.player.center_z, con.player.view, tx, rx, con.player.mode == GameType.Spectator, has_pass) {
                         same_noop = true
                     }
                 }
@@ -18056,11 +18099,13 @@ impl Network {
                     }
                     if try_step {
                         var es = self.take_entities(d)
-                        let fast = es.waypoints.step_block_fast(con.player.entity_id, now_bx, now_by, now_bz, tx, rx, spec, false, multi_icon)
+                        let fast = es.waypoints.step_block_fast_view(con.player.entity_id, now_bx, now_by, now_bz, con.player.center_x, con.player.center_z, con.player.view, tx, rx, spec, false, multi_icon)
                         if let (receivers, op, body) = fast {
                             self.put_entities_inner(d, es, false)
-                            let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
-                            self.send_to_seen(receivers, packet)
+                            if not receivers.is_empty() {
+                                let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+                                self.send_to_seen(receivers, packet)
+                            }
                             return true
                         }
                         if self.pairs_held != some(d) {
@@ -22501,7 +22546,7 @@ impl Network {
         var out = List<SpawnerPlayer>()
         for (_, slot) in order {
             if let c = self.connections[slot] {
-                out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.value_key("minecraft.custom:minecraft.time_since_rest") })
+                out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator, creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.time_since_rest() })
             }
         }
         return out
@@ -27484,7 +27529,10 @@ impl Network {
     fn closing_join(mut self, con: mut Connection) {
         let event = join_event(con)
         if con.player.join_sent or not self.plugins_listen(event) { return }
-        let message = con.player.join_message.take()
+        let message = match con.player.join_message.take() {
+            some(b) => some(b.value.copy()),
+            none => none,
+        }
         let deferred = message != none
         con.player.join_sent = true
         let (said, _) = self.closing_message(mut con, event, message)
@@ -30100,7 +30148,7 @@ impl Network {
         if not quiet {
             // The plugins' `player_join` decides what's said, and runs once they're in the world.
             if con.player.adoption == none and self.plugins_listen(EVENT_PLAYER_JOIN) {
-                con.player.join_message = some(joined)
+                con.player.join_message = some(Box(joined))
             } else {
                 self.broadcast_system(joined, Look.Quiet)
             }
@@ -31306,7 +31354,8 @@ impl Network {
             return
         }
         var cause: LootEntity? = none
-        if let (id, seen) = con.player.blast_cause.copy() {
+        if let bc = con.player.blast_cause {
+            let (id, seen) = bc.value.copy()
             cause = some(self.entity_looted(con.player.dim, id, con) ?? seen)
         }
         var matched = List<Listener>()
@@ -31349,8 +31398,8 @@ impl Network {
             self.reset_fall(mut con)
             if let held = con.player.body.take() {
                 var l = held
-                l.web()
-                l.body.fall_reset = none
+                l.value.web()
+                l.value.body.fall_reset = none
                 con.player.body = some(l)
             }
         }
@@ -31369,8 +31418,8 @@ impl Network {
             self.reset_fall(mut con)
             if let held = con.player.body.take() {
                 var l = held
-                l.berry_bush()
-                l.body.fall_reset = none
+                l.value.berry_bush()
+                l.value.body.fall_reset = none
                 con.player.body = some(l)
             }
         }
@@ -31402,8 +31451,8 @@ impl Network {
             self.reset_fall(mut con)
             if let held = con.player.body.take() {
                 var l = held
-                _ = l.body.powder_snow()
-                l.body.fall_reset = none
+                _ = l.value.body.powder_snow()
+                l.value.body.fall_reset = none
                 con.player.body = some(l)
             }
         }
@@ -31431,8 +31480,8 @@ impl Network {
         let lf = self.living_facts.take() else return
         var l = body_of(mut con, lf, self.world.portal_delay == 0)
         self.living_facts = some(lf)
-        let slid = l.body.honey_slide(x, y, z)
-        l.body.fall_reset = none
+        let slid = l.value.body.honey_slide(x, y, z)
+        l.value.body.fall_reset = none
         body_back(mut con, l)
         if not slid {
             return
@@ -31587,8 +31636,8 @@ impl Network {
         let lf = self.living_facts.take() else return
         var l = body_of(mut con, lf, self.world.portal_delay == 0)
         self.living_facts = some(lf)
-        l.body.bubble_column(drag, above)
-        l.body.fall_reset = none
+        l.value.body.bubble_column(drag, above)
+        l.value.body.fall_reset = none
         body_back(mut con, l)
         if above {
             self.levels[d].bubbles(x, y, z)
@@ -31639,8 +31688,8 @@ impl Network {
     // since it took it up, `fall_reset_at` there (D666).
     fn body_fall_reset(mut self, con: mut Connection) {
         var l = con.player.body.take() else return
-        let reset = l.body.fall_reset
-        l.body.fall_reset = none
+        let reset = l.value.body.fall_reset
+        l.value.body.fall_reset = none
         con.player.body = some(l)
         if let at = reset {
             self.fall_reset_at(mut con, at)
@@ -31880,6 +31929,7 @@ impl Network {
     fn player_condition(mut self, loot: Loot, key: Listener, source: Shared<List<u8>>) -> Shared<CachedCondition> {
         if self.cond_reqs_epoch != loot.epoch {
             self.cond_reqs_cache.clear()
+            self.simple_trigger_plans.clear()
             self.cond_reqs_epoch = loot.epoch
         }
         let cache_key = "{key.at}\t{key.criterion}"
@@ -32000,9 +32050,234 @@ impl Network {
         return holds
     }
 
+    fn simple_trigger_plan(mut self, loot: Loot, trigger: str, entries: JavaHashMap<Listener, Shared<List<u8>>>) -> Shared<SimpleTriggerPlan> {
+        if self.cond_reqs_epoch != loot.epoch {
+            self.cond_reqs_cache.clear()
+            self.simple_trigger_plans.clear()
+            self.cond_reqs_epoch = loot.epoch
+        }
+        if let found = self.simple_trigger_plans.find(trigger) {
+            return found.copy()
+        }
+        var plan = SimpleTriggerPlan()
+        var ord = 0usize
+        for (key, source) in entries {
+            let idx = ord
+            ord += 1
+            if source.value.is_empty() {
+                plan.always.push((idx, key.copy()))
+                continue
+            }
+            let entry = self.player_condition(loot, key, source)
+            match entry.value.player {
+                PlayerCondition.Always => plan.always.push((idx, key.copy())),
+                PlayerCondition.Biome(_, simple_biome) => {
+                    if let want = simple_biome {
+                        if not plan.by_biome.contains(want) {
+                            plan.by_biome.insert(want, List<(usize, Listener)>())
+                        }
+                        plan.by_biome[want].push((idx, key.copy()))
+                    } else {
+                        plan.complex_biomes.push((idx, key.copy(), entry.copy()))
+                    }
+                },
+                PlayerCondition.General(_, _, want_dim, _, _) => {
+                    if let wd = want_dim {
+                        if not plan.by_dim_general.contains(wd) {
+                            plan.by_dim_general.insert(wd.copy(), List<(usize, Listener, Shared<CachedCondition>)>())
+                        }
+                        plan.by_dim_general[wd].push((idx, key.copy(), entry.copy()))
+                    } else {
+                        plan.any_dim_general.push((idx, key.copy(), entry.copy()))
+                    }
+                },
+            }
+        }
+        let shared = Shared(plan)
+        self.simple_trigger_plans.insert(String(trigger), shared.copy())
+        return shared
+    }
+
+    fn eval_simple_general_list(
+        mut self,
+        con: Connection,
+        d: usize,
+        loot: Loot,
+        f: Facts,
+        bx: i32,
+        by: i32,
+        bz: i32,
+        has_muted: bool,
+        list: List<(usize, Listener, Shared<CachedCondition>)>,
+        biome_checked: mut bool,
+        cur_loaded: mut bool,
+        cur_biome_id: mut i32,
+        struct_checked: mut bool,
+        cur_no_structs: mut bool,
+        looted_failed: mut bool,
+        cached_me: mut LootEntity?,
+        cached_looked: mut List<LootEntity>?,
+        cached_clocks: mut List<(String, i64)>?,
+        matched_ord: mut List<(usize, Listener)>,
+    ) {
+        for (ord, key, entry) in list {
+            if has_muted and con.player.advancements.is_muted(key) {
+                continue
+            }
+            if let PlayerCondition.General(reqs, condition, _, want_biome, needs_struct) = entry.value.player {
+                if let wb = want_biome {
+                    if not biome_checked {
+                        biome_checked = true
+                        cur_loaded = self.levels[d].is_loaded(bx, by, bz)
+                        if cur_loaded {
+                            cur_biome_id = self.levels[d].biome_at(bx, by, bz)
+                        }
+                    }
+                    if not cur_loaded or cur_biome_id != wb {
+                        continue
+                    }
+                }
+                if needs_struct {
+                    if not struct_checked {
+                        struct_checked = true
+                        cur_no_structs = self.levels[d].has_no_structure_refs(bx, bz)
+                    }
+                    if cur_no_structs {
+                        continue
+                    }
+                }
+                if looted_failed {
+                    continue
+                }
+                if cached_me == none {
+                    let raw = self.looted(con) else {
+                        looted_failed = true
+                        continue
+                    }
+                    cached_me = self.teamed(some(raw))
+                    if cached_me == none {
+                        looted_failed = true
+                        continue
+                    }
+                    cached_clocks = some(self.clock_totals())
+                }
+                if let base = cached_me {
+                    let clocks = match cached_clocks {
+                        some(c) => c.copy(),
+                        none => List<(String, i64)>(),
+                    }
+                    if reqs.mentions_looking {
+                        if cached_looked == none {
+                            cached_looked = some(self.looked_at(con))
+                        }
+                        var me = base.copy()
+                        me.looking_at = cached_looked.copy()
+                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, clocks) {
+                            matched_ord.push((ord, key.copy()))
+                        }
+                    } else if self.entity_condition_cached(con, d, loot, f, condition, base, reqs, clocks) {
+                        matched_ord.push((ord, key.copy()))
+                    }
+                }
+            }
+        }
+    }
+
     // A simple trigger's `trigger` for the player, such as `CriteriaTriggers.TICK`'s (CAL-164):
     // each criterion listening for `trigger`, a whole ID, whose player's condition holds, awarded.
     fn trigger_simple(mut self, con: mut Connection, trigger: str) {
+        if let entries = con.player.advancements.default_trigger_entries(trigger) {
+            if entries.value.is_empty() {
+                return
+            }
+            let d = con.player.dim
+            let shared = self.levels[d].world_loot() else return
+            let env = self.levels[d].shared_env() else return
+            let Env { facts: f, .. } = env.value
+            let plan = self.simple_trigger_plan(shared.value, trigger, entries.value)
+            let has_muted = con.player.advancements.has_muted()
+            var matched_ord = List<(usize, Listener)>()
+            var cached_me: LootEntity? = none
+            var looted_failed = false
+            var cached_looked: List<LootEntity>? = none
+            var cached_clocks: List<(String, i64)>? = none
+            var biome_checked = false
+            var cur_loaded = false
+            var cur_biome_id = -1
+            var struct_checked = false
+            var cur_no_structs = false
+            let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+            let (bx, by, bz) = (i32.saturate(px.floor()), i32.saturate(py.floor()), i32.saturate(pz.floor()))
+            for (ord, key) in plan.value.always {
+                if not has_muted or not con.player.advancements.is_muted(key) {
+                    matched_ord.push((ord, key.copy()))
+                }
+            }
+            if not plan.value.by_biome.is_empty() {
+                biome_checked = true
+                cur_loaded = self.levels[d].is_loaded(bx, by, bz)
+                if cur_loaded {
+                    cur_biome_id = self.levels[d].biome_at(bx, by, bz)
+                    if let list = plan.value.by_biome.find(cur_biome_id) {
+                        for (ord, key) in list {
+                            if not has_muted or not con.player.advancements.is_muted(key) {
+                                matched_ord.push((ord, key.copy()))
+                            }
+                        }
+                    }
+                }
+            }
+            for (ord, key, entry) in plan.value.complex_biomes {
+                if has_muted and con.player.advancements.is_muted(key) {
+                    continue
+                }
+                if let PlayerCondition.Biome(location, _) = entry.value.player {
+                    var missing = List<String>()
+                    if place_holds(shared.value, f, self.levels[d], location, px, py, pz, mut missing) {
+                        matched_ord.push((ord, key.copy()))
+                    }
+                }
+            }
+            let cur_dim = self.levels[d].dimension_key()
+            if let dim_list = plan.value.by_dim_general.find(cur_dim) {
+                self.eval_simple_general_list(
+                    con, d, shared.value, f, bx, by, bz, has_muted, dim_list,
+                    mut biome_checked, mut cur_loaded, mut cur_biome_id,
+                    mut struct_checked, mut cur_no_structs, mut looted_failed,
+                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                )
+            }
+            if not plan.value.any_dim_general.is_empty() {
+                self.eval_simple_general_list(
+                    con, d, shared.value, f, bx, by, bz, has_muted, plan.value.any_dim_general,
+                    mut biome_checked, mut cur_loaded, mut cur_biome_id,
+                    mut struct_checked, mut cur_no_structs, mut looted_failed,
+                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                )
+            }
+            if matched_ord.is_empty() {
+                return
+            }
+            if matched_ord.len() > 1 {
+                var i = 1usize
+                while i < matched_ord.len() {
+                    var j = i
+                    while j > 0 and matched_ord[j - 1].0 > matched_ord[j].0 {
+                        let tmp = matched_ord[j - 1].copy()
+                        matched_ord[j - 1] = matched_ord[j].copy()
+                        matched_ord[j] = tmp
+                        j -= 1
+                    }
+                    i += 1
+                }
+            }
+            var matched = List<Listener>()
+            for (_, k) in matched_ord {
+                matched.push(k.copy())
+            }
+            self.award_all(mut con, matched)
+            return
+        }
         let listening = con.player.advancements.listening_encoded(String(trigger))
         if listening.is_empty() {
             return
@@ -38472,12 +38747,12 @@ impl Network {
         con.player.y_head_rot = to_y_rot
         if let body = con.player.body.take() {
             var b = body
-            b.body.xo = con.player.x
-            b.body.yo = con.player.y
-            b.body.zo = con.player.z
-            b.y_rot_o = to_y_rot
-            b.x_rot_o = to_x_rot
-            b.body.moves.clear()
+            b.value.body.xo = con.player.x
+            b.value.body.yo = con.player.y
+            b.value.body.zo = con.player.z
+            b.value.y_rot_o = to_y_rot
+            b.value.x_rot_o = to_x_rot
+            b.value.body.moves.clear()
             con.player.body = some(b)
         }
         con.player.awaiting = true
@@ -38510,6 +38785,11 @@ impl Network {
         con.player.center_z = center.z
         con.player.view = view
         self.expand_waypoint_bounds(con.player.dim, con)
+        if con.player.dim < self.entities.len() {
+            if let es = mut self.entities[con.player.dim] {
+                es.waypoints.invalidate_receiver_view(con.player.entity_id)
+            }
+        }
         if first or old.x != center.x or old.z != center.z {
             self.send(mut con, ClientboundSetChunkCacheCenter { x: center.x, z: center.z }, State.Play)
         }
@@ -38730,6 +39010,7 @@ impl Network {
         }
         self.tick_items(d, u64.MAX)
         self.end_items(d)
+        self.push_grid_active = false
     }
 
     // A player's tick among their level's entities, `tickNonPassenger`'s or `tickPassenger`'s
@@ -38841,7 +39122,6 @@ impl Network {
             invalidate = true
         }
         self.hear_entities(d)
-        self.push_grid_active = false
         if invalidate {
             self.clear_tick_followers()
         } else if slot_dirty {
@@ -40947,7 +41227,7 @@ impl Network {
         if d >= self.world.mobs.len() {
             return none
         }
-        let by_biomes = self.biomes_set(d, villager_activity()) or self.biomes_set(d, baby_villager_activity())
+        let by_biomes = self.biomes_set_cached(d, villager_activity()) or self.biomes_set_cached(d, baby_villager_activity())
         let b = self.levels[d].attribute_biome_sourced(by_biomes, x, y, z)
         if b < 0 or usize.wrap(b) >= self.world.mobs[d].attributes.value.len() {
             return none
@@ -41411,8 +41691,8 @@ impl Network {
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         let (dx, dy, dz) = push_step(along, delta)
         var go: (f64, f64, f64)? = some((dx, dy, dz))
-        if not body.body.no_physics {
-            go = body.body.piston_limit(dx, dy, dz, now)
+        if not body.value.body.no_physics {
+            go = body.value.body.piston_limit(dx, dy, dz, now)
         }
         let (gx, gy, gz) = go else {
             body_back(mut con, body)
@@ -41422,17 +41702,17 @@ impl Network {
             self.player_steps_along(mut con, some(was))
             return
         }
-        body.body.noclip = noclip
-        let mine = body.body.bounding_box()
-        let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.body.step), max_z: mine.max_z }
-        body.body.others = self.boats_by(d, con, stepped, gx, gy, gz, 1.0e-7)
+        body.value.body.noclip = noclip
+        let mine = body.value.body.bounding_box()
+        let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.value.body.step), max_z: mine.max_z }
+        body.value.body.others = self.boats_by(d, con, stepped, gx, gy, gz, 1.0e-7)
         var sounds = List<EntitySound>()
-        body.body.predicting = true
-        body.move_self(lf, f, m, t, self.levels[d], gx, gy, gz, fast, mut sounds)
-        body.body.predicting = false
-        body.body.others.clear()
-        body.body.noclip = -1
-        let posted = body.take_game_events()
+        body.value.body.predicting = true
+        body.value.move_self(lf, f, m, t, self.levels[d], gx, gy, gz, fast, mut sounds)
+        body.value.body.predicting = false
+        body.value.body.others.clear()
+        body.value.body.noclip = -1
+        let posted = body.value.take_game_events()
         body_back(mut con, body)
         self.living_facts = some(lf)
         self.movement = some(m)
@@ -41492,17 +41772,17 @@ impl Network {
             if con.player.dim == d and con.player.mode != GameType.Spectator and not con.player.removed and not skip.contains(con.player.entity_id) and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                 let was = (con.player.x, con.player.y, con.player.z)
                 var body = body_of(mut con, lf, self.world.portal_delay == 0)
-                let mine = body.body.bounding_box()
-                let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.body.step), max_z: mine.max_z }
-                body.body.others = self.boats_by(d, con, stepped, dx, dy, dz, 1.0e-7)
+                let mine = body.value.body.bounding_box()
+                let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + f64(body.value.body.step), max_z: mine.max_z }
+                body.value.body.others = self.boats_by(d, con, stepped, dx, dy, dz, 1.0e-7)
                 var sounds = List<EntitySound>()
-                body.body.no_back_off = true
-                body.body.predicting = true
-                body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, fast, mut sounds)
-                body.body.predicting = false
-                body.body.no_back_off = false
-                body.body.others.clear()
-                let posted = body.take_game_events()
+                body.value.body.no_back_off = true
+                body.value.body.predicting = true
+                body.value.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, fast, mut sounds)
+                body.value.body.predicting = false
+                body.value.body.no_back_off = false
+                body.value.body.others.clear()
+                let posted = body.value.take_game_events()
                 body_back(mut con, body)
                 self.moved_from(mut con, was)
                 self.play_steps(d, mut con, sounds)
@@ -59999,7 +60279,7 @@ impl Network {
         con.player.blast_cause = none
         if let from = e.source {
             if let seen = self.entity_looted(d, from, con) {
-                con.player.blast_cause = some((from, seen))
+                con.player.blast_cause = some(Box((from, seen)))
             }
         }
         if e.wind_charge {
@@ -64254,7 +64534,7 @@ impl Network {
             let need_entity_sync = es.see_state!.value.snap_epoch != es.see_state!.value.mut_epoch
             var max_step = 0.0
             var all_ok = true
-            var dirty_new = List<(i32, bool)>()
+            var dirty_new = List<DirtySee>()
             if need_entity_sync {
                 did_entity_sync = true
                 if es.list.has_any_riders() {
@@ -64266,15 +64546,23 @@ impl Network {
                         break
                     }
                     var dirty_id = false
+                    var force_dirty = false
+                    var same_chunk = true
+                    let old_ax = tr.see_anchor_x
+                    let old_az = tr.see_anchor_z
+                    var new_x = tr.see_snap_x
+                    var new_z = tr.see_snap_z
                     let r_now = tr.riders
                     if r_now != tr.see_snap_riders {
                         tr.see_snap_riders = r_now
                         dirty_id = true
+                        force_dirty = true
                     }
                     let vg_now = tr.see_vis_gen
                     if vg_now != tr.see_snap_vis_gen {
                         tr.see_snap_vis_gen = vg_now
                         dirty_id = true
+                        force_dirty = true
                     }
                     if not is_player {
                         let (ex, ez, needs) = es.list.track_place(id) else {
@@ -64285,6 +64573,8 @@ impl Network {
                             es.list.settle(id)
                         }
                         let ec = ChunkPos.containing(ex, ez).pack()
+                        new_x = ex
+                        new_z = ez
                         if tr.see_snap_valid {
                             let ox = tr.see_snap_x
                             let oz = tr.see_snap_z
@@ -64297,6 +64587,7 @@ impl Network {
                                     tr.see_anchor_x = ex
                                     tr.see_anchor_z = ez
                                     dirty_id = true
+                                    same_chunk = false
                                 } else {
                                     let dx = ex - ox
                                     let dz = ez - oz
@@ -64328,10 +64619,17 @@ impl Network {
                             tr.see_snap_ck = ec
                             tr.see_snap_valid = true
                             dirty_id = true
+                            force_dirty = true
                         }
+                    } else if dirty_id {
+                        force_dirty = true
                     }
                     if dirty_id {
-                        dirty_new.push((id, is_player))
+                        if force_dirty or is_player {
+                            dirty_new.push(DirtySee { id: id, is_player: is_player, force: true })
+                        } else {
+                            dirty_new.push(DirtySee { id: id, is_player: false, force: false, same_chunk: same_chunk, old_x: old_ax, old_z: old_az, new_x: new_x, new_z: new_z, reach: tr.reach() })
+                        }
                     }
                 }
             }
@@ -64339,8 +64637,8 @@ impl Network {
                 let need_player_sync = not self.player_sync_trusted or state_box.value.player_sync_tick != self.ticks or state_box.value.player_sync_epoch != self.player_state_epoch
                 if need_entity_sync {
                     state_box.value.snap_epoch = state_box.value.mut_epoch
-                    for (did, dp) in dirty_new {
-                        state_box.value.push_dirty(did, dp)
+                    for entry in dirty_new {
+                        state_box.value.push_dirty_entry(entry)
                     }
                     if all_ok {
                         state_box.value.entity_drift += max_step
@@ -64517,15 +64815,16 @@ impl Network {
                                             cache_done = true
                                             fast_skip = true
                                         } else {
+                                            let promo_band = SEE_BAND + me_moved
                                             let need_watch_e = e_since >= cache_box.value.e_inner and not cache_box.value.watch_entities.is_empty()
                                             let need_watch_p = p_since >= cache_box.value.p_inner and not cache_box.value.watch_players.is_empty()
                                             let need_watch_v = v_since >= cache_box.value.v_inner and not cache_box.value.watch_viewers.is_empty()
-                                            var extra_e = List<i32>()
-                                            var extra_p = List<i32>()
-                                            var extra_v = List<i32>()
-                                            var dirty_watch_e = List<i32>()
-                                            var dirty_watch_p = List<i32>()
-                                            var dirty_watch_v = List<i32>()
+                                            cache_box.value.scratch_extra_e.clear()
+                                            cache_box.value.scratch_extra_p.clear()
+                                            cache_box.value.scratch_extra_v.clear()
+                                            cache_box.value.scratch_dwe.clear()
+                                            cache_box.value.scratch_dwp.clear()
+                                            cache_box.value.scratch_dwv.clear()
                                             if cache_box.value.dirty_seq < state_box.value.dirty_seq {
                                                 let dirty_count = state_box.value.dirty_seq - cache_box.value.dirty_seq
                                                 let use_stamps = dirty_count > 8
@@ -64540,14 +64839,38 @@ impl Network {
                                                     }
                                                     gen = cache_box.value.stamp_gen
                                                 }
+                                                let me_p_range = f64(min(pct * 512 / 100, me_view_blocks))
+                                                let pad = promo_band + SEE_ANCHOR_R + 1.0
                                                 var seq = cache_box.value.dirty_seq + 1
                                                 while seq <= state_box.value.dirty_seq {
-                                                    let (did, is_player) = state_box.value.dirty_ring[usize.wrap(seq & SEE_DIRTY_MASK)]
+                                                    let entry = state_box.value.dirty_ring[usize.wrap(seq & SEE_DIRTY_MASK)]
                                                     seq += 1
+                                                    let did = entry.id
                                                     if did == me_id {
                                                         continue
                                                     }
-                                                    if not is_player {
+                                                    if not entry.is_player {
+                                                        if not entry.force {
+                                                            let range = f64(min(pct * (entry.reach * 16) / 100, me_view_blocks))
+                                                            let hi = range + pad
+                                                            let ndx = (me_x - entry.new_x).abs()
+                                                            let ndz = (me_z - entry.new_z).abs()
+                                                            let odx = (me_x - entry.old_x).abs()
+                                                            let odz = (me_z - entry.old_z).abs()
+                                                            if (ndx > hi or ndz > hi) and (odx > hi or odz > hi) {
+                                                                if not cache_box.value.watch_entities_set.contains(did) {
+                                                                    continue
+                                                                }
+                                                            } else if entry.same_chunk {
+                                                                let lo = range - pad
+                                                                if lo > 0.0 {
+                                                                    let lo2 = lo * lo
+                                                                    if ndx * ndx + ndz * ndz < lo2 and odx * odx + odz * odz < lo2 and not cache_box.value.watch_entities_set.contains(did) {
+                                                                        continue
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                         if use_stamps and did >= 0 and did < 65536 {
                                                             let uidx = usize.wrap(did)
                                                             if uidx >= cache_box.value.stamp_e.len() {
@@ -64557,18 +64880,39 @@ impl Network {
                                                             }
                                                             if cache_box.value.stamp_e[uidx] != gen {
                                                                 cache_box.value.stamp_e[uidx] = gen
-                                                                extra_e.push(did)
+                                                                cache_box.value.scratch_extra_e.push(did)
                                                                 if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
-                                                                    dirty_watch_e.push(did)
+                                                                    cache_box.value.scratch_dwe.push(did)
                                                                 }
                                                             }
-                                                        } else if not extra_e.contains(did) {
-                                                            extra_e.push(did)
+                                                        } else if not cache_box.value.scratch_extra_e.contains(did) {
+                                                            cache_box.value.scratch_extra_e.push(did)
                                                             if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
-                                                                dirty_watch_e.push(did)
+                                                                cache_box.value.scratch_dwe.push(did)
                                                             }
                                                         }
                                                     } else {
+                                                        if not entry.force {
+                                                            let v_range = f64(min(pct * 512 / 100, entry.reach * 16))
+                                                            let hi = me_p_range.max(v_range) + pad
+                                                            let ndx = (me_x - entry.new_x).abs()
+                                                            let ndz = (me_z - entry.new_z).abs()
+                                                            let odx = (me_x - entry.old_x).abs()
+                                                            let odz = (me_z - entry.old_z).abs()
+                                                            if (ndx > hi or ndz > hi) and (odx > hi or odz > hi) {
+                                                                if not cache_box.value.watch_players_set.contains(did) and not cache_box.value.watch_viewers_set.contains(did) {
+                                                                    continue
+                                                                }
+                                                            } else if entry.same_chunk {
+                                                                let lo = me_p_range.min(v_range) - pad
+                                                                if lo > 0.0 {
+                                                                    let lo2 = lo * lo
+                                                                    if ndx * ndx + ndz * ndz < lo2 and odx * odx + odz * odz < lo2 and not cache_box.value.watch_players_set.contains(did) and not cache_box.value.watch_viewers_set.contains(did) {
+                                                                        continue
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                         if use_stamps and did >= 0 and did < 65536 {
                                                             let uidx = usize.wrap(did)
                                                             if uidx >= cache_box.value.stamp_p.len() {
@@ -64578,30 +64922,29 @@ impl Network {
                                                             }
                                                             if cache_box.value.stamp_p[uidx] != gen {
                                                                 cache_box.value.stamp_p[uidx] = gen
-                                                                extra_p.push(did)
-                                                                extra_v.push(did)
+                                                                cache_box.value.scratch_extra_p.push(did)
+                                                                cache_box.value.scratch_extra_v.push(did)
                                                                 if need_watch_p and cache_box.value.watch_players_set.contains(did) {
-                                                                    dirty_watch_p.push(did)
+                                                                    cache_box.value.scratch_dwp.push(did)
                                                                 }
                                                                 if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
-                                                                    dirty_watch_v.push(did)
+                                                                    cache_box.value.scratch_dwv.push(did)
                                                                 }
                                                             }
-                                                        } else if not extra_p.contains(did) {
-                                                            extra_p.push(did)
-                                                            extra_v.push(did)
+                                                        } else if not cache_box.value.scratch_extra_p.contains(did) {
+                                                            cache_box.value.scratch_extra_p.push(did)
+                                                            cache_box.value.scratch_extra_v.push(did)
                                                             if need_watch_p and cache_box.value.watch_players_set.contains(did) {
-                                                                dirty_watch_p.push(did)
+                                                                cache_box.value.scratch_dwp.push(did)
                                                             }
                                                             if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
-                                                                dirty_watch_v.push(did)
+                                                                cache_box.value.scratch_dwv.push(did)
                                                             }
                                                         }
                                                     }
                                                 }
                                                 cache_box.value.dirty_seq = state_box.value.dirty_seq
                                             }
-                                            let promo_band = SEE_BAND + me_moved
                                             let cur_e_prog = cache_box.value.me_travel + cur_e_drift
                                             let cur_p_prog = cache_box.value.me_travel + cur_p_base
                                             var last_ck: i64? = none
@@ -64610,10 +64953,10 @@ impl Network {
                                             if me_in_world and need_watch_e {
                                                 var min_m = SEE_BAND + 1.0
                                                 var w_e: usize = 0
-                                                let has_dwe = not dirty_watch_e.is_empty()
+                                                let has_dwe = not cache_box.value.scratch_dwe.is_empty()
                                                 for r_e in 0..cache_box.value.watch_entities.len() {
                                                     let id = cache_box.value.watch_entities[r_e]
-                                                    if has_dwe and dirty_watch_e.contains(id) {
+                                                    if has_dwe and cache_box.value.scratch_dwe.contains(id) {
                                                         cache_box.value.watch_entities[w_e] = id
                                                         cache_box.value.watch_e_due[w_e] = 0.0
                                                         w_e += 1
@@ -64684,9 +65027,10 @@ impl Network {
                                                 cache_box.value.e_travel0 = cache_box.value.me_travel
                                                 cache_box.value.e_drift_inner0 = cur_e_drift
                                             }
-                                            if ok_cache and me_in_world and not extra_e.is_empty() {
+                                            if ok_cache and me_in_world and not cache_box.value.scratch_extra_e.is_empty() {
                                                 let e_base = (cache_box.value.me_travel - cache_box.value.e_travel0) + (cur_e_drift - cache_box.value.e_drift_inner0)
-                                                for id in extra_e {
+                                                for ei in 0..cache_box.value.scratch_extra_e.len() {
+                                                    let id = cache_box.value.scratch_extra_e[ei]
                                                     if not es_ref.tracked.contains(id) {
                                                         continue
                                                     }
@@ -64758,10 +65102,10 @@ impl Network {
                                             if ok_cache and me_in_world and need_watch_p {
                                                 var min_m = SEE_BAND + 1.0
                                                 var w_p: usize = 0
-                                                let has_dwp = not dirty_watch_p.is_empty()
+                                                let has_dwp = not cache_box.value.scratch_dwp.is_empty()
                                                 for r_p in 0..cache_box.value.watch_players.len() {
                                                     let id = cache_box.value.watch_players[r_p]
-                                                    if has_dwp and dirty_watch_p.contains(id) {
+                                                    if has_dwp and cache_box.value.scratch_dwp.contains(id) {
                                                         cache_box.value.watch_players[w_p] = id
                                                         cache_box.value.watch_p_due[w_p] = 0.0
                                                         w_p += 1
@@ -64836,9 +65180,10 @@ impl Network {
                                                 cache_box.value.p_travel0 = cache_box.value.me_travel
                                                 cache_box.value.p_drift_inner0 = cur_p_base
                                             }
-                                            if ok_cache and me_in_world and not extra_p.is_empty() {
+                                            if ok_cache and me_in_world and not cache_box.value.scratch_extra_p.is_empty() {
                                                 let p_base = (cache_box.value.me_travel - cache_box.value.p_travel0) + (cur_p_base - cache_box.value.p_drift_inner0)
-                                                for id in extra_p {
+                                                for pi in 0..cache_box.value.scratch_extra_p.len() {
+                                                    let id = cache_box.value.scratch_extra_p[pi]
                                                     if not es_ref.tracked.contains(id) {
                                                         continue
                                                     }
@@ -64910,7 +65255,7 @@ impl Network {
                                                     cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
                                                 }
                                             }
-                                            if ok_cache and me_tracked and (need_watch_v or not extra_v.is_empty()) {
+                                            if ok_cache and me_tracked and (need_watch_v or not cache_box.value.scratch_extra_v.is_empty()) {
                                                 if let me_tr = es_ref.trackers.find(me_id) {
                                                     let me_acc = self.levels[d].accessible(me_chunk_pos)
                                                     let base_r = pct * (me_tr.reach() * 16) / 100
@@ -64919,10 +65264,10 @@ impl Network {
                                                     if need_watch_v {
                                                         var min_m = SEE_BAND + 1.0
                                                         var w_v: usize = 0
-                                                        let has_dwv = not dirty_watch_v.is_empty()
+                                                        let has_dwv = not cache_box.value.scratch_dwv.is_empty()
                                                         for r_v in 0..cache_box.value.watch_viewers.len() {
                                                             let vid = cache_box.value.watch_viewers[r_v]
-                                                            if has_dwv and dirty_watch_v.contains(vid) {
+                                                            if has_dwv and cache_box.value.scratch_dwv.contains(vid) {
                                                                 cache_box.value.watch_viewers[w_v] = vid
                                                                 cache_box.value.watch_v_due[w_v] = 0.0
                                                                 w_v += 1
@@ -64986,9 +65331,10 @@ impl Network {
                                                         cache_box.value.v_travel0 = cache_box.value.me_travel
                                                         cache_box.value.v_drift_inner0 = cur_p_base
                                                     }
-                                                    if not extra_v.is_empty() {
+                                                    if not cache_box.value.scratch_extra_v.is_empty() {
                                                         let v_base = (cache_box.value.me_travel - cache_box.value.v_travel0) + (cur_p_base - cache_box.value.v_drift_inner0)
-                                                        for vid in extra_v {
+                                                        for vi in 0..cache_box.value.scratch_extra_v.len() {
+                                                            let vid = cache_box.value.scratch_extra_v[vi]
                                                             let slot = self.slot_of_entity(vid) else continue
                                                             let viewer_ref = self.connections[slot] else continue
                                                             if viewer_ref.phase != Phase.Play or viewer_ref.gone or viewer_ref.player.dim != d or viewer_ref.player.entity_id == me_id or not in_world(viewer_ref) {
@@ -78046,7 +78392,7 @@ impl Network {
         // `Entity.baseTick`'s: whether they were in powder snow kept, `wasInPowderSnow`, and none
         // yet (D698).
         if let l = mut con.player.body {
-            l.body.powder_snow_tick()
+            l.value.body.powder_snow_tick()
         }
         // `wasEyeInWater`, as their fluids were last looked at, before `baseTick` looks again
         // (D444).
@@ -78451,23 +78797,23 @@ impl Network {
             let multiplier = if look < -0.2 { 0.085 } else { 0.06 }
             let (ax, ay, az) = (i32.saturate(con.player.x.floor()), i32.saturate((con.player.y + 1.0 - 0.1).floor()), i32.saturate(con.player.z.floor()))
             if look <= 0.0 or f.fluid(self.levels[d].collision_state(ax, ay, az) ?? 0) != 0u32 {
-                body.body.vy = body.body.vy + (look - body.body.vy) * multiplier
+                body.value.body.vy = body.value.body.vy + (look - body.value.body.vy) * multiplier
             }
         }
         // The boats about where its motion takes it, and a block more, which its move collides
         // with, so one stands on a boat as on a block (CAL-315).
-        let (vx, vy, vz) = (body.body.vx, body.body.vy, body.body.vz)
-        body.body.others = self.boats_by(d, con, body.body.bounding_box(), vx, vy, vz, 1.0)
+        let (vx, vy, vz) = (body.value.body.vx, body.value.body.vy, body.value.body.vz)
+        body.value.body.others = self.boats_by(d, con, body.value.body.bounding_box(), vx, vy, vz, 1.0)
         var sounds = List<EntitySound>()
         let lava_fast = self.levels[d].fast_lava
         let was = (con.player.x, con.player.y, con.player.z)
-        body.travel(lf, f, m, t, self.levels[d], lava_fast, mut sounds)
-        body.body.others.clear()
-        let stopped = body.glide_stopped
-        let wall = body.wall_hit
-        body.glide_stopped = false
-        body.wall_hit = 0.0f32
-        let posted = body.take_game_events()
+        body.value.travel(lf, f, m, t, self.levels[d], lava_fast, mut sounds)
+        body.value.body.others.clear()
+        let stopped = body.value.glide_stopped
+        let wall = body.value.wall_hit
+        body.value.glide_stopped = false
+        body.value.wall_hit = 0.0f32
+        let posted = body.value.take_game_events()
         body_back(mut con, body)
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, sounds)
@@ -78616,13 +78962,13 @@ impl Network {
         let lent = self.lend_moving(f) else return
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
-        let stepped = body.step_on_block(f, t, self.levels[d])
+        let stepped = body.value.step_on_block(f, t, self.levels[d])
         var moves = List<Movement>()
         if let from = pushed_from {
-            moves.push(Movement { from: from, to: (body.body.x, body.body.y, body.body.z) })
-            body.body.forget_move()
+            moves.push(Movement { from: from, to: (body.value.body.x, body.value.body.y, body.value.body.z) })
+            body.value.body.forget_move()
         } else {
-            moves = body.final_moves()
+            moves = body.value.final_moves()
         }
         body_back(mut con, body)
         self.living_facts = some(lf)
@@ -78681,14 +79027,14 @@ impl Network {
         let lent = self.lend_moving(f) else return
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
-        body.equipment = worn_by(con)
+        body.value.equipment = worn_by(con)
         // The cached values can still be current after the player drained dirty queues.
         // Freezing writes the attributes back, so it must start with the live queues.
-        body.attributes = con.player.attributes.copy()
-        let hurt = body.ai_end(lf, f, t, self.levels[d])
-        body.equipment = List<Tag?>()
-        con.player.attributes = body.attributes.copy()
-        body.attrs_version = con.player.attributes.version()
+        body.value.attributes = con.player.attributes.copy()
+        let hurt = body.value.ai_end(lf, f, t, self.levels[d])
+        body.value.equipment = List<Tag?>()
+        con.player.attributes = body.value.attributes.copy()
+        body.value.attrs_version = con.player.attributes.version()
         body_back(mut con, body)
         self.living_facts = some(lf)
         self.movement = some(m)
@@ -78704,10 +79050,10 @@ impl Network {
     fn player_freeze(mut self, con: mut Connection) {
         let lf = self.living_facts.take() else return
         var lit = body_of(mut con, lf, self.world.portal_delay == 0)
-        lit.equipment = worn_by(con)
-        lit.freeze(lf)
+        lit.value.equipment = worn_by(con)
+        lit.value.freeze(lf)
         self.living_facts = some(lf)
-        lit.equipment = List<Tag?>()
+        lit.value.equipment = List<Tag?>()
         body_back(mut con, lit)
     }
 
@@ -78732,12 +79078,12 @@ impl Network {
         }
         let walking = self.living_facts.take() else return
         var body = body_of(mut con, walking, self.world.portal_delay == 0)
-        let was = body.fire_before()
+        let was = body.value.fire_before()
         if not asked and inside.is_empty() {
             self.living_facts = some(walking)
-            let rained = body.body.in_rain(self.levels[d])
+            let rained = body.value.body.in_rain(self.levels[d])
             var sounds = List<EntitySound>()
-            body.after_inside(was, rained, mut sounds)
+            body.value.after_inside(was, rained, mut sounds)
             body_back(mut con, body)
             for heard in sounds {
                 self.levels[d].play_sound_from_source(heard.sound.copy(), heard.x, heard.y, heard.z, heard.source, heard.volume, heard.pitch)
@@ -78750,11 +79096,11 @@ impl Network {
         for i in inside {
             if i.block {
                 c.advance(i.step)
-                if i.center_inside and forgets_fall(walking, f, i.state, true, body.body.portal) {
-                    body.body.reset_fall()
+                if i.center_inside and forgets_fall(walking, f, i.state, true, body.value.body.portal) {
+                    body.value.body.reset_fall()
                 }
                 let entered = i.state
-                touched.push((body.touch(f, i, mut c), entered, i))
+                touched.push((body.value.touch(f, i, mut c), entered, i))
             }
             if i.fluid {
                 c.advance(i.step)
@@ -78813,8 +79159,8 @@ impl Network {
                 BlockEffect.Apply(kind) => {
                     let applying = self.living_facts.take() else return
                     var lit = body_of(mut con, applying, self.world.portal_delay == 0)
-                    let added = if kind == FIRE_IGNITE and lit.ignite_draws() { 1 + self.levels[d].next_int_below(2) } else { 0 }
-                    lit.apply_effect(applying, kind, added)
+                    let added = if kind == FIRE_IGNITE and lit.value.ignite_draws() { 1 + self.levels[d].next_int_below(2) } else { 0 }
+                    lit.value.apply_effect(applying, kind, added)
                     self.living_facts = some(applying)
                     body_back(mut con, lit)
                 },
@@ -78854,9 +79200,9 @@ impl Network {
         let ending = self.living_facts.take() else return
         var after = body_of(mut con, ending, self.world.portal_delay == 0)
         self.living_facts = some(ending)
-        let rained = after.body.in_rain(self.levels[d])
+        let rained = after.value.body.in_rain(self.levels[d])
         var sounds = List<EntitySound>()
-        after.after_inside(was, rained, mut sounds)
+        after.value.after_inside(was, rained, mut sounds)
         body_back(mut con, after)
         for heard in sounds {
             self.levels[d].play_sound_from_source(heard.sound.copy(), heard.x, heard.y, heard.z, heard.source, heard.volume, heard.pitch)
@@ -80884,7 +81230,7 @@ impl Network {
         let value = self.world.dims[d].environment.value(at, self.world.clocks, rain, thunder)
         self.levels[d].straw_leave_default = BedRule.of(self.world.dims[d].environment.rule_of(value), true).destroy_on_leave
         self.levels[d].straw_leave_biomes.clear()
-        if not self.biomes_set(d, at) {
+        if not self.biomes_set_cached(d, at) {
             return
         }
         for i in 0..self.world.mobs[d].attributes.value.len() {
@@ -80901,6 +81247,12 @@ impl Network {
     // Whether some biome sets the environment attribute `at`, as the level `d` has the biomes,
     // so `getValue` at a place reads the biome there, `isAffectedByPosition` (CAL-1177).
     fn biomes_set(self, d: usize, at: usize) -> bool {
+        if d < self.biomes_set_cache.len() and at < self.biomes_set_cache[d].len() {
+            let v = self.biomes_set_cache[d][at]
+            if v != 0u8 {
+                return v == 2u8
+            }
+        }
         if d >= self.world.mobs.len() {
             return false
         }
@@ -80912,6 +81264,24 @@ impl Network {
         return false
     }
 
+    fn biomes_set_cached(mut self, d: usize, at: usize) -> bool {
+        if d < self.biomes_set_cache.len() and at < self.biomes_set_cache[d].len() {
+            let v = self.biomes_set_cache[d][at]
+            if v != 0u8 {
+                return v == 2u8
+            }
+        }
+        let ans = self.biomes_set(d, at)
+        while self.biomes_set_cache.len() <= d {
+            self.biomes_set_cache.push(List<u8>())
+        }
+        while self.biomes_set_cache[d].len() <= at {
+            self.biomes_set_cache[d].push(0u8)
+        }
+        self.biomes_set_cache[d][at] = if ans { 2u8 } else { 1u8 }
+        return ans
+    }
+
     // The environment attribute `at` of the level `d` at the block x, y, z (D574, D576), with the
     // layer of the biome there where it sets it, `getValue(attribute, pos)`; the biome's chunk
     // asked for where some biome sets it (CAL-1177).
@@ -80920,7 +81290,7 @@ impl Network {
         let thunder = self.world.dims[d].weather.thunder_level()
         var v = self.world.dims[d].environment.value(at, self.world.clocks, rain, thunder)
         if d < self.world.mobs.len() {
-            let by_biomes = self.biomes_set(d, at)
+            let by_biomes = self.biomes_set_cached(d, at)
             let b = self.levels[d].attribute_biome_sourced(by_biomes, x, y, z)
             if b >= 0 and usize.wrap(b) < self.world.mobs[d].attributes.value.len() {
                 let biome = self.world.mobs[d].attributes.value[usize.wrap(b)].copy()
@@ -91443,7 +91813,7 @@ impl Network {
             return none
         }
         let sk_box = con.player.spin_kept else return none
-        let (o, k) = sk_box
+        let (o, k) = sk_box.value
         let held = self.kept_items(con, o)
         if k >= held.len() {
             return none
@@ -91493,7 +91863,8 @@ impl Network {
             return
         }
         let sk_copy = con.player.spin_kept.copy()
-        let (o, k) = sk_copy else return
+        let sk_unboxed = sk_copy else return
+        let (o, k) = sk_unboxed.value
         var held = self.kept_items(con, o.copy())
         if k >= held.len() or stack_item(held[k].copy()) != stack_item(some(item.copy())) {
             con.player.spin_kept = none
@@ -101193,6 +101564,8 @@ impl Network {
         self.refresh_anvil_opens()
         self.world.advancements = some(advancements.copy())
         self.cond_reqs_cache.clear()
+        self.simple_trigger_plans.clear()
+        self.biomes_set_cache.clear()
         self.world.recipes = some(recipes.copy())
         // The points of interest of `#village` and `#bee_home` as the new tags have them, which
         // each look reads from now on (CAL-1344).
@@ -109128,6 +109501,38 @@ impl Network {
             return
         }
         let shared = self.levels[d].world_loot() else return
+        let scores_at = self.world.scoreboard.stamp()
+        let storage_at = self.world.storage.stamp()
+        if self.reads != none and d < self.envs_lent.len() and self.envs_lent[d] != none {
+            var need_world = true
+            var need_env = true
+            var has_loan = false
+            if let cur_loan = self.levels[d].loot_loan {
+                has_loan = true
+                need_world = match cur_loan.world {
+                    some(cur) => cur.value.scores_at != scores_at or cur.value.storage_at != storage_at,
+                    none => true,
+                }
+                let rain = self.world.dims[d].weather.rain_level()
+                let thunder = self.world.dims[d].weather.thunder_level()
+                need_env = match cur_loan.environment {
+                    some(cur) => cur.value.rain != rain or cur.value.thunder != thunder or not cur.value.clocks.matches(self.world.clocks),
+                    none => true,
+                }
+            }
+            if has_loan and not need_world and not need_env {
+                return
+            }
+            if has_loan and not need_env {
+                let w = self.lent_world()
+                if let held = self.levels[d].loot_loan.take() {
+                    var loan = held
+                    loan.world = some(w)
+                    self.levels[d].loot_loan = some(loan)
+                }
+                return
+            }
+        }
         let reads = self.loot_reads(shared.value)
         var loan = LootLoan()
         if let was = self.levels[d].loot_loan.take() {
@@ -109299,17 +109704,12 @@ impl Network {
     // no such attribute.
     fn lent_attribute(mut self, d: usize, name: String) -> LentAttribute? {
         let at = find_attribute(name.copy()) else return none
-        var positional = true
-        for (n, _type, flags) in environment_attributes() {
-            if name == "minecraft:{n}" {
-                positional = not flags.contains("n")
-            }
-        }
+        let positional = name != "minecraft:gameplay/sky_light_level" and name != "minecraft:gameplay/fast_lava"
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
         let dimension = self.world.dims[d].environment.reading(at, none, self.world.clocks, rain, thunder)
-        var lent = LentAttribute { dimension: dimension, positional: positional, by_biomes: positional and self.biomes_set(d, at) }
-        if positional and d < self.world.mobs.len() {
+        var lent = LentAttribute { dimension: dimension, positional: positional, by_biomes: positional and self.biomes_set_cached(d, at) }
+        if lent.by_biomes and d < self.world.mobs.len() {
             for b in 0..self.world.mobs[d].attributes.value.len() {
                 let biome = self.world.mobs[d].attributes.value[b].copy()
                 lent.biomes.push(self.world.dims[d].environment.reading(at, some(biome), self.world.clocks, rain, thunder))
@@ -113808,7 +114208,7 @@ impl Network {
                     // `slotsChanged`, its result sent before the rest.
                     let now_empty = left == none
                     con.player.inventory.forget_pick(i + 1)
-                    con.player.inventory.crafting[i] = left
+                    con.player.inventory.set_crafting_raw(i, left)
                     if now_empty {
                         var fx = List<Effect>()
                         if let items = self.items.take() {
@@ -120171,22 +120571,22 @@ impl Network {
         // those as high above it as they step, `expandTowards(0, maxUpStep, 0)` (CAL-1106), and
         // those as far below their feet as `Player.canFallAtLeast` checks (`maxDownStep + 1e-7`,
         // CAL-1464).
-        let mine = body.body.bounding_box()
-        let step = f64(body.body.step)
+        let mine = body.value.body.bounding_box()
+        let step = f64(body.value.body.step)
         let stepped = Aabb { min_x: mine.min_x, min_y: mine.min_y - step - 1.0e-7, min_z: mine.min_z, max_x: mine.max_x, max_y: mine.max_y + step, max_z: mine.max_z }
-        body.body.others = self.boats_by(d, con, stepped, dx, dy, dz, 1.0e-7)
+        body.value.body.others = self.boats_by(d, con, stepped, dx, dy, dz, 1.0e-7)
         var sounds = List<EntitySound>()
         let lava_fast = self.levels[d].fast_lava
         let reads_before = self.levels[d].reads_waiting()
         // `ServerGamePacketListenerImpl.handleMovePlayer` (`ServerGamePacketListenerImpl.java:1178-1182`):
         // capture `playerStandsOnSomething = player.verticalCollisionBelow` BEFORE `player.move(...)`.
         let stands_on_something = con.player.vertical_below
-        body.body.predicting = true
-        body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, lava_fast, mut sounds)
-        body.body.predicting = false
+        body.value.body.predicting = true
+        body.value.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, lava_fast, mut sounds)
+        body.value.body.predicting = false
         let move_reads = self.levels[d].unloaded_reads(reads_before)
-        body.body.others.clear()
-        let posted = body.take_game_events()
+        body.value.body.others.clear()
+        let posted = body.value.take_game_events()
         body_back(mut con, body)
         if ground and not stands_on_something {
             self.send_support(mut con, f)
@@ -120225,7 +120625,7 @@ impl Network {
         self.player_moved(mut con, sx, sy, sz, ground, false, false)
         if let l = con.player.body.take() {
             var kept = l
-            kept.body.forget_move()
+            kept.value.body.forget_move()
             con.player.body = some(kept)
         }
     }
@@ -121256,7 +121656,7 @@ impl Network {
             }
             con.player.hurt_by_mob = some((con.player.entity_id, con.player.hurt_by_mob_stamp))
             if let nm = named {
-                con.player.hurt_by_mob_name = some(nm)
+                con.player.hurt_by_mob_name = some(Box(nm))
             }
             return
         }
@@ -121272,7 +121672,7 @@ impl Network {
             if pid.most == uuid.0 and pid.least == uuid.1 {
                 con.player.hurt_by_mob = some((c.player.entity_id, con.player.hurt_by_mob_stamp))
                 if let p = c.profile {
-                    con.player.hurt_by_mob_name = some(self.player_name(p))
+                    con.player.hurt_by_mob_name = some(Box(self.player_name(p)))
                 }
                 return
             }
@@ -121294,14 +121694,14 @@ impl Network {
                     let mob = es.list.mob(id)
                     if not mob.living.body.removed {
                         con.player.hurt_by_mob = some((id, con.player.hurt_by_mob_stamp))
-                        con.player.hurt_by_mob_name = some(self.mob_shown(dim, living_display_name(mob.living, mob.loot_entity().kind), mob))
+                        con.player.hurt_by_mob_name = some(Box(self.mob_shown(dim, living_display_name(mob.living, mob.loot_entity().kind), mob)))
                         found = true
                     }
                 } else if es.list.is_stand(id) {
                     let stand = es.list.stand(id)
                     if not stand.living.body.removed {
                         con.player.hurt_by_mob = some((id, con.player.hurt_by_mob_stamp))
-                        con.player.hurt_by_mob_name = some(self.shown_in_own_team(living_display_name(stand.living, String("minecraft:armor_stand")), stand.living.body.uuid))
+                        con.player.hurt_by_mob_name = some(Box(self.shown_in_own_team(living_display_name(stand.living, String("minecraft:armor_stand")), stand.living.body.uuid)))
                         found = true
                     }
                 }
@@ -123966,7 +124366,7 @@ impl Network {
         }
         if source.cause >= 0 and (source.living_cause or source.player != none) and not lf.damage.is(kind, NO_ANGER) {
             con.player.hurt_by_mob = some((source.cause, con.player.own_ticks))
-            con.player.hurt_by_mob_name = if let c = blame.cause { some(c.copy()) } else { none }
+            con.player.hurt_by_mob_name = if let c = blame.cause { some(Box(c.copy())) } else { none }
             con.player.hurt_by_mob_stamp = con.player.own_ticks
             con.player.hurt_by_mob_uuid = source.mob ?? source.player
         }
@@ -125611,8 +126011,8 @@ impl Network {
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         var sounds = List<EntitySound>()
         let lava_fast = self.levels[d].fast_lava
-        body.move_self(lf, f, m, t, self.levels[d], 0.0, dy, 0.0, lava_fast, mut sounds)
-        let posted = body.take_game_events()
+        body.value.move_self(lf, f, m, t, self.levels[d], 0.0, dy, 0.0, lava_fast, mut sounds)
+        let posted = body.value.take_game_events()
         body_back(mut con, body)
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, sounds)
@@ -132472,7 +132872,9 @@ impl Network {
         if let (killer, _) = con.player.hurt_by_mob {
             if let (lent, _) = self.lent_mob {
                 if lent == killer {
-                    credit = con.player.hurt_by_mob_name.copy()
+                    if let hbn = con.player.hurt_by_mob_name {
+                        credit = some(hbn.value.copy())
+                    }
                 }
             }
         }
@@ -137031,8 +137433,7 @@ fn other_half(f: Facts, state: u32, x: i32, y: i32, z: i32) -> (i32, i32, i32)? 
     }
 }
 
-fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Living {
-    var l = con.player.body.take() ?? Living.player_body(player_kind(), con.player.entity_id, con.player.entity_data.copy())
+fn fill_body_of(con: Connection, l: mut Living, lf: LivingFacts, portal: bool) {
     let pose = con.player.entity_data.number(POSE_ID)
     l.crouching = pose == CROUCHING
     l.body.portal = portal
@@ -137095,7 +137496,12 @@ fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Living {
     l.wall_hit = 0.0f32
     l.sprinting = sprints(con)
     l.swimming = swimming(con)
-    return l
+}
+
+fn body_of(con: mut Connection, lf: LivingFacts, portal: bool) -> Box<Living> {
+    var boxed = con.player.body.take() ?? Box(Living.player_body(player_kind(), con.player.entity_id, con.player.entity_data.copy()))
+    fill_body_of(con, mut boxed.value, lf, portal)
+    return boxed
 }
 
 // What the player `con` rides, of `list`, and what rides it, in order, for a pairing of them to
@@ -137150,33 +137556,33 @@ fn stand_source(a: ArmorStand) -> EventSource {
 
 fn player_freeze_ticks(con: mut Connection, lf: LivingFacts, portal: bool, ticks: i32) {
     var lit = body_of(mut con, lf, portal)
-    lit.equipment = worn_by(con)
-    lit.freeze_for_ticks(lf, ticks)
-    lit.equipment = List<Tag?>()
+    lit.value.equipment = worn_by(con)
+    lit.value.freeze_for_ticks(lf, ticks)
+    lit.value.equipment = List<Tag?>()
     body_back(mut con, lit)
 }
-fn body_back(con: mut Connection, l: own Living) {
+fn body_back(con: mut Connection, boxed: own Box<Living>) {
     if con.player.random != none {
-        con.player.random = some(l.body.random)
+        con.player.random = some(boxed.value.body.random)
     }
-    con.player.x = l.body.x
-    con.player.y = l.body.y
-    con.player.extinguish_cooldown = l.body.extinguish_cooldown
-    con.player.z = l.body.z
-    con.player.vx = l.body.vx
-    con.player.vy = l.body.vy
-    con.player.vz = l.body.vz
-    con.player.on_ground = l.body.on_ground
-    con.player.horizontal_collision = l.body.horizontal_collision
-    con.player.vertical_collision = l.body.vertical_collision
-    con.player.vertical_below = l.body.vertical_below
-    con.player.support = l.body.support
-    con.player.no_blocks = l.body.no_blocks
-    con.player.fall = l.body.fall
-    con.player.last_climbable = l.last_climbable
-    set_player_fire(mut con, l.body.fire)
-    con.player.entity_data.set(TICKS_FROZEN, Value.Number(l.data.number(TICKS_FROZEN)))
-    con.player.body = some(l)
+    con.player.x = boxed.value.body.x
+    con.player.y = boxed.value.body.y
+    con.player.extinguish_cooldown = boxed.value.body.extinguish_cooldown
+    con.player.z = boxed.value.body.z
+    con.player.vx = boxed.value.body.vx
+    con.player.vy = boxed.value.body.vy
+    con.player.vz = boxed.value.body.vz
+    con.player.on_ground = boxed.value.body.on_ground
+    con.player.horizontal_collision = boxed.value.body.horizontal_collision
+    con.player.vertical_collision = boxed.value.body.vertical_collision
+    con.player.vertical_below = boxed.value.body.vertical_below
+    con.player.support = boxed.value.body.support
+    con.player.no_blocks = boxed.value.body.no_blocks
+    con.player.fall = boxed.value.body.fall
+    con.player.last_climbable = boxed.value.last_climbable
+    set_player_fire(mut con, boxed.value.body.fire)
+    con.player.entity_data.set(TICKS_FROZEN, Value.Number(boxed.value.data.number(TICKS_FROZEN)))
+    con.player.body = some(boxed)
 }
 
 // `hasClientLoaded` (D423): whether the player's client said it's loaded, `player_loaded`, or 60
@@ -137715,7 +138121,7 @@ fn pulse_effects(p: BeaconPulse) -> List<ActiveEffect> {
 // (CAL-314).
 fn in_powder_snow(c: Connection) -> bool {
     return match c.player.body {
-        some(l) => l.body.in_powder_snow,
+        some(l) => l.value.body.in_powder_snow,
         none => false,
     }
 }
@@ -139224,7 +139630,10 @@ fn spin_went(con: mut Connection, at: usize, input: i32, slot: i32, mine: usize?
     let (dropped, kept) = spin_went_to(input, slot, mine, held_by)
     con.player.spin_drop_due = dropped
     con.player.spin_drop = none
-    con.player.spin_kept = kept
+    con.player.spin_kept = match kept {
+        some(v) => some(Box(v)),
+        none => none,
+    }
 }
 
 /// Where a riptide spin's trident a click of the kind `input` on the menu's slot `slot`, `mine`
@@ -144657,7 +145066,7 @@ fn plugin_oversized_join() {
     server.world.scoreboard.change_team(team)
     _ = server.world.scoreboard.join_team(profile.name.copy(), "huge")
     let message = Component.translatable("multiplayer.player.joined", [server.player_name(profile)]).colored("yellow")
-    c.player.join_message = some(message.copy())
+    c.player.join_message = some(Box(message.copy()))
     var host = PluginHost.empty()
     let p = OnlinePlayer { info: DirectoryInfo { player: plugin_player(c) }, name: profile.name.copy() }
     let (_, original) = deferred_join(mut host, p, mut c)!
@@ -144681,11 +145090,11 @@ fn plugin_deferred_join_audience() {
         let c = mut server.connections[slot] else panic("missing player")
         c.carried.adopting = true
         c.player.joined = if slot == first { 1 } else { 2 }
-        c.player.join_message = some(Component.literal("joined {slot}"))
+        c.player.join_message = some(Box(Component.literal("joined {slot}")))
         let player = OnlinePlayer { info: DirectoryInfo { player: plugin_player(c) }, name: "P{slot}" }
         notices.push(deferred_join(mut host, player, mut c)!)
         c.player.join_silent = true
-        c.player.join_message = some(Component.literal("adopted"))
+        c.player.join_message = some(Box(Component.literal("adopted")))
         assert(deferred_join(mut host, player, mut c) == none, "hot restart join after adoption")
     }
     for (at, message) in notices {

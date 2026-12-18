@@ -345,6 +345,8 @@ struct Columns {
     shared_live: OpenHashMap<i64, Shared<Chunk>> = OpenHashMap<i64, Shared<Chunk>>()
     shared_rests: OpenHashMap<i64, SharedRestBlockEntities> = OpenHashMap<i64, SharedRestBlockEntities>()
     shared_flat: Shared<Chunk>? = none
+    shared_gen_flat: Shared<Chunk>? = none
+    shared_gen_flat_unpacked: Shared<Chunk>? = none
     terrain_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     terrain_dirty_all: bool = true
     terrain_dirty_last_k: i64 = 0
@@ -813,6 +815,18 @@ impl Columns {
         } else if self.rtick_kind == RTICK_LIVE {
             return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1)
         } else if self.rtick_kind == RTICK_FLAT {
+            if self.flat_uniform_blocks {
+                let n = self.flat_layer_states.len()
+                var y = y0
+                while y <= y1 {
+                    let ly = y - self.flat_min_y
+                    if ly >= 0 and usize.wrap(ly) < n and self.flat_layer_states[usize.wrap(ly)] != AIR_STATE {
+                        return false
+                    }
+                    y += 1
+                }
+                return true
+            }
             if let f = self.flat {
                 return chunk_air_rows(f.chunk, y0, y1)
             }
@@ -828,6 +842,9 @@ impl Columns {
         } else if self.rtick_kind == RTICK_LIVE {
             return i32.wrap(self.live_chunks[self.rtick_live_idx].biome_at(x & 15, y, z & 15))
         } else if self.rtick_kind == RTICK_FLAT {
+            if self.flat_single_biome >= 0 {
+                return self.flat_single_biome
+            }
             if let f = self.flat {
                 return i32.wrap(f.chunk.biome_at(x & 15, y, z & 15))
             }
@@ -1021,7 +1038,10 @@ impl Columns {
                 var exact_flat = false
                 if self.flat_uniform_blocks {
                     if let f = self.flat {
-                        if saved.chunk.value.same_blocks_and_heights(f.chunk) {
+                        if saved.chunk.value.matches_flat_template(self.flat_layer_states, self.flat_min_y, self.flat_uniform_heights, self.flat_single_biome, self.flat_tick_mask) {
+                            is_flat = true
+                            exact_flat = saved.chunk.value.same_as(f.chunk)
+                        } else if saved.chunk.value.same_blocks_and_heights(f.chunk) {
                             is_flat = true
                             exact_flat = saved.chunk.value.same_as(f.chunk)
                         }
@@ -1033,11 +1053,25 @@ impl Columns {
                         if let sf = self.shared_flat {
                             saved.chunk = sf.copy()
                         }
+                    } else if saved.chunk.value.has_packed() {
+                        if let gf = self.shared_gen_flat {
+                            if saved.chunk.value.same_as(gf.value) {
+                                saved.chunk = gf.copy()
+                            }
+                        } else {
+                            self.shared_gen_flat = some(saved.chunk.copy())
+                        }
+                    } else {
+                        if let gf = self.shared_gen_flat_unpacked {
+                            if saved.chunk.value.same_as(gf.value) {
+                                saved.chunk = gf.copy()
+                            }
+                        } else {
+                            self.shared_gen_flat_unpacked = some(saved.chunk.copy())
+                        }
                     }
                     saved.single_biome_cached = self.flat_single_biome
-                    if let f = self.flat {
-                        saved.ticking_mask_cached = if f.chunk.section_count() <= 64usize { f.chunk.ticking_mask() } else { 0u64 }
-                    }
+                    saved.ticking_mask_cached = self.flat_tick_mask
                 } else {
                     let sb = saved.chunk.value.single_biome()
                     saved.single_biome_cached = sb
@@ -4566,6 +4600,8 @@ impl Level {
         }
         self.columns.flat_uniform_heights = heights
         self.columns.shared_flat = some(Shared(flat.chunk.copy()))
+        self.columns.shared_gen_flat = none
+        self.columns.shared_gen_flat_unpacked = none
         self.columns.flat = some(flat)
         self.mark_terrain_all()
     }
@@ -7340,7 +7376,7 @@ impl Level {
                 self.columns.rtick_cz = i32.wrap(k >> 32)
                 self.columns.rtick_flat_around = false
                 self.columns.rtick_flat_light = false
-                self.columns.rtick_no_refs = not self.columns.rests.index.contains(k)
+                self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or not self.columns.rests.index.contains(k)
                 return true
             }
         }
@@ -7404,8 +7440,8 @@ impl Level {
         self.columns.rtick_cz = i32.wrap(k >> 32)
         let flat_around = found_kind == RTICK_FLAT and self.columns.flat_uniform_blocks and self.columns.flat_around_ok.contains(k)
         self.columns.rtick_flat_around = flat_around
-        self.columns.rtick_flat_light = flat_around and self.flat_light_uniform and not self.light_data.contains(k)
-        self.columns.rtick_no_refs = not self.columns.rests.index.contains(k)
+        self.columns.rtick_flat_light = flat_around and self.flat_light_uniform and (self.light_data.is_empty() or not self.light_data.contains(k))
+        self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or not self.columns.rests.index.contains(k)
         return true
     }
 
@@ -9429,9 +9465,11 @@ impl Level {
             }
             return -1
         }
+        let cx = x >> 4
+        let cz = z >> 4
         let k = pos.pack()
         if not self.columns.non_flat_biomes and self.columns.flat_single_biome >= 0 {
-            if not self.makes_terrain or self.full_k(k) {
+            if not self.makes_terrain or (self.columns.rtick_flat_around and (cx - self.columns.rtick_cx).abs() <= 1 and (cz - self.columns.rtick_cz).abs() <= 1) or self.full_k(k) {
                 return self.columns.flat_single_biome
             }
         }
@@ -20092,8 +20130,23 @@ impl Level {
             match slot_b {
                 Body.Saved(s) => {
                     var sv = s
-                    if not sv.init_only {
-                        sv.chunk = sv.chunk.value.without_packed().into_shared()
+                    if not sv.init_only and sv.chunk.value.has_packed() {
+                        let plain_chunk = sv.chunk.value.without_packed()
+                        if sv.flat_template {
+                            if let gf = self.columns.shared_gen_flat_unpacked {
+                                if plain_chunk.same_as(gf.value) {
+                                    sv.chunk = gf.copy()
+                                } else {
+                                    sv.chunk = plain_chunk.into_shared()
+                                }
+                            } else {
+                                let shared = plain_chunk.into_shared()
+                                self.columns.shared_gen_flat_unpacked = some(shared.copy())
+                                sv.chunk = shared
+                            }
+                        } else {
+                            sv.chunk = plain_chunk.into_shared()
+                        }
                     }
                     self.columns.slots.insert(k, Body.Saved(sv))
                 },
@@ -23074,6 +23127,10 @@ impl Level {
     /// `mobs.structures[id].overrides[category]` before copying references, recording
     /// `READ_STARTS`, or invoking `start_in` / `load_starts_now` (CAL-1845).
     pub fn structure_mobs_for(mut self, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
+        if self.columns.rests.index.is_empty() {
+            self.read_references(x, z)
+            return none
+        }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if not (category == MONSTER and bricks) and self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k and self.columns.rtick_no_refs {
             self.read_references(x, z)
@@ -23329,10 +23386,13 @@ impl Level {
     /// The block's chunk asked for on the server's thread for `STRUCTURE_REFERENCES`, `getChunk`,
     /// which tickets it at 36 where it isn't among the 4 last asked for (CAL-562).
     pub fn read_references(self, x: i32, z: i32) {
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let cx = x >> 4
+        let cz = z >> 4
+        let pos = ChunkPos { x: cx, z: cz }
         let k = pos.pack()
         if self.region == none and not self.read_cache_hit(k, READ_STRUCTURES, true) {
-            self.read_cache_miss(k, READ_STRUCTURES, self.full(pos), true)
+            let is_full = (self.columns.rtick_flat_around and (cx - self.columns.rtick_cx).abs() <= 1 and (cz - self.columns.rtick_cz).abs() <= 1) or self.full(pos)
+            self.read_cache_miss(k, READ_STRUCTURES, is_full, true)
         }
     }
 
@@ -28624,10 +28684,19 @@ impl Level {
     /// The block at x, y, z where its chunk is full, or in the region a placement reads, as the
     /// chunk holds it, with nothing asked of the chunk cache (CAL-525).
     pub fn state_here(self, x: i32, y: i32, z: i32) -> u32? {
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+        let cx = x >> 4
+        let cz = z >> 4
+        let pos = ChunkPos { x: cx, z: cz }
         let k = pos.pack()
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return some(self.columns.cached_block(x, y, z))
+        }
+        if self.columns.rtick_flat_around and self.terrain == none and (cx - self.columns.rtick_cx).abs() <= 1 and (cz - self.columns.rtick_cz).abs() <= 1 {
+            let ly = y - self.columns.flat_min_y
+            if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+                return some(self.columns.flat_layer_states[usize.wrap(ly)])
+            }
+            return some(AIR_STATE)
         }
         if self.post_center != some(k) and not self.full(pos) and not self.in_region(pos) {
             return none
@@ -28852,7 +28921,8 @@ impl Columns {
     }
 
     fn height_at(self, k: i64, kind: i32, x: i32, z: i32) -> i32? {
-        if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
+        let is_wg = kind == WORLD_SURFACE_WG or kind == OCEAN_FLOOR_WG
+        if not is_wg and self.rtick_kind != RTICK_NONE and self.rtick_key == k {
             return self.cached_height_at(kind, x, z)
         }
         if let idx = self.live_idx.get(k) {
@@ -28860,7 +28930,7 @@ impl Columns {
         }
         match self.slots[k] {
             Body.Saved(s) => {
-                if s.flat_template and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+                if not is_wg and s.flat_template and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
                     let h = self.flat_uniform_heights[usize.wrap(kind)]
                     if h != i32.MIN {
                         return some(h)
