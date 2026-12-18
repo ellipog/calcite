@@ -1693,8 +1693,10 @@ struct LentLevel {
 
 struct NavigationNotice {
     entities: LevelEntities
-    living: LivingFacts
-    restore_living: bool = false
+    // The living facts taken from the network for the write, given back at its end, or the
+    // kept ones shared when the caller already holds them, so neither copies the tables.
+    living: LivingFacts? = none
+    kept: Shared<LivingFacts>? = none
     movement: MovementStates
     min_y: i32
     recomputed: u32 = 0
@@ -1713,7 +1715,16 @@ fn notify_navigation(addr: u64, level: Level) {
     var notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
     if let shared = level.shared_env() {
         let min_y = notice.value.min_y
-        if notice.value.entities.list.renavigate_changed(notice.value.living, shared.value.facts, notice.value.movement, level, min_y) {
+        let living = notice.value.living.take()
+        let kept = notice.value.kept.copy()
+        var changed = false
+        if let lf = living {
+            changed = notice.value.entities.list.renavigate_changed(lf, shared.value.facts, notice.value.movement, level, min_y)
+        } else if let k = kept {
+            changed = notice.value.entities.list.renavigate_changed(k.value, shared.value.facts, notice.value.movement, level, min_y)
+        }
+        notice.value.living = living
+        if changed {
             notice.value.recomputed += 1
         }
     }
@@ -45875,7 +45886,7 @@ impl Network {
         let lf = self.living_facts.copy() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none })
         if let living = lf {
             if let movement = self.movement.copy() {
-                var notice = NavigationNotice { entities: es, living: living, movement: movement, min_y: self.world.dims[d].min_y }
+                var notice = NavigationNotice { entities: es, living: some(living), movement: movement, min_y: self.world.dims[d].min_y }
                 let addr = unsafe { u64(addr_of(mut notice).addr()) }
                 self.levels[d].navigation_notice = some((addr, notify_navigation))
                 let placed = self.levels[d].leave_block(carried, x, y, z, clear, by)
@@ -64256,11 +64267,15 @@ impl Network {
         if self.movement == none { return scope }
         // The level has the entities until this write ends. Lend it their navigation
         // tables too. A caller already holding the living facts gets them back itself.
-        let restore = self.living_facts != none
-        let living = self.living_facts.take() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none }) else return scope
+        let living = self.living_facts.take()
+        var kept: Shared<LivingFacts>? = none
+        if living == none {
+            kept = self.kept_living_facts.copy()
+            if kept == none { return scope }
+        }
         let movement = self.movement.take()!
         let min_y = self.world.dims[d].min_y
-        scope.push(NavigationNotice { entities: self.entities[d].take()!, living: living, restore_living: restore, movement: movement, min_y: min_y })
+        scope.push(NavigationNotice { entities: self.entities[d].take()!, living: living, kept: kept, movement: movement, min_y: min_y })
         let addr = unsafe { u64(scope.as_ptr().addr()) }
         self.levels[d].navigation_notice = some((addr, notify_navigation))
         return scope
@@ -64270,11 +64285,11 @@ impl Network {
         var held = scope
         let notice = held.pop() else return 0
         self.levels[d].navigation_notice = none
-        let NavigationNotice { entities: entities, living: living, restore_living: restore, movement: movement, recomputed: recomputed, .. } = notice
+        let NavigationNotice { entities: entities, living: living, movement: movement, recomputed: recomputed, .. } = notice
         self.entities[d] = some(entities)
         self.movement = some(movement)
-        if restore {
-            self.living_facts = some(living)
+        if living != none {
+            self.living_facts = living
         }
         return recomputed
     }
