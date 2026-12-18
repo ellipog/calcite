@@ -162,7 +162,7 @@ import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Whole as ChunkWhole}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Proto, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -136201,12 +136201,12 @@ impl Network {
     }
 
     // `ensureLoadedAndValid`'s reads at `EMPTY` about the chunk `center` of the level `d`, `r`
-    // each way (CAL-526): each chunk with a section whose points of interest aren't valid, and
-    // that it hasn't read so before, `poi_empty_due`, read on the server's thread at `EMPTY`'s
-    // level, `read_at`, as `aroundChunk`'s sections come, x fastest, then up, then z: in each row
-    // of z, the chunk whose first such section is lowest first, then by x (CAL-960). Whether
-    // each got there.
+    // each way (CAL-526), in first-invalid-section order within each z row (CAL-960).
+    // Live reads share one managed wait: each refreshes only its own POIs, and the portal
+    // search must see all those refreshes. Record and replay keep the per-read pass boundaries.
     fn poi_empty_reads(mut self, d: usize, center: ChunkPos, r: i32) -> bool {
+        let batch = self.dry == none and not self.link.recording() and not self.link.replaying() and self.pass_allowed()
+        var reads = List<ChunkPos>()
         let x0 = center.x - r
         for cz in center.z - r..center.z + r + 1 {
             var met = List<i64>()
@@ -136219,12 +136219,45 @@ impl Network {
             met.sort()
             for k in met {
                 let c = ChunkPos { x: x0 + i32.wrap(k & 0xFFFFFFFF), z: cz }
-                if self.levels[d].poi_empty_due(c) and not self.read_at(d, c, EMPTY_STATUS_LEVEL, false) {
+                if not self.levels[d].poi_empty_due(c) {
+                    continue
+                }
+                if batch {
+                    reads.push(c)
+                } else if not self.read_at(d, c, EMPTY_STATUS_LEVEL, false) {
                     return false
                 }
             }
         }
-        return true
+        if reads.is_empty() {
+            return true
+        }
+        for c in reads {
+            self.levels[d].load_proto(c, EMPTY_STATUS_LEVEL, false)
+        }
+        self.level_lines()
+        self.levels[d].dispatch()
+        var next = 0usize
+        while next < reads.len() and self.levels[d].reached(reads[next], EMPTY_STATUS_LEVEL, false) {
+            next += 1
+        }
+        if next == reads.len() {
+            return true
+        }
+        let opened = self.pass_open(some(d), false) else return false
+        var p = opened
+        loop {
+            let done = next == reads.len() or self.levels[d].terrain_blocked(some(reads[next]))
+            if not self.pass_more(mut p, done) {
+                break
+            }
+            self.pass_settle(p)
+            while next < reads.len() and self.levels[d].reached(reads[next], EMPTY_STATUS_LEVEL, false) {
+                next += 1
+            }
+        }
+        self.pass_close(p)
+        return next == reads.len()
     }
 
     // The chunks the level `d`'s map searches read at `STRUCTURE_STARTS` while its loot was
@@ -147165,6 +147198,33 @@ fn ticking_server(net: Net) -> (Network, usize) {
     server.connections[conn.slot()] = some(con)
     server.set_entity_slot(2, conn.slot())
     return (server, conn.slot())
+}
+
+@test
+fn portal_poi_reads_batch_cold_chunks() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    let center = ChunkPos { x: 128, z: 129 }
+    assert(server.poi_empty_reads(0, center, 1))
+    assert(server.levels[0].reached(center, EMPTY_STATUS_LEVEL, false))
+    assert(server.poi_empty_reads(0, center, 1))
+
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin_registries() })!
+    server.levels[0] = Level.new(3, 3)
+    server.levels[0].open(none, ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    assert(not server.poi_empty_reads(0, center, 1))
+    for z in center.z - 1..center.z + 2 {
+        for x in center.x - 1..center.x + 2 {
+            let pos = ChunkPos { x: x, z: z }
+            assert(not server.levels[0].reached(pos, EMPTY_STATUS_LEVEL, false))
+            assert(server.levels[0].proto_read(pos, [], Proto { started: true }, []))
+            assert(server.levels[0].reached(pos, EMPTY_STATUS_LEVEL, false))
+        }
+    }
+    assert(server.poi_empty_reads(0, center, 1))
 }
 
 @test
