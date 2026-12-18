@@ -28,6 +28,8 @@ deny = ["files"]
 
 Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
 
+Carregar automaticamente um plugin nativo que não está na lista não concede capacidades extras do servidor. Essas concessões não isolam o código nativo.
+
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
 
 ## Orçamentos {#budgets}

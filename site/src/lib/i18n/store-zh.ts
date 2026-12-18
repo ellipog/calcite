@@ -94,9 +94,9 @@ export const STORE_ZH: StoreDict = {
 			'Trusted Native': '使用不安全 Calx 或 C 库的原生代码。服务器进程能做的事它都能做。',
 			'Verified CI Build': '目录已验证源代码提交和构建工作流。',
 		},
-		trustNative: '要加载原生代码，只有在信任此二进制文件时才将 {id} 加入 {setting}。',
+		trustNative: '原生代码不在沙箱中运行。仅在信任此二进制文件时才将 {id} 加入 {setting}，例如启用了 require-trusted-plugins 时。',
 		capabilities: '能力',
-		grant: '（WASM 需要授权）',
+		grant: '（未列入信任列表的插件需要授权）',
 	},
 	capabilities: {
 		events: '响应游戏事件',

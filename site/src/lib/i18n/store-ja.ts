@@ -94,9 +94,9 @@ export const STORE_JA: StoreDict = {
 			'Trusted Native': 'unsafe な Calx や C ライブラリを使うネイティブコードです。サーバーのプロセスができることは何でもできます。',
 			'Verified CI Build': 'ディレクトリがソースのコミットとビルドのワークフローを検証しました。',
 		},
-		trustNative: 'ネイティブコードを読み込むには、このバイナリを信頼できる場合だけ {id} を {setting} に追加します。',
+		trustNative: 'ネイティブコードはサンドボックスなしで実行されます。require-trusted-plugins を有効にした場合など、バイナリを信頼できるときだけ {id} を {setting} に追加してください。',
 		capabilities: '機能',
-		grant: '（WASM では許可が必要）',
+		grant: '（信頼リストにないプラグインには許可が必要）',
 	},
 	capabilities: {
 		events: 'ゲームのイベントに反応する',

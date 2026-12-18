@@ -99,9 +99,9 @@ export const STORE_PT: StoreDict = {
 			'Trusted Native': 'Código nativo que usa Calx inseguro ou bibliotecas C. Pode fazer tudo o que o processo do servidor pode.',
 			'Verified CI Build': 'O diretório verificou o commit de origem e o fluxo de build.',
 		},
-		trustNative: 'Para carregar código nativo, adicione {id} a {setting} somente se confiar neste binário.',
+		trustNative: 'O código nativo roda sem isolamento. Adicione {id} a {setting} somente se confiar neste binário, por exemplo, quando require-trusted-plugins estiver habilitado.',
 		capabilities: 'Capacidades',
-		grant: '(no WASM exige permissão)',
+		grant: '(exige permissão para plugins fora da lista de confiança)',
 	},
 	capabilities: {
 		events: 'Reage a eventos do jogo',

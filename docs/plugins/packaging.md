@@ -106,9 +106,9 @@ The plugin directory accepts only archives in the form `--pack-plugin` writes. I
 
 With the server stopped, copy only `package.calcite` to `plugins/hello.calcite` in the server directory. Do not unpack it. Keep loose libraries, source directories and older bundles with the same ID outside `plugins/` to avoid duplicate discovery.
 
-If Calcite refuses the prebuilt library, check the manifest ID in [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permits local `--safe-only` builds when source compilation is enabled. It does not authorize prebuilt libraries, even with `--dev`. A bundle that also has `plugin.wasm` can run it instead, without trust, when `wasm-plugins` names its ID.
+Start the server. By default, an unlisted bundle runs `plugin.wasm` if present, or its native library otherwise. With `require-trusted-plugins=true`, add its manifest ID to `trusted-plugins` to allow the native library, or select its WASM build with `wasm-plugins`. `trusted-source-plugins` only authorizes local `--safe-only` source builds. See [calcite.properties](../guide/configuration.md#plugins).
 
-Native code can run as soon as the library opens. `trusted-plugins` grants every requested capability except `session_op` and trusts the ID, not a specific file. Only if you trust this binary, add its ID to the comma-separated list (`trusted-plugins=hello` for an otherwise empty list). Verify each replacement before restarting. Check the startup log for `hello` and the native runtime.
+Native code runs without a sandbox and can run as soon as the library opens. `trusted-plugins` grants every requested capability except `session_op` and trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
 
 ## Player ranks
 
