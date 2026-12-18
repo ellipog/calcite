@@ -162,7 +162,7 @@ import server.users.{Profiles, UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
 import server.console.{is_stop}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Whole as ChunkWhole}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GenDiag, Loaded, Proto, Whole as ChunkWhole}
 import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
@@ -217,6 +217,7 @@ import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.saving.{Save, Saving}
 import storage.pin.{pin_read}
+import storage.world_templates.{is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.c.{CLibrary}
@@ -246,7 +247,7 @@ import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -6695,6 +6696,7 @@ pub struct Network {
     push_grid_slot_in: List<bool> = List<bool>()
     level_name: String = "world"
     dynamic_root: String? = none
+    world_templates: String? = none
     deferred_worlds: Map<String, String> = Map<String, String>()
     dynamic_stores: StoreOwners? = none
     dynamic_journal: LiveJournal? = none
@@ -6790,9 +6792,12 @@ pub struct Network {
     refused_world_opens: List<u64> = []
     anvil_opens: List<OpenRequest> = []
     anvil_worker: AnvilOpens? = none
+    anvil_lifecycle: Deque<(u64, u8)> = Deque<(u64, u8)>()
+    anvil_lifecycle_ready: Deque<(u64, u8, String?)> = Deque<(u64, u8, String?)>()
     anvil_ready: Deque<(u64, u64, PreparedAnvil)> = Deque<(u64, u64, PreparedAnvil)>()
     anvil_registry: u64 = 0
     anvil_gate_for_test: Receiver<bool>? = none
+    anvil_copy_gate_for_test: Receiver<bool>? = none
     unloading_world: usize? = none
     dynamic_handles: Map<usize, u64> = Map<usize, u64>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
@@ -6885,6 +6890,7 @@ pub struct Network {
     tick_followers_illager: bool = false
     tick_followers_any_riding: bool = false
     tick_followers_active: bool = false
+    ticking_entities: bool = false
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
     // from another time, by their dimensions' names (CAL-167).
@@ -7509,10 +7515,12 @@ struct AnvilOpen {
     request: OpenRequest
     source: AnvilSource
     root: String?
+    templates: String?
     locale: Locale
     journal: bool
     deferred: String?
     gate: Receiver<bool>?
+    copy_gate: Receiver<bool>?
     registry: u64
 }
 
@@ -7528,18 +7536,21 @@ enum PreparedAnvil {
 
 enum AnvilJob {
     Prepare(AnvilOpen)
+    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?)
     Stop
 }
 
 struct AnvilOpens {
     requests: Sender<AnvilJob>
     replies: Receiver<(u64, u64, PreparedAnvil)>
+    lifecycle: Receiver<(u64, u8, String?)>
     thread: Thread
 }
 
 struct AnvilOpenWorker {
     requests: Receiver<AnvilJob>
     replies: Sender<(u64, u64, PreparedAnvil)>
+    lifecycle: Sender<(u64, u8, String?)>
 }
 
 impl ThreadTask for AnvilOpenWorker {
@@ -7547,11 +7558,22 @@ impl ThreadTask for AnvilOpenWorker {
         thread.set_name("Anvil open")
         var worker = self
         while let next_job = worker.requests.wait() {
-            let AnvilJob.Prepare(given) = next_job else return
+            let AnvilJob.Prepare(given) = next_job else {
+                if let AnvilJob.Lifecycle(raw, op, root, name, gate) = next_job {
+                    let why: String? = match world_folder_lifecycle(root, name.namespace, name.path, op, gate) {
+                        ok => none,
+                        err(problem) => some(problem),
+                    }
+                    worker.lifecycle.send((raw, op, why))
+                    continue
+                }
+                return
+            }
             var job = given
             if let gate = mut job.gate { _ = gate.wait() }
+            let copy_gate = job.copy_gate.take()
             let result = match job.source {
-                AnvilSource.Available(inputs) => match Network.prepare_anvil_world(job, inputs) {
+                AnvilSource.Available(inputs) => match Network.prepare_anvil_world(job, inputs, copy_gate) {
                     ok((dim, folder, storage)) => {
                         let mobs = inputs.mob_type(dim)
                         PreparedAnvil.Ready(dim, folder, storage, mobs)
@@ -10096,6 +10118,10 @@ impl Network {
     /// Saves players' data to `players`, and the world's `level.dat` to its folder at `world`,
     /// from now on, on the saver's thread (D189). Until this, and replaying, nothing is saved.
     /// With `coalesce` off, recovery tests exercise every unheld request boundary.
+    pub fn set_world_templates(mut self, folder: String) {
+        self.world_templates = some(folder.copy())
+    }
+
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
         self.dynamic_root = some(world.copy())
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
@@ -15540,7 +15566,9 @@ impl WholeTick for Network {
         self.open_rules()
         let p_net_0 = self.profiler.clock_ns()
         // Finish cross-region effects before services snapshot the players.
+        self.ticking_entities = true
         self.deliver_entity_mail()
+        self.ticking_entities = false
         self.finish_plugin_reloads()
         self.plugin_barrier()
         self.console_inputs()
@@ -16810,7 +16838,9 @@ impl Network {
             // (CAL-275).
             self.hear_entities(d)
             self.protect_creakings(d)
+            self.ticking_entities = true
             self.tick_players(d)
+            self.ticking_entities = false
             self.refresh_listeners(d)
             self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_ent_0)
             // What hoppers reach of the level's entities, given it as its block entities tick and
@@ -27035,6 +27065,7 @@ impl Network {
             held.requests.send(AnvilJob.Stop)
             held.thread.join()
             while let result = held.replies.next() { self.anvil_ready.push_last(result) }
+            while let result = held.lifecycle.next() { self.anvil_lifecycle_ready.push_last(result) }
         }
         if self.driver.value == none { return }
         var fences = List<Receiver<bool>>()
@@ -27315,6 +27346,8 @@ impl Network {
                 next.world_open_requests = old.host.world_open_requests.copy()
                 next.bindings.world_unloads = old.host.bindings.world_unloads.copy()
                 next.world_unload_requests = old.host.world_unload_requests.copy()
+                next.bindings.world_lifecycle = old.host.bindings.world_lifecycle.copy()
+                next.world_lifecycle_requests = old.host.world_lifecycle_requests.copy()
             }
         }
         // Its plugins' loads ran before any tick, so they're no tick's (CAL-1733).
@@ -29804,6 +29837,8 @@ impl Network {
         var joined = List<usize>()
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
         let worlds = Shared(self.plugin_worlds())
+        let draws: EntityDraws? = if self.ticking_entities { none } else { some(self.lend_draws()) }
+        var drawn: EntityDraws? = none
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
         if let d = mut self.driver.value {
@@ -29818,6 +29853,7 @@ impl Network {
                 d.host.bindings.worlds = some(worlds.copy())
                 d.host.bindings.levels = some(LentLevels.of(self.levels))
                 d.host.bindings.owners = owners
+                d.host.bindings.draws = draws
                 d.host.bindings.online = some(directory.copy())
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                 d.host.bindings.region_player = p.info.player
@@ -29826,6 +29862,7 @@ impl Network {
                 d.host.client = p.info.player
                 outcome = d.host.dispatch_fields(EVENT_PLAYER_DEATH, SCOPE_REGION, input)
                 d.host.clear_region()
+                drawn = d.host.bindings.draws.take()
                 d.host.bindings.online = none
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
@@ -29835,6 +29872,7 @@ impl Network {
             }
             d.host.bindings.inventories = none
         }
+        self.give_back_draws(drawn)
         self.queue_plugin_writes()
         self.take_lent(mut con, lent)
         return outcome
@@ -30132,13 +30170,7 @@ impl Network {
 
     fn prepare_anvil_opens(mut self, requests: List<OpenRequest>) {
         if self.link.replaying() or requests.is_empty() { return }
-        if self.anvil_worker == none {
-            let inbox = Receiver<AnvilJob>()
-            let replies = Receiver<(u64, u64, PreparedAnvil)>()
-            let requests_out = inbox.sender()
-            let handle = unsafe { Thread.spawn(AnvilOpenWorker { requests: inbox, replies: replies.sender() }) }
-            self.anvil_worker = some(AnvilOpens { requests: requests_out, replies: replies, thread: handle })
-        }
+        self.start_anvil_worker()
         let source = match self.world.dynamic_dimensions() {
             ok(inputs) => AnvilSource.Available(inputs),
             err(why) => AnvilSource.Failed(why),
@@ -30146,10 +30178,21 @@ impl Network {
         if let worker = mut self.anvil_worker {
             for open in requests {
                 let deferred = if let why = self.deferred_worlds.find(open.name.to_string()) { some(why.copy()) } else { none }
-                worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(),
+                worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(), templates: self.world_templates.copy(),
                     locale: self.locale, journal: self.dynamic_journal != none, deferred: deferred,
-                    gate: self.anvil_gate_for_test.take(), registry: self.anvil_registry }))
+                    gate: self.anvil_gate_for_test.take(), copy_gate: self.anvil_copy_gate_for_test.take(), registry: self.anvil_registry }))
             }
+        }
+    }
+
+    fn start_anvil_worker(mut self) {
+        if self.anvil_worker == none {
+            let inbox = Receiver<AnvilJob>()
+            let replies = Receiver<(u64, u64, PreparedAnvil)>()
+            let lifecycle = Receiver<(u64, u8, String?)>()
+            let requests_out = inbox.sender()
+            let handle = unsafe { Thread.spawn(AnvilOpenWorker { requests: inbox, replies: replies.sender(), lifecycle: lifecycle.sender() }) }
+            self.anvil_worker = some(AnvilOpens { requests: requests_out, replies: replies, lifecycle: lifecycle, thread: handle })
         }
     }
 
@@ -30165,6 +30208,18 @@ impl Network {
         if let worker = mut self.anvil_worker {
             for _ in 0..count { self.anvil_ready.push_last(worker.replies.wait()!) }
         }
+    }
+
+    pub fn hold_anvil_copy_for_test(mut self) -> Sender<bool> {
+        assert(self.anvil_copy_gate_for_test == none)
+        let gate = Receiver<bool>()
+        let release = gate.sender()
+        self.anvil_copy_gate_for_test = some(gate)
+        return release
+    }
+
+    pub fn await_world_lifecycle_for_test(mut self) {
+        if let worker = mut self.anvil_worker { self.anvil_lifecycle_ready.push_last(worker.lifecycle.wait()!) }
     }
 
     fn settle_world_open(mut self, record: own WorldOpen, stores: own DimensionStores?, anvil: own Dimension?) {
@@ -30785,7 +30840,7 @@ impl Network {
         dim.update_sky_brightness(self.world.clocks)
     }
 
-    fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions) -> (Dimension, String, String?) ! String {
+    fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions, copy_gate: own Receiver<bool>?) -> (Dimension, String, String?) ! String {
         let open = job.request.copy()
         let dim = try Network.anvil_template(open, source)
         if let why = job.deferred { fail why.copy() }
@@ -30796,34 +30851,60 @@ impl Network {
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
         var folder = root.copy()
-        let relative = "dimensions/{world.namespace}/{world.path}"
-        for part in relative.split("/") {
-            folder = join_path(folder, part.copy())
-            try Network.world_directory(folder)
+        let parts = "dimensions/{world.namespace}/{world.path}".split("/")
+        for i in 0..parts.len() {
+            folder = join_path(folder, parts[i].copy())
+            if i + 1 < parts.len() { try Network.world_directory(folder) }
         }
+        try recover_world(root.copy(), world.to_string(), folder.copy())
         let storage = if let Tag.Str(target) = fields.find(String("storage")) { target.copy() } else { String("anvil") }
         let provider = storage != "anvil" and storage != "minecraft:anvil"
-        let pin = match pin_read(folder.copy()) {
-            ok(found) => found,
-            err(why) => fail why.words(job.locale),
-        }
-        if not provider and pin != none { fail String("the world is pinned to a storage provider") }
         if provider and not job.journal { fail String("provider worlds require the rescue journal") }
         if not provider and job.journal { fail String("dynamic Anvil worlds require the rescue journal to be disabled") }
-        if not provider {
-            for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
-                try Network.world_directory(join_path(folder, String(kind.folder())))
-            }
-        }
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
-        let metadata = join_path(folder, "calcite-world.dat")
         var settings = JavaHashMap<String, Tag>()
         settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
         settings.insert("generator", Tag.Str(generator.copy()))
         settings.insert("seed", Tag.Long(gen.seed))
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
+        if let given = fields.find(String("source")) {
+            if provider { fail String("Anvil templates cannot open in provider storage") }
+            let Tag.Str(name) = given else fail String("invalid Anvil template name")
+            let templates = job.templates else fail String("world-templates is not configured")
+            match fs_kind(folder.copy()) {
+                ok(none) => {
+                    let stage = try stage_template(root, templates, name, copy_gate)
+                    let meta = join_path(stage.copy(), "calcite-world.dat")
+                    if let err(e) = write_compressed(expected, meta.copy()) { fail "{meta}: {e}" }
+                    try mark_managed(stage.copy())
+                    try publish_template(stage, folder.copy())
+                    return (dim, folder, none)
+                },
+                ok(some(FsKind.Dir)) => {},
+                _ => fail "{folder} is not a directory",
+            }
+        }
+        let fresh = match fs_kind(folder.copy()) {
+            ok(none) => {
+                if let err(e) = make_dir(folder) { fail "{folder}: {e}" }
+                true
+            },
+            ok(some(FsKind.Dir)) => false,
+            _ => fail "{folder} is not a directory",
+        }
+        let pin = match pin_read(folder.copy()) {
+            ok(found) => found,
+            err(why) => fail why.words(job.locale),
+        }
+        if not provider and pin != none { fail String("the world is pinned to a storage provider") }
+        if not provider {
+            for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+                try Network.world_directory(join_path(folder, String(kind.folder())))
+            }
+        }
+        let metadata = join_path(folder, "calcite-world.dat")
         match fs_kind(metadata) {
             ok(none) => if let err(e) = write_compressed(expected, metadata) { fail "{metadata}: {e}" },
             ok(some(FsKind.File)) => {
@@ -30833,6 +30914,7 @@ impl Network {
             },
             _ => fail "{metadata} is not a regular file",
         }
+        if fresh and not provider { try mark_managed(folder.copy()) }
         return (dim, folder, if provider { some(storage) } else { none })
     }
 
@@ -30901,12 +30983,15 @@ impl Network {
     }
 
     fn apply_world_requests(mut self) {
-        let requests = if let driver = mut self.driver.value {
+        let (requests, lifecycle) = if let driver = mut self.driver.value {
             let queued = driver.host.world_unload_requests.copy()
+            let ops = driver.host.world_lifecycle_requests.copy()
             driver.host.world_unload_requests.clear()
-            queued
+            driver.host.world_lifecycle_requests.clear()
+            (queued, ops)
         } else { return }
-        if requests.is_empty() { return }
+        self.settle_world_lifecycle()
+        if requests.is_empty() and lifecycle.is_empty() { return }
         let rules = self.rule_window
         self.close_rules()
         for raw in requests {
@@ -30931,10 +31016,77 @@ impl Network {
             statuses.insert(raw, status)
             if let driver = mut self.driver.value { driver.host.bindings.world_unloads = some(Shared(statuses)) }
         }
+        for (raw, op) in lifecycle { self.start_world_lifecycle(raw, op) }
         let view = self.plugin_snapshot()
         self.publish_plugin_services(view)
         self.frame_block_rules(false)
         if rules { self.open_rules() }
+    }
+
+    fn world_lifecycle_status(mut self, raw: u64, op: u8, status: i32) {
+        if let driver = mut self.driver.value {
+            var results = driver.host.bindings.world_lifecycle!.value.copy()
+            results.insert(raw, (op, status))
+            driver.host.bindings.world_lifecycle = some(Shared(results))
+        }
+    }
+
+    fn start_world_lifecycle(mut self, raw: u64, op: u8) {
+        let handle = AbiHandle { raw: raw }
+        var opens = self.driver.value!.host.bindings.world_opens!.value.copy()
+        let d = opens.dimension(handle) else {
+            self.link.diverged("unknown dynamic world lifecycle handle {handle.index()}")
+            return
+        }
+        let live = if self.link.replaying() { STATUS_OK }
+        else if self.dynamic_journal != none or self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
+        else if self.dynamic_root == none { STATUS_IO_ERROR }
+        else if not managed_anvil(join_path(self.dynamic_root.copy()!, "dimensions/{self.world.dims[d].id.namespace}/{self.world.dims[d].id.path}")) { STATUS_CONFLICT }
+        else { self.flush_dynamic_world(d) }
+        let outcome = if live == STATUS_OK { 0u8 }
+        else if live == STATUS_CONFLICT { 1u8 }
+        else if live == STATUS_UNSUPPORTED { 3u8 }
+        else { 2u8 }
+        let recorded = self.link.world_lifecycle(u64(handle.index()), op, outcome) else return
+        if recorded != 0 {
+            let status = if recorded == 1 { STATUS_CONFLICT } else if recorded == 3 { STATUS_UNSUPPORTED } else { STATUS_IO_ERROR }
+            self.world_lifecycle_status(raw, op, status)
+            return
+        }
+        self.close_dynamic_world(d)
+        assert(opens.closing(handle))
+        if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
+        self.anvil_lifecycle.push_last((raw, op))
+        if not self.link.replaying() {
+            self.start_anvil_worker()
+            if let worker = mut self.anvil_worker {
+                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take()))
+            }
+        }
+    }
+
+    fn settle_world_lifecycle(mut self) {
+        if let worker = mut self.anvil_worker {
+            while let result = worker.lifecycle.next() { self.anvil_lifecycle_ready.push_last(result) }
+        }
+        while not self.anvil_lifecycle.is_empty() {
+            let (raw, op) = self.anvil_lifecycle[0]
+            var outcome = 0u8
+            if self.link.replaying() {
+                if not self.link.next_world_lifecycle() { return }
+            } else {
+                let (done, kind, why) = self.anvil_lifecycle_ready.pop_first() else return
+                assert(done == raw and kind == op)
+                if why != none { outcome = 2 }
+            }
+            let handle = AbiHandle { raw: raw }
+            let recorded = self.link.world_lifecycle(u64(handle.index()), op, outcome, done: true) else return
+            _ = self.anvil_lifecycle.pop_first()
+            var opens = self.driver.value!.host.bindings.world_opens!.value.copy()
+            assert(opens.retire(handle))
+            if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
+            self.world_lifecycle_status(raw, op, if recorded == 0 { STATUS_OK } else { STATUS_IO_ERROR })
+        }
     }
 
     fn flush_dynamic_world(mut self, d: usize) -> i32 {
@@ -136453,12 +136605,12 @@ impl Network {
     }
 
     // `ensureLoadedAndValid`'s reads at `EMPTY` about the chunk `center` of the level `d`, `r`
-    // each way (CAL-526): each chunk with a section whose points of interest aren't valid, and
-    // that it hasn't read so before, `poi_empty_due`, read on the server's thread at `EMPTY`'s
-    // level, `read_at`, as `aroundChunk`'s sections come, x fastest, then up, then z: in each row
-    // of z, the chunk whose first such section is lowest first, then by x (CAL-960). Whether
-    // each got there.
+    // each way (CAL-526), in first-invalid-section order within each z row (CAL-960).
+    // Live reads share one managed wait: each refreshes only its own POIs, and the portal
+    // search must see all those refreshes. Record and replay keep the per-read pass boundaries.
     fn poi_empty_reads(mut self, d: usize, center: ChunkPos, r: i32) -> bool {
+        let batch = self.dry == none and not self.link.recording() and not self.link.replaying() and self.pass_allowed()
+        var reads = List<ChunkPos>()
         let x0 = center.x - r
         for cz in center.z - r..center.z + r + 1 {
             var met = List<i64>()
@@ -136471,12 +136623,45 @@ impl Network {
             met.sort()
             for k in met {
                 let c = ChunkPos { x: x0 + i32.wrap(k & 0xFFFFFFFF), z: cz }
-                if self.levels[d].poi_empty_due(c) and not self.read_at(d, c, EMPTY_STATUS_LEVEL, false) {
+                if not self.levels[d].poi_empty_due(c) {
+                    continue
+                }
+                if batch {
+                    reads.push(c)
+                } else if not self.read_at(d, c, EMPTY_STATUS_LEVEL, false) {
                     return false
                 }
             }
         }
-        return true
+        if reads.is_empty() {
+            return true
+        }
+        for c in reads {
+            self.levels[d].load_proto(c, EMPTY_STATUS_LEVEL, false)
+        }
+        self.level_lines()
+        self.levels[d].dispatch()
+        var next = 0usize
+        while next < reads.len() and self.levels[d].reached(reads[next], EMPTY_STATUS_LEVEL, false) {
+            next += 1
+        }
+        if next == reads.len() {
+            return true
+        }
+        let opened = self.pass_open(some(d), false) else return false
+        var p = opened
+        loop {
+            let done = next == reads.len() or self.levels[d].terrain_blocked(some(reads[next]))
+            if not self.pass_more(mut p, done) {
+                break
+            }
+            self.pass_settle(p)
+            while next < reads.len() and self.levels[d].reached(reads[next], EMPTY_STATUS_LEVEL, false) {
+                next += 1
+            }
+        }
+        self.pass_close(p)
+        return next == reads.len()
     }
 
     // The chunks the level `d`'s map searches read at `STRUCTURE_STARTS` while its loot was
@@ -147441,6 +147626,33 @@ fn ticking_server(net: Net) -> (Network, usize) {
     server.connections[conn.slot()] = some(con)
     server.set_entity_slot(2, conn.slot())
     return (server, conn.slot())
+}
+
+@test
+fn portal_poi_reads_batch_cold_chunks() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    let center = ChunkPos { x: 128, z: 129 }
+    assert(server.poi_empty_reads(0, center, 1))
+    assert(server.levels[0].reached(center, EMPTY_STATUS_LEVEL, false))
+    assert(server.poi_empty_reads(0, center, 1))
+
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin_registries() })!
+    server.levels[0] = Level.new(3, 3)
+    server.levels[0].open(none, ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    assert(not server.poi_empty_reads(0, center, 1))
+    for z in center.z - 1..center.z + 2 {
+        for x in center.x - 1..center.x + 2 {
+            let pos = ChunkPos { x: x, z: z }
+            assert(not server.levels[0].reached(pos, EMPTY_STATUS_LEVEL, false))
+            assert(server.levels[0].proto_read(pos, [], Proto { started: true }, []))
+            assert(server.levels[0].reached(pos, EMPTY_STATUS_LEVEL, false))
+        }
+    }
+    assert(server.poi_empty_reads(0, center, 1))
 }
 
 @test
