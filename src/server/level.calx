@@ -115,6 +115,7 @@ import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
 import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
+import server.terrain_loan.{BlockChange, TerrainLoan}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal}
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, tripwire_entered}
@@ -1288,6 +1289,85 @@ enum Update {
     Multi { x: i32, y: i32, z: i32, source: u32, skip: i32, next: i32, o: Orientation? }
 }
 
+fn weather_terrain_block(f: Facts, block: u32) -> bool {
+    return (block == f.ids.dirt or block == f.ids.grass_block or block == f.ids.mycelium) and
+        f.is_plain_place(block) and f.is_plain_removal(block) and f.block_callbacks(block) == 0
+}
+
+fn weather_chunk_states(chunk: Chunk, f: Facts) -> bool {
+    if chunk.section_count() > 64 { return false }
+    for i in 0..chunk.section_count() {
+        if not chunk.section_ticks(i) { continue }
+        for (state, _) in chunk.section_blocks(i).counts() {
+            let flags = f.flags(state)
+            if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
+            if flags & RANDOMLY_TICKING == 0 { continue }
+            let block = f.block(state)
+            if f.block_callbacks(block) != 0 { return false }
+            let class = f.random_tick_class(block)
+            if class != "BlockBehaviour" and class != "SpreadingSnowyBlock" { return false }
+        }
+    }
+    return true
+}
+
+@test
+fn weather_level_revisions_follow_chunk_lifecycle() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    let p = ChunkPos { x: 0, z: 0 }
+    let k = p.pack()
+    let empty = level.weather_revisions()
+    level.accept(k, Loaded.Generate)
+    assert(level.weather_revisions() != empty)
+    assert(not level.weather_chunk_ready(p))
+    level.lit.insert(k)
+    level.sync_loaded(k)
+    let loaded = level.weather_revisions()
+    level.confirm_at(k, FULL)
+    assert(level.weather_revisions() != loaded)
+    assert(level.weather_chunk_ready(p))
+    let table = BlockStates.new([1], [1], 1)
+    let loaded_body = level.weather_revisions()
+    let saved = SavedChunk { chunk: Chunk.new(table, 0, 1, 0).into_shared(), sources: none, sky: [], block: [], lighted: true }
+    level.accept(k, Loaded.Saved(saved))
+    assert(level.weather_revisions() != loaded_body)
+    if let replacement = level.columns.slots.find(k) {
+        assert(match replacement { Body.Saved(_) => true, _ => false })
+    } else {
+        panic("replacement body missing")
+    }
+    level.came_at.insert(k, 1)
+    level.watching.insert(k, 1)
+    let dark = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    level.take_in(LightDone { covered: 1, data: [(k, dark)] })
+    assert(level.light_data[k].value.sky_mask.is_empty())
+    let unlit = level.weather_revisions()
+    let light = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [1u8], empty_block_mask: [], sky: [], block: [] }
+    level.take_in(LightDone { covered: 2, data: [(k, light)] })
+    assert(not level.light_data[k].value.empty_sky_mask.is_empty())
+    assert(level.weather_revisions() != unlit)
+    level.columns.put_live(k, Chunk.new(table, 0, 1, 0))
+    level.table = some(table)
+    let unedited = level.weather_revisions()
+    level.set_section_block(k, 0, 0, 0, 1)
+    assert(level.weather_revisions() != unedited)
+    assert(level.columns.live_chunks[level.columns.live_idx[k]].block(0, 0, 0) == 1)
+    let promoted = level.weather_revisions()
+    level.confirm_at(k, FULL + 1)
+    assert(level.weather_revisions() != promoted)
+    assert(not level.weather_chunk_ready(p))
+    level.confirm_at(k, FULL)
+    let before_unload = level.weather_revisions()
+    level.unloaded(k)
+    assert(level.weather_revisions() != before_unload)
+    assert(not level.weather_chunk_ready(p))
+    let before_bounds = level.weather_revisions()
+    level.set_bounds(-64, 384, 0)
+    assert(level.weather_revisions() != before_bounds)
+}
+
 /// An event at a block, `levelEvent`, for the players within 64 blocks of it (D326), but the
 /// player whose entity's `except`, -1 for none, whose own client shows it (D376).
 pub struct LevelEvent {
@@ -1849,6 +1929,10 @@ fn read_owner_slots_follow_layout() {
 pub struct Level {
     pub straw_leave_default: bool = false
     pub straw_leave_biomes: List<bool?> = List<bool?>()
+    terrain_trial: (Shared<Owners>, TerrainLoan)? = none
+    terrain_trial_failed: bool = false
+    weather_full_revision: u64 = 0
+    weather_config_revision: u64 = 0
     region_reads: RegionReadCaches? = none
     spawn_inputs: Shared<SpawnInputs>? = none
     spawn_ordinal: usize = 0
@@ -3117,6 +3201,171 @@ impl Level {
         return v
     }
 
+    pub fn can_try_regional_weather(self) -> bool {
+        return self.opened and self.terrain == none and self.region == none and
+            not self.rule_claims.on and not self.experimental_redstone and
+            not self.debug_views.neighbors and self.max_chained != 0 and self.quarantined.is_empty()
+    }
+
+    // Body, live column and light changes dirty terrain; holder promotions and demotions can
+    // change FULL without replacing the body. Section edits and facts/bounds also affect admission.
+    pub fn weather_revisions(self) -> (u64, u64, u64, u64) {
+        return (self.terrain_revision, self.weather_full_revision, self.block_edits, self.weather_config_revision)
+    }
+
+    pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>) {
+        worker.opened = true
+        worker.min_section = self.min_section
+        worker.sections = self.sections
+        worker.columns.sections = self.columns.sections
+        worker.columns.flat = self.columns.flat.copy()
+        worker.columns.shared_flat = self.columns.shared_flat.copy()
+        worker.flat_light = self.flat_light.copy()
+        worker.table = self.table.copy()
+        worker.has_sky = self.has_sky
+        worker.zoom_seed = self.zoom_seed
+        worker.sea = self.sea
+        worker.void_air_state = self.void_air_state
+        worker.columns.invalidate_rtick()
+        worker.columns.slots.clear()
+        worker.columns.live_idx.clear()
+        worker.columns.live_keys.clear()
+        worker.columns.live_chunks.clear()
+        worker.columns.read_ok = false
+        worker.full_chunks.clear()
+        worker.light_data.clear()
+        for k in keys {
+            if let slot_body = self.columns.slots.find(k) {
+                worker.full_chunks.insert(k)
+                worker.columns.slots.insert(k, slot_body.copy())
+            } else {
+                continue
+            }
+            if let idx = self.columns.live_idx.get(k) {
+                self.columns.live_chunks[idx].share_own()
+                worker.columns.put_live(k, self.columns.live_chunks[idx].copy())
+            }
+            if let light = self.light_data.find(k) {
+                worker.light_data.insert(k, light.copy())
+            }
+        }
+    }
+
+    pub fn start_weather_loan(self, worker: mut Level, owners: own Shared<Owners>, loan: own TerrainLoan, random: own TapedRandom) {
+        worker.place.darken = self.place.darken
+        worker.place.raining = self.place.raining
+        worker.place.max_snow = self.place.max_snow
+        worker.env = self.env.copy()
+        worker.asked_chunks.clear()
+        worker.set_random(random)
+        worker.terrain_trial_failed = false
+        worker.terrain_trial = some((owners, loan))
+    }
+
+    pub fn weather_chunk_ready(self, pos: ChunkPos) -> bool {
+        let key = pos.pack()
+        if not self.full_chunks.contains(key) { return false }
+        let slot_body = self.columns.slots.find(key) else return false
+        return match slot_body {
+            Body.Loading => false,
+            _ => true,
+        }
+    }
+
+    pub fn weather_chunk_supported(self, pos: ChunkPos, f: Facts, flat_supported: mut bool?) -> bool {
+        let k = pos.pack()
+        if let idx = self.columns.live_idx.get(k) {
+            return weather_chunk_states(self.columns.live_chunks[idx], f)
+        }
+        let slot = self.columns.slots.find(k) else return false
+        match slot {
+            Body.Saved(saved) => return weather_chunk_states(saved.chunk.value, f),
+            Body.Flat => {
+                if let supported = flat_supported { return supported }
+                let flat = self.columns.flat else return false
+                let supported = weather_chunk_states(flat.chunk, f)
+                flat_supported = some(supported)
+                return supported
+            },
+            Body.Loading => return false,
+        }
+    }
+
+    pub fn trial_chunk_weather(mut self, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, random: mut BlockRandom) -> bool {
+        let k = pos.pack()
+        for _ in 0..speed {
+            if self.roll_precip_48() {
+                let (x, _, z) = random.next_pos(pos.x * 16, 0, pos.z * 16, 15)
+                if let p = precipitation {
+                    if self.precipitate_resolved(p, env, climate, pos, k, x, z) or self.terrain_trial_failed or not self.queue.is_empty() or not self.lines.is_empty() {
+                        return false
+                    }
+                }
+            }
+        }
+        let (_, _, stopped, tall) = self.tick_chunk_random_step(ticks, env, pos, k, speed, mut random, 0, 0)
+        return not stopped and not tall and not self.terrain_trial_failed and self.lines.is_empty()
+    }
+
+    pub fn take_terrain_trial(mut self) -> TerrainLoan {
+        return self.terrain_trial.take()!.1
+    }
+
+    pub fn publish_terrain_change(mut self, edit: BlockChange) {
+        let p = edit.pos
+        _ = self.set_block_limited(p.x, p.y, p.z, edit.state, edit.flags, edit.limit)
+    }
+
+    fn stage_weather_change(mut self, pos: BlockPos, state: u32, flags: i32, limit: i32) -> bool {
+        let chunk = pos.chunk()
+        let k = chunk.pack()
+        let shared = self.env.copy() else return false
+        let Env { facts: f, .. } = shared.value
+        let old = self.state_here(pos.x, pos.y, pos.z) ?? self.void_air_state
+        if state == old { return false }
+        let before = f.block(old)
+        let after = f.block(state)
+        if not weather_terrain_block(f, before) or not weather_terrain_block(f, after) {
+            self.terrain_trial_failed = true
+            return false
+        }
+        if not self.weather_neighbors_plain(f, pos) {
+            self.terrain_trial_failed = true
+            return false
+        }
+        if not self.columns.slots.contains(k) or not self.made_live(k) {
+            self.terrain_trial_failed = true
+            return false
+        }
+        var staged = false
+        if let trial = mut self.terrain_trial {
+            staged = trial.1.stage_local(trial.0.value, BlockChange { pos: pos, state: state, flags: flags, limit: limit })
+        }
+        if not staged {
+            self.terrain_trial_failed = true
+            return false
+        }
+        let idx = self.columns.live_idx.get(k)!
+        self.columns.invalidate_rtick_at(k)
+        _ = self.columns.live_chunks[idx].set_block(f.table, pos.x & 15, pos.y, pos.z & 15, state)
+        return true
+    }
+
+    fn weather_neighbors_plain(self, f: Facts, pos: BlockPos) -> bool {
+        let trial = self.terrain_trial else return false
+        for d in 0..6 {
+            let x = pos.x + step_x(d)
+            let y = pos.y + step_y(d)
+            let z = pos.z + step_z(d)
+            if trial.0.value.of(trial.1.dimension(), x >> 4, z >> 4) != trial.1.owner_id() { return false }
+            if not self.in_height(y) { continue }
+            let neighbor = self.state_here(x, y, z) else return false
+            let b = f.block(neighbor)
+            if not f.is_plain_shape(b) or not f.is_plain_neighbour(b) { return false }
+        }
+        return true
+    }
+
     // A cascade can cross a chunk boundary. Retry from the same initial random
     // state with the missing columns rather than treating their blocks as air.
     pub fn mining_reads(mut self, view: mut Level, keys: mut List<i64>) -> bool {
@@ -4098,6 +4347,7 @@ impl Level {
     /// what its chunks are made with, and the world's hashed seed, which zooms its biomes in from
     /// quarts to blocks, as `BiomeManager` zooms them (D317).
     pub fn set_bounds(mut self, min_y: i32, height: i32, zoom_seed: i64) {
+        self.weather_config_revision += 1
         self.min_section = min_y >> 4
         self.sections = height >> 4
         self.columns.sections = usize.wrap(self.sections)
@@ -5829,6 +6079,7 @@ impl Level {
     // its new status at once, so what it waited for no longer counts (CAL-1193).
     fn confirm_at(mut self, k: i64, level: i32) {
         let was_full = self.full_level.contains(k)
+        if was_full != (level <= FULL) { self.weather_full_revision += 1 }
         if level <= FULL {
             self.columns.invalidate_rtick_at(k)
             self.full_level.insert(k)
@@ -7724,6 +7975,7 @@ impl Level {
     /// block set tells nothing around it (D326), and a chunk that comes to tick waits to be
     /// post-processed until it's given them (D329).
     pub fn set_env(mut self, env: own Env) {
+        self.weather_config_revision += 1
         self.flush_hoppers()
         self.cooking_examples.clear()
         self.void_air_state = env.facts.ids.void_air_state
@@ -7761,6 +8013,7 @@ impl Level {
     /// where it hasn't been given them.
     pub fn retagged(mut self, facts: Facts) {
         let held = self.env.take() else return
+        self.weather_config_revision += 1
         self.flush_hoppers()
         self.cooking_examples.clear()
         var env = held.value.copy()
@@ -7777,6 +8030,7 @@ impl Level {
     /// given them.
     pub fn rehooked(mut self, facts: Facts) {
         let held = self.env.take() else return
+        self.weather_config_revision += 1
         var env = held.value.copy()
         env.facts = facts.copy()
         self.env = some(Shared(env))
@@ -10085,6 +10339,7 @@ impl Level {
     /// Drops the cached block/fluid environment when the level is completely empty at idle;
     /// `give_env` restores it before the next chunk ticks.
     pub fn clear_env(mut self) {
+        self.weather_config_revision += 1
         self.env = none
         self.climate = none
         self.loot = none
@@ -23453,6 +23708,10 @@ impl NavLevel for Level {
 
 impl LevelWriter for Level {
     fn set_block(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        if self.terrain_trial != none {
+            if not self.in_height(y) or not in_valid_across(x, z) { return false }
+            return self.stage_weather_change(BlockPos { x: x, y: y, z: z }, state, flags, UPDATE_LIMIT)
+        }
         return self.set_block_limited(x, y, z, state, flags, UPDATE_LIMIT)
     }
 }

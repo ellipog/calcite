@@ -169,7 +169,7 @@ import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_readying, cmd_plugin_reload_recording, cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already_in_progress, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, login_refused, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin}
-import server.layout.{Layout, Placed}
+import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
@@ -184,6 +184,8 @@ import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POI
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, Regions, WholeTick}
+import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan}
+import std.mail.{Mail}
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
@@ -3096,6 +3098,58 @@ struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
     wave: List<MobTurn>? = none
+}
+
+struct WeatherTurn {
+    owner: u32
+    chunks: List<ChunkPos> = []
+    keys: OpenHashSet<i64> = OpenHashSet<i64>()
+    level: Box<Level>? = none
+    loan: TerrainLoan? = none
+    view_ready: bool = false
+    failed: bool = false
+}
+
+impl WeatherTurn {
+    fn run(mut self, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, value: i32) {
+        self.failed = false
+        if self.chunks.is_empty() { return }
+        if let level = mut self.level {
+            var random = BlockRandom { value: value }
+            for pos in self.chunks {
+                if not level.value.trial_chunk_weather(pos, speed, precipitation, ticks, env, climate, mut random) {
+                    self.failed = true
+                    return
+                }
+            }
+            self.loan = some(level.value.take_terrain_trial())
+            self.view_ready = not self.loan!.has_writes()
+        }
+    }
+}
+
+struct WeatherPlan {
+    owner_revision: u64 = 0
+    revisions: (u64, u64, u64, u64)? = none
+    ticking: Shared<List<ChunkPos>>? = none
+    owners: Shared<Owners>? = none
+    turns: List<WeatherTurn> = []
+    dispatch: List<usize?> = []
+    fallback: usize = 0
+    halo: usize = 0
+    missing: usize = 0
+}
+
+impl WeatherPlan {
+    fn matches(self, owner_revision: u64, revisions: (u64, u64, u64, u64), ticking: List<ChunkPos>) -> bool {
+        if self.owner_revision != owner_revision or self.revisions != some(revisions) { return false }
+        let old = self.ticking else return false
+        if old.value.len() != ticking.len() { return false }
+        for (i, pos) in ticking.enumerate() {
+            if pos.x != old.value[i].x or pos.z != old.value[i].z { return false }
+        }
+        return true
+    }
 }
 
 struct SpawnTurn {
@@ -6266,6 +6320,8 @@ pub struct Network {
     regions: Regions<Whole, i32>
     lockstep_topology: (usize, usize)? = none
     live_actors: LiveActors? = none
+    weather_plans: List<WeatherPlan?> = []
+    weather_loan_audit: bool = false
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -8992,6 +9048,7 @@ impl Network {
         network.profiler = Profiler.new()
         // Paths are found ahead of the mobs' turns only where this turns them on (D2339).
         network.paths_ahead_env = parse_paths_ahead(variable("CALCITE_PATHS_AHEAD"))
+        network.weather_loan_audit = variable("CALCITE_WEATHER_LOAN_AUDIT") != none
         network.sending.contain_test = network.world.settings.contain_test.codec
         // The random sequences the world came with, held by the one region (CAL-153, D52).
         let sequences = network.world.sequences.take()
@@ -13641,7 +13698,11 @@ impl Network {
         // Trim the main thread allocator before the periodic rescue journal heartbeat runs so a
         // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
         // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
+        let trim_start = if self.weather_loan_audit { self.profiler.clock_ns() } else { 0 }
         self.maybe_trim_alloc()
+        if self.weather_loan_audit {
+            println("audit-weather-allocator tick={self.ticks} trim={self.profiler.clock_ns() - trim_start}")
+        }
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         if self.journal_every > 0 and self.journal_in <= 1 {
             self.profiler.mark_flag(FLAG_JOURNAL)
@@ -13767,6 +13828,9 @@ impl Network {
     /// The tick that ran took `took` nanoseconds, kept where it ran on past its autosave, as
     /// `tickServer` tallies it, by its count among the last 100 (CAL-360).
     pub fn tick_took(mut self, took: u64) {
+        if self.weather_loan_audit and self.levels_ready and self.tallied {
+            println("audit-weather-tick tick={self.ticks} wall={took}")
+        }
         self.perf_took(took)
         self.last_tick_took = took
         let (plugin_ns, between, top) = self.close_plugin_tick(took)
@@ -20539,14 +20603,18 @@ impl Network {
             var block_random = self.world.dims[d].block_random
             let shared_env = self.levels[d].shared_env()
             let shared_climate = self.levels[d].shared_climate()
-            for pos in ticking.value {
-                if taping {
-                    self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
-                }
-                let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
-                if self.profiler.active {
-                    self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
+            if self.live_actors != none and not taping and self.regions.entity_owners.regions_in(d).len() > 1 and not self.has_plugins() and self.levels[d].can_try_regional_weather() {
+                self.tick_regional_weather(d, ticking.copy(), speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+            } else {
+                for pos in ticking.value {
+                    if taping {
+                        self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
+                    }
+                    let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                    self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+                    if self.profiler.active {
+                        self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
+                    }
                 }
             }
             self.world.dims[d].block_random = block_random
@@ -21746,6 +21814,155 @@ impl Network {
     // vanilla picks them whether or not the world has what random ticks read, and the block at
     // each given its random tick, then its fluid, with what the level's `place` says of it
     // (D338).
+    fn tick_regional_weather(mut self, d: usize, ticking: Shared<List<ChunkPos>>, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
+        let audit_start = unsafe { Instant.now() }
+        let owner_revision = self.regions.entity_owners_revision()
+        let revisions = self.levels[d].weather_revisions()
+        while self.weather_plans.len() <= d { self.weather_plans.push(none) }
+        var plan = self.weather_plans[d].take() ?? WeatherPlan {}
+        if plan.owners == none or plan.owner_revision != owner_revision {
+            let owners = Shared(self.regions.entity_owners.copy())
+            plan.turns.clear()
+            for owner in owners.value.regions_in(d) {
+                plan.turns.push(WeatherTurn { owner: owner })
+            }
+            plan.owners = some(owners)
+            plan.owner_revision = owner_revision
+            plan.revisions = none
+        }
+        let owners = plan.owners.copy()!
+        let admission_start = unsafe { Instant.now() }
+        let reused = plan.matches(owner_revision, revisions, ticking.value)
+        if not reused {
+            var slots = OpenHashMap<u32, usize>()
+            for i in 0..plan.turns.len() {
+                slots.insert(plan.turns[i].owner, i)
+                plan.turns[i].chunks.clear()
+                plan.turns[i].keys.clear()
+                plan.turns[i].view_ready = false
+            }
+            plan.dispatch.clear()
+            plan.fallback = 0
+            plan.halo = 0
+            plan.missing = 0
+            var flat_supported: bool? = none
+            for pos in ticking.value {
+                plan.dispatch.push(none)
+                let owner = owners.value.of(d, pos.x, pos.z)
+                let slot = slots.get(owner) else {
+                    plan.fallback += 1
+                    continue
+                }
+                if not owners.value.owns_chunk_box(d, owner, pos.x - 1, pos.z - 1, pos.x + 1, pos.z + 1) {
+                    plan.halo += 1
+                    plan.fallback += 1
+                    continue
+                }
+                var ready = true
+                for dx in -1..2 {
+                    for dz in -1..2 {
+                        if not self.levels[d].weather_chunk_ready(ChunkPos { x: pos.x + dx, z: pos.z + dz }) {
+                            ready = false
+                        }
+                    }
+                }
+                if not ready {
+                    plan.missing += 1
+                    plan.fallback += 1
+                    continue
+                }
+                if let shared = env {
+                    if not self.levels[d].weather_chunk_supported(pos, shared.value.facts, mut flat_supported) {
+                        plan.fallback += 1
+                        continue
+                    }
+                }
+                plan.turns[slot].chunks.push(pos)
+                plan.dispatch[plan.dispatch.len() - 1] = some(slot)
+                for dx in -1..2 {
+                    for dz in -1..2 {
+                        plan.turns[slot].keys.insert(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack())
+                    }
+                }
+            }
+            plan.revisions = some(revisions)
+            plan.ticking = some(ticking.copy())
+        }
+        let admission_end = unsafe { Instant.now() }
+        var alloc = admission_start.nanos_since(audit_start)
+        var views = 0u64
+        var new_levels = 0
+        var new_loans = 0
+        let seed = self.world.seed ^ (self.world.game_time * i64.wrap(0x9E3779B97F4A7C15u64)) ^ (i64.wrap(d) * 0x27D4EB2D)
+        for turn in mut plan.turns {
+            if turn.chunks.is_empty() { continue }
+            let owner = turn.owner
+            let local_seed = seed ^ (i64(owner) * 0x85EBCA77)
+            let allocate = unsafe { Instant.now() }
+            if turn.level == none {
+                turn.level = some(Box(Level.new(0, 0)))
+                new_levels += 1
+            }
+            if turn.loan == none { new_loans += 1 }
+            let loan = turn.loan.take() ?? TerrainLoan.new(d, owner)
+            let view_start = unsafe { Instant.now() }
+            alloc += view_start.nanos_since(allocate)
+            if let worker = mut turn.level {
+                if not turn.view_ready {
+                    self.levels[d].refresh_weather_loan(mut worker.value, turn.keys)
+                }
+                self.levels[d].start_weather_loan(mut worker.value, owners.copy(), loan, TapedRandom.new(local_seed))
+            }
+            let view_end = unsafe { Instant.now() }
+            views += view_end.nanos_since(view_start)
+        }
+        let audit_dispatch = unsafe { Instant.now() }
+        parallel for turn in mut plan.turns {
+            let value = i32.wrap(seed >> 32) ^ i32.wrap(i64(turn.owner) * 0xC2B2AE3D)
+            turn.run(speed, precipitation, ticks, env, climate, value)
+        }
+        let audit_join = unsafe { Instant.now() }
+        var changes = Mail<TerrainDestination, BlockChange>.new()
+        for turn in mut plan.turns {
+            if turn.failed {
+                if let worker = mut turn.level {
+                    var loan = worker.value.take_terrain_trial()
+                    loan.discard()
+                    turn.loan = some(loan)
+                }
+                turn.level = none
+                turn.view_ready = false
+            } else if not turn.chunks.is_empty() {
+                self.levels[d].accept_mob_reads(turn.level!.value)
+                if let loan = mut turn.loan { loan.collect(mut changes) }
+            }
+        }
+        while let letter = changes.next() {
+            let navigation = self.begin_block_navigation(d)
+            self.levels[d].publish_terrain_change(letter.message)
+            _ = self.end_block_navigation(d, navigation)
+            self.flush_level_work(d)
+        }
+        let audit_retry = unsafe { Instant.now() }
+        var audit_fallback = plan.fallback
+        for turn in plan.turns {
+            if turn.failed { audit_fallback += turn.chunks.len() }
+        }
+        if audit_fallback > 0 {
+            for (i, pos) in ticking.value.enumerate() {
+                if let slot = plan.dispatch[i] {
+                    if not plan.turns[slot].failed { continue }
+                }
+                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random)
+            }
+        }
+        let audit_end = unsafe { Instant.now() }
+        if self.weather_loan_audit {
+            println("audit-weather tick={self.ticks} dim={d} setup={audit_dispatch.nanos_since(audit_start)} admission={admission_end.nanos_since(admission_start)} alloc={alloc} views={views} dispatch={audit_join.nanos_since(audit_dispatch)} post={audit_retry.nanos_since(audit_join)} serial={audit_end.nanos_since(audit_retry)} chunks={ticking.value.len()} retry={audit_fallback} halo={plan.halo} missing={plan.missing} turns={plan.turns.len()} reused={if reused { 1 } else { 0 }} new_levels={new_levels} new_loans={new_loans}")
+        }
+        self.weather_plans[d] = some(plan)
+    }
+
     fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
@@ -28997,6 +29214,7 @@ impl Network {
             if let s = self.take_sequences() { self.sequences_home(s) }
         }
         self.levels[d] = Level.new(0, 0)
+        if d < self.weather_plans.len() { self.weather_plans[d] = none }
         self.entities[d] = some(LevelEntities())
     }
 
@@ -144002,6 +144220,51 @@ fn live_tick_queues_reconcile_new_dimensions_and_layouts() {
     assert(after != before)
     server.reconcile_tick_owners()
     assert(server.tick_owners_revision == some((after, levels + 1)))
+}
+
+@test
+fn weather_plan_rechecks_revisions_and_ordered_membership() {
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 1, z: 0 }
+    let c = ChunkPos { x: 2, z: 0 }
+    let revisions = (1u64, 2u64, 3u64, 4u64)
+    let plan = WeatherPlan { owner_revision: 5, revisions: some(revisions), ticking: some(Shared([a, b])) }
+    assert(plan.matches(5, revisions, [a, b]))
+    assert(not plan.matches(6, revisions, [a, b]))
+    assert(not plan.matches(5, (2, 2, 3, 4), [a, b]))
+    assert(not plan.matches(5, (1, 3, 3, 4), [a, b]))
+    assert(not plan.matches(5, (1, 2, 4, 4), [a, b]))
+    assert(not plan.matches(5, (1, 2, 3, 5), [a, b]))
+    assert(not plan.matches(5, revisions, [b, a]))
+    assert(not plan.matches(5, revisions, [a, c]))
+    assert(not plan.matches(5, revisions, [a]))
+}
+
+@test
+fn weather_plan_rechecks_layout_and_dimension_ownership() {
+    let net = Net.new()!
+    let (network, _, _) = connected_server(net)
+    var server = network
+    server.enable_live_actors()
+    let near = Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }
+    let far = Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 2 }
+    _ = server.regions.barrier_with_tickets([near, far], [])
+    let revision = server.regions.entity_owners_revision()
+    let revisions = server.levels[0].weather_revisions()
+    let chunks = Shared<List<ChunkPos>>([ChunkPos { x: 0, z: 0 }])
+    var plan = WeatherPlan { owner_revision: revision, revisions: some(revisions), ticking: some(chunks.copy()) }
+    assert(plan.matches(revision, revisions, chunks.value))
+    let ticket = TicketAnchor { dim: 0, x: 32, z: 0, radius: 2 }
+    _ = server.regions.barrier_with_tickets([near, far], [ticket])
+    let ticket_revision = server.regions.entity_owners_revision()
+    assert(not plan.matches(ticket_revision, revisions, chunks.value))
+    plan.owner_revision = ticket_revision
+    let moved = Placed { player: 2, dim: 1, x: 64, z: 0, simulation: 2 }
+    _ = server.regions.barrier_with_tickets([near, moved], [ticket])
+    assert(not plan.matches(server.regions.entity_owners_revision(), revisions, chunks.value))
+    plan.owner_revision = server.regions.entity_owners_revision()
+    server.levels[0].clear_env()
+    assert(not plan.matches(plan.owner_revision, server.levels[0].weather_revisions(), chunks.value))
 }
 
 @test

@@ -1,0 +1,131 @@
+module server.terrain_loan
+
+import std.mail.{Mail, Outbox}
+import server.layout.{Layout, Placed}
+import server.regions.{GLOBAL, Owners}
+import world.pos.{BlockPos}
+
+pub struct BlockChange {
+    pub pos: BlockPos
+    pub state: u32
+    pub flags: i32
+    pub limit: i32
+}
+
+pub struct TerrainDestination {
+    pub dim: usize
+    pub owner: u32
+}
+
+/// A writable overlay against the terrain at the start of a worker wave. Only edits whose
+/// synchronous effects have been proven local may be staged here. Other operations must
+/// resume against the live level; a foreign write explicitly deferred to the barrier goes
+/// in the outbox without changing the sender's view.
+pub struct TerrainLoan {
+    owner: u32
+    dim: usize
+    writes: OpenHashMap<BlockPos, u32> = OpenHashMap<BlockPos, u32>()
+    outbox: Outbox<TerrainDestination, BlockChange>
+}
+
+impl TerrainLoan {
+    pub fn new(dim: usize, owner: u32) -> TerrainLoan {
+        assert(owner != GLOBAL)
+        return TerrainLoan { dim: dim, owner: owner, outbox: Outbox.new() }
+    }
+
+    pub fn staged_state(self, pos: BlockPos) -> u32? {
+        return self.writes.get(pos)
+    }
+
+    pub fn dimension(self) -> usize { return self.dim }
+
+    pub fn owner_id(self) -> u32 { return self.owner }
+
+    pub fn has_writes(self) -> bool { return not self.writes.is_empty() }
+
+    pub fn collect(mut self, mail: mut Mail<TerrainDestination, BlockChange>) {
+        mail.collect(self.owner, mut self.outbox)
+        self.writes.clear()
+    }
+
+    pub fn discard(mut self) {
+        var dropped = Mail<TerrainDestination, BlockChange>.new()
+        self.collect(mut dropped)
+    }
+
+    pub fn stage_local(mut self, owners: Owners, change: own BlockChange) -> bool {
+        let pos = change.pos
+        let chunk = pos.chunk()
+        if owners.of(self.dim, chunk.x, chunk.z) != self.owner {
+            return false
+        }
+        self.writes.insert(pos, change.state)
+        self.outbox.send(TerrainDestination { dim: self.dim, owner: self.owner }, change)
+        return true
+    }
+
+    pub fn send_foreign(mut self, owners: Owners, change: own BlockChange) -> bool {
+        let chunk = change.pos.chunk()
+        let to = owners.of(self.dim, chunk.x, chunk.z)
+        if to == self.owner {
+            return false
+        }
+        self.outbox.send(TerrainDestination { dim: self.dim, owner: to }, change)
+        return true
+    }
+}
+
+pub fn collect_block_changes(loans: mut List<TerrainLoan>) -> Mail<TerrainDestination, BlockChange> {
+    var senders = List<(u32, usize)>()
+    for (i, loan) in loans.enumerate() {
+        senders.push((loan.owner, i))
+    }
+    senders.sort()
+    var mail = Mail<TerrainDestination, BlockChange>.new()
+    for (_, i) in senders {
+        loans[i].collect(mut mail)
+    }
+    return mail
+}
+
+@test
+fn staged_writes_and_foreign_mail() {
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 },
+        Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 2 },
+    ]
+    var layout = Layout.new()
+    _ = layout.update(placed.copy())
+    let owners = Owners.of_layout(layout, placed)
+    let west = owners.of(0, 0, 0)
+    let east = owners.of(0, 64, 0)
+    assert(west < east)
+    let a = BlockPos { x: 0, y: 64, z: 0 }
+    let b = BlockPos { x: 1024, y: 64, z: 0 }
+    var loans: List<TerrainLoan> = [TerrainLoan.new(0, east), TerrainLoan.new(0, west)]
+    assert(loans[0].send_foreign(owners, BlockChange { pos: a, state: 4, flags: 3, limit: 512 }))
+    assert(not loans[1].stage_local(owners, BlockChange { pos: b, state: 8, flags: 3, limit: 512 }))
+    assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 1, flags: 3, limit: 512 }))
+    assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 2, flags: 3, limit: 512 }))
+    assert(loans[1].send_foreign(owners, BlockChange { pos: b, state: 3, flags: 3, limit: 512 }))
+    assert(loans[0].staged_state(a) == none)
+    assert(loans[1].staged_state(b) == none)
+    assert(loans[1].staged_state(a) == some(2u32))
+    var mail = collect_block_changes(mut loans)
+    assert(loans[1].staged_state(a) == none)
+    for (index, (from, to)) in [(west, west), (west, west), (west, east), (east, west)].enumerate() {
+        let letter = mail.next()!
+        assert(letter.from == from and letter.to.owner == to and letter.to.dim == 0)
+        assert(letter.message.state == u32.wrap(index + 1))
+    }
+    assert(mail.is_empty())
+    assert(mail.next() == none)
+    assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 5, flags: 3, limit: 512 }))
+    loans[1].discard()
+    assert(not loans[1].has_writes())
+    assert(loans[1].stage_local(owners, BlockChange { pos: a, state: 6, flags: 3, limit: 512 }))
+    loans[1].collect(mut mail)
+    assert(mail.next()!.message.state == 6u32)
+    assert(mail.is_empty())
+}
