@@ -5,6 +5,7 @@ import type { Locale } from '@/lib/i18n/config';
 import type { Tab } from './config';
 import type { Entry } from './directory';
 import { listingOf, type ApiListing, type Listing } from './listing';
+import { directoryText } from './safe';
 
 export interface ProjectRelease {
 	version: string;
@@ -35,7 +36,7 @@ export function projectOf(releases: ApiListing[], locale: Locale = 'en'): Projec
 	const latest = releases[0];
 	return {
 		id: latest.id,
-		name: latest.translations?.[locale]?.name ?? latest.entry.name,
+		name: directoryText(latest.translations?.[locale]?.name ?? latest.entry.name),
 		tab: latest.entry.port ? 'ports' : 'plugins',
 		releases: releases.map(({ entry, published }) => {
 			const version = entry.approval.version;
