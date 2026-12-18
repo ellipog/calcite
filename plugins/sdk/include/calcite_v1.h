@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 199u
+#define CALCITE_V1_FN_COUNT 202u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -276,6 +276,7 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_RPC 10u
 #define CALCITE_V1_CALL_KIND_CALLBACK 11u
 #define CALCITE_V1_CALL_KIND_DIALOG 12u
+#define CALCITE_V1_CALL_KIND_SERVICE_UNDO 13u
 #define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
 #define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
 #define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
@@ -818,7 +819,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, x) == 32, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, y) == 40, "CalciteV1EntityInteractCall.y is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, z) == 48, "CalciteV1EntityInteractCall.z is at 48");
 
-/* A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `physics` callback, after the 4-byte callback bit. Runs after `tick`; answer
+ * with a `Vec3` for collision-aware movement or nothing to stay still.
+ */
 typedef struct CalciteV1EntityPhysicsCall {
     uint64_t entity;
     uint64_t world;
@@ -843,7 +846,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vz) == 56, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, flags) == 64, "CalciteV1EntityPhysicsCall.flags is at 64");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, reserved) == 68, "CalciteV1EntityPhysicsCall.reserved is at 68");
 
-/* A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `collide` callback, after the 4-byte callback bit. Reports overlaps only,
+ * without pushes.
+ */
 typedef struct CalciteV1EntityCollideCall {
     uint64_t entity;
     uint64_t world;
@@ -856,7 +861,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, world) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other) == 16, "CalciteV1EntityCollideCall.other is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other_kind) == 24, "CalciteV1EntityCollideCall.other_kind is at 24");
 
-/* A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1
+ * accepts the hit, and 0 or no answer ignores it.
+ */
 typedef struct CalciteV1EntityHurtCall {
     uint64_t entity;
     uint64_t world;
@@ -1302,6 +1309,9 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_time)(void* host, uint64_t ctx, uint64_t world, int32_t ticks);
     int32_t (*world_set_weather)(void* host, uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
     int32_t (*player_selected_slot)(void* host, uint64_t ctx, uint64_t player, uint32_t* out);
+    int32_t (*world_snapshot)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*world_rollback)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*world_delete)(void* host, uint64_t ctx, uint64_t world);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2081,6 +2091,19 @@ CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint
  * `player_inventory`). (ID 198)
  */
 CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+/* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
+ * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
+ * 199)
+ */
+CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+/* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
+ * after `pending`. Reopen the world by name after completion. (ID 200)
+ */
+CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+/* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
+ * after `pending`. The template is unchanged. (ID 201)
+ */
+CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
