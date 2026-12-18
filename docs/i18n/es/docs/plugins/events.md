@@ -161,9 +161,9 @@ Los atributos hacen estas llamadas; un plugin sin el SDK las hace por su cuenta.
 
 ## Eventos {#events}
 
-`player_swing` observa la petición antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. `player_slot_change` puede rechazar otra ranura: el servidor reenvía la anterior sin interrumpir el uso del objeto.
+`"player_swing"` observa la petición antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. `"player_slot_change"` puede rechazar otra ranura: el servidor reenvía la anterior sin interrumpir el uso del objeto.
 
-`falling_block_land` informa de la colocación o la caída de un objeto al aterrizar. La entidad se puede consultar durante el evento. `resource_pack_status` informa del UUID del paquete y de la acción del cliente. En configuración entrega una conexión en el ámbito de red; en juego, un jugador en el ámbito de región. Para manejar ambos, usa un token `u64` y comprueba qué campo está presente.
+`"falling_block_land"` informa de la colocación o la caída de un objeto al aterrizar. La entidad se puede consultar durante el evento. `"resource_pack_status"` informa del UUID del paquete y de la acción del cliente. En configuración entrega una conexión en el ámbito de red; en juego, un jugador en el ámbito de región. Para manejar ambos, usa un token `u64` y comprueba qué campo está presente.
 
 Cada campo es una etiqueta NBT: un handle como `player` es un long, y una posición, un int array de 3 elementos. Los campos marcados con un asterisco se pueden cambiar. Todos los campos están en la [referencia de eventos](../../../../../docs/plugins/api/events.md) (en inglés).
 
@@ -292,6 +292,6 @@ El evento `"piston_move"` se ejecuta en la región del pistón antes de que se e
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
 
 El evento `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. Su `inventory` es una instantánea de solo lectura válida durante ese manejador. Se lee con `inventory_size` e `inventory_get`. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.
