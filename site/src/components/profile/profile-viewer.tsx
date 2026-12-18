@@ -350,7 +350,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 		{ title: `Chunk map (${profile.chunks.length})`, content: <ChunkHeatmap chunks={profile.chunks} ticks={ticksDiv} /> },
 		{ title: `Spikes (${profile.spikes.length})`, content: <SpikesPanel profile={profile} fills={fills} onShow={showTick} /> },
 		...(profile.plugins?.length ? [{ title: dict.nav.plugins, content: <PluginsPanel profile={profile} /> }] : []),
-		...(profile.anti_xray ? [{ title: dict.profileXray.tab, content: <XrayPanel profile={profile} /> }] : []),
+		...(profile.hide_ores ? [{ title: dict.profileXray.tab, content: <XrayPanel profile={profile} /> }] : []),
 		{ title: 'Workers & system', content: <SystemPanel profile={profile} /> },
 	].map((t) => ({ ...t, content: <div className="pt-5">{t.content}</div> }));
 

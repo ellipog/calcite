@@ -74,15 +74,15 @@ When anti-xray is on, its time is measured always, whether or not a profile is r
 | --- | --- | --- |
 | Tick thread | `rays` (line of sight's results taken back and told what changed), `sight` (hidden blocks shown as players come to see them), `far` (far sections shown), `keep` (reveal packets kept), `block_changes` (line of sight told of block changes), `repair` (hidden blocks a change uncovered sent, and fake ores it ended) | Yes. This time is inside the tick, mostly in the network and chunk phases |
 | Ray threads | `watch` (line of sight's rays), `reach` (its far sections) | No, they run beside the tick |
-| Chunk writers | `writer` (blocks hidden as chunk packets are written), `fake_ores` (the fake ores in them) | No, they run beside the tick, on the same threads that write every chunk packet |
+| Chunk writers | `writer` (blocks hidden as chunk packets are written), `decoys` (the fake ores in them) | No, they run beside the tick, on the same threads that write every chunk packet |
 
 - `/mspt` shows anti-xray's share of the tick thread's work over 10s, 1m, and 5m, and its time per tick on the ray threads and chunk writers.
 - `/health` shows its layers, its time per tick over the last minute on each, and the memory it holds now, with a button for `/profile xray`.
 - A lag spike or a `/profile monitor` line names anti-xray and its slowest part when it took a tenth of that tick or more.
-- A profile's report has an `anti_xray` section: its mode and layers, its time on the tick thread in all, per tick, as a share of the ticks' work and in its slowest tick, its time on the ray threads and chunk writers, each part's time, ticks and longest, what it counted during the recording, and its memory now and at most since the server started. Its summary has `xray_ns`, `xray_share`, and `xray_off_tick_ns`, each tick its `xray_ns`, and each spike its `xray_ns`, `xray_part`, and `xray_part_ns`. The tree puts the parts that run in the network phase under it, as `anti_xray`.
+- A profile's report has an `hide_ores` section: its mode and layers, its time on the tick thread in all, per tick, as a share of the ticks' work and in its slowest tick, its time on the ray threads and chunk writers, each part's time, ticks and longest, what it counted during the recording, and its memory now and at most since the server started. Its summary has `xray_ns`, `xray_share`, and `xray_off_tick_ns`, each tick its `xray_ns`, and each spike its `xray_ns`, `xray_part`, and `xray_part_ns`. The tree puts the parts that run in the network phase under it, as `hide_ores`.
 - What it counts: the chunks sent hiding blocks, the blocks they sent as another, and the fake ores they were sent with; line of sight's steps, the lines it tried, the steps cut short by its time budget, and its far sections' walks; the blocks it showed and hid again, the sections it showed at once, the block entities it sent, and their bytes; the changes it showed a tick late; and how often it answered a client asking after a block hidden from it, and how often that was capped.
 - Its memory: line of sight's watches and far sections, the terrain its rays read, the levels' reveal caches, and the chunk packets they keep, with the most each held, and how many blocks players were shown that their chunk hid.
-- With anti-xray off, none of this is measured or shown, and a profile has no `anti_xray` section.
+- With anti-xray off, none of this is measured or shown, and a profile has no `hide_ores` section.
 - No row names a player. The counts and times are totals.
 
 ## Replay profiling and A/B diffs

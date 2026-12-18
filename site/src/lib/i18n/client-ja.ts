@@ -40,7 +40,7 @@ export const CLIENT_JA: ClientDict = {
 		counts: {
 			chunks_hidden: 'ブロックを隠して送ったチャンク',
 			blocks_hidden: '別のブロックとして送ったブロック',
-			fake_ores: '送った偽の鉱石',
+			decoys: '送った偽の鉱石',
 			watch_steps: '視線のステップ',
 			watch_lines: '判定した視線',
 			watch_budget_cuts: '予算で打ち切ったステップ',
@@ -70,7 +70,7 @@ export const CLIENT_JA: ClientDict = {
 			watch: '視線：監視',
 			reach: '視線：遠距離走査',
 			writer: 'チャンクパケット：ブロックの隠蔽',
-			fake_ores: 'チャンクパケット：偽の鉱石',
+			decoys: 'チャンクパケット：偽の鉱石',
 		},
 	},
 	tools: {

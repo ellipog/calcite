@@ -40,7 +40,7 @@ export const CLIENT_ZH: ClientDict = {
 		counts: {
 			chunks_hidden: '隐藏了方块的区块',
 			blocks_hidden: '以其他方块发送的方块',
-			fake_ores: '发送的假矿石',
+			decoys: '发送的假矿石',
 			watch_steps: '视线步数',
 			watch_lines: '尝试的视线',
 			watch_budget_cuts: '被预算截断的步数',
@@ -70,7 +70,7 @@ export const CLIENT_ZH: ClientDict = {
 			watch: '视线：监视',
 			reach: '视线：远处扫描',
 			writer: '区块数据包：隐藏方块',
-			fake_ores: '区块数据包：假矿石',
+			decoys: '区块数据包：假矿石',
 		},
 	},
 	tools: {

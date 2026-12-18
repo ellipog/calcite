@@ -37,9 +37,9 @@ export interface ClientDict {
 		nowCol: string;
 		most: string;
 		spike: string;
-		counts: Record<'chunks_hidden' | 'blocks_hidden' | 'fake_ores' | 'watch_steps' | 'watch_lines' | 'watch_budget_cuts' | 'reach_walks' | 'blocks_shown' | 'blocks_hidden_again' | 'section_reveals' | 'changes_resent_late' | 'restates' | 'restates_capped', string>;
+		counts: Record<'chunks_hidden' | 'blocks_hidden' | 'decoys' | 'watch_steps' | 'watch_lines' | 'watch_budget_cuts' | 'reach_walks' | 'blocks_shown' | 'blocks_hidden_again' | 'section_reveals' | 'changes_resent_late' | 'restates' | 'restates_capped', string>;
 		memoryRows: Record<'watch' | 'reach' | 'terrain' | 'reveal' | 'kept' | 'seen', string>;
-		parts: Record<'rays' | 'sight' | 'far' | 'keep' | 'block_changes' | 'repair' | 'watch' | 'reach' | 'writer' | 'fake_ores', string>;
+		parts: Record<'rays' | 'sight' | 'far' | 'keep' | 'block_changes' | 'repair' | 'watch' | 'reach' | 'writer' | 'decoys', string>;
 	};
 	tools: {
 		plan: string; radius: string; estimate: string;
@@ -336,8 +336,8 @@ export const CLIENT_EN: ClientDict = {
 		faults: 'Faults',
 	},
 	profileXray: {
-		tab: 'Anti-xray',
-		off: 'Anti-xray was off in this profile.',
+		tab: 'Hide ores',
+		off: 'Hide ores was off in this profile.',
 		layers: 'Layers',
 		offValue: 'off',
 		tickThread: 'Tick thread',
@@ -358,11 +358,11 @@ export const CLIENT_EN: ClientDict = {
 		heldBy: 'Held by',
 		nowCol: 'Now',
 		most: 'Most since start',
-		spike: 'anti-xray',
+		spike: 'hide-ores',
 		counts: {
 			chunks_hidden: 'Chunks sent hiding blocks',
 			blocks_hidden: 'Blocks sent as another',
-			fake_ores: 'Fake ores sent',
+			decoys: 'Decoys sent',
 			watch_steps: 'Line of sight steps',
 			watch_lines: 'Lines tried',
 			watch_budget_cuts: 'Steps cut by the budget',
@@ -392,7 +392,7 @@ export const CLIENT_EN: ClientDict = {
 			watch: 'Line of sight: watches',
 			reach: 'Line of sight: reaches',
 			writer: 'Chunk packets: blocks hidden',
-			fake_ores: 'Chunk packets: fake ores',
+			decoys: 'Chunk packets: decoys',
 		},
 	},
 	tools: {

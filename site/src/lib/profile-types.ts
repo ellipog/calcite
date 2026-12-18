@@ -204,7 +204,7 @@ export interface ProfileXrayPart {
 	max_ns: number;
 }
 
-/** The profile's `anti_xray` section: totals, counts and memory, never a player. */
+/** The profile's `hide_ores` section: totals, counts and memory, never a player. */
 export interface ProfileXray {
 	on: boolean;
 	mode: string;
@@ -271,7 +271,7 @@ export interface CalciteProfile {
 	ticks: ProfileTick[];
 	spikes: ProfileSpike[];
 	plugins?: ProfilePlugin[];
-	anti_xray?: ProfileXray;
+	hide_ores?: ProfileXray;
 }
 
 export type ProfileMode = 'ephemeral' | 'shared' | 'local';
@@ -455,7 +455,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 	if (pluginSummary.plugin_share !== undefined) pluginSummary.plugin_share = Math.min(100, pluginSummary.plugin_share);
 	const xraySummary = optionalNumbers(sum, ['xray_ns', 'xray_share', 'xray_off_tick_ns']);
 	if (xraySummary.xray_share !== undefined) xraySummary.xray_share = Math.min(100, xraySummary.xray_share);
-	const antiXray = isObj(raw.anti_xray) ? sanitizeXray(raw.anti_xray) : undefined;
+	const antiXray = isObj(raw.hide_ores) ? sanitizeXray(raw.hide_ores) : undefined;
 
 	return {
 		format: 'calcite-profile',
@@ -521,7 +521,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		ticks,
 		spikes,
 		...(plugins && { plugins }),
-		...(antiXray && { anti_xray: antiXray }),
+		...(antiXray && { hide_ores: antiXray }),
 	};
 }
 

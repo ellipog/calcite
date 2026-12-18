@@ -14,7 +14,7 @@ export const CLIENT_PT: ClientDict = {
 		faults: 'Falhas',
 	},
 	profileXray: {
-		tab: 'Anti-xray',
+		tab: 'Hide ores',
 		off: 'O anti-xray estava desligado neste perfil.',
 		layers: 'Camadas',
 		offValue: 'desligado',
@@ -36,11 +36,11 @@ export const CLIENT_PT: ClientDict = {
 		heldBy: 'Ocupada por',
 		nowCol: 'Agora',
 		most: 'Máximo desde o início',
-		spike: 'anti-xray',
+		spike: 'hide-ores',
 		counts: {
 			chunks_hidden: 'Chunks enviados escondendo blocos',
 			blocks_hidden: 'Blocos enviados como outro',
-			fake_ores: 'Minérios falsos enviados',
+			decoys: 'Minérios falsos enviados',
 			watch_steps: 'Passos da linha de visão',
 			watch_lines: 'Linhas testadas',
 			watch_budget_cuts: 'Passos cortados pelo orçamento',
@@ -70,7 +70,7 @@ export const CLIENT_PT: ClientDict = {
 			watch: 'Linha de visão: vigílias',
 			reach: 'Linha de visão: varreduras distantes',
 			writer: 'Pacotes de chunk: blocos ocultos',
-			fake_ores: 'Pacotes de chunk: minérios falsos',
+			decoys: 'Pacotes de chunk: minérios falsos',
 		},
 	},
 	tools: {

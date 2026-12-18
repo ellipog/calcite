@@ -698,13 +698,13 @@ function xrayNamed(sp: { ns: number; xray_ns?: number }): boolean {
 	return (sp.xray_ns ?? 0) > 0 && (sp.xray_ns ?? 0) * 10 >= sp.ns;
 }
 
-const XRAY_COUNT_KEYS = ['chunks_hidden', 'blocks_hidden', 'fake_ores', 'watch_steps', 'watch_lines', 'watch_budget_cuts', 'reach_walks', 'blocks_shown', 'blocks_hidden_again', 'section_reveals', 'changes_resent_late', 'restates', 'restates_capped'] as const;
+const XRAY_COUNT_KEYS = ['chunks_hidden', 'blocks_hidden', 'decoys', 'watch_steps', 'watch_lines', 'watch_budget_cuts', 'reach_walks', 'blocks_shown', 'blocks_hidden_again', 'section_reveals', 'changes_resent_late', 'restates', 'restates_capped'] as const;
 
 /** Anti-xray's cost: what it took on the tick thread, which can lag the server, apart from its ray threads and chunk writers, which can't; each part; what it did; and its memory. */
 export function XrayPanel({ profile }: { profile: CalciteProfile }) {
 	const { dict, intl } = useLocale();
 	const t = dict.profileXray;
-	const x = profile.anti_xray;
+	const x = profile.hide_ores;
 	if (!x) return <Empty>{t.off}</Empty>;
 	const count = new Intl.NumberFormat(intl);
 	const ms = (v: number) => `${v.toFixed(2)} ms`;
