@@ -1546,7 +1546,6 @@ struct GoalTurn {
 
 struct PhysicsCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
@@ -1557,7 +1556,6 @@ struct PhysicsCaller {
 
 struct PathCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
@@ -1629,7 +1627,7 @@ fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot:
     dr.host.bindings.owners = some(caller.owners.copy())
     dr.host.bindings.region = region
     dr.host.bindings.region_world = caller.world
-    dr.host.bindings.blocks = some(caller.lent)
+    dr.host.bindings.blocks = some(LentLevel { at: subject.here })
     var index = Map<u64, usize>()
     index.insert(entity, 0)
     let views: List<MobView> = [MobView { snapshot: snapshot, region: region, owned: false }]
@@ -1644,16 +1642,16 @@ fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot:
 }
 
 impl TravelCalls for PhysicsCaller {
-    fn move(self, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+    fn move(self, here: u64, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
         let chain = self.kinds.value.find(subject.kind) else return none
         var turn = unsafe { turn_at(self.at) }
-        let answer = physics_call(mut turn.value.driver, self, chain, subject, wanted)
+        let answer = physics_call(mut turn.value.driver, self, here, chain, subject, wanted)
         unsafe { _ = turn.into_ptr() }
         return answer
     }
 }
 
-fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>, subject: Victim, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+fn physics_call(dr: mut Driver, caller: PhysicsCaller, here: u64, chain: List<(usize, u64)>, subject: Victim, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
     let (i, claim) = chain[0]
     if not dr.host.plugins[i].enabled { return none }
     if dr.physics_time != caller.time {
@@ -1677,7 +1675,7 @@ fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>
     dr.host.bindings.owners = some(caller.owners.copy())
     dr.host.bindings.region = region
     dr.host.bindings.region_world = caller.world
-    dr.host.bindings.blocks = some(caller.lent)
+    dr.host.bindings.blocks = some(LentLevel { at: here })
     var index = Map<u64, usize>()
     index.insert(entity, 0)
     let views: List<MobView> = [MobView { snapshot: snapshot, region: region, owned: false }]
@@ -1693,19 +1691,18 @@ fn physics_call(dr: mut Driver, caller: PhysicsCaller, chain: List<(usize, u64)>
 /// The calls of plugin goals for one entity's turn, on the server's thread (CAL-1853): set in its
 /// level right before the turn and taken away right after it, however it ends. `at` is where its
 /// `GoalTurn` is, the only entry of the network's `goal_turn`, which nothing else touches until
-/// the turn ends; `lent` the level the calls read, the one whose entity is having its turn.
+/// the turn ends.
 struct GoalCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
 }
 
 impl GoalCalls for GoalCaller {
-    fn call(self, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+    fn call(self, here: u64, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
         var turn = unsafe { turn_at(self.at) }
-        let answer = goal_call(mut turn.value, self, mob, goal, phase)
+        let answer = goal_call(mut turn.value, self, here, mob, goal, phase)
         unsafe { _ = turn.into_ptr() }
         return answer
     }
@@ -1723,7 +1720,7 @@ unsafe fn turn_at(addr: u64) -> Box<GoalTurn> {
 // plugin is disabled, as it is from a fault in an earlier call: a goal answers false to that in
 // `can_use` and `can_continue`, and does nothing in `start` and `tick`, and in `stop` lets go of
 // what its controls hold, without the plugin.
-fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
     let i = usize(goal.plugin)
     if i >= turn.driver.host.plugins.len() { return none }
     // Only a turn lent with a goal frame sets goal calls.
@@ -1736,7 +1733,7 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phas
     rest.extend(live.encode())
     let acting = phase >= GOAL_PHASE_START
     bind_goals(mut turn.driver.host, frame, frame.worlds.value[c.d].0)
-    turn.driver.host.bindings.blocks = some(c.lent)
+    turn.driver.host.bindings.blocks = some(LentLevel { at: here })
     turn.driver.host.bindings.region = if let o = frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
     turn.driver.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{turn.driver.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
     // A replay decides each call as the recording's clock did (CAL-1568).
@@ -1784,15 +1781,14 @@ fn bind_goals(host: mut PluginHost, frame: GoalFrame, world: u64) {
     host.bindings.region_world = world
 }
 
-// The level of a world whose `mob_ai` calls read its blocks: its address at its place in the
-// network's list of levels, which the call reads in place, no copy made. It's only in a call's
-// bindings while the call runs on the tick thread, where nothing else runs to change or move the
-// level until it returns, however it returns (CAL-1832). It only reads: should `sense` calls ever
-// run on several threads at once, as their ABI doc allows, nothing may write the level meanwhile.
-// world_create must append to Network.levels at the barrier, never inside a plugin call, because
-// an append can reallocate the list under a held slot address; same for dry_run's remove and
-// insert. A `block_rules` call's is the address the asking level takes of its own view as it asks,
-// so the call's reads go through the view the level is running under (CAL-2203).
+// Read-only access on the tick thread, only for the synchronous call. State and box reads use
+// the level's build bounds, void-air state, full-chunk tracking and column headers and buffers;
+// height reads use the same full-chunk and column storage. Power also reads the environment
+// and the block access it uses for vanilla power. These are not independent of the Level view.
+// Calls inside Level must therefore use an address derived from the active receiver, not the
+// list slot: a mut view can be restrict or working on local copies (D48, D159, CAL-2214).
+// Network calls with no active Level view can borrow the slot; appends and removals wait until
+// after the call (including world creation and dry runs).
 struct LentLevel {
     at: u64
 }
@@ -2082,24 +2078,23 @@ impl CombatChains {
 
 /// The `combat` calls of a level's hurts on the server's thread (CAL-2186): set in the level with
 /// the turn they're made in and taken away with it, as `GoalCaller` is, `at` where its `GoalTurn`
-/// is; `lent` the level whose blocks they read.
+/// is.
 struct CombatCaller {
     at: u64
-    lent: LentLevel
     d: usize
     seed: u64
     time: i64
 }
 
 impl CombatCalls for CombatCaller {
-    fn damage(self, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
+    fn damage(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
         var turn = unsafe { turn_at(self.at) }
         var answer: f32? = none
         let entity = mob_handle(victim.id)
         if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_DAMAGE) {
             let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
             let input = damage_input(snapshot, hit_source(frame, d, types), r)
-            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
             if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_DAMAGE, entity, victim.x, victim.z, input) { answer = damage_answer(out) }
         }
@@ -2107,14 +2102,14 @@ impl CombatCalls for CombatCaller {
         return answer
     }
 
-    fn cooldown(self, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
+    fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
         var turn = unsafe { turn_at(self.at) }
         var answer: (u32, i32)? = none
         let entity = mob_handle(victim.id)
         if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_COOLDOWN) {
             let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
             let input = cooldown_input(snapshot, hit_source(frame, d, types), damage, last_hurt, cooldown)
-            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
             if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_COOLDOWN, entity, victim.x, victim.z, input) { answer = cooldown_answer(out, damage, last_hurt) }
         }
@@ -2122,14 +2117,14 @@ impl CombatCalls for CombatCaller {
         return answer
     }
 
-    fn knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
+    fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
         var turn = unsafe { turn_at(self.at) }
         var answer: (f64, f64, f64)? = none
         let entity = mob_handle(victim.id)
         if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_KNOCKBACK) {
             let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
             let input = knockback_input(snapshot, hit_source(frame, d, types), k)
-            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            let at = CombatAt { lent: LentLevel { at: here }, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
             turn.value.calls += 1
             if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_KNOCKBACK, entity, victim.x, victim.z, input) { answer = knockback_answer(out) }
         }
@@ -28158,16 +28153,16 @@ impl Network {
         let at = unsafe { u64(self.goal_turn.as_ptr().addr()) }
         let seed = u64.wrap(self.world.seed)
         let time = self.world.game_time
-        if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
-        if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, d: d, seed: seed, time: time }) }
+        if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, d: d, seed: seed, time: time }) }
         if let active = kinds {
             let world = self.plugin_world_handle(d)
-            self.levels[d].plugin_physics = some(PhysicsCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active })
+            self.levels[d].plugin_physics = some(PhysicsCaller { at: at, d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active })
         }
         if let subjects = paths {
             if let active = self.pathfinding_types.copy() {
                 let world = self.plugin_world_handle(d)
-                self.levels[d].plugin_paths = some(PathCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active, subjects: subjects.copy() })
+                self.levels[d].plugin_paths = some(PathCaller { at: at, d: d, seed: seed, time: time, world: world, owners: Shared(self.regions.entity_owners.copy()), kinds: active, subjects: subjects.copy() })
             }
         }
         // The levels' `block_rules` calls go through the turn while it has the driver: no level
