@@ -42,7 +42,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_play_sound(world, sound, at, volume, pitch)` | 範囲内のプレイヤーにサウンドイベントを再生します。音量とピッチは 1 が通常の値です。 | |
 | `world_particles(world, particle, at, spread, count, speed)` | `/particle` と同じように、範囲内のプレイヤーにパーティクルを表示します。 | |
 | `world_create(name, settings)` | プラグインの名前空間でワールドを作成または読み込みます。ワールドは次のティックから使えます。`settings` は NBT コンパウンドで、`dimension_type`、`generator`、`storage`、`seed` を持ちます。グローバルインスタンスのみ。`dynamic_worlds` の機能と権限が必要です。 返されたハンドルを `world_name` で確認すると、`pending`、準備完了したワールド名、または `io_error` が返ります。 | 同名のワールドが読み込み済みか準備中なら `conflict`。 |
-| `world_open_state(world)` | `pending`、`ready`、`failed` のいずれかを返します。ワールドはオープン成功後の最初のティック境界で公開され、それまでは名前で検索できません。 | `stale_handle` |
+| `world_open_state(world)` | `pending`、`ready`、`failed` のいずれかを返します。ワールドはオープン成功後の最初のティック境界で公開され、それまでは名前で検索できません。準備中は、次のティックを過ぎてもハンドルが保留状態のままになることがあります。 | `stale_handle` |
 | `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。ワールド内にプレイヤーがいる場合は拒否し、プレイヤーを移動させません。プレイヤーを別のワールドにテレポートしてから再試行してください。書き込みが永続化されてから成功を返します。`dynamic_worlds` が必要です。 `save` は `true` にし、`pending` の後は同じ呼び出しで結果を確認します。 | プレイヤーがいるか処理が残っている場合は `conflict`。 |
 
 信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。`rescue-journal=true`（既定値）の場合、動的ワールドのストレージは復旧の対象外なので、両方の呼び出しが `unsupported` を返します。理由は `last_error` で取得でき、サーバーもプラグインの呼び出しを最初に拒否したときにログに記録します。

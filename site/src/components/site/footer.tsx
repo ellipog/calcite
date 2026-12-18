@@ -6,7 +6,7 @@ import { LangSwitcher } from '@/components/site/lang-switcher';
 import { getClientDict } from '@/lib/i18n/client';
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
-import { SITE } from '@/lib/site';
+import { PLUGIN_STORE, SITE } from '@/lib/site';
 
 // The links, split as the pages' heads are, then the ground across the whole window, standing on
 // the bottom bar: a cut through a world, to bedrock, that can be mined (ground.tsx).
@@ -16,7 +16,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 	const nav = [
 		{ href: localePath(locale, '/docs'), label: c.nav.docs },
 		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
-		{ href: localePath(locale, '/plugins'), label: c.nav.plugins },
+		{ href: localePath(locale, PLUGIN_STORE), label: c.nav.plugins },
 		{ href: localePath(locale, '/profile'), label: c.nav.profiler },
 		{ href: localePath(locale, '/download'), label: c.nav.download },
 	];

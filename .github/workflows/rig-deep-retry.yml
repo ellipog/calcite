@@ -1,0 +1,75 @@
+name: Retry main Rig-deep
+
+on:
+  workflow_run:
+    workflows: [rig-deep]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: rig-deep-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry unsuccessful main deep checks once
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/rig-deep.yml' &&
+      github.event.workflow_run.event == 'workflow_run' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      contains(fromJSON('["failure","cancelled","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      issues: write
+    steps:
+      - name: Request and record retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          run_api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          first_unsuccessful_attempt() {
+            jq -e '
+              .status == "completed" and .run_attempt == 1 and
+              (.conclusion | IN("failure", "cancelled", "timed_out", "startup_failure"))
+            ' >/dev/null
+          }
+          run=$(gh api "$run_api")
+          if ! first_unsuccessful_attempt <<< "$run"; then exit 0; fi
+          # A deep run's head branch is the workflow ref, not necessarily the tested branch.
+          title=$(jq -er '.display_title' <<< "$run")
+          if ! [[ "$title" =~ ^rig-deep\ [0-9a-f]{40}\ \(main\)\ rig:[0-9]+$ ]]; then exit 0; fi
+
+          conclusion=$(jq -er '.conclusion' <<< "$run")
+          scope="unsuccessful jobs and their dependents"
+          if ! gh api --method POST "$run_api/rerun-failed-jobs"; then
+            # An interrupted run may not have a failed job for GitHub to rerun.
+            run=$(gh api "$run_api")
+            if ! first_unsuccessful_attempt <<< "$run"; then exit 0; fi
+            if [[ "$conclusion" != "cancelled" && "$conclusion" != "timed_out" && "$conclusion" != "startup_failure" ]]; then
+              echo "::error::GitHub refused the failed-job retry for Rig-deep run $RUN_ID."
+              exit 1
+            fi
+            gh api --method POST "$run_api/rerun"
+            scope="whole run (GitHub declined the failed-job retry)"
+          fi
+
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          note="Requested the one automatic retry for [Rig-deep run $RUN_ID]($url/attempts/1): \`$conclusion\`, retrying $scope."
+          printf '%s\n' "$note" | tee -a "$GITHUB_STEP_SUMMARY"
+          log_title="[ci-red-main] Rig-deep automatic retries"
+          issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci-red-main&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .title == \"$log_title\") | .number" | tail -1)
+          if [ -z "$issue" ]; then
+            issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" --label ci-red-main \
+              --title "$log_title" --body "Automatic retries of unsuccessful main Rig-deep runs are recorded here.")
+            issue="${issue_url##*/}"
+          fi
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$note"

@@ -3,7 +3,7 @@
 
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
-import { isLocale } from '@/lib/i18n/config';
+import { isLocale, type Locale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { meta, snippet } from '@/lib/meta';
 import { catalogue, currentEvent, featured, findProject, findPublisher } from '@/lib/store/api';
@@ -28,8 +28,10 @@ export function browseMetadata(tab: Tab) {
 }
 
 export function browsePage(tab: Tab) {
-	return async function Browse() {
-		const [{ projects: all }, shelves, event] = await Promise.all([catalogue(), featured(tab), currentEvent(tab)]);
+	return async function Browse({ params }: LocaleParams) {
+		const { locale } = await params;
+		if (!isLocale(locale)) notFound();
+		const [{ projects: all }, shelves, event] = await Promise.all([catalogue(undefined, locale), featured(tab), currentEvent(tab)]);
 		return <Shop tab={tab} projects={all[tab]} counts={{ plugins: all.plugins.length, ports: all.ports.length }} shelves={shelves} event={event} />;
 	};
 }
@@ -37,24 +39,26 @@ export function browsePage(tab: Tab) {
 export function projectMetadata(tab: Tab) {
 	return async ({ params }: ProjectParams): Promise<Metadata> => {
 		const { locale, id } = await params;
-		const p = await findProject(tab, id);
-		if (!isLocale(locale) || !p) return {};
+		if (!isLocale(locale)) return {};
+		const p = await findProject(tab, id, undefined, locale);
+		if (!p) return {};
 		return meta({ title: p.name, description: snippet(p.listing.directory.summary), path: projectPath(tab, id), locale });
 	};
 }
 
 export function projectPage(tab: Tab) {
 	return async function Project({ params }: ProjectParams) {
-		const { id } = await params;
-		const p = await findProject(tab, id);
+		const { locale, id } = await params;
+		if (!isLocale(locale)) notFound();
+		const p = await findProject(tab, id, undefined, locale);
 		if (!p) notFound();
 		const publisher = await findPublisher(p.listing.publisher).catch(() => null);
 		return <ProjectPage project={p} publisher={publisher} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />;
 	};
 }
 
-const allCreators = async () => {
-	const { projects } = await catalogue();
+const allCreators = async (locale: Locale) => {
+	const { projects } = await catalogue(undefined, locale);
 	return creatorsOf([...projects.plugins, ...projects.ports]);
 };
 
@@ -65,31 +69,35 @@ export async function creatorsMetadata({ params }: LocaleParams): Promise<Metada
 	return meta({ title: `${d.creators.title} · ${d.meta.title}`, description: d.meta.description, path: CREATORS, locale });
 }
 
-export async function creatorsPage() {
-	const creators = await allCreators();
+export async function creatorsPage({ params }: LocaleParams) {
+	const { locale } = await params;
+	if (!isLocale(locale)) notFound();
+	const creators = await allCreators(locale);
 	const publishers = await Promise.all(creators.map((c) => findPublisher(c.account).catch(() => null)));
 	return <CreatorList creators={creators.map((c, i) => ({ ...c, publisher: publishers[i] }))} />;
 }
 
-async function creatorOf(provider: string, account: string) {
+async function creatorOf(provider: string, account: string, locale: Locale) {
 	if (!isAccount(provider, account)) return null;
 	const a = { provider, account_id: account };
-	const [publisher, creators] = await Promise.all([findPublisher(a), allCreators()]);
+	const [publisher, creators] = await Promise.all([findPublisher(a), allCreators(locale)]);
 	return publisher && { publisher, projects: creators.find((c) => sameAccount(c.account, a))?.projects ?? [] };
 }
 
 export async function creatorMetadata({ params }: CreatorParams): Promise<Metadata> {
 	const { locale, provider, account } = await params;
-	const found = await creatorOf(provider, account);
-	if (!isLocale(locale) || !found) return {};
+	if (!isLocale(locale)) return {};
+	const found = await creatorOf(provider, account, locale);
+	if (!found) return {};
 	const d = getStoreDict(locale);
 	const { publisher } = found;
 	return meta({ title: displayName(d, publisher), description: snippet(publisher.profile.bio) || d.meta.description, path: creatorPath(publisher.account), locale });
 }
 
 export async function creatorPage({ params }: CreatorParams) {
-	const { provider, account } = await params;
-	const found = await creatorOf(provider, account);
+	const { locale, provider, account } = await params;
+	if (!isLocale(locale)) notFound();
+	const found = await creatorOf(provider, account, locale);
 	if (!found) notFound();
 	return <CreatorPage publisher={found.publisher} projects={found.projects} />;
 }
