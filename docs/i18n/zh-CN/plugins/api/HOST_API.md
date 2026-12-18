@@ -121,3 +121,4 @@ grant = ["net_http"]
 19. [构建 WASM 插件](../../docs/plugins/wasm.md)
 20. [热重载](../../docs/plugins/reloading.md)
 21. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
+22. [测试插件](../../docs/plugins/testing.md)
