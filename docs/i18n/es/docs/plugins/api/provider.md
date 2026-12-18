@@ -327,7 +327,7 @@ Lee hasta `len` bytes de un archivo regular del almacén a partir de `offset`. S
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 205 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Escribe en `offset` sin truncar el archivo. Crea el archivo si no existe y relle
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 206 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
@@ -369,7 +369,7 @@ Devuelve el tamaño de un archivo regular del almacén. Si el archivo no existe,
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 204 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 207 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);

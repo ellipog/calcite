@@ -167,6 +167,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, register blocks a vanilla client would be shown otherwise than the server has them, and register entities whose dimensions differ from their vanilla `template`. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
+| `moderation` | 20 | no | Read, create and conditionally remove player bans. |
 
 ### Imports by capability
 
@@ -194,6 +195,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
 
 ## Exports
 

@@ -327,7 +327,7 @@ Reads up to `len` bytes from a regular store file at `offset`. A missing file re
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 205 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Writes at `offset` without truncating the file. Creates a missing file and fills
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 206 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
@@ -369,7 +369,7 @@ Returns the size of a regular store file. A missing file returns not_found.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 204 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 207 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);

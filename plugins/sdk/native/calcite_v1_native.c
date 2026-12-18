@@ -1647,9 +1647,33 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world) {
     return t->world_delete(t->host, ctx, world);
 }
 
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 202u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ban_create) + sizeof(t->player_ban_create) || t->player_ban_create == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ban_create(t->host, ctx, uuid_ptr, uuid_len, name_ptr, name_len, expires, reason_ptr, reason_len);
+}
+
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 203u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ban_read) + sizeof(t->player_ban_read) || t->player_ban_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ban_read(t->host, ctx, uuid_ptr, uuid_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 204u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_ban_pardon) + sizeof(t->player_ban_pardon) || t->player_ban_pardon == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_ban_pardon(t->host, ctx, uuid_ptr, uuid_len, entry_ptr, entry_len);
+}
+
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 202u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_read_at) + sizeof(t->storage_file_read_at) || t->storage_file_read_at == NULL) {
+    if (t == NULL || t->fn_count <= 205u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_read_at) + sizeof(t->storage_file_read_at) || t->storage_file_read_at == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->storage_file_read_at(t->host, ctx, store, name_ptr, name_len, offset, len, out_ptr, out_cap);
@@ -1657,7 +1681,7 @@ int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint
 
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 203u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_write_at) + sizeof(t->storage_file_write_at) || t->storage_file_write_at == NULL) {
+    if (t == NULL || t->fn_count <= 206u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_write_at) + sizeof(t->storage_file_write_at) || t->storage_file_write_at == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->storage_file_write_at(t->host, ctx, store, name_ptr, name_len, offset, data_ptr, data_len);
@@ -1665,7 +1689,7 @@ int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uin
 
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 204u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_size) + sizeof(t->storage_file_size) || t->storage_file_size == NULL) {
+    if (t == NULL || t->fn_count <= 207u || (size_t)t->struct_size < offsetof(CalciteHostV1, storage_file_size) + sizeof(t->storage_file_size) || t->storage_file_size == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->storage_file_size(t->host, ctx, store, name_ptr, name_len, out);

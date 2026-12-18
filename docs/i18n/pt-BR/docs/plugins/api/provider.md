@@ -327,7 +327,7 @@ Lê até `len` bytes de um arquivo regular do armazenamento a partir de `offset`
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 205 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Escreve a partir de `offset` sem truncar o arquivo. Cria o arquivo se ele não e
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 206 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
@@ -369,7 +369,7 @@ Retorna o tamanho de um arquivo regular do armazenamento. Se o arquivo não exis
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 204 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 207 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
