@@ -89,7 +89,7 @@ El mismo paquete también puede llevar versiones nativas en `native/`, como mues
 | --- | --- |
 | Un `.wasm` suelto, o un paquete cuya única versión es `plugin.wasm` | En WASM |
 | `plugin.wasm` y versiones nativas solo para otros sistemas | En WASM |
-| `plugin.wasm` y una versión nativa para el sistema operativo y la CPU del servidor | De forma nativa si su ID está en `trusted-plugins`. Si no, se rechaza, salvo que `wasm-plugins` lo nombre o sea `*` |
+| `plugin.wasm` y una versión nativa para el sistema operativo y la CPU del servidor | Nativa para los ID en `trusted-plugins`; WASM por defecto para el resto. Con `require-trusted-plugins=true`, se rechaza el paquete no listado salvo que `wasm-plugins` seleccione WASM |
 | `plugin.wasm`, con su ID en `wasm-plugins`, o `wasm-plugins=*` | En WASM, sea de confianza o no |
 
 La [guía de configuración](../guide/configuration.md#plugins) explica `trusted-plugins` y `wasm-plugins`.

@@ -18,7 +18,7 @@ import {
 	MEDIA_TYPES,
 	mediaOf,
 	mediaSrc,
-	moved,
+	moveGallery,
 	orderGallery,
 	removeMedia,
 	runCropSave,
@@ -36,7 +36,8 @@ import {
 } from '@/lib/store/studio';
 import { directoryText } from '@/lib/store/safe';
 import { Requirement } from '../admin/shell';
-import { Avatar, Backdrop } from '../art';
+import { Backdrop } from '../art';
+import { Avatar } from '../avatar';
 import { useStore } from '../context';
 import { Icon } from '../icons';
 import { Player } from '../player';
@@ -160,6 +161,96 @@ function AddMedia({ id, kind, disabled, replacing = false, onDone }: { id: strin
 	);
 }
 
+function PendingPicture({ file }: { file: File }) {
+	const image = useRef<HTMLImageElement>(null);
+	useEffect(() => {
+		const element = image.current;
+		const src = URL.createObjectURL(file);
+		if (element) element.src = src;
+		return () => URL.revokeObjectURL(src);
+	}, [file]);
+	// eslint-disable-next-line @next/next/no-img-element
+	return <img ref={image} alt="" draggable={false} />;
+}
+
+function AddGallery({ id, remaining, onDone }: { id: string; remaining: number; onDone: () => Promise<void> }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { token, run, busy } = useStudio();
+	const [queue, setQueue] = useState<{ id: number; file: File; alt: string }[]>([]);
+	const [notice, setNotice] = useState('');
+	const [progress, setProgress] = useState<{ n: number; total: number } | null>(null);
+	const nextId = useRef(0);
+	const disabled = busy || remaining <= 0;
+
+	function add(files: File[]) {
+		if (disabled || !files.length) return;
+		const images = files.filter((file) => MEDIA_TYPES.split(',').includes(file.type));
+		const items = images.slice(0, Math.max(0, remaining - queue.length)).map((file) => ({ id: nextId.current++, file, alt: '' }));
+		setQueue((old) => [...old, ...items]);
+		setNotice(images.length !== files.length ? s.imagesOnly : items.length !== images.length ? fill(s.galleryRoom, { n: remaining }) : '');
+	}
+
+	async function submit(e: FormEvent) {
+		e.preventDefault();
+		if (disabled || !queue.length || queue.length > remaining || queue.some((item) => !item.alt.trim())) return;
+		setNotice('');
+		await run(async () => {
+			try {
+				for (const [index, item] of queue.entries()) {
+					setProgress({ n: index + 1, total: queue.length });
+					await uploadMedia(token, id, 'gallery', item.alt.trim(), item.file);
+					setQueue((old) => old.filter((queued) => queued.id !== item.id));
+					await onDone();
+				}
+			} finally {
+				setProgress(null);
+			}
+			return s.mediaUploaded;
+		});
+	}
+
+	return (
+		<form className="gallery-upload" onSubmit={submit}>
+			<label
+				className="gallery-drop"
+				onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
+				onDrop={(e) => { e.preventDefault(); add(Array.from(e.dataTransfer.files)); }}
+				onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); add(Array.from(e.clipboardData.files)); } }}
+			>
+				{s.addImages}
+				<input type="file" multiple accept={MEDIA_TYPES} disabled={disabled} onChange={(e) => { add(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ''; }} />
+			</label>
+			{queue.length > 0 && (
+				<ul className="gallery-list">
+					{queue.map((item) => (
+						<li key={item.id}>
+							<PendingPicture file={item.file} />
+							<div>
+								<p>{item.file.name}</p>
+								<label>
+									{s.alt} <Requirement required />
+									<input value={item.alt} maxLength={ALT_MAX} required disabled={busy} onChange={(e) => {
+										const alt = e.target.value;
+										setQueue((old) => old.map((row) => row.id === item.id ? { ...row, alt } : row));
+									}} />
+								</label>
+								<button type="button" className="btn danger" disabled={busy} onClick={() => setQueue((old) => old.filter((row) => row.id !== item.id))}>{d.admin.delete}</button>
+							</div>
+						</li>
+					))}
+				</ul>
+			)}
+			<p role="status">{progress ? fill(s.uploadProgress, progress) : notice}</p>
+			{queue.length > 0 && (
+				<div className="form-actions">
+					<button className="action" disabled={disabled || queue.length > remaining || queue.some((item) => !item.alt.trim())}>{s.upload} <Icon name="arrow" /></button>
+				</div>
+			)}
+		</form>
+	);
+}
+
 /** The banner the gallery's first image makes, cropped where its owner drags it or sets it. */
 function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () => Promise<void> }) {
 	const { d } = useStore();
@@ -231,6 +322,7 @@ export function MediaEditor({ id }: { id: string }) {
 	const { token, run, busy } = useStudio();
 	const [media, closed, load] = useMedia(id, true);
 	const [playing, setPlaying] = useState(false);
+	const dragging = useRef<number | null>(null);
 	if (closed) return <p className="empty">{closed}</p>;
 	if (!media) return null;
 	const icon = iconOf(media);
@@ -238,9 +330,9 @@ export function MediaEditor({ id }: { id: string }) {
 	const trailerSrc = trailer ? mediaSrc(trailer.url) : null;
 	const gallery = galleryOf(media);
 	const rejected = media.filter((m) => m.state === 'rejected');
-	const reorder = (from: number, by: -1 | 1) =>
+	const reorder = (from: number, to: number) =>
 		run(async () => {
-			await orderGallery(token, id, moved(gallery, from, by));
+			await orderGallery(token, id, moveGallery(gallery, from, to));
 			await load();
 		});
 	const remove = (m: MediaItem) =>
@@ -259,6 +351,7 @@ export function MediaEditor({ id }: { id: string }) {
 						<Picture m={icon} />
 						<div>
 							<MediaState m={icon} />
+							<button type="button" className="btn danger" disabled={busy} onClick={() => remove(icon)}>{d.admin.delete}</button>
 						</div>
 					</div>
 				)}
@@ -294,13 +387,26 @@ export function MediaEditor({ id }: { id: string }) {
 				{gallery.length > 0 && (
 					<ol className="gallery-list">
 						{gallery.map((m, n) => (
-							<li key={m.sha256}>
+							<li
+								key={m.sha256}
+								draggable={!busy}
+								onDragStart={(e) => { dragging.current = n; e.dataTransfer.setData('text/plain', m.sha256); e.dataTransfer.effectAllowed = 'move'; }}
+								onDragEnd={() => { dragging.current = null; }}
+								onDragOver={(e) => { if (dragging.current !== null) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; } }}
+								onDrop={(e) => {
+									const from = dragging.current;
+									dragging.current = null;
+									if (from === null) return;
+									e.preventDefault();
+									if (!busy && from !== n) void reorder(from, n);
+								}}
+							>
 								<Picture m={m} />
 								<div>
 									<p>{m.alt}</p>
 									<MediaState m={m} />
 									<div className="row-actions">
-										<button type="button" className="btn up" disabled={busy || n === 0} aria-label={fill(s.moveUp, { n: n + 1 })} onClick={() => reorder(n, -1)}>
+										<button type="button" className="btn up" disabled={busy || n === 0} aria-label={fill(s.moveUp, { n: n + 1 })} onClick={() => reorder(n, n - 1)}>
 											<Icon name="down" size={14} />
 										</button>
 										<button
@@ -308,7 +414,7 @@ export function MediaEditor({ id }: { id: string }) {
 											className="btn"
 											disabled={busy || n === gallery.length - 1}
 											aria-label={fill(s.moveDown, { n: n + 1 })}
-											onClick={() => reorder(n, 1)}
+											onClick={() => reorder(n, n + 1)}
 										>
 											<Icon name="down" size={14} />
 										</button>
@@ -321,7 +427,7 @@ export function MediaEditor({ id }: { id: string }) {
 						))}
 					</ol>
 				)}
-				<AddMedia id={id} kind="gallery" disabled={gallery.length >= GALLERY_IMAGES} onDone={load} />
+				<AddGallery id={id} remaining={GALLERY_IMAGES - gallery.length} onDone={load} />
 				{rejected.length > 0 && (
 					<>
 						<h3>{s.mediaStates.rejected}</h3>
@@ -372,7 +478,7 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 				{p.draft?.summary && <p>{p.draft.summary}</p>}
 				{tags.length > 0 && <small>{tags.join(' · ')}</small>}
 				<span className="creator">
-					<Avatar seed={`${account.provider}:${account.account_id}`} />
+					<Avatar account={account} />
 					<span>{profile.name || fill(d.admin.account, { provider: d.admin.providers[account.provider], id: account.account_id })}</span>
 				</span>
 			</div>

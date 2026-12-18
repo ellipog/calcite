@@ -2,15 +2,17 @@ module test.directory_mcp
 
 import directory.agent.{run as run_agent}
 import directory.routes.{SESSION_COOKIE}
+import directory.settings.{MediaSettings}
 import plugin.directory_mcp.{valid_said, valid_tag}
 import std.bytes.{base64}
 import std.env.{os, variable}
 import std.fs.{make_dir_all, make_link, remove_dir_all, temp_dir, write, write_text}
 import std.http.{Header, Response}
+import std.image.{Color, Image, Kind}
 import std.json.{Json, parse}
 import std.process.{Command, current_exe}
 import test.support.directory_uploads.{translated_upload, upload}
-import test.support.directory_web.{ADMIN, DISK_BLOBS, h, json_of, send, service_settings, signed_in, started, write_headers}
+import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
 
 const KEY_PATH: str = "/api/v1/creator-keys"
@@ -113,7 +115,9 @@ pub fn main() {
     }
     let dir = temp_dir()!
     let gh = FakeGitHub.start("test-key")
-    let server = started(service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nupload_bytes = 1024\n"))
+    var settings = service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nupload_bytes = 1024\n")
+    settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String("https://media.example.net/") })
+    let server = started(settings)
     let port = server.port
     let (admin, admin_form) = signed_in(port, ADMIN)
     let (alice, alice_form) = signed_in(port, "100")
@@ -149,6 +153,7 @@ pub fn main() {
     assert(got.pointer("/id") == some(Json.Str(String("sample"))) and got.pointer("/updated") != none, "read draft has its id and updated time: {got}")
     assert(data(call(port, other, "list_projects", #"{}"#)).len() == 0)
     assert(rejected(call(port, other, "get_project", #"{"project":"sample"}"#)))
+    assert(rejected(call(port, other, "delete_project", #"{"project":"sample"}"#)))
     assert(data(call(port, other, "create_project", String(CREATE))).pointer("/revision") == some(Json.Int(1)))
     assert(rejected(call(port, token, "update_project", #"{"project":"sample","revision":1,"translations":{"fr":{"name":"Nom"}}}"#)))
     let updated = #"{"project":"sample","revision":1,"summary":"Edited","translations":{"ja":{"name":"Draft Japanese"}}}"#
@@ -186,10 +191,44 @@ pub fn main() {
     assert(data(call(port, token, "list_events", #"{"after":#{cursor}}"#)).len() == 0)
     assert(data(call(port, other, "list_events", #"{}"#)).len() == 0)
     assert(send("POST", port, "/api/v1/admin/reviews/{digest}", admin_headers, #"{"decision":"approve"}"#.to_bytes()).status == 200)
+    let media = String(#"{"project":"sample"}"#)
+    assert(data(call(port, token, "list_media", media.copy())).pointer("/media")!.len() == 0)
+    assert(rejected(call(port, other, "list_media", media.copy())))
+    let raw = base64(Image.new(640, 360, Kind.Rgb, Color.rgb(10, 120, 200)).encode_png())
+    let upload_media = #"{"project":"sample","kind":"gallery","alt":"World map","base64":"#{raw}"}"#
+    assert(rejected(call(port, other, "upload_media", upload_media.copy())))
+    assert(rejected(call(port, token, "upload_media", #"{"project":"sample","kind":"gallery","alt":"World map","url":"https://127.0.0.1/image.png"}"#)))
+    assert(rejected(call(port, token, "upload_media", #"{"project":"sample","kind":"gallery","alt":"World map","url":"https://example.test/i.png","base64":"#{raw}"}"#)))
+    let picture = data(call(port, token, "upload_media", upload_media))
+    let photo = picture.pointer("/media/sha256")!.as_str()!
+    assert(picture.pointer("/media/state") == some(Json.Str(String("pending"))))
+    assert(json_of(send("GET", port, "/api/v1/ids/sample/media", alice_headers.copy(), [])).pointer("/media/0/sha256") == some(Json.Str(photo.copy())))
+    let second_raw = base64(Image.new(640, 360, Kind.Rgb, Color.rgb(20, 120, 200)).encode_png())
+    let second = data(call(port, token, "upload_media", #"{"project":"sample","kind":"gallery","alt":"View","base64":"#{second_raw}"}"#)).pointer("/media/sha256")!.as_str()!
+    let order = #"{"project":"sample","gallery":["#{second}","#{photo}"]}"#
+    let focus = #"{"project":"sample","sha256":"#{photo}","focus":10}"#
+    let remove = #"{"project":"sample","sha256":"#{photo}"}"#
+    assert(rejected(call(port, other, "order_media", order.copy())))
+    assert(rejected(call(port, other, "focus_media", focus.copy())))
+    assert(rejected(call(port, other, "delete_media", remove.copy())))
+    assert(data(call(port, token, "order_media", order)).pointer("/changed") == some(Json.Bool(true)))
+    assert(data(call(port, token, "focus_media", focus)).pointer("/changed") == some(Json.Bool(true)))
+    let ordered = data(call(port, token, "list_media", media))
+    assert(ordered.pointer("/media/0/sha256") == some(Json.Str(second.copy())) and ordered.pointer("/media/1/focus") == some(Json.Int(10)))
+    assert(data(call(port, token, "delete_media", remove)).pointer("/changed") == some(Json.Bool(true)))
+    assert(data(call(port, other, "delete_project", #"{"project":"sample"}"#)) == Json.Bool(true))
     let retried = data(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{bundle}"}"#))
     assert(retried.pointer("/state")!.as_str()! == "approved" and retried.pointer("/sha256")!.as_str()! == digest)
     assert(rejected(call(port, other, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{bundle}"}"#)))
     assert(send("POST", port, "/api/v1/admin/publish/{digest}", admin_headers, []).status == 200)
+    let artifact = "/blobs/{digest}.calcite"
+    for method in ["GET", "HEAD"] {
+        let response = send(method, port, artifact.copy(), [], [])
+        assert(response.status == 200, "{method}: HTTP {response.status}")
+        assert(header(response.headers.copy(), "Content-Disposition") == some(String(#"attachment; filename="sample-1.0.0.calcite""#)), "{method}: bundle filename")
+        assert(header(response.headers.copy(), "Cache-Control") == some(String("private, max-age=31536000, immutable")), "{method}: bundle cache policy")
+        assert(response.body.is_empty() == (method == "HEAD"), "{method}: bundle body")
+    }
     let published = data(call(port, token, "get_release", #"{"sha256":"#{digest}"}"#))
     assert(published.pointer("/entry/summary") == some(Json.Str(String("Set homes and go back to them"))))
     assert(published.pointer("/submission/listing/summary") == some(Json.Str(String("Edited"))))

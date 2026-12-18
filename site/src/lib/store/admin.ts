@@ -121,6 +121,7 @@ export class ApiError extends Error {
 
 const API = '/api/v1';
 export const SIGN_IN = `${API}/sign-in`;
+export const signInTo = (returnTo: string) => `${SIGN_IN}?return_to=${encodeURIComponent(returnTo)}`;
 
 /** Call the API. Writes carry the session's form token, and a Blob body goes as the file's bytes
  *  rather than JSON. A non-2xx answer throws ApiError; a network failure throws the fetch's
@@ -146,14 +147,20 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 	return value as T;
 }
 
-/** The signed-in session, or null when signed out (any answer but 200). */
-export async function session(): Promise<Session | null> {
+async function readSession(): Promise<Session | null> {
 	try {
 		return await api<Session>('GET', '/session');
 	} catch (e) {
 		if (e instanceof ApiError) return null;
 		throw e;
 	}
+}
+
+let sessionRequest: Promise<Session | null> | undefined;
+
+/** The signed-in session, or null when signed out (any answer but 200). */
+export function session(): Promise<Session | null> {
+	return (sessionRequest ??= readSession().finally(() => { sessionRequest = undefined; }));
 }
 
 /** Every pending release, following the pages to the end. */
@@ -170,6 +177,29 @@ export async function pending(): Promise<ReleaseDetails[]> {
 }
 
 export const decisions = () => api<{ decided: ReleaseDetails[] }>('GET', '/admin/decisions').then((r) => r.decided);
+
+export interface PendingMedia {
+	id: string;
+	sha256: string;
+	kind: 'icon' | 'gallery' | 'trailer';
+	alt: string;
+	url: string | null;
+}
+
+export async function pendingMedia(): Promise<PendingMedia[]> {
+	const out: PendingMedia[] = [];
+	let after: string | null = '';
+	for (let page = 0; after !== null && page < 100; page++) {
+		const q = after ? `?after=${encodeURIComponent(after)}&limit=100` : '?limit=100';
+		const r: { pending: PendingMedia[]; next: string | null } = await api('GET', `/admin/media${q}`);
+		out.push(...r.pending);
+		after = r.next;
+	}
+	return out;
+}
+
+export const decideMedia = (token: string, media: PendingMedia, decision: 'approve' | 'reject', reason?: string) =>
+	api<{ changed: true }>('POST', `/admin/media/${encodeURIComponent(media.sha256)}`, token, { id: media.id, decision, reason });
 
 export const decide = (token: string, sha256: string, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
 	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(sha256)}`, token, body);
