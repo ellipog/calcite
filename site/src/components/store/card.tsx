@@ -1,11 +1,11 @@
 'use client';
 
-import Link from 'next/link';
 import type { Project } from '@/lib/store/catalogue';
 import { projectPath } from '@/lib/store/config';
 import { age, count, number } from '@/lib/store/format';
 import { Banner } from './art';
 import { useStore } from './context';
+import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { SaveButton, StatusText, Tags } from './parts';
 import { cameFrom, type Source } from '@/lib/store/visits';
@@ -16,7 +16,7 @@ export function Card({ project, saved, onSave, onTag, source }: { project: Proje
 	const latest = project.releases[0];
 	return (
 		<div className="product">
-			<Link href={href(projectPath(project.tab, project.id))} className="item" onNavigate={source ? () => cameFrom(source) : undefined}>
+			<DetailLink href={href(projectPath(project.tab, project.id))} className="item" onNavigate={source ? () => cameFrom(source) : undefined}>
 				<Banner listing={project.listing} />
 				<div className="product-title">
 					<h2 title={project.name}>{project.name}</h2>
@@ -31,7 +31,7 @@ export function Card({ project, saved, onSave, onTag, source }: { project: Proje
 					</strong>
 				)}
 				<p>{project.listing.directory.summary}</p>
-			</Link>
+			</DetailLink>
 			<div className="card-footer">
 				<Tags project={project} limit={3} onTag={onTag} />
 			</div>

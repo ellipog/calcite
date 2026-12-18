@@ -10,10 +10,30 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, problemLines, revoke, shelfProblems, takeDown, utc, type ReleaseDetails } from './admin';
+import { api, ApiError, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, pendingMedia, problemLines, revoke, shelfProblems, signInTo, takeDown, utc, type ReleaseDetails } from './admin';
 import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
+test('sign-in carries the localized Studio path', () => {
+	assert.equal(signInTo('/ja/store/studio/performance'), '/api/v1/sign-in?return_to=%2Fja%2Fstore%2Fstudio%2Fperformance');
+});
+
+test('pending media pages and review decisions use the admin API', async () => {
+	const media = { id: 'example', sha256: 'a'.repeat(64), kind: 'trailer' as const, alt: '', url: '/preview' };
+	const requests: [string, RequestInit][] = [];
+	globalThis.fetch = (async (url: string, init: RequestInit) => {
+		requests.push([url, init]);
+		if (init.method === 'POST') return Response.json({ changed: true });
+		return Response.json(requests.length === 1 ? { pending: [media], next: `${media.sha256}/example` } : { pending: [], next: null });
+	}) as typeof fetch;
+	assert.deepEqual(await pendingMedia(), [media]);
+	assert.equal(requests[1][0], `/api/v1/admin/media?after=${media.sha256}%2Fexample&limit=100`);
+	await decideMedia('token', media, 'reject', 'Wrong clip');
+	assert.equal(requests[2][0], `/api/v1/admin/media/${media.sha256}`);
+	assert.equal(new Headers(requests[2][1].headers).get('X-Form-Token'), 'token');
+	assert.deepEqual(JSON.parse(requests[2][1].body as string), { id: 'example', decision: 'reject', reason: 'Wrong clip' });
+});
+
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ id: 'plugins-top', tab: 'plugins', title: title('Top'), items: ['a', 'b'], ranked: true, ...over });
 
 test('event labels come from the dictionary, unknown types show as sent', () => {

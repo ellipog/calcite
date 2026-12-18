@@ -1,18 +1,17 @@
 'use client';
 
-// The browse page: the two tabs, search, the featured row, then every listing with its filters,
+// The browse page: search, the featured row, then every listing with its filters,
 // order and grid.
 
-import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
-import { tabPath, type Tab } from '@/lib/store/config';
-import { CREATORS } from '@/lib/store/creators';
+import type { Tab } from '@/lib/store/config';
 import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
 import type { Shelf, StoreEvent } from '@/lib/store/listing';
 import { FACETS, matches, rank, SORTS, tagsOf, withEvent, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
+import { BrowseNav } from './browse-nav';
 import { Card } from './card';
 import { useStore } from './context';
 import { EventBanner } from './event';
@@ -23,8 +22,8 @@ import { DENSITIES, rememberBrowse, useDensity, useSaved, type Density } from '.
 
 type Chosen = Partial<Record<FacetKey, string>>;
 
-export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: Tab; projects: Project[]; counts: Record<Tab, number>; shelves: Shelf[]; event: StoreEvent | null }) {
-	const { d, locale, href, categories } = useStore();
+export function Shop({ tab, projects: listed, shelves, event }: { tab: Tab; projects: Project[]; shelves: Shelf[]; event: StoreEvent | null }) {
+	const { d, locale, categories } = useStore();
 	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale]) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
@@ -64,7 +63,6 @@ export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: T
 		sort,
 		words,
 	);
-	const savedCount = projects.filter((p) => saved.has(p.id)).length;
 	const searching = query.trim() !== '';
 
 	// The search, filters and order live in the address, so a reload, a shared link, a tag link from
@@ -149,20 +147,12 @@ export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: T
 			</button>
 		);
 	});
-	const noSaved = savedOnly && savedCount === 0;
+	const noSaved = savedOnly && !projects.some((p) => saved.has(p.id));
 	const densityLabel: Record<Density, string> = d.browse.density;
 
 	return (
 		<div className="shop" data-size={density} ref={root}>
-			<div className="shop-nav">
-				<nav className="tabs" aria-label={d.tabs.label}>
-					{(['plugins', 'ports'] as Tab[]).map((t) => (
-						<Link key={t} href={href(tabPath(t))} aria-current={t === tab ? 'page' : undefined}>
-							{d.tabs[t]} <small>{counts[t]}</small>
-						</Link>
-					))}
-					<Link href={href(CREATORS)}>{d.creators.title}</Link>
-				</nav>
+			<BrowseNav tab={tab}>
 				<label className="search">
 					<Icon name="search" size={22} />
 					<input
@@ -182,20 +172,18 @@ export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: T
 					<output aria-live="polite">{searching ? fill(list.length === 1 ? d.search.one : d.search.many, { n: list.length }) : ''}</output>
 					<kbd>/</kbd>
 				</label>
-			</div>
+			</BrowseNav>
 			{event && <EventBanner event={event} entries={projects.filter((p) => event.entries.includes(p.id)).length} onTag={onTag} />}
 			{event?.placement !== 'feature' && <Featured tab={tab} shelves={shelves} projects={projects} onTag={onTag} />}
 			<div className="tools">
-				<h1>
-					<span>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</span> <small>{list.length}</small>
-				</h1>
+				<h1>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</h1>
 				<button type="button" className="btn filters" aria-expanded={expanded} aria-controls="store-filters" onClick={() => setExpanded(!expanded)}>
 					<Icon name="filter" />
 					{d.browse.filters}
 				</button>
 				<button type="button" className="btn saved-filter" aria-pressed={savedOnly} onClick={() => setSavedOnly(!savedOnly)}>
 					<Icon name="save" size={15} />
-					{d.browse.savedToggle} <small>{savedCount}</small>
+					{d.browse.savedToggle}
 				</button>
 				<Select
 					label={d.browse.sortLabel}
@@ -252,9 +240,9 @@ export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: T
 				) : (
 					<div className="empty">
 						<h2>{noSaved ? (tab === 'ports' ? d.browse.noSavedPorts : d.browse.noSavedPlugins) : tab === 'ports' ? d.browse.noPorts : d.browse.noPlugins}</h2>
-						<button type="button" className="btn" onClick={() => reset(true)}>
+						{(savedOnly || query || FACETS.some((key) => chosen[key])) && <button type="button" className="btn" onClick={() => reset(true)}>
 							{noSaved ? d.browse.browseAll : d.browse.clearAll}
-						</button>
+						</button>}
 					</div>
 				)}
 			</div>

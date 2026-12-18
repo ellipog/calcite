@@ -12,11 +12,13 @@ import { cn } from '@/lib/cn';
 import { routes } from '@/lib/docs';
 import { isLocale, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
+import { getStoreDict } from '@/lib/i18n/store';
 import { JsonLd, trail } from '@/lib/ld';
 import { inline, plain } from '@/lib/markdown';
 import { meta } from '@/lib/meta';
 import { localizedPath, phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
 import { PLUGIN_DOCS, SITE } from '@/lib/site';
+import { STUDIO } from '@/lib/store/config';
 
 const API = 'plugins/api/HOST_API.md', SAMPLES = 'plugins/samples/README.md';
 
@@ -51,6 +53,9 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 		<>
 			<JsonLd things={[trail([[sd.pages.docs.docsLabel, '/docs'], [sd.pages.plugins.title, PLUGIN_DOCS]], locale)]} />
 			<PageHead title={pl.title} lead={<p>{pl.lead}</p>} />
+			<div className="wrap mt-4 mb-8">
+				<Link className="link" href={localePath(locale, STUDIO)}>{getStoreDict(locale).studio.publishPlugin}</Link>
+			</div>
 			<PluginPreview full />
 
 			<section className="wrap mt-8">
