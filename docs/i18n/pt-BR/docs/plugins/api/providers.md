@@ -61,7 +61,7 @@ Buscas de caminhos e custos de nós para criaturas.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Substitui uma busca com um único objetivo. Buscas com vários objetivos mantêm o comportamento vanilla. Delegar ao vanilla retorna um marcador, não um caminho que o plugin possa inspecionar ou modificar. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se houver um marcador, falha ou resposta inválida. Uma substituição válida dispensa a busca. | ID da operação, identificador da criatura como `u64` little-endian e objetivo como `BlockPos`. | Registros `BlockPos` em ordem, uma resposta vazia se não houver caminho ou um único byte zero para delegar ao vanilla. |
+| `find_path` | 0 | Substitui uma busca com um ou mais objetivos. Delegar ao vanilla retorna um marcador, não um caminho que o plugin possa inspecionar ou modificar. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se houver um marcador, falha ou resposta inválida. Uma substituição válida dispensa a busca. | ID da operação, identificador da criatura como `u64` little-endian e um ou mais registros `BlockPos` consecutivos sem contador. | Registros `BlockPos` em ordem, uma resposta vazia se não houver caminho ou um único byte zero para delegar ao vanilla. |
 | `node_cost` | 1 | Substitui a penalidade vanilla de um nó candidato na busca com um único objetivo de uma criatura reivindicada. Só atua se `find_path` não interceptar a busca. | ID da operação, identificador da criatura como `u64` little-endian e depois um `BlockPos`. | Custo finito como `f32` little-endian. Um valor negativo bloqueia o nó. |
 
 ## spawning
