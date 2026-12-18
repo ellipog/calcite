@@ -7,11 +7,12 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
-import { STORE_BASE, STUDIO, type Tab } from '@/lib/store/config';
+import { STUDIO, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
 import { count } from '@/lib/store/format';
 import { hostOf } from '@/lib/store/safe';
 import { Avatar } from './avatar';
+import { BrowseNav } from './browse-nav';
 import { Card } from './card';
 import { useStore } from './context';
 import { Icon } from './icons';
@@ -29,15 +30,8 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 	const { d, intl, href } = useStore();
 	return (
 		<div className="creators">
-			<div className="project-nav">
-				<Link className="back" href={href(STORE_BASE)}>
-					<Icon name="back" /> {d.tabs.plugins}
-				</Link>
-			</div>
-			<div className="creator-title">
-				<h1>{d.creators.title}</h1>
-				{creators.length > 0 && <Link className="btn" href={href(STUDIO)}>{d.studio.publishPlugin} <Icon name="arrow" /></Link>}
-			</div>
+			<BrowseNav tab="creators" />
+			<h1>{d.creators.title}</h1>
 			{!creators.length && (
 				<div className="creator-entry">
 					<h2>{d.creators.empty}</h2>
@@ -100,7 +94,7 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 				<nav className="tabs" aria-label={name}>
 					{kinds.map((k) => (
 						<button key={k} type="button" aria-pressed={k === kind} onClick={() => setKind(k)}>
-							{k === 'all' ? d.browse.all : d.tabs[k]} <small>{of[k].length}</small>
+							{k === 'all' ? d.browse.all : d.tabs[k]}
 						</button>
 					))}
 				</nav>

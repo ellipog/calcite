@@ -3,11 +3,14 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
-import { CreatorPage } from '@/components/store/creators';
+import { CreatorList, CreatorPage } from '@/components/store/creators';
+import { StoreAccountActions } from '@/components/store/header';
 import { SaveButton } from '@/components/store/parts';
 import { Rich } from '@/components/store/rich';
 import { projectMetadata } from '@/components/store/routes';
+import { Shop } from '@/components/store/shop';
 import { IssuedKey } from '@/components/store/studio/publishing';
+import { StudioNav } from '@/components/store/studio/shell';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
 import { bundleUrl, catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
@@ -506,6 +509,33 @@ test('a newly issued creator key starts masked with reveal and copy controls', (
 	assert.match(html, /value="••••••••••••••••"/);
 	assert.match(html, />Reveal<\/button>/);
 	assert.match(html, />Copy<\/button>/);
+});
+
+test('plugins, mod ports and creators have the same browse tabs without counts', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
+	for (const tab of ['plugins', 'ports', 'creators'] as const) {
+		const html = render(tab === 'creators' ? createElement(CreatorList, { creators: [] }) :
+			createElement(Shop, { tab, projects: [], shelves: [], event: null }));
+		const nav = html.match(/<nav class="tabs"[^>]*>.*?<\/nav>/)?.[0] ?? '';
+		const active = tab === 'plugins' ? '/store' : `/store/${tab}`;
+		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
+		assert.match(nav, />Plugins<\/a>.*>Mod Ports<\/a>.*>Creators<\/a>/);
+		assert.doesNotMatch(nav, /<small|target="_blank"/);
+		assert.doesNotMatch(html, /<h1>Browse.*?<small|class="btn saved-filter"[^>]*>.*?<small/);
+	}
+});
+
+test('the Store account menu and Studio link to Admin only for an admin session', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	for (const admin of [false, true]) {
+		const current = { account: { provider: 'github' as const, account_id: '4242' }, admin, form_token: '', expires: 0 };
+		const account = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StoreAccountActions, { current })));
+		const studio = renderToStaticMarkup(createElement(StoreProvider, store, createElement(StudioNav, { current: '/store/studio', admin })));
+		assert.ok(account.includes('href="/store/studio"'));
+		assert.equal(account.includes('<details'), admin);
+		for (const html of [account, studio]) assert.equal(html.includes('href="/store/admin"'), admin);
+	}
 });
 
 test('a creator page shows the profile as text, with tabs only when there are both kinds', () => {

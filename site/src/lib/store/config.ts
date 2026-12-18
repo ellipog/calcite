@@ -12,6 +12,7 @@ export const projectPath = (tab: Tab, id: string) => `${STORE_BASE}/${tab}/${id}
  *  beside a line saying it's a preview. */
 export const INSTALL_COMMAND = { install: '/plugin install', update: '/update', updateArgs: '--plugins' } as const;
 
+export const ADMIN = `${STORE_BASE}/admin`;
 export const STUDIO = `${STORE_BASE}/studio`;
 export type StudioTab = 'overview' | 'releases' | 'media' | 'preview' | 'listing';
 export const STUDIO_TABS: readonly StudioTab[] = ['overview', 'releases', 'media', 'preview', 'listing'];

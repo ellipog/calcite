@@ -9,7 +9,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { stripLocale } from '@/lib/i18n/config';
 import type { StoreDict } from '@/lib/i18n/store-en';
 import { ApiError, session as loadSession, signInTo, type Account, type Session } from '@/lib/store/admin';
-import { STORE_BASE, STUDIO } from '@/lib/store/config';
+import { ADMIN, STORE_BASE, STUDIO } from '@/lib/store/config';
 import {
 	drafts as loadDrafts,
 	emptyProfile,
@@ -165,12 +165,6 @@ export function StudioShell({ children }: { children: ReactNode }) {
 
 	const projects = useMemo(() => projectsOf(list ?? [], drafts), [list, drafts]);
 
-	const tabs: [string, string][] = [
-		[STUDIO, s.projects],
-		[`${STUDIO}/performance`, s.performance],
-		[`${STUDIO}/profile`, s.profile],
-		[`${STUDIO}/publishing`, s.publishing],
-	];
 	const current = path.startsWith(`${STUDIO}/project`) || path === `${STUDIO}/new` ? STUDIO : path;
 
 	return (
@@ -212,13 +206,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			)}
 			{state.kind === 'in' && (
 				<>
-					<nav className="tabs" aria-label={s.nav}>
-						{tabs.map(([to, label]) => (
-							<Link key={to} href={href(to)} aria-current={current === to ? 'page' : undefined}>
-								{label}
-							</Link>
-						))}
-					</nav>
+					<StudioNav current={current} admin={state.session.admin === true} />
 					<div role="status" className="status" ref={statusRef} data-success={status?.ok || undefined}>
 						{status?.lines.map((l, n) => (
 							<p key={n}>{l}</p>
@@ -232,5 +220,24 @@ export function StudioShell({ children }: { children: ReactNode }) {
 				</>
 			)}
 		</div>
+	);
+}
+
+export function StudioNav({ current, admin }: { current: string; admin: boolean }) {
+	const { d, href } = useStore();
+	const s = d.studio;
+	const tabs = [
+		[STUDIO, s.projects],
+		[`${STUDIO}/performance`, s.performance],
+		[`${STUDIO}/profile`, s.profile],
+		[`${STUDIO}/publishing`, s.publishing],
+	];
+	return (
+		<nav className="tabs" aria-label={s.nav}>
+			{tabs.map(([to, label]) => (
+				<Link key={to} href={href(to)} aria-current={current === to ? 'page' : undefined}>{label}</Link>
+			))}
+			{admin && <Link href={href(ADMIN)}>{d.admin.title}</Link>}
+		</nav>
 	);
 }

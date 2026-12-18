@@ -32,7 +32,7 @@ export function browsePage(tab: Tab) {
 		const { locale } = await params;
 		if (!isLocale(locale)) notFound();
 		const [{ projects: all }, shelves, event] = await Promise.all([catalogue(undefined, locale), featured(tab), currentEvent(tab)]);
-		return <Shop tab={tab} projects={all[tab]} counts={{ plugins: all.plugins.length, ports: all.ports.length }} shelves={shelves} event={event} />;
+		return <Shop tab={tab} projects={all[tab]} shelves={shelves} event={event} />;
 	};
 }
 
