@@ -209,13 +209,13 @@ pub fn take_image(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Inta
     if u64(bytes.len()) > max {
         fail MediaRefusal.TooLarge(max)
     }
-    let (input, w, h) = match header_size(bytes) {
+    let (input, w, h, image_end) = match image_header(bytes) {
         ok(some(found)) => found,
         ok(none) => fail MediaRefusal.NotImage,
         err(why) => fail MediaRefusal.Unreadable(why),
     }
     try fits(kind, w, h, limits)
-    let decoded = match Image.decode(bytes.copy()) {
+    let decoded = match Image.decode(bytes[..image_end].copy()) {
         ok(image) => image,
         err(why) => fail MediaRefusal.Unreadable(why),
     }
@@ -323,12 +323,19 @@ fn fits(kind: MediaKind, w: usize, h: usize, limits: MediaLimits) ! MediaRefusal
 /// pixel is decoded: none for a file that isn't a PNG or JPEG, and why for one whose headers
 /// can't be read or that `std.image` doesn't decode. A PNG's size is in its first chunk, which
 /// must be an IHDR with a good CRC; a JPEG's is in its frame header, which must be
-/// baseline, extended or progressive, and come before its first scan, and the bytes that start
-/// a scan may appear in it at most `JPEG_SCANS_MAX` times.
+/// baseline, extended or progressive, and come before its first scan. Scan marker bytes
+/// and Huffman table segments are capped before decoding.
 ///
 /// It stands in for `Image.probe` and the pixel cap on `Image.decode` until a Calx release has
 /// them (CLX-699).
 pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
+    return match try image_header(bytes) {
+        some((ty, w, h, _)) => some((ty, w, h)),
+        none => none,
+    }
+}
+
+fn image_header(bytes: List<u8>) -> (MediaType, usize, usize, usize)? ! String {
     let n = bytes.len()
     if n >= 8 and bytes[0] == 137 and bytes[1] == 80 and bytes[2] == 78 and bytes[3] == 71 {
         if bytes[4] != 13 or bytes[5] != 10 or bytes[6] != 26 or bytes[7] != 10 {
@@ -348,7 +355,7 @@ pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
         if w == 0 or h == 0 or w > 0x7fffffffu32 or h > 0x7fffffffu32 {
             fail "a PNG can't be {w} by {h}"
         }
-        return some((MediaType.Png, usize(w), usize(h)))
+        return some((MediaType.Png, usize(w), usize(h), n))
     }
     if n < 3 or bytes[0] != 0xFF or bytes[1] != 0xD8 or bytes[2] != 0xFF {
         return none
@@ -366,8 +373,8 @@ pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
     if scans > JPEG_SCANS_MAX {
         fail "the JPEG has more than {JPEG_SCANS_MAX} scan markers"
     }
-    // Up to the first scan the markers are walked as the decoder walks them, so the frame header
-    // found is the one it decodes.
+    var huffman_segments: usize = 0
+    var entropy = false
     var at: usize = 2
     var width: usize = 0
     var height: usize = 0
@@ -387,10 +394,14 @@ pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
         if (m == 0xD9 or m == 0xDA) and width == 0 {
             fail String("the JPEG has no frame header before its image data")
         }
-        if m == 0xD9 or m == 0xDA {
-            break
+        if m == 0xD9 {
+            return some((MediaType.Jpeg, width, height, at))
         }
-        if m == 0x01 or (m >= 0xD0 and m <= 0xD7) {
+        if (entropy and m == 0) or (m >= 0xD0 and m <= 0xD7) {
+            continue
+        }
+        entropy = m == 0xDA
+        if m == 0x01 {
             continue
         }
         if at + 2 > n {
@@ -400,7 +411,12 @@ pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
         if len < 2 or at + len > n {
             fail String("the JPEG file ends in the middle of a segment")
         }
-        if m == 0xC0 or m == 0xC1 or m == 0xC2 {
+        if m == 0xC4 {
+            huffman_segments += 1
+            if huffman_segments > JPEG_HUFFMAN_SEGMENTS_MAX {
+                fail "the JPEG has more than {JPEG_HUFFMAN_SEGMENTS_MAX} Huffman table markers"
+            }
+        } else if m == 0xC0 or m == 0xC1 or m == 0xC2 {
             if width != 0 {
                 fail String("the JPEG has two frame headers")
             }
@@ -412,7 +428,7 @@ pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
             if width == 0 or height == 0 {
                 fail "a JPEG can't be {width} by {height}"
             }
-        } else if m >= 0xC3 and m <= 0xCF and m != 0xC4 and m != 0xC8 and m != 0xCC {
+        } else if m >= 0xC3 and m <= 0xCF and m != 0xC8 and m != 0xCC {
             fail String("the JPEG is lossless, hierarchical or arithmetic-coded, which isn't read")
         }
         at += len
@@ -420,12 +436,15 @@ pub fn header_size(bytes: List<u8>) -> (MediaType, usize, usize)? ! String {
     if width == 0 {
         fail String("the JPEG file ends before its frame header")
     }
-    return some((MediaType.Jpeg, width, height))
+    return some((MediaType.Jpeg, width, height, n))
 }
 
 /// The most times the bytes FF DA, which start each scan, may appear anywhere in a JPEG taken
 /// in. An encoder's progressive JPEG has about 10 scans, and an EXIF thumbnail adds one.
 pub const JPEG_SCANS_MAX: usize = 100
+
+/// The most Huffman table segments a JPEG taken in may contain.
+pub const JPEG_HUFFMAN_SEGMENTS_MAX: usize = 100
 
 fn be32(b: List<u8>, at: usize) -> u32 {
     return (u32(b[at]) << 24) | (u32(b[at + 1]) << 16) | (u32(b[at + 2]) << 8) | u32(b[at + 3])
