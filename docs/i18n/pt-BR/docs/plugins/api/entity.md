@@ -11,7 +11,7 @@ Entidades acessíveis por identificador e instantâneos de entidades em lote.
 
 ## entity_snapshot
 
-A posição, o movimento, a vida e as flags da entidade. Jogadores podem ser consultados em qualquer contexto. Em `mob_ai`, o mob que está agindo é lido como está agora e os outros como estavam no início de `sense`. Em `combat`, segue o provedor `combat`. Identificador de mob fora desses contextos retorna `unsupported`.
+A posição, o movimento, a vida e as flags da entidade. Jogadores podem ser consultados em qualquer contexto. Em `mob_ai`, o mob que está agindo é lido como está agora e os outros como estavam no início de `sense`. Em `combat`, segue o provedor `combat`. Chamadas regionais normais leem entidades locais no instantâneo da chamada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Resultado: [`layout:EntitySnapshot`](types.md#entitysnapshot). O instantâneo.
 
 ## entity_spawn
 
-Gera uma entidade no retorno da chamada, como em `/summon`. Reserva o ID e o UUID na chamada na ordem de `/summon`; as partes do dragão do End usam os próximos. Uma montaria ou um cavaleiro que `/summon` inclui, como no jóquei de aranha, recebe os seus depois dos outros surgimentos da chamada. Só vale em chamadas de comando; caso contrário, retorna `wrong_phase`. Retorna `out_of_region` para outro mundo ou fora da região, `wrong_scope` em comando global e `denied` para tipos não invocáveis, inclusive os recusados por `/summon` no Pacífico. Se a chamada falhar, nada surge.
+Gera uma entidade no retorno da chamada, como em `/summon`. Reserva o ID e o UUID na chamada na ordem de `/summon`; as partes do dragão do End usam os próximos. Uma montaria ou um cavaleiro que `/summon` inclui, como no jóquei de aranha, recebe os seus depois dos outros surgimentos da chamada. Eventos, tarefas e comandos regionais normais podem gerar entidades quando podem reservar IDs; caso contrário, retorna `wrong_phase`. Retorna `out_of_region` para outro mundo ou fora da região, `wrong_scope` em comando global e `denied` para tipos não invocáveis, inclusive os recusados por `/summon` no Pacífico. Se a chamada falhar, nada surge.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Resultado: [`handle:entity`](README.md#handles). A nova entidade.
 
 ## entity_remove
 
-Remove uma entidade sem matá-la e sem deixar itens.
+Remove uma entidade sem matá-la e sem deixar itens. Chamadas regionais normais enfileiram esta operação. Não é possível remover jogadores (`denied`).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_teleport
 
-Solicita o teletransporte de uma entidade. Se sair da região, a transferência ocorre na barreira.
+Solicita o teletransporte de uma entidade. Se sair da região, a transferência ocorre na barreira. Chamadas regionais normais enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_set_velocity
 
-Define a velocidade de uma entidade. Disponível para o mob que está agindo em `act` de `mob_ai` e em `start`, `stop` e `tick` de um objetivo. Aplica junto com as outras ordens antes do movimento. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, `denied` para outra entidade e `unsupported` nos demais casos.
+Define a velocidade de uma entidade. Disponível para o mob que está agindo em `act` de `mob_ai` e em `start`, `stop` e `tick` de um objetivo. Aplica junto com as outras ordens antes do movimento. Retorna `wrong_phase` em `sense`, `can_use` e `can_continue`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_damage
 
-Causa dano a uma entidade seguindo as regras do jogo base e os provedores de combate. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno, como em `/damage`. O dano não é atribuído a um jogador: se o atacante for um jogador ou um animal domesticado ou cavalo com dono, retorna `bad_argument`. Se um jogador feriu o mob nos últimos 100 ticks, a morte ainda conta para ele, como em `/damage` no jogo base. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade e `unsupported` nos demais casos.
+Causa dano a uma entidade seguindo as regras do jogo base e os provedores de combate. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno, como em `/damage`. O dano não é atribuído a um jogador: se o atacante for um jogador ou um animal domesticado ou cavalo com dono, retorna `bad_argument`. Se um jogador feriu o mob nos últimos 100 ticks, a morte ainda conta para ele, como em `/damage` no jogo base. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_heal
 
-Cura uma entidade viva até sua vida máxima. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade e `unsupported` nos demais casos.
+Cura uma entidade viva até sua vida máxima. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_add_effect
 
-Aplica um efeito de status a uma entidade viva. Disponível em `act` de `mob_ai` para o mob que está agindo, com efeito no retorno, como em `/effect give`. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade e `unsupported` nos demais casos.
+Aplica um efeito de status a uma entidade viva. Disponível em `act` de `mob_ai` para o mob que está agindo, com efeito no retorno, como em `/effect give`. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entities_in_box
 
-Retorna em uma chamada um instantâneo de cada entidade dentro da caixa. Em `mob_ai`, primeiro vêm os jogadores e depois os mobs em ordem de atualização, como estavam no início de `sense`, antes de qualquer entidade se mover no tick. Em chamadas `combat`, segue o provedor `combat`. Nos demais casos retorna `unsupported`.
+Retorna em uma chamada um instantâneo de cada entidade dentro da caixa. Em `mob_ai`, primeiro vêm os jogadores e depois os mobs em ordem de atualização, como estavam no início de `sense`, antes de qualquer entidade se mover no tick. Em chamadas `combat`, segue o provedor `combat`. Chamadas regionais normais listam jogadores por ordem de entrada e as demais entidades por ID.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## entity_remove_effect
 
-Retira um efeito de status de uma entidade viva. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade e `unsupported` nos demais casos.
+Retira um efeito de status de uma entidade viva. Em `act` de `mob_ai`, vale para o mob que está agindo e é aplicado no retorno. Retorna `wrong_phase` em `sense` e `goal`, `denied` para outra entidade. Chamadas regionais normais enfileiram esta operação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

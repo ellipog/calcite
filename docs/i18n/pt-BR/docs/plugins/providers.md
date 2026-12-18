@@ -383,6 +383,14 @@ Reivindique `minecraft:water` ou `minecraft:lava`, incluindo a água em blocos a
 
 Delegar ao vanilla retorna um marcador sem alterar o mundo. O servidor aplica a resposta final uma vez e usa o vanilla se a resposta falhar ou for inválida. Pós-processamento de chunks, colunas de bolhas, ticks aleatórios de lava e correntes de entidades não chamam este provedor.
 
+## Busca de caminhos {#pathfinding}
+
+`provider_call_vanilla` e `provider_call_next` após a última reivindicação retornam um único byte zero como marcador do vanilla, não um caminho. O plugin pode repassar ou substituir o marcador, mas não pode inspecionar nem modificar o caminho vanilla. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se a resposta final for o marcador, se a chamada falhar ou se a resposta for inválida. Uma substituição válida não executa a busca. `node_cost` só atua em buscas que `find_path` não intercepta.
+
+Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. Buscas com vários objetivos mantêm o comportamento vanilla.
+
+`find_path` retorna pontos `BlockPos` em ordem ou uma resposta vazia se não houver caminho. `node_cost` substitui a penalidade vanilla de um candidato. Um valor negativo bloqueia o nó. Para delegar, chame `provider_call_next` ou `provider_call_vanilla` com a entrada original.
+
 ## Provedores {#providers}
 
 Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
@@ -407,7 +415,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
 
 Reivindique uma categoria como `minecraft:monster` para `natural`, ou `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` para `special`. Ambas as operações retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para vanilla. Use `provider_claim_ops` para ativar `caps` e alterar os limites globais, regionais ou locais de uma categoria. Reivindique `minecraft:spawner` ou `minecraft:trial_spawner` para delegar, pular ou substituir SpawnData em um ciclo ou tentativa. Carrinhos e a geração inicial de criaturas de chunks ficam de fora.
 

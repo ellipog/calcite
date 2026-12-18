@@ -383,6 +383,14 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 委托给原版只返回标记，不会修改世界。服务端仅应用一次最终结果，调用失败或结果无效时使用原版行为。区块后处理、气泡柱、熔岩随机刻和推动实体的水流不会调用此提供者。
 
+## 路径搜索 {#pathfinding}
+
+调用 `provider_call_vanilla`，或在最后一项声明中调用 `provider_call_next`，会返回单个零字节作为原版标记，而不是路径。插件可以转发或替换该标记，但不能查看或修改原版路径。调用链返回后，如果最终结果是该标记、调用发生故障或结果无效，服务端才执行一次不应用自定义代价的原版搜索。有效的替换结果不会触发搜索。`node_cost` 只为未被 `find_path` 拦截的搜索定价。
+
+以替换或包装模式为一种生物声明 `pathfinding`。用 `provider_claim_ops` 选择 `find_path`、`node_cost` 或两者。多目标搜索保持原版行为。
+
+`find_path` 返回按顺序排列的 `BlockPos` 路径点；没有路径时返回空结果。`node_cost` 替换候选节点的原版惩罚值。负值会阻止经过该节点。要委托处理，请传入原始输入调用 `provider_call_next` 或 `provider_call_vanilla`。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
@@ -407,7 +415,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
 
 为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。矿车及区块生成时的刷怪不在此范围内。
 

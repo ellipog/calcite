@@ -82,6 +82,6 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `text_plain` | 组件的纯文本。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
 
-宿主尚未实现：`scratch_free`、`server_protocol`、`server_game_version`、`id_in_tag`。它们返回 `unsupported`。
+宿主尚未实现：`server_protocol`、`server_game_version`、`id_in_tag`。它们返回 `unsupported`。
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

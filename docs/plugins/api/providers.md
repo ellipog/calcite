@@ -61,8 +61,8 @@ Path searches and node costs for mobs.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Finds a path. | The op ID, the mob's handle as a little-endian `u64`, then the goal as a `BlockPos`. | The path as `BlockPos` records, or nothing if there's none. |
-| `node_cost` | 1 | Prices one node of a search. | The op ID, the mob's handle as a little-endian `u64`, then a `BlockPos`. | A little-endian `f32` cost, or negative to block the node. |
+| `find_path` | 0 | Replaces a single-goal search. Multi-goal searches stay vanilla. Delegation to vanilla returns a marker, not a path plugins can inspect or modify. After the chain returns, the server runs one unpriced vanilla search on the marker, a fault, or an invalid answer. A valid replacement skips the search. | The op ID, the mob's handle as a little-endian `u64`, then the goal as a `BlockPos`. | Ordered `BlockPos` records, an empty answer for no path, or a single zero byte to delegate to vanilla. |
+| `node_cost` | 1 | Replaces the vanilla malus for a candidate node of a claimed mob's single-goal search, only if `find_path` does not intercept the search. | The op ID, the mob's handle as a little-endian `u64`, then a `BlockPos`. | A finite little-endian `f32` cost, or a negative value to block the node. |
 
 ## spawning
 

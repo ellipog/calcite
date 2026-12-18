@@ -61,8 +61,8 @@ Búsquedas de rutas y costes de nodos para criaturas.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Busca una ruta. | ID de operación, identificador de la criatura como `u64` little-endian y objetivo como `BlockPos`. | La ruta como registros `BlockPos`, o nada si no existe. |
-| `node_cost` | 1 | Calcula el coste de un nodo de la búsqueda. | ID de operación, identificador de la criatura como `u64` little-endian y luego un `BlockPos`. | Coste como `f32` little-endian. Un valor negativo bloquea el nodo. |
+| `find_path` | 0 | Reemplaza una búsqueda de un solo objetivo. Las búsquedas con varios objetivos conservan el comportamiento vanilla. Delegar en vanilla devuelve un marcador, no una ruta que el plugin pueda inspeccionar o modificar. Al terminar la cadena, el servidor ejecuta una sola búsqueda vanilla sin costes personalizados ante el marcador, un fallo o una respuesta inválida. Una sustitución válida evita la búsqueda. | ID de operación, identificador de la criatura como `u64` little-endian y objetivo como `BlockPos`. | Registros `BlockPos` en orden, una respuesta vacía si no hay ruta o un único byte cero para delegar en vanilla. |
+| `node_cost` | 1 | Reemplaza la penalización vanilla de un nodo candidato en una búsqueda de un solo objetivo de una criatura reclamada. Solo interviene si `find_path` no intercepta la búsqueda. | ID de operación, identificador de la criatura como `u64` little-endian y luego un `BlockPos`. | Coste finito como `f32` little-endian. Un valor negativo bloquea el nodo. |
 
 ## spawning
 
