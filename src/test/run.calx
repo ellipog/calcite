@@ -31,6 +31,7 @@ import std.process.{Command, Output, exit, processors}
 import std.regex.{Regex}
 import std.thread.{Task}
 import std.time.{Instant}
+import src.test.support.stack_depth_weights.{stack_depth_ms}
 import tools.ci_suite_groups.{classify_all_test_groups, has_public_main, test_group}
 import tools.clx585.{config_from_env, run_command_with_retry}
 import tools.repo.{die, exe, find_calx, platform, root, under}
@@ -129,20 +130,16 @@ fn run_weight(stem: String) -> u64 {
     return 100
 }
 
+const STACK_DEPTH_SCALE: u64 = 5
+
 // Mode-aware runtime weight overrides (in ms) calibrated from CI and local measurements.
 // Kept separate from `run_weight` so new entries added there continue to merge cleanly
 // and remain honored before prefix fallbacks.
 fn mode_run_weight(stem: String, release: bool, stack_depth: bool = false) -> u64 {
     if stack_depth and not release {
-        // Relative costs in the instrumented suite; ordinary debug timings underweight these.
-        let hooked: u64 = match stem {
-            "cal_1795" => 135000,
-            "plugin_service_calls" => 130000,
-            "plugin_goals" => 110000,
-            "plugin_block_break" => 75000,
-            _ => 0,
-        }
-        if hooked > 0 { return hooked }
+        // Keep the existing scale for shard bias, batching and unmeasured tests.
+        let hooked = stack_depth_ms(stem.copy())
+        if hooked > 0 { return hooked / STACK_DEPTH_SCALE }
     }
     let fixed: u64 = match stem {
         // Split heavy suites: item_save_depth, plugin_homes, plugin_terrain_*, and refs_saved_*.
@@ -1031,25 +1028,31 @@ fn ci_shards_cover_each_test_once() {
 }
 
 @test
-fn stack_depth_distributes_the_slowest_instrumented_tests() {
-    let slow: List<String> = ["cal_1795", "plugin_service_calls", "plugin_goals", "plugin_block_break"]
+fn stack_depth_shards_fit_the_instrumented_budget() {
     let tests = discover_tests([false], true)
     var seen = Set<String>()
-    for k in 1..4 {
-        let args = Args.parse_from(["--mode", "debug", "--stack-depth", "--shard", "{k}/3"])!
+    for k in 1..5 {
+        let args = Args.parse_from(["--mode", "debug", "--stack-depth", "--shard", "{k}/4"])!
         let (_, _, _, mine) = select_shard(args, tests, true)
-        let heavy = mine.filter(|t| slow.contains(t.stem))
-        assert(heavy.len() > 0 and heavy.len() <= 2, "{heavy.len()} slow stack tests on shard {k}")
-        let bins = heavy.map(|_| String("suite"))
-        let tasks = build_tasks(heavy, bins, false, true)
+        let bins = mine.map(|t| if t.is_pub { String("suite") } else { String() })
+        let tasks = build_tasks(mine, bins, false, true)
+        var workers: List<u64> = [0, 0, 0, 0]
         for task in tasks {
-            assert(task.items.len() == 1)
-            let stem = task.items[0].stem.copy()
-            assert(not seen.contains(stem), "{stem} in multiple stack shards")
-            seen.insert(stem)
+            var worker = 0usize
+            for i in 1..workers.len() {
+                if workers[i] < workers[worker] { worker = i }
+            }
+            for item in task.items {
+                assert(not seen.contains(item.stem), "{item.stem} in multiple stack depth shards")
+                seen.insert(item.stem.copy())
+                workers[worker] += mode_run_weight(item.stem.copy(), false, true) * STACK_DEPTH_SCALE
+            }
         }
+        workers.sort()
+        // Reserve seven minutes for job setup, fixtures, suite build and upload.
+        assert(workers[3] + 420000 < 1920000, "stack depth shard {k} needs {workers[3]} test-ms")
     }
-    assert(seen.len() == slow.len())
+    assert(seen.len() == tests.len())
 }
 
 pub fn main() {
