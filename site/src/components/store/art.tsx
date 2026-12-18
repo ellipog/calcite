@@ -4,6 +4,7 @@
 // emblem over its banner, and an account's identicon.
 
 import { useEffect, useRef } from 'react';
+import { avatarPattern } from '@/lib/store/creators';
 import { objectPosition, type BannerArt, type Image, type Listing } from '@/lib/store/listing';
 
 // Each plate's sky top, horizon, light, then its far, middle and near ground.
@@ -164,16 +165,9 @@ export function Banner({ listing, scene }: { listing: Listing; scene?: Image }) 
 }
 
 /** A 7 by 7 mirrored identicon, coloured from the account. */
-export function Avatar({ seed: from }: { seed: string }) {
-	let seed = [...from].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0);
-	const hue = seed % 360;
-	const blocks: string[] = [];
-	for (let y = 1; y < 6; y++) {
-		for (let x = 1; x < 4; x++) {
-			seed = (seed * 16807) % 2147483647;
-			if (seed % 2) blocks.push(`M${x} ${y}h1v1h-1zM${6 - x} ${y}h1v1h-1z`);
-		}
-	}
+export function Identicon({ seed: from }: { seed: string }) {
+	const { hue, cells } = avatarPattern(from);
+	const blocks = cells.map(([x, y]) => `M${x} ${y}h1v1h-1zM${6 - x} ${y}h1v1h-1z`);
 	return (
 		<svg className="avatar" aria-hidden="true" viewBox="0 0 7 7" shapeRendering="crispEdges" fill={`hsl(${hue},52%,44%)`}>
 			<rect width="7" height="7" fill={`hsl(${hue},51%,93%)`} />

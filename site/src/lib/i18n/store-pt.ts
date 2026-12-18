@@ -439,6 +439,8 @@ export const STORE_PT: StoreDict = {
 			revoke: 'Revogar',
 			confirmRevoke: 'Revogar chave',
 			keyIssued: 'Chave criada',
+			revealKey: 'Mostrar',
+			hideKey: 'Ocultar',
 			keyRevoked: 'Chave revogada',
 			tools: 'Ferramentas',
 			required: 'Argumentos obrigatórios',

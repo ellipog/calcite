@@ -36,7 +36,8 @@ import {
 } from '@/lib/store/studio';
 import { directoryText } from '@/lib/store/safe';
 import { Requirement } from '../admin/shell';
-import { Avatar, Backdrop } from '../art';
+import { Backdrop } from '../art';
+import { Avatar } from '../avatar';
 import { useStore } from '../context';
 import { Icon } from '../icons';
 import { Player } from '../player';
@@ -372,7 +373,7 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 				{p.draft?.summary && <p>{p.draft.summary}</p>}
 				{tags.length > 0 && <small>{tags.join(' · ')}</small>}
 				<span className="creator">
-					<Avatar seed={`${account.provider}:${account.account_id}`} />
+					<Avatar account={account} />
 					<span>{profile.name || fill(d.admin.account, { provider: d.admin.providers[account.provider], id: account.account_id })}</span>
 				</span>
 			</div>

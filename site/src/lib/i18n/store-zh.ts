@@ -434,6 +434,8 @@ export const STORE_ZH: StoreDict = {
 			revoke: '撤销',
 			confirmRevoke: '撤销密钥',
 			keyIssued: '已创建密钥',
+			revealKey: '显示',
+			hideKey: '隐藏',
 			keyRevoked: '已撤销密钥',
 			tools: '工具',
 			required: '必填参数',

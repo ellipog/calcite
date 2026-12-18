@@ -6,10 +6,11 @@ import { StoreProvider } from '@/components/store/context';
 import { CreatorPage } from '@/components/store/creators';
 import { Rich } from '@/components/store/rich';
 import { projectMetadata } from '@/components/store/routes';
+import { IssuedKey } from '@/components/store/studio/publishing';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
 import { catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
-import { avatarOf, creatorsOf, displayName, publisherOf } from '@/lib/store/creators';
+import { avatarOf, creatorsOf, displayName, githubAvatar, publisherOf } from '@/lib/store/creators';
 import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
@@ -467,6 +468,22 @@ test('creators group the catalogue by publisher, most downloaded first', () => {
 	assert.deepEqual(avatarOf(RECORD.publisher), a);
 	assert.ok(a.hue >= 0 && a.hue < 360 && a.cells.every(([x, y]) => x >= 1 && x <= 3 && y >= 1 && y <= 5));
 	assert.notDeepEqual(avatarOf({ provider: 'github', account_id: '4243' }), a);
+});
+
+test('GitHub avatars use the verified account ID on a fixed host', () => {
+	assert.equal(githubAvatar({ provider: 'github', account_id: '4242' }), 'https://avatars.githubusercontent.com/u/4242?s=192&v=4');
+	assert.equal(githubAvatar({ provider: 'github', account_id: '4242/other' }), null);
+	assert.equal(githubAvatar({ provider: 'other', account_id: '4242' }), null);
+});
+
+test('a newly issued creator key starts masked with reveal and copy controls', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	const token = 'synthetic-key-value';
+	const html = renderToStaticMarkup(createElement(StoreProvider, store, createElement(IssuedKey, { value: token })));
+	assert.ok(!html.includes(token));
+	assert.match(html, /value="••••••••••••••••"/);
+	assert.match(html, />Reveal<\/button>/);
+	assert.match(html, />Copy<\/button>/);
 });
 
 test('a creator page shows the profile as text, with tabs only when there are both kinds', () => {

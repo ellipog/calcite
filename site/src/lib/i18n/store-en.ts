@@ -348,6 +348,8 @@ export interface StudioDict {
 		revoke: string;
 		confirmRevoke: string;
 		keyIssued: string;
+		revealKey: string;
+		hideKey: string;
 		keyRevoked: string;
 		tools: string;
 		required: string;
@@ -790,6 +792,8 @@ export const STORE_EN: StoreDict = {
 			revoke: 'Revoke',
 			confirmRevoke: 'Revoke key',
 			keyIssued: 'Key created',
+			revealKey: 'Reveal',
+			hideKey: 'Hide',
 			keyRevoked: 'Key revoked',
 			tools: 'Tools',
 			required: 'Required arguments',

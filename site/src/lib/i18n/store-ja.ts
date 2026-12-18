@@ -434,6 +434,8 @@ export const STORE_JA: StoreDict = {
 			revoke: '取り消し',
 			confirmRevoke: 'キーを取り消す',
 			keyIssued: 'キーを作成しました',
+			revealKey: '表示',
+			hideKey: '非表示',
 			keyRevoked: 'キーを取り消しました',
 			tools: 'ツール',
 			required: '必須の引数',

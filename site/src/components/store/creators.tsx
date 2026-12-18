@@ -8,26 +8,14 @@ import { useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { STORE_BASE, STUDIO, type Tab } from '@/lib/store/config';
-import { avatarOf, CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
-import type { Account } from '@/lib/store/listing';
+import { CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
 import { count, number } from '@/lib/store/format';
 import { hostOf } from '@/lib/store/safe';
+import { Avatar } from './avatar';
 import { Card } from './card';
 import { useStore } from './context';
 import { Icon } from './icons';
 import { useSaved } from './prefs';
-
-export function Avatar({ account }: { account: Account }) {
-	const { hue, cells } = avatarOf(account);
-	return (
-		<svg className="avatar" aria-hidden="true" viewBox="0 0 7 7" shapeRendering="crispEdges" fill={`hsl(${hue},52%,44%)`}>
-			<rect width="7" height="7" fill={`hsl(${hue},51%,93%)`} />
-			{cells.map(([x, y]) => (
-				<path key={`${x},${y}`} d={`M${x} ${y}h1v1h-1zM${6 - x} ${y}h1v1h-1z`} />
-			))}
-		</svg>
-	);
-}
 
 function Out({ href, children }: { href: string; children: React.ReactNode }) {
 	return (
