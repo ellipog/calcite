@@ -160,6 +160,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 ブロックの `on_neighbor`、`on_tick`、`on_random_tick`、`on_place` の関数は遅延を返し、なければ 0 を返します。`on_use` とエンティティの `on_interact` は使用を処理したかどうかを返し、`on_break` とエンティティの `on_tick` は何も返しません。
 
+カスタムブロックは `block_entity` でブロックエンティティの種類を指定します。その種類を `ticks: 1b` にすると、登録したプラグインは、対象がティック可能な各ティックで、ブロックエンティティの順序どおりに呼び出されます。ターゲットは種類のエントリーハンドル、入力は `BLOCK_CALLBACK_TICK` に続く `BlockTickCall` で、応答は空にします。保存データには `block_entity_nbt_read` と `block_entity_nbt_merge` を使用します。既定の `sync: 1b` では、その種類のリマップかバニラ表示を持つクライアントに、変更データとチャンクの初期データが送信されます。
+
 ## クライアント {#clients}
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。

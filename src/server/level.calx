@@ -91,6 +91,10 @@ import world.portal.{PortalLevel}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
+import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.registries.{Def as PluginDef, PluginRegistries}
+import world.block_entity_ticks.{PLUGIN_TICKER}
+import world.block_entity_updates.{custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
@@ -1927,6 +1931,7 @@ fn read_owner_slots_follow_layout() {
 }
 
 pub struct Level {
+    pub custom_block_entities: Shared<PluginRegistries>? = none
     pub straw_leave_default: bool = false
     pub straw_leave_biomes: List<bool?> = List<bool?>()
     terrain_trial: (Shared<Owners>, TerrainLoan)? = none
@@ -8457,6 +8462,18 @@ impl Level {
         let saved = self.columns.block_entities[k][pos].copy()
         let kind = kind_of(saved.copy()) else return false
         let Tag.Compound(before) = saved else return false
+        if self.custom_block_entity_id(kind.copy()) != none {
+            var after = tag.copy()
+            for key in ["id", "x", "y", "z", "keepPacked"] {
+                if let value = before.find(key) { after.insert(String(key), value.copy()) }
+                else { _ = after.remove(String(key)) }
+            }
+            if Tag.Compound(after.copy()) == Tag.Compound(before.copy()) { return false }
+            self.columns.block_entities[k].insert(pos, Tag.Compound(after))
+            self.touched(k)
+            self.block_updated(x, y, z)
+            return true
+        }
         self.note_listener_data(pos, kind.copy(), tag)
         var across: bool? = none
         if let state = self.block_state(x, y, z) {
@@ -10994,7 +11011,7 @@ impl Level {
         while let at = self.resume_block_entities() {
             let (x, y, z) = at
             let ticker = self.ticker_kind_at(x, y, z)
-            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and not self.stopped_for_push and not self.stopped_for_drops {
+            if ticker != BEEHIVE_TICKER and ticker != CONDUIT_TICKER and ticker != BELL_TICKER and ticker != PLUGIN_TICKER and not self.stopped_for_push and not self.stopped_for_drops {
                 self.spawners_ticked.push(at)
             }
         }
@@ -11982,6 +11999,14 @@ impl Level {
             let was_first = t.first
             self.tickers[cur_idx].first = false
             self.tickers[cur_idx].logged_invalid = false
+            if ticker == PLUGIN_TICKER {
+                if let id = self.custom_block_entity_id(f.block_entity_name(t.kind)) {
+                    self.queue.push(QueueEntry.BlockEntityTick(t.pos, state, id))
+                    self.ticker_at = i
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
+                continue
+            }
             // Fast path for hopper cooldown countdown (7 of every 8 active ticks): put cooling
             // hoppers into the 16-slot timing wheel so subsequent cooldown ticks are O(0).
             if ticker == HOPPER_TICKER and not self.profile_be {
@@ -12662,7 +12687,7 @@ impl Level {
             return
         }
         self.debug_listener_came(pos, kind.copy())
-        let ticker = ticker_of(f, sky, kind, state)
+        let ticker = self.block_entity_ticker(f, sky, kind, state)
         if ticker == NO_TICKER {
             return
         }
@@ -12688,7 +12713,7 @@ impl Level {
         let shared = some_env else return
         let Env { sky_light: sky, .. } = shared.value
         let kind = f.block_entity_kind(f.block(state)) else return
-        let ticker = ticker_of(f, sky, kind, state)
+        let ticker = self.block_entity_ticker(f, sky, kind, state)
         let p = pos.pack()
         // A campfire's recipe check is its ticker's, a new one each time `CampfireBlock.getTicker`
         // gives one, so what it last cooked by goes (CAL-711).
@@ -12706,6 +12731,29 @@ impl Level {
         if self.full(unpacked(k)) {
             self.add_ticker(pos, f.block_entity_type(f.block(state)), ticker)
         }
+    }
+
+    fn block_entity_ticker(self, f: Facts, sky: bool, kind: String, state: u32) -> i32 {
+        if let regs = self.custom_block_entities {
+            if let entry = regs.value.named(REGISTRY_BLOCK_ENTITY_TYPE, kind.copy()) {
+                if let PluginDef.BlockEntity(def) = entry.def {
+                    return if def.ticks { PLUGIN_TICKER } else { NO_TICKER }
+                }
+            }
+        }
+        return ticker_of(f, sky, kind, state)
+    }
+
+    fn custom_block_entity_id(self, kind: String) -> u32? {
+        let regs = self.custom_block_entities else return none
+        return regs.value.resolve(REGISTRY_BLOCK_ENTITY_TYPE, kind)
+    }
+
+    fn fresh_block_entity(self, f: Facts, kind: String, state: u32) -> JavaHashMap<String, Tag>? {
+        if self.custom_block_entity_id(kind.copy()) != none {
+            return some(JavaHashMap<String, Tag>())
+        }
+        return fresh_data(f, kind, state)
     }
 
     // What the block entity at the place `p`, packed, kept unsaved, which a new one there, or the
@@ -14314,7 +14362,15 @@ impl Level {
             let (_, _, _, hit) = brushed
             hits.insert(p, hit)
         }
-        return block_entity_infos(map, active, hits, self.block_entity_ids, self.shared_items)
+        let custom = if let regs = self.custom_block_entities {
+            var synced = Map<String, i32>()
+            for e in regs.value.custom(REGISTRY_BLOCK_ENTITY_TYPE) {
+                let PluginDef.BlockEntity(def) = e.def else continue
+                if def.sync { synced.insert(e.name.copy(), i32.wrap(e.id)) }
+            }
+            some(synced)
+        } else { none }
+        return block_entity_infos(map, active, hits, self.block_entity_ids, self.shared_items, custom)
     }
 
     /// `BlockEntity.getUpdatePacket` of the block entity at x, y, z, where its block, `state`, has
@@ -14346,7 +14402,8 @@ impl Level {
             return none
         }
         let kind = f.block_entity_kind(f.block(state)) else return none
-        if not sends_update_packet(kind.copy()) {
+        let custom = self.custom_block_entity_id(kind.copy())
+        if custom == none and not sends_update_packet(kind.copy()) {
             return none
         }
         var tag = self.read_block_entity(k, pos)
@@ -14355,6 +14412,10 @@ impl Level {
             tag = self.read_block_entity(k, pos)
         }
         let saved = tag else return none
+        if let id = custom {
+            let Tag.Compound(tags) = saved else return none
+            return self.custom_block_entities!.value.block_entity_update(id, pos, custom_update_tag(tags))
+        }
         let tags = match saved {
             Tag.Compound(m) => m.copy(),
             _ => return none,
@@ -15148,7 +15209,7 @@ impl Level {
         if kind == "minecraft:piston" {
             return
         }
-        let made = fresh_data(f, kind.copy(), state) else {
+        let made = self.fresh_block_entity(f, kind.copy(), state) else {
             self.report("A fresh {kind}")
             return
         }
@@ -20705,7 +20766,7 @@ impl Level {
                 lines.push(Entry.warn("Tried to load a block entity for block {state_text} but failed at location BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"))
                 return none
             }
-            let data = fresh_data(f, kind.copy(), state) else {
+            let data = self.fresh_block_entity(f, kind.copy(), state) else {
                 missing.push("A fresh {kind}")
                 return some(t.copy())
             }
@@ -20726,6 +20787,7 @@ impl Level {
     fn loaded_from_disk(self, f: Facts, saved: own Tag, state: u32, pos: BlockPos, lines: mut List<Entry>) -> Tag {
         let items = self.shared_items.copy() else return saved
         let kind = kind_of(saved.copy()) else return saved
+        if self.custom_block_entity_id(kind.copy()) != none { return saved }
         let Tag.Compound(before) = saved else return saved
         var problems = List<String>()
         let trial_loot = self.loot.copy()
