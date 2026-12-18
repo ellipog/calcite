@@ -33,7 +33,7 @@ import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
@@ -44,7 +44,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, services_at}
 import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -86,8 +86,8 @@ import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_TRADE_OFFERS}
-import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
-import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, spawning_handler, spawning_targets}
+import plugin.abi_v1.{PROVIDER_SPAWNING}
+import plugin.spawning.{SPAWNING_OPS, spawning_handler, spawning_routes}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
@@ -97,6 +97,7 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale, dynamic_worlds_need_journal_support}
+import server.link.{Link}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
 import std.fs.{FileLock, kind as file_kind, list, read_text}
@@ -256,6 +257,8 @@ pub enum Problem {
     Untrusted(String)
     /// Nothing here runs it: no library for this system, and no runtime for what it has.
     NoRuntime(String)
+    /// This server's target and the builds present in a bundle it cannot run.
+    NoBundleBuild(String, List<String>)
     /// It's source, and `compile-source-plugins` is off.
     CompileDisabled
     /// Its build failed, with what calx said.
@@ -2438,6 +2441,7 @@ pub struct PluginHost {
     pub spawns: List<SpawnOrder> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
+    pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
     pub permission_tick: u64 = 0
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
@@ -3483,6 +3487,10 @@ impl PluginHost {
         return out
     }
 
+    pub fn may_have_spawning_claims(self) -> bool {
+        return self.spawning_dirty or self.spawning_chains != none
+    }
+
     pub fn spawning_claim_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
         if not self.spawning_dirty { return self.spawning_chains.copy() }
         self.spawning_dirty = false
@@ -3499,7 +3507,11 @@ impl PluginHost {
             self.spawning_chains = none
             return none
         }
-        let keys = spawning_targets()
+        let routes = spawning_routes()
+        var keys = List<String>()
+        for (key, _) in routes {
+            if not keys.contains(key.copy()) { keys.push(key.copy()) }
+        }
         var current = List<Notice>()
         for c in selection.op_conflicts(keys.copy(), SPAWNING_OPS, enabled) {
             let notice = Notice.SpawningConflict(c.target.copy(), c.winner.copy(), c.others.copy())
@@ -3509,8 +3521,7 @@ impl PluginHost {
         self.spawning_conflicts = current
         var chains = List<List<(usize, u64)>>()
         var any = false
-        for (i, key) in keys.enumerate() {
-            let op = if i < NATURAL_TARGETS.len() { PROVIDER_SPAWNING_OP_NATURAL } else { PROVIDER_SPAWNING_OP_SPECIAL }
+        for (key, op) in routes {
             var chain = List<(usize, u64)>()
             for (slot, claim) in selection.op_chain(key.copy(), op, enabled) { chain.push((slot, claim.raw)) }
             any = any or not chain.is_empty()
@@ -4182,6 +4193,7 @@ impl PluginHost {
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
+        self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
         // The IDs and seeds a call that spawned drew are drawn for the calls after it; a call that
         // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
         if let draws = out.effects.draws.take() { self.bindings.draws = some(draws) }
@@ -4429,7 +4441,8 @@ impl PluginHost {
         // An event fired for what a client sent runs on the budget for clients, and what the
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
-        let budget = if self.client != 0 { Budget.Client } else { Budget.Tick }
+        let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
+        let budget = if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
@@ -4900,6 +4913,7 @@ impl PluginHost {
         let replay = self.settings.replays or tape.tape_replays()
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
         services.use_recovered_data(self.settings.recovered_data.copy())
+        services.player_files = tape.player_file_tape()
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
         if not replay {
@@ -5404,6 +5418,25 @@ impl PluginHost {
 
     // --- Routed calls' verdicts (CAL-1760) ---------------------------------------------------------
 
+    pub fn keep_player_files(mut self, link: mut Link) {
+        if let s = mut self.services {
+            link.keep_player_files(s.value.player_files.kept)
+            s.value.player_files.kept.clear()
+        }
+    }
+
+    pub fn player_file_problem(self) -> String? {
+        let s = self.services else return none
+        if let problem = s.value.player_files.mismatch { return some(problem.copy()) }
+        if let replay = s.value.player_files.replay {
+            let next = s.value.player_files.next
+            if next < replay.len() {
+                return some("the replay did not read plugin player file {replay[next].key}")
+            }
+        }
+        return none
+    }
+
     fn route_tape(mut self) {
         if self.routes != none { return }
         unsafe {
@@ -5848,7 +5881,7 @@ fn ready_input(c: mut Candidate, s: Settings, calx_text: String) -> NativeInput?
                     none => return none,
                 }
             } else {
-                c.problem = some(Problem.NoRuntime("{a.targets.join(", ")}"))
+                c.problem = some(Problem.NoBundleBuild(native_target(), a.build_entries.copy()))
                 return none
             }
         },

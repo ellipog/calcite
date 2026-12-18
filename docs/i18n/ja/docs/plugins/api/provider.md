@@ -230,7 +230,7 @@ int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -249,7 +249,7 @@ int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
@@ -269,7 +269,7 @@ int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -289,7 +289,7 @@ int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 183 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
@@ -308,7 +308,7 @@ int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 184 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);

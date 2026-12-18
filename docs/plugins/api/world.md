@@ -47,7 +47,7 @@ Result: `str`. The ID.
 
 ## world_create
 
-Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open.
+Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open. If the open is still being prepared, the handle can remain pending beyond the next tick.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

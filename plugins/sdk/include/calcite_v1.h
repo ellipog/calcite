@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 183u
+#define CALCITE_V1_FN_COUNT 185u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -451,6 +451,9 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_SPAWNING 4u
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_NATURAL 0u
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_SPECIAL 1u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_SPAWNER_BLOCK 2u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_TRIAL_SPAWNER 3u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_CAPS 4u
 #define CALCITE_V1_PROVIDER_COMBAT 5u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_DAMAGE 0u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_ATTACK_STRENGTH 1u
@@ -1239,6 +1242,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_merchant)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_merchant_reset)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*player_give_experience)(void* host, uint64_t ctx, uint64_t player, int32_t points);
+    int32_t (*player_data_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_data_write)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
     int32_t (*storage_file_read)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*storage_file_replace)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
     int32_t (*storage_file_rename)(void* host, uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -1407,8 +1412,8 @@ CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx
 /* A world's dimension ID. (ID 52) */
 CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
 /* Creates or loads a world at run time. The returned handle starts pending. Query it with
- * `world_open_state`; the world is published at the first tick barrier after a successful open.
- * (ID 53)
+ * `world_open_state`; the world is published at the first tick barrier after a successful open. If
+ * the open is still being prepared, the handle can remain pending beyond the next tick. (ID 53)
  */
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this
@@ -1485,8 +1490,8 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. (ID 70) */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
-/* Opens a container screen backed by no block, whose clicks come to the plugin as
- * `inventory_click` events. (ID 71)
+/* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
+ * without moving items. (ID 71)
  */
 CALCITE_V1_IMPORT("inventory_open_virtual") int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
 /* Builds an item stack, checking its data components against their codecs. (ID 72) */
@@ -1956,15 +1961,23 @@ CALCITE_V1_IMPORT("player_merchant_reset") int32_t calcite_v1_player_merchant_re
  * again. (ID 177)
  */
 CALCITE_V1_IMPORT("player_give_experience") int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
-/* Reads a regular file in the current store. A missing file returns not_found. (ID 178) */
+/* Reads the calling plugin's saved player record without requiring a live player. Does not read
+ * session data. (ID 178)
+ */
+CALCITE_V1_IMPORT("player_data_read") int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Writes the calling plugin's saved player record, even for a UUID that has never joined. Does not
+ * create a player profile or session. (ID 179)
+ */
+CALCITE_V1_IMPORT("player_data_write") int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+/* Reads a regular file in the current store. A missing file returns not_found. (ID 180) */
 CALCITE_V1_IMPORT("storage_file_read") int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
-/* Atomically replaces a regular file in the current store. (ID 179) */
+/* Atomically replaces a regular file in the current store. (ID 181) */
 CALCITE_V1_IMPORT("storage_file_replace") int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
-/* Atomically moves a regular file within the current store. (ID 180) */
+/* Atomically moves a regular file within the current store. (ID 182) */
 CALCITE_V1_IMPORT("storage_file_rename") int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
-/* Removes a regular file in the current store. (ID 181) */
+/* Removes a regular file in the current store. (ID 183) */
 CALCITE_V1_IMPORT("storage_file_remove") int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
-/* Makes a store file or directory durable. (ID 182) */
+/* Makes a store file or directory durable. (ID 184) */
 CALCITE_V1_IMPORT("storage_file_sync") int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
