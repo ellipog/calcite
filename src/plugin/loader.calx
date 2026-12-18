@@ -134,6 +134,7 @@ pub struct Settings {
     pub trusted_source: List<String> = List<String>()
     /// `trusted-plugins`.
     pub trusted: List<String> = List<String>()
+    pub require_trusted: bool = false
     /// `wasm-plugins` (CAL-2091): the plugins that run their `plugin.wasm` even where they have a
     /// native build or aren't trusted, refused where they have none; and with `*`, `wasm_all`,
     /// every other plugin that has one, the rest loading as they would without it.
@@ -330,6 +331,7 @@ pub enum Notice {
     /// A plugin, by ID, that `wasm-plugins=*` would run as WASM has no `plugin.wasm`, so it runs
     /// its native build (CAL-2091).
     RunsNative(String)
+    AutoNative(String)
     UnknownWasmPlugin(String)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
@@ -2979,20 +2981,20 @@ impl PluginHost {
                 continue
             }
             var art = a.copy()
-            let pick = pick_wasm(mut art, m.id.copy(), self.settings)
+            let trusted = policy.is_trusted(m.id.copy())
+            let pick = pick_wasm(mut art, m.id.copy(), self.settings, trusted)
             if pick == WasmPick.Missing {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.NoWasmBuild))
                 refused += 1
                 continue
             }
-            let trusted = policy.is_trusted(m.id.copy())
-            if not trusted and (art.kind == Kind.Native or not art.native_entry.is_empty()) {
+            if self.settings.require_trusted and not trusted and prebuilt_native(art) {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.UntrustedBinary))
                 refused += 1
                 continue
             }
             if peek_native and art.kind == Kind.Native and art.manifest == none {
-                if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted) {
+                if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted or not self.settings.require_trusted) {
                     if let ok(v) = Version.parse(d.version.copy()) {
                         m.version = v
                     }
@@ -3056,7 +3058,7 @@ impl PluginHost {
                 if map_native {
                     if let ready = input {
                         let id = c.manifest.id.copy()
-                        match MappedLib.open(ready, id, c.trusted, s.trusted_source.contains(id.copy())) {
+                        match MappedLib.open(ready, id, native_authorized(c.artifact, s, c.trusted), s.trusted_source.contains(id.copy())) {
                             ok(lib) => c.mapped = some(lib),
                             err(e) => c.problem = some(open_problem(e)),
                         }
@@ -3262,7 +3264,9 @@ impl PluginHost {
             self.posts.extend(out.effects.posts)
             p.enabled = true
             let total = p.ready_micros + p.load_micros
-            if c.wasm_missed and runtime == "native" {
+            if runtime == "native" and not c.trusted and prebuilt_native(c.artifact) {
+                self.notices.push(Notice.AutoNative(id.copy()))
+            } else if c.wasm_missed and runtime == "native" {
                 self.notices.push(Notice.RunsNative(id.copy()))
             }
             self.notices.push(Notice.Loaded(id.copy(), "{p.manifest.version}", runtime, total))
@@ -6083,12 +6087,11 @@ enum WasmPick {
     Native
 }
 
-// What `wasm-plugins` in `s` makes of plugin `id`, found as `a`, and `a` as it then loads: a
-// bundle made to run its `plugin.wasm` drops its native library and its source, so it's neither
-// refused as an untrusted binary nor mapped or built, at boot and on a reload alike.
-fn pick_wasm(a: mut Artifact, id: String, s: Settings) -> WasmPick {
+// A bundle selected for WASM drops its native library and source at boot and on reload.
+fn pick_wasm(a: mut Artifact, id: String, s: Settings, trusted: bool) -> WasmPick {
     let named = s.wasm_only.contains(id)
-    if not named and not s.wasm_all {
+    let prefer = not s.require_trusted and not trusted and a.kind == Kind.Bundle and a.wasm and prebuilt_native(a)
+    if not named and not s.wasm_all and not prefer {
         return WasmPick.Unchanged
     }
     if a.kind == Kind.Wasm {
@@ -6100,6 +6103,14 @@ fn pick_wasm(a: mut Artifact, id: String, s: Settings) -> WasmPick {
         return WasmPick.Wasm
     }
     return if named { WasmPick.Missing } else { WasmPick.Native }
+}
+
+fn prebuilt_native(a: Artifact) -> bool {
+    return a.kind == Kind.Native or not a.native_entry.is_empty()
+}
+
+fn native_authorized(a: Artifact, s: Settings, trusted: bool) -> bool {
+    return trusted or (not s.require_trusted and prebuilt_native(a))
 }
 
 // Whether candidate `c` is source to build, which `s` lets it be, or its problem where it isn't.
@@ -6652,11 +6663,11 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
         return (r, calx_text)
     }
     var c = chosen!
-    if pick_wasm(mut c.artifact, id.copy(), s) == WasmPick.Missing {
+    if pick_wasm(mut c.artifact, id.copy(), s, c.trusted) == WasmPick.Missing {
         r.problem = some(Problem.NoWasmBuild)
         return (r, calx_text)
     }
-    if not c.trusted and (c.artifact.kind == Kind.Native or not c.artifact.native_entry.is_empty()) {
+    if s.require_trusted and not c.trusted and prebuilt_native(c.artifact) {
         r.problem = some(Problem.UntrustedBinary)
         return (r, calx_text)
     }
@@ -6873,7 +6884,7 @@ impl PluginHost {
         }
         self.count_mapping(r.id.copy())
         r.mapped = true
-        if let ok(some(d)) = peek(copied, r.id.copy(), r.trusted) {
+        if let ok(some(d)) = peek(copied, r.id.copy(), r.trusted or not self.settings.require_trusted) {
             if let ok(v) = Version.parse(d.version.copy()) {
                 if let m = mut r.manifest { m.version = v }
             }
@@ -6937,7 +6948,7 @@ impl PluginHost {
         if let input = r.input.copy() {
             // Mapped from here on, part way or whole, so it counts whether the open works or not.
             if not r.mapped { self.count_mapping(id.copy()) }
-            let mapped = match MappedLib.open(input, id.copy(), r.trusted, self.settings.trusted_source.contains(id.copy())) {
+            let mapped = match MappedLib.open(input, id.copy(), native_authorized(a, self.settings, r.trusted), self.settings.trusted_source.contains(id.copy())) {
                 ok(lib) => lib,
                 err(e) => return self.refused(r, from, open_problem(e)),
             }

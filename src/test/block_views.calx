@@ -21,7 +21,7 @@ import plugin.registries.{Def, PluginRegistries, state_values}
 import protocol.common.{ClientboundUpdateTags, RegistryTags, TagIds}
 import protocol.play.{ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, SentStat}
 import protocol.state.{State}
-import protocol.wire.{Writer}
+import protocol.wire.{Reader, Writer}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -29,7 +29,9 @@ import server.chunk_jobs.{ChunkContext, Loaded}
 import server.client_ids.{client_packet, mapped, shares_view}
 import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
 import server.log.{Entry}
+import server.network.{send_waiting_chunks_for_test}
 import server.sending.{Compressed}
+import std.fs.{read as read_bytes, remove_dir_all, temp_dir}
 import storage.chunk.{ChunkData, ChunkFormat}
 import world.biome_palette.{ceil_log2}
 import world.block_entity_updates.{block_entity_ids}
@@ -389,6 +391,7 @@ pub fn main() {
     tags_and_stats(hooks, block_id(r, "rock"), blocks.copy())
     kept(regs, hooks)
     kept_body(regs)
+    waiting_clients(regs, r, f, table, hooks, types, chest, i32.wrap(mine))
     saved(regs, r)
     println("ok")
 }
@@ -461,14 +464,18 @@ fn saved(regs: Registries, r: PluginRegistries) {
 
 // A flat level with the spawn's chunks full.
 fn flat_level(regs: Registries, f: Facts) -> Level {
+    return flat_level_with(regs, f, BlockStates.new([1], [1], 1))
+}
+
+fn flat_level_with(regs: Registries, f: Facts, table: BlockStates) -> Level {
     var level = Level.new(10, 10)
-    var world = flat_world()
+    var world = flat_world_with(table)
     let made = world.take_chunk() else panic("the flat world has no chunk")
     level.ground(made)
     var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
     let format = ChunkFormat.new(Registries { synced: [biomes], builtin: regs.builtin.copy() })!
-    level.open(none, ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    level.open(none, ChunkContext { format: format, table: table.copy(), min_section: -4, sections: 24, sky_light: true }, none)
     let spawn = ChunkPos { x: 0, z: 0 }
     level.load_spawn(spawn)
     let reach = SPAWN_RADIUS + 1
@@ -485,7 +492,11 @@ fn flat_level(regs: Registries, f: Facts) -> Level {
 }
 
 fn flat_world() -> FlatWorld {
-    return FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    return flat_world_with(BlockStates.new([1], [1], 1))
+}
+
+fn flat_world_with(table: BlockStates) -> FlatWorld {
+    return FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table.copy())
 }
 
 // What `network` sends a client that shares the view of chunk (0, 0): the copy kept, or the kept
@@ -529,6 +540,43 @@ fn kept(regs: Registries, hooks: NetHooks) {
     // The last client it's kept for takes it, and it's let go.
     yes(level.kept_view(pos, false) == some(after.copy()), "the last client wasn't sent the view kept")
     yes(level.kept_view(pos, true) == none, "the view was kept after the last client took it")
+}
+
+fn waiting_clients(regs: Registries, r: PluginRegistries, f: Facts, table: BlockStates, hooks: NetHooks, remapped: ConnHooks, chest: i32, mine: i32) {
+    var level = flat_level_with(regs, f, table)
+    level.custom_block_entities = some(Shared(r.copy()))
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    yes(level.set_block(3, -60, 3, custom(r, "rock", ""), UPDATE_ALL), "the custom block wasn't placed")
+    level.put_block_entity_tag(4, -60, 3, parse_compound(#"{id:"testmod:strongbox"}"#)!)
+    level.put_block_entity_tag(5, -60, 3, parse_compound(#"{id:"testmod:gears"}"#)!)
+    level.light_answered()
+    yes(level.ready_to_send(ChunkPos { x: 0, z: 0 }), "the test chunk isn't ready to send")
+    let dir = temp_dir()!
+    let path = "{dir}/chunks.packets"
+    send_waiting_chunks_for_test(level, hooks.copy(), remapped.copy(), stone, path.copy())
+    var dump = Reader.new(read_bytes(path)!)
+    remove_dir_all(dir)!
+    var chunks: List<List<u8>> = [[], [], [], []]
+    var sections: List<List<u8>> = [[], [], [], []]
+    while dump.left() > 0 {
+        let who = usize.wrap(dump.varlong()!)
+        let bytes = dump.byte_array_in_left()!
+        var packet = Reader.new(bytes.copy())
+        if packet.varint()! != ClientboundLevelChunkWithLight.id(State.Play) { continue }
+        yes(chunks[who].is_empty(), "client {who} received a second chunk")
+        let sent = ClientboundLevelChunkWithLight.read(mut packet)!
+        yes(sent.x == 0 and sent.z == 0, "client {who} received the wrong chunk")
+        var kinds = sent.chunk.block_entities.map(|entity| entity.kind)
+        kinds.sort()
+        let want: List<i32> = if who == 1 { [mine, 100] } else { [chest] }
+        yes(kinds == want, "client {who} received block entity types {kinds}, expected {want}")
+        chunks[who] = bytes
+        sections[who] = sent.chunk.sections.copy()
+    }
+    yes(chunks.all(|bytes| not bytes.is_empty()), "a waiting client received no chunk")
+    yes(chunks[0] == chunks[2], "the vanilla clients received different views")
+    yes(sections[0] == sections[1], "the remapped client received different block states")
+    yes(sections[0] != sections[3], "the last vanilla client got the old block states")
 }
 
 // The key and version of chunk (0, 0)'s packet kept to be encoded on a codec thread.

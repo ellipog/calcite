@@ -44,6 +44,7 @@ export const STORE_ES: StoreDict = {
 	card: { downloads: 'Descargas', save: 'Guardar', saved: 'Guardado', unsave: 'Quitar de guardados', saveNamed: 'Guardar {name}', more: '+{n} más', less: 'Menos' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { unofficial: 'No oficial', confirmed: 'Oficial confirmado' },
+	byline: 'Plugins y ports de mods de {name}.',
 	badges: {
 		'WASM Sandboxed': 'WASM aislado',
 		'Safe Native Calx': 'Calx nativo seguro',
@@ -99,9 +100,9 @@ export const STORE_ES: StoreDict = {
 			'Trusted Native': 'Código nativo que usa Calx inseguro o bibliotecas de C. Puede hacer todo lo que puede hacer el proceso del servidor.',
 			'Verified CI Build': 'El directorio verificó el commit de origen y el flujo de compilación.',
 		},
-		trustNative: 'Para cargar código nativo, añade {id} a {setting} solo si confías en este binario.',
+		trustNative: 'El código nativo se ejecuta sin aislamiento. Añade {id} a {setting} solo si confías en el binario, por ejemplo si has activado require-trusted-plugins.',
 		capabilities: 'Capacidades',
-		grant: '(en WASM necesita permiso)',
+		grant: '(requiere permiso si el plugin no está en la lista de confianza)',
 	},
 	capabilities: {
 		events: 'Reacciona a eventos del juego',
