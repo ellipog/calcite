@@ -13,6 +13,7 @@ module server.waypoints
 
 import math.mth.{table_atan2}
 import protocol.wire.{Writer}
+import std.java.math.{cos, sin}
 
 /// Past how many blocks a waypoint goes by the way to it, `REALLY_FAR_DISTANCE`.
 pub const REALLY_FAR: f32 = 332.0f32
@@ -178,6 +179,31 @@ struct LinkHot {
     kind: i32 = -1
     x: i32 = 0
     z: i32 = 0
+    cos_a: f64 = 1.0
+    sin_a: f64 = 0.0
+}
+
+fn make_link_hot(l: Link) -> LinkHot {
+    if l.kind == AZIMUTH {
+        let a = f64(l.angle)
+        return LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z, cos_a: cos(a), sin_a: sin(a) }
+    }
+    return LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+}
+
+// Fast exact-safe rejection for AZIMUTH updates: `azimuth_view` computes `atan2(rcv.x - src.x, src.z - rcv.z)`.
+// If `dot > 0` and `sin^2(delta) < 0.000074` (`|delta| < 0.008602 < 0.008726646`, >> `table_atan2` ~1e-7 err),
+// the angle difference is strictly within the 0.5-degree deadband without calling `table_atan2`.
+fn azimuth_within_deadband(h: LinkHot, src: PeerView, rcv: PeerView) -> bool {
+    let y = rcv.x - src.x
+    let x = src.z - rcv.z
+    let d2 = x * x + y * y
+    let dot = x * h.cos_a + y * h.sin_a
+    if dot <= 0.0 or d2 <= 0.0 {
+        return false
+    }
+    let cross = y * h.cos_a - x * h.sin_a
+    return cross * cross < 0.000074 * d2
 }
 
 /// A level's locator bar.
@@ -1004,11 +1030,17 @@ impl Waypoints {
                                 },
                             }
                             if h.kind == AZIMUTH and not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
+                                if azimuth_within_deadband(h, me, rcv) {
+                                    continue
+                                }
                                 let angle = azimuth_view(me, rcv)
                                 if (angle - h.angle).abs() <= 0.008726646f32 {
                                     continue
                                 }
+                                let a64 = f64(angle)
                                 self.link_hot[at].angle = angle
+                                self.link_hot[at].cos_a = cos(a64)
+                                self.link_hot[at].sin_a = sin(a64)
                                 if let l = mut self.links[at] {
                                     l.angle = angle
                                     out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
@@ -1152,11 +1184,17 @@ impl Waypoints {
                             },
                         }
                         if not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
+                            if azimuth_within_deadband(h, me, rcv) {
+                                continue
+                            }
                             let angle = azimuth_view(me, rcv)
                             if (angle - h.angle).abs() <= 0.008726646f32 {
                                 continue
                             }
+                            let a64 = f64(angle)
                             self.link_hot[at].angle = angle
+                            self.link_hot[at].cos_a = cos(a64)
+                            self.link_hot[at].sin_a = sin(a64)
                             if let l = mut self.links[at] {
                                 l.angle = angle
                                 out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
@@ -1363,10 +1401,16 @@ impl Waypoints {
                     }
                 }
             } else if not chunk_visible_view(cx, cz, rcv) and really_far_view(src, rcv) {
+                if azimuth_within_deadband(self.link_hot[at], src, rcv) {
+                    return false
+                }
                 let angle = azimuth_view(src, rcv)
                 if (angle - l.angle).abs() > 0.008726646f32 {
+                    let a64 = f64(angle)
                     l.angle = angle
                     self.link_hot[at].angle = angle
+                    self.link_hot[at].cos_a = cos(a64)
+                    self.link_hot[at].sin_a = sin(a64)
                     out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
                     last_tag = 0
                 }
@@ -1395,7 +1439,7 @@ impl Waypoints {
             out.push(ToldBatch { receivers: [rcv_id], operation: TRACK, body: azimuth_body(l.uuid, l.style, l.color, l.angle) })
             last_tag = 0
         }
-        self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+        self.link_hot[at] = make_link_hot(l)
         self.links[at] = some(l)
         return cur_kind != BLOCK and new_kind == BLOCK
     }
@@ -1461,11 +1505,17 @@ impl Waypoints {
                 }
             } else if h.kind == AZIMUTH {
                 if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
+                    if azimuth_within_deadband(h, src, rcv) {
+                        continue
+                    }
                     let angle = azimuth_view(src, rcv)
                     if (angle - h.angle).abs() <= 0.008726646f32 {
                         continue
                     }
+                    let a64 = f64(angle)
                     self.link_hot[at].angle = angle
+                    self.link_hot[at].cos_a = cos(a64)
+                    self.link_hot[at].sin_a = sin(a64)
                     if let l = mut self.links[at] {
                         l.angle = angle
                         out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
@@ -1493,11 +1543,16 @@ impl Waypoints {
                     }
                 } else if l.kind == AZIMUTH {
                     if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
-                        let angle = azimuth_view(src, rcv)
-                        if (angle - l.angle).abs() > 0.008726646f32 {
-                            l.angle = angle
-                            self.link_hot[at].angle = angle
-                            out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                        if not azimuth_within_deadband(self.link_hot[at], src, rcv) {
+                            let angle = azimuth_view(src, rcv)
+                            if (angle - l.angle).abs() > 0.008726646f32 {
+                                let a64 = f64(angle)
+                                l.angle = angle
+                                self.link_hot[at].angle = angle
+                                self.link_hot[at].cos_a = cos(a64)
+                                self.link_hot[at].sin_a = sin(a64)
+                                out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                            }
                         }
                         reset = false
                     }
@@ -1527,7 +1582,7 @@ impl Waypoints {
                 deferred.push((cur_kind, l.kind, src_id, at, (l.x, l.y, l.z)))
             }
             out.push(ToldBatch { receivers: [receiver], operation: TRACK, body: link_body(l) })
-            self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+            self.link_hot[at] = make_link_hot(l)
             self.links[at] = some(l)
         }
         self.scratch_slots = some(slots)
@@ -1784,7 +1839,7 @@ impl Waypoints {
                         append_usize_map(mut fresh_src_az, l.source, new_at)
                         append_usize_map(mut fresh_rcv_az, l.receiver, new_at)
                     }
-                    fresh_hot.push(LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z })
+                    fresh_hot.push(make_link_hot(l))
                     fresh.push(some(l))
                 }
             }
@@ -1914,7 +1969,7 @@ impl Waypoints {
                 }
                 out.push(told(l, UPDATE))
             }
-            self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+            self.link_hot[at] = make_link_hot(l)
             self.links[at] = some(l)
             return
         }
@@ -1924,7 +1979,7 @@ impl Waypoints {
                 self.switch_kind_index(cur_kind, l.kind, receiver, source, at)
                 self.sync_source_block_after_put(source, l.kind == BLOCK, (l.x, l.y, l.z))
                 out.push(told(l, TRACK))
-                self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+                self.link_hot[at] = make_link_hot(l)
                 self.links[at] = some(l)
             },
             none => {
@@ -1960,12 +2015,12 @@ impl Waypoints {
                 _ = self.rcv_chunk_view.remove(receiver)
             }
             self.sync_source_block_after_put(source, new_kind == BLOCK, pos)
-            self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z }
+            self.link_hot[at] = make_link_hot(l)
             self.links[at] = some(l)
             return
         }
         let at = self.links.len()
-        self.link_hot.push(LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind, x: l.x, z: l.z })
+        self.link_hot.push(make_link_hot(l))
         self.links.push(some(l))
         self.link_idx.insert(k, at)
         var srcs = self.by_receiver.remove(receiver) ?? List<i32>()
