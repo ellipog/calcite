@@ -49,7 +49,7 @@ import world.pos.{BlockPos}
 
 const GEMS: str = #"
 import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
-import calcite.attrs.{command, on, plugin}
+import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
@@ -59,6 +59,7 @@ pub struct Gems {
     join: Join
     consumed: Consumed
     opened: Opened
+    after_open: AfterOpen
     use_block: UseBlock
     place: Place
     use_entity: UseEntity
@@ -175,10 +176,6 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
     }
     try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousContainer", nbt("\{handle:{raw}L\}"))
     let size = try ctx.inventory_size(bag)
-    let write = match ctx.inventory_set(bag, 0, []) {
-        ok => String("ok"),
-        err(x) => String(x.name()),
-    }
     var filled = 0
     for i in 0..size {
         let bytes = try ctx.inventory_get(bag, u32.wrap(i))
@@ -187,13 +184,15 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
         let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
         if id != "minecraft:air" { filled += 1 }
     }
+    let write = match ctx.inventory_set(bag, 0, nbt("\{id:\"minecraft:netherite_ingot\",count:1\}")) {
+        ok => String("ok"),
+        err(x) => String(x.name()),
+    }
     if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
         if pos[0] == 3 {
             var to = try ctx.player_location(player)
             to.x = 12.5
             try ctx.player_teleport(player, to)
-        } else {
-            try Event.cancel(ctx, true)
         }
         try ctx.log(LOG_LEVEL_INFO, "opened {pos[0]} {pos[1]} {pos[2]} {size} {filled} {write}")
     } else {
@@ -201,10 +200,35 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
             var to = try ctx.player_location(player)
             to.x = 12.5
             try ctx.player_teleport(player, to)
-        } else if size == 3 or filled == 0 {
+        } else if size == 3 {
             try Event.cancel(ctx, true)
         }
         try ctx.log(LOG_LEVEL_INFO, "opened entity {size} {filled} {write}")
+    }
+}
+
+@on("container_open", priority: Priority.Late)
+pub fn after_open(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x != 0.5 { return }
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let bag = Inventory { raw: raw }
+    if try ctx.inventory_size(bag) != 27 { return }
+    let bytes = try ctx.inventory_get(bag, 0)
+    let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    if id != "minecraft:netherite_ingot" { fail AbiError { code: -1 } }
+    if e.fields.contains(String("pos")) {
+        try Event.cancel(ctx, true)
+    } else {
+        let next = try ctx.inventory_get(bag, 1)
+        if not next.is_empty() {
+            if let Tag.Compound(mark) = try from_bytes(next) {
+                if mark["id"] == Tag.String(String("minecraft:barrier")) { return }
+            }
+        }
+        try Event.cancel(ctx, true)
     }
 }
 
@@ -965,7 +989,7 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     let heard = lines(mut rig)
     assert(heard.len() == 1, "{runtime}: block container notices: {heard}")
     let words = heard[0].split(" ")
-    assert(words.len() == 7 and heard[0].starts_with("opened 2 -60 0 27 ") and words[5] != "0" and words[6] == "denied", "{runtime}: block snapshot: {heard}")
+    assert(words.len() == 7 and heard[0].starts_with("opened 2 -60 0 27 ") and words[5] != "0" and words[6] == "ok", "{runtime}: block inventory after loot: {heard}")
     if let d = rig.server.driver.value {
         assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: container opening did not use and clear the client budget")
     } else {
@@ -973,6 +997,7 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     }
     let saved_items = answer(mut rig, "data get block 2 -60 0 Items")
     assert(saved_items.contains("id:"), "{runtime}: loot did not remain after cancellation: {saved_items}")
+    assert(not saved_items.contains("minecraft:netherite_ingot"), "{runtime}: later cancellation committed the block inventory write: {saved_items}")
     let after = answer(mut rig, "data get block 2 -60 0 LootTable")
     assert(not after.contains("abandoned_mineshaft"), "{runtime}: the chest kept its loot table")
     check_open_packets(rig, at, before, false, runtime)
@@ -982,7 +1007,7 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     let before_move = kept_count(rig, at)
     rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 0 }, 6))
     rig.tick()
-    assert(lines(mut rig) == ["opened 3 -60 0 27 0 denied"], "{runtime}: allowing handler did not teleport")
+    assert(lines(mut rig) == ["opened 3 -60 0 27 0 ok"], "{runtime}: allowing handler did not teleport")
     let moved = answer(mut rig, "data get entity Steve Pos[0]")
     assert(moved.contains("12.5"), "{runtime}: allowing handler did not move Steve: {moved}")
     check_open_packets(rig, at, before_move, false, runtime, require_sync: false)
@@ -991,23 +1016,28 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     rig.tick()
     rig.accept_pending(at)
 
-    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["opencart"],Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["opencart"],Items:[{Slot:1b,id:"minecraft:barrier",count:1}]}"#)
     rig.tick()
     let cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
     let before_cart = kept_count(rig, at)
     rig.send(at, packet(ServerboundInteract { entity_id: cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    assert(lines(mut rig) == ["opened entity 27 1 denied"], "{runtime}: did not read the entity snapshot")
+    assert(lines(mut rig) == ["opened entity 27 1 ok"], "{runtime}: did not read the entity inventory")
     check_open_packets(rig, at, before_cart, true, runtime)
+    let cart_items = answer(mut rig, "data get entity @e[tag=opencart,limit=1] Items")
+    assert(cart_items.contains("minecraft:netherite_ingot") and cart_items.contains("minecraft:barrier"), "{runtime}: accepted entity inventory write: {cart_items}")
     rig.console("kill @e[tag=opencart]")
-    rig.console("summon minecraft:chest_minecart 0.5 -60 2.5")
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["cancelcart"],LootTable:"minecraft:chests/abandoned_mineshaft",LootTableSeed:42L}"#)
     rig.tick()
     let empty_cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
     let before_empty = kept_count(rig, at)
     rig.send(at, packet(ServerboundInteract { entity_id: empty_cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
     rig.tick()
-    assert(lines(mut rig) == ["opened entity 27 0 denied"], "{runtime}: cancelled minecart callback")
+    let cart_heard = lines(mut rig)
+    assert(cart_heard.len() == 1 and cart_heard[0].starts_with("opened entity 27 ") and not cart_heard[0].contains("27 0 ") and cart_heard[0].ends_with(" ok"), "{runtime}: cancelled minecart callback did not see generated loot: {cart_heard}")
     check_open_packets(rig, at, before_empty, false, runtime)
+    let kept_cart = answer(mut rig, "data get entity @e[tag=cancelcart,limit=1] Items")
+    assert(kept_cart.contains("id:") and not kept_cart.contains("minecraft:netherite_ingot"), "{runtime}: later cancellation changed generated entity loot: {kept_cart}")
 
     rig.console("effect give Steve minecraft:hero_of_the_village 60 0")
     rig.console(#"summon villager 1.5 -60 1.5 {Tags:["shop"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1},specialPrice:2}]}}"#)
