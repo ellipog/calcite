@@ -94,6 +94,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `global` | 2 | `GlobalCtx` | 在单线程上执行的全局阶段：加载与卸载、`@every` 定时器、发送给全局实例的消息和控制台命令。只能通过消息访问区域。 |
 | `worldgen` | 3 | `WorldgenCtx` | 区块工作线程：区块生成阶段或区块存储调用。调用无状态，按世界种子、插件、区块和阶段派生随机种子，因而可任意排序和并行执行。 |
 | `net` | 4 | `NetCtx` | 连接的网络处理：区域刻之前或之外的状态探测、登录、配置、原始数据包和自定义载荷。 |
+| `storage` | 5 | `StorageCtx` | 绑定到世界的提供者实例所用的存储工作线程。存储句柄在其他调用中无效。 |
 
 ## 上下文令牌 {#context-tokens}
 
@@ -184,7 +185,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |

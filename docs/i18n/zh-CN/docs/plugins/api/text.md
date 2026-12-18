@@ -15,7 +15,7 @@ description: calcite_v1 的文本函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 23 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+| 23 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_text_parse(uint64_t ctx, const uint8_t* markup_ptr, size_t markup_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ int32_t calcite_v1_text_parse(uint64_t ctx, const uint8_t* markup_ptr, size_t ma
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 24 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+| 24 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_text_plain(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);

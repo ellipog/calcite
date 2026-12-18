@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+| 10 | 1.0 | region, global, worldgen, net, storage | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -76,7 +76,7 @@ int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+| 14 | 1.0 | region, global, worldgen, net, storage | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+| 15 | 1.0 | region, global, worldgen, net, storage | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

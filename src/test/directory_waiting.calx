@@ -1,14 +1,14 @@
-/// Checks that signed-in requests waiting for the directory store share the waiting bound, so a
+/// Checks that public and signed-in requests waiting for the directory store share the waiting bound, so a
 /// store lock cannot grow the waiting list without limit.
 module test.directory_waiting
 
-import directory.routes.{SESSION_COOKIE}
+import directory.routes.{SESSION_COOKIE, SIGN_IN_COOKIE}
 import std.fs.{remove_dir_all, temp_dir}
 import std.http
 import std.sqlite.{Database}
 import std.thread.{sleep}
 import std.time.{Instant}
-import test.support.directory_web.{DISK_BLOBS, h, json_of, service_settings, sign_in_as, started}
+import test.support.directory_web.{DISK_BLOBS, h, header, json_of, refused, send, service_settings, set_cookie_of, sign_in_as, sign_in_callback, started}
 import test.support.fake_github.{FakeGitHub}
 
 fn check(good: bool, what: String) {
@@ -17,16 +17,13 @@ fn check(good: bool, what: String) {
     }
 }
 
-pub fn main() {
-    let gh = FakeGitHub.start("kid-1")
-    let dir = temp_dir()!
-    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
-    let session = sign_in_as(svc.port, "4242")
-    let db = Database.open("{dir}/store/catalog.sqlite")!
+fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
+    let db = Database.open(catalog)!
     _ = db.execute(String("BEGIN EXCLUSIVE"))!
     var requests = List<http.Request>()
     for _ in 0..40 {
-        requests.push(http.request(String("GET"), "http://127.0.0.1:{svc.port}/api/v1/uploads", [h("Cookie", "{SESSION_COOKIE}={session}")], [], 10000, 1 << 20, http.Version.Http1, 0))
+        let headers: List<http.Header> = if let cookie = session { [h("Cookie", "{SESSION_COOKIE}={cookie}")] } else { [] }
+        requests.push(http.request(String("GET"), "http://127.0.0.1:{port}{path}", headers, [], 10000, 1 << 20, http.Version.Http1, 0))
     }
     let start = unsafe { Instant.now() }
     var ready = 0
@@ -45,19 +42,80 @@ pub fn main() {
     _ = db.execute(String("ROLLBACK"))!
     db.close()!
     var busy = 0
-    var rest = 0
+    var answered = 0
     for r in requests {
         var req = r
         let resp = req.wait()!
         if resp.status == 503 and (json_of(resp).get(String("error"))?.as_str() ?? String()) == "busy" {
+            check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "{what}: busy response has no Retry-After: 10")
             busy += 1
         } else {
-            rest += 1
+            if session == none {
+                check(resp.status == 200, "{what}: queued request returned HTTP {resp.status}")
+            }
+            answered += 1
         }
     }
-    check(busy == 8 and rest == 32, "signed-in store waiting: {busy} busy, {rest} other")
+    check(busy == 8 and answered == 32, "{what}: {busy} busy, {answered} other")
+}
+
+fn provider_waiting() {
+    let gate = Receiver<bool>()
+    var release = gate.sender()
+    let gh = FakeGitHub.start_with_token_gate("kid-1", some(gate))
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    var callbacks = List<(String, String)>()
+    for _ in 0..33 {
+        callbacks.push(sign_in_callback(svc.port, "4242"))
+    }
+    release.send(true)
+    var requests = List<http.Request>()
+    for (path, state) in callbacks {
+        requests.push(http.request(String("GET"), "http://127.0.0.1:{svc.port}{path}", [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [], 10000, 1 << 20, http.Version.Http1, 0))
+    }
+    let began = unsafe { Instant.now() }
+    while not requests.any(|r| r.done()) and unsafe { Instant.now() }.nanos_since(began) < 3000000000 {
+        unsafe { sleep(1000000) }
+    }
+    let refused_while_held = requests.any(|r| r.done())
+    release.send(true)
+    check(refused_while_held, "no callback was refused while the provider was held")
+    var busy: usize? = none
+    var i: usize = 0
+    for r in requests {
+        var req = r
+        let resp = req.wait()!
+        if resp.status == 503 {
+            check(busy == none, "more than one callback was refused")
+            check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "a busy callback says when to retry")
+            refused(resp, 503, "busy", "the provider call cap")
+            busy = some(i)
+        } else {
+            check(resp.status == 302 and set_cookie_of(resp, SESSION_COOKIE) != none, "a waiting callback: HTTP {resp.status}")
+        }
+        i += 1
+    }
+    let (path, state) = callbacks[busy ?? panic("no busy callback")].copy()
+    let retried = send("GET", svc.port, path, [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
+    check(retried.status == 302 and set_cookie_of(retried, SESSION_COOKIE) != none, "the refused callback can be retried")
+
     svc.stop()
     gh.stop()
     remove_dir_all(dir)!
+}
+
+pub fn main() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let session = sign_in_as(svc.port, "4242")
+    let catalog = "{dir}/store/catalog.sqlite"
+    waiting(svc.port, catalog.copy(), "/api/v1/uploads", some(session), "signed-in store waiting")
+    waiting(svc.port, catalog, "/api/v1/listings", none, "public store waiting")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    provider_waiting()
     println("ok")
 }
