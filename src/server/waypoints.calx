@@ -166,6 +166,14 @@ struct Link {
     color: i32? = none
 }
 
+// Compact 16-byte hot metadata parallel to `links`, so azimuth checks avoid touching the 88-byte `Link`.
+struct LinkHot {
+    receiver: i32 = 0
+    source: i32 = 0
+    angle: f32 = 0.0f32
+    kind: i32 = -1
+}
+
 /// A level's locator bar.
 pub struct Waypoints {
     sources: List<i32> = List<i32>()
@@ -176,6 +184,8 @@ pub struct Waypoints {
     receivers: List<i32> = List<i32>()
     receivers_set: Set<i32> = Set<i32>()
     links: List<Link?> = List<Link?>()
+    link_hot: List<LinkHot> = List<LinkHot>()
+    scratch_slots: List<usize>? = none
     link_idx: Map<i64, usize> = Map<i64, usize>()
     by_receiver: Map<i32, List<i32>> = Map<i32, List<i32>>()
     by_source: Map<i32, List<i32>> = Map<i32, List<i32>>()
@@ -495,6 +505,7 @@ impl Waypoints {
             for r in linked {
                 let k = link_key(r, source)
                 if let at = self.link_idx.remove(k) {
+                    self.link_hot[at].kind = -1
                     if let l = self.links[at].take() {
                         if l.kind == CHUNK {
                             if self.non_block_links > 0 {
@@ -963,18 +974,20 @@ impl Waypoints {
             if skip_blocks {
                 if skip_chunks {
                     if self.src_azimuth_count(id) > 0 {
-                        let az_slots = if let v = self.src_azimuth_at.find(id) { v.copy() } else { List<usize>() }
+                        var az_slots = self.scratch_slots.take() ?? List<usize>()
+                        az_slots.clear()
+                        if let v = self.src_azimuth_at.find(id) {
+                            for slot_i in v {
+                                az_slots.push(slot_i)
+                            }
+                        }
                         var changed_block = false
                         for at in az_slots {
-                            var rcv_id = 0
-                            var exists = false
-                            if let cur = self.links[at] {
-                                rcv_id = cur.receiver
-                                exists = true
-                            }
-                            if not exists {
+                            let h = self.link_hot[at]
+                            if h.kind < 0 {
                                 continue
                             }
+                            let rcv_id = h.receiver
                             let rcv = match peers.peer(dim, rcv_id) {
                                 some(v) => v,
                                 none => {
@@ -982,11 +995,25 @@ impl Waypoints {
                                     continue
                                 },
                             }
+                            if h.kind == AZIMUTH and not chunk_visible_view(cx, cz, rcv) and really_far_view(me, rcv) {
+                                let angle = azimuth_view(me, rcv)
+                                if (angle - h.angle).abs() <= 0.008726646f32 {
+                                    continue
+                                }
+                                self.link_hot[at].angle = angle
+                                if let l = mut self.links[at] {
+                                    l.angle = angle
+                                    out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                                    last_tag = 0
+                                }
+                                continue
+                            }
                             let became_block = self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut chunk_all_hidden, mut out)
                             if became_block {
                                 changed_block = true
                             }
                         }
+                        self.scratch_slots = some(az_slots)
                         if all_seen {
                             if changed_block or self.src_block_count(id) == 0 {
                                 if self.src_block_count(id) > 0 {
@@ -1210,6 +1237,7 @@ impl Waypoints {
                 let angle = azimuth_view(src, rcv)
                 if (angle - l.angle).abs() > 0.008726646f32 {
                     l.angle = angle
+                    self.link_hot[at].angle = angle
                     out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
                     last_tag = 0
                 }
@@ -1238,42 +1266,67 @@ impl Waypoints {
             out.push(ToldBatch { receivers: [rcv_id], operation: TRACK, body: azimuth_body(l.uuid, l.style, l.color, l.angle) })
             last_tag = 0
         }
+        self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind }
         self.links[at] = some(l)
         return cur_kind != BLOCK and new_kind == BLOCK
     }
 
     fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, dim: usize, peers: P, out: mut List<ToldBatch>, allow_chunk_skip: bool) {
         let skip_chunks = allow_chunk_skip and (self.rcv_chunk_count(receiver) == 0 or self.rcv_chunk_view.get(receiver) == some((rcv.center_x, rcv.center_z, rcv.view)))
-        let slots = if skip_chunks {
+        var slots = self.scratch_slots.take() ?? List<usize>()
+        slots.clear()
+        if skip_chunks {
             if self.rcv_azimuth_count(receiver) == 0 {
+                self.scratch_slots = some(slots)
                 return
             }
-            if let v = self.rcv_azimuth_at.find(receiver) { v.copy() } else { return }
+            if let v = self.rcv_azimuth_at.find(receiver) {
+                for slot_i in v {
+                    slots.push(slot_i)
+                }
+            } else {
+                self.scratch_slots = some(slots)
+                return
+            }
         } else {
-            merge_sorted_usize_maps(self.rcv_chunk_at, self.rcv_azimuth_at, receiver)
+            let merged = merge_sorted_usize_maps(self.rcv_chunk_at, self.rcv_azimuth_at, receiver)
+            for slot_i in merged {
+                slots.push(slot_i)
+            }
         }
         if slots.is_empty() {
+            self.scratch_slots = some(slots)
             return
         }
         var deferred = List<(i32, i32, i32, usize, (i32, i32, i32))>()
         var all_seen = true
         var rcv_all_hidden = true
         for at in slots {
-            var src_id = 0
-            var exists = false
-            if let cur_peek = self.links[at] {
-                src_id = cur_peek.source
-                exists = true
-            }
-            if not exists {
+            let h = self.link_hot[at]
+            if h.kind < 0 {
                 continue
             }
+            let src_id = h.source
             let src = peers.peer(dim, src_id) else {
                 all_seen = false
                 continue
             }
             let (sbx, sby, sbz) = block_of_view(src)
             let (scx, scz) = (sbx >> 4, sbz >> 4)
+            if h.kind == AZIMUTH {
+                if not chunk_visible_view(scx, scz, rcv) and really_far_view(src, rcv) {
+                    let angle = azimuth_view(src, rcv)
+                    if (angle - h.angle).abs() <= 0.008726646f32 {
+                        continue
+                    }
+                    self.link_hot[at].angle = angle
+                    if let l = mut self.links[at] {
+                        l.angle = angle
+                        out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                    }
+                    continue
+                }
+            }
             var reset = true
             var chunk_now_visible = false
             if let l = mut self.links[at] {
@@ -1295,6 +1348,7 @@ impl Waypoints {
                         let angle = azimuth_view(src, rcv)
                         if (angle - l.angle).abs() > 0.008726646f32 {
                             l.angle = angle
+                            self.link_hot[at].angle = angle
                             out.push(ToldBatch { receivers: [receiver], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
                         }
                         reset = false
@@ -1325,8 +1379,10 @@ impl Waypoints {
                 deferred.push((cur_kind, l.kind, src_id, at, (l.x, l.y, l.z)))
             }
             out.push(ToldBatch { receivers: [receiver], operation: TRACK, body: link_body(l) })
+            self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind }
             self.links[at] = some(l)
         }
+        self.scratch_slots = some(slots)
         for (old_kind, new_kind, src_id, at, pos) in deferred {
             self.switch_kind_index(old_kind, new_kind, receiver, src_id, at)
             if new_kind == BLOCK {
@@ -1480,6 +1536,7 @@ impl Waypoints {
             }
         }
         self.links.clear()
+        self.link_hot.clear()
         self.link_idx.clear()
         self.by_receiver.clear()
         self.by_source.clear()
@@ -1509,6 +1566,7 @@ impl Waypoints {
             for s in linked {
                 let k = link_key(p, s)
                 if let at = self.link_idx.remove(k) {
+                    self.link_hot[at].kind = -1
                     if let l = self.links[at].take() {
                         if l.kind == BLOCK {
                             remove_pair_map(mut self.src_block_at, mut self.src_block_rcvs, s, at)
@@ -1555,6 +1613,7 @@ impl Waypoints {
     fn maybe_compact(mut self) {
         if self.links.len() > 64 and self.link_idx.len() * 2 < self.links.len() {
             var fresh = List<Link?>()
+            var fresh_hot = List<LinkHot>()
             var idx = Map<i64, usize>()
             var fresh_src_block_at = Map<i32, List<usize>>()
             var fresh_src_block_rcvs = Map<i32, List<i32>>()
@@ -1577,10 +1636,12 @@ impl Waypoints {
                         append_usize_map(mut fresh_src_az, l.source, new_at)
                         append_usize_map(mut fresh_rcv_az, l.receiver, new_at)
                     }
+                    fresh_hot.push(LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind })
                     fresh.push(some(l))
                 }
             }
             self.links = fresh
+            self.link_hot = fresh_hot
             self.link_idx = idx
             self.src_block_at = fresh_src_block_at
             self.src_block_rcvs = fresh_src_block_rcvs
@@ -1610,6 +1671,7 @@ impl Waypoints {
         _ = self.source_uniform_icon.remove(source)
         let k = link_key(receiver, source)
         _ = self.link_idx.remove(k)
+        self.link_hot[at].kind = -1
         if let old = self.links[at].take() {
             self.remove_kind_index(old.kind, receiver, source, at)
         }
@@ -1704,6 +1766,7 @@ impl Waypoints {
                 }
                 out.push(told(l, UPDATE))
             }
+            self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind }
             self.links[at] = some(l)
             return
         }
@@ -1713,11 +1776,13 @@ impl Waypoints {
                 self.switch_kind_index(cur_kind, l.kind, receiver, source, at)
                 self.sync_source_block_after_put(source, l.kind == BLOCK, (l.x, l.y, l.z))
                 out.push(told(l, TRACK))
+                self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind }
                 self.links[at] = some(l)
             },
             none => {
                 self.remove_kind_index(cur_kind, receiver, source, at)
                 out.push(untracked(cur))
+                self.link_hot[at].kind = -1
                 self.drop_link(receiver, source, at)
             },
         }
@@ -1747,10 +1812,12 @@ impl Waypoints {
                 _ = self.rcv_chunk_view.remove(receiver)
             }
             self.sync_source_block_after_put(source, new_kind == BLOCK, pos)
+            self.link_hot[at] = LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind }
             self.links[at] = some(l)
             return
         }
         let at = self.links.len()
+        self.link_hot.push(LinkHot { receiver: l.receiver, source: l.source, angle: l.angle, kind: l.kind })
         self.links.push(some(l))
         self.link_idx.insert(k, at)
         var srcs = self.by_receiver.remove(receiver) ?? List<i32>()

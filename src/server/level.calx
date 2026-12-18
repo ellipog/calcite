@@ -165,7 +165,7 @@ import world.entity_facts.{MONSTER}
 import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listeners.{Listeners}
-import world.pos.{BlockPos, ChunkPos}
+import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
@@ -306,8 +306,10 @@ struct Columns {
     flat_tick_y_masks: List<u32> = List<u32>()
     flat_tick_mask: u64 = 0u64
     flat_tick_flags_ready: bool = false
+    flat_has_fluids: bool = true
     flat_uniform_heights: List<i32> = List<i32>()
     flat_around_ok: OpenHashSet<i64> = OpenHashSet<i64>()
+    flat_slots: OpenHashSet<i64> = OpenHashSet<i64>()
     non_flat_biomes: bool = false
     has_saved_or_loading: bool = false
     read_ok: bool = false
@@ -631,12 +633,7 @@ impl Columns {
         if self.has_live(k) {
             return false
         }
-        let held = self.slots.find(k) else return false
-        return match held {
-            Body.Flat => true,
-            Body.Saved(s) => s.flat_template,
-            Body.Loading => false,
-        }
+        return self.flat_slots.contains(k)
     }
 
     fn update_flat_around(mut self, k: i64) {
@@ -1049,6 +1046,11 @@ impl Columns {
                 }
                 saved.flat_template = is_flat
                 if is_flat {
+                    self.flat_slots.insert(k)
+                } else {
+                    self.flat_slots.remove(k)
+                }
+                if is_flat {
                     if exact_flat {
                         if let sf = self.shared_flat {
                             saved.chunk = sf.copy()
@@ -1098,10 +1100,12 @@ impl Columns {
             },
             Body.Loading => {
                 self.has_saved_or_loading = true
+                self.flat_slots.remove(k)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Loading)
             },
             Body.Flat => {
+                self.flat_slots.insert(k)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Flat)
             },
@@ -1114,6 +1118,7 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
+        self.flat_slots.remove(k)
         self.update_flat_around(k)
         _ = self.flush_hoppers()
         self.invalidate_rtick()
@@ -4582,6 +4587,7 @@ impl Level {
         self.columns.flat_tick_y_masks.clear()
         self.columns.flat_tick_mask = if flat.chunk.section_count() <= 64usize { flat.chunk.ticking_mask() } else { 0u64 }
         self.columns.flat_tick_flags_ready = false
+        self.columns.flat_has_fluids = if y1 > y0 { chunk_fluid_sections(flat.chunk, y0, y1 - 1) } else { false }
         var heights = List<i32>()
         for kind in 0..HEIGHTMAP_KINDS {
             let h0 = flat.chunk.height(kind, 0, 0)
@@ -5465,12 +5471,10 @@ impl Level {
     /// thread, in the world's bounds, `isInValidBounds`, and not while a placement reads its
     /// region: where its chunk isn't one of the 4 the thread last asked for, `UNKNOWN`'s ticket
     /// at it waits for the distance manager, full or not (CAL-525).
-    fn read_block_chunk(self, x: i32, y: i32, z: i32) {
+    fn read_block_chunk_k(self, k: i64, x: i32, y: i32, z: i32) {
         if self.sections == 0 or self.region != none or self.peeking {
             return
         }
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        let k = pos.pack()
         // A read that finds its chunk among the 4 asks nothing of the distance manager, whatever
         // the bounds, so the newest slot, which most reads are in, is looked at before them.
         if self.read_cache_hit(k, READ_FULL, true) {
@@ -5482,7 +5486,28 @@ impl Level {
         if not in_valid_across(x, z) {
             return
         }
-        self.read_cache_miss(k, READ_FULL, self.full(pos), true)
+        self.read_cache_miss(k, READ_FULL, self.full_k(k), true)
+    }
+
+    fn read_block_chunk(self, x: i32, y: i32, z: i32) {
+        if self.sections == 0 or self.region != none or self.peeking {
+            return
+        }
+        let cx = x >> 4
+        let cz = z >> 4
+        let k = pack_chunk(cx, cz)
+        // A read that finds its chunk among the 4 asks nothing of the distance manager, whatever
+        // the bounds, so the newest slot, which most reads are in, is looked at before them.
+        if self.read_cache_hit(k, READ_FULL, true) {
+            return
+        }
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
+            return
+        }
+        if not in_valid_across(x, z) {
+            return
+        }
+        self.read_cache_miss(k, READ_FULL, self.full_k(k), true)
     }
 
     /// `getChunk(x, z)` on the server's thread for the chunk at `pos`, `FULL`, loading it, as a
@@ -6546,6 +6571,29 @@ impl Level {
         return false
     }
 
+    /// Appends every chunk key whose accessibility changed since `since` within `radius` of
+    /// `(cx, cz)` into `out`. Returns `false` if the ring overflowed and a full rescan is needed.
+    pub fn track_vis_changed_chunks(self, since: u64, cx: i32, cz: i32, radius: i32, out: mut List<i64>) -> bool {
+        if self.track_vis_gen == since {
+            return true
+        }
+        if self.track_vis_gen < since or self.track_vis_gen - since > 256u64 or self.track_vis_ring.len() < 256usize {
+            return false
+        }
+        var g = since + 1
+        while g <= self.track_vis_gen {
+            let (x, z) = self.track_vis_ring[usize.wrap(g & 255u64)]
+            if (x - cx).abs() <= radius and (z - cz).abs() <= radius {
+                let k = pack_chunk(x, z)
+                if not out.contains(k) {
+                    out.push(k)
+                }
+            }
+            g += 1
+        }
+        return true
+    }
+
     /// Where a player new to the world would stand in the column at `x`, `z`, as
     /// `world.spawn.respawn_pos` finds it, if its chunk is full; in a level with a ceiling, from
     /// `cave_top`, its generator's spawn height, as `respawn_pos_in_cave` finds it (CAL-705).
@@ -6824,6 +6872,11 @@ impl Level {
     /// `anyPlayerCloseEnoughForSpawningInternal` has it. Spectators aren't close to any.
     pub fn spawning_chunks(mut self, players: List<(f64, f64)>) -> List<ChunkPos> {
         var out = List<ChunkPos>()
+        let pn = players.len()
+        if pn == 0usize {
+            return out
+        }
+        var hint: usize = 0
         for k in self.dm.spawn_candidates() {
             let pos = unpacked(k)
             if not self.sendable(pos) {
@@ -6831,12 +6884,30 @@ impl Level {
             }
             let mid_x = f64(pos.x * 16 + 8)
             let mid_z = f64(pos.z * 16 + 8)
-            for (x, z) in players {
-                let dx = mid_x - x
-                let dz = mid_z - z
-                if dx * dx + dz * dz < 16384.0 {
+            let (hx, hz) = players[hint]
+            let hdx = mid_x - hx
+            let hdx2 = hdx * hdx
+            if hdx2 < 16384.0 {
+                let hdz = mid_z - hz
+                if hdx2 + hdz * hdz < 16384.0 {
                     out.push(pos)
-                    break
+                    continue
+                }
+            }
+            for i in 0..pn {
+                if i == hint {
+                    continue
+                }
+                let (x, z) = players[i]
+                let dx = mid_x - x
+                let dx2 = dx * dx
+                if dx2 < 16384.0 {
+                    let dz = mid_z - z
+                    if dx2 + dz * dz < 16384.0 {
+                        hint = i
+                        out.push(pos)
+                        break
+                    }
                 }
             }
         }
@@ -7367,6 +7438,9 @@ impl Level {
 
     // Populates the 1-entry center-chunk cache for the full chunk at `k`.
     fn cache_rtick_chunk(mut self, k: i64) -> bool {
+        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            return true
+        }
         if not self.columns.live_chunks.is_empty() {
             if let idx = self.columns.live_idx.get(k) {
                 let min_y = self.columns.live_chunks[idx].min_y()
@@ -7395,7 +7469,13 @@ impl Level {
         var n: usize = 0
         var mask = 0u64
         var sbiome = -1
-        if let slot_body = self.columns.slots.find(k) {
+        if self.columns.flat_uniform_blocks and self.columns.flat_slots.contains(k) {
+            min_y = self.columns.flat_min_y
+            n = usize.wrap(self.sections)
+            mask = self.columns.flat_tick_mask
+            sbiome = self.columns.flat_single_biome
+            found_kind = RTICK_FLAT
+        } else if let slot_body = self.columns.slots.find(k) {
             match slot_body {
                 Body.Saved(s) => {
                     if s.flat_template {
@@ -7795,7 +7875,7 @@ impl Level {
                     }
                 }
             }
-            if not found and not self.columns.has_saved_or_loading {
+            if not found and (not self.columns.has_saved_or_loading or (self.columns.flat_uniform_blocks and self.columns.flat_slots.contains(k))) {
                 if self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
                     sec_count = usize.wrap(self.sections)
                     min_y = self.columns.flat_min_y
@@ -20393,8 +20473,14 @@ impl Level {
     /// its save keeps (CAL-145).
     pub fn inhabit(mut self, pos: ChunkPos) {
         let k = pos.pack()
-        self.inhabited.insert(k, (self.inhabited.get(k) ?? 0) + 1)
-        self.mark_post_settled_dirty(k)
+        if let cur = mut self.inhabited.find(k) {
+            cur += 1
+        } else {
+            self.inhabited.insert(k, 1)
+        }
+        if not self.settled_saved.is_empty() {
+            self.mark_post_settled_dirty(k)
+        }
     }
 
     /// How many ticks the chunk at `pos` has been where mobs may spawn, `getInhabitedTime`.
@@ -22491,7 +22577,7 @@ impl SpawnLevel for Level {
         if self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any {
             return true
         }
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let k = pack_chunk(x >> 4, z >> 4)
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return self.columns.rtick_no_refs
         }
@@ -22536,12 +22622,13 @@ impl SpawnLevel for Level {
 
     // `Level.getHeight`: the world's bottom where the chunk isn't loaded.
     fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
-        let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        let k = pos.pack()
+        let cx = x >> 4
+        let cz = z >> 4
+        let k = pack_chunk(cx, cz)
         if self.terrain == none and self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return self.columns.cached_height_at(kind, x, z) ?? (self.min_section * 16)
         }
-        if self.full_k(k) or self.in_region(pos) {
+        if self.full_k(k) or self.in_region(ChunkPos { x: cx, z: cz }) {
             if let t = self.terrain {
                 return t.value.columns.height_at(k, kind, x, z) ?? (self.min_section * 16)
             }
@@ -23424,10 +23511,9 @@ impl Level {
     pub fn read_references(self, x: i32, z: i32) {
         let cx = x >> 4
         let cz = z >> 4
-        let pos = ChunkPos { x: cx, z: cz }
-        let k = pos.pack()
+        let k = pack_chunk(cx, cz)
         if self.region == none and not self.read_cache_hit(k, READ_STRUCTURES, true) {
-            let is_full = (self.columns.rtick_flat_around and (cx - self.columns.rtick_cx).abs() <= 1 and (cz - self.columns.rtick_cz).abs() <= 1) or self.full(pos)
+            let is_full = (self.columns.rtick_flat_around and (cx - self.columns.rtick_cx).abs() <= 1 and (cz - self.columns.rtick_cz).abs() <= 1) or self.full_k(k)
             self.read_cache_miss(k, READ_STRUCTURES, is_full, true)
         }
     }
@@ -28559,14 +28645,16 @@ impl CollisionBlocks for Level {
     // `getBlockState` on the server's thread: its chunk asked for as `getChunk` asks, which
     // tickets it where it isn't among the 4 last asked for (CAL-525), and the block read.
     fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        let cx = x >> 4
+        let cz = z >> 4
+        let k = pack_chunk(cx, cz)
         if let center = self.post_center {
-            let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
             if center == k {
                 return self.own_state(k, x, y, z)
             }
         }
-        self.read_block_chunk(x, y, z)
-        return self.state_here(x, y, z)
+        self.read_block_chunk_k(k, x, y, z)
+        return self.state_here_k(cx, cz, k, x, y, z)
     }
 
     fn cart_pull_noop(self, x: i32, y: i32, z: i32) -> bool {
@@ -28717,13 +28805,7 @@ impl Level {
         return true
     }
 
-    /// The block at x, y, z where its chunk is full, or in the region a placement reads, as the
-    /// chunk holds it, with nothing asked of the chunk cache (CAL-525).
-    pub fn state_here(self, x: i32, y: i32, z: i32) -> u32? {
-        let cx = x >> 4
-        let cz = z >> 4
-        let pos = ChunkPos { x: cx, z: cz }
-        let k = pos.pack()
+    fn state_here_k(self, cx: i32, cz: i32, k: i64, x: i32, y: i32, z: i32) -> u32? {
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return some(self.columns.cached_block(x, y, z))
         }
@@ -28734,10 +28816,18 @@ impl Level {
             }
             return some(AIR_STATE)
         }
-        if self.post_center != some(k) and not self.full(pos) and not self.in_region(pos) {
+        if self.post_center != some(k) and not self.full_k(k) and not self.in_region(ChunkPos { x: cx, z: cz }) {
             return none
         }
         return self.own_state(k, x, y, z)
+    }
+
+    /// The block at x, y, z where its chunk is full, or in the region a placement reads, as the
+    /// chunk holds it, with nothing asked of the chunk cache (CAL-525).
+    pub fn state_here(self, x: i32, y: i32, z: i32) -> u32? {
+        let cx = x >> 4
+        let cz = z >> 4
+        return self.state_here_k(cx, cz, pack_chunk(cx, cz), x, y, z)
     }
 
     /// The positions of selected states in a tracked chunk, in section and local index order.
@@ -28964,6 +29054,12 @@ impl Columns {
         if let idx = self.live_idx.get(k) {
             return some(self.live_chunks[idx].height(kind, x & 15, z & 15))
         }
+        if not is_wg and self.flat_slots.contains(k) and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+            let h = self.flat_uniform_heights[usize.wrap(kind)]
+            if h != i32.MIN {
+                return some(h)
+            }
+        }
         match self.slots[k] {
             Body.Saved(s) => {
                 if not is_wg and s.flat_template and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
@@ -28991,8 +29087,13 @@ impl Columns {
     }
 
     fn fluids(self, k: i64, y0: i32, y1: i32) -> bool {
-        if let idx = self.live_idx.get(k) {
-            return chunk_fluid_sections(self.live_chunks[idx], y0, y1)
+        if not self.live_chunks.is_empty() {
+            if let idx = self.live_idx.get(k) {
+                return chunk_fluid_sections(self.live_chunks[idx], y0, y1)
+            }
+        }
+        if not self.flat_has_fluids and self.flat_slots.contains(k) {
+            return false
         }
         let slot = self.slots.find(k) else return false
         match slot {
@@ -29028,6 +29129,13 @@ impl Columns {
             if let idx = self.live_idx.get(k) {
                 return some(self.live_chunks[idx].block(x & 15, y, z & 15))
             }
+        }
+        if self.flat_uniform_blocks and self.flat_slots.contains(k) {
+            let ly = y - self.flat_min_y
+            if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
+                return some(self.flat_layer_states[usize.wrap(ly)])
+            }
+            return some(AIR_STATE)
         }
         let slot_body = self.slots.find(k) else return none
         match slot_body {

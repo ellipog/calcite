@@ -317,6 +317,9 @@ pub struct ChunkSender {
     // view, `markChunkPendingToSend`, and taken out as it's sent or leaves the view (CAL-501).
     pending: LongOpenHashSet = LongOpenHashSet()
     pub gen: u64 = 1
+    pub full_gen: u64 = 1
+    pub change_seq: u64 = 0
+    change_ring: List<i64> = []
 }
 
 /// The most batches a tick's chunks go in (D270). The client's rate is its own measure of how
@@ -355,6 +358,36 @@ impl ChunkSender {
         return self.desired_chunks_per_tick
     }
 
+    fn note_chunk_change(mut self, k: i64) {
+        if self.change_ring.len() < 64usize {
+            while self.change_ring.len() < 64usize {
+                self.change_ring.push(0i64)
+            }
+        }
+        self.change_seq += 1
+        self.change_ring[usize.wrap(self.change_seq & 63u64)] = k
+    }
+
+    /// Appends every chunk key whose sent bit changed since `since` into `out`.
+    /// Returns `false` if the ring overflowed and a full rescan is needed.
+    pub fn changed_chunks_since(self, since: u64, out: mut List<i64>) -> bool {
+        if self.change_seq == since {
+            return true
+        }
+        if self.change_seq < since or self.change_seq - since > 64u64 or self.change_ring.len() < 64usize {
+            return false
+        }
+        var g = since + 1
+        while g <= self.change_seq {
+            let k = self.change_ring[usize.wrap(g & 63u64)]
+            if not out.contains(k) {
+                out.push(k)
+            }
+            g += 1
+        }
+        return true
+    }
+
     /// Moves the view to `center`, `view` chunks wide, once the chunks that left it are dropped
     /// and before those that came into it are queued.
     pub fn move_to(mut self, center: ChunkPos, view: i32) {
@@ -373,6 +406,7 @@ impl ChunkSender {
         self.center_z = center.z
         self.view = view
         self.gen += 1
+        self.full_gen += 1
     }
 
     // Makes the square `width` chunks wide, keeping the chunks the client has, which are around
@@ -419,6 +453,7 @@ impl ChunkSender {
             self.from = k
         }
         self.gen += 1
+        self.note_chunk_change(pos.pack())
     }
 
     /// Queues every chunk of the view, which the client has none of, as a player joins or goes
@@ -427,6 +462,7 @@ impl ChunkSender {
         self.count += in_view_count(self.view)
         self.from = 0
         self.gen += 1
+        self.full_gen += 1
     }
 
     /// The chunk at `pos` is ready to send: where it's near the player, in the view and not sent,
@@ -590,6 +626,7 @@ impl ChunkSender {
         s.pending = LongOpenHashSet()
         s.repend(chunks)
         s.gen = self.gen + 1
+        s.full_gen = self.full_gen + 1
         return some(s)
     }
 
@@ -683,6 +720,7 @@ impl ChunkSender {
             if (self.sent[at / 64] & bit) != 0 {
                 self.sent[at / 64] &= ~bit
                 self.gen += 1
+                self.note_chunk_change(pos.pack())
                 return true
             }
         }
@@ -745,9 +783,11 @@ impl ChunkSender {
                         let near = abs(pos.x - center.x) <= NEAR and abs(pos.z - center.z) <= NEAR
                         match chunks.next(pos, near) {
                             Next.Send => {
+                                let pk = pos.pack()
                                 self.sent[place / 64] |= bit
                                 self.count -= 1
-                                _ = self.pending.remove(pos.pack())
+                                _ = self.pending.remove(pk)
+                                self.note_chunk_change(pk)
                                 out.push(pos)
                             },
                             Next.Skip => {
@@ -814,6 +854,7 @@ impl ChunkSender {
                     self.sent[word] |= bit
                     self.count -= 1
                     _ = self.pending.remove(k)
+                    self.note_chunk_change(k)
                     out.push(pos)
                 },
                 _ => {},

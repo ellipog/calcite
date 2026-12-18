@@ -1207,18 +1207,18 @@ impl SpawnState {
                             let row = (cz - self.grid_min_cz) * self.grid_w
                             var cx = cx0
                             while cx <= cx1 {
-                                let cmin_x = f64(cx << 6)
-                                let cmax_x = f64((cx + 1) << 6)
-                                let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
-                                if cdx * cdx + cdz2 < 16384.0 {
-                                    let slot = usize.wrap(row + (cx - self.grid_min_cx))
-                                    var gi = self.grid_offsets[slot]
-                                    let gend = self.grid_offsets[slot + 1]
-                                    if gi < gend {
-                                        if cells_fresh and found and (self.grid_cell_mask[slot] & ~mask) == 0u32 {
-                                            cx += 1
-                                            continue
-                                        }
+                                let slot = usize.wrap(row + (cx - self.grid_min_cx))
+                                var gi = self.grid_offsets[slot]
+                                let gend = self.grid_offsets[slot + 1]
+                                if gi < gend {
+                                    if cells_fresh and found and (self.grid_cell_mask[slot] & ~mask) == 0u32 {
+                                        cx += 1
+                                        continue
+                                    }
+                                    let cmin_x = f64(cx << 6)
+                                    let cmax_x = f64((cx + 1) << 6)
+                                    let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
+                                    if cdx * cdx + cdz2 < 16384.0 {
                                         let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
                                         let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
                                         if fdx * fdx + fdz * fdz < 16384.0 {
@@ -2336,49 +2336,69 @@ fn build_player_node(players: mut List<ActivePlayer>, orig: mut List<usize>, ali
 }
 
 // The nearest player in the node `idx`'s subtree closer than `best_d`, into `best_d` and
-// `best_i`; `false` at once where one is within 24 blocks, `d <= 576.0`.
-unsafe fn query_node_ptr(nodes: *const PlayerNode, players: *const ActivePlayer, idx: usize, x: f64, y: f64, z: f64, best_d: mut f64, best_i: mut usize) -> bool {
+// `best_i`; `false` at once where one is within 24 blocks, `d <= 576.0`. Iterative to avoid
+// recursive frame overhead on every spawn pack step.
+unsafe fn query_node_ptr(nodes: *const PlayerNode, players: *const ActivePlayer, root_idx: usize, x: f64, y: f64, z: f64, best_d: mut f64, best_i: mut usize) -> bool {
     unsafe {
-        let node = nodes.add(idx).read()
-        if node.count > 0u32 {
-            let start = usize(node.first)
-            let end = start + usize(node.count)
-            var i = start
-            while i < end {
-                let p = players.add(i).read()
-                let dx = p.x - x
-                let dy = p.y - y
-                let dz = p.z - z
-                let d = dx * dx + dy * dy + dz * dz
-                if d <= 576.0 {
-                    best_i = i
-                    return false
+        var stack_idx: [usize; 64] = [0usize; 64]
+        var stack_d: [f64; 64] = [0.0; 64]
+        var sp: usize = 1
+        stack_idx[0] = root_idx
+        stack_d[0] = 0.0
+        while sp > 0usize {
+            sp -= 1
+            if stack_d[sp] >= best_d {
+                continue
+            }
+            let node = nodes.add(stack_idx[sp]).read()
+            if node.count > 0u32 {
+                let start = usize(node.first)
+                let end = start + usize(node.count)
+                var i = start
+                while i < end {
+                    let p = players.add(i).read()
+                    let dx = p.x - x
+                    let dy = p.y - y
+                    let dz = p.z - z
+                    let d = dx * dx + dy * dy + dz * dz
+                    if d <= 576.0 {
+                        best_i = i
+                        return false
+                    }
+                    if d < best_d {
+                        best_d = d
+                        best_i = i
+                    }
+                    i += 1
                 }
-                if d < best_d {
-                    best_d = d
-                    best_i = i
+                continue
+            }
+            let li = usize(node.left)
+            let ri = usize(node.right)
+            let ld = node_box_dist_sq_ptr(nodes, li, x, y, z)
+            let rd = node_box_dist_sq_ptr(nodes, ri, x, y, z)
+            if ld <= rd {
+                if rd < best_d and sp < 64usize {
+                    stack_idx[sp] = ri
+                    stack_d[sp] = rd
+                    sp += 1
                 }
-                i += 1
-            }
-            return true
-        }
-        let li = usize(node.left)
-        let ri = usize(node.right)
-        let ld = node_box_dist_sq_ptr(nodes, li, x, y, z)
-        let rd = node_box_dist_sq_ptr(nodes, ri, x, y, z)
-        if ld <= rd {
-            if ld < best_d and not query_node_ptr(nodes, players, li, x, y, z, mut best_d, mut best_i) {
-                return false
-            }
-            if rd < best_d and not query_node_ptr(nodes, players, ri, x, y, z, mut best_d, mut best_i) {
-                return false
-            }
-        } else {
-            if rd < best_d and not query_node_ptr(nodes, players, ri, x, y, z, mut best_d, mut best_i) {
-                return false
-            }
-            if ld < best_d and not query_node_ptr(nodes, players, li, x, y, z, mut best_d, mut best_i) {
-                return false
+                if ld < best_d and sp < 64usize {
+                    stack_idx[sp] = li
+                    stack_d[sp] = ld
+                    sp += 1
+                }
+            } else {
+                if ld < best_d and sp < 64usize {
+                    stack_idx[sp] = li
+                    stack_d[sp] = ld
+                    sp += 1
+                }
+                if rd < best_d and sp < 64usize {
+                    stack_idx[sp] = ri
+                    stack_d[sp] = rd
+                    sp += 1
+                }
             }
         }
         return true
