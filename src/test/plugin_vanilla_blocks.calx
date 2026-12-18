@@ -12,7 +12,7 @@ module test.plugin_vanilla_blocks
 
 import java.uuid.{Uuid}
 import pack.resources.{KnownPack}
-import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.abi_v1.{EVENT_REDSTONE_CHANGE, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.block_views.{BlockView}
 import plugin.bundle.{native_ext, target}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -22,11 +22,12 @@ import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientInformation, ClientboundResourcePackPush, ResourcePackAction, ServerboundClientInformation, ServerboundCustomPayload, ServerboundResourcePack}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSetEntityData, ServerboundCommandSuggestion}
+import protocol.play.{ClientboundAddEntity, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSetEntityData, ServerboundCommandSuggestion, ServerboundPlayerAction}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
 import server.commands.{tree}
+import server.level.{Level}
 import server.link.{Link}
 import server.network.{encode_play}
 import server.plugin_resource_pack.{Settings as PackSettings, settings as pack_settings}
@@ -47,7 +48,9 @@ import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates}
 import world.collision.{CollisionStates}
+import world.digging.{START_DESTROY_BLOCK}
 import world.light.{LightStates}
+import world.pos.{BlockPos}
 import world.states.{StateCodec}
 
 const GLOW: str = #"
@@ -61,6 +64,7 @@ pub struct Glow {
     content: Content
     piston: Piston
     physics: Physics
+    protect: Protect
 }
 
 @on("piston_move")
@@ -87,6 +91,14 @@ pub fn physics(ctx: RegionCtx, e: Event) ! AbiError {
     if live != u32.wrap(state) { fail AbiError { code: -1 } }
     if p[0] == 5 { try Event.cancel(ctx, true) }
     try ctx.log(LOG_LEVEL_INFO, "physics {p[0]} {state} {source[0]} {source[1]} {source[2]}")
+}
+
+@on("block_break")
+pub fn protect(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(p) = e.fields["pos"] else fail AbiError { code: -1 }
+    if p[0] != 4 or p[1] != 220 or (p[2] != 18 and p[2] != 21) { return }
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "protected {p[2]}")
 }
 
 pub struct Content {}
@@ -120,6 +132,38 @@ impl Part for Content {
         try ctx.log(LOG_LEVEL_INFO, "refused {bright} {pane} {nowhere} {facing}")
         _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "zone", nbt("\{template: 'minecraft:interaction', display: 'glow:lamp', width: 0f, height: 0f, data: [\{name: 'private', index: 11, serializer: 1, codec: 'varint', default: 9\}, \{name: 'response', index: 10, serializer: 8, codec: 'bool', default: 1b\}, \{name: 'width', index: 8, serializer: 3, codec: 'float', default: 2.0f\}]\}"))
     }
+}
+"#
+
+const DUST: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "dust")
+pub struct Dust {
+    redstone: Redstone
+}
+
+@on("redstone_change")
+pub fn redstone(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(p) = e.fields["pos"] else fail AbiError { code: -1 }
+    if p[1] == 220 and (p[2] == 18 or p[2] == 21) {
+        let power = e.get<i32>("new_power") else fail AbiError { code: -1 }
+        try ctx.log(LOG_LEVEL_INFO, "observed {p[0]} {p[2]} {power}")
+        return
+    }
+    if p[1] != 210 or (p[2] != 10 and p[2] != 13) or p[0] < 5 or p[0] > 7 { return }
+    let Tag.Long(world) = e.fields["world"] else fail AbiError { code: -1 }
+    let old = e.get<i32>("old_power") else fail AbiError { code: -1 }
+    let proposed = e.get<i32>("new_power") else fail AbiError { code: -1 }
+    let state = try ctx.block_get(World { raw: u64.wrap(world) }, BlockPos { x: p[0], y: p[1], z: p[2] })
+    if p[0] == 5 and proposed == 15 {
+        var edited = e.copy()
+        try edited.set(ctx, "new_power", 6i32)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "dust {p[0]} {old} {proposed} {state}")
 }
 "#
 
@@ -187,7 +231,7 @@ fn remap(ctx: NetCtx, task: ConfigTask, channels: List<u8>) ! AbiError {
 
 // The server, with the plugins' blocks, and the plugins' registries and what they logged as they
 // loaded.
-fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, replay: bool = false) -> PluginHost {
+fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, replay: bool = false, observe: bool = true) -> PluginHost {
     let source = join(dir.copy(), "plugins")
     let plugins = join(dir.copy(), "plugins-{instance}")
     copy_dir_all(source, plugins.copy())!
@@ -204,29 +248,33 @@ fn load_host(boot: VanillaBoot, dir: String, runtime: String, instance: String, 
     remove_file(binary)!
     var settings = Settings { dir: plugins.copy(), universe: dir.copy(), cache: join(dir.copy(), "cache-{instance}"), reports: join(dir.copy(), "reports"), replays: replay, resource_assets: true }
     settings.budgets.tick_ms = 5000
+    if not observe { settings.quarantined = ["dust"] }
     if runtime == "wasm" {
         settings.wasm = some(WasmConfig { allow_download: true })
     } else {
-        settings.trusted = ["glow", "bright"]
+        settings.trusted = ["glow", "bright", "dust"]
     }
-    write_text(join(plugins, "capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\", \"events\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
+    write_text(join(plugins, "capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\", \"events\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\", \"raw_packets\"]\n[plugins.dust]\ngrant = [\"events\"]\n")!
     let host = PluginHost.boot(settings, [], some(boot.registries.copy()))
-    assert(host.load_order.len() == 2, "{runtime}: plugins didn't load")
+    assert(host.load_order.len() == (if observe { 3 } else { 2 }), "{runtime}: plugins didn't load")
     for p in host.plugins {
         assert(p.runtime == runtime, "{runtime}: a plugin on {p.runtime}")
     }
     return host
 }
 
-fn start(boot: VanillaBoot, dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
-    var host = load_host(boot, dir.copy(), runtime.copy(), String("blocks"))
+fn start(boot: VanillaBoot, dir: String, runtime: String, observe: bool = true) -> (Rig, Shared<PluginRegistries>, List<String>) {
+    let instance = if observe { "blocks" } else { "blocks-control" }
+    var host = load_host(boot, dir.copy(), runtime.copy(), instance, observe: observe)
+    assert(host.listens(EVENT_REDSTONE_CHANGE) == observe, "{runtime}: unexpected redstone subscription")
     let startup = host.take_notices()
     let plugins = host.bindings.custom.copy()
     let v = plugin_data(boot, plugins.copy())
     let net = Net.new()!
     // Compressed, as a real server is, so a chunk kept for several clients keeps the body a codec
     // thread compressed it to.
-    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true, 256)
+    let world = if observe { "world" } else { "world-control" }
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, world), true, 256)
     server.install_plugins(host)
     server.start_plugin_resource_pack(local_pack())
     let port = server.listen("127.0.0.1", 0)!
@@ -484,6 +532,82 @@ fn block_physics(rig: mut Rig, codec: StateCodec, runtime: String) {
     assert(relayed == ["physics 10 {before} 9 211 12"], "{runtime}: relayed physics notices: {relayed}")
 }
 
+fn redstone_change(rig: mut Rig, codec: StateCodec, runtime: String) {
+    var live = Level.new(2, 2)
+    live.set_physics_events(true)
+    live.set_wire_power_events(true)
+    let view = live.mining_level([], [])
+    assert(live.physics_events and not view.physics_events, "{runtime}: only live updates should dispatch block physics")
+    assert(live.listens_wire_power() and not view.listens_wire_power(), "{runtime}: only live updates should dispatch redstone events")
+    for experimental in [false, true] {
+        let label = "{runtime}, experimental={experimental}"
+        let z = if experimental { 13 } else { 10 }
+        rig.server.set_experimental_redstone_for_test(0, experimental)
+        rig.console("fill 5 209 {z} 7 209 {z} minecraft:stone")
+        rig.console("fill 5 210 {z} 7 210 {z} minecraft:redstone_wire")
+        var before = List<u32>()
+        for x in 5..8 { before.push(rig.server.block_state_for_test(0, x, 210, z)) }
+        if let d = mut rig.server.driver.value { _ = d.host.take_notices() }
+        rig.console("setblock 4 210 {z} minecraft:redstone_block")
+        let notices = if let d = mut rig.server.driver.value {
+            let dust = d.host.find("dust")!
+            assert(d.host.plugins[dust].guard.client == 0, "{label}: dust used the client budget")
+            texts(d.host.take_notices())
+        } else { panic("no plugin driver") }
+        assert(notices.contains("dust 5 0 15 {before[0]}"), "{label}: upstream notices {notices}")
+        assert(notices.contains("dust 6 0 5 {before[1]}"), "{label}: downstream notices {notices}")
+        for x in 5..8 {
+            let state = codec.java_text(rig.server.block_state_for_test(0, x, 210, z))
+            assert(state.contains("power={11 - x}"), "{label}: wire {x}: {state}")
+        }
+        rig.console("setblock 4 210 {z} minecraft:air")
+        for x in 5..8 {
+            let state = codec.java_text(rig.server.block_state_for_test(0, x, 210, z))
+            assert(state.contains("power=0"), "{label}: wire {x} did not turn off: {state}")
+        }
+    }
+}
+
+fn protection_notices(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("no plugin driver")
+    return texts(driver.host.take_notices())
+}
+
+fn protected_break(rig: mut Rig, client: usize, codec: StateCodec, runtime: String, observe: bool) {
+    rig.console("gamemode creative Steve")
+    let source = vanilla(codec, "minecraft:redstone_block", "")
+    let air = vanilla(codec, "minecraft:air", "")
+    for experimental in [false, true] {
+        let z = if experimental { 21 } else { 18 }
+        let label = "{runtime}, observer={observe}, experimental={experimental}"
+        rig.server.set_experimental_redstone_for_test(0, experimental)
+        for x in [4, 9] {
+            let protected = x == 4
+            let wire = x + 1
+            rig.console("setblock {wire} 219 {z} minecraft:stone")
+            rig.console("setblock {wire} 220 {z} minecraft:redstone_wire")
+            _ = protection_notices(mut rig)
+            rig.console("setblock {x} 220 {z} minecraft:redstone_block")
+            let setup = protection_notices(mut rig)
+            assert(setup.contains("observed {wire} {z} 15") == observe, "{label}: setup notices {setup}")
+            let powered = rig.server.block_state_for_test(0, wire, 220, z)
+            assert(codec.java_text(powered).contains("power=15"), "{label}: wire wasn't powered")
+            rig.console("tp Steve {x}.5 220 {z - 2}.5")
+            rig.accept_pending(client)
+            let pos = BlockPos { x: x, y: 220, z: z }
+            let seq = z + x
+            rig.send(client, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: seq }, State.Play))
+            rig.tick()
+            let notices = protection_notices(mut rig)
+            assert(notices.contains("protected {z}") == protected, "{label}: break notices {notices}")
+            assert(rig.server.block_state_for_test(0, x, 220, z) == (if protected { source } else { air }), "{label}: wrong block after break at {x}")
+            let after = rig.server.block_state_for_test(0, wire, 220, z)
+            assert(codec.java_text(after).contains(if protected { "power=15" } else { "power=0" }), "{label}: wrong wire power after break at {x}")
+            assert(notices.contains("observed {wire} {z} 0") == (observe and not protected), "{label}: break notices {notices}")
+        }
+    }
+}
+
 // The custom block `name`'s state with `values`, `a=b,c=d` in property name order.
 fn custom(r: PluginRegistries, name: str, values: str) -> u32 {
     let id = r.resolve(REGISTRY_BLOCK, String(name)) else panic("no block {name}")
@@ -669,15 +793,23 @@ fn same_as_server(runtime: String, view: BlockView, sent: ClientboundLevelChunkW
     }
 }
 
-fn exercise(dir: String, runtime: String) {
+fn exercise(dir: String, runtime: String, observe: bool) {
     let inputs = VanillaBoot.load()
-    let (started, r, boot) = start(inputs, dir, runtime)
+    let (started, r, boot) = start(inputs, dir, runtime, observe)
     var rig = started
+    let at_block = inputs.registries.value.find_builtin(String("block")) ?? panic("no block registry")
+    let codec = StateCodec.new(inputs.registries.value.builtin[at_block].copy())
+    if not observe {
+        let first = rig.join("Steve")
+        protected_break(mut rig, first, codec, runtime, observe)
+        rig.server.stop_plugin_resource_pack()
+        stopped(mut rig)
+        if let driver = mut rig.server.driver.value { driver.host.shutdown() }
+        return
+    }
     assert(line(boot, "accepted") == "ok ok ok", "{runtime}: {boot}")
     assert(line(boot, "refused") == "bad_argument bad_argument bad_argument bad_argument", "{runtime}: {boot}")
     assert(line(boot, "modded") == "ok bad_argument", "{runtime}: {boot}")
-    let at_block = inputs.registries.value.find_builtin(String("block")) ?? panic("no block registry")
-    let codec = StateCodec.new(inputs.registries.value.builtin[at_block].copy())
 
     // The custom states' facts as the server has them.
     let regs = r.value.copy()
@@ -911,6 +1043,8 @@ fn exercise(dir: String, runtime: String) {
     assert(told, "{runtime}: the client wasn't told the chunk couldn't be encoded")
     assert(rig.clients[third].closed, "{runtime}: the connection wasn't closed")
     block_physics(mut rig, codec, runtime)
+    redstone_change(mut rig, codec, runtime)
+    protected_break(mut rig, first, codec, runtime, observe)
     rig.server.stop_plugin_resource_pack()
     stopped(mut rig)
     if let driver = mut rig.server.driver.value { driver.host.shutdown() }
@@ -1126,6 +1260,7 @@ fn block_suggestions(rig: mut Rig, at: usize, command: String) -> List<String> {
 
 fn build(dir: String, wasm: bool) {
     assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\", \"events\"", wasm), "glow: building the fixture needs calx")
+    assert(build_plugin(dir.copy(), "dust", String(DUST), "\"events\"", wasm), "dust: building the fixture needs calx")
     assert(build_plugin(dir, "bright", String(BRIGHT), "\"registries\", \"modded_clients\", \"raw_packets\"", wasm), "bright: building the fixture needs calx")
 }
 
@@ -1135,12 +1270,12 @@ pub fn main() {
             entity_views(dir, variable("CALCITE_VANILLA_BLOCKS_RUNTIME") ?? String("native"))
             return
         }
-        exercise(dir, variable("CALCITE_VANILLA_BLOCKS_RUNTIME") ?? String("native"))
+        exercise(dir, variable("CALCITE_VANILLA_BLOCKS_RUNTIME") ?? String("native"), variable("CALCITE_VANILLA_BLOCKS_CONTROL") == none)
         return
     }
     let prebuilt = variable("CALCITE_VANILLA_BLOCKS_FIXTURES")
     let publish = "CALCITE_BUILD_VANILLA_BLOCKS_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["glow", "bright"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["glow", "bright", "dust"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
@@ -1154,6 +1289,8 @@ pub fn main() {
         }
         let child = Command.new(current_exe()).arg("plugin_vanilla_blocks").env("CALCITE_VANILLA_BLOCKS_DIR", dir.copy()).env("CALCITE_VANILLA_BLOCKS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        let control = Command.new(current_exe()).arg("plugin_vanilla_blocks").env("CALCITE_VANILLA_BLOCKS_DIR", dir.copy()).env("CALCITE_VANILLA_BLOCKS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_BLOCKS_CONTROL", "1").output()!
+        assert(control.status.success(), "{runtime}, no observer: {control.text()}{control.error_text()}")
         for workers in [1, 4] {
             let entity = Command.new(current_exe()).arg("plugin_vanilla_blocks").env("CALCITE_VANILLA_BLOCKS_DIR", dir.copy()).env("CALCITE_VANILLA_BLOCKS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ENTITY_VIEW", "1").env("CALCITE_CASE_WORKERS", "{workers}").output()!
             assert(entity.status.success(), "{runtime} on {workers} workers: {entity.text()}{entity.error_text()}")

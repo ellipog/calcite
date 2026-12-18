@@ -49,6 +49,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
 
+在固定存储提供方的回调中，`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove` 和 `storage_file_sync` 使用打开请求中的不透明句柄。只有存储工作线程持有该实例的有效句柄时才能调用这些函数。名称相对于存储目录，并遵循插件文件沙箱规则。
+
 ## 方块 {#blocks}
 
 写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。

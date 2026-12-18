@@ -94,6 +94,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | `global` | 2 | `GlobalCtx` | La fase global en un solo hilo: carga y descarga, temporizadores `@every`, mensajes a la instancia global y comandos de consola. Solo llega a las regiones mediante mensajes. |
 | `worldgen` | 3 | `WorldgenCtx` | Un hilo de chunks: una etapa de generación o una llamada de almacenamiento. No tiene estado y deriva la semilla de la del mundo, el plugin, el chunk y la etapa, así que las llamadas pueden ejecutarse en cualquier orden y en paralelo. |
 | `net` | 4 | `NetCtx` | Procesamiento de red de una conexión: consultas de estado, inicio de sesión, configuración, paquetes sin procesar y cargas personalizadas, antes o fuera del tick de región. |
+| `storage` | 5 | `StorageCtx` | Hilo de almacenamiento de una instancia de proveedor fijada al mundo. Su identificador de almacén no es válido en otras llamadas. |
 
 ## Tokens de contexto {#context-tokens}
 
@@ -177,14 +178,14 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
-| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |

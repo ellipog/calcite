@@ -295,10 +295,7 @@ fn rounds(wasm: bool) -> i64 {
     return if wasm { 60000000 } else { 400000 }
 }
 
-// How many host calls the staller makes at most in `stall`. The deadline thread may run late, as
-// Windows timer ticks and loaded runners can hold it back, so the loop is much longer than such a
-// delay: the call stops at a host entry, with a point on the clock to replay.
-const STALL_ROUNDS: i64 = 10000000
+const STALL_ENTRY: i64 = 32
 
 // The tick budget of the scenes whose stalls go over it. On WASM a call the clock stops breaks its
 // instance, and every call after it fails, so the budget is a second: no call but a stall comes
@@ -424,6 +421,7 @@ struct Plan {
     fault_limit: i32 = 1000
     window: i32 = 60
     gap: u64 = 50000000
+    native_entry_stop: i64 = -1
 }
 
 // A scene recorded on the plugins of `plan`, `wasm` as for `scene_host`, or on none: Alex joins,
@@ -431,7 +429,17 @@ struct Plan {
 fn recorded(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?, plan: Plan, plugins: bool = true) -> Scene {
     let net = Net.new()!
     var server = open_server_on(v, Link.record(net), join(run.copy(), "world-{name}"), true)
-    if plugins { server.install_plugins(scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, false)) }
+    if plugins {
+        var host = scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, false)
+        if plan.native_entry_stop > 0 {
+            host.use_set_clock()
+            for id in ["clocks", "keeper"] {
+                let i = host.find(id)!
+                host.plugins[i].guard.native_entry_stop_for_test = plan.native_entry_stop
+            }
+        }
+        server.install_plugins(host)
+    }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     _ = rig.join("Alex")
@@ -575,7 +583,9 @@ fn stalls(scene: Scene, prefix: str) -> List<i64> {
 // tick to spare; and one with 20 seconds a tick, where nothing faults, replays the same on the
 // tight budget.
 fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> Scene {
-    let tight = recorded(v, run.copy(), fixtures.copy(), "tight", wasm, Plan { tick_ms: tight_ms(wasm) })
+    // Only calls that enter a stall loop make this many ABI calls.
+    let entry = if wasm == none { STALL_ENTRY } else { -1 }
+    let tight = recorded(v, run.copy(), fixtures.copy(), "tight", wasm, Plan { tick_ms: tight_ms(wasm), native_entry_stop: entry })
     let stopped_kind = if wasm == none { "over_budget" } else { "out_of_fuel" }
     assert(tight.faults.contains("clocks task {stopped_kind} false"), "slow's stall didn't fault: {tight.faults}")
     assert(tight.faults.contains("keeper permissions.check {stopped_kind} false"), "the keeper's stall didn't fault: {tight.faults}")
@@ -884,8 +894,10 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
     for taped in [true, false] {
         let name = if taped { "stall-taped" } else { "stall-live" }
         var host = scene_host(run.copy(), fixtures.copy(), String("stall"), name, none, 5, 1000, 60, false)
+        host.use_set_clock()
         if taped { host.record_clocks() }
         let staller = host.find("staller")!
+        host.plugins[staller].guard.native_entry_stop_for_test = STALL_ENTRY
         host.new_tick()
         let first = stall(mut host, staller, name)
         let mob_skipped = mob_once(mut host, staller)
@@ -920,35 +932,30 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
     }
 }
 
-// Has the staller run over its 5 ms, with enough host calls to outlast a late deadline thread and
-// little fuel.
+// The staller must stop at the configured ABI entry, not return from its loop.
 fn stall(host: mut PluginHost, staller: usize, name: str) -> Clocked {
-    let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(STALL_ROUNDS), [])
+    let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(STALL_ENTRY + 1), [])
     let f = slow.fault else panic("{name}: the slow task ran inside its 5 ms")
     assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
     let clock = host.plugins[staller].guard.clock()
-    assert(clock.ms == 5 and clock.fault == CLOCK_OVER and clock.fuel > 0, "{name}: no native ABI stop point on the clock")
+    assert(clock.ms == 5 and clock.fault == CLOCK_OVER and clock.fuel == STALL_ENTRY, "{name}: expected native ABI stop at {STALL_ENTRY}, got {clock.fuel}")
     return clock
 }
 
 fn native_poll_replay(run: String, fixtures: String) {
+    let poll = 32i64
     var rec = scene_host(run.copy(), fixtures.copy(), String("poll"), "poll-record", none, 500, 1000, 60, false)
+    rec.use_set_clock()
     rec.record_clocks()
     let staller = rec.find("staller")!
-    rec.plugins[staller].guard.native_timing = some(NativeTiming.with_watch_trace())
-    rec.new_tick(tick_cutoff_ns(50000000, 50000000))
+    // Inject the interrupt at a guest poll, not a verdict in the tape. The recording
+    // must still capture the trap and its position; `stall` checks an ABI entry instead.
+    rec.plugins[staller].guard.native_poll_stop_for_test = u64.wrap(poll)
+    rec.new_tick()
     let live = rec.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
-    let timing = rec.plugins[staller].guard.native_timing.copy()!
-    let kind = if let fault = live.fault { some(fault.kind) } else { none }
-    if kind != some(FaultKind.OverBudget) {
-        let name = if let fault = kind { fault.name() } else { "none" }
-        eprintln("native poll recording: fault={name}; {timing.stop_description()}")
-    }
-    assert(live.fault!.kind == FaultKind.OverBudget)
-    assert(timing.post_trip_wall() != none, "missing live native timing: {timing.stop_description()}")
-    println("native poll timing: {timing.stop_description()}")
+    assert(live.fault != none and live.fault!.kind == FaultKind.OverBudget, "the recording did not stop at the native poll: {live.fault}")
     let stop = rec.take_clock(staller)
-    assert(stop.fault == CLOCK_OVER and stop.fuel < -1, "missing recorded native poll stop")
+    assert(stop.fault == CLOCK_OVER and stop.fuel == ~poll, "missing recorded native poll stop: {stop.fuel}")
     let tape = rec.take_clocks()
     rec.shutdown()
 
