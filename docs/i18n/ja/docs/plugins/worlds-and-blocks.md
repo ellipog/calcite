@@ -55,6 +55,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 グローバルコンテキストから `world_border(world)` を呼び出すと、実際の境界の中心、現在と目標の直径、移行の残りティック数を取得できます。`world_write` 権限があれば `world_set_border_center(world, x, z)` と `world_set_border_size(world, diameter, ticks)` を使えます。30 秒で直径 40 ブロックに縮めるには `40.0, 600` を渡し、即時に変更するにはティック数を 0 にします。`console` 権限は不要です。変更は検証してキューに追加され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。変更されるのは指定したワールドだけです。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
 
+`world_write` 権限があれば、グローバルプラグインは対象ワールドの PvP (`world_set_pvp`)、モブのスポーンルール (`world_set_spawning`)、難易度 (`world_set_difficulty`)、既定の時計 (`world_set_time`)、天候 (`world_set_weather`) も変更できます。これらの変更も呼び出し成功後のティックバリアで適用されます。
+
 ## ブロック {#blocks}
 
 書き込みは、バニラの `setBlock` と同じく [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) フラグを受け取ります。通常の値は `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS` です。書き込みには `world_write` が必要です。
