@@ -98,7 +98,7 @@ export function docs(locale: Locale = DEFAULT_LOCALE): Doc[] {
 	if (!files.length) throw new Error(`No reference pages found in ${reference.path}`);
 	// The plugin guide pages HOST_API.md lists, less any the running guide already has.
 	const plugins = pluginGuidePaths().filter((p) => !pages.includes(p));
-	const group = phases().phases.find((p) => p.n === 7)?.state === 'done' ? g.pluginsDone : g.pluginsDesign;
+	const group = g.plugins;
 	const result = [
 		...pages.map((p) => doc(slug(p), p, g.running, locale)),
 		doc('host-api', HOST_API, group, locale),
