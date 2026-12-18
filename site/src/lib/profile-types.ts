@@ -96,6 +96,9 @@ export interface ProfileSummary {
 	plugin_ns?: number;
 	plugin_share?: number;
 	plugin_between_ns?: number;
+	xray_ns?: number;
+	xray_share?: number;
+	xray_off_tick_ns?: number;
 }
 
 export interface ProfilePhase {
@@ -183,6 +186,41 @@ export interface ProfileSpike {
 	plugin_top_ns?: number;
 	handler?: string;
 	handler_ns?: number;
+	xray_ns?: number;
+	xray_part?: string;
+	xray_part_ns?: number;
+}
+
+/** Where an anti-xray part runs: only `tick` holds up a tick. */
+export type XrayWhere = 'tick' | 'ray_threads' | 'chunk_writers';
+
+export interface ProfileXrayPart {
+	id: string;
+	label: string;
+	where: XrayWhere;
+	total_ns: number;
+	ms_per_tick: number;
+	ticks: number;
+	max_ns: number;
+}
+
+/** The profile's `hide_ores` section: totals, counts and memory, never a player. */
+export interface ProfileXray {
+	on: boolean;
+	mode: string;
+	layers: string;
+	ticks: number;
+	tick_ns: number;
+	tick_ms_per_tick: number;
+	tick_share: number;
+	tick_max_ns: number;
+	ray_threads_ns: number;
+	ray_threads_ms_per_tick: number;
+	chunk_writers_ns: number;
+	chunk_writers_ms_per_tick: number;
+	parts: ProfileXrayPart[];
+	counts: Record<string, number>;
+	memory: Record<string, number>;
 }
 
 interface ProfilePluginStats {
@@ -233,6 +271,7 @@ export interface CalciteProfile {
 	ticks: ProfileTick[];
 	spikes: ProfileSpike[];
 	plugins?: ProfilePlugin[];
+	hide_ores?: ProfileXray;
 }
 
 export type ProfileMode = 'ephemeral' | 'shared' | 'local';
@@ -387,9 +426,10 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			flags: Math.floor(num(sp.flags)) & 0xff,
 			dominant: str(sp.dominant, 'other', 48),
 			p: sanitizePhasesArr(sp.p),
-			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns']),
+			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns', 'xray_ns', 'xray_part_ns']),
 			...(typeof sp.plugin === 'string' && { plugin: str(sp.plugin, '', 128) }),
 			...(typeof sp.handler === 'string' && { handler: str(sp.handler, '', 128) }),
+			...(typeof sp.xray_part === 'string' && { xray_part: str(sp.xray_part, '', 48) }),
 		}));
 
 	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
@@ -413,6 +453,9 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		: undefined;
 	const pluginSummary = optionalNumbers(sum, ['plugin_ns', 'plugin_share', 'plugin_between_ns']);
 	if (pluginSummary.plugin_share !== undefined) pluginSummary.plugin_share = Math.min(100, pluginSummary.plugin_share);
+	const xraySummary = optionalNumbers(sum, ['xray_ns', 'xray_share', 'xray_off_tick_ns']);
+	if (xraySummary.xray_share !== undefined) xraySummary.xray_share = Math.min(100, xraySummary.xray_share);
+	const antiXray = isObj(raw.hide_ores) ? sanitizeXray(raw.hide_ores) : undefined;
 
 	return {
 		format: 'calcite-profile',
@@ -458,6 +501,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			spike_threshold_ms: Math.max(1, num(sum.spike_threshold_ms, 50)),
 			total_work_ns: Math.max(0, num(sum.total_work_ns)),
 			...pluginSummary,
+			...xraySummary,
 		},
 		phases,
 		tree: sanitizeTree(raw.tree),
@@ -477,6 +521,47 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		ticks,
 		spikes,
 		...(plugins && { plugins }),
+		...(antiXray && { hide_ores: antiXray }),
+	};
+}
+
+const XRAY_WHERE: readonly XrayWhere[] = ['tick', 'ray_threads', 'chunk_writers'];
+
+// Its numbers' names kept to short words, at most 64 of them, so a made-up file can't grow it.
+function xrayNumbers(raw: unknown): Record<string, number> {
+	const out: Record<string, number> = {};
+	if (!isObj(raw)) return out;
+	for (const [key, value] of Object.entries(raw).slice(0, 64)) {
+		if (/^[a-z_]{1,48}$/.test(key) && typeof value === 'number' && Number.isFinite(value)) out[key] = Math.max(0, value);
+	}
+	return out;
+}
+
+function sanitizeXray(raw: Record<string, unknown>): ProfileXray {
+	return {
+		on: raw.on === true,
+		mode: str(raw.mode, 'off', 16),
+		layers: str(raw.layers, '', 200),
+		ticks: Math.max(0, Math.floor(num(raw.ticks))),
+		tick_ns: Math.max(0, num(raw.tick_ns)),
+		tick_ms_per_tick: Math.max(0, num(raw.tick_ms_per_tick)),
+		tick_share: Math.max(0, Math.min(100, num(raw.tick_share))),
+		tick_max_ns: Math.max(0, num(raw.tick_max_ns)),
+		ray_threads_ns: Math.max(0, num(raw.ray_threads_ns)),
+		ray_threads_ms_per_tick: Math.max(0, num(raw.ray_threads_ms_per_tick)),
+		chunk_writers_ns: Math.max(0, num(raw.chunk_writers_ns)),
+		chunk_writers_ms_per_tick: Math.max(0, num(raw.chunk_writers_ms_per_tick)),
+		parts: (Array.isArray(raw.parts) ? raw.parts.slice(0, 32) : []).filter(isObj).map((p) => ({
+			id: str(p.id, 'other', 48),
+			label: str(p.label, '', 128),
+			where: XRAY_WHERE.includes(p.where as XrayWhere) ? p.where as XrayWhere : 'tick',
+			total_ns: Math.max(0, num(p.total_ns)),
+			ms_per_tick: Math.max(0, num(p.ms_per_tick)),
+			ticks: Math.max(0, Math.floor(num(p.ticks))),
+			max_ns: Math.max(0, num(p.max_ns)),
+		})),
+		counts: xrayNumbers(raw.counts),
+		memory: xrayNumbers(raw.memory),
 	};
 }
 
