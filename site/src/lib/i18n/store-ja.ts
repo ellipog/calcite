@@ -43,6 +43,7 @@ export const STORE_JA: StoreDict = {
 	card: { downloads: 'ダウンロード数', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
 	clients: { vanilla: 'バニラクライアント' },
 	port: { unofficial: '非公式', confirmed: '公式と確認済み' },
+	byline: '{name} のプラグインと Mod 移植。',
 	badges: { 'WASM Sandboxed': 'WASM サンドボックス', 'Safe Native Calx': '安全なネイティブ Calx', 'Trusted Native': '信頼済みネイティブ', 'Verified CI Build': '検証済み CI ビルド' },
 	page: {
 		source: 'ソース',

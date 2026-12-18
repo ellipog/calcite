@@ -5,9 +5,11 @@ import { isLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { catalogue } from '@/lib/store/api';
 import { CATEGORIES } from '@/lib/store/listing';
+import { storeRobots } from '@/lib/store/seo';
 import './store.css';
 
-export const metadata: Metadata = { robots: { index: false, follow: false } };
+// Whether search engines may index the Store is STORE_INDEXED in lib/store/seo.ts.
+export const metadata: Metadata = { robots: storeRobots() };
 
 // The directory's answers are read again at most once a minute (REVALIDATE in lib/store/api.ts).
 export const revalidate = 60;

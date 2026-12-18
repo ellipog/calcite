@@ -4,6 +4,7 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { isLocale, type Locale } from '@/lib/i18n/config';
+import { fill } from '@/lib/i18n/store-en';
 import { getStoreDict } from '@/lib/i18n/store';
 import { meta, snippet } from '@/lib/meta';
 import { catalogue, currentEvent, featured, findProject, findPublisher } from '@/lib/store/api';
@@ -77,7 +78,7 @@ export async function creatorsPage({ params }: LocaleParams) {
 	return <CreatorList creators={creators.map((c, i) => ({ ...c, publisher: publishers[i] }))} />;
 }
 
-async function creatorOf(provider: string, account: string, locale: Locale) {
+export async function creatorOf(provider: string, account: string, locale: Locale) {
 	if (!isAccount(provider, account)) return null;
 	const a = { provider, account_id: account };
 	const [publisher, creators] = await Promise.all([findPublisher(a), allCreators(locale)]);
@@ -91,7 +92,7 @@ export async function creatorMetadata({ params }: CreatorParams): Promise<Metada
 	if (!found) return {};
 	const d = getStoreDict(locale);
 	const { publisher } = found;
-	return meta({ title: displayName(d, publisher), description: snippet(publisher.profile.bio) || d.meta.description, path: creatorPath(publisher.account), locale });
+	return meta({ title: displayName(d, publisher), description: snippet(publisher.profile.bio) || (publisher.profile.name || publisher.login ? fill(d.byline, { name: displayName(d, publisher) }) : d.meta.description), path: creatorPath(publisher.account), locale });
 }
 
 export async function creatorPage({ params }: CreatorParams) {
