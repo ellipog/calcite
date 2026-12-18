@@ -1069,14 +1069,55 @@ impl EntityStore {
 // A removal is immediate for the owner and coordinator. Other owners can
 // still follow a reference into the frozen rows until the end of the tick.
 struct Handles {
-    live: Map<i32, usize> = Map<i32, usize>()
+    recent: List<(i32, usize)> = List<(i32, usize)>()
+    live: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     departed: Map<i32, (usize, usize)> = Map<i32, (usize, usize)>()
     departed_uuid: Map<(i64, i64), (i32, usize)> = Map<(i64, i64), (i32, usize)>()
     reader: usize? = none
 }
 
 impl Handles {
+    // Only cache live ID lookups. A collision in the table just falls back
+    // to the map. The second field is row + 1 so ID zero is valid.
+    fn insert(mut self, id: i32, row: usize) {
+        self.live.insert(id, row)
+        if self.recent.is_empty() and self.live.len() >= 64 {
+            self.recent.reserve(1024)
+            for _ in 0..1024 {
+                self.recent.push((0, 0usize))
+            }
+        }
+        if not self.recent.is_empty() {
+            self.recent[usize.wrap(id & 1023)] = (id, row + 1)
+        }
+    }
+
+    fn remove(mut self, id: i32) {
+        _ = self.live.remove(id)
+        if not self.recent.is_empty() {
+            if self.live.len() < 32 {
+                self.recent = List<(i32, usize)>()
+            } else {
+                let slot = usize.wrap(id & 1023)
+                if self.recent[slot].0 == id {
+                    self.recent[slot] = (0, 0usize)
+                }
+            }
+        }
+    }
+
+    fn clear(mut self) {
+        self.live.clear()
+        self.recent.clear()
+    }
+
     fn get(self, id: i32) -> usize? {
+        if not self.recent.is_empty() {
+            let (key, next_row) = self.recent[usize.wrap(id & 1023)]
+            if key == id and next_row != 0 {
+                return some(next_row - 1)
+            }
+        }
         if let i = self.live.get(id) {
             return some(i)
         }
@@ -1192,6 +1233,7 @@ struct PushBlocks {
     ticks: bool? = none
     mixed: bool = false
     cell: ((i32, i32, i32), u32)? = none
+    previous: ((i32, i32, i32), u32)? = none
 }
 
 impl PushBlocks {
@@ -1212,6 +1254,23 @@ impl PushBlocks {
         return ticks
     }
 
+    // Only a positive hit can replace floor + saturate. Anything outside
+    // the exact unit cell uses the original conversion and chunk checks.
+    fn in_air(self, body: Body) -> bool {
+        if self.mixed or self.ticks != some(true) {
+            return false
+        }
+        if let (pos, value) = self.cell {
+            if value == 0 and inside_cell(body, pos) {
+                return true
+            }
+        }
+        if let (pos, value) = self.previous {
+            return value == 0 and inside_cell(body, pos)
+        }
+        return false
+    }
+
     fn state<B: CollisionBlocks>(mut self, blocks: B, pos: (i32, i32, i32)) -> u32 {
         if self.mixed {
             return blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
@@ -1221,7 +1280,13 @@ impl PushBlocks {
                 return value
             }
         }
+        if let (last, value) = self.previous {
+            if last == pos {
+                return value
+            }
+        }
         let value = blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
+        self.previous = self.cell
         self.cell = some((pos, value))
         return value
     }
@@ -2302,7 +2367,7 @@ impl Entities {
             self.home[w] = k
             self.offset[w] = next[k].rows.len()
             if i != w {
-                self.at.live.insert(id, w)
+                self.at.insert(id, w)
             }
             next[k].rows.push(some(row))
             w += 1
@@ -6210,7 +6275,7 @@ impl Entities {
                 self.by_uuid.insert(new_body.uuid, id)
             }
         }
-        self.at.live.insert(id, place)
+        self.at.insert(id, place)
         let k = self.running ?? 0
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
@@ -6540,7 +6605,7 @@ impl Entities {
         } else {
             self.stores[k].rows[off] = none
         }
-        _ = self.at.live.remove(id)
+        self.at.remove(id)
         _ = self.arrival.remove(id)
         self.empty += 1
         self.out_of_tick_list(id)
@@ -23257,12 +23322,16 @@ impl Entities {
         // players whose `push` of it does nothing, asleep, `LivingEntity.push`, or riding with it,
         // down to what they all ride, `isPassengerOfSameVehicle` (CAL-1403).
         var order = List<(i32, PushTarget)>()
+        if candidates.len() >= 32 {
+            order.reserve(candidates.len())
+        }
         var mobs_only = true
         var free = 0usize
         var unpushed = List<i32>()
         let root = self.root_vehicle(id)
+        let has_players = not self.players_in.is_empty()
         for other in candidates {
-            if self.players_in.contains(other) {
+            if has_players and self.players_in.contains(other) {
                 for p in players {
                     if p.id != other or not self.team_lets_push(mine, p.side.team) {
                         continue
@@ -23727,20 +23796,50 @@ impl Entities {
         let (xa, za) = pushed
         // What something rides isn't moved by a push, `!isVehicle()` (D710).
         if o_empty {
-            if self.pushable_in_place(oidx, none, some((-xa, -za)), false, lf, f, blocks, if checked { some(true) } else { none }) == none {
+            if checked {
+                if not self.push_checked(oidx, -xa, -za) {
+                    return
+                }
+            } else if self.pushable_in_place(oidx, none, some((-xa, -za)), false, lf, f, blocks) == none {
                 return
             }
         }
         if origin.empty {
-            origin.may_push = self.pushable_in_place(origin.row, none, some((xa, za)), true, lf, f, blocks, origin.may_push)
+            if let may = origin.may_push {
+                if may {
+                    _ = self.push_checked(origin.row, xa, za)
+                }
+            } else {
+                origin.may_push = self.pushable_in_place(origin.row, none, some((xa, za)), true, lf, f, blocks)
+            }
         }
+    }
+
+    // Eligibility was checked in this same push. Keep the write barrier and
+    // apply every impulse separately, in the order the section walk found it.
+    fn push_checked(mut self, idx: usize, xa: f64, za: f64) -> bool {
+        let range = self.sensor_range
+        self.ensure_frozen_handle(idx)
+        if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+            if let value = mut slot.value {
+                match mut value {
+                    Entity.Mob(m) => {
+                        m.sensor_range = range
+                        m.living.body.push(xa, 0.0, za)
+                        return true
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return false
     }
 
     // The mob at `idx`'s `isPushable`, as `pushable` has it, or as its own push asks it,
     // `pushable_pushing`, where `pushing`, and where it may be, its push by `push`, done where it
     // is stored without lending or `move_section` (pushable checks and velocity pushes never
     // change position, #32). `ticks` is used when already known, else computed via `ticking_at`.
-    fn pushable_in_place<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, ticks: bool?, push: (f64, f64)?, pushing: bool, lf: LivingFacts, f: Facts, blocks: B, known: bool? = none) -> bool? {
+    fn pushable_in_place<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, ticks: bool?, push: (f64, f64)?, pushing: bool, lf: LivingFacts, f: Facts, blocks: B) -> bool? {
         let range = self.sensor_range
         var result: bool? = none
         self.ensure_frozen_handle(idx)
@@ -23749,12 +23848,8 @@ impl Entities {
                 match mut cx_ev {
                     Entity.Mob(m) => {
                         m.sensor_range = range
-                        let may = if let cached = known {
-                            cached
-                        } else {
-                            let ticking = ticks ?? ticking_at(blocks, m.living.body.x, m.living.body.z)
-                            if pushing { m.pushable_pushing(lf, f, blocks, ticking) } else { m.pushable(lf, f, blocks, ticking) }
-                        }
+                        let ticking = ticks ?? ticking_at(blocks, m.living.body.x, m.living.body.z)
+                        let may = if pushing { m.pushable_pushing(lf, f, blocks, ticking) } else { m.pushable(lf, f, blocks, ticking) }
                         if may {
                             if let (xa, za) = push {
                                 m.living.body.push(xa, 0.0, za)
@@ -23791,7 +23886,7 @@ impl Entities {
         var need_in_place = false
         if let eb = self.stores[self.source(idx)].rows[self.offset[idx]] {
             if let Entity.Mob(m_ref) = eb.value {
-                if not self.team_lets_push(by, m_ref.get_team()) {
+                if not self.team_rules.is_empty() and not self.team_lets_push(by, m_ref.get_team()) {
                     return false
                 }
                 if m_ref.species == BAT {
@@ -23806,6 +23901,9 @@ impl Entities {
                 if m_ref.species != CREAKING and m_ref.species != WARDEN {
                     if not m_ref.living.alive() {
                         return false
+                    }
+                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_air(m_ref.living.body) {
+                        return true
                     }
                     let pos = m_ref.living.body.block()
                     ticks = nearby.ticking(blocks, pos.0, pos.2)
@@ -26337,11 +26435,11 @@ impl Entities {
     // Drops the empty places in place, keeping insertion order and allocated capacity.
     fn compact(mut self) {
         var w: usize = 0
-        self.at.live.clear()
+        self.at.clear()
         for i in 0..self.home.len() {
             if let e_bx = self.take_live_row(i) {
                 let e = unbox_entity(e_bx)
-                self.at.live.insert(id_of(e), w)
+                self.at.insert(id_of(e), w)
                 self.stores[self.home[w]].rows[self.offset[w]] = some(box_entity(e))
                 w += 1
             }
@@ -28431,6 +28529,13 @@ fn mob_intersects(body: Body, b: Aabb) -> bool {
     let half = f64(body.width / 2.0f32)
     let bottom = body.y - body.sunk
     return body.x - half < b.max_x and body.x + half > b.min_x and body.z - half < b.max_z and body.z + half > b.min_z and bottom < b.max_y and bottom + f64(body.height) > b.min_y
+}
+
+fn inside_cell(body: Body, pos: (i32, i32, i32)) -> bool {
+    let x = f64(pos.0)
+    let y = f64(pos.1)
+    let z = f64(pos.2)
+    return body.z >= z and body.z < z + 1.0 and body.x >= x and body.x < x + 1.0 and body.y >= y and body.y < y + 1.0
 }
 
 /// The kind `Entities.found` gives the players by, in their places among the rest (CAL-190).
