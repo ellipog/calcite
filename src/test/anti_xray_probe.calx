@@ -1,0 +1,486 @@
+/// The anti-xray probe audit (D2490): the ways a client can make the server tell it the real state
+/// of a cell anti-xray hides from it, each by packets a client may send, on a server with a
+/// client, with ray tracing and without. Each case fails while the server answers with what it
+/// hides, and passes once its answer is what that player's chunk packet sends the cell as: here
+/// the stone the cell is sent as, since every hidden cell is above y 1. The run fails if any
+/// case fails.
+///
+/// In a sealed block of stone the player stands in a closed room, 2..6 by 30..33 by 2..6, on
+/// its floor at 3.5, 30, 3.5. Behind its south wall, each walled in on every side and within
+/// their reach: a diamond ore at 4, 31, 8, a redstone ore at 2, 31, 8 and a barrel with a
+/// diamond in it at 6, 31, 8. Behind its east wall a sealed pocket, 8..9 by 31..32 by 2..3,
+/// has a diamond ore on its floor at 8, 30, 2, in the open but dark and out of their sight,
+/// which only ray tracing hides.
+///
+/// - `thunder_probe`: a start of digging then an abort, as a probing cheat client sends them, on
+///   the walled-in diamond ore, and on another out of reach at 4, 31, 13: neither is answered
+///   with the ore. Its replies are printed.
+/// - `use_reply`: a use of an empty hand on the walled-in diamond ore, and on the stone under
+///   the redstone ore on its top face, is answered with both blocks the use names, the one used
+///   on and the one beside the face, `resync_use_on`; with ray tracing, one on the dark diamond
+///   ore too.
+/// - `dig_switch`: a start of digging on the walled-in diamond ore, then on the wall, is
+///   answered with the first, as the dig it leaves, in `block_break_action`.
+/// - `adventure_dig`: in adventure mode, a start of digging on the walled-in diamond ore is
+///   answered with it, as the mode keeps them from digging it, `restricted`.
+/// - `creative_sword`: in creative mode with a sword, which breaks nothing, a start of digging
+///   on the walled-in diamond ore is answered with it, `destroy_and_ack`.
+/// - `pick_oracle`: in survival with stone in the hotbar slot held and a diamond ore in the next,
+///   a pick of the walled-in diamond ore selects the diamond ore's slot, `try_pick`, which tells
+///   the client what's there. Its chunk packet sends it as stone, so the stone's slot is held.
+/// - `redstone_lit`: a start of digging on the walled-in redstone ore lights it, as `attack`
+///   does, and a lit one gives off light so is hidden nowhere: it's sent everyone as it is.
+/// - `barrel_open`: a use of an empty hand on the walled-in barrel opens it, which tells the
+///   client it's a barrel and what's in it.
+/// - `restate_cap`: 100 uses of an empty hand on the walled-in diamond ore in one tick are
+///   answered at most 64 times, and never with the ore.
+/// - `honest_dig`: what an honest player sees is as it was: in creative, a dig of the wall in
+///   front of the diamond ore breaks it, the diamond ore is then sent as it is (with ray tracing
+///   once their watch sees it, as the room is dark), and a use of it is answered with it.
+module test.anti_xray_probe
+
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate, ClientboundLevelEvent, ClientboundSectionBlocksUpdate, ClientboundSetHeldSlot, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, one_player, packet, stopped}
+import world.anti_xray.{Settings}
+import world.blocks.{default_offsets, first_states}
+import world.pos.{BlockPos}
+
+// The block's index among the built-in blocks.
+fn index(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("anti_xray_probe: no block {name}")
+}
+
+// The default state of the block `name`.
+fn state(name: str) -> i32 {
+    let i = index(name)
+    return i32.wrap(first_states()[i] + default_offsets()[i])
+}
+
+// Whether `st` is a state of the block `name`.
+fn of(name: str, st: i32) -> bool {
+    let i = index(name)
+    let first = i32.wrap(first_states()[i])
+    let next = if i + 1 < first_states().len() { i32.wrap(first_states()[i + 1]) } else { 2147483647 }
+    return st >= first and st < next
+}
+
+// The packets the client was sent since `from`: each's name and body.
+fn since(rig: Rig, at: usize, from: usize) -> List<(String, List<u8>)> {
+    var out = List<(String, List<u8>)>()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in from..raw.len() {
+        let (id, body) = raw[i].copy()
+        out.push((names[usize.wrap(id)].copy(), body))
+    }
+    return out
+}
+
+// The states the client was sent at x, y, z since `from` by block or section updates, in order.
+fn sent_at(rig: Rig, at: usize, from: usize, ox: i32, oy: i32, oz: i32) -> List<i32> {
+    var out = List<i32>()
+    for (name, body) in since(rig, at, from) {
+        var r = Reader.new(body.copy())
+        if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            if u.pos.x == ox and u.pos.y == oy and u.pos.z == oz {
+                out.push(u.state)
+            }
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42)
+            let sy = i32.wrap((u.section << 44) >> 44)
+            let sz = i32.wrap((u.section << 22) >> 42)
+            for k in 0..u.blocks.len() {
+                let b = u.blocks[k]
+                let place = i32.wrap(b & 4095)
+                let (x, y, z) = (sx * 16 + ((place >> 8) & 15), sy * 16 + (place & 15), sz * 16 + ((place >> 4) & 15))
+                if x == ox and y == oy and z == oz {
+                    out.push(i32.wrap(b >> 12))
+                }
+            }
+        }
+    }
+    return out
+}
+
+// How many packets named `want` the client was sent since `from`.
+fn count(rig: Rig, at: usize, from: usize, want: str) -> i32 {
+    var n = 0
+    for (name, _) in since(rig, at, from) {
+        if name == want {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The slots the client was told to hold since `from`, in order.
+fn held_sent(rig: Rig, at: usize, from: usize) -> List<i32> {
+    var out = List<i32>()
+    for (name, body) in since(rig, at, from) {
+        if name == "set_held_slot" {
+            var r = Reader.new(body.copy())
+            out.push(ClientboundSetHeldSlot.read(mut r)!.slot)
+        }
+    }
+    return out
+}
+
+fn seen(rig: Rig, at: usize) -> usize {
+    if let raw = rig.clients[at].play_bytes {
+        return raw.len()
+    }
+    return 0
+}
+
+fn go(rig: mut Rig, at: usize, x: f64, y: f64, z: f64) {
+    rig.console("tp Bot {x} {y} {z}")
+    rig.accept_pending(at)
+    rig.send(at, chunks_received())
+    rig.tick()
+}
+
+fn ticks(rig: mut Rig, at: usize, n: i32) {
+    for _ in 0..n {
+        rig.send(at, chunks_received())
+        rig.tick()
+    }
+}
+
+// What the client sends.
+const START: i32 = 0
+const ABORT: i32 = 1
+const UP: i32 = 1
+
+fn act(action: i32, x: i32, y: i32, z: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: x, y: y, z: z }, direction: 1u8, sequence: sequence }, State.Play)
+}
+
+fn use_at(x: i32, y: i32, z: i32, face: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: face, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
+}
+
+fn pick_at(x: i32, y: i32, z: i32) -> List<u8> {
+    return packet(ServerboundPickItemFromBlock { pos: BlockPos { x: x, y: y, z: z }, include_data: false }, State.Play)
+}
+
+// The cells.
+const DIAMOND: (i32, i32, i32) = (4, 31, 8)
+const REDSTONE: (i32, i32, i32) = (2, 31, 8)
+const BARREL: (i32, i32, i32) = (6, 31, 8)
+const DARK: (i32, i32, i32) = (8, 30, 2)
+const WALL: (i32, i32, i32) = (4, 31, 7)
+const FAR: (i32, i32, i32) = (4, 31, 13)
+
+// A server with anti-xray, ray tracing on where `ray`, the stone block built and the player in
+// the room in survival, sent the block's chunk again as a packet hides it.
+fn built(folder: str, ray: bool) -> (Rig, usize) {
+    var v = load_vanilla_data()
+    v.world.settings.anti_xray = Settings.parse_rays(true, String(""), ray)
+    let rsa = RsaKey.generate(1024)
+    let (made, a) = one_player(v, rsa, String(folder), String("Bot"), true)
+    var rig = made
+    rig.clients[a].play_bytes = some(List<(i32, List<u8>)>())
+    rig.console(String("gamemode survival Bot"))
+    rig.console(String("fill 0 10 0 15 100 15 minecraft:stone"))
+    rig.console(String("fill 2 30 2 6 33 6 minecraft:air"))
+    rig.console(String("setblock 4 31 8 minecraft:diamond_ore"))
+    rig.console(String("setblock 2 31 8 minecraft:redstone_ore"))
+    rig.console(String("setblock 6 31 8 minecraft:barrel\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.console(String("fill 8 31 2 9 32 3 minecraft:air"))
+    rig.console(String("setblock 8 30 2 minecraft:diamond_ore"))
+    rig.console(String("setblock 4 31 13 minecraft:diamond_ore"))
+    ticks(mut rig, a, 5)
+    go(mut rig, a, 400.5, 80.0, 400.5)
+    ticks(mut rig, a, 10)
+    // What the client was sent from here on, so from the chunk's packet as it hides it.
+    rig.clients[a].play_bytes = some(List<(i32, List<u8>)>())
+    go(mut rig, a, 3.5, 30.0, 3.5)
+    ticks(mut rig, a, 60)
+    return (rig, a)
+}
+
+// Whether the client wasn't sent the block `name` at `at` since `from`, else why.
+fn kept(rig: Rig, a: usize, from: usize, at: (i32, i32, i32), name: str, what: str) -> String? {
+    let (x, y, z) = at
+    let got = sent_at(rig, a, from, x, y, z)
+    for st in got {
+        if of(name, st) {
+            return some("{what} was sent as it is, {name} ({st}); stone is {state("stone")}")
+        }
+    }
+    return none
+}
+
+fn first_of(checks: List<String?>) -> String? {
+    for c in checks {
+        if c != none {
+            return c.copy()
+        }
+    }
+    return none
+}
+
+fn use_reply(rig: mut Rig, a: usize, ray: bool) -> String? {
+    let from = seen(rig, a)
+    let (dx, dy, dz) = DIAMOND
+    let (rx, ry, rz) = REDSTONE
+    rig.send(a, use_at(dx, dy, dz, UP, 1))
+    rig.send(a, use_at(rx, ry - 1, rz, UP, 2))
+    if ray {
+        let (kx, ky, kz) = DARK
+        rig.send(a, use_at(kx, ky, kz, UP, 3))
+    }
+    ticks(mut rig, a, 3)
+    var checks = List<String?>()
+    checks.push(kept(rig, a, from, DIAMOND, "diamond_ore", "the walled-in diamond ore used on"))
+    checks.push(kept(rig, a, from, REDSTONE, "redstone_ore", "the walled-in redstone ore beside the face used on"))
+    if ray {
+        checks.push(kept(rig, a, from, DARK, "diamond_ore", "the dark diamond ore used on"))
+    }
+    return first_of(checks)
+}
+
+// 100 uses of an empty hand on the walled-in diamond ore in one tick, as a client that asks again
+// and again sends them: at most `RESTATE_MOST` of them, 64, are answered with what its chunk's
+// packet sent the ore as, and never with the ore.
+fn restate_cap(rig: mut Rig, a: usize) -> String? {
+    let from = seen(rig, a)
+    let (dx, dy, dz) = DIAMOND
+    for k in 0..100 {
+        rig.send(a, use_at(dx, dy, dz, UP, 100 + k))
+    }
+    rig.tick()
+    let got = sent_at(rig, a, from, dx, dy, dz)
+    println("  restate_cap: {got.len()} answers to 100 uses")
+    ticks(mut rig, a, 2)
+    if got.is_empty() or got.len() > 64usize {
+        return some("100 uses in a tick of the walled-in diamond ore were answered {got.len()} times, not 1 to 64")
+    }
+    return kept(rig, a, from, DIAMOND, "diamond_ore", "the walled-in diamond ore used on 100 times")
+}
+
+// The packets but those every tick sends, by name, since `from`.
+fn replies(rig: Rig, a: usize, from: usize) -> List<String> {
+    var out = List<String>()
+    for (name, body) in since(rig, a, from) {
+        if name == "level_event" {
+            var r = Reader.new(body.copy())
+            let e = ClientboundLevelEvent.read(mut r)!
+            out.push("level_event {e.kind} at {e.pos.x} {e.pos.y} {e.pos.z} data {e.data}")
+        } else if name != "keep_alive" and name != "set_time" and name != "chunk_batch_start" and name != "chunk_batch_finished" and name != "bundle_delimiter" {
+            out.push(name.copy())
+        }
+    }
+    return out
+}
+
+// A start of digging then an abort, as a probing client sends them, on the walled-in diamond
+// ore in reach and on one out of reach, `FAR`, each probe on its own tick.
+fn thunder_probe(rig: mut Rig, a: usize, mode: str) -> String? {
+    let (dx, dy, dz) = DIAMOND
+    let (fx, fy, fz) = FAR
+    let near_from = seen(rig, a)
+    rig.send(a, act(START, dx, dy, dz, 60))
+    rig.send(a, act(ABORT, dx, dy, dz, 61))
+    ticks(mut rig, a, 2)
+    println("note: thunder_probe {mode}: in reach, replies {replies(rig, a, near_from)}")
+    let far_from = seen(rig, a)
+    rig.send(a, act(START, fx, fy, fz, 62))
+    rig.send(a, act(ABORT, fx, fy, fz, 63))
+    ticks(mut rig, a, 2)
+    println("note: thunder_probe {mode}: out of reach, replies {replies(rig, a, far_from)}")
+    return first_of([kept(rig, a, near_from, DIAMOND, "diamond_ore", "the walled-in diamond ore in reach, started then aborted,"), kept(rig, a, far_from, FAR, "diamond_ore", "the walled-in diamond ore out of reach, started then aborted,")])
+}
+
+fn dig_switch(rig: mut Rig, a: usize) -> String? {
+    let from = seen(rig, a)
+    let (dx, dy, dz) = DIAMOND
+    let (wx, wy, wz) = WALL
+    rig.send(a, act(START, dx, dy, dz, 10))
+    rig.send(a, act(START, wx, wy, wz, 11))
+    rig.send(a, act(ABORT, wx, wy, wz, 12))
+    ticks(mut rig, a, 3)
+    return kept(rig, a, from, DIAMOND, "diamond_ore", "the walled-in diamond ore dug, then left for the wall,")
+}
+
+fn adventure_dig(rig: mut Rig, a: usize) -> String? {
+    rig.console(String("gamemode adventure Bot"))
+    ticks(mut rig, a, 2)
+    let from = seen(rig, a)
+    let (dx, dy, dz) = DIAMOND
+    rig.send(a, act(START, dx, dy, dz, 20))
+    rig.send(a, act(ABORT, dx, dy, dz, 21))
+    ticks(mut rig, a, 3)
+    let why = kept(rig, a, from, DIAMOND, "diamond_ore", "the walled-in diamond ore dug in adventure mode")
+    rig.console(String("gamemode survival Bot"))
+    ticks(mut rig, a, 2)
+    return why
+}
+
+fn creative_sword(rig: mut Rig, a: usize) -> String? {
+    rig.console(String("gamemode creative Bot"))
+    rig.console(String("give Bot minecraft:netherite_sword"))
+    rig.send(a, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    ticks(mut rig, a, 2)
+    let from = seen(rig, a)
+    let (dx, dy, dz) = DIAMOND
+    rig.send(a, act(START, dx, dy, dz, 30))
+    ticks(mut rig, a, 3)
+    let why = kept(rig, a, from, DIAMOND, "diamond_ore", "the walled-in diamond ore dug in creative with a sword")
+    rig.console(String("clear Bot"))
+    rig.console(String("gamemode survival Bot"))
+    ticks(mut rig, a, 2)
+    return why
+}
+
+fn pick_oracle(rig: mut Rig, a: usize) -> String? {
+    rig.console(String("clear Bot"))
+    rig.console(String("give Bot minecraft:stone"))
+    rig.console(String("give Bot minecraft:diamond_ore"))
+    rig.send(a, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    ticks(mut rig, a, 2)
+    let from = seen(rig, a)
+    let (dx, dy, dz) = DIAMOND
+    rig.send(a, pick_at(dx, dy, dz))
+    ticks(mut rig, a, 3)
+    let held = held_sent(rig, a, from)
+    rig.console(String("clear Bot"))
+    rig.send(a, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    ticks(mut rig, a, 2)
+    for slot in held {
+        if slot == 1 {
+            return some("a pick of the walled-in diamond ore selected the diamond ore's slot, 1, not the stone's, 0: the slots it was told to hold were {held}")
+        }
+    }
+    if held.is_empty() {
+        println("note: pick_oracle: the pick was answered with no slot to hold")
+    }
+    return none
+}
+
+fn redstone_lit(rig: mut Rig, a: usize) -> String? {
+    let from = seen(rig, a)
+    let (rx, ry, rz) = REDSTONE
+    rig.send(a, act(START, rx, ry, rz, 40))
+    rig.send(a, act(ABORT, rx, ry, rz, 41))
+    ticks(mut rig, a, 3)
+    for st in sent_at(rig, a, from, rx, ry, rz) {
+        if of("redstone_ore", st) and st != state("redstone_ore") {
+            return some("the walled-in redstone ore, hit, was lit and sent as it is ({st})")
+        }
+    }
+    return none
+}
+
+fn barrel_open(rig: mut Rig, a: usize) -> String? {
+    let from = seen(rig, a)
+    let (bx, by, bz) = BARREL
+    rig.send(a, use_at(bx, by, bz, UP, 50))
+    ticks(mut rig, a, 3)
+    let opened = count(rig, a, from, "open_screen")
+    if opened > 0 {
+        let contents = count(rig, a, from, "container_set_content")
+        return some("a use of the walled-in barrel opened it: {opened} screens opened, {contents} contents sent")
+    }
+    return none
+}
+
+fn honest_dig(rig: mut Rig, a: usize) -> String? {
+    rig.console(String("clear Bot"))
+    rig.console(String("gamemode creative Bot"))
+    ticks(mut rig, a, 2)
+    let from = seen(rig, a)
+    let (wx, wy, wz) = WALL
+    let (dx, dy, dz) = DIAMOND
+    rig.send(a, act(START, wx, wy, wz, 70))
+    ticks(mut rig, a, 40)
+    var broken = false
+    for st in sent_at(rig, a, from, wx, wy, wz) {
+        if of("air", st) {
+            broken = true
+        }
+    }
+    if not broken {
+        return some("the wall dug in creative wasn't sent as air: {sent_at(rig, a, from, wx, wy, wz)}")
+    }
+    var shown = false
+    for st in sent_at(rig, a, from, dx, dy, dz) {
+        if of("diamond_ore", st) {
+            shown = true
+        }
+    }
+    if not shown {
+        return some("the diamond ore behind the broken wall wasn't sent as it is: {sent_at(rig, a, from, dx, dy, dz)}")
+    }
+    let used = seen(rig, a)
+    rig.send(a, use_at(dx, dy, dz, UP, 71))
+    ticks(mut rig, a, 3)
+    for st in sent_at(rig, a, used, dx, dy, dz) {
+        if not of("diamond_ore", st) {
+            return some("a use of the diamond ore in sight was answered with {st}, not it")
+        }
+    }
+    if sent_at(rig, a, used, dx, dy, dz).is_empty() {
+        return some(String("a use of the diamond ore in sight wasn't answered with it"))
+    }
+    rig.console(String("gamemode survival Bot"))
+    ticks(mut rig, a, 2)
+    return none
+}
+
+fn report(name: str, mode: str, why: String?, failed: mut List<String>) {
+    match why {
+        some(w) => {
+            println("FAIL {name} {mode}: {w}")
+            failed.push("{name} {mode}")
+        },
+        none => println("ok {name} {mode}"),
+    }
+}
+
+fn run(ray: bool, failed: mut List<String>) {
+    let mode = if ray { "with ray tracing" } else { "without ray tracing" }
+    let folder = if ray { "anti_xray_probe_ray" } else { "anti_xray_probe_plain" }
+    let (made, a) = built(folder, ray)
+    var rig = made
+    // What the client holds of each cell before the probes: none of them as it is.
+    for (cell, name) in [(DIAMOND, "diamond_ore"), (REDSTONE, "redstone_ore"), (BARREL, "barrel")] {
+        if let w = kept(rig, a, 0, cell, name, "before any probe, the cell") {
+            println("note: {mode}: {w}")
+        }
+    }
+    report("thunder_probe", mode, thunder_probe(mut rig, a, mode), mut failed)
+    report("use_reply", mode, use_reply(mut rig, a, ray), mut failed)
+    report("dig_switch", mode, dig_switch(mut rig, a), mut failed)
+    report("adventure_dig", mode, adventure_dig(mut rig, a), mut failed)
+    report("creative_sword", mode, creative_sword(mut rig, a), mut failed)
+    report("pick_oracle", mode, pick_oracle(mut rig, a), mut failed)
+    report("redstone_lit", mode, redstone_lit(mut rig, a), mut failed)
+    report("barrel_open", mode, barrel_open(mut rig, a), mut failed)
+    report("restate_cap", mode, restate_cap(mut rig, a), mut failed)
+    report("honest_dig", mode, honest_dig(mut rig, a), mut failed)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    var failed = List<String>()
+    run(false, mut failed)
+    run(true, mut failed)
+    if not failed.is_empty() {
+        panic("{failed.len()} anti-xray probe checks failed: {failed}")
+    }
+    println("ok")
+}

@@ -536,3 +536,230 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | 粒子速度。 |
 
 成功时返回 0。
+
+## player_prefix
+
+从玩家快照读取生效的插件前缀，临时层位于基础前缀之前。不包含计分板队伍格式，也不读取尚未应用的写入。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+结果： `bytes`. NBT 文本组件形式的前缀；没有前缀时返回空文本组件。
+
+## player_set_prefix_layer
+
+为调用插件排队设置临时层。最近添加的层排在最前，更新层不会改变其顺序。临时层位于基础前缀之前，在玩家断开连接、插件卸载或成功重载时移除。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `prefix` | `str` | 最多 256 字节的标记文本；留空只移除本插件的层。 |
+
+成功时返回 0。
+
+## connection_player
+
+游戏阶段当前连接上的玩家，例如发送自定义负载的人。其句柄与连接的槽位和代数相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 当前连接。 |
+
+结果： [`handle:player`](README.md#handles). 玩家。
+
+## player_merchant
+
+玩家打开了交易界面的商人。没有打开时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家，在此区域中。 |
+
+结果： [`layout:Merchant`](types.md#merchant). 商人。
+
+## player_merchant_reset
+
+为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并显示给玩家。在调用返回时应用，前提是界面仍然打开。没有打开时返回 `not_found`，流浪商人的返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家，在此区域中。 |
+
+成功时返回 0。
+
+## player_give_experience
+
+调用成功后为本区域内仍存活的玩家增加经验值，效果与 `/xp add <玩家> <点数> points` 相同：等级、经验条和总量会更新并重新发送给客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 177 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内的玩家。 |
+| `points` | `i32` | 要增加的经验值。负数会扣除经验值，最低到 0。 |
+
+成功时返回 0。
+
+## player_send_title
+
+调用成功后，依次向玩家发送显示时长、副标题和标题。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 185 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `title` | `bytes` | NBT 文本组件形式的标题；传入空字节序列则保持不变。 |
+| `subtitle` | `bytes` | NBT 文本组件形式的副标题；传入空字节序列则保持不变。 |
+| `fade_in` | `i32` | 非负的淡入时长，以刻为单位。 |
+| `stay` | `i32` | 非负的停留时长，以刻为单位。 |
+| `fade_out` | `i32` | 非负的淡出时长，以刻为单位。 |
+
+成功时返回 0。
+
+## player_clear_title
+
+调用成功后清除玩家的标题和副标题。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 186 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `reset` | `bool` | 同时将显示时长恢复为客户端默认值。 |
+
+成功时返回 0。
+
+## player_food
+
+读取玩家的饥饿值和饱和度，包括本次调用中已暂存的修改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 187 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： [`layout:FoodStatus`](types.md#foodstatus). 饥饿值和饱和度。
+
+## player_set_food
+
+调用成功后设置饥饿值和饱和度，并同步客户端。不修改消耗度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 188 | 1.1 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `food` | `i32` | 饥饿值，范围为 0 到 20。 |
+| `saturation` | `f32` | 饱和度，范围为 0 到当前饥饿值。 |
+
+成功时返回 0。
+
+## player_open_book
+
+调用成功后为玩家打开成书，不改变其物品栏。客户端不会报告翻页或关闭操作。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 189 | 1.1 | region | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `book` | `bytes` | 包含 written_book_content 的无名 NBT 复合标签，表示成书物品。书页按传入内容发送。 |
+
+成功时返回 0。
+
+## player_selected_slot
+
+玩家当前选中的快捷栏槽位（0 到 8，与 `player_inventory` 的快捷栏槽位一致）。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于当前区域的玩家。 |
+
+结果： `u32`. 当前选中的快捷栏槽位索引，0 到 8。

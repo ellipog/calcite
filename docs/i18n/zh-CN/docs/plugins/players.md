@@ -70,6 +70,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
+| `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
+| `player_merchant(player)` | 玩家打开的交易界面对应的 `Merchant`：商人的 `entity`、村民的交易经验 `xp` 和等级 `level`，以及 `flags`（1 表示是村民而不是流浪商人；2 表示有工作站点）。流浪商人的 `xp` 和 `level` 为 0。 | 没有打开交易界面时返回 `not_found`。`out_of_region`、`stale_handle`。 |
 
 ## 更改玩家 {#changing-a-player}
 
@@ -79,6 +81,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 坐标、yaw 或 pitch 不是有限值，或 X、Z 不在 -30,000,000（含）到 30,000,000（不含）之间，或 Y 不在 -20,000,000（含）到 20,000,000（不含）之间时，返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载时返回 `stale_handle`。 |
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |
 | `player_heal(player, amount)` | 调用成功后为本区域内仍存活的玩家恢复生命值，不超过当前上限。需要 `world_write`。变化通过普通生命值数据包发送。可以从 `item_consumed` 调用。 | 负数或非有限数值返回 `bad_argument`。不会复活已死亡的玩家。 |
+| `player_give_experience(player, points)` | 调用成功后为本区域内仍存活的玩家增加经验值，与 `/xp add <玩家> <点数> points` 相同：等级、经验条和总量会更新并重新发送给客户端。负数 `points` 会扣除经验值，最低到 0。需要 `world_write`。 | 玩家不在此处或没有实体时返回 `stale_handle` 或 `not_found`。 |
+| `player_merchant_reset(player)` | 为玩家打开了交易界面的村民重新生成交易，方式与原版按职业和等级生成村民的首批交易相同，并连同价格显示给玩家。在调用返回时应用，前提是界面仍然打开。需要 `world_write`。哪些村民可以重置由插件决定：先读取 `player_merchant`。 | 没有打开交易界面时返回 `not_found`。流浪商人的返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
@@ -97,9 +101,19 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `team_format(team, color, prefix, suffix)` | 设置队伍的颜色（0 到 15，或 -1 表示重置），以及成员名称前后的标记。其他队伍选项保持不变。队伍不存在时忽略。需要 `world_write`。 | 名称无效、颜色超出范围，或前缀、后缀超过 256 字节时返回 `bad_argument`。 |
 | `player_set_team(player, team)` | 将玩家移入某个队伍，传入 `""` 时将其移出所在队伍。队伍不存在时忽略。需要 `world_write`。 | 名称无效时返回 `bad_argument`。玩家不在线时返回 `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | 在聊天、玩家列表和玩家头顶的标签中，于玩家名称前显示标记，直到用 `""` 清除。它既不改变队伍，也不改变签名聊天。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
+
+用 `player_prefix(player)` 可从玩家快照中读取当前生效的插件前缀，返回 NBT 文本组件。不包括计分板队伍格式或仍在排队的改动。需要 `[AFK]` 等临时前缀时，请用 `virtual` 能力调用 `player_set_prefix_layer(player, prefix)`。新加的层放在旧层和基础前缀之前。更新时保留位置，传入 `""` 只清除自己的层。玩家断线、插件卸载或成功重载时会移除临时层。
 | `player_set_op_level(player, level)` | 授予玩家 0 到 4 的管理员等级，直到该等级被清除、玩家断开连接或插件卸载。不修改 `ops.json`。需要 `session_op`。 | 不在 0 到 4 之间时返回 `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | 移除插件设置的管理员等级，恢复为玩家保存的等级。需要 `session_op`。 | `stale_handle`。 |
 
 `session_op` 从不在申请后授予，即使是受信任的插件也不例外。由管理员在 `plugins/capabilities.toml` 中授予。
+
+## 标题、饥饿值与成书
+
+ABI 1.1 中，`player_send_title` 依次发送显示时长（以刻为单位）、副标题和标题。文本使用 NBT 文本组件；传入空字节序列将保留该行。`player_clear_title` 清除两行，也可恢复默认时长。
+
+`player_food` 返回饥饿值（0 到 20）和饱和度（0 到当前饥饿值），包括本次调用中的修改。`player_set_food` 需要 `world_write`，会同步客户端，但不会修改消耗度。
+
+具备 `virtual` 能力时，`player_open_book` 可打开以 NBT 物品形式提供的成书，不改变玩家物品栏。客户端不会发送翻页或关闭通知。若需要玩家确认操作，请使用[对话框](virtual-objects.md)。
 
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。

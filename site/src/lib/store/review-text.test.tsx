@@ -24,4 +24,9 @@ test('the review page renders bundle inspection values as text, not HTML or Mark
 	assert.ok(html.includes(`<code>${escaped}</code>`));
 	assert.ok(html.includes(`&quot;name&quot;: &quot;${escaped}&quot;`));
 	assert.doesNotMatch(html, /<(?:a|b|script)(?:\s|>)/);
+	const unsafe = { ...entry, name: '§aSample\u202E', provenance_badge: 'CI\u200B' as ReleaseDetails['entry']['provenance_badge'] };
+	const escapedHtml = renderToStaticMarkup(<Bundle r={{ ci: null, entry: unsafe, route: 'manual', sha256: '00', size: 12 }} />);
+	assert.ok(escapedHtml.includes('<li>CI\\u{200B}</li>'));
+	assert.ok(escapedHtml.includes('&quot;name&quot;: &quot;\\\\u{A7}aSample\\\\u{202E}&quot;'));
+	assert.doesNotMatch(escapedHtml, /[§\u202E\u200B]/u);
 });

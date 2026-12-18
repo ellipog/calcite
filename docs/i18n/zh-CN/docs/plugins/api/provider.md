@@ -36,7 +36,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net | 无 | `providers` | 不绑定协议版本 |
+| 100 | 1.0 | region, global, worldgen, net, storage | 无 | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net | 无 | `providers` | 不绑定协议版本 |
+| 101 | 1.0 | region, global, worldgen, net, storage | 无 | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -223,3 +223,100 @@ int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t
 | `format` | `u32` | 绑定记录中使用的非零存储格式版本。 |
 
 结果： [`handle:provider`](README.md#handles). 打开存储实例时使用的声明。
+
+## storage_file_read
+
+读取当前存储中的普通文件。文件不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+
+结果： `bytes`. 文件内容。
+
+## storage_file_replace
+
+原子替换当前存储中的普通文件。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+| `data` | `bytes` | 替换内容。 |
+
+成功时返回 0。
+
+## storage_file_rename
+
+在当前存储内原子移动普通文件。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `from` | `str` | 源文件名。 |
+| `to` | `str` | 目标文件名。 |
+
+成功时返回 0。
+
+## storage_file_remove
+
+删除当前存储中的普通文件。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 183 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名。 |
+
+成功时返回 0。
+
+## storage_file_sync
+
+将存储文件或目录持久化。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 184 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `store` | `u64` | 打开时获得的有效存储句柄。 |
+| `name` | `str` | 相对文件名，留空则同步存储目录。 |
+
+成功时返回 0。

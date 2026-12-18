@@ -2,7 +2,8 @@
 # CAL-1511). Once a day the newest commit on main whose rig run passed is built in release for
 # Windows, Linux and macOS (x86-64 and ARM64), plus Legacy x86-64-v2 builds for Windows and Linux
 # beside the Standard x86-64-v3 ones (CAL-2107), and published as an immutable dated prerelease
-# `nightly-YYYY-MM-DD`, with a categorized changelog since the previous nightly; dated nightlies
+# `nightly-YYYY-MM-DD`, with a numeric suffix if Minecraft changes that day, and a categorized
+# changelog since the previous nightly; dated nightlies
 # older than 30 days are pruned automatically. Maintenance branches such as `26.3` run in bugfix
 # support mode: no daily schedule, publishing `<branch>-YYYY-MM-DD` (never pruned) whenever a new
 # green fix lands or the workflow is dispatched for that branch. Each build includes `SHA256SUMS`
@@ -22,9 +23,9 @@ on:
     workflows: [rig]
     types: [completed]
     branches: ['26.*']
-  # For a day when no rig-deep run completes on main after 03:00 UTC.
+  # Retry the daily release if no deep run triggered it or the first check was too early.
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
       branch:
@@ -93,6 +94,12 @@ jobs:
         run: |
           set -euo pipefail
           skip() {
+            if [ "$EVENT" = "schedule" ] && [ "${KIND:-}" = "nightly" ]; then
+              if [ -z "${latest_published:-}" ] || [ "$(( $(date -u +%s) - $(date -u -d "$latest_published" +%s) ))" -gt 86400 ]; then
+                echo "::error::$1 Last nightly publication: ${latest_published:-none}."
+                exit 1
+              fi
+            fi
             echo "::notice::$1"
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -152,7 +159,7 @@ jobs:
           else
             KIND="custom"
           fi
-          releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null | jq -s 'add // []') || releases_json='[]'
+          releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []')
           tag_exists() {
             local t="$1"
             if jq -e --arg t "$t" '.[] | select(.tag_name == $t)' <<< "$releases_json" > /dev/null 2>&1; then
@@ -203,11 +210,14 @@ jobs:
             prev_rel="$latest_rel"
           fi
           prev_tag=$(jq -r 'if . == null then "" else .tag_name end' <<< "$prev_rel")
+          daily=false
+          recent_nightly=false
           if [ "$KIND" = "nightly" ] && { [ "$EVENT" != "workflow_dispatch" ] || [ "$AUTO" = "true" ]; }; then
+            daily=true
             start=$(date -u -d "$(date -u +%F) 03:00" +%s)
             if [ "$(date -u +%s)" -lt "$start" ]; then start=$((start - 86400)); fi
             if [ -n "$latest_published" ] && [ "$(date -u -d "$latest_published" +%s)" -ge "$start" ]; then
-              skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
+              recent_nightly=true
             fi
           fi
           tag_sha() {
@@ -216,6 +226,41 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/commits/$t" --jq .sha
           }
           current=$(tag_sha "$latest_tag")
+          minecraft_version() {
+            local ref="$1" ids_src minecraft=""
+            ids_src=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/src/protocol/ids.calx?ref=$ref" 2>/dev/null) || ids_src=""
+            if [ -n "$ids_src" ]; then
+              minecraft=$(awk '
+                /pub fn game_version[[:space:]]*\(/ { in_fn=1 }
+                in_fn && /return/ {
+                  if (match($0, /"[^"]+"/)) {
+                    print substr($0, RSTART+1, RLENGTH-2)
+                    exit
+                  }
+                }
+                in_fn && /\}/ { in_fn=0 }
+              ' <<< "$ids_src")
+            fi
+            if [ -z "$minecraft" ]; then
+              minecraft=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/oracle/versions.json?ref=$ref" 2>/dev/null | jq -r 'keys[0] // ""') || minecraft=""
+            fi
+            if [ -z "$minecraft" ]; then
+              echo "::error::Could not determine Minecraft version at $ref." >&2
+              return 1
+            fi
+            echo "$minecraft"
+          }
+          # Compare the workflows that produced the required checks, not unrelated workflows.
+          # The packaging jobs themselves use the workflow revision that started this run.
+          gate_workflows() {
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows?ref=$1" --jq '
+              map(select(.name == "rig.yml" or .name == "rig-deep.yml")) |
+              sort_by(.name) | map([.name, .sha]) | @json
+            '
+          }
+          workflow_ref="$BRANCH"
+          if [ "$KIND" = "nightly" ]; then workflow_ref="$WORKFLOW_SHA"; fi
+          release_workflows=$(gate_workflows "$workflow_ref")
           # Filter out failed and cancelled runs at the API, so bursts of merges cannot hide a green run.
           runs_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/runs?branch=$BRANCH&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
           run=""
@@ -226,7 +271,9 @@ jobs:
             [ -n "$cand_run" ] || continue
             if [ "$KIND" = "nightly" ] && [ -n "$current" ]; then
               if [ "$cand_sha" = "$current" ]; then
-                [ "$FORCE" = "true" ] || break
+                if [ "$FORCE" != "true" ] && { [ "$daily" != "true" ] || [ "$recent_nightly" = "true" ]; }; then
+                  break
+                fi
               else
                 order=$(gh api "repos/$GITHUB_REPOSITORY/compare/$current...$cand_sha?per_page=1" --jq .status)
                 [ "$order" = "behind" ] && break
@@ -241,6 +288,8 @@ jobs:
             if [ "$cand_valid_jobs" != "1" ]; then
               continue
             fi
+            # Shard retries happen inside their jobs. The final conclusion is success if the
+            # retry passed and failure if it did not; the job summary is only diagnostic.
             cand_gate_ok=$(jq -r '
               (.jobs | map(select(.name == "Rig gate"))) as $gates |
               if ($gates | length) > 0 then
@@ -345,6 +394,11 @@ jobs:
                 continue
               fi
             fi
+            candidate_workflows=$(gate_workflows "$cand_sha")
+            if [ "$candidate_workflows" != "$release_workflows" ]; then
+              echo "::notice::${cand_sha:0:7} passed on different Rig workflows; checking the next candidate."
+              continue
+            fi
             run="$cand_run"
             sha="$cand_sha"
             plan_job="$cand_plan_job"
@@ -352,21 +406,18 @@ jobs:
             break
           done <<< "$runs_json"
           if [ -z "$run" ]; then
-            skip "No newer commit on $BRANCH has passing full Rig and deep checks."
+            if [ "$recent_nightly" = "true" ]; then
+              skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
+            fi
+            skip "No eligible commit on $BRANCH has passing full Rig and deep checks with matching Rig workflows."
           fi
-          # The release's tag is made on the commit built, which GitHub refused this workflow's
-          # token for 865b8b4 because its workflow files differed. Compare against the pinned
-          # main workflow revision, not a mutable branch tip.
-          workflows() { gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
-          candidate_workflows=$(workflows "$sha")
-          workflow_ref="$BRANCH"
-          if [ "$KIND" = "nightly" ]; then workflow_ref="$WORKFLOW_SHA"; fi
-          release_workflows=$(workflows "$workflow_ref")
-          if [ -z "$candidate_workflows" ] || [ "$candidate_workflows" != "$release_workflows" ]; then
-            skip "${sha:0:7}, the newest commit with passing checks, has different workflows than this release run, so it waits for a newer one to pass."
-          fi
-          if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
-            skip "The newest release on $BRANCH ($latest_tag) is already ${sha:0:7}, the newest commit with a passing rig run."
+          minecraft=$(minecraft_version "$sha")
+          if [ "$recent_nightly" = "true" ]; then
+            previous_minecraft=$(minecraft_version "$current")
+            if [ "$minecraft" = "$previous_minecraft" ]; then
+              skip "A nightly ($latest_tag) for Minecraft $minecraft was already made at $latest_published, since 03:00 UTC."
+            fi
+            echo "::notice::Minecraft changed from $previous_minecraft to $minecraft; publishing another nightly."
           fi
           prev_sha=$(tag_sha "$prev_tag")
           prev_calx=""
@@ -418,27 +469,6 @@ jobs:
               skip "Calx's CI hasn't released ${calx:0:7} yet, so a later run builds ${sha:0:7}."
             fi
             echo "::notice::Calx ${calx:0:7} has no release with all 5 targets, so it's built from source."
-          fi
-          minecraft=""
-          ids_src=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/src/protocol/ids.calx?ref=$sha" 2>/dev/null) || ids_src=""
-          if [ -n "$ids_src" ]; then
-            minecraft=$(awk '
-              /pub fn game_version[[:space:]]*\(/ { in_fn=1 }
-              in_fn && /return/ {
-                if (match($0, /"[^"]+"/)) {
-                  print substr($0, RSTART+1, RLENGTH-2)
-                  exit
-                }
-              }
-              in_fn && /\}/ { in_fn=0 }
-            ' <<< "$ids_src") || minecraft=""
-          fi
-          if [ -z "$minecraft" ]; then
-            minecraft=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/oracle/versions.json?ref=$sha" 2>/dev/null | jq -r 'keys[0] // ""') || minecraft=""
-          fi
-          if [ -z "$minecraft" ]; then
-            echo "::error::Could not determine Minecraft version at $sha."
-            exit 1
           fi
           committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.committer.date)
           echo "Building ${sha:0:7} ($BRANCH/$KIND, Minecraft $minecraft), committed $committed, as tested by rig run $run, with Calx ${calx:0:7} (${release:-from source}), for $TAG (previous: ${prev_tag:-none} ${prev_sha:0:7})."
@@ -944,6 +974,8 @@ jobs:
               (cd "$GITHUB_WORKSPACE/workflow" && calx tools/nightly_plugin_api.calx "$RUNNER_TEMP/plugin-api.toml") > dist/plugin-api.txt
               git -C calcite cat-file blob "$SHA:src/protocol/ids.calx" > "$RUNNER_TEMP/protocol-ids.calx" 2>/dev/null || true
               (cd "$GITHUB_WORKSPACE/workflow" && calx tools/nightly_protocol.calx "$RUNNER_TEMP/protocol-ids.calx") > dist/protocol.txt
+              (git -C calcite cat-file blob "$SHA:tools/wasmtime_sidecar.calx" 2>/dev/null || true) |
+                sed -nE 's/^const VERSION: str = "([1-9][0-9]*\.[0-9]+\.[0-9]+)"$/\1/p' > dist/wasmtime-version.txt
               if [ ! -s dist/protocol.txt ] && [ -s "$RUNNER_TEMP/protocol-ids.calx" ]; then
                 echo "::warning::src/protocol/ids.calx at $SHA has no PROTOCOL_VERSION the reader takes; the release goes out without a protocol"
               fi
@@ -1083,6 +1115,7 @@ jobs:
           jq -n \
             --arg plugin_api "$(cat plugin-api.txt)" \
             --arg protocol "$(cat protocol.txt)" \
+            --arg wasmtime_version "$(cat wasmtime-version.txt)" \
             --arg tag "$TAG" \
             --arg kind "$KIND" \
             --arg minecraft "$MINECRAFT" \
@@ -1120,7 +1153,8 @@ jobs:
               changes: $changes[0],
               assets: $assets
             } + (if $plugin_api == "" then {} else {plugin_api: $plugin_api} end)
-              + (if $protocol == "" then {} else {protocol: ($protocol | tonumber)} end)' > nightly.json
+              + (if $protocol == "" then {} else {protocol: ($protocol | tonumber)} end)
+              + (if $wasmtime_version == "" then {} else {wasmtime_version: $wasmtime_version} end)' > nightly.json
           cat nightly.json
           short=${SHA:0:7}
           date_str=${COMMITTED%%T*}

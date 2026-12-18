@@ -121,3 +121,4 @@ Las páginas describen el esquema 1.0 actual, que aún puede recibir adiciones a
 19. [Compilar un plugin WASM](../../docs/plugins/wasm.md)
 20. [Recargar en vivo](../../docs/plugins/reloading.md)
 21. [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md)
+22. [Probar un plugin](../../docs/plugins/testing.md)

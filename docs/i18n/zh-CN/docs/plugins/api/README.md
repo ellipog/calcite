@@ -7,7 +7,7 @@ description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.t
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.0，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.1，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -94,6 +94,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `global` | 2 | `GlobalCtx` | 在单线程上执行的全局阶段：加载与卸载、`@every` 定时器、发送给全局实例的消息和控制台命令。只能通过消息访问区域。 |
 | `worldgen` | 3 | `WorldgenCtx` | 区块工作线程：区块生成阶段或区块存储调用。调用无状态，按世界种子、插件、区块和阶段派生随机种子，因而可任意排序和并行执行。 |
 | `net` | 4 | `NetCtx` | 连接的网络处理：区域刻之前或之外的状态探测、登录、配置、原始数据包和自定义载荷。 |
+| `storage` | 5 | `StorageCtx` | 绑定到世界的提供者实例所用的存储工作线程。存储句柄在其他调用中无效。 |
 
 ## 上下文令牌 {#context-tokens}
 
@@ -132,7 +133,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `dynamic_worlds` | 2 | 1.0 | 在运行时创建和卸载世界，可使用自定义生成器和区块存储。 |
 | `custom_registries` | 3 | 1.0 | 在世界加载前注册自定义方块、方块状态、物品、数据组件、实体、方块实体、流体、菜单、配方、粒子和声音。 |
 | `providers` | 4 | 1.0 | 声明可替换的游戏系统：生物 AI、寻路、生成、战斗、物理、方块规则、战利品、配方、交易、区块存储、身份验证、权限和玩家独立视图。 |
-| `virtual` | 5 | 1.0 | 仅通过数据包向指定玩家显示的对象：虚拟方块和实体、全息图、Boss 栏、侧栏计分板、队伍、Tab 列表条目、摄像机以及仅对指定玩家可见的世界边界。其他类型及 `inventory_open_virtual` 返回 `unsupported`。 |
+| `virtual` | 5 | 1.0 | 仅通过数据包向指定玩家显示的对象：虚拟方块和实体、全息图、Boss 栏、侧栏计分板、队伍、Tab 列表条目、摄像机以及仅对指定玩家可见的世界边界。其他类型返回 `unsupported`。 |
 | `async_io` | 6 | 1.0 | 在刻处理之外执行的 HTTP、插件目录中的文件、每个插件的 SQLite 数据库和套接字，结果作为记录输入进入游戏刻（D21）。 |
 | `raw_packets` | 7 | 1.0 | 依赖特定协议版本的原始数据包与握手访问。使用此功能的插件在 `plugin.toml` 中声明 `protocol` 范围。 |
 | `modded_clients` | 8 | 1.0 | 用于客户端模组的服务端移植：配置任务、自定义载荷通道和按连接重新映射注册表。 |
@@ -163,7 +164,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `sockets` | 14 | 否 | 打开 TCP、UDP 和 WebSocket 连接。 |
 | `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
 | `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录。 |
-| `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品，以及注册原版客户端看到的外观与服务端不同的方块。 |
+| `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品、注册原版客户端看到的外观与服务端不同的方块，以及注册尺寸与原版 `template` 不同的实体。 |
 | `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。即使受信任的插件也必须得到明确授权。 |
 | `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
 
@@ -175,16 +176,16 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
-| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |

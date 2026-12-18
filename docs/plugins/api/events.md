@@ -300,6 +300,7 @@ A player clicked in an open container or their inventory, a virtual container in
 | `slot` | `i32` | no | The slot, or -999 for outside the window. |
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
 
 ## container_open
 
@@ -744,3 +745,78 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used, omitted for an attack. Optional. |
 | `hit` | `vec3` | no | The hit position relative to the entity, omitted for an attack. Optional. |
 | `secondary` | `bool` | no | Whether the player held sneak, omitted for an attack. Optional. |
+
+## player_death
+
+A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | Where they died. |
+| `drops` | `list:item` | yes | The inventory and equipment stacks they drop, in slot order. |
+| `xp` | `i32` | yes | The experience they drop. |
+
+## player_swing
+
+A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The main hand. |
+| `item` | `item` | no | The main-hand stack, omitted when empty. Optional. |
+| `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
+
+## player_slot_change
+
+A client requested a different hotbar slot. Cancelling keeps the old slot and resends it to the client, without stopping item use.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old_slot` | `i32` | no | The current hotbar slot, from 0 through 8. |
+| `new_slot` | `i32` | no | The requested hotbar slot, from 0 through 8. |
+
+## falling_block_land
+
+A falling block settled or will drop an item instead. It does not fire for a postponed landing or an expired entity.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The falling block entity, readable during the event. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `pos` | `block_pos` | no | The landing block position. |
+| `state` | `u32` | no | The block state that settled or fell. |
+| `dropped` | `bool` | no | Whether it drops as an item rather than settling. |
+
+## resource_pack_status
+
+A client reported a resource pack status. Configuration replies use net scope, and play replies use region scope. This does not change required pack handling.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection in configuration. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player in play. Optional. |
+| `pack` | `str` | no | The pack UUID in its standard hyphenated form. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | The status reported by the client. |

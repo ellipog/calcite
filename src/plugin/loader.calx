@@ -33,18 +33,19 @@ import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
+import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, services_at}
-import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder, WorldgenCall, WorldgenContinuation}
+import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, services_at}
+import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, PROVIDER_MOB_AI}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -55,6 +56,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
+import plugin.host.{WorldChange}
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
@@ -85,9 +87,11 @@ import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
-import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_TRADE_OFFERS}
-import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
-import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, spawning_handler, spawning_targets}
+import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
+import plugin.pathfinding.{path_handler}
+import plugin.stats.{SLOT_BLOCK_POWER, SLOT_PHYSICS_MOVE, SLOT_SPAWNING_RAID_WAVE, SLOT_TRADE_OFFERS}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_RAID_WAVE}
+import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_routes}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
@@ -97,6 +101,7 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale, dynamic_worlds_need_journal_support}
+import server.link.{Link}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
 import std.fs.{FileLock, kind as file_kind, list, read_text}
@@ -106,6 +111,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
+import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
@@ -159,6 +165,7 @@ pub struct Settings {
     /// as its recording did (CAL-1967).
     pub wall_clock: bool = false
     pub game_time: i64 = 0
+    pub recovered_data: Shared<Map<String, List<u8>>>? = none
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
     pub probation: bool = false
@@ -167,11 +174,7 @@ pub struct Settings {
 impl Settings {
     pub fn configure_dynamic_worlds(mut self, rescue_journal: bool) {
         self.dynamic_worlds_blocked_by_journal = rescue_journal
-        if rescue_journal {
-            self.features &= ~(1u64 << FEATURE_DYNAMIC_WORLDS)
-        } else {
-            self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
-        }
+        self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
     }
 }
 
@@ -258,6 +261,8 @@ pub enum Problem {
     Untrusted(String)
     /// Nothing here runs it: no library for this system, and no runtime for what it has.
     NoRuntime(String)
+    /// This server's target and the builds present in a bundle it cannot run.
+    NoBundleBuild(String, List<String>)
     /// It's source, and `compile-source-plugins` is off.
     CompileDisabled
     /// Its build failed, with what calx said.
@@ -409,6 +414,7 @@ pub struct Plugin {
     pub granted: u64
     /// Whether it loaded and hasn't been disabled.
     pub enabled: bool
+    pub reload_epoch: u64 = 0
     /// The microseconds it took to get ready and to load.
     pub ready_micros: u64
     pub load_micros: u64
@@ -423,6 +429,7 @@ pub struct Plugin {
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
     physics: Map<String, Claim> = Map<String, Claim>()
+    pathfinding: Map<String, Claim> = Map<String, Claim>()
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
     spawning: Shared<Map<String, Claim>>? = none
@@ -1339,13 +1346,13 @@ impl TerrainWorker {
         put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
         var out = if let inst = mut reserved {
-            wasm_stage(mut self.guard, self.host.wasm_host(), mut inst, state, token, target)
+            wasm_worker_call(mut self.guard, self.host.wasm_host(), mut inst, state, token, target, 4, String("worldgen.stage"))
         } else if let stores = self.stores() {
             let api = self.host.wasm_host()
             match stores.take() {
                 ok(some(inst)) => {
                     var ready = inst
-                    let called = wasm_stage(mut self.guard, api, mut ready, state, token, target)
+                    let called = wasm_worker_call(mut self.guard, api, mut ready, state, token, target, 4, String("worldgen.stage"))
                     stores.give(ready)
                     called
                 },
@@ -1902,6 +1909,9 @@ impl ServiceRouter for Router {
             let (name, slot) = rule_handler(call.op)
             handler = String(name)
             stat = slot
+        } else if call.provider == PROVIDER_SPAWNING and call.op == PROVIDER_SPAWNING_OP_RAID_WAVE {
+            handler = String("spawning.raid_wave")
+            stat = SLOT_SPAWNING_RAID_WAVE
         } else if call.provider == PROVIDER_SPAWNING {
             let (name, slot) = spawning_handler(call.op)
             handler = String(name)
@@ -1909,6 +1919,10 @@ impl ServiceRouter for Router {
         } else if call.provider == PROVIDER_PHYSICS {
             handler = String("physics.move")
             stat = SLOT_PHYSICS_MOVE
+        } else if call.provider == PROVIDER_PATHFINDING {
+            let (name, slot) = path_handler(call.op)
+            handler = String(name)
+            stat = slot
         } else if call.provider == PROVIDER_FLUID_RULES {
             let (name, slot) = fluid_handler(call.op)
             handler = String(name)
@@ -2556,13 +2570,13 @@ fn provider_conflict_ops() {
 @handle
 pub struct PluginHost {
     pub world_open_requests: List<OpenRequest> = []
+    pub world_changes: List<(u64, WorldChange)> = []
     pub world_unload_requests: List<u64> = []
     pub player_changes: List<(usize, PlayerChange)> = []
-    /// The entities the calls spawned, in the order they spawned them, which the network adds
-    /// after the call (CAL-1592).
-    pub spawns: List<SpawnOrder> = []
+    pub entity_orders: List<EntityOrder> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
+    pub virtual_inventory_opens: List<VirtualInventoryOpen> = []
     pub permission_tick: u64 = 0
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
@@ -2599,6 +2613,7 @@ pub struct PluginHost {
     /// edits' (CAL-2138).
     pub path_version: u64 = 0
     pub physics_version: u64 = 0
+    pub pathfinding_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2674,6 +2689,7 @@ pub struct PluginHost {
     // replaying (CAL-1737), in a box of its own so the address `bindings.clocks` hands each call
     // stays put; none otherwise.
     clocks: Box<ClockTape>? = none
+    load_clocks: Box<ClockTape>? = none
     // The last tick's time, as `tick_time` was given it.
     tick_ns: u64 = 0
     // Live reloads (CAL-1734).
@@ -2703,6 +2719,26 @@ impl PluginHost {
 
     pub fn before_packs_with_inputs<T: IoTape>(settings: own Settings, tape: mut T) -> PluginHost {
         return PluginHost.load(settings, [], none, mut tape, true, WarmPlugins {})
+    }
+
+    /// The artifacts selected for WASM at boot, without mapping, building or running plugins.
+    pub fn upgrade_wasm_artifacts(settings: Settings) -> List<(String, Artifact)> {
+        let (found, _) = discover(settings.dir.copy())
+        if found.is_empty() or settings.wasm == none { return [] }
+        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets) else return []
+        var host = PluginHost { settings: settings.copy(), plugins: [], bindings: Bindings.empty(none) }
+        var refused = 0usize
+        let candidates = host.check(found, policy, mut refused, false)
+        var manifests: List<Manifest> = []
+        for c in candidates { manifests.push(c.manifest.copy()) }
+        var out: List<(String, Artifact)> = []
+        for i in order(manifests).order {
+            let a = candidates[i].artifact.copy()
+            if a.kind == Kind.Wasm or (a.kind == Kind.Bundle and a.wasm and a.native_entry.is_empty()) {
+                out.push((candidates[i].manifest.id.copy(), a))
+            }
+        }
+        return out
     }
 
     /// Prepares artifacts without mapping native libraries or instantiating WASM. The actual
@@ -2795,6 +2831,7 @@ impl PluginHost {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
         }
+        host.setup_load_clocks(tape.records_load_clocks(), tape.take_load_clocks())
         if host.settings.dynamic_worlds_blocked_by_journal {
             host.bindings.dynamic_worlds_refusal = some(dynamic_worlds_need_journal_support(host.settings.locale))
         }
@@ -3194,6 +3231,8 @@ impl PluginHost {
                 }
                 p.physics = registration.physics.copy()
                 if not p.physics.is_empty() { self.physics_version += 1 }
+                p.pathfinding = registration.pathfinding.copy()
+                if not p.pathfinding.is_empty() { self.pathfinding_version += 1 }
                 if not registration.fluid_rules.is_empty() {
                     p.fluid_rules = some(Shared(registration.fluid_rules.copy()))
                     self.fluid_dirty = true
@@ -3506,6 +3545,28 @@ impl PluginHost {
         return result
     }
 
+    pub fn pathfinding_chains(self) -> List<(String, List<(usize, AbiHandle)>, List<(usize, AbiHandle)>)> {
+        var selection = Selection()
+        var keys = Set<String>()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.pathfinding.is_empty() { continue }
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.pathfinding.copy() })
+            enabled.insert(i)
+            for (key, _) in p.pathfinding { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var result = List<(String, List<(usize, AbiHandle)>, List<(usize, AbiHandle)>)>()
+        for key in ordered {
+            let find = selection.op_chain(key.copy(), PROVIDER_PATHFINDING_OP_FIND_PATH, enabled)
+            let price = selection.op_chain(key.copy(), PROVIDER_PATHFINDING_OP_NODE_COST, enabled)
+            if not find.is_empty() or not price.is_empty() { result.push((key.copy(), find, price)) }
+        }
+        return result
+    }
+
     pub fn fluid_rule_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
         if not self.fluid_dirty { return self.fluid_chains.copy() }
         self.fluid_dirty = false
@@ -3608,6 +3669,16 @@ impl PluginHost {
         return out
     }
 
+    pub fn may_have_spawning_claims(self) -> bool {
+        return self.spawning_dirty or self.spawning_chains != none
+    }
+
+    pub fn may_have_raid_wave_claims(self) -> bool {
+        if self.spawning_dirty { return true }
+        let chains = self.spawning_chains else return false
+        return not chains.value[RAID_CHAIN].is_empty()
+    }
+
     pub fn spawning_claim_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
         if not self.spawning_dirty { return self.spawning_chains.copy() }
         self.spawning_dirty = false
@@ -3624,7 +3695,11 @@ impl PluginHost {
             self.spawning_chains = none
             return none
         }
-        let keys = spawning_targets()
+        let routes = spawning_routes()
+        var keys = List<String>()
+        for (key, _) in routes {
+            if not keys.contains(key.copy()) { keys.push(key.copy()) }
+        }
         var current = List<Notice>()
         for c in selection.op_conflicts(keys.copy(), SPAWNING_OPS, enabled) {
             let notice = Notice.SpawningConflict(c.target.copy(), c.winner.copy(), c.others.copy())
@@ -3634,8 +3709,7 @@ impl PluginHost {
         self.spawning_conflicts = current
         var chains = List<List<(usize, u64)>>()
         var any = false
-        for (i, key) in keys.enumerate() {
-            let op = if i < NATURAL_TARGETS.len() { PROVIDER_SPAWNING_OP_NATURAL } else { PROVIDER_SPAWNING_OP_SPECIAL }
+        for (key, op) in routes {
             var chain = List<(usize, u64)>()
             for (slot, claim) in selection.op_chain(key.copy(), op, enabled) { chain.push((slot, claim.raw)) }
             any = any or not chain.is_empty()
@@ -3706,6 +3780,75 @@ impl PluginHost {
         return offer
     }
 
+    pub fn storage_factory(mut self, target: String, format: u32, root: String) -> StorageFactory ! String {
+        let (index, claim) = try self.storage_provider(target)
+        if claim.format != format { fail "the storage plugin does not offer pinned format {format}" }
+        return try self.storage_factory_for(index, claim, root)
+    }
+
+    pub fn dynamic_storage_factory(mut self, folder: String, target: String) -> (Pin, StorageFactory) ! String {
+        let loc = self.settings.locale
+        let existing = match pin_read(folder.copy()) {
+            ok(pin) => pin,
+            err(problem) => fail problem.words(loc),
+        }
+        if let pin = existing {
+            for i in 0..self.plugins.len() {
+                if self.plugins[i].manifest.id != pin.provider or not self.plugins[i].enabled { continue }
+                let claim = self.plugins[i].storage.get(target) else fail "{pin.provider} no longer claims {target}"
+                if claim.format != pin.format { fail "{pin.provider} does not offer pinned format {pin.format} for {target}" }
+                let factory = try self.storage_factory_for(i, claim, join(folder, "storage/{pin.provider}"))
+                return (pin, factory)
+            }
+            fail "the pinned storage plugin {pin.provider} is not enabled"
+        }
+        let (index, claim) = try self.storage_provider(target)
+        let provider = self.plugins[index].manifest.id.copy()
+        let factory = try self.storage_factory_for(index, claim, join(folder.copy(), "storage/{provider}"))
+        let pin = match pin_first(folder.copy(), provider.copy(), claim.format) {
+            ok(saved) => saved,
+            err(problem) => fail problem.words(loc),
+        }
+        if pin.provider != provider or pin.format != claim.format { fail "the storage pin changed before selection" }
+        return (pin, factory)
+    }
+
+    pub fn pinned_storage_factory(mut self, provider: String, format: u32) -> StorageFactory ! String {
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].manifest.id != provider or not self.plugins[i].enabled { continue }
+            var found: StorageClaim? = none
+            for (_, claim) in self.plugins[i].storage {
+                if claim.format != format { continue }
+                if found != none { fail "{provider} has more than one claim for pinned format {format}" }
+                found = some(claim)
+            }
+            let claim = found else fail "{provider} does not offer pinned format {format}"
+            return try self.storage_factory_for(i, claim, String())
+        }
+        fail "the pinned storage plugin {provider} is not enabled"
+    }
+
+    fn storage_factory_for(mut self, index: usize, claim: StorageClaim, root: String) -> StorageFactory ! String {
+        let limit = self.settings.fault_limit
+        let seconds = self.settings.fault_window_seconds
+        let (runner, features) = match self.plugins[index].backend {
+            Backend.Native(lib) => {
+                let setter = lib.worker_setter()
+                if setter == 0 { fail "the storage plugin has no worker table" }
+                let slots = self.plugins[index].guard.registrations() else fail "the storage plugin has no worker registrations"
+                (StorageRunner.Native(WorkerScope { slots: slots, setter: setter }, lib.call_entry()), lib.features)
+            },
+            Backend.Wasm(wasm, host) => (StorageRunner.Wasm(wasm.worker_stores(), wasm_worker_call), host.features()),
+            _ => fail "the storage plugin cannot run on the storage worker",
+        }
+        let account = self.plugins[index].guard.share_stages()
+        return StorageFactory {
+            runner: runner, plugin: self.plugins[index].manifest.id.copy(), root: root.copy(), target: claim.handle.raw, format: claim.format,
+            granted: self.plugins[index].granted, features: features, budgets: self.plugins[index].guard.budgets, limit: limit, seconds: seconds,
+            watch: self.plugins[index].guard.deadline_watch.copy(), account: account,
+        }
+    }
+
     /// Each mob type whose AI an enabled plugin runs, in name order: the type, the plugin's
     /// index and its claim's handle (CAL-1568).
     pub fn mob_ai_claims(self) -> List<(String, usize, AbiHandle)> {
@@ -3756,6 +3899,27 @@ impl PluginHost {
     }
 
     // --- What the clock decides of calls (CAL-1737) -------------------------------------------
+
+    fn setup_load_clocks(mut self, record: bool, replay: own List<u8>?) {
+        var tape = ClockTape.new()
+        if let bytes = replay {
+            tape.replay(bytes)
+        } else if record {
+            tape.record(false)
+        } else {
+            return
+        }
+        unsafe {
+            let p = Box(tape).into_ptr()
+            self.bindings.load_clocks = u64(p.addr())
+            self.load_clocks = some(p.to_box())
+        }
+    }
+
+    pub fn take_load_clocks(mut self) -> List<u8> {
+        let t = mut self.load_clocks else return []
+        return t.value.take()
+    }
 
     fn clock_tape(mut self) {
         if self.clocks != none { return }
@@ -3808,17 +3972,27 @@ impl PluginHost {
     }
 
     pub fn clocks_damaged(self) -> bool {
-        let t = self.clocks else return false
-        return t.value.damaged()
+        if let t = self.load_clocks { if t.value.damaged() { return true } }
+        if let t = self.clocks { return t.value.damaged() }
+        return false
     }
 
     pub fn clocks_summary(self) -> (bool, u64, usize) {
-        let t = self.clocks else return (true, 0, 0)
-        return t.value.summary()
+        let (intact, missing, left) = if let t = self.clocks { t.value.summary() } else { (true, 0u64, 0usize) }
+        if let t = self.load_clocks {
+            let (load_intact, load_missing, load_left) = t.value.summary()
+            return (intact and load_intact, missing + load_missing, left + load_left)
+        }
+        return (intact, missing, left)
     }
 
     /// Takes over `from`'s tape, recording or replaying, as a host replacing it does.
     pub fn adopt_clocks(mut self, from: mut PluginHost) {
+        if self.load_clocks == none {
+            self.load_clocks = from.load_clocks.take()
+            self.bindings.load_clocks = from.bindings.load_clocks
+            from.bindings.load_clocks = 0
+        }
         self.clocks = from.clocks.take()
         self.bindings.clocks = from.bindings.clocks
         from.bindings.clocks = 0
@@ -4205,6 +4379,7 @@ impl PluginHost {
             }
         }
         if out.fault == none and out.status != none and out.code() >= 0 {
+            self.world_changes.extend(out.effects.world_changes)
             if not out.effects.world_unloads.is_empty() {
                 var statuses = if let active = self.bindings.world_unloads { active.value.copy() } else { Map<u64, i32>() }
                 for (handle, acknowledge) in out.effects.world_unloads {
@@ -4238,10 +4413,11 @@ impl PluginHost {
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
+        self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
         // The IDs and seeds a call that spawned drew are drawn for the calls after it; a call that
         // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
         if let draws = out.effects.draws.take() { self.bindings.draws = some(draws) }
-        if not out.effects.spawns.is_empty() { self.spawns.extend(out.effects.spawns) }
+        if not out.effects.entity_orders.is_empty() { self.entity_orders.extend(out.effects.entity_orders) }
         // In place: taking the plugin out and back moves every plugin after it, twice.
         drain_logs_into(mut self.notices, mut self.plugins[i])
         if let f = out.fault {
@@ -4337,6 +4513,7 @@ impl PluginHost {
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
         if not self.plugins[i].physics.is_empty() { self.physics_version += 1 }
+        if not self.plugins[i].pathfinding.is_empty() { self.pathfinding_version += 1 }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         if self.plugins[i].spawning != none { self.spawning_dirty = true }
@@ -4485,7 +4662,8 @@ impl PluginHost {
         // An event fired for what a client sent runs on the budget for clients, and what the
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
-        let budget = if self.client != 0 { Budget.Client } else { Budget.Tick }
+        let lifecycle = event == EVENT_PLAYER_JOIN or event == EVENT_PLAYER_QUIT or event == EVENT_PLAYER_TRANSFER or event == EVENT_HOT_RESTART_ADOPT
+        let budget = if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
         let tick_limited = event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         var unjudged = false
         for priority in 0..=PRIORITY_OBSERVE {
@@ -4955,6 +5133,8 @@ impl PluginHost {
     fn open_services<T: IoTape>(mut self, tape: mut T) {
         let replay = self.settings.replays or tape.tape_replays()
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
+        services.use_recovered_data(self.settings.recovered_data.copy())
+        services.player_files = tape.player_file_tape()
         var clock = List<u8>()
         // Keep ordinary starts byte-identical. A replay has no parent or control socket.
         if not replay {
@@ -5014,7 +5194,7 @@ impl PluginHost {
             }
             let (virtual_next, virtual_eids, virtuals) = s.value.virtuals.snapshot()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids })
+            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals, virtual_eids: virtual_eids, chunks: s.value.carried_chunks() })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -5027,6 +5207,7 @@ impl PluginHost {
         var missed = List<String>()
         services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
         services.virtuals.restore(carried.virtual_next, carried.virtual_eids, carried.virtuals, carried.trimmed)
+        services.restore_chunks(carried.chunks)
         self.carried_streams = carried.streams
         self.carried_due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
@@ -5361,6 +5542,11 @@ impl PluginHost {
         if let s = mut self.services { s.value.clock.begin(game_time, now_ms) }
     }
 
+    pub fn clear_recovered_data(mut self) {
+        self.settings.recovered_data = none
+        if let s = mut self.services { s.value.use_recovered_data(none) }
+    }
+
     pub fn start_service_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
         if let s = mut self.services { s.value.start_tick(elapsed, game_time, now_ms) }
     }
@@ -5449,6 +5635,23 @@ impl PluginHost {
         return self.bind_session(raw)
     }
 
+    fn bind_chunk(mut self, world: String, x: i32, z: i32) -> bool {
+        let worlds = self.bindings.worlds.copy() else return false
+        let owners = self.bindings.owners.copy() else return false
+        let levels = self.bindings.levels.copy() else return false
+        for d in 0..worlds.value.len() {
+            let (handle, name) = worlds.value[d]
+            if handle == 0 or name != world { continue }
+            let region = owners.value.of(d, x, z)
+            if region == 0 or not levels.full(d, x, z) { return false }
+            self.bindings.region = region
+            self.bindings.region_world = handle
+            self.bindings.region_player = 0
+            return true
+        }
+        return false
+    }
+
     fn bind_session(mut self, raw: u64) -> bool {
         let directory = self.bindings.online.copy() else return true
         for p in directory.value {
@@ -5467,6 +5670,25 @@ impl PluginHost {
     }
 
     // --- Routed calls' verdicts (CAL-1760) ---------------------------------------------------------
+
+    pub fn keep_player_files(mut self, link: mut Link) {
+        if let s = mut self.services {
+            link.keep_player_files(s.value.player_files.kept)
+            s.value.player_files.kept.clear()
+        }
+    }
+
+    pub fn player_file_problem(self) -> String? {
+        let s = self.services else return none
+        if let problem = s.value.player_files.mismatch { return some(problem.copy()) }
+        if let replay = s.value.player_files.replay {
+            let next = s.value.player_files.next
+            if next < replay.len() {
+                return some("the replay did not read plugin player file {replay[next].key}")
+            }
+        }
+        return none
+    }
 
     fn route_tape(mut self) {
         if self.routes != none { return }
@@ -5578,6 +5800,11 @@ impl PluginHost {
         return s.value.io.pause_worker_for_test()
     }
 
+    pub fn wait_io_worker_for_test(mut self) -> bool {
+        let s = mut self.services else panic("no plugin services")
+        return s.value.io.wait_worker_for_test()
+    }
+
     pub fn complete_io(mut self, c: Completion) {
         let i = self.find(c.plugin) else return
         if not self.plugins[i].enabled { return }
@@ -5637,6 +5864,10 @@ impl PluginHost {
             Follows.Global => SCOPE_GLOBAL,
             Follows.Player(id) => {
                 if not self.bind_target(id) { return }
+                SCOPE_REGION
+            },
+            Follows.Chunk(w, x, z) => {
+                if not self.bind_chunk(w, x, z) { return }
                 SCOPE_REGION
             },
             _ => return,
@@ -5912,7 +6143,7 @@ fn ready_input(c: mut Candidate, s: Settings, calx_text: String) -> NativeInput?
                     none => return none,
                 }
             } else {
-                c.problem = some(Problem.NoRuntime("{a.targets.join(", ")}"))
+                c.problem = some(Problem.NoBundleBuild(native_target(), a.build_entries.copy()))
                 return none
             }
         },
@@ -6011,12 +6242,12 @@ fn unmade_store(guard: mut Guard, e: WasmError) -> Outcome {
 // Runs a WASM plugin's terrain stage on a chunk worker in `inst`, as a native stage runs in a
 // scratch heap: what it came to, with what it wrote kept only if
 // it returned a status of 0 or more within its budget, and rejected as a native stage's is.
-fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64) -> Outcome {
+fn wasm_worker_call(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, state: u64, token: u64, target: u64, bytes: u32, handler: String) -> Outcome {
     let ms = guard.call_ms(Budget.Worldgen)
     if ms <= 0 {
         return Outcome { status: none, fault: none, micros: 0 }
     }
-    push_plugin_context(guard.id, "worldgen.stage")
+    push_plugin_context(guard.id, handler)
     // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
     // (CAL-1967).
     let start = guard.begin_call(Budget.Worldgen)
@@ -6032,7 +6263,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
     }
     inst.time_by_fuel(forced != none, fuel)
     var epoch = false
-    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, 4], u32.wrap(ms)) {
+    match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
         ok(status) => returned = some(status),
         err(f) => {
             if let WasmFault.Time(_) = f.kind { epoch = true }
@@ -6045,7 +6276,7 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, inst: mut WasmInstance, sta
     if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
     let ns = guard.took(start)
     pop_context()
-    var out = guard.settle("worldgen.stage", Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch)
+    var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch)
     if out.fault == none and out.code() >= 0 { out.effects = effects }
     return out
 }
@@ -6226,10 +6457,16 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
 /// stats with its self time: its wall time less that of the plugin calls nested in it, which the
 /// cell at `bindings.nest` gathers. Nothing here allocates (CAL-1733, D2317).
 fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, slot: usize, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
+    let force = p.guard.forced_clock()
+    let taped = if budget == Budget.Load { call_begin(bindings.load_clocks, mut p.guard, force) } else { none }
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
     let out = invoke_backend(mut p, mut runtimes, bindings, handler, entry, scope, load, budget, kind, subject, input, statuses_fault)
+    if taped != none {
+        call_end(bindings.load_clocks, taped, p.guard)
+        p.guard.force_clock(none)
+    }
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
@@ -6752,6 +6989,7 @@ impl PluginHost {
             ready_micros: r.micros,
             load_micros: 0,
             guard: guard,
+            reload_epoch: old.reload_epoch + 1,
             // A plugin's time is counted across its versions, its unload's and the new version's
             // load's included (CAL-1733).
             stats: old.stats.copy(),
@@ -6873,6 +7111,7 @@ impl PluginHost {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
             fresh.physics = reg.physics.copy()
+            fresh.pathfinding = reg.pathfinding.copy()
             fresh.mob_ai = not reg.mob_ai.is_empty()
             if fresh.mob_ai {
                 var place = 0usize
@@ -6926,6 +7165,7 @@ impl PluginHost {
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
         if not old.physics.is_empty() or not fresh.physics.is_empty() { self.physics_version += 1 }
+        if not old.pathfinding.is_empty() or not fresh.pathfinding.is_empty() { self.pathfinding_version += 1 }
         let is_trades = fresh.trades
         let claims_now = fresh.permission_priority != none
         old.enabled = false
@@ -7135,6 +7375,8 @@ pub struct Driver {
     pub rule_count: u64 = 0
     pub physics_time: i64 = -1
     pub physics_count: u64 = 0
+    pub pathfinding_time: i64 = -1
+    pub pathfinding_count: u64 = 0
 }
 
 impl NetPlugins for Driver {

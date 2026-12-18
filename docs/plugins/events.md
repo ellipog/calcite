@@ -161,6 +161,10 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 ## Events
 
+`"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running.
+
+`"falling_block_land"` reports placement or an item drop at landing. Read the falling entity during the handler. `"resource_pack_status"` reports the pack UUID and the client-reported action. In configuration it supplies a connection in net scope; in play it supplies a player in region scope. A plugin that handles both can use a raw `u64` context token and branch on the field present.
+
 Each field is an NBT tag: a handle such as `player` is a long, a position an int array of 3. Fields marked with a star can be changed. Every field is in the [event reference](api/events.md).
 
 ### Connections
@@ -195,12 +199,15 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
+| `"player_death"` | no | `player`, `pos`, `drops`*, `xp`* |
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`* |
 | `"command_preprocess"` | yes | `player`, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
 
 A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"player_join"`, never both. `how` says whether they were kept in play, sent through configuration again, or sent away by a transfer and came back. Nobody is told they joined, so there's no message.
+
+Each `"player_join"`, `"player_quit"`, `"player_transfer"` and `"hot_restart_adopt"` handler gets its own full tick budget. It is charged only to that player and is not skipped when the player's share is spent. A handler that exceeds its own limit can still fault the plugin.
 
 `"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
 
@@ -215,6 +222,8 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 `"command_preprocess"` also runs in the global instance for console commands.
 
 `"player_respawn"` fires before the server sends the respawn packet, including after the End credits. A handler can change `world` and `at` for this respawn without changing the saved spawn point. `"player_change_world"` fires after the player enters a different world, including on respawn.
+
+`"player_death"` fires when a player dies, after Curse of Vanishing items are gone and before anything drops. `drops` are the inventory and equipment stacks about to fall, in slot order, and `xp` is the experience about to drop; with `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Replacing `drops` changes what lands on the ground: an empty list drops nothing, which a graves plugin can use after storing the items. Items from separate loot tables aren't in `drops`.
 
 ### Blocks, items and inventories
 
@@ -233,6 +242,8 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 These interactions run on the client’s budget. Cancelling a block or entity interaction skips its normal action. For `"player_interact_entity"`, the entity handle is supplied for mobs and other non-player targets, but `entity_snapshot` does not read them from this callback. Cancelling `"inventory_click"` resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler.
 
 A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP.
+
+`"block_place"` fires after interaction and placement checks, before the server writes the block or consumes the item. `pos` is the destination and `against` is the block the player clicked or targeted on water. Cancelling leaves the world and the held stack unchanged by the placement. A valid replacement `state` is placed instead of the item's state; invalid states and edits to multi-block placements such as beds and doors leave the original state in place.
 
 ### Entities
 
@@ -260,7 +271,13 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | yes | `world`, `raining`*, `thundering`* |
 
+`"block_physics"` runs on the tick budget in the reacting block’s region, before its neighbor-change handler. `source` is the position that started the notification, even when it was relayed. Cancellation skips that reaction, not the source change or separate shape updates.
+
+`"redstone_change"` runs on the tick budget in the dust's region, before either wire evaluator writes a power change. Edits to `new_power` are clamped to 0–15 and affect downstream dust. Other redstone components do not fire this event.
+
 `"weather_change"` runs in the global instance.
+
+The `"piston_move"` event runs in the piston's region before an extension or retraction. `blocks` lists the original positions of the blocks the piston would push or pull, not blocks it would break. Cancelling stops the movement.
 
 ### Server
 
@@ -277,6 +294,6 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

@@ -192,8 +192,8 @@ Os tipos de objetos que só existem em pacotes.
 | `fake_entity` | 1 | Uma entidade que só existe em pacotes, incluindo entidades de exibição. |
 | `hologram` | 2 | Linhas de texto que flutuam em uma posição. |
 | `boss_bar` | 3 | Uma barra de chefe. |
-| `scoreboard` | 4 | Um objetivo na barra lateral, na lista ou abaixo do nome, ou uma equipe, sem alterar o placar do mundo. |
-| `tab_list` | 5 | Uma entrada sintética ou o cabeçalho e o rodapé da lista de jogadores. |
+| `scoreboard` | 4 | Um objetivo na barra lateral com pontuações configuráveis, na lista ou abaixo do nome, ou uma equipe com regras para quem a vê, sem alterar o placar do mundo. |
+| `tab_list` | 5 | Uma entrada sintética, o cabeçalho e o rodapé, ou uma lista de jogadores ocultos para quem a vê. |
 | `dialog` | 6 | Uma tela de diálogo. |
 | `camera` | 7 | Uma posição de câmera da qual o jogador vê a cena. |
 | `world_border` | 8 | Uma borda do mundo exibida apenas para esse jogador. |
@@ -349,6 +349,21 @@ Qual mão é usada em uma interação.
 | --- | --- | --- |
 | `main` | 0 | A mão principal. |
 | `off` | 1 | A mão secundária. |
+
+### ResourcePackAction
+
+Estado de um pacote de recursos informado pelo cliente.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | O pacote foi carregado. |
+| `declined` | 1 | Recusou o pacote. |
+| `failed_download` | 2 | O download falhou. |
+| `accepted` | 3 | Aceitou a oferta. |
+| `downloaded` | 4 | O download terminou. |
+| `invalid_url` | 5 | A URL era inválida. |
+| `failed_reload` | 6 | Falhou ao carregar o pacote baixado. |
+| `discarded` | 7 | Descartou o pacote. |
 
 ### VirtualInteractAction
 
@@ -762,6 +777,18 @@ O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam 
 | `amount` | `f32` | 32 | A quantidade de dano. |
 | `reserved` | `u32` | 36 | Zero. |
 
+### WorldBorderState
+
+A borda real de um mundo carregado. 40 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Centro X em blocos. |
+| `center_z` | `f64` | 8 | Centro Z em blocos. |
+| `diameter` | `f64` | 16 | Diâmetro atual em blocos. |
+| `target` | `f64` | 24 | Diâmetro alvo em blocos. |
+| `remaining_ticks` | `i64` | 32 | Ticks restantes da transição, ou zero. |
+
 ### DamageSource
 
 A origem do dano de um golpe, tal como as operações de `combat` a recebem. 56 bytes, com alinhamento de 8.
@@ -894,3 +921,24 @@ Decisão de um tick de fluido agendado. 20 bytes, com alinhamento de 4.
 | `slope` | `i32` | 8 | Distância máxima de busca, de 1 a 4. |
 | `delay` | `i32` | 12 | Atraso base de 1 a 1200 ticks. O multiplicador de lava ainda vale. |
 | `converts` | `u32` | 16 | 0 ou 1: duas fontes vizinhas podem formar uma fonte. |
+
+### Merchant
+
+O mercador cujo menu de troca um jogador tem aberto, como estava quando a chamada foi feita. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | O identificador de entidade do mercador. |
+| `xp` | `i32` | 8 | A experiência de troca de um aldeão, 0 para um vendedor ambulante. |
+| `level` | `i32` | 12 | O nível de um aldeão, de 1 a 5, 0 para um vendedor ambulante. |
+| `flags` | `u32` | 16 | Bits: 1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### FoodStatus
+
+O nível de alimento e a saturação do jogador. 8 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Nível de alimento de 0 a 20. |
+| `saturation` | `f32` | 4 | Saturação de 0 até o nível de alimento. |

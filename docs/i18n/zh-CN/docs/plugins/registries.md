@@ -95,7 +95,7 @@ grant = ["registries"]
 | `REGISTRY_ITEM` | `max_stack`，1 到 99（默认 64）；`components`，每个物品堆叠默认带有的数据组件；`block`，它放置的方块；`base`，原版客户端看到的代替它的原版物品；`creative`，创造模式玩家能否制造它（默认 true）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`，它可以所在的方块；`ticks`；`sync`，是否将更改发送给该区块的玩家。 |
-| `REGISTRY_ENTITY_TYPE` | `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
+| `REGISTRY_ENTITY_TYPE` | `template`, 向不认识自定义类型的客户端显示的原版类型; `width` 和 `height`，均为有限且不小于 0 的值（可以像原版的 `marker` 一样为 0×0），以及 `eye_height`；`category`；以区块为单位的 `tracking_range` 和以游戏刻为单位的 `update_interval`；`fire_immune`、`summonable`；`data`，其自己的同步数据槽。 |
 | `REGISTRY_FLUID` | `block`、`bucket`、`tick_rate`、`spread`（1 到 8）、`source_conversion`。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
@@ -160,11 +160,13 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 方块的 `on_neighbor`、`on_tick`、`on_random_tick` 和 `on_place` 函数返回一个延迟，没有则返回 0；`on_use` 和实体的 `on_interact` 返回是否处理了这次使用；`on_break` 和实体的 `on_tick` 不返回任何值。
 
+自定义方块通过 `block_entity` 指定方块实体类型。若该类型设置了 `ticks: 1b`，每当该实体可以进行刻更新时，服务器就按方块实体的顺序回调注册它的插件。目标是该类型的条目句柄；输入为 `BLOCK_CALLBACK_TICK`，其后是 `BlockTickCall`，响应必须为空。使用 `block_entity_nbt_read` 和 `block_entity_nbt_merge` 读写其保存数据。启用 `sync: 1b`（默认值）时，变更数据和区块初始数据会发送给具有该类型重映射或原版显示的客户端。
+
 ## 客户端 {#clients}
 
 生物群系、维度类型、魔咒和伤害类型是同步注册表：服务器在每个客户端配置时把它们发送给客户端，自定义条目会加入发送的内容中。
 
-其他注册表不会发送。客户端从自己的模组中得知这些注册表的条目，而服务器按数字 ID 发送自定义实体，因此没有添加相同条目的模组的客户端无法显示它们。方块和带有 `base` 的物品是例外（见下文），命令树也是：它们会用自定义参数类型的 `fallback` 代替该类型。对于模组编号方式不同的模组客户端，服务器会通过针对其连接的重映射发送该客户端自己的 ID，[原始数据包和模组客户端](raw-packets.md)介绍了这一点。
+其他注册表不会在配置阶段发送。方块、带有 `base` 的物品和带有 `template` 的实体都有原版视图。命令树使用自定义参数类型的 `fallback`。模组客户端可以通过连接的[重映射](raw-packets.md#registry-remapping)使用自己的 ID。
 
 ### 原版客户端上的方块 {#blocks-on-vanilla-clients}
 
@@ -175,6 +177,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 原版客户端会预测方块的部分行为：碰撞箱和轮廓的形状、光照和不透明度、流体、是否可替换、硬度，以及使用它时的效果。如果方块的状态在其中任何一项上与所显示的状态不同，除非插件拥有 `modded_clients`，服务器会拒绝它，因为原版客户端与它碰撞、照亮、挖掘或使用它的方式会与服务器不同。带有 `use` 回调的方块不能显示为客户端会预测其使用效果的方块，例如箱子或门。保留模板使用效果的方块需要模板的所有属性，且值与模板相同、顺序一致。显示为客户端会按所在位置或其上的东西移动形状的方块（例如花、竹子、脚手架或细雪）也会被拒绝，因为服务器不会移动自定义方块的形状。声音、红石信号、抗爆性和随机刻不会被预测，可以不同。不是原版方块状态的 `shown` 无论有无 `modded_clients` 都会被拒绝。
 
 发送给原版客户端的方块标签和统计信息不包含自定义方块。拥有自己的方块重映射的连接，以及在插件为服务器重映射方块期间的所有连接，会改为收到重映射后的 ID。世界按 ID 保存自定义方块，没有该插件的服务器会把它们读作空气。
+
+可将方块或实体定义中的 `display` 设为物品模型 ID，例如 `lamps:lamp`。在 `@block` 中使用 `display: "lamps:lamp"`；在 `@entity` 中使用 `display` 字段并指定 `template`。在该插件的资源包中包含 `assets/lamps/items/lamp.json`。只有成功加载资源包的原版客户端才会看到额外的展示，它位于方块中央或随实体移动。碰撞和命中箱仍由模板决定。展示不会保存，也无法与之交互。
 
 ### 原版客户端上的物品 {#items-on-vanilla-clients}
 

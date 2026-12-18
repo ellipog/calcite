@@ -1,12 +1,20 @@
 module plugin.spawning
 
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.abi_v1.{PROVIDER_SPAWNING_OP_NATURAL}
-import plugin.stats.{SLOT_SPAWNING_NATURAL, SLOT_SPAWNING_SPECIAL}
+import plugin.abi_v1.{PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_RAID_WAVE, PROVIDER_SPAWNING_OP_SPAWNER_BLOCK, PROVIDER_SPAWNING_OP_SPECIAL, PROVIDER_SPAWNING_OP_TRIAL_SPAWNER}
+import plugin.stats.{SLOT_SPAWNING_CAPS, SLOT_SPAWNING_NATURAL, SLOT_SPAWNING_SPAWNER_BLOCK, SLOT_SPAWNING_SPECIAL, SLOT_SPAWNING_TRIAL_SPAWNER}
+import std.bytes.{f32_le}
+import world.raids.{ravager_rider}
 
-pub const SPAWNING_OPS: u32 = 3
+pub const SPAWNING_OPS: u32 = (1u32 << (PROVIDER_SPAWNING_OP_RAID_WAVE + 1)) - 1
 pub const NATURAL_TARGETS: [str; 7] = ["minecraft:monster", "minecraft:creature", "minecraft:ambient", "minecraft:axolotls", "minecraft:underground_water_creature", "minecraft:water_creature", "minecraft:water_ambient"]
 pub const SPECIAL_TARGETS: [str; 5] = ["minecraft:phantom", "minecraft:patrol", "minecraft:cat", "minecraft:zombie_siege", "minecraft:wandering_trader"]
+pub const SPAWNER_TARGET: str = "minecraft:spawner"
+pub const TRIAL_TARGET: str = "minecraft:trial_spawner"
+pub const SPAWNER_CHAIN: usize = 12
+pub const TRIAL_CHAIN: usize = SPAWNER_CHAIN + 1
+pub const CAPS_CHAIN: usize = TRIAL_CHAIN + 1
+pub const RAID_CHAIN: usize = CAPS_CHAIN + 7
 pub fn vanilla_spawning() -> List<u8> { return [0] }
 
 pub struct SpawnChoice {
@@ -18,14 +26,142 @@ pub struct SpawnChoice {
 }
 
 pub fn spawning_handler(op: u32) -> (str, usize) {
-    return if op == PROVIDER_SPAWNING_OP_NATURAL { ("spawning.natural", SLOT_SPAWNING_NATURAL) } else { ("spawning.special", SLOT_SPAWNING_SPECIAL) }
+    return match op {
+        PROVIDER_SPAWNING_OP_NATURAL => ("spawning.natural", SLOT_SPAWNING_NATURAL),
+        PROVIDER_SPAWNING_OP_SPAWNER_BLOCK => ("spawning.spawner_block", SLOT_SPAWNING_SPAWNER_BLOCK),
+        PROVIDER_SPAWNING_OP_TRIAL_SPAWNER => ("spawning.trial_spawner", SLOT_SPAWNING_TRIAL_SPAWNER),
+        PROVIDER_SPAWNING_OP_CAPS => ("spawning.caps", SLOT_SPAWNING_CAPS),
+        _ => ("spawning.special", SLOT_SPAWNING_SPECIAL),
+    }
 }
 
-pub fn spawning_targets() -> List<String> {
-    var out = List<String>()
-    for name in NATURAL_TARGETS { out.push(String(name)) }
-    for name in SPECIAL_TARGETS { out.push(String(name)) }
+pub fn spawning_routes() -> List<(String, u32)> {
+    var out = List<(String, u32)>()
+    for name in NATURAL_TARGETS { out.push((String(name), PROVIDER_SPAWNING_OP_NATURAL)) }
+    for name in SPECIAL_TARGETS { out.push((String(name), PROVIDER_SPAWNING_OP_SPECIAL)) }
+    out.push((String(SPAWNER_TARGET), PROVIDER_SPAWNING_OP_SPAWNER_BLOCK))
+    out.push((String(TRIAL_TARGET), PROVIDER_SPAWNING_OP_TRIAL_SPAWNER))
+    for name in NATURAL_TARGETS { out.push((String(name), PROVIDER_SPAWNING_OP_CAPS)) }
+    out.push((String("minecraft:raid"), PROVIDER_SPAWNING_OP_RAID_WAVE))
     return out
+}
+
+pub fn spawner_op(op: u32) -> bool {
+    return op == PROVIDER_SPAWNING_OP_SPAWNER_BLOCK or op == PROVIDER_SPAWNING_OP_TRIAL_SPAWNER
+}
+
+pub enum SpawnerAnswer {
+    Vanilla
+    Skip
+    Replace(JavaHashMap<String, Tag>)
+}
+
+pub fn spawner_answer(bytes: List<u8>) -> SpawnerAnswer? {
+    if bytes == vanilla_spawning() { return some(SpawnerAnswer.Vanilla) }
+    if bytes == [1] { return some(SpawnerAnswer.Skip) }
+    if bytes.len() < 2 or bytes.len() > 16384 or bytes[0] != 10 { return none }
+    var at = 0usize
+    var quota = Accounter.new(65536, 24)
+    let ok(tag) = read_any(bytes, mut at, mut quota) else return none
+    if at != bytes.len() { return none }
+    let Tag.Compound(data) = tag else return none
+    if not valid_spawner_entity(data) { return none }
+    return some(SpawnerAnswer.Replace(data))
+}
+
+fn valid_spawner_entity(data: JavaHashMap<String, Tag>) -> bool {
+    let Tag.Compound(entity) = data.find(String("entity")) else return false
+    let Tag.Str(id) = entity.find(String("id")) else return false
+    return not id.is_empty()
+}
+
+pub struct RaidWaveLimits {
+    pub wave: i32
+    pub counts: [i32; 5]
+}
+
+pub enum RaidWaveAnswer {
+    Vanilla
+    Skip
+    Replace(List<List<(f32, f32)>>)
+}
+
+pub fn raid_wave_answer(bytes: List<u8>, limits: RaidWaveLimits) -> RaidWaveAnswer? {
+    if bytes == vanilla_spawning() { return some(RaidWaveAnswer.Vanilla) }
+    if bytes == [1] { return some(RaidWaveAnswer.Skip) }
+    if bytes.len() < 10 or bytes[0] != 2 or (bytes.len() - 1) % 9 != 0 { return none }
+    let count = (bytes.len() - 1) / 9
+    var capacity = 0
+    var choices = List<List<(f32, f32)>>()
+    for max in limits.counts {
+        capacity += max
+        choices.push([])
+    }
+    if count > usize.wrap(capacity) { return none }
+    var used = [0, 0, 0, 0, 0]
+    var ravagers = 0
+    for i in 0..count {
+        let at = 1 + 9 * i
+        let kind = usize(bytes[at])
+        if kind >= choices.len() { return none }
+        let x = f32_le(bytes, at + 1)
+        let z = f32_le(bytes, at + 5)
+        if not (x >= 0.0f32 and x < 1.0f32 and z >= 0.0f32 and z < 1.0f32) { return none }
+        used[kind] += 1
+        if kind == 4 {
+            let rider = ravager_rider(limits.wave, ravagers)
+            if rider >= 0 { used[usize.wrap(rider)] += 1 }
+            ravagers += 1
+        }
+        choices[kind].push((x, z))
+    }
+    for (kind, max) in limits.counts.enumerate() {
+        if used[kind] > max { return none }
+    }
+    return some(RaidWaveAnswer.Replace(choices))
+}
+
+pub fn raid_wave_layer_answer_ok(input: List<u8>, bytes: List<u8>) -> bool {
+    var at = 4usize
+    var quota = Accounter.new(2048, 4)
+    let ok(tag) = read_any(input, mut at, mut quota) else return false
+    if at != input.len() { return false }
+    let Tag.Compound(fields) = tag else return false
+    let Tag.Int(wave) = fields.find(String("wave")) else return false
+    let Tag.IntArray(counts) = fields.find(String("limits")) else return false
+    if counts.len() != 5 { return false }
+    return raid_wave_answer(bytes, RaidWaveLimits { wave: wave, counts: [counts[0], counts[1], counts[2], counts[3], counts[4]] }) != none
+}
+
+pub fn spawning_answer_ok(op: u32, bytes: List<u8>) -> bool {
+    if op == PROVIDER_SPAWNING_OP_CAPS { return caps_answer(bytes) != none }
+    return if spawner_op(op) { spawner_answer(bytes) != none } else { bytes == vanilla_spawning() or spawn_choices(bytes) != none }
+}
+
+pub struct SpawnCaps {
+    pub global_limit: i32? = none
+    pub region_limit: i32? = none
+    pub local_limit: i32? = none
+}
+
+pub fn caps_answer(bytes: List<u8>) -> SpawnCaps? {
+    if bytes == vanilla_spawning() { return some(SpawnCaps {}) }
+    if bytes.len() < 2 or bytes.len() > 64 or bytes[0] != 10 { return none }
+    var at = 0usize
+    var quota = Accounter.new(512, 4)
+    let ok(tag) = read_any(bytes, mut at, mut quota) else return none
+    if at != bytes.len() { return none }
+    let Tag.Compound(data) = tag else return none
+    var caps = SpawnCaps {}
+    for (key, value) in data {
+        let Tag.Int(limit) = value else return none
+        if limit < 0 or limit > 1024 { return none }
+        if key == "global" { caps.global_limit = some(limit) }
+        else if key == "region" { caps.region_limit = some(limit) }
+        else if key == "local" { caps.local_limit = some(limit) }
+        else { return none }
+    }
+    return some(caps)
 }
 
 pub fn spawning_input(op: u32, fields: own JavaHashMap<String, Tag>) -> List<u8> {

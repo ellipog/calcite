@@ -192,8 +192,8 @@ The kinds of packet-only objects.
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
 | `hologram` | 2 | Lines of text floating at a position. |
 | `boss_bar` | 3 | A boss bar. |
-| `scoreboard` | 4 | A sidebar, list or below-name objective, or a team, shown without changing the world's scoreboard. |
-| `tab_list` | 5 | A synthetic entry or header and footer in the player's tab list. |
+| `scoreboard` | 4 | A sidebar with configurable scores, a list or below-name objective, or a team with viewer-side rules, without changing the world's scoreboard. |
+| `tab_list` | 5 | A synthetic entry, header and footer, or a set of players hidden from this viewer's tab list. |
 | `dialog` | 6 | A dialog screen. |
 | `camera` | 7 | A camera position the player sees from. |
 | `world_border` | 8 | A world border shown to the player alone. |
@@ -349,6 +349,21 @@ Which hand an interaction uses.
 | --- | --- | --- |
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
+
+### ResourcePackAction
+
+What a client reported about a resource pack.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | The pack loaded. |
+| `declined` | 1 | The client declined the pack. |
+| `failed_download` | 2 | The download failed. |
+| `accepted` | 3 | The client accepted the offer. |
+| `downloaded` | 4 | The download finished. |
+| `invalid_url` | 5 | The URL was invalid. |
+| `failed_reload` | 6 | Loading the downloaded pack failed. |
+| `discarded` | 7 | The client discarded the pack. |
 
 ### VirtualInteractAction
 
@@ -762,6 +777,18 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
 
+### WorldBorderState
+
+A loaded world's real border. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Center X in blocks. |
+| `center_z` | `f64` | 8 | Center Z in blocks. |
+| `diameter` | `f64` | 16 | Current diameter in blocks. |
+| `target` | `f64` | 24 | Target diameter in blocks. |
+| `remaining_ticks` | `i64` | 32 | Ticks remaining in the current transition, or zero. |
+
 ### DamageSource
 
 What a hit's damage came from, as `combat` ops get it. 56 bytes, aligned to 8.
@@ -894,3 +921,24 @@ The decision for a scheduled fluid tick. 20 bytes, aligned to 4.
 | `slope` | `i32` | 8 | Maximum slope search distance, 1 through 4. |
 | `delay` | `i32` | 12 | Base delay, 1 through 1200 ticks. Vanilla's lava multiplier still applies. |
 | `converts` | `u32` | 16 | 0 or 1: whether two neighboring sources can make a source. |
+
+### Merchant
+
+The merchant whose trading menu a player has open, as it was when the call was made. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The merchant's entity handle. |
+| `xp` | `i32` | 8 | A villager's trading experience, 0 for a wandering trader. |
+| `level` | `i32` | 12 | A villager's level, 1 to 5, 0 for a wandering trader. |
+| `flags` | `u32` | 16 | Bits: 1 a villager, not a wandering trader; 2 it has a job site. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### FoodStatus
+
+A player's food level and saturation. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Food level from 0 through 20. |
+| `saturation` | `f32` | 4 | Saturation from 0 through the food level. |
