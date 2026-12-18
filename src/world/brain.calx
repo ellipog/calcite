@@ -3394,6 +3394,12 @@ pub struct Brain {
     pub runs: List<Run>? = some(List<Run>())
     /// Parallel compact activity IDs for `runs`, avoiding 200-byte `Run` cache misses on inactive deeds.
     pub run_acts: List<i32> = List<i32>()
+    /// Compact running flags parallel to `runs`, updated by `brain_step` on start/stop.
+    pub run_running: List<bool> = List<bool>()
+    /// Cached indices into `runs` whose activity is currently active in `active_mask`.
+    pub active_run_indices: List<usize> = List<usize>()
+    /// Cached slot indices that currently hold a finite-TTL memory, avoiding 60-slot scans in `forget_outdated`.
+    timed_slots: List<usize> = List<usize>()
     /// Its activities, in the order they're added, its core ones, and those on, a `HashSet`, of
     /// which only whether one is in it shows; and the one it falls back on, `defaultActivity`.
     pub doings: List<Doing> = List<Doing>()
@@ -3475,16 +3481,19 @@ impl Brain {
         }
         var made_runs = List<Run>()
         var made_acts = List<i32>()
+        var made_running = List<bool>()
         for (_, by_activity) in by_priority {
             for (_, runs) in by_activity {
                 for r in runs {
                     made_acts.push(r.activity)
+                    made_running.push(r.deed.running)
                     made_runs.push(r.copy())
                 }
             }
         }
         b.runs = some(made_runs)
         b.run_acts = made_acts
+        b.run_running = made_running
         b.core.push(ACTIVITY_CORE)
         b.use_default()
         return b
@@ -3580,8 +3589,15 @@ impl Brain {
             self.erase(m)
             return
         }
-        self.slots[slot_of(m)].value = some(value)
-        self.slots[slot_of(m)].ttl = ttl
+        let sidx = slot_of(m)
+        let was_timed = self.slots[sidx].value != none and self.slots[sidx].ttl != i64.MAX
+        self.slots[sidx].value = some(value)
+        self.slots[sidx].ttl = ttl
+        if ttl != i64.MAX and not was_timed {
+            if not self.timed_slots.contains(sidx) {
+                self.timed_slots.push(sidx)
+            }
+        }
     }
 
     /// `setMemory` of an optional, nothing erasing it.
@@ -3930,16 +3946,29 @@ impl Brain {
     /// `forgetOutdatedMemories`: each memory that may expire forgotten where its time's up, else
     /// a tick nearer it, `MemorySlot.tick`.
     pub fn forget_outdated(mut self) {
-        for i in 0..self.slots.len() {
-            if self.slots[i].value == none or self.slots[i].ttl == i64.MAX {
+        var i: usize = 0
+        while i < self.timed_slots.len() {
+            let si = self.timed_slots[i]
+            if self.slots[si].value == none or self.slots[si].ttl == i64.MAX {
+                let last = self.timed_slots.len() - 1
+                if i != last {
+                    self.timed_slots[i] = self.timed_slots[last]
+                }
+                _ = self.timed_slots.pop()
                 continue
             }
-            if self.slots[i].ttl <= 0 {
-                self.slots[i].value = none
-                self.slots[i].ttl = i64.MAX
-            } else {
-                self.slots[i].ttl -= 1
+            if self.slots[si].ttl <= 0 {
+                self.slots[si].value = none
+                self.slots[si].ttl = i64.MAX
+                let last = self.timed_slots.len() - 1
+                if i != last {
+                    self.timed_slots[i] = self.timed_slots[last]
+                }
+                _ = self.timed_slots.pop()
+                continue
             }
+            self.slots[si].ttl -= 1
+            i += 1
         }
     }
 
@@ -4017,6 +4046,18 @@ impl Brain {
         self.active.push(a)
         if a >= 0 and a < 64 {
             self.active_mask = self.active_mask | (1u64 << u64.wrap(a))
+        }
+        self.active_run_indices.clear()
+        for ri in 0..self.run_acts.len() {
+            let act = self.run_acts[ri]
+            let on = if act >= 0 and act < 64 {
+                (self.active_mask & (1u64 << u64.wrap(act))) != 0u64
+            } else {
+                self.active.contains(act)
+            }
+            if on {
+                self.active_run_indices.push(ri)
+            }
         }
     }
 

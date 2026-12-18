@@ -8023,6 +8023,170 @@ impl Entities {
     /// Runs `send_only` living tracker updates (`Mob` or `ArmorStand`) in the owner's store
     /// without lending or copying the entity struct (CAL-589). Returns `(handled, packed_dirty,
     /// synced_attributes)`.
+    /// Single-lookup fused non-player tracker send for `send_entity_changes`, avoiding separate
+    /// `track_state`, `entity_kind`, and `track_*_send` `self.at` hash lookups.
+    /// Returns `(idle, handled, kind, packed_dirty, attrs_dirty)`.
+    pub fn track_non_player_send(mut self, id: i32, tr: mut ItemTracker, lf: LivingFacts?, ticking: bool, tr_sec_changed: bool, has_players: bool, out: mut List<Sent>) -> (bool, bool, u8, List<u8>?, List<Snapshot>) {
+        let idx = self.at.get(id) else return (true, false, 0u8, none, List<Snapshot>())
+        let has_hot = idx < self.hot.len() and self.hot[idx].valid
+        if not tr_sec_changed and not ticking {
+            if has_hot {
+                if not self.hot[idx].needs_sync {
+                    return (true, false, 0u8, none, List<Snapshot>())
+                }
+            } else {
+                let dirty = match self.stores[self.source(idx)].rows[self.offset[idx]] {
+                    some(eb) => match eb.value! {
+                        Entity.Item(e) => e.body.needs_sync,
+                        Entity.Orb(o) => o.body.needs_sync,
+                        Entity.Stand(a) => a.living.body.needs_sync or a.living.effects_dirty,
+                        Entity.Mob(m) => m.living.body.needs_sync or m.living.effects_dirty,
+                        Entity.Arrow(a) => a.body.needs_sync,
+                        Entity.Thrown(p) => p.body.needs_sync,
+                        Entity.Cloud(c) => c.body.needs_sync,
+                        Entity.Crystal(c) => c.body.needs_sync,
+                        Entity.Eye(e) => e.body.needs_sync,
+                        Entity.Fireball(b) => b.body.needs_sync,
+                        Entity.Tnt(p) => p.body.needs_sync,
+                        Entity.Falling(p) => p.body.needs_sync,
+                        Entity.Boat(p) => p.body.needs_sync,
+                        Entity.Cart(p) => p.body.needs_sync,
+                        Entity.Knot(p) => p.body.needs_sync,
+                        Entity.Hanging(p) => p.body.needs_sync,
+                        Entity.Fangs(p) => p.body.needs_sync,
+                        Entity.Bolt(p) => p.body.needs_sync,
+                        Entity.Omen(p) => p.body.needs_sync,
+                        Entity.Prop(p) => p.body.needs_sync,
+                        Entity.Custom(p) => p.body.needs_sync,
+                    },
+                    none => false,
+                }
+                if not dirty {
+                    return (true, false, 0u8, none, List<Snapshot>())
+                }
+            }
+        }
+        let kind = self.entity_kind_idx(idx)
+        if kind == 3u8 or kind == 4u8 {
+            var handled = false
+            var packed: List<u8>? = none
+            var attrs = List<Snapshot>()
+            var new_sync = false
+            self.ensure_frozen_handle(idx)
+            if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+                if let cx_ev = mut slot.value {
+                    match mut cx_ev {
+                        Entity.Mob(mb) => {
+                            handled = true
+                            if mb.living.effects_dirty {
+                                if let facts = lf {
+                                    mb.living.update_dirty_effects(facts)
+                                }
+                            }
+                            if tr.section_changed or mb.living.body.needs_sync or ticking {
+                                let dirty = mb.living.data.is_dirty()
+                                let head = mb.living.y_head_rot
+                                tr.send_living_changes(mut mb.living.body, dirty, head, mut out)
+                                tr.section_changed = false
+                                var has_dirty = false
+                                for s in out {
+                                    if let Sent.Dirty = s {
+                                        has_dirty = true
+                                        break
+                                    }
+                                }
+                                if has_dirty {
+                                    if let p = mb.living.data.pack_dirty() {
+                                        tr.values = mb.living.data.pack_non_default()
+                                        packed = some(p)
+                                    }
+                                    attrs = mb.living.attributes.take_synced()
+                                }
+                            }
+                            new_sync = mb.living.body.needs_sync or mb.living.effects_dirty
+                        },
+                        Entity.Stand(a) => {
+                            handled = true
+                            if a.living.effects_dirty {
+                                if let facts = lf {
+                                    a.living.update_dirty_effects(facts)
+                                }
+                            }
+                            if tr.section_changed or a.living.body.needs_sync or ticking {
+                                let dirty = a.living.data.is_dirty()
+                                let head = a.living.y_head_rot
+                                tr.send_living_changes(mut a.living.body, dirty, head, mut out)
+                                tr.section_changed = false
+                                var has_dirty = false
+                                for s in out {
+                                    if let Sent.Dirty = s {
+                                        has_dirty = true
+                                        break
+                                    }
+                                }
+                                if has_dirty {
+                                    if let p = a.living.data.pack_dirty() {
+                                        tr.values = a.living.data.pack_non_default()
+                                        packed = some(p)
+                                    }
+                                    attrs = a.living.attributes.take_synced()
+                                }
+                            }
+                            new_sync = a.living.body.needs_sync or a.living.effects_dirty
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if handled and has_hot {
+                self.hot[idx].needs_sync = new_sync
+            }
+            return (false, handled, kind, packed, attrs)
+        }
+        if kind == 1u8 {
+            let handled = self.track_item_send(id, mut tr, ticking, mut out)
+            return (false, handled, kind, none, List<Snapshot>())
+        }
+        if kind == 11u8 {
+            let (handled, pk) = self.track_tnt_send(id, mut tr, ticking, has_players, mut out)
+            return (false, handled, kind, pk, List<Snapshot>())
+        }
+        if kind == 14u8 {
+            let (handled, pk) = self.track_cart_send(id, mut tr, ticking, mut out)
+            return (false, handled, kind, pk, List<Snapshot>())
+        }
+        return (false, false, kind, none, List<Snapshot>())
+    }
+
+    fn entity_kind_idx(self, idx: usize) -> u8 {
+        return match self.stores[self.source(idx)].rows[self.offset[idx]] {
+            some(eb) => match eb.value! {
+                Entity.Item(_) => 1u8,
+                Entity.Orb(_) => 2u8,
+                Entity.Stand(_) => 3u8,
+                Entity.Mob(_) => 4u8,
+                Entity.Arrow(_) => 5u8,
+                Entity.Thrown(_) => 6u8,
+                Entity.Cloud(_) => 7u8,
+                Entity.Crystal(_) => 8u8,
+                Entity.Eye(_) => 9u8,
+                Entity.Fireball(_) => 10u8,
+                Entity.Tnt(_) => 11u8,
+                Entity.Falling(_) => 12u8,
+                Entity.Boat(_) => 13u8,
+                Entity.Cart(_) => 14u8,
+                Entity.Knot(_) => 15u8,
+                Entity.Hanging(_) => 16u8,
+                Entity.Fangs(_) => 17u8,
+                Entity.Bolt(_) => 18u8,
+                Entity.Omen(_) => 19u8,
+                Entity.Prop(_) => 20u8,
+                Entity.Custom(_) => 21u8,
+            },
+            none => 0u8,
+        }
+    }
+
     pub fn track_living_send(mut self, id: i32, tr: mut ItemTracker, lf: LivingFacts?, ticking: bool, out: mut List<Sent>) -> (bool, List<u8>?, List<Snapshot>) {
         let idx = self.at.get(id) else return (false, none, List<Snapshot>())
         var handled = false
@@ -21895,47 +22059,6 @@ impl Entities {
         }
     }
 
-    fn any_player_within_r(self, mx: f64, my: f64, mz: f64, r: f64, players: List<Follower>) -> bool {
-        let r2 = r * r
-        if self.near_players_ready {
-            if mx < self.near_min_x - r or mx > self.near_max_x + r or mz < self.near_min_z - r or mz > self.near_max_z + r {
-                return false
-            }
-            let n = self.near_players_x.len()
-            for i in 0..n {
-                let px = self.near_players_x[i]
-                let dx = mx - px
-                if dx < -r {
-                    break
-                }
-                if dx > r {
-                    continue
-                }
-                let dz = mz - self.near_players_z[i]
-                if dz < -r or dz > r {
-                    continue
-                }
-                let dy = my - self.near_players_y[i]
-                if dx * dx + dy * dy + dz * dz <= r2 {
-                    return true
-                }
-            }
-            return false
-        }
-        for p in players {
-            if p.spectator {
-                continue
-            }
-            let dx = mx - p.x
-            let dy = my - p.y
-            let dz = mz - p.z
-            if dx * dx + dy * dy + dz * dz <= r2 {
-                return true
-            }
-        }
-        return false
-    }
-
     fn fast_no_push_near(self, id: i32, bb: Aabb) -> bool {
         if self.non_player_sections.is_empty() {
             return true
@@ -22014,7 +22137,11 @@ impl Entities {
                     true
                 }
                 let follow = a.living.cached_follow_range_val(lf)
-                if border_ok and ay > f64(min_y) + 2.0 and not self.any_player_within_r(ax, ay, az, follow + 4.0, players) and not self.any_iron_golem_within_r(ax, ay, az, follow + 4.0) {
+                let no_near_player = match nearest {
+                    some(d2) => d2 > (follow + 4.0) * (follow + 4.0),
+                    none => true,
+                }
+                if border_ok and ay > f64(min_y) + 2.0 and no_near_player and not self.any_iron_golem_within_r(ax, ay, az, follow + 4.0) {
                     let h = f64(a.living.body.height)
                     let x0 = i32.saturate((ax - hw - 0.85).floor())
                     let x1 = i32.saturate((ax + hw + 0.85).floor())
