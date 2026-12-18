@@ -34,7 +34,7 @@ import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, stopped}
 import test.support.plugin_goal_fixtures.{GOALS, HUNTER, REMOVER}
 import test.support.plugin_block_rules_fixtures.{RANDOM_RULE_KEEP_SET, RANDOM_RULES, RULES, RULES_FOLDERS, RULES_IDS}
 import test.support.plugin_combat_fixtures.{COMBAT, COMBAT_FOLDERS, COMBAT_IDS}
-import test.support.plugin_layer_fixtures.{LAYER, LAYER_FOLDERS, LAYER_IDS}
+import test.support.plugin_layer_fixtures.{CAPPED_WASM_LAYER, LAYER, LAYER_FOLDERS, LAYER_IDS, WASM_LAYER_FALLBACK, WASM_LAYER_STALL}
 import test.support.plugin_path_fixtures.{FAULT_TIME, PATHS, TUFTS}
 import test.support.plugin_state_fixtures.{LONG_NAME, SIGN_PROPERTIES, STATES, VANILLA_TEXTS}
 import world.chunk.{BlockStates}
@@ -257,7 +257,8 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
 // Claims the zombie's AI and logs each call: `sense west` or `act west` for the zombie west of
 // x 8, and for the one east of there `sense east` or `act east` with what reading the west one
 // gave, 0 or a status. The west one was summoned just before the east one, so its handle is the
-// same but for an ID one less. The east one's `act` checks it may not order the west one.
+// same but for an ID one less. On the same region the east one's `act` checks it may not order
+// the west one.
 const MORTAL: str = #"
 import calcite.abi
 import calcite.{ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_DENIED, Vec3}
@@ -284,7 +285,7 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
     if read >= 0 {
         if seen.len() != ENTITY_SNAPSHOT_SIZE or EntitySnapshot.read(seen, 0).x >= 8.0 { return -62 }
     }
-    if op == PROVIDER_MOB_AI_OP_ACT {
+    if op == PROVIDER_MOB_AI_OP_ACT and me.x < 1024.0 {
         if abi.mob_navigate(ctx, west, Vec3 { x: me.x, y: me.y, z: me.z }.encode(), 1.0) != STATUS_DENIED { return -64 }
     }
     let got = if read >= 0 { 0 } else { read }
@@ -1011,7 +1012,7 @@ pub fn build_paths(dir: String, calx: String, plugins: String) {
 // once, and each server's folder of `LAYER_FOLDERS` with a copy of it for each ID there.
 pub fn build_layers(dir: String, calx: String, plugins: String) {
     let built = join(plugins.copy(), "layer")
-    build(dir, calx, "layer", "layer", String(LAYER), built.copy(), true)
+    build(dir.copy(), calx.copy(), "layer", "layer", String(LAYER), built.copy(), true)
     for line in LAYER_FOLDERS {
         let words = String(line).split_whitespace()
         let folder = join(plugins.copy(), words[0].copy())
@@ -1022,13 +1023,26 @@ pub fn build_layers(dir: String, calx: String, plugins: String) {
             write_text(join(folder.copy(), "{id}.toml"), manifest(id, true))!
         }
     }
+    if which("wasm-ld") != none {
+        let mixed = join(plugins.copy(), "capped-wasm")
+        copy_dir_all(join(plugins, "pass-stack"), mixed.copy())!
+        remove_file(join(mixed.copy(), "next.{native_ext()}"))!
+        remove_file(join(mixed.copy(), "nexts.{native_ext()}"))!
+        let outer = source(CAPPED_WASM_LAYER, [("@PRIORITY@", "5"), ("@STALL_IMPORTS@", ""), ("@BEFORE_NEXT@", ""), ("@HANDOFF_STATUS@", WASM_LAYER_FALLBACK)])
+        let inner = source(CAPPED_WASM_LAYER, [("@PRIORITY@", "0"), ("@STALL_IMPORTS@", ", LOG_LEVEL_INFO, STATUS_OK"), ("@BEFORE_NEXT@", WASM_LAYER_STALL), ("@HANDOFF_STATUS@", "next_status")])
+        build(dir.copy(), calx.copy(), "capped-wasm-outer", "next", outer, mixed.copy(), wasm: true)
+        build(dir, calx, "capped-wasm-inner", "nexts", inner, mixed.copy(), wasm: true)
+        write_text(join(mixed, "capabilities.toml"), "[plugins.next]\ntick-budget-ms = 100\n\n[plugins.nexts]\ntick-budget-ms = 1000\n")!
+    } else {
+        assert(variable("CALCITE_BUILD_MOB_AI_FIXTURES") == none, "CALCITE_BUILD_MOB_AI_FIXTURES requires wasm-ld to build the Wasmtime layer")
+    }
 }
 
 // The fixtures of `test.plugin_combat` (CAL-2186) under `plugins`: the combat library, built once,
 // and each server's folder of `COMBAT_FOLDERS` with a copy of it for each ID there.
 pub fn build_combat(dir: String, calx: String, plugins: String) {
     let built = join(plugins.copy(), "combat")
-    build(dir, calx, "combat", "combat", String(COMBAT), built.copy())
+    build(dir.copy(), calx.copy(), "combat", "combat", String(COMBAT), built.copy())
     for line in COMBAT_FOLDERS {
         let words = String(line).split_whitespace()
         let folder = join(plugins.copy(), words[0].copy())
@@ -1038,6 +1052,9 @@ pub fn build_combat(dir: String, calx: String, plugins: String) {
             copy(join(built.copy(), "combat.{native_ext()}"), join(folder.copy(), "{id}.{native_ext()}"))!
             write_text(join(folder.copy(), "{id}.toml"), manifest(id, false))!
         }
+    }
+    if which("wasm-ld") != none {
+        build(dir, calx, "combat-strength-wasm", "cstrength", String(COMBAT), join(plugins, "combat-strength-wasm"), wasm: true)
     }
 }
 
@@ -1518,6 +1535,48 @@ fn deaths(v: Vanilla, dir: String, plugins: String) {
     assert(west_acts >= 5 and west_senses == west_acts + 1 and last_west == "sense west", "the west zombie had {west_senses} senses and {west_acts} acts, the last {last_west}")
     assert(dying_reads > 0 and stale_reads > 0, "the east zombie read the west one {dying_reads} times as it died and found it stale {stale_reads} times")
     assert(east_senses == east_acts and east_acts >= 40, "the east zombie had {east_senses} senses and {east_acts} acts")
+}
+
+fn distant_snapshots(v: Vanilla, dir: String, plugins: String, threads: usize) -> List<String> {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    let server = mob_server(v, Link.live(net), join(dir.copy(), "world-mortal-{threads}"))
+    var host = mob_host(dir, join(plugins, "mortal"), "mortal-{threads}", 5000, 1000, false, false)
+    var notices = host.take_notices()
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31", "forceload add 1024 1024 1039 1039"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["west"]}"#))
+    rig.console(String(#"summon zombie 1031.5 -60 1031.5 {PersistenceRequired:1b,Tags:["east"]}"#))
+    rig.tick()
+    let west = tagged_id(rig.server, "west")
+    let east = tagged_id(rig.server, "east")
+    assert(west >= 0 and east == west + 1, "west and east must have consecutive entity IDs: {west}, {east}")
+    let near = rig.server.entity_region(0, west)
+    let far = rig.server.entity_region(0, east)
+    assert(near != none and far != none and near != far, "claimed zombies are not in separate regions: {near}, {far}")
+    rig.server.install_plugins(host)
+    var all = List<String>()
+    for tick in 1..11 {
+        rig.tick()
+        var lines = List<(i32, String)>()
+        heard(mut rig, "mortal", tick, mut lines, mut notices)
+        var sorted = List<String>()
+        for (_, line) in lines { sorted.push(line.copy()) }
+        sorted.sort()
+        same_lines(sorted.copy(), ["act east -11", "act west", "sense east -11", "sense west"], "{threads} workers, tick {tick}")
+        all.extend(sorted)
+    }
+    stopped(mut rig)
+    set_workers(original)
+    let faults = faults_of(notices, "mortal")
+    assert(faults.is_empty(), "mortal faulted on {threads} workers: {faults}")
+    return all
 }
 
 // A claimed zombie and a pig with no AI two blocks off on each axis (CAL-1799): the zombie takes
@@ -2837,6 +2896,9 @@ fn exercise(root: String) {
         core(v, join(dir.copy(), "wasm"), wasm, true)
     }
     deaths(v, dir.copy(), plugins.copy())
+    let one = distant_snapshots(v, dir.copy(), plugins.copy(), 1)
+    let four = distant_snapshots(v, dir.copy(), plugins.copy(), 4)
+    same_lines(four, one, "distant snapshots across worker counts")
     brawl(v, dir.copy(), plugins.copy())
     reach(v, dir.copy(), plugins.copy())
     pets(v, dir.copy(), plugins.copy())

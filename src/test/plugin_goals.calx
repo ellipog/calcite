@@ -62,15 +62,21 @@ fn host_of(v: Vanilla, dir: String, plugins: String, folder: str, name: String, 
     return (host, notices)
 }
 
-// A server on vanilla's flat world at night with the plugins of `host`, if any, its spawn chunks
-// forced, 20 ticks in.
-fn rig_of(v: Vanilla, dir: String, name: String, host: own PluginHost?) -> Rig {
+// A server on vanilla's flat world at night with the plugins of `host`, if any, 20 ticks in.
+fn rig_of(v: Vanilla, dir: String, name: String, host: own PluginHost?, bounded: bool = false) -> Rig {
     let net = Net.new()!
     var server = mob_server(v, Link.live(net), join(dir, "world-{name}"))
     if let h = host { server.install_plugins(h) }
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
-    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31", "execute in minecraft:the_nether run forceload add 0 0"] {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000"] {
         rig.console(String(c))
+    }
+    if bounded {
+        rig.console("gamerule random_tick_speed 0")
+        rig.console("forceload add -8 {TRIGGER_Z} 10 2")
+    } else {
+        rig.console("forceload add -16 -16 31 31")
+        rig.console("execute in minecraft:the_nether run forceload add 0 0")
     }
     for _ in 0..20 {
         rig.tick()
@@ -482,7 +488,7 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
     let fixture = if wasm { "goals-wasm" } else if release { "goals-polled-release" } else if bounded { "goals-polled" } else { "goals" }
     var (host, _) = host_of(v, dir.copy(), plugins, fixture, name.copy(), e.tick_ms, e.fault_limit, wasm)
     if not bounded and not wasm and e.native == FaultKind.OutOfFuel { host.use_set_clock() }
-    var rig = rig_of(v, dir, name.copy(), some(host))
+    var rig = rig_of(v, dir, name.copy(), some(host), bounded: bounded)
     rig.console("summon {e.mob} 2.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"claimed\"]\}")
     rig.console(String(#"summon pig 10.5 -60 10.5 {NoAI:1b,Tags:["pig"]}"#))
     for _ in 0..5 {
@@ -512,8 +518,14 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
         pig = ticks_of(rig.server, "pig")
     }
     rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:stone")
+    let trigger_state = rig.server.block_state_for_test(0, -8, -60, TRIGGER_Z + TICK)
+    let before_trigger = goal_slot_calls(rig.server, SLOT_MOB_GOAL)
+    var triggered_calls = 0u64
     for t in 0..12 {
-        if t == 2 { rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:air") }
+        if t == 2 {
+            triggered_calls = goal_slot_calls(rig.server, SLOT_MOB_GOAL) - before_trigger
+            rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:air")
+        }
         if t == 2 { notices = heard(mut rig) }
         if bounded and t < 2 {
             rig.now += tick_ns
@@ -575,13 +587,15 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
     let after = heard(mut rig)
     let left = plugin_running(mut rig.server, id)
     if bounded {
-        var released = false
-        if let d = rig.server.driver.value {
-            for p in d.host.plugins {
-                if p.manifest.id == "goals" { released = not p.enabled and p.guard.heap_used() == 0 }
-            }
-        }
-        assert(released, "{name}: disabled plugin still enabled or holding its scratch heap")
+        let d = rig.server.driver.value else panic("{name}: plugin driver disappeared")
+        let i = d.host.find("goals") else panic("{name}: goals plugin disappeared")
+        let enabled = d.host.plugins[i].enabled
+        let guard_disabled = d.host.plugins[i].guard.disabled
+        let heap = d.host.plugins[i].guard.heap_used()
+        let seen = faults_of(notices, "goals")
+        let late = faults_of(after, "goals")
+        assert(not enabled, "{name}: goals plugin still enabled (guard disabled {guard_disabled}, heap {heap} bytes, trigger state {trigger_state}, {triggered_calls} goal calls while triggered, faults {seen}, later faults {late})")
+        assert(heap == 0, "{name}: disabled goals plugin still holds {heap} scratch-heap bytes (guard disabled {guard_disabled}, faults {seen}, later faults {late})")
     }
     stopped(mut rig)
     var kinds = List<FaultKind>()

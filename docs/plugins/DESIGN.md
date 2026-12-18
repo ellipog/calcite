@@ -235,6 +235,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 
 - **Deterministic async I/O:** off-tick workers for HTTP/HTTPS, WebSockets (`std.http.websocket`), files under `plugins/<id>/files/`, per-plugin SQLite (`std.sqlite`), and capability-gated TCP/UDP. Completions enter the tick as recorded inputs in `server.link` for deterministic `--replay` (D21).
 - **Persistent and session data (D36):** host-owned NBT blobs keyed by player UUID, entity UUID, chunk pos, world, or global instance in `plugins-data/` beside the world, flushed atomically with world saves and into the rescue journal (`storage/rescue.calx`), with `@was` and `@migrate` evolution.
+- **Offline player records (D2474):** with `persistence`, global calls can read or write their own saved player records by UUID (ABI 172 and 173). The host settles that plugin's earlier accepted regional writes for the UUID first. A successful UUID write shares the ordinary record a later join or online callback reads. An unknown UUID reads as absent and can be used as a key for imports without creating a player profile or session. Replay uses the recorded file input, not the filesystem.
 - **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
 
 ### Tier 4: `.calcite` bundle format, capabilities, dev source compilation, and safety budgets (`CAL-1563`)

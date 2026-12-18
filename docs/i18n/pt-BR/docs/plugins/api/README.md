@@ -132,7 +132,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 | `dynamic_worlds` | 2 | 1.0 | Cria e descarrega mundos em tempo de execução, com geradores e armazenamento de chunks personalizados. |
 | `custom_registries` | 3 | 1.0 | Registra blocos, estados de bloco, itens, componentes de dados, entidades, entidades de bloco, fluidos, menus, receitas, partículas e sons personalizados antes do carregamento do mundo. |
 | `providers` | 4 | 1.0 | Reivindica sistemas de jogo substituíveis: IA de criaturas, busca de caminhos, geração, combate, física, regras de blocos, saque, receitas, trocas, armazenamento de chunks, autenticação, permissões e visões por jogador. |
-| `virtual` | 5 | 1.0 | Objetos exibidos apenas por pacotes aos jogadores escolhidos: blocos e entidades virtuais, hologramas, barras de chefe, placares laterais, equipes, entradas da lista da tecla Tab, câmeras e bordas do mundo individuais. Os demais tipos e `inventory_open_virtual` retornam `unsupported`. |
+| `virtual` | 5 | 1.0 | Objetos exibidos apenas por pacotes aos jogadores escolhidos: blocos e entidades virtuais, hologramas, barras de chefe, placares laterais, equipes, entradas da lista da tecla Tab, câmeras e bordas do mundo individuais. Os demais tipos retornam `unsupported`. |
 | `async_io` | 6 | 1.0 | HTTP fora do tick, arquivos na pasta do plugin, um banco de dados SQLite por plugin e sockets. Os resultados entram no tick como entradas registradas (D21). |
 | `raw_packets` | 7 | 1.0 | Acesso a pacotes brutos e ao handshake vinculado à versão do protocolo. O plugin que usa o recurso declara seu intervalo de `protocol` em `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Tarefas de configuração, canais de payload personalizado e remapeamento de registros por conexão para portar mods de cliente para o servidor. |
@@ -163,7 +163,7 @@ O plugin solicita capacidades em `plugin.toml`. As concedidas mediante solicita�
 | `sockets` | 14 | não | Abre conexões TCP, UDP e WebSocket. |
 | `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
 | `auth` | 16 | não | Decide o login como provedor de autenticação. |
-| `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem e registra blocos que aparecem de outra forma para clientes vanilla. |
+| `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem, registra blocos que aparecem de outra forma para clientes vanilla e registra entidades cujas dimensões diferem das do seu `template` vanilla. |
 | `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Requer concessão explícita, mesmo para plugins confiáveis. |
 | `management_rpc` | 19 | não | Registra métodos na API JSON-RPC do servidor de gerenciamento. Os clientes os chamam com o segredo de gerenciamento. |
 
@@ -175,11 +175,11 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
-| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |

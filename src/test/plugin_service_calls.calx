@@ -34,7 +34,7 @@ import std.fs.{copy_dir_all, is_dir, make_dir_all, read, read_text, remove_dir_a
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import std.time.{Instant, Timestamp}
+import std.time.{Instant, ThreadClock, Timestamp}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 
 // Counters are session records {n: count}, whose int's four bytes, big-endian, are 5 to 8.
@@ -1162,18 +1162,18 @@ fn held(dir: String) {
 }
 
 // How long the desk's task `target` takes with `input` on these budgets, the least of `tries`, in
-// milliseconds, each answering `want` and leaving `faults`. Its host is on the set clock, where no
-// call takes any time, so each cap is what the budgets leave and a stall can't fault the desk or
-// refuse a hop; fuel still stops the service at that cap, and each stop is timed here, on the real
-// clock (CAL-2054).
+// milliseconds of thread CPU time, each answering `want` and leaving `faults`. Its host is on the
+// set clock, where no call takes any time, so each cap is what the budgets leave and a stall can't
+// fault the desk or refuse a hop. Fuel still stops the service at that cap; the CPU clock measures
+// its work without counting time spent waiting to run (CAL-2054, CAL-2403).
 fn stop_ms(dir: String, name: str, budgets: List<(str, i32)>, target: u64, input: str, want: List<String>, faults: List<String>, tries: u32 = 3) -> f64 {
     var host = budgeted(dir.copy(), name, budgets, set_clock: true)
     var least = 1000000.0
     for _ in 0..tries {
         var lines = List<String>()
-        let begun = unsafe { Instant.now() }
+        let begun = unsafe { ThreadClock.now() }
         let faulted = task(mut host, target, input.to_bytes(), mut lines)
-        let ms = f64.nearest(unsafe { Instant.now() }.nanos_since(begun)) / 1000000.0
+        let ms = f64.nearest(unsafe { ThreadClock.now() }.nanos_since(begun)) / 1000000.0
         assert(lines == want and faulted == faults, "{name}: answered {lines}, faulted {faulted}")
         if ms < least { least = ms }
     }
@@ -1215,7 +1215,7 @@ fn stops(dir: String) {
     let nine = stop_bound(9.0, rate)
     let one = stop_bound(1.0, rate)
     let took = "{rate:.1} ms uncapped for 9 ms of fuel, so at most {nine:.1} ms at a 9 ms cap and {one:.1} ms at 1 ms; capped at 9 ms {spin:.1} and {more:.1} ms, at 1 ms {relayed:.1} ms, two deep {two:.1} ms, three {three:.1} ms; twenty times the turns {ignored:.1} ms"
-    println("stops: {took}")
+    println("stops (thread CPU time): {took}")
     var wrong = List<String>()
     if spin > nine or more > nine or relayed > one or two > nine or three > nine { wrong.push(String("a capped stop takes too long past its cap")) }
     if two > spin * 1.2 + 20.0 or three > spin * 1.2 + 20.0 { wrong.push(String("a deeper stop takes longer")) }
@@ -1274,7 +1274,7 @@ fn wasm_route_fuel(dir: String) {
     let clocks = live.take_clocks()
     live.shutdown()
 
-    var control = budgeted(dir.copy(), "wasm-fuel-control", budgets.copy(), ample, true)
+    var control = budgeted(dir.copy(), "wasm-fuel-control", [("desk", 1000), ("bank", 250)], ample, true)
     var completed = List<String>()
     let control_faults = task(mut control, 36, [], mut completed)
     assert(control_faults.is_empty() and completed.len() == 18 and completed[16].starts_with("finished fuel rounds: "), "unforced run did not finish: {control_faults} {completed}")
@@ -1448,6 +1448,24 @@ fn report_time(dir: String) {
     println("report: the sleeper's row {slept.self_ns} ns, the desk's {asked.self_ns} ns")
     if slept.calls != 1 or slept.budget_hits != 1 or asked.self_ns * 4 > slept.self_ns { wrong.push("rows: sleeper {slept.calls} calls, {slept.budget_hits} over budget, {slept.self_ns} ns; desk {asked.self_ns} ns") }
     assert(wrong.is_empty(), "report: {wrong}, {ms:.1} ms")
+    host.shutdown()
+}
+
+fn nested_fault_charge(dir: String) {
+    var host = budgeted(dir, "nested-fault-charge", [("desk", 10), ("bank", 10), ("vault", 10)], set_clock: true)
+    takes(mut host, "desk", 1000000, 1000000)
+    takes(mut host, "bank", 1000000, 1000000)
+    takes(mut host, "vault", 3000000, 0)
+    assert(host.set_call_stall("vault", 60000000), "nested fault charge: no set clock")
+    let charge = desk_charge(host)
+    var lines = List<String>()
+    let faults = task(mut host, 7, [], mut lines)
+    assert(lines == [String("relay [1, 20]")] and faults == [String("vault Panicked")], "nested fault charge: answered {lines}, faulted {faults}")
+    assert(desk_charge(host) - charge == 4000000, "nested fault charge: desk charged {desk_charge(host) - charge} ns, expected 4000000")
+    let bank = host.plugins[host.find("bank")!].stats.value.handlers[SLOT_SERVICE]
+    let vault = host.plugins[host.find("vault")!].stats.value.handlers[SLOT_SERVICE]
+    assert(bank.calls == 1 and bank.faults == 0 and bank.self_ns == 2000000, "nested fault charge: bank had {bank.calls} calls, {bank.faults} faults, and {bank.self_ns} ns")
+    assert(vault.calls == 1 and vault.faults == 1 and vault.self_ns == 63000000, "nested fault charge: vault had {vault.calls} calls, {vault.faults} faults, and {vault.self_ns} ns")
     host.shutdown()
 }
 
@@ -1837,6 +1855,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         fuel_reserve(dir)
     } else if name == "report" {
         report_time(dir)
+    } else if name == "nested-fault-charge" {
+        nested_fault_charge(dir)
     } else if name == "repeated-faults" {
         repeated_faults(dir)
     } else if name == "calls" {
@@ -1933,7 +1953,7 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
-        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc", "rpc-held"]
+        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc", "rpc-held", "nested-fault-charge"]
         // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
         // So is the store's fuel, which only a WASM caller has.
         if wasm {

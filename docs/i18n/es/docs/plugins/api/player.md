@@ -536,3 +536,113 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | La velocidad de las partículas. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_prefix
+
+Lee el prefijo efectivo de la instantánea del jugador, con las capas temporales antes del prefijo base. No incluye el formato del equipo ni las escrituras pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+
+Resultado: `bytes`. El prefijo como componente de texto NBT, o un componente vacío si no hay prefijo.
+
+## player_set_prefix_layer
+
+Encola una capa temporal para el complemento que llama. La capa añadida más recientemente va primero; actualizarla no cambia su posición. Las capas preceden al prefijo base y se eliminan al desconectarse el jugador o al descargar o recargar correctamente el complemento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+| `prefix` | `str` | Marcado de hasta 256 bytes, o vacío para borrar solo tu capa. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_player
+
+El jugador de la conexión actual durante el juego, por ejemplo quien envió una carga útil personalizada. Su identificador tiene la misma ranura y generación que la conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual. |
+
+Resultado: [`handle:player`](README.md#handles). El jugador.
+
+## player_merchant
+
+El comerciante cuyo menú de comercio tiene abierto un jugador. `not_found` si no tiene ninguno abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: [`layout:Merchant`](types.md#merchant). El comerciante.
+
+## player_merchant_reset
+
+Genera ofertas nuevas para el aldeano cuyo menú de comercio tiene abierto un jugador, igual que vanilla genera las primeras ofertas de un aldeano según su profesión y nivel, y se las muestra al jugador. Se aplica cuando la llamada termina, si el menú sigue abierto. `not_found` si no tiene ninguno abierto, `bad_argument` para el de un comerciante ambulante.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_give_experience
+
+Tras una llamada exitosa, da puntos de experiencia a un jugador vivo de esta región, como hace `/xp add <jugador> <puntos> points`: se actualizan su nivel, su barra y su total, y se le vuelven a enviar al cliente.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 177 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `points` | `i32` | Puntos de experiencia que se añaden. Una cantidad negativa quita puntos, sin bajar de 0. |
+
+Devuelve 0 si la operación se completa correctamente.
