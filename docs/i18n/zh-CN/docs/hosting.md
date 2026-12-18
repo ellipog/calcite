@@ -238,6 +238,8 @@ Cookie 被拒绝时，日志会记录原因，玩家将按普通流程进入游�
 
 ## 升级与回滚中的插件 {#plugins-across-upgrades-and-rollbacks}
 
+如果二进制更新或回滚中断，不要手动换上旧版可执行文件。旧版可能无法识别交换日志，因此拒绝启动。降级之前，先让能识别该日志的版本完成恢复。不要删除日志，因为可执行文件与 Wasmtime 库可能不匹配。
+
 `upgrade` 会在世界备份之后、下载任何内容之前，把 `plugins/` 和 `plugins-data/` 复制到 `backups/pre-upgrade-<from>-<timestamp>-plugins/`。每个文件写入后都会重新读取并用 SHA-256 校验，文件夹中的 `plugin-set.txt` 记录了每个文件的 SHA-256 和大小。复制与世界备份一样在服务端运行时进行，因此插件当时正在写入的文件可能只复制到一半。复制失败时升级会停止，正在使用的内容不会有任何改变。
 
 升级留下的备份不会被自动恢复。要回到升级前，停止服务端，手动把世界备份和插件备份作为一个整体一起恢复：世界文件夹来自 `backups/pre-upgrade-<from>-<timestamp>/`，`plugins` 和 `plugins-data` 来自 `backups/pre-upgrade-<from>-<timestamp>-plugins/`，用它们替换 `plugins/` 和 `plugins-data/`（先把当前的移到别处）。只恢复其中一个，插件数据就会和世界对不上。`upgrade` 保存备份时会写出这两个文件夹。

@@ -238,6 +238,8 @@ Quando um cookie é recusado, o log diz o motivo e o jogador entra como qualquer
 
 ## Plugins em upgrades e rollbacks {#plugins-across-upgrades-and-rollbacks}
 
+Se uma atualização ou um rollback do binário for interrompido, não substitua manualmente o executável por uma versão mais antiga. Ela pode não entender o registro da troca e se recusar a iniciar. Deixe uma versão que entenda o registro terminar a recuperação antes de voltar à versão anterior. Não apague o registro: o executável e a biblioteca Wasmtime podem não corresponder.
+
 `upgrade` copia `plugins/` e `plugins-data/` para `backups/pre-upgrade-<from>-<timestamp>-plugins/` depois do backup do mundo e antes de baixar qualquer coisa. Cada arquivo é lido de novo e conferido com o seu SHA-256 depois de escrito, e o `plugin-set.txt` na pasta lista cada arquivo com seu SHA-256 e tamanho. A cópia é feita com o servidor rodando, como o backup do mundo, então um arquivo que um plugin esteja escrevendo naquele momento pode ficar pela metade. Se a cópia falhar, o upgrade para e nada em uso muda.
 
 Nada devolve os backups de um upgrade por você. Para voltar, pare o servidor e devolva manualmente o backup do mundo e o dos plugins, juntos, como um só conjunto: a pasta do mundo de `backups/pre-upgrade-<from>-<timestamp>/`, e `plugins` e `plugins-data` de `backups/pre-upgrade-<from>-<timestamp>-plugins/` no lugar de `plugins/` e `plugins-data/` (mova antes os atuais para outro lugar). Devolver um sem o outro deixa os dados dos plugins sem combinar com o mundo. `upgrade` mostra as duas pastas ao salvá-las.
