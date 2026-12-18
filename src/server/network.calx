@@ -65,7 +65,7 @@ import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_BLOCK_PLACE, EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -2182,6 +2182,21 @@ impl BlockRuleCalls for RuleCaller {
         return made
     }
 
+    fn cancel_physics(self, here: u64, pos: BlockPos, state: u32, origin: BlockPos) -> bool {
+        if unsafe { count_at(self.loans) } != self.loan { return false }
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let cancelled = dispatch_block_physics(mut turn.value.driver, self, here, pos, state, origin)
+            unsafe { _ = turn.into_ptr() }
+            return cancelled
+        }
+        var slot = unsafe { driver_at(self.at) }
+        var cancelled = false
+        if let dr = mut slot.value { cancelled = dispatch_block_physics(mut dr, self, here, pos, state, origin) }
+        unsafe { _ = slot.into_ptr() }
+        return cancelled
+    }
+
     fn edit_wire_power(self, here: u64, x: i32, y: i32, z: i32, old: i32, proposed: i32) -> i32 {
         if unsafe { count_at(self.loans) } != self.loan { return proposed }
         let pos = BlockPos { x: x, y: y, z: z }
@@ -2197,6 +2212,31 @@ impl BlockRuleCalls for RuleCaller {
         unsafe { _ = slot.into_ptr() }
         return power
     }
+}
+
+fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, state: u32, origin: BlockPos) -> bool {
+    if dr.host.bindings.service_ctx != 0 { return false }
+    let world = c.frame.worlds.value[c.d].0
+    if world == 0 { return false }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+    fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+    fields.insert(String("source"), Tag.IntArray([origin.x, origin.y, origin.z]))
+    let ok(input) = frame_event(fields) else return false
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
+    dr.host.bindings.region_world = world
+    dr.host.bindings.worlds = some(c.frame.worlds.copy())
+    dr.host.bindings.levels = some(LentLevels { at: here, count: 1, first: c.d })
+    dr.host.bindings.owners = c.frame.owners.copy()
+    dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    let client = dr.host.client
+    dr.host.client = 0
+    let outcome = dr.host.dispatch_fields(EVENT_BLOCK_PHYSICS, SCOPE_REGION, input)
+    dr.host.client = client
+    unbind_mob_ai(mut dr.host)
+    return outcome.cancelled
 }
 
 fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, old: i32, proposed: i32) -> i32 {
@@ -26255,7 +26295,7 @@ impl Network {
                     ping_ms: u32.wrap(c.latency),
                 }
                 let prefix = if let r = c.player.rank { some(r.prefix.to_nbt()) } else { none }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected) })
                 if joins or regional { online_slots.push(slot) }
             }
         }
@@ -27012,6 +27052,7 @@ impl Network {
     // them, so a tick before any level has its facts frames them too. `combat_framed` is whether
     // `frame_combat` just framed the levels' entities, which the frames then share.
     fn frame_block_rules(mut self, combat_framed: bool) {
+        let physics = self.plugins_listen(EVENT_BLOCK_PHYSICS)
         let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
         if let driver = self.driver.value {
@@ -27041,9 +27082,10 @@ impl Network {
                 }
             }
         }
-        if ops.is_empty() and not wire_power {
+        if ops.is_empty() and not physics and not wire_power {
             for d in 0..self.levels.len() {
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
+                if self.levels[d].physics_events { self.levels[d].set_physics_events(false) }
                 if self.levels[d].wire_power_events { self.levels[d].set_wire_power_events(false) }
             }
             if not self.rule_hooked.is_empty() { self.rehook(List<u32>()) }
@@ -27051,6 +27093,7 @@ impl Network {
         }
         let rules = if ops.is_empty() { BlockRules {} } else { BlockRules.of(ops) }
         for d in 0..self.levels.len() {
+            self.levels[d].set_physics_events(physics)
             self.levels[d].set_wire_power_events(wire_power)
             if self.levels[d].rule_claims.same(rules) { continue }
             self.levels[d].set_rule_claims(rules.copy())
@@ -27129,7 +27172,7 @@ impl Network {
         let loan = self.rule_loans.value
         let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on and not self.levels[d].wire_power_events { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
