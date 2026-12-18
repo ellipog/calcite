@@ -56,7 +56,7 @@ import protocol.wire.{Reader as WireReader}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import world.chunk.{Chunk}
-import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_TARGETS, valid_target}
+import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_INIT, WORLDGEN_SHUTDOWN, WORLDGEN_STAGE_OPS, WORLDGEN_TARGETS, valid_target}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
@@ -261,6 +261,15 @@ impl Registration {
     // Limits its claim `handle`, of the provider kind `kind`, to the ops `ops`: whether it made
     // that claim (CAL-2186).
     fn limit_claim(mut self, kind: u32, handle: AbiHandle, ops: u32) -> bool {
+        if kind == PROVIDER_WORLDGEN {
+            for entry in mut self.worldgen_stages {
+                if entry.claim.handle.raw == handle.raw and entry.stages & WORLDGEN_CHUNK_STAGES != 0 {
+                    entry.claim.ops = ops
+                    return true
+                }
+            }
+            return limit_in(mut self.worldgen, handle, ops)
+        }
         if kind == PROVIDER_COMBAT { return limit_in(mut self.combat, handle, ops) }
         if kind == PROVIDER_BLOCK_RULES { return limit_in(mut self.block_rules, handle, ops) }
         if kind == PROVIDER_SPAWNING { return limit_in(mut self.spawning, handle, ops) }
@@ -1132,6 +1141,7 @@ pub struct Bindings {
     /// Whether this is a service's call, in which `mob_ai` orders get `wrong_phase`.
     pub serving: bool = false
     pub query_service: bool = false
+    pub terrain_lifecycle: bool = false
     /// Whether a service frame lent this call its plugin, a service's or a `mob_ai` layer's
     /// (CAL-1800), which `service_fuel` and `service_cap_ns` cap.
     pub lent: bool = false
@@ -1789,6 +1799,8 @@ fn combat_claim(provider: AbiHandle) -> bool {
 // The provider kind of the claim whose handle is `provider`, `mob_ai`, `combat` or `block_rules`
 // (CAL-2186, CAL-2203).
 fn claim_kind(provider: AbiHandle) -> u32? {
+    let gen = provider.generation()
+    if gen >= 2 and gen < MOB_AI_CLAIMS { return some(PROVIDER_WORLDGEN) }
     if mob_claim(provider) { return some(PROVIDER_MOB_AI) }
     if combat_claim(provider) { return some(PROVIDER_COMBAT) }
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
@@ -1804,7 +1816,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 6] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS), (PROVIDER_PATHFINDING, PATH_OPS)]
+pub const CLAIM_OPS: [(u32, u32); 7] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS), (PROVIDER_PATHFINDING, PATH_OPS), (PROVIDER_WORLDGEN, WORLDGEN_STAGE_OPS | WORLDGEN_INIT | WORLDGEN_SHUTDOWN)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -3967,7 +3979,7 @@ impl HostV1 for CoreHost {
             // Generation 1 is permissions. The load effect budget bounds the
             // number of successful registrations well below 24 bits.
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, 2 + u32.wrap(e.value.load!.worldgen.len()))
-            if let reg = mut e.value.load { reg.worldgen.insert(key, Claim { handle: out, priority: priority }) }
+            if let reg = mut e.value.load { reg.worldgen.insert(key, Claim { handle: out, priority: priority, ops: WORLDGEN_STAGE_OPS }) }
             return leave(s, e, STATUS_OK)
         }
         if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
@@ -3992,7 +4004,7 @@ impl HostV1 for CoreHost {
         if e.value.load!.overlaps_worldgen(key, stages) { return leave(s, e, STATUS_CONFLICT) }
         out = AbiHandle.make(HANDLE_PROVIDER, plugin, WORLDGEN_STAGE_CLAIMS + u32.wrap(e.value.load!.worldgen_stages.len()))
         if let reg = mut e.value.load {
-            reg.worldgen_stages.push(StageClaim { target: key, stages: stages, claim: Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP } })
+            reg.worldgen_stages.push(StageClaim { target: key, stages: stages, claim: Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP, ops: WORLDGEN_STAGE_OPS } })
         }
         return leave(s, e, STATUS_OK)
     }
@@ -4005,6 +4017,7 @@ impl HostV1 for CoreHost {
         let kind = claim_kind(provider) else return STATUS_UNSUPPORTED
         let named = named_claim_ops(kind) else return STATUS_UNSUPPORTED
         if ops == 0 or ops & ~named != 0 { return STATUS_BAD_ARGUMENT }
+        if kind == PROVIDER_WORLDGEN and (ops & WORLDGEN_STAGE_OPS == 0 or (ops & WORLDGEN_SHUTDOWN != 0 and ops & WORLDGEN_INIT == 0)) { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         if not ctx.in_load() or s.value.bindings == none {
             unsafe { _ = s.into_ptr() }
@@ -6016,6 +6029,10 @@ impl HostV1 for CoreHost {
     fn invocation_output(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
         _ = ctx
         var s = unsafe { state_at(self.state) }
+        if data.len() > 65536 and (if let b = s.value.bindings { b.terrain_lifecycle } else { false }) {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_BUDGET_EXCEEDED
+        }
         s.value.out.clear()
         s.value.out.extend(data)
         unsafe {

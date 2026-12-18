@@ -52,6 +52,12 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 调用会同时在多个工作线程上运行，因此提供者不能在调用之间保留状态。区块所需的一切都来自阶段、种子和区块自身的区块段。失败或出错的调用会计入插件的故障上限。插件被禁用后，后续区块由下一个声明者或原版生成。
 
+## 工作线程缓存 {#worker-cache}
+
+加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。
+
+相同输入应生成相同字节。不要把状态保存在原生全局变量或 WASM 内存中。钩子没有区块、阶段随机数流或服务器时钟。空闲后缓存可能重建。副本正常退出时，`shutdown` 接收缓存字节。回放读取录制的地形，不运行钩子。
+
 ## 调用 {#calls}
 
 只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如宿主日后调用的 `spawn_position` 操作或区块存储操作，区块阶段调用以 `wrong_phase` 失败。

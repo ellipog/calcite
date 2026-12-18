@@ -77,6 +77,7 @@ import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, P
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
+import worldgen.worker_cache as terrain_cache
 import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
@@ -4947,12 +4948,13 @@ struct GenWorker {
     out: Sender<GenIn>
     // The IO thread, which a search asks what's saved of chunks' starts (CAL-1190).
     to_io: Sender<Ask>
+    worker_cache: bool = false
 }
 
 impl Task for GenWorker {
     fn run(own self) {
         thread_name("Worldgen")
-        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io } = self
+        let GenWorker { worker: worker, tasks: taken, out: sender, to_io: io, worker_cache: worker_cache } = self
         var tasks = taken
         var out = sender
         // The thread copies the worker for itself when it's first handed something, and lets go
@@ -4976,6 +4978,7 @@ impl Task for GenWorker {
             } else {
                 next = unsafe { tasks.wait_for(KEEP_COPY_NANOS) }
                 if next == none {
+                    if worker_cache { terrain_cache.end(true) }
                     held.clear()
                     release_thread_mem()
                     next = tasks.wait()
@@ -4986,9 +4989,11 @@ impl Task for GenWorker {
             // A copy of a generator made before the tags were last reloaded is let go of, and
             // the one made with them copied (CAL-880).
             if changes.value.retags != retags_in {
+                if worker_cache { terrain_cache.end(true) }
                 held.clear()
             }
             if held.is_empty() {
+                if worker_cache { terrain_cache.begin() }
                 reloads_in = 0
                 taken_in = 0
                 retags_in = changes.value.retags
@@ -5067,7 +5072,13 @@ impl Task for GenWorker {
                         let again = job.retry_copy()
                         let (kept, result) = match isolate_owned(GenRun { worker: held, job: job, test: context!.value.contain_test, attempt: 0 }, run_job) {
                             ok(back) => back,
-                            err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context!.value.contain_test, mut budget, mut out),
+                            err(p) => {
+                                if worker_cache {
+                                    terrain_cache.end(false)
+                                    terrain_cache.begin()
+                                }
+                                recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context!.value.contain_test, mut budget, mut out, worker_cache)
+                            },
                         }
                         held = kept
                         let finished = match result {
@@ -5128,7 +5139,7 @@ fn run_job(r: own GenRun) -> (List<Worker>, Made) {
 // `changes` have it (CAL-1046): tried again, once, where it was copied to be, `again`, and
 // otherwise, or if that panics too, what one that went wrong makes, whose chunks the IO thread
 // is told never to write. Each panic is reported.
-fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>) -> (List<Worker>, Made) {
+fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, changes: TemplateChanges, test: ContainTest, budget: mut Budget, out: mut Sender<GenIn>, worker_cache: bool = false) -> (List<Worker>, Made) {
     budget.spend(p)
     let lines = contained_report(Site.ChunkGen, p, [(String("Job"), kind.describe()), (String("Try"), String("1"))], String("Worker-Main"))
     var fresh = base.value.copy()
@@ -5138,6 +5149,10 @@ fn recovered(p: Panic, kind: JobKind, again: own Job?, base: Shared<Worker>, cha
         match isolate_owned(GenRun { worker: [fresh], job: retry, test: test, attempt: 1 }, run_job) {
             ok(back) => return back,
             err(second) => {
+                if worker_cache {
+                    terrain_cache.end(false)
+                    terrain_cache.begin()
+                }
                 budget.spend(second)
                 let more = contained_report(Site.ChunkGen, second, [(String("Job"), kind.describe()), (String("Try"), String("2"))], String("Worker-Main"))
                 var last = base.value.copy()
@@ -5459,6 +5474,8 @@ struct GenState {
     auxiliary_out: usize = 0
     registry_fence: GenRegistryFence? = none
     live_terrain: bool = false
+    worker_cache: bool = false
+    terrain_workers: List<Thread> = []
     paused: bool = false
     pause_ack: Sender<bool>? = none
     withdrawals: Deque<Done> = Deque<Done>()
@@ -5683,6 +5700,7 @@ impl Task for GenThread {
         let shared_ctx = Shared(context)
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
         s.live_terrain = setup.terrain_hook != none
+        if let hook = setup.terrain_hook { s.worker_cache = hook.value.worker_cache() }
         var saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
         s.saved_setup = some(saved_setup.copy())
@@ -6299,7 +6317,14 @@ impl GenOut {
                 s.pause_ack = some(reply)
                 self.terrain_fence(mut s)
             },
-            GenIn.ResumeTerrain => s.paused = false,
+            GenIn.ResumeTerrain => {
+                if s.paused and s.worker_cache and s.made != none and s.task_rx == none {
+                    let tasks = Receiver<GenGiven>()
+                    s.to_tasks = some(tasks.sender())
+                    s.task_rx = some(tasks)
+                }
+                s.paused = false
+            },
             GenIn.RenewOnOverflow(reply) => s.renew_on_overflow = some(reply),
             GenIn.PeekLines(to) => {
                 var reply = to
@@ -6312,9 +6337,12 @@ impl GenOut {
             GenIn.Free => {
                 s.tasks_out -= 1
                 if s.live_terrain { self.terrain_fence(mut s) }
+                if s.worker_cache and s.closing { self.maybe_finish_drain(mut s) }
             },
             GenIn.AuxiliaryDone => {
                 s.auxiliary_out -= 1
+                if s.pause_ack != none { self.terrain_fence(mut s) }
+                if s.worker_cache and s.closing { self.maybe_finish_drain(mut s) }
             },
             GenIn.Failed(chunks, lines) => {
                 for e in lines {
@@ -7358,6 +7386,11 @@ impl GenOut {
     }
 
     fn finish_drain(mut self, s: mut GenState) {
+        if s.worker_cache {
+            if s.tasks_out != 0 or s.auxiliary_out != 0 { return }
+            stop_gen_workers(mut s)
+            s.made = none
+        }
         s.close_sent = true
         s.spawn_retry = none
         if not s.lines.is_empty() {
@@ -7392,7 +7425,9 @@ impl GenOut {
             self.done.send(done)
             self.waker.wake()
         }
+        if s.worker_cache and s.auxiliary_out != 0 { return }
         if let held = s.pause_ack.take() {
+            if s.worker_cache { stop_gen_workers(mut s) }
             var reply = held
             reply.send(true)
         }
@@ -7751,17 +7786,27 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
         return
     }
     var spawned = s.workers_spawned
-    if let shared = s.made {
-        if let rx = s.task_rx {
-            if let back = s.to_inbox {
+    if let shared = s.made.copy() {
+        let receiver = if let rx = s.task_rx { some(rx.share()) } else { none }
+        let sender = if let back = s.to_inbox { some(back.share()) } else { none }
+        if let rx = receiver {
+            if let back = sender {
                 while spawned < target {
-                    _ = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share() }) }
+                    let thread = unsafe { Thread.spawn(GenWorker { worker: shared.copy(), tasks: rx.share(), out: back.share(), to_io: s.to_io.share(), worker_cache: s.worker_cache }) }
+                    if s.worker_cache { s.terrain_workers.push(thread) }
                     spawned += 1
                 }
             }
         }
     }
     s.workers_spawned = spawned
+}
+
+fn stop_gen_workers(s: mut GenState) {
+    s.to_tasks = none
+    s.task_rx = none
+    s.workers_spawned = 0
+    while let thread = s.terrain_workers.pop() { thread.join() }
 }
 
 // The generator's thread has had nothing come in for a while, so nothing is waiting to be made:
@@ -7818,9 +7863,7 @@ fn release_made(s: mut GenState) {
     }
     s.to_io.send(Ask.Trim)
     s.made = none
-    s.to_tasks = none
-    s.task_rx = none
-    s.workers_spawned = 0
+    stop_gen_workers(mut s)
     s.light_states = none
 }
 
@@ -7838,9 +7881,7 @@ fn release_gen_state(s: mut GenState) {
     s.to_io.send(Ask.Trim)
     s.sched = none
     s.made = none
-    s.to_tasks = none
-    s.task_rx = none
-    s.workers_spawned = 0
+    stop_gen_workers(mut s)
     s.to_templates = none
     s.light_states = none
     s.idle_renewed = false
@@ -8270,6 +8311,7 @@ struct TerrainRecorder {
 }
 
 impl TerrainProvider for TerrainRecorder {
+    fn worker_cache(self) -> bool { return self.inner.value.worker_cache() }
     fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
 
     fn claims_biomes(self) -> bool { return self.inner.value.claims_biomes() }
