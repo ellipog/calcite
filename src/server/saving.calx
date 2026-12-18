@@ -34,14 +34,15 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached}
+import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached, journal_sections_cached}
 import server.entity_io.{EntityGate}
 import storage.chunk.{SaveCache}
+import storage.section_delta.{SectionEntry, SectionState}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, remove_journals, shared_provider_record, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, remove_journals, shared_provider_record, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.store.{JournalRevision, JournalWrite, ProviderCheckpoint, RecordKind}
+import storage.store.{JournalRevision, JournalWrite, ProviderCheckpoint, RecordKind, RevisionWrite}
 import storage.world.{gzipped, join, replace_file, save_level_bytes_checked, save_level_in_checked}
 import world.pos.{ChunkPos}
 
@@ -147,7 +148,7 @@ struct Saver {
     contexts: Map<String, ChunkContext> = Map<String, ChunkContext>()
     providers: Map<String, ProviderCheckpoint> = Map<String, ProviderCheckpoint>()
     provider_failure: List<Entry> = []
-    provider_staged: Map<String, (String, RecordKind, ChunkPos, List<u8>?, u64?)> = Map<String, (String, RecordKind, ChunkPos, List<u8>?, u64?)>()
+    provider_staged: Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?, u64?)> = Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?, u64?)>()
     save_cache: SaveCache? = none
     // The levels' chunk IO threads, which write no chunk ahead of the journal, and the game time
     // they were last told its batches are on the disk up to (CAL-1040).
@@ -210,6 +211,9 @@ impl Task for Saver {
                 first = me.asks.wait()
             }
             let head = first else {
+                if let journal = mut me.journal {
+                    journal.close()
+                }
                 if let tx = me.exited.take() {
                     var s = tx
                     s.send(true)
@@ -604,7 +608,7 @@ impl Saver {
                 journal_ok = self.prepare_providers(tick, mut mutations, mut records, mut journal_lines)
             }
         }
-        self.provider_staged.clear()
+        let retry_keys = records.map(|r| r.key.copy())
         var orders = List<JournalRevision>()
         var raw_entries = entries
         if journal_ok and (not raw_entries.is_empty() or not records.is_empty()) {
@@ -623,7 +627,22 @@ impl Saver {
                 var mutation = prepared
                 mutation.revision = orders[i].copy()
                 let provider = mut self.providers.find(dimension) else panic("the prepared provider checkpoint was removed")
-                if let why = provider.dispatch(mutation.copy(), mut journal_lines) {
+                let problem = if let delta = mutation.sections {
+                    if not delta.snapshot {
+                        let key = retry_keys[i].copy()
+                        let state = self.provider_staged[key].4.copy()!
+                        if let journal = mut self.journal {
+                            dispatch_shared_delta(mut provider, mut journal, key, mutation.copy(), state, delta.copy(), mut journal_lines)
+                        } else {
+                            some(String("the shared journal is closed"))
+                        }
+                    } else {
+                        provider.dispatch(mutation.copy(), mut journal_lines)
+                    }
+                } else {
+                    provider.dispatch(mutation.copy(), mut journal_lines)
+                }
+                if let why = problem {
                     journal_lines.push(Entry.error("Failed to dispatch a synced provider checkpoint for {dimension}: {why}"))
                     journal_ok = false
                     break
@@ -641,6 +660,7 @@ impl Saver {
                 }
             }
         }
+        self.provider_staged.clear()
         if not journal_ok or not journal_lines.is_empty() {
             self.failed = true
         }
@@ -737,6 +757,42 @@ impl Saver {
         let dimension = storage_dimension(folder)
         if not self.providers.contains(dimension) { return false }
         if self.failed or not self.provider_failure.is_empty() { return true }
+        if self.providers[dimension].sections {
+            if let Save.Chunk(_, _, whole) = save {
+                let chunk = whole else return true
+                var cache = self.save_cache.take() ?? SaveCache.new()
+                var lines = List<Entry>()
+                var failure = String("missing chunk context")
+                let encoded: SectionState? = if let context = self.contexts.find(folder) {
+                    match journal_sections_cached(context, pos, chunk, mut cache) {
+                        ok(state) => some(state),
+                        err(e) => {
+                            failure = e.message
+                            none
+                        },
+                    }
+                } else {
+                    none
+                }
+                let why: String? = match encoded {
+                    some(state) => {
+                        if self.providers[dimension].shared_journal {
+                            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, none, some(state), tick))
+                            none
+                        } else {
+                            self.providers[dimension].write_sections(pos, state, mut lines)
+                        }
+                    },
+                    none => some(failure),
+                }
+                self.save_cache = some(cache)
+                if let error = why {
+                    lines.push(Entry.error("Failed to sync a provider checkpoint for {folder} {pos.x},{pos.z}: {error}"))
+                    self.provider_failure = lines
+                }
+                return true
+            }
+        }
         let bytes: List<u8>? = match save {
             Save.Chunk(_, _, whole) => {
                 let chunk = whole else return true
@@ -755,7 +811,7 @@ impl Saver {
         }
         let provider = mut self.providers.find(dimension) else return false
         if provider.shared_journal {
-            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, bytes, tick))
+            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, bytes, none, tick))
             return true
         }
         var lines = List<Entry>()
@@ -771,18 +827,18 @@ impl Saver {
         for (key, _) in self.provider_staged { keys.push(key.copy()) }
         keys.sort()
         for key in keys {
-            let (dimension, kind, pos, bytes, record_tick) = self.provider_staged[key].copy()
+            let (dimension, kind, pos, bytes, sections, record_tick) = self.provider_staged[key].copy()
             let provider = mut self.providers.find(dimension) else return false
             let order = JournalRevision { tick: record_tick ?? tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
-            let mutation = match provider.prepare(kind, pos, bytes, order, mut lines) {
-                ok(given) => given,
+            let mutation = match prepare_provider(mut provider, kind, pos, bytes, sections, order, mut lines) {
+                ok(some(given)) => given,
+                ok(none) => continue,
                 err(why) => {
                     lines.push(Entry.error("Failed to prepare a provider checkpoint for {key}: {why}"))
                     return false
                 },
             }
-            let revision = mutation.provider!
-            let frame = match shared_provider_record(key.copy(), mutation.revision.tick, mutation.id.world.copy(), ProviderMutation { base: revision.base, next: revision.next, payload: mutation.nbt.copy() ?? [] }) {
+            let frame = match shared_checkpoint_record(key.copy(), mutation) {
                 ok(given) => given,
                 err(why) => {
                     lines.push(Entry.error("Failed to encode a provider checkpoint for {key}: {why}"))
@@ -846,6 +902,38 @@ impl Saver {
 // for more. Returns `true` when the current group should flush immediately (`Release`, `Barrier`,
 // or `Clean`), so a crash-keeper barrier or clean stop can never deadlock waiting for a missing
 // `Release`, and a second `Hold` cannot swallow an already-released group.
+fn prepare_provider(provider: mut ProviderCheckpoint, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, sections: SectionState?, order: own JournalRevision, lines: mut List<Entry>) -> JournalWrite? ! String {
+    if let given = sections { return try provider.prepare_sections(pos, given, order, mut lines, none) }
+    return some(try provider.prepare(kind, pos, bytes, order, mut lines))
+}
+
+fn shared_checkpoint_record(key: String, mutation: JournalWrite) -> Record ! String {
+    let tick = mutation.revision.tick
+    let world = mutation.id.world.copy()
+    if let entry = mutation.sections { return try shared_section_record(key, tick, world, entry.copy()) }
+    let revision = mutation.provider!
+    return try shared_provider_record(key, tick, world, ProviderMutation { base: revision.base, next: revision.next, payload: mutation.nbt.copy() ?? [] })
+}
+
+fn dispatch_shared_delta(provider: mut ProviderCheckpoint, journal: mut Journal, key: String, mutation: JournalWrite, state: SectionState, delta: SectionEntry, lines: mut List<Entry>) -> String? {
+    let result = provider.dispatch_delta(mutation.copy(), mut lines)
+    if result != RevisionWrite.Conflict { return result.problem() }
+    var retry = match provider.prepare_sections(mutation.pos, state, mutation.revision.copy(), mut lines, some(delta.copy())) {
+        ok(some(given)) => given,
+        ok(none) => return some(String("the section snapshot retry was empty")),
+        err(why) => return some(why.copy()),
+    }
+    let record = match shared_checkpoint_record(key.copy(), retry) {
+        ok(given) => given,
+        err(why) => return some(why.copy()),
+    }
+    var orders = List<JournalRevision>()
+    journal.add_shared(retry.revision.tick, [], [record], mut lines, mut orders)
+    if not journal.active() or orders.len() != 1 { return some(String("failed to sync the section snapshot retry")) }
+    retry.revision = orders[0].copy()
+    return provider.dispatch(retry, mut lines)
+}
+
 fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
     match ask {
         Ask.Hold => {

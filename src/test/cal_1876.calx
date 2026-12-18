@@ -27,6 +27,11 @@ module test.cal_1876
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Whole}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
@@ -38,15 +43,18 @@ import std.net.{Net}
 import std.path
 import std.fs.{FsError, append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, rename_synced, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import storage.pin.{pin_first}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression, External}
 import storage.regions.{ChunkRead, encode_tag}
 import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, LiveProviderJournal, PART, ProviderMutation, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, frame, journal_files, parse_attempt, provider_file_start, provider_record, read_journal, read_provider_journal, read_provider_record, read_section_journal, read_section_record, recover_in, recover_through, section_file_start, section_record, spatial_key}
-import storage.section_delta.{SectionEntry, SectionResult, SectionState}
+import storage.section_delta.{SectionEntry, SectionResult, SectionState, read_section_state, wire_section_revision}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners}
-import storage.store.{JournalWrite, RevisionRead, revision_step}
+import storage.store.{JournalWrite, RevisionRead, RevisionWrite, revision_step}
 import storage.world.{gzipped}
+import test.support.rescue_handles.{check_rescue_handles_closed}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.pos.{ChunkPos}
 
 const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
@@ -110,6 +118,9 @@ struct FileInstance {
     dir: String
     log: String
     batch: bool
+    sections: bool = false
+    conflict_delta: bool = false
+    hold_read: Shared<Receiver<bool>>? = none
     die_at: u32 = 0
     fail_at: u32 = 0
     flush_fail_at: u32 = 0
@@ -145,16 +156,30 @@ impl FileInstance {
 }
 
 impl StorageInstance for FileInstance {
+    fn takes_sections(self) -> bool { return self.sections }
+
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        if pos.x == 99 {
+            if let hold = self.hold_read.copy() {
+                self.call("blocked revision")
+                var resume = hold.value.share()
+                _ = resume.wait()
+            }
+        }
         let file = self.file_of(kind, pos)
         if not is_file(file.copy()) { return RevisionRead.Absent }
         let bytes = read(file)!
+        if self.sections and kind == RecordKind.Chunk {
+            let state = read_section_state(bytes)!
+            return RevisionRead.Sections(wire_section_revision(state.revision), state)
+        }
         var revision: [u8; 16] = [0; 16]
         for i in 0..revision.len() { revision[i] = bytes[i] }
         return RevisionRead.Found(revision, if bytes.len() == 16 { none } else { some(bytes[16..].copy()) })
     }
 
     fn write_revision(mut self, mutation: JournalWrite) -> String? {
+        if mutation.sections != none { return self.write_revision_checked(mutation).problem() }
         let revision = mutation.provider else {
             if let nbt = mutation.nbt { return self.save(mutation.kind, [(mutation.pos, nbt.copy())])[0].copy() }
             return self.delete(mutation.kind, mutation.pos)
@@ -171,6 +196,29 @@ impl StorageInstance for FileInstance {
         if let nbt = mutation.nbt { bytes.extend(nbt.copy()) }
         write(self.file_of(mutation.kind, mutation.pos), bytes)!
         return none
+    }
+
+    fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
+        let entry = mutation.sections else return RevisionWrite.Failed(String("expected sections"))
+        let current = self.load_revision(mutation.kind, mutation.pos)
+        var state = match current {
+            RevisionRead.Absent => SectionState(),
+            RevisionRead.Sections(_, held) => held.copy(),
+            _ => return RevisionWrite.Failed(String("unexpected section base")),
+        }
+        if self.conflict_delta and not entry.snapshot {
+            self.conflict_delta = false
+            return RevisionWrite.Conflict
+        }
+        match state.apply(entry)! {
+            SectionResult.Conflict => return RevisionWrite.Conflict,
+            SectionResult.AlreadyApplied => if not entry.matches(state) { return RevisionWrite.Conflict },
+            SectionResult.Applied => {
+                make_dir_all("{self.dir}/{mutation.kind.folder()}")!
+                write(self.file_of(mutation.kind, mutation.pos), state.encode_snapshot()!)!
+            },
+        }
+        return RevisionWrite.Accepted
     }
 
     fn open(mut self, id: StoreId) -> String? {
@@ -300,6 +348,7 @@ struct InstanceStores {
     owners: StoreOwners
     ids: List<String>
     opened: List<DimensionStores>
+    sections: bool = false
 }
 
 fn stores_for(case: String, batch: bool) -> InstanceStores {
@@ -336,7 +385,7 @@ impl RecoveryStores for InstanceStores {
             }
         }
         if found == self.ids.len() {
-            let instance = FileInstance { dir: "{self.root}/{found}", log: self.log.copy(), batch: self.batch, fail_at: self.fail_at, flush_fail_at: self.flush_fail_at, refuses: self.refuses, drops: self.drops, corrupt_x: self.corrupt_x }
+            let instance = FileInstance { dir: "{self.root}/{found}", log: self.log.copy(), batch: self.batch, fail_at: self.fail_at, flush_fail_at: self.flush_fail_at, refuses: self.refuses, drops: self.drops, corrupt_x: self.corrupt_x, sections: self.sections }
             let keeps = if self.elsewhere { String("minecraft:the_nether") } else { dimension.copy() }
             var stores = try self.owners.open_instance(StoreId { world: self.named.copy(), dimension: keeps }, instance)
             if self.lone {
@@ -2267,11 +2316,18 @@ fn provider_recovery(dir: String) {
 
 struct LiveMutationFactory {
     case: String
+    sections: bool = false
+    conflict_delta: bool = true
+    hold_first: Shared<Receiver<bool>>? = none
+    made: bool = false
 }
 
 impl InstanceFactory for LiveMutationFactory {
     fn make(mut self) -> dyn StorageInstance {
-        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false }
+        let hold = self.hold_first.take()
+        let conflict = not self.made and self.sections and self.conflict_delta
+        self.made = true
+        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, hold_read: hold }
     }
 }
 
@@ -2312,6 +2368,154 @@ fn live_provider_mutations(dir: String, fail_sync: bool) {
         check(store.read_revision(pos, mut lines) == RevisionRead.Found(delete.next, none), "provider tombstone differs from the journal")
     }
     check(store.close() == none and stores.drain_rest().is_empty(), "live provider didn't close")
+}
+
+fn section_provider_recovery(dir: String) {
+    let case = "{dir}/section-provider"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new("world", id.world)
+    var setup = entity_log(case)
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    setup.max_bytes = 1
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, id.dimension, source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(600000000)
+    let resume = Receiver<bool>()
+    var release = resume.sender()
+    var stores = owners.open_pinned(folder, pin.world, id.dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, hold_first: some(Shared(resume)) }, journal)!
+    check(stores.open_provider(mut lines) == none, "section provider open")
+    var checkpoint = stores.checkpoint()!
+    check(checkpoint.sections, "checkpoint lost the negotiated mode")
+    let pos = pos_at(9)
+    var state = SectionState()
+    state.sections.insert(0, [0u8; 64])
+    state.sections.insert(1, [1u8; 4096])
+    check(checkpoint.write_sections(pos, state.copy(), mut lines) == none, "initial section snapshot")
+    let record_file = "{case}/store/0/region/9.0.nbt"
+    let prior = read(record_file.copy())!
+    state.sections[0][0] = 2
+    check(checkpoint.write_sections(pos, state.copy(), mut lines) == none, "delta conflict did not retry with a snapshot")
+    state.metadata.insert("clock", [3u8])
+    var chunk_store = stores.take(RecordKind.Chunk)!
+    check(chunk_store.write([(pos, some(state.encode_snapshot()!))], 0, mut lines).all_written(), "held section write failed")
+    let chain = source.snapshot(id.copy())!
+    check(chain.len() == 3 and chain[0].sections!.snapshot and chain[1].sections!.snapshot, "live snapshot did not fold the delta retry")
+    check(chain[2].nbt == none and chain[2].sections!.sections.is_empty() and chain[2].sections!.metadata.len() == 1, "metadata-only save wrote unexpected payload")
+    let expected = read(record_file.copy())!
+    write(record_file.copy(), prior)!
+    let journal_tree = tree("{case}/rescue")
+    let calls_before = calls_in("{case}/live-calls").len()
+    match chunk_store.read_revision(pos_at(99), mut lines) {
+        RevisionRead.Failed(true, _) => {},
+        got => panic("expected a provider read timeout: {got}"),
+    }
+    check(calls_in("{case}/live-calls").len() == calls_before + 1, "replacement opened before the timed-out call returned")
+    release.send(true)
+    let applied = read_section_state(expected.copy())!
+    let actual = chunk_store.read_revision(pos, mut lines)
+    check(actual == RevisionRead.Sections(wire_section_revision(applied.revision), applied), "replacement did not apply the pending section revisions: {actual}, {lines}")
+    same_tree(tree("{case}/rescue"), journal_tree, "replacement changed the format-3 journal")
+    check(chunk_store.close() == none and stores.drain_rest().is_empty(), "section provider didn't close")
+    for kind in [RecordKind.Entities, RecordKind.Poi] {
+        var store = stores.take(kind)!
+        check(store.close() == none, "section provider didn't release {kind}")
+    }
+    check_rescue_handles_closed("{case}/rescue")
+    write(record_file.copy(), prior)!
+    var recovery = stores_for(case.copy(), false)
+    recovery.named = id.world.copy()
+    recovery.sections = true
+    match recover_as(case, mut recovery, id.world, "2026-12-16_02-00-00", mut lines) {
+        Recovery.Done(_) => {},
+        other => panic("format-3 provider restart failed: {other}, {lines}"),
+    }
+    check(read(record_file)! == expected, "restart did not apply the section snapshot and metadata delta")
+}
+
+fn section_checkpoint_context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let registry_names = builtin_names()
+    for i in 0..registry_names.len() {
+        var reg = Registry.new(Identifier { namespace: "minecraft", path: registry_names[i].copy() }, false)
+        for name in builtin_entries(i) {
+            reg.add(Identifier { namespace: "minecraft", path: name.copy() }, none)
+        }
+        builtin.push(reg)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: format, table: BlockStates.new([], [], 1), min_section: -4, sections: 24, sky_light: true, forbid_whole_nbt_save: true }
+}
+
+fn section_save_gate(dir: String) {
+    let case = "{dir}/section-save-gate"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    let source = LiveJournal.new("world", id.world)
+    var setup = entity_log(case)
+    setup.provider_records = true
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, dimension, source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, conflict_delta: false }, journal)!
+    check(stores.open_provider(mut lines) == none, "section save provider did not open")
+    let net = Net.new()!
+    let context = section_checkpoint_context()
+    let region = "dimensions/minecraft/overworld/region"
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!)
+    saving.open_journal(saver(case))
+    saving.provider(dimension.copy(), stores.checkpoint()!)
+    saving.context(String(region), context.copy())
+    var jobs = ChunkJobs.with_store(stores.take(RecordKind.Chunk)!, context.copy(), none, net.waker()!, 1)
+    saving.gate(jobs.gate())
+    let pos = pos_at(9)
+    var terrain = Chunk.new(context.table, -64, 24, context.format.plains)
+    let rest = PackedRest.of(ChunkRest.empty(24))
+    let record_file = "{case}/store/0/region/9.0.nbt"
+    for tick in 1u64..3 {
+        if tick == 2 {
+            let stone = context.format.states.decode(Tag.Str("minecraft:stone"))!
+            check(terrain.set_block(context.table, 0, 0, 0, stone) == some(AIR_STATE), "one block was not changed")
+        }
+        let whole = Whole { chunk: Shared(terrain.copy()), rest: rest.copy(), light_on: false, last_update: i64.wrap(tick) - 1 }
+        jobs.save_chunk(pos, whole.copy(), none)
+        var flushed = jobs.flush_probe_at(tick)!
+        check(flushed.next() == none, "chunk writer passed the save gate early")
+        if tick == 1 {
+            check(not is_file(record_file.copy()), "chunk written before its checkpoint")
+        } else {
+            check(read_section_state(read(record_file.copy())!)!.revision == 1, "chunk changed before its checkpoint")
+        }
+        saving.snapshot(tick, [Save.Chunk(String(region), pos, some(whole))], batch_seq: tick)
+        saving.wait()
+        check(saving.take_journal_durable() == tick, "section checkpoint did not acknowledge durability")
+        check(unsafe { flushed.wait_for(5000000000) } == some(true), "held section save did not flush")
+    }
+    let chain = source.snapshot(id)!
+    check(chain.len() == 2 and chain[0].sections!.snapshot and not chain[1].sections!.snapshot, "gate did not journal a snapshot then one delta")
+    let delta = chain[1].sections.copy()!
+    check(chain[1].nbt == none and delta.sections.len() == 1, "production single-block save wrote more than one section")
+    let prefix = "entities-sections-{hex(dimension.to_bytes())}"
+    let paths = journal_files("{case}/rescue", prefix)
+    check(paths.len() == 1, "missing section journal")
+    let journal_bytes = read(paths[0].1.copy())!
+    let parsed = read_section_journal(journal_bytes)
+    let entry = parsed.batches[1].records[0].copy()
+    check(entry.payload.len() == delta.encoded_size() and read_section_record(entry.copy())! == delta, "format-3 journal delta size or contents differ")
+    check(delta.encoded_size() < chain[0].sections!.encoded_size(), "single block delta is not smaller than the initial snapshot")
+    check(read_section_state(read(record_file)!)!.revision == 2, "held save repeated the checkpoint write")
+    jobs.close()
+    _ = stores.drain_rest()
 }
 
 fn provider_checkpoint(dir: String, fail_sync: bool) {
@@ -2367,6 +2571,8 @@ pub fn main() {
     provider_recovery(dir.copy())
     live_provider_mutations(dir.copy(), false)
     live_provider_mutations(dir.copy(), true)
+    section_provider_recovery(dir.copy())
+    section_save_gate(dir.copy())
     provider_checkpoint(dir.copy(), false)
     provider_checkpoint(dir.copy(), true)
     folders()
