@@ -8,7 +8,7 @@ import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, phaseLabel, Search, Seg, signed, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
@@ -610,12 +610,19 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin ? (
+								{sp.plugin || xrayNamed(sp) ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
-										<span className="font-mono text-[11px]">
-											{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
-										</span>
+										{sp.plugin && (
+											<span className="font-mono text-[11px]">
+												{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
+											</span>
+										)}
+										{xrayNamed(sp) && (
+											<span className="font-mono text-[11px]">
+												{dict.profileXray.spike}: {fmtMs(sp.xray_ns ?? 0)}{sp.xray_part ? ` (${sp.xray_part})` : ''}
+											</span>
+										)}
 									</span>
 								) : phaseLabel(sp.dominant)}
 							</span>,
@@ -680,6 +687,78 @@ export function PluginsPanel({ profile }: { profile: CalciteProfile }) {
 					})} />
 				</section>
 			))}
+		</div>
+	);
+}
+
+/* ---- anti-xray --------------------------------------------------------------------------------- */
+
+// Whether anti-xray took a tenth of spike `sp` or more, as the server names it in a spike's line.
+function xrayNamed(sp: { ns: number; xray_ns?: number }): boolean {
+	return (sp.xray_ns ?? 0) > 0 && (sp.xray_ns ?? 0) * 10 >= sp.ns;
+}
+
+const XRAY_COUNT_KEYS = ['chunks_hidden', 'blocks_hidden', 'decoys', 'watch_steps', 'watch_lines', 'watch_budget_cuts', 'reach_walks', 'blocks_shown', 'blocks_hidden_again', 'section_reveals', 'changes_resent_late', 'restates', 'restates_capped'] as const;
+
+/** Anti-xray's cost: what it took on the tick thread, which can lag the server, apart from its ray threads and chunk writers, which can't; each part; what it did; and its memory. */
+export function XrayPanel({ profile }: { profile: CalciteProfile }) {
+	const { dict, intl } = useLocale();
+	const t = dict.profileXray;
+	const x = profile.hide_ores;
+	if (!x) return <Empty>{t.off}</Empty>;
+	const count = new Intl.NumberFormat(intl);
+	const ms = (v: number) => `${v.toFixed(2)} ms`;
+	const perTick = (v: number) => t.perTick.replace('{ms}', ms(v));
+	const whereLabels = { tick: t.tickThread, ray_threads: t.rayThreads, chunk_writers: t.chunkWriters };
+	const partLabel = (id: string, label: string) => (t.parts as Record<string, string>)[id] ?? (label || id);
+	const where = (['tick', 'ray_threads', 'chunk_writers'] as const).map((w) => ({
+		w,
+		parts: x.parts.filter((p) => p.where === w),
+	}));
+	const mem = x.memory;
+	return (
+		<div className="grid min-w-0 gap-8">
+			<dl className="flex flex-wrap gap-x-8 gap-y-3">
+				<div><dt className="label">{t.layers}</dt><dd className="font-mono">{x.on ? x.layers || x.mode : t.offValue}</dd></div>
+				<div><dt className="label">{t.tickThread}</dt><dd className="font-mono tabular-nums">{perTick(x.tick_ms_per_tick)} ({x.tick_share.toFixed(2)}%)</dd></div>
+				<div><dt className="label">{t.longest}</dt><dd className="font-mono tabular-nums">{fmtMs(x.tick_max_ns)}</dd></div>
+				<div><dt className="label">{t.rayThreads}</dt><dd className="font-mono tabular-nums">{perTick(x.ray_threads_ms_per_tick)}</dd></div>
+				<div><dt className="label">{t.chunkWriters}</dt><dd className="font-mono tabular-nums">{perTick(x.chunk_writers_ms_per_tick)}</dd></div>
+			</dl>
+			<p className="text-[13px]">{t.note}</p>
+			{where.map(({ w, parts }) => (
+				<section key={w} className="min-w-0">
+					<Head title={whereLabels[w]} level={3} />
+					<DataTable
+						cols={[{ label: t.part }, { label: t.time, num: true }, { label: t.aTick, num: true }, { label: t.ticks, num: true }, { label: t.longestCol, num: true }]}
+						rows={parts.map((p) => ({
+							key: p.id,
+							cells: [<span key="l" className="grid gap-0.5"><span>{partLabel(p.id, p.label)}</span><span className="font-mono text-[11px]">{p.id}</span></span>, fmtMs(p.total_ns), ms(p.ms_per_tick), count.format(p.ticks), fmtMs(p.max_ns)],
+						}))}
+					/>
+				</section>
+			))}
+			<section className="min-w-0">
+				<Head title={t.whatItDid} level={3} />
+				<DataTable
+					cols={[{ label: t.count }, { label: '', num: true }]}
+					rows={XRAY_COUNT_KEYS.filter((k) => k in x.counts).map((k) => ({ key: k, cells: [t.counts[k], count.format(x.counts[k])] }))}
+				/>
+			</section>
+			<section className="min-w-0">
+				<Head title={t.memory} level={3} note={t.now.replace('{size}', fmtRam(mem.bytes ?? 0))} />
+				<DataTable
+					cols={[{ label: t.heldBy }, { label: t.nowCol, num: true }, { label: t.most, num: true }]}
+					rows={[
+						{ key: 'watch', cells: [t.memoryRows.watch, fmtRam(mem.watch_bytes ?? 0), '–'] },
+						{ key: 'reach', cells: [t.memoryRows.reach, fmtRam(mem.reach_bytes ?? 0), '–'] },
+						{ key: 'terrain', cells: [t.memoryRows.terrain, fmtRam(mem.terrain_bytes ?? 0), fmtRam(mem.terrain_bytes_peak ?? 0)] },
+						{ key: 'reveal', cells: [t.memoryRows.reveal, fmtRam(mem.reveal_cache_bytes ?? 0), fmtRam(mem.reveal_cache_bytes_peak ?? 0)] },
+						{ key: 'kept', cells: [t.memoryRows.kept, fmtRam(mem.kept_packet_bytes ?? 0), fmtRam(mem.kept_packet_bytes_peak ?? 0)] },
+						{ key: 'seen', cells: [t.memoryRows.seen, count.format(mem.ray_seen_blocks ?? 0), count.format(mem.ray_seen_blocks_peak ?? 0)] },
+					]}
+				/>
+			</section>
 		</div>
 	);
 }

@@ -186,8 +186,8 @@ import server.functions.{Function, FunctionFiles, Unmade, exception_message, ins
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
-import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
-import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
+import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, format_health_xray_in, format_mspt_xray_in, format_xray_lines_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, Regions, WholeTick}
 import server.terrain_loan.{BlockChange, TerrainDestination, TerrainLoan}
@@ -205,7 +205,7 @@ import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_enti
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, restart_stores}
-import server.i18n.{log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
+import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
@@ -6055,6 +6055,10 @@ struct XrayStats {
     reached: i64 = 0
     // Since the server started.
     since: XraySince = XraySince()
+    // Each of the profiler's anti-xray parts' time since the server started, `XRAY_*`, as the
+    // last tick ended and as this one does, whose difference it's given (D2490).
+    parts_last: List<u64> = List<u64>()
+    parts_now: List<u64> = List<u64>()
 }
 
 /// What the server did since it started, for `mspt xray` (D2490): its ticks, each in a 0.05 ms
@@ -6136,6 +6140,12 @@ struct XraySince {
     kept_packet_bytes_peak: u64 = 0
     level_cells_peak: u64 = 0
     terrain_bytes_peak: u64 = 0
+    // Of `block_ns`, the blocks uncovered sent and the fakes ended; the answers to a client that
+    // asked after a block hidden from it, and the asks past `RESTATE_MOST` a tick left
+    // unanswered; for the profiler (D2490).
+    repair_ns: u64 = 0
+    restates: u64 = 0
+    restates_capped: u64 = 0
 }
 
 // The ticks' buckets, 0.05 ms each to 100 ms, and one past.
@@ -14348,6 +14358,7 @@ impl Network {
         }
         // A replay doesn't say this, so the plugins' interceptions don't hear it (CAL-2072).
         self.unreplayed = true
+        self.xray_parts()
         if let (alert, skipped) = self.profiler.end_tick_with(took, plugin_ns, between, top) {
             if let (src, owner) = self.monitor_source {
                 if self.source_alive(src, owner) {
@@ -20821,6 +20832,7 @@ impl Network {
         self.levels[d].loot = self.loot_of()
         self.lend_loot(d)
         self.levels[d].world_seed = self.world.seed
+        self.levels[d].sequence_keys = self.world.sequence_keys
         self.levels[d].block_drops = self.world.block_drops
         self.levels[d].tnt_explodes = self.world.explosions.tnt_explodes
         self.levels[d].spread_vines = self.world.game_rules.flag("spread_vines")
@@ -65961,7 +65973,7 @@ impl Network {
     // it, with nothing drawn.
     fn made_sequence(mut self, d: usize, name: String) {
         var s = self.levels[d].sequences.take() else return
-        let r = s.lend(name.copy(), self.levels[d].world_seed, none)
+        let r = s.lend(name.copy(), self.levels[d].world_seed, none, self.levels[d].sequence_keys)
         s.give_back(name, r)
         self.levels[d].sequences = some(s)
     }
@@ -79352,9 +79364,8 @@ impl Network {
                 continue
             }
             let slot = self.slot_of_entity(tid) else continue
-            var other = self.connections[slot].take() else continue
+            let other = mut self.connections[slot] else continue
             if other.player.sleeping != none or other.player.no_physics or con.player.no_physics {
-                self.connections[slot] = some(other)
                 continue
             }
             if let q = push_between(other.player.x, other.player.z, con.player.x, con.player.z) {
@@ -79364,7 +79375,6 @@ impl Network {
                     player_push(mut con, oxa, 0.0, oza)
                 }
             }
-            self.connections[slot] = some(other)
         }
     }
 
@@ -80999,8 +81009,10 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         if swimming(con) {
             // `getLookAngle().y`, `-Mth.sin` of their pitch.
@@ -81170,10 +81182,9 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
-        var body = body_of(mut con, lf, self.world.portal_delay == 0)
-        let stepped = body.step_on_block(f, t, self.levels[d])
+        self.prepare_moving(f)
+        var body = body_of(mut con, self.living_facts!, self.world.portal_delay == 0)
+        let stepped = body.step_on_block(f, self.item_facts!, self.levels[d])
         var moves = List<Movement>()
         if let from = pushed_from {
             moves.push(Movement { from: from, to: (body.body.x, body.body.y, body.body.z) })
@@ -81182,9 +81193,6 @@ impl Network {
             moves = body.final_moves()
         }
         body_back(mut con, body)
-        self.living_facts = some(lf)
-        self.movement = some(m)
-        self.item_facts = some(t)
         match stepped {
             Stepped.Magma => self.player_hurt_by(mut con, "hot_floor", 1.0f32),
             Stepped.Ore((x, y, z)) => {
@@ -83145,8 +83153,10 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         let lava = con.player.lava > 0.0
         if con.player.fire > 0 {
             if con.player.fire % 20 == 0 and not lava {
@@ -83345,15 +83355,20 @@ impl Network {
         self.living_facts = some(lf)
     }
 
-    // The facts a player's moves are run with, lent out of the server till they're given back,
-    // made as they're first needed: the living's, the movement's and the bodies' (D419).
-    fn lend_moving(mut self, f: Facts) -> (LivingFacts, MovementStates, BodyFacts)? {
+    // Build these lazily, including when a nested move has borrowed them.
+    fn prepare_moving(mut self, f: Facts) {
         if self.movement == none {
             self.movement = some(MovementStates.new(f))
         }
         if self.item_facts == none {
             self.item_facts = some(self.made_item_facts(f))
         }
+    }
+
+    // The facts a player's moves are run with, lent out of the server till they're given back,
+    // made as they're first needed: the living's, the movement's and the bodies' (D419).
+    fn lend_moving(mut self, f: Facts) -> (LivingFacts, MovementStates, BodyFacts)? {
+        self.prepare_moving(f)
         let lf = self.living_facts.take() else return none
         let m = self.movement.take() else {
             self.living_facts = some(lf)
@@ -90678,9 +90693,11 @@ impl Network {
                 con.player.restated_count = 0
             }
             if con.player.restated_count >= RESTATE_MOST {
+                self.xray_stats.since.restates_capped += 1
                 return
             }
             con.player.restated_count += 1
+            self.xray_stats.since.restates += 1
         }
         let sent = hidden ?? state
         self.send(mut con, ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(sent) }, State.Play)
@@ -105336,6 +105353,8 @@ impl Network {
         let rows = self.plugin_rows()
         let pending = self.plugins_pending()
         self.profiler.plugins_at_start(rows, pending)
+        // And what anti-xray counted, for its end to take from (D2490).
+        self.profiler.xray_at_start(self.xray_counts())
     }
 
     // The plugins loaded and disabled, and their summed budget hits, faults, worldgen stages'
@@ -105401,6 +105420,7 @@ impl Network {
             chunk_be_counts: chunk_be,
             plugins: self.plugin_rows(),
             plugin_pending: self.plugins_pending(),
+            xray: self.xray_report(Locale.En),
         }
     }
 
@@ -105451,6 +105471,11 @@ impl Network {
                 self.success(source, msg.copy(), false)
             }
         }
+        if self.world.settings.anti_xray.on {
+            // Its share of the ticks, and what it took off the tick thread (D2490).
+            let msg = format_mspt_xray_in(self.profiler.xray_share(200), self.profiler.xray_share(1200), self.profiler.xray_share(6000), loc)
+            self.success(source, msg, false)
+        }
         if let line = self.xray_line(loc) {
             self.success(source, Component.literal(line), false)
         }
@@ -105460,11 +105485,6 @@ impl Network {
     // The tick's anti-xray work on the tick thread, its levels' with the network's, kept for
     // `mspt` (D2490).
     fn xray_tick_end(mut self, took: u64) {
-        for d in 0usize..self.levels.len() {
-            let block_ns = self.levels[d].take_xray_ns()
-            self.xray_stats.since.block_ns += block_ns
-            self.xray_stats.tick += block_ns
-        }
         self.xray_stats.end_tick()
         self.xray_stats.since.tick(took)
         // The reveal caches' size, read only once a second as it walks them.
@@ -105476,6 +105496,130 @@ impl Network {
             self.xray_stats.since.reveal_bytes_peak = self.xray_stats.since.reveal_bytes_peak.max(u64(bytes))
             self.memory_peaks()
         }
+    }
+
+    // The levels' anti-xray time as blocks changed taken, and, where it's on, the profiler given
+    // its time this tick in each part, as the differences of their totals since the server
+    // started: on the tick thread, the rays handed back and told what changed, the blocks shown
+    // as players came to see them, the far sections, the reveals kept, the rays told of block
+    // changes, and the blocks uncovered and fakes ended; on the ray threads, the watches and the
+    // reaches, as they came back this tick; on the chunk writers, the chunks hidden and the fake
+    // ores, as their batches came back (D2490). With it off, nothing is given.
+    fn xray_parts(mut self) {
+        for d in 0usize..self.levels.len() {
+            let repair = self.levels[d].take_repair_ns()
+            let block_ns = self.levels[d].take_xray_ns() + repair
+            self.xray_stats.since.block_ns += block_ns
+            self.xray_stats.since.repair_ns += repair
+            self.xray_stats.tick += block_ns
+        }
+        if not self.world.settings.anti_xray.on {
+            return
+        }
+        if self.xray_stats.parts_now.is_empty() {
+            for _ in 0usize..XRAY_PART_COUNT {
+                self.xray_stats.parts_now.push(0u64)
+                self.xray_stats.parts_last.push(0u64)
+            }
+        }
+        self.xray_stats.parts_now[XRAY_RAYS] = self.xray_stats.since.back_ns + self.xray_stats.since.feed_ns
+        self.xray_stats.parts_now[XRAY_SIGHT] = self.xray_stats.since.near_ns + self.xray_stats.since.step_ns
+        self.xray_stats.parts_now[XRAY_FAR] = self.xray_stats.since.far_ns
+        self.xray_stats.parts_now[XRAY_KEEP] = self.xray_stats.since.keep_ns
+        self.xray_stats.parts_now[XRAY_BLOCKS] = self.xray_stats.since.block_ns - self.xray_stats.since.repair_ns
+        self.xray_stats.parts_now[XRAY_REPAIR] = self.xray_stats.since.repair_ns
+        self.xray_stats.parts_now[XRAY_WATCH] = self.xray_stats.since.watch_ns
+        self.xray_stats.parts_now[XRAY_REACH] = self.xray_stats.since.reach_ns
+        self.xray_stats.parts_now[XRAY_WRITER] = self.sending.codec_hide_ns.saturating_sub(self.sending.codec_fake_ns)
+        self.xray_stats.parts_now[XRAY_FAKES] = self.sending.codec_fake_ns
+        for i in 0usize..XRAY_PART_COUNT {
+            let now = self.xray_stats.parts_now[i]
+            self.xray_stats.parts_now[i] = now.saturating_sub(self.xray_stats.parts_last[i])
+            self.xray_stats.parts_last[i] = now
+        }
+        self.profiler.xray_tick(self.xray_stats.parts_now)
+    }
+
+    // What anti-xray counted since the server started, as the profiler reads it (D2490).
+    fn xray_counts(self) -> XrayCounts {
+        let since = self.xray_stats.since.copy()
+        return XrayCounts {
+            chunks: self.sending.codec_hid_chunks,
+            cells: self.sending.codec_hid_cells,
+            fakes: self.sending.codec_fake_cells,
+            steps: u64.wrap(since.watch.steps),
+            lines: u64.wrap(since.watch.lines),
+            cut: u64.wrap(since.watch.cut),
+            walks: u64.wrap(since.reach.walks),
+            shown: since.show_packets,
+            hidden: since.hide_packets,
+            reveals: since.reveal_packets,
+            entities: since.entity_updates,
+            bytes: since.reveal_bytes + since.show_bytes + since.hide_bytes,
+            resent: since.disguised_resent,
+            late: since.disguised_late,
+            restates: since.restates,
+            restates_capped: since.restates_capped,
+        }
+    }
+
+    // What anti-xray holds now, and the most of it since the server started, no player named
+    // (D2490). It walks the levels' reveal caches and the players' `ray_seen`.
+    fn xray_memory(self) -> XrayMemory {
+        var m = XrayMemory()
+        for c in self.connections {
+            if let con = c {
+                m.watch_bytes += u64(con.player.ray_bytes)
+                m.reach_bytes += u64(con.player.reach_bytes)
+                for (_, v) in con.player.ray_seen {
+                    m.ray_seen_cells += u64(v.len())
+                }
+            }
+        }
+        for d in 0usize..self.levels.len() {
+            m.terrain_bytes += u64(self.levels[d].ray_terrain_bytes())
+            m.reveal_bytes += u64(self.levels[d].reveal_bytes())
+            let (_, bytes, _) = self.levels[d].xray_kept()
+            m.kept_packet_bytes += u64(bytes)
+        }
+        let since = self.xray_stats.since.copy()
+        m.terrain_bytes_peak = since.terrain_bytes_peak.max(m.terrain_bytes)
+        m.reveal_bytes_peak = since.reveal_bytes_peak.max(m.reveal_bytes)
+        m.kept_packet_bytes_peak = since.kept_packet_bytes_peak.max(m.kept_packet_bytes)
+        m.ray_seen_cells_peak = since.ray_seen_cells_peak.max(m.ray_seen_cells)
+        return m
+    }
+
+    // Anti-xray as a profile or a screen reads it (D2490).
+    fn xray_report(self, loc: Locale) -> XrayReport {
+        let xs = self.world.settings.anti_xray.copy()
+        let mode = if not xs.on { "off" } else if xs.ray { "ray" } else { "normal" }
+        // Its layers as the server's startup line says them in `loc`, without its name.
+        let layers = anti_xray_layers(loc, xs.on, xs.fake_ores_text(), xs.ray, xs.extra_text())
+        return XrayReport { on: xs.on, mode: String(mode), layers: layers, counts: self.xray_counts(), memory: if xs.on { self.xray_memory() } else { XrayMemory() } }
+    }
+
+    // Each of anti-xray's parts since the server started, for `/profile xray` without a profile:
+    // their time, with no ticks or most kept (D2490).
+    fn xray_rows_since_start(self) -> List<XrayRow> {
+        let since = self.xray_stats.since.copy()
+        var rows = List<XrayRow>()
+        let totals: List<u64> = [
+            since.back_ns + since.feed_ns,
+            since.near_ns + since.step_ns,
+            since.far_ns,
+            since.keep_ns,
+            since.block_ns - since.repair_ns,
+            since.repair_ns,
+            since.watch_ns,
+            since.reach_ns,
+            self.sending.codec_hide_ns.saturating_sub(self.sending.codec_fake_ns),
+            self.sending.codec_fake_ns,
+        ]
+        for i in 0usize..XRAY_PART_COUNT {
+            rows.push(XrayRow { part: i, total_ns: totals[i] })
+        }
+        return rows
     }
 
     // The peaks `mspt xray` gives of what line of sight's memory may be in that its other counts
@@ -105671,6 +105815,10 @@ impl Network {
             // Above the spikes line, which ends the screen.
             lines.insert(lines.len() - 1, format_health_plugins_in(loaded, disabled, self.profiler.plugin_share(1200), hits, faults, heap, loc))
         }
+        if self.world.settings.anti_xray.on {
+            // Above the spikes line too (D2490).
+            lines.insert(lines.len() - 1, format_health_xray_in(self.xray_report(loc), self.profiler.xray_share(1200), loc))
+        }
         for msg in lines {
             self.success(source, msg.copy(), false)
         }
@@ -105757,6 +105905,19 @@ impl Network {
                 let lines = match self.profiler.plugins_in_profile(rows.copy()) {
                     some(since) => format_plugins_lines_in(since, true, loc),
                     none => format_plugins_lines_in(rows, false, loc),
+                }
+                for msg in lines {
+                    self.success(source, msg.copy(), false)
+                }
+                return 1
+            },
+            ProfileAction.Xray => {
+                // While a profile runs, its parts and counts in it; else since the server started
+                // (D2490).
+                let report = self.xray_report(loc)
+                let lines = match self.profiler.xray_in_profile() {
+                    some((rows, ticks, at_start)) => format_xray_lines_in(report.copy(), rows, report.counts.since(at_start), true, ticks, loc),
+                    none => format_xray_lines_in(report.copy(), self.xray_rows_since_start(), report.counts, false, 0, loc),
                 }
                 for msg in lines {
                     self.success(source, msg.copy(), false)
@@ -109339,8 +109500,8 @@ impl Network {
         match name {
             some(n) => {
                 match salted {
-                    some((salt, world, named)) => s.reset_with(n.to_string(), world_seed, salt, world, named),
-                    none => s.reset(n.to_string(), world_seed),
+                    some((salt, world, named)) => s.reset_with(n.to_string(), world_seed, self.levels[d].sequence_keys, salt, world, named),
+                    none => s.reset(n.to_string(), world_seed, self.levels[d].sequence_keys),
                 }
             },
             none => {
@@ -122359,6 +122520,8 @@ impl Network {
         }
         // Gliding, `isFallFlying` as the move comes: 300 a move rather than 100, and not checked
         // at all where `elytra_movement_check` is off, `shouldCheckPlayerMovement` (CAL-286).
+        // Vanilla's singleplayer-owner bypass doesn't apply to dedicated servers. The check
+        // still applies to riptide, creative, spectator and operators (CAL-2459).
         let glides = gliding(con)
         let checks = self.world.movement_check and (not glides or self.world.game_rules.flag("elytra_movement_check"))
         let limit = if glides { 300.0 } else { 100.0 }
@@ -122982,8 +123145,10 @@ impl Network {
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else return
-        let (lf, m, t) = lent
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         let (dx, dy, dz) = (x - fx, y - fy, z - fz)
         let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, x, y, z)
@@ -123047,12 +123212,14 @@ impl Network {
             return
         }
         let Env { facts: f, .. } = shared.value
-        let lent = self.lend_moving(f) else {
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else {
             uncollided(mut con, dx, dy, dz)
             self.moved_from(mut con, was)
             return
         }
-        let (lf, m, t) = lent
+        let m = self.movement.take()!
+        let t = self.item_facts.take()!
         if con.player.on_ground and not ground and dy > 0.0 {
             self.jump(mut con, f, m, t)
         }

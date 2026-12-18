@@ -39,3 +39,34 @@ test('reads plugin totals, handlers and the plugin named in a spike', () => {
 	assert.equal(parsed.spikes[1].plugin, undefined);
 	assert.equal(parsed.ticks[0].plugin_ns, 125_000);
 });
+
+test('reads the anti-xray section, its summary and the part a spike names', () => {
+	const sample = makeSampleProfile();
+	const part = { id: 'repair', label: 'Blocks uncovered and fakes ended', where: 'tick', total_ns: 33_800_000, ms_per_tick: 1.69, ticks: 20, max_ns: 30_000_000 };
+	const antiXray = {
+		on: true, mode: 'ray', layers: 'hide ores, fake ores full, line of sight',
+		ticks: 20, tick_ns: 35_800_000, tick_ms_per_tick: 1.79, tick_share: 13.26, tick_max_ns: 30_100_000,
+		ray_threads_ns: 10_000_000, ray_threads_ms_per_tick: 0.5, chunk_writers_ns: 8_000_000, chunk_writers_ms_per_tick: 0.4,
+		parts: [part, { ...part, id: 'watch', where: 'somewhere' }],
+		counts: { chunks_hidden: 20, decoys: 300, 'bad key': 1, odd: 'x' },
+		memory: { bytes: 3000, terrain_bytes_peak: 5000 },
+	};
+	const parsed = validateProfile({
+		...sample,
+		summary: { ...sample.summary, xray_ns: 35_800_000, xray_share: 130, xray_off_tick_ns: 18_000_000 },
+		spikes: [{ ...sample.spikes[0], xray_ns: 30_100_000, xray_part: 'repair', xray_part_ns: 30_000_000 }],
+		hide_ores: antiXray,
+	});
+	assert.ok(parsed?.hide_ores);
+	assert.equal(parsed.hide_ores.layers, antiXray.layers);
+	assert.equal(parsed.hide_ores.tick_share, 13.26);
+	assert.deepEqual(parsed.hide_ores.parts[0], part);
+	assert.equal(parsed.hide_ores.parts[1].where, 'tick');
+	assert.deepEqual(parsed.hide_ores.counts, { chunks_hidden: 20, decoys: 300 });
+	assert.deepEqual(parsed.hide_ores.memory, { bytes: 3000, terrain_bytes_peak: 5000 });
+	assert.equal(parsed.summary.xray_share, 100);
+	assert.equal(parsed.summary.xray_off_tick_ns, 18_000_000);
+	assert.equal(parsed.spikes[0].xray_part, 'repair');
+	assert.equal(parsed.spikes[0].xray_part_ns, 30_000_000);
+	assert.equal('hide_ores' in validateProfile(sample)!, false);
+});

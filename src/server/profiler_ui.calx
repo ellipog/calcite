@@ -3,10 +3,10 @@ module server.profiler_ui
 
 import chat.component.{ClickEvent, Component, HoverEvent, Style, TextColor}
 import java.text.{format_fixed}
-import server.i18n.{Locale, prof_ago, prof_btn_plugins, prof_btn_start_30s, prof_btn_view_spikes, prof_chunks_header, prof_chunks_tp_hover, prof_entities_titles, prof_health_be_word, prof_health_chunks_word, prof_health_cores, prof_health_entities_word, prof_health_header, prof_health_plugins, prof_health_profiling_tag, prof_health_spikes_label, prof_health_spikes_total, prof_health_ticking_word, prof_health_title, prof_invalid_duration, prof_monitor_prefix, prof_monitor_skipped, prof_mspt_budget, prof_mspt_no_ticks, prof_mspt_plugin_labels, prof_mspt_title, prof_plugin_calls, prof_plugin_faults, prof_plugin_handlers, prof_plugin_heap, prof_plugin_row_words, prof_plugins_header, prof_plugins_share, prof_plugins_title, prof_spike_plugins, prof_spikes_header, prof_spikes_none, prof_summary_header, prof_summary_labels, prof_summary_plugins, prof_summary_uploading, prof_top_phases, prof_tps_status, prof_unexpected_arg, prof_unknown_start_option, prof_unknown_stop_option, prof_upload_failed, prof_upload_ok}
-import server.profiler.{DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, MsptStats, PHASE_COUNT, PluginShare, ProfileOptions, ProfileResult, SpikeEntry, UploadResult, parse_duration_ns, phase_id, split_pair}
+import server.i18n.{Locale, prof_ago, prof_btn_plugins, prof_btn_start_30s, prof_btn_view_spikes, prof_chunks_header, prof_chunks_tp_hover, prof_entities_titles, prof_health_be_word, prof_health_chunks_word, prof_health_cores, prof_health_entities_word, prof_health_header, prof_health_plugins, prof_health_profiling_tag, prof_health_spikes_label, prof_health_spikes_total, prof_health_ticking_word, prof_health_title, prof_invalid_duration, prof_monitor_prefix, prof_monitor_skipped, prof_mspt_budget, prof_mspt_no_ticks, prof_mspt_plugin_labels, prof_mspt_title, prof_plugin_calls, prof_plugin_faults, prof_plugin_handlers, prof_plugin_heap, prof_plugin_row_words, prof_plugins_header, prof_plugins_share, prof_plugins_title, prof_spike_plugins, prof_spikes_header, prof_spikes_none, prof_summary_header, prof_summary_labels, prof_summary_plugins, prof_summary_uploading, prof_top_phases, prof_tps_status, prof_unexpected_arg, prof_unknown_start_option, prof_unknown_stop_option, prof_upload_failed, prof_upload_ok, prof_btn_xray, prof_spike_xray, prof_xray_count_lines, prof_xray_header, prof_xray_title, prof_xray_words}
+import server.profiler.{DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, MsptStats, PHASE_COUNT, PluginShare, ProfileOptions, ProfileResult, SpikeEntry, UploadResult, XRAY_PART_COUNT, XRAY_RAYS, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayReport, XrayRow, XrayShare, parse_duration_ns, phase_id, split_pair, xray_part_id}
 import plugin.stats.{PluginRow, slot_name}
-import server.i18n.{prof_uploads_off}
+import server.i18n.{prof_uploads_off, prof_xray_part}
 
 fn colored(text: String, color: str) -> Component {
     return Component.literal(text).colored(String(color))
@@ -455,6 +455,7 @@ pub fn format_spikes_lines_in(spikes: List<SpikeEntry>, threshold_ns: u64, now_m
             colored(prof_ago(loc, ago), "dark_gray"),
             colored(breakdown, "white"),
             colored(spike_plugins(sp, loc), "light_purple"),
+            colored(spike_xray(sp, loc), "dark_aqua"),
             colored(tags, "gold"),
         ]))
     }
@@ -467,6 +468,15 @@ fn spike_plugins(sp: SpikeEntry, loc: Locale) -> String {
         return String()
     }
     return prof_spike_plugins(loc, ms2(sp.plugin_ns), sp.plugin.copy(), ms2(sp.plugin_top_ns), sp.handler.copy())
+}
+
+// What anti-xray took of spike `sp` on the tick thread, and its part that took most, where that
+// was a share worth naming, `names_xray`; else empty (D2490).
+fn spike_xray(sp: SpikeEntry, loc: Locale) -> String {
+    if not sp.names_xray() {
+        return String()
+    }
+    return prof_spike_xray(loc, ms2(sp.xray_ns), sp.xray_part.copy(), ms2(sp.xray_part_ns))
 }
 
 // Milliseconds from nanoseconds, to a hundredth.
@@ -489,7 +499,7 @@ pub fn format_monitor_line_in(sp: SpikeEntry, skipped: u64, loc: Locale) -> Comp
         colored(badge_txt, "aqua"),
         colored(tick_txt, "gray"),
         colored("{format_fixed(ms, 1)} ms", if ms >= 100.0 { "red" } else if ms >= 50.0 { "yellow" } else { "white" }),
-        colored(" ({parts}{spike_plugins(sp, loc)}){tags}{more}", "gray"),
+        colored(" ({parts}{spike_plugins(sp, loc)}{spike_xray(sp, loc)}){tags}{more}", "gray"),
     ])
 }
 
@@ -653,6 +663,20 @@ pub fn format_profile_summary_in(res: ProfileResult, saved_path: String?, upload
         }
         out.push(line(parts))
     }
+    if res.xray_on {
+        // Anti-xray on the tick thread a tick and as a share of the ticks' work, and off it.
+        let ticks = u64.wrap(i64(res.tick_count).max(1))
+        let (tick_w, _, _, off_w, _, per_tick_w, _) = prof_xray_words(loc)
+        out.push(line([
+            colored("  {prof_xray_title(loc)}: ", "gray"),
+            colored(tick_w, "dark_gray"),
+            colored("{ms2(res.xray_ns / ticks)}{per_tick_w}", "white"),
+            colored(" ({format_fixed(res.xray_share, 1)}%)", "aqua"),
+            colored(String("  |  "), "dark_gray"),
+            colored(off_w, "dark_gray"),
+            colored("{ms2(res.xray_off_ns / ticks)}{per_tick_w}", "gray"),
+        ]))
+    }
     if let path = saved_path {
         out.push(line([colored(saved_lbl, "gray"), colored(path, "white")]))
     }
@@ -804,4 +828,109 @@ pub fn format_plugins_lines_in(rows: List<PluginRow>, in_profile: bool, loc: Loc
 // A plugin's heap, in KB under a megabyte, where `fmt_ram` would say 0 MB (CAL-1733).
 fn fmt_heap(bytes: u64) -> String {
     return if bytes < 1048576 { "{(bytes + 1023) / 1024} KB" } else { fmt_ram(bytes) }
+}
+
+// --- anti-xray (D2490) ----------------------------------------------------------------------
+
+/// `/mspt`'s anti-xray line: its share of the ticks' work on the tick thread over 10 seconds, a
+/// minute and 5 minutes, and what it took a tick over the last minute off the tick thread, on its
+/// ray threads and on the chunk writers, which doesn't hold up a tick.
+pub fn format_mspt_xray_in(s10: XrayShare, s60: XrayShare, s300: XrayShare, loc: Locale) -> Component {
+    let (tick_w, ray_w, writer_w, _, _, per_tick_w, _) = prof_xray_words(loc)
+    return line([
+        colored("  {prof_xray_title(loc)}: ", "gray"),
+        colored(tick_w, "dark_gray"),
+        colored(String("10s "), "dark_gray"),
+        colored("{format_fixed(s10.percent(), 1)}%", "white"),
+        colored(String("  1m "), "dark_gray"),
+        colored("{format_fixed(s60.percent(), 1)}%", "white"),
+        colored(String("  5m "), "dark_gray"),
+        colored("{format_fixed(s300.percent(), 1)}%", "white"),
+        colored(String("  |  "), "dark_gray"),
+        colored(ray_w, "dark_gray"),
+        colored("{ms2(s60.ray_per())}{per_tick_w}", "gray"),
+        colored(String("  |  "), "dark_gray"),
+        colored(writer_w, "dark_gray"),
+        colored("{ms2(s60.writer_per())}{per_tick_w}", "gray"),
+    ])
+}
+
+/// `/health`'s anti-xray line: its layers; what it took a tick over the last minute on the tick
+/// thread and its share, and on its ray threads and the chunk writers; its memory now; and a
+/// button for `/profile xray`.
+pub fn format_health_xray_in(x: XrayReport, share: XrayShare, loc: Locale) -> Component {
+    let (tick_w, ray_w, writer_w, _, mem_w, per_tick_w, _) = prof_xray_words(loc)
+    let (btn, tip) = prof_btn_xray(loc)
+    return line([
+        colored("  {prof_xray_title(loc)}: ", "gray"),
+        colored(x.layers.copy(), "white"),
+        colored(String("  |  "), "dark_gray"),
+        colored(tick_w, "dark_gray"),
+        colored("{ms2(share.tick_per())}{per_tick_w}", "white"),
+        colored(" ({format_fixed(share.percent(), 1)}%)", "gray"),
+        colored(String("  |  "), "dark_gray"),
+        colored(ray_w, "dark_gray"),
+        colored("{ms2(share.ray_per())}{per_tick_w}", "gray"),
+        colored(String("  |  "), "dark_gray"),
+        colored(writer_w, "dark_gray"),
+        colored("{ms2(share.writer_per())}{per_tick_w}", "gray"),
+        colored(String("  |  "), "dark_gray"),
+        colored("{mem_w}{fmt_heap(x.memory.bytes())}", "gray"),
+        colored(String("  "), "gray"),
+        run_cmd(btn, String("/profile xray"), tip, "aqua"),
+    ])
+}
+
+// Nanoseconds as milliseconds to a hundredth under 10 seconds, else as seconds to a tenth.
+fn xray_time(ns: u64) -> String {
+    return if ns < 10000000000 { "{ms2(ns)} ms" } else { "{format_fixed(f64.nearest(ns) / 1000000000.0, 1)} s" }
+}
+
+/// `/profile xray`: anti-xray's mode and layers; each of its parts, by where it runs, the tick
+/// thread first, which is what can hold up a tick, with its time since the server started, or
+/// `in_profile`, since the running profile started, over its `ticks` ticks, with its time a tick,
+/// the ticks it ran in and its most in one; then what it counted, `counts`, over the same, and
+/// its memory now.
+pub fn format_xray_lines_in(x: XrayReport, rows: List<XrayRow>, counts: XrayCounts, in_profile: bool, ticks: u64, loc: Locale) -> List<Component> {
+    var out = List<Component>()
+    out.push(line([bold(prof_xray_title(loc), "aqua"), colored(prof_xray_header(loc, x.layers.copy(), x.on, in_profile, ticks), "gray")]))
+    if not x.on and not in_profile {
+        return out
+    }
+    let (tick_w, ray_w, writer_w, _, mem_w, per_tick_w, max_w) = prof_xray_words(loc)
+    let groups: List<(String, usize, usize)> = [(tick_w, XRAY_RAYS, XRAY_WATCH), (ray_w, XRAY_WATCH, XRAY_WRITER), (writer_w, XRAY_WRITER, XRAY_PART_COUNT)]
+    for (word, from, to) in groups {
+        var sum = 0u64
+        for r in rows {
+            if r.part >= from and r.part < to {
+                sum += r.total_ns
+            }
+        }
+        var head = List<Component>()
+        head.push(colored("  {word.trim()}", "white"))
+        head.push(colored("  {xray_time(sum)}", "white"))
+        if in_profile and ticks > 0 {
+            head.push(colored("  {ms2(sum / ticks)}{per_tick_w}", "gray"))
+        }
+        out.push(line(head))
+        for r in rows {
+            if r.part < from or r.part >= to {
+                continue
+            }
+            var parts = List<Component>()
+            parts.push(colored("    {prof_xray_part(loc, r.part)}", "gray"))
+            parts.push(colored(" ({xray_part_id(r.part)})", "dark_gray"))
+            parts.push(colored("  {xray_time(r.total_ns)}", "white"))
+            if in_profile and ticks > 0 {
+                parts.push(colored("  {ms2(r.total_ns / ticks)}{per_tick_w}", "gray"))
+                parts.push(colored("  {max_w}{ms2(r.max_ns)} ms", "dark_gray"))
+            }
+            out.push(line(parts))
+        }
+    }
+    for l in prof_xray_count_lines(loc, counts.chunks, counts.cells, counts.fakes, counts.steps, counts.lines, counts.cut, counts.walks, counts.shown, counts.hidden, counts.reveals, counts.bytes / 1024, counts.late, counts.restates, counts.restates_capped) {
+        out.push(colored(l, "gray"))
+    }
+    out.push(colored("    {mem_w}{fmt_heap(x.memory.bytes())}", "gray"))
+    return out
 }
