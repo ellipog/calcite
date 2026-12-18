@@ -1501,7 +1501,7 @@ CALCITE_V1_IMPORT("chunk_section_read") int32_t calcite_v1_chunk_section_read(ui
 CALCITE_V1_IMPORT("chunk_section_write") int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
 /* The chunk at chunk coordinates, for chunk data and chunk tasks. (ID 66) */
 CALCITE_V1_IMPORT("chunk_at") int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
-/* A chunk's NBT as Anvil saves it, in a scratch buffer. (ID 67) */
+/* A chunk's uncompressed Anvil NBT in file format, in a scratch buffer. (ID 67) */
 CALCITE_V1_IMPORT("chunk_nbt_read") int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 /* How many slots an inventory has. (ID 68) */
 CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);

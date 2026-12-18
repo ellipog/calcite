@@ -82,6 +82,6 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
 | `text_plain` | O texto simples de um componente. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
-Ainda não estão no host: `scratch_free`, `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
+Ainda não estão no host: `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).
