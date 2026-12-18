@@ -195,6 +195,12 @@ export const CLIENT_ZH: ClientDict = {
 	downloads: {
 		thisMachine: '当前设备',
 		minecraft: 'Minecraft',
+		lastUpdated: '上次更新：{date}',
+		updateDateUnknown: '更新日期未知',
+		maintenanceOnly: '仅修复缺陷',
+		noLongerSupported: '不再支持',
+		maintenanceVersionNote: '此版本仅修复缺陷。较新版本运行更快。',
+		unsupportedVersionNote: '此版本不再更新。较新版本运行更快。',
 		system: '系统',
 		architecture: '架构',
 		appleSilicon: 'Apple Silicon',

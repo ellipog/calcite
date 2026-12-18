@@ -167,6 +167,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品、注册原版客户端看到的外观与服务端不同的方块，以及注册尺寸与原版 `template` 不同的实体。 |
 | `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。即使受信任的插件也必须得到明确授权。 |
 | `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
+| `moderation` | 20 | 否 | 读取、创建和有条件地解除玩家封禁。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -194,6 +195,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
+| `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
 
 ## 导出 {#exports}
 

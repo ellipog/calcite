@@ -195,6 +195,12 @@ export const CLIENT_JA: ClientDict = {
 	downloads: {
 		thisMachine: 'この端末',
 		minecraft: 'Minecraft',
+		lastUpdated: '最終更新：{date}',
+		updateDateUnknown: '更新日不明',
+		maintenanceOnly: '不具合修正のみ',
+		noLongerSupported: 'サポート終了',
+		maintenanceVersionNote: 'このバージョンには不具合修正のみが提供されます。新しいバージョンの方が高速です。',
+		unsupportedVersionNote: 'このバージョンは更新されません。新しいバージョンの方が高速です。',
 		system: 'OS',
 		architecture: 'アーキテクチャ',
 		appleSilicon: 'Apple Silicon',

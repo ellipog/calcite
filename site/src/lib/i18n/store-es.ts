@@ -44,6 +44,7 @@ export const STORE_ES: StoreDict = {
 	card: { downloads: 'Descargas', save: 'Guardar', saved: 'Guardado', unsave: 'Quitar de guardados', saveNamed: 'Guardar {name}', more: '+{n} más', less: 'Menos' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { unofficial: 'No oficial', confirmed: 'Oficial confirmado' },
+	byline: 'Plugins y ports de mods de {name}.',
 	badges: {
 		'WASM Sandboxed': 'WASM aislado',
 		'Safe Native Calx': 'Calx nativo seguro',
