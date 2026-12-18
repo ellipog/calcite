@@ -23,7 +23,7 @@ import server.log.{Entry, Level as LogLevel}
 import server.play.{block_states}
 import server.world_opens.{WorldOpens}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir, remove_dir_all, rename, temp_dir, write_text}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
 import std.time.{Instant}
@@ -1925,7 +1925,7 @@ fn tags() {
 
 const LIFECYCLE: str = #"
 import calcite.abi
-import calcite.{BlockBox, BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, FEATURE_DYNAMIC_WORLDS, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
+import calcite.{BlockBox, BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, FEATURE_DYNAMIC_WORLDS, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, WORLD_OPEN_STATE_PENDING}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import std.bytes.{u32_le}
 import std.nbt.{Tag}
@@ -1941,12 +1941,43 @@ fn load(ctx: u64) -> i32 {
     return abi.worldgen_claim(ctx, "ridge:moon", PROVIDER_MODE_REPLACE, 0, 256, mut claim)
 }
 
-fn create(ctx: u64, name: String, dimension_type: String, world: mut u64) -> i32 {
+fn create(ctx: u64, name: String, dimension_type: String, world: mut u64, source: String? = none) -> i32 {
     var fields = LinkedMap<String, Tag>()
     fields.insert("dimension_type", Tag.String(dimension_type.copy()))
     fields.insert("generator", Tag.String(String("minecraft:overworld")))
     fields.insert("seed", Tag.Long(42))
+    if let template = source { fields.insert("source", Tag.String(template.copy())) }
     return abi.world_create(ctx, name, to_bytes(Tag.Compound(fields)), mut world)
+}
+
+fn template_lifecycle(ctx: u64, tick: i64) -> i32 {
+    let name = String("ridge:arena")
+    var world = recall(ctx, String("world")) ?? 0
+    if tick == 5000 or tick == 5006 or tick == 5012 {
+        let source = if tick == 5000 { some(String("arena")) } else { none }
+        if create(ctx, name, "minecraft:overworld", mut world, source) != STATUS_OK { return -121 }
+        var state = 99u32
+        if abi.world_open_state(ctx, world, mut state) != STATUS_OK or state != WORLD_OPEN_STATE_PENDING { return -122 }
+        if let err(_) = remember(ctx, String("world"), world) { return -123 }
+    }
+    if tick == 5002 or tick == 5008 or tick == 5014 {
+        var found = 0u64
+        if abi.world_by_name(ctx, name, mut found) != STATUS_OK or found != world { return -124 }
+        let status = if tick == 5002 { abi.world_snapshot(ctx, world) }
+            else if tick == 5008 { abi.world_rollback(ctx, world) }
+            else { abi.world_delete(ctx, world) }
+        if status != STATUS_PENDING { return -125 }
+    }
+    if tick == 5004 or tick == 5010 or tick == 5016 {
+        let status = if tick == 5004 { abi.world_snapshot(ctx, world) }
+            else if tick == 5010 { abi.world_rollback(ctx, world) }
+            else { abi.world_delete(ctx, world) }
+        if status != STATUS_OK { return -126 }
+        var found = 0u64
+        if abi.world_by_name(ctx, name, mut found) != STATUS_NOT_FOUND { return -127 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "template lifecycle {tick}")
+    }
+    return STATUS_OK
 }
 
 fn replay_lifecycle(ctx: u64, failed: bool) -> i32 {
@@ -2025,6 +2056,7 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     let ok(Tag.Compound(fields)) = from_bytes(input) else return -3
     let Tag.Long(tick) = fields.find(String("tick")) else return -4
     if tick < 1000 { return STATUS_OK }
+    if tick >= 5000 { return template_lifecycle(ctx, tick) }
     if tick >= 4000 { return slow_open(ctx, tick) }
     if tick >= 2000 { return replay_lifecycle(ctx, tick < 3000) }
     let step = recall(ctx, String("step")) ?? 0
@@ -2054,6 +2086,11 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
         if let err(_) = remember(ctx, String("world"), reopened) { return -34 }
     } else if step >= 3 and step <= 6 {
         let occupied = step < 5
+        if step == 5 and tick >= 1102 and tick <= 1105 {
+            let status = if tick < 1104 { abi.world_rollback(ctx, world) } else { abi.world_delete(ctx, world) }
+            if status != (if tick == 1102 or tick == 1104 { STATUS_PENDING } else { STATUS_CONFLICT }) { return -129 }
+            return abi.log(ctx, LOG_LEVEL_INFO, "occupied lifecycle {tick}")
+        }
         if tick < (if occupied { 1100 } else { 1200 }) { return STATUS_OK }
         let expected = if step == 3 or step == 5 { STATUS_PENDING } else if occupied { STATUS_CONFLICT } else { STATUS_IO_ERROR }
         let status = abi.world_unload(ctx, world, true)
@@ -2197,6 +2234,10 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     assert(rig.server.driver.value!.host.bindings.world_unloads!.value.get(WorldOpens.handle(3).raw) == some(STATUS_CONFLICT), "{kind}: occupied world did not return conflict")
     rig.tick()
     assert_lifecycle_notice(mut rig, kind, "occupied unload refused")
+    for at in 1102..1106 {
+        rig.tick()
+        assert_lifecycle_notice(mut rig, kind, "occupied lifecycle {at}")
+    }
     rig.console("execute as Moonwalker at @s if dimension ridge:moon")
     assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: occupied unload moved the player to another world")
     rig.console("data get entity Moonwalker Pos")
@@ -2294,6 +2335,66 @@ fn all_replay_sources() -> List<(str, String)> {
     return sources
 }
 
+fn exercise_templates(world: World, dir: String, builds: Builds, wasm: String?) {
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/templates-{kind}"
+    let net = Net.new()!
+    let host = lifecycle_host(world, path, builds, wasm, false, false)
+    let (opened, _) = terrain_server("{path}/save", world.setup, world.regs, Link.record(net), host)
+    var server = opened
+    var lines = List<Entry>()
+    let root = WorldFolder.open(path, "save", mut lines)!
+    let target = "{root.path}/dimensions/ridge/arena"
+    let template = "{path}/templates/arena"
+    let stage = "{root.path}/.calcite-world-ops/copy"
+    make_dir_all("{template}/region")!
+    make_dir_all("{template}/data")!
+    write_text("{template}/data/marker", "template")!
+    make_dir_all(stage.copy())!
+    write_text("{stage}/incomplete", "abandoned")!
+    server.open_saving(PlayerFiles.open(root), root.path.copy())
+    server.set_world_templates("{path}/templates")
+    server.set_game_time_for_test(0, 5000)
+    _ = server.take_logs()
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    var release = rig.server.hold_anvil_open_for_test()
+    rig.tick()
+    assert(not is_dir(target.copy()))
+    assert(rig.server.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(1)) == some(WORLD_OPEN_STATE_PENDING))
+    release.send(true)
+    for at in 5001..5017 {
+        if at == 5001 or at == 5007 or at == 5013 { rig.server.await_anvil_opens_for_test(1) }
+        if at == 5003 or at == 5009 or at == 5015 {
+            let sequence = u64.wrap((at - 5003) / 6 + 1)
+            assert(rig.server.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(sequence)) == none, "{kind}: world did not close at {at - 1}")
+            rig.server.await_world_lifecycle_for_test()
+        }
+        rig.tick()
+        _ = rig.server.take_logs()
+        if at == 5001 {
+            assert(not is_file("{target}/incomplete"))
+            assert(read_text("{target}/data/marker")! == some(String("template")))
+            write_text("{target}/data/marker", "snapshot")!
+        }
+        if at == 5007 { write_text("{target}/data/marker", "edited")! }
+        if at == 5013 { assert(read_text("{target}/data/marker")! == some(String("snapshot"))) }
+        if at == 5004 or at == 5010 or at == 5016 { assert_lifecycle_notice(mut rig, kind, "template lifecycle {at}") }
+    }
+    assert(not is_dir(target.copy()))
+    assert(read_text("{template}/data/marker")! == some(String("template")))
+    terrain_server_halt(mut rig.server, net)
+    _ = rig.server.take_logs()
+    let absent = "{dir}/templates-replay-{kind}"
+    let replay_host = lifecycle_host(world, absent, builds, wasm, false, true)
+    let (again, _) = terrain_server("{absent}/save", world.setup, world.regs, Link.replay(rig.server.take_log())!, replay_host)
+    var replay = again
+    replay.set_game_time_for_test(0, 5000)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same(), "{kind}: template lifecycle replay diverged: {report.to_string()}")
+    println("{kind} template lifecycle replay: {report.to_string()}")
+}
+
 fn exercise_slow_open(world: World, dir: String, builds: Builds, wasm: String?) {
     let kind = if wasm == none { "native" } else { "wasm" }
     let path = "{dir}/slow-open-{kind}"
@@ -2351,6 +2452,7 @@ pub fn run_replay_core() {
         exercise_core(dir, builds)
         exercise_lifecycle(make_world_only(), dir, builds, none)
         exercise_slow_open(make_world_only(), dir, builds, none)
+        exercise_templates(make_world_only(), dir, builds, none)
         for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, none, failed) }
         exercise_lifecycle(make_world_only(), dir, builds, none, rescue: true)
         if let wasm = wasm_builds(dir, builds, stages) {
@@ -2359,6 +2461,7 @@ pub fn run_replay_core() {
             generation_commands(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_slow_open(make_world_only(), dir, builds, some(wasm.copy()))
+            exercise_templates(make_world_only(), dir, builds, some(wasm.copy()))
             for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, some(wasm.copy()), failed) }
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm), rescue: true)
         } else {

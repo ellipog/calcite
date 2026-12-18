@@ -1615,4 +1615,28 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
     return t->world_set_weather(t->host, ctx, world, weather, ticks);
 }
 
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 198u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_snapshot) + sizeof(t->world_snapshot) || t->world_snapshot == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_snapshot(t->host, ctx, world);
+}
+
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 199u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_rollback) + sizeof(t->world_rollback) || t->world_rollback == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_rollback(t->host, ctx, world);
+}
+
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 200u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_delete) + sizeof(t->world_delete) || t->world_delete == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_delete(t->host, ctx, world);
+}
+
 #endif
