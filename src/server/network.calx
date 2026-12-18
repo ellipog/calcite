@@ -3063,7 +3063,7 @@ struct AheadLane {
     searches: List<AheadSearch> = List<AheadSearch>()
 }
 
-const SEE_BAND: f64 = 24.0
+const SEE_BAND: f64 = 40.0
 const SEE_ANCHOR_R: f64 = 6.0
 const SEE_STEP_CAP: f64 = 1.5
 const SEE_EPS: f64 = 1.0e-5
@@ -5745,6 +5745,7 @@ pub struct FastSend {
     joined: u64 = 0
     fast_play: bool = false
     fast_only: bool = false
+    no_fakes: bool = false
     listed: bool = false
     threshold: i32 = -1
     last_pid: i32 = -1
@@ -12991,9 +12992,23 @@ impl Network {
     /// server sends because of it is flushed.
     pub fn handle(mut self, e: Event, now: u64) -> bool {
         self.clock_handed(now)
-        let kept = self.handled(e, now)
+        let (kept, need_flush) = self.handled_inner(e, now, true)
+        if need_flush {
+            self.flush()
+        }
         self.record_starts()
         return kept
+    }
+
+    pub fn handle_batched(mut self, e: Event, now: u64) -> (bool, bool) {
+        self.clock_handed(now)
+        let (kept, need_flush) = self.handled_inner(e, now, false)
+        self.record_starts()
+        return (kept, need_flush)
+    }
+
+    pub fn flush_handled(mut self) {
+        self.flush()
     }
 
     // A new connection `c`, from `peer`, sending through `out`, at `now`. A listener already at
@@ -13019,30 +13034,35 @@ impl Network {
         self.put_conn(slot, Connection { conn: c, codec: Decoder.new(), out: out, listed: false, phase: Phase.Handshake, started: false, status_requested: false, last_read: now, accepted: accepted, closing: false, peer: peer, address: address, ban_ip: ban_ip(java_address(peer)), ip: addr_string(peer), login: LoginState.Hello, login_ticks: 0, transferred: false, query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Login, player: Player() })
     }
 
-    fn handled(mut self, e: Event, now: u64) -> bool {
+    fn handled_inner(mut self, e: Event, now: u64, flush_now: bool) -> (bool, bool) {
         match e {
             Event.Accepted(c) => {
                 self.link.accepted(c, now)
                 let peer = self.link.peer(c)
                 self.take_connection(c, peer, Outbox.new(), now)
-                return true
+                return (true, false)
             },
             Event.Received(c) => {
                 if not self.owns(c) {
-                    return false
+                    return (false, false)
                 }
                 self.link.received(c, now)
-                self.receive(c, now)
-                self.flush()
-                return true
+                if self.receive_fast_checked(c, now) {
+                    return (true, false)
+                }
+                if flush_now {
+                    self.flush()
+                    return (true, false)
+                }
+                return (true, true)
             },
             Event.Closed(c) => {
                 if not self.owns(c) {
-                    return false
+                    return (false, false)
                 }
                 self.link.closed(c, now)
                 let slot = c.slot()
-                var con = self.take_conn(slot) else return true
+                var con = self.take_conn(slot) else return (true, false)
                 // One whose listener isn't told yet waits for the tick's connections, with the
                 // player still in the world (CAL-151), the server's closing it or not, as
                 // vanilla's `disconnect` hands it to `handleDisconnection` while its channel's
@@ -13051,15 +13071,15 @@ impl Network {
                 if not con.handled and not self.halted {
                     con.gone = true
                     self.put_conn(slot, con)
-                    return true
+                    return (true, false)
                 }
                 self.lost(mut con)
                 self.flush()
-                return true
+                return (true, false)
             },
-            Event.Connected(_) => return false,
+            Event.Connected(_) => return (false, false),
             // A datagram is a UDP socket's, which the server hasn't.
-            Event.Datagram(_) => return false,
+            Event.Datagram(_) => return (false, false),
             Event.Woken => {
                 self.sent()
                 self.pois_read()
@@ -13068,8 +13088,11 @@ impl Network {
                 self.light_done()
                 self.saves_done()
                 self.pregen_refill(now)
-                self.flush()
-                return false
+                if flush_now {
+                    self.flush()
+                    return (false, false)
+                }
+                return (false, true)
             },
         }
     }
@@ -23794,6 +23817,7 @@ impl Network {
             self.fast_send[slot].conn = none
             self.fast_send[slot].fast_play = false
             self.fast_send[slot].fast_only = false
+            self.fast_send[slot].no_fakes = false
             self.fast_send[slot].listed = false
             self.fast_send[slot].raw_buf.clear()
         }
@@ -23804,11 +23828,13 @@ impl Network {
         self.ensure_fast_send(slot)
         let (can_raw, idle_raw, thr) = con.out.is_fast_plain()
         let can_fast = can_raw and not self.behind_gate() and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and not con.registry_configuring and not con.registry_join_waiting
+        let no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
         self.fast_send[slot].entity_id = con.player.entity_id
         self.fast_send[slot].conn = some(con.conn)
         self.fast_send[slot].joined = con.player.joined
         self.fast_send[slot].fast_play = can_fast
         self.fast_send[slot].fast_only = can_fast and idle_raw and not con.listed
+        self.fast_send[slot].no_fakes = no_fakes
         self.fast_send[slot].listed = con.listed
         self.fast_send[slot].threshold = thr
         self.sync_player_hot(slot, con)
@@ -23823,6 +23849,7 @@ impl Network {
         var joined: u64 = 0
         var can_fast = false
         var idle_raw = false
+        var no_fakes = false
         var listed = false
         var thr: i32 = -1
         var present = false
@@ -23832,6 +23859,7 @@ impl Network {
                 present = true
                 let (can_raw, ir, t) = con.out.is_fast_plain()
                 can_fast = can_raw and not self.behind_gate() and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and not con.registry_configuring and not con.registry_join_waiting
+                no_fakes = con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
                 idle_raw = ir
                 thr = t
                 entity_id = con.player.entity_id
@@ -23876,6 +23904,7 @@ impl Network {
         self.fast_send[slot].joined = joined
         self.fast_send[slot].fast_play = can_fast
         self.fast_send[slot].fast_only = can_fast and idle_raw and not listed
+        self.fast_send[slot].no_fakes = no_fakes
         self.fast_send[slot].listed = listed
         self.fast_send[slot].threshold = thr
         self.ensure_player_hot(slot)
@@ -24612,6 +24641,110 @@ impl Network {
                 self.link.close(c.conn)
             }
         }
+    }
+
+    fn receive_fast_checked(mut self, c: Conn, now: u64) -> bool {
+        if not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and self.driver.value == none {
+            let slot = c.slot()
+            if slot < self.connections.len() {
+                let id_move_pos = ServerboundMovePlayerPos.id(State.Play)
+                let id_move_pos_rot = ServerboundMovePlayerPosRot.id(State.Play)
+                let id_move_rot = ServerboundMovePlayerRot.id(State.Play)
+                let id_move_status = ServerboundMovePlayerStatusOnly.id(State.Play)
+                let id_tick_end = ServerboundClientTickEnd.id(State.Play)
+                var fast_done = false
+                var fallback_body: List<u8>? = none
+                var fallback_err: String? = none
+                if let cx_cb = mut self.connections[slot] {
+                    if let con = mut cx_cb.value {
+                        if not con.closing and not con.gone and not con.carried.record_plain and not con.held and con.started and con.phase == Phase.Play and not con.registry_configuring and not con.carried.reconfiguring and con.pending_handshake == none {
+                            let chunk = self.link.read(con.conn)
+                            if chunk.is_empty() {
+                                con.last_read = now
+                                fast_done = true
+                            } else {
+                                con.bytes_in += u64(chunk.len())
+                                con.codec.push(chunk)
+                                con.last_read = now
+                                var hit_slow = false
+                                loop {
+                                    match con.codec.next() {
+                                        ok(some(body)) => {
+                                            let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
+                                            if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end {
+                                                con.last_received = (State.Play, first)
+                                                var r = Reader.new(body)
+                                                match PlayIn.read(mut r) {
+                                                    ok(p) => {
+                                                        con.received += 1
+                                                        self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: Inbound.Play(p) })
+                                                    },
+                                                    err(e) => {
+                                                        fallback_err = some(e.message)
+                                                        hit_slow = true
+                                                        break
+                                                    },
+                                                }
+                                            } else {
+                                                fallback_body = some(body)
+                                                hit_slow = true
+                                                break
+                                            }
+                                        },
+                                        ok(none) => break,
+                                        err(e) => {
+                                            fallback_err = some(e.message)
+                                            hit_slow = true
+                                            break
+                                        },
+                                    }
+                                }
+                                if not hit_slow {
+                                    fast_done = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if fast_done {
+                    return true
+                }
+                if let msg = fallback_err {
+                    var con_box = self.connections[slot].take() else return false
+                    if let con = mut con_box.value {
+                        self.drain_fast_send(mut con)
+                        self.fault(mut con, decode_exception(msg))
+                        self.close(mut con)
+                    }
+                    if let con = con_box.value {
+                        self.sync_fast_send(slot, con)
+                    }
+                    self.connections[slot] = some(con_box)
+                    self.expire_network_changes()
+                    self.run_queued()
+                    return false
+                }
+                if let body = fallback_body {
+                    var con_box = self.connections[slot].take() else return false
+                    if let con = mut con_box.value {
+                        self.drain_fast_send(mut con)
+                        let open = self.packet(mut con, body, now) and self.decode(mut con, now)
+                        if not open {
+                            self.close(mut con)
+                        }
+                    }
+                    if let con = con_box.value {
+                        self.sync_fast_send(slot, con)
+                    }
+                    self.connections[slot] = some(con_box)
+                    self.expire_network_changes()
+                    self.run_queued()
+                    return false
+                }
+            }
+        }
+        self.receive(c, now)
+        return false
     }
 
     fn receive(mut self, c: Conn, now: u64) {
@@ -68953,18 +69086,26 @@ impl Network {
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
-        if not fan.global_slow and self.dry == none and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition and fan.link_live and not packet_can_fake(fan.pid, fan.fake_add) and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
-            if let f = fan.framed {
-                if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold {
-                    self.fast_send[slot].last_pid = fan.pid
-                    append_raw_bytes(mut self.fast_send[slot].raw_buf, f)
-                    if not self.fast_send[slot].listed {
-                        self.fast_send[slot].listed = true
-                        if let fc = self.fast_send[slot].conn {
-                            self.to_flush.push(fc)
-                        }
+        if not fan.global_slow and self.dry == none and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
+            if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold and (not packet_can_fake(fan.pid, fan.fake_add) or (not fan.fake_add and self.fast_send[slot].no_fakes)) {
+                if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
+                    if let (wire, body) = preframe_compressed(packet, fan.threshold) {
+                        fan.framed = some(wire)
+                        fan.compressed = some(Shared(body))
                     }
-                    return
+                }
+                if let f = fan.framed {
+                    if f.len() <= 2048usize {
+                        self.fast_send[slot].last_pid = fan.pid
+                        append_raw_bytes(mut self.fast_send[slot].raw_buf, f)
+                        if not self.fast_send[slot].listed {
+                            self.fast_send[slot].listed = true
+                            if let fc = self.fast_send[slot].conn {
+                                self.to_flush.push(fc)
+                            }
+                        }
+                        return
+                    }
                 }
             }
         }
@@ -69265,6 +69406,7 @@ impl Network {
             var f = self.fanout_buf.take() ?? List<u8>()
             f.clear()
             var all_ok = true
+            var any_can_fake = false
             var last_pid: i32 = -1
             for packet in packets {
                 let pid = leading_varint(packet)
@@ -69273,9 +69415,12 @@ impl Network {
                     break
                 }
                 let fake_add = spawns_fake_id(pid, packet)
-                if packet_can_fake(pid, fake_add) {
+                if fake_add {
                     all_ok = false
                     break
+                }
+                if packet_can_fake(pid, false) {
+                    any_can_fake = true
                 }
                 if not preframe_plain_into(packet, threshold, mut f) {
                     all_ok = false
@@ -69290,7 +69435,7 @@ impl Network {
                 for i in 0..n {
                     let id = tr.seen_by[i]
                     let cached = tr.seen_slots[i]
-                    if cached < fast_len and self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold {
+                    if cached < fast_len and self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not any_can_fake or self.fast_send[cached].no_fakes) {
                         self.fast_send[cached].last_pid = last_pid
                         append_raw_bytes(mut self.fast_send[cached].raw_buf, f)
                         if not self.fast_send[cached].listed {
@@ -69342,13 +69487,13 @@ impl Network {
                     let n = tr.seen_by.len()
                     let conns_len = self.connections.len()
                     let fast_len = self.fast_send.len()
-                    let use_fast = not can_fake and self.world.scoreboard.objectives.is_empty()
+                    let no_sb = self.world.scoreboard.objectives.is_empty()
                     var fallbacks = List<i32>()
                     for i in 0..n {
                         let id = tr.seen_by[i]
                         let cached = tr.seen_slots[i]
-                        if use_fast and cached < fast_len {
-                            if self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold {
+                        if no_sb and cached < fast_len {
+                            if self.fast_send[cached].entity_id == id and self.fast_send[cached].fast_play and self.fast_send[cached].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[cached].no_fakes)) {
                                 self.fast_send[cached].last_pid = pid
                                 append_raw_bytes(mut self.fast_send[cached].raw_buf, f)
                                 if not self.fast_send[cached].listed {
@@ -69433,7 +69578,7 @@ impl Network {
                     let fast_len = self.entity_slot_fast.len()
                     let conns_len = self.connections.len()
                     let fs_len = self.fast_send.len()
-                    let use_fast = not can_fake and self.world.scoreboard.objectives.is_empty()
+                    let no_sb = self.world.scoreboard.objectives.is_empty()
                     var fallbacks = List<i32>()
                     for p in seen {
                         var handled = false
@@ -69444,8 +69589,8 @@ impl Network {
                                 let s1 = self.entity_slot_fast[idx]
                                 if s1 > 0usize {
                                     let slot = s1 - 1usize
-                                    if use_fast and slot < fs_len {
-                                        if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold {
+                                    if no_sb and slot < fs_len {
+                                        if self.fast_send[slot].entity_id == p and self.fast_send[slot].fast_play and self.fast_send[slot].threshold == threshold and (not can_fake or (not fake_add and self.fast_send[slot].no_fakes)) {
                                             self.fast_send[slot].last_pid = pid
                                             append_raw_bytes(mut self.fast_send[slot].raw_buf, f)
                                             if not self.fast_send[slot].listed {
@@ -139517,22 +139662,27 @@ impl Network {
             if not self.owns(c) {
                 continue
             }
-            self.drain_fast_send_slot(slot)
+            self.drain_fast_send_slot_keep_play(slot)
             var problems = List<String>()
             var panicked = false
             var do_resync = false
+            var was_listed = false
             if let cx_cb_137243 = mut self.connections[slot] {
                 if let con = mut cx_cb_137243.value {
-                if not con.listed {
-                    continue
+                if con.listed {
+                    was_listed = true
+                    con.listed = false
+                    self.sending.dispatch(c, mut con.out, mut problems, self.link)
+                    panicked = con.out.panicked != none
+                    do_resync = not panicked and problems.is_empty()
                 }
-                con.listed = false
-                self.sending.dispatch(c, mut con.out, mut problems, self.link)
-                panicked = con.out.panicked != none
-                do_resync = not panicked and problems.is_empty()
                 }
             }
-            if do_resync {
+            if not was_listed {
+                if slot < self.fast_send.len() {
+                    self.fast_send[slot].listed = false
+                }
+            } else if do_resync {
                 self.sync_fast_send_slot(slot)
             } else if panicked or not problems.is_empty() {
                 var con = self.take_conn(slot) else continue
@@ -139741,7 +139891,7 @@ impl Network {
                 continue
             }
             let slot = c.slot()
-            self.drain_fast_send_slot(slot)
+            self.drain_fast_send_slot_keep_play(slot)
             var problems = List<String>()
             var panicked = false
             var do_resync = false

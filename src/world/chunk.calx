@@ -785,6 +785,8 @@ pub struct Chunk {
     section_hashes: Shared<List<(u64, u64)>>? = none
     // Cached bitmask of sections `0..min(section_count, 64)` with any random-ticking block or fluid.
     tick_mask: u64 = 0u64
+    // Cached uniform biome ID (`>= 0` if every section has 0-bit biomes with that ID, `-1` if mixed).
+    single_biome_cached: i32 = -1
     // Whether anything in it may have changed since `take_changed` last asked, as each method
     // that changes it marks it: what copies a level's chunks for its mob waves copies only these
     // again (CAL-1748).
@@ -1023,14 +1025,30 @@ impl Chunk {
         var place = List<u8>()
         var kept = List<Shared<Section>?>()
         var tick_mask = 0u64
+        var sbiome = -1
+        var sbiome_ok = true
         for i in 0..sections.len() {
             place.push(u8.wrap(i))
             kept.push(none)
             if i < 64usize and (sections[i].ticking() > 0 or sections[i].ticking_fluids() > 0) {
                 tick_mask |= 1u64 << u64(i)
             }
+            if sbiome_ok {
+                if sections[i].biomes_bits() != 0 {
+                    sbiome_ok = false
+                    sbiome = -1
+                } else {
+                    let bi = i32.wrap(sections[i].biome_at_0())
+                    if sbiome < 0 {
+                        sbiome = bi
+                    } else if sbiome != bi {
+                        sbiome_ok = false
+                        sbiome = -1
+                    }
+                }
+            }
         }
-        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask }
+        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
     }
 
     /// A chunk constructed from owned sections (`some`) and canonical shared all-air single-biome
@@ -1089,22 +1107,57 @@ impl Chunk {
             heightmaps.push(BitStorage.new(bits, 256))
         }
         var tick_mask = 0u64
-        let mask_n = place.len().min(64usize)
-        for i in 0..mask_n {
+        var sbiome = -1
+        var sbiome_ok = true
+        for i in 0..place.len() {
             let p = place[i]
-            let ticks = if p != SHARED {
-                mine[usize(p)].ticking() > 0 or mine[usize(p)].ticking_fluids() > 0
+            if p != SHARED {
+                if i < 64usize and (mine[usize(p)].ticking() > 0 or mine[usize(p)].ticking_fluids() > 0) {
+                    tick_mask |= 1u64 << u64(i)
+                }
+                if sbiome_ok {
+                    if mine[usize(p)].biomes_bits() != 0 {
+                        sbiome_ok = false
+                        sbiome = -1
+                    } else {
+                        let bi = i32.wrap(mine[usize(p)].biome_at_0())
+                        if sbiome < 0 {
+                            sbiome = bi
+                        } else if sbiome != bi {
+                            sbiome_ok = false
+                            sbiome = -1
+                        }
+                    }
+                }
             } else {
                 match kept[i] {
-                    some(s) => s.value.ticking() > 0 or s.value.ticking_fluids() > 0,
-                    none => false,
+                    some(s) => {
+                        if i < 64usize and (s.value.ticking() > 0 or s.value.ticking_fluids() > 0) {
+                            tick_mask |= 1u64 << u64(i)
+                        }
+                        if sbiome_ok {
+                            if s.value.biomes_bits() != 0 {
+                                sbiome_ok = false
+                                sbiome = -1
+                            } else {
+                                let bi = i32.wrap(s.value.biome_at_0())
+                                if sbiome < 0 {
+                                    sbiome = bi
+                                } else if sbiome != bi {
+                                    sbiome_ok = false
+                                    sbiome = -1
+                                }
+                            }
+                        }
+                    },
+                    none => {
+                        sbiome_ok = false
+                        sbiome = -1
+                    },
                 }
             }
-            if ticks {
-                tick_mask |= 1u64 << u64(i)
-            }
         }
-        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask }
+        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
     }
 
     /// Shares every section the chunk owns, so its copies, and theirs, hold each section once
@@ -1212,12 +1265,11 @@ impl Chunk {
             }
             self.mine[o].biome_container = BiomeContainer.from_values(first, old.registry_size().max(registry_size), values)
         }
+        self.single_biome_cached = self.compute_single_biome()
         return changed
     }
 
-    /// Returns the single uniform biome ID if every section in the chunk has a 0-bit biome
-    /// container with the same biome, otherwise `-1`.
-    pub fn single_biome(self) -> i32 {
+    fn compute_single_biome(self) -> i32 {
         if self.place.is_empty() {
             return -1
         }
@@ -1243,6 +1295,12 @@ impl Chunk {
             }
         }
         return first
+    }
+
+    /// Returns the single uniform biome ID if every section in the chunk has a 0-bit biome
+    /// container with the same biome, otherwise `-1`.
+    pub fn single_biome(self) -> i32 {
+        return self.single_biome_cached
     }
 
     /// The biome at block `(x, y, z)` (`x` and `z` in `0..15`, `y` clamped to the chunk's height),
@@ -1360,7 +1418,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections and heightmaps) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask }
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, single_biome_cached: self.single_biome_cached }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
