@@ -26,7 +26,7 @@ import worldgen.normal.{NormalNoise, read_parameters}
 import worldgen.providers.{Anchor, GenContext, anchor_field}
 import worldgen.sampler.{Context, Program, fill, ore_positive_y_range, sample, volume}
 import worldgen.temperature.{Temperatures}
-import worldgen.terrain.{Aquifer, Filled, Shape, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, update}
+import worldgen.terrain.{Aquifer, Filled, Shape, StateReader, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, update}
 import nbt.tag.{Tag}
 
 /// What a rule gives where it gives nothing: vanilla's `null`.
@@ -1971,6 +1971,30 @@ pub fn build_surface_fused_program<B: BlockBiomes>(f: mut Filled, p: Program, sh
 }
 
 fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, has_aquifer: bool, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
+    // A compact registry cannot promote the buffer while painting the surface.
+    if not f.is_wide() and states.len() <= u32(u16.MAX) + 1u32 {
+        try paint_surface<B, CompactSurfaceStates>(mut f, p, shape_opt, mat, rules, states, mut ctx, mut biomes, mut aquifer, has_aquifer, carving, cx, cz)
+    } else {
+        try paint_surface<B, AdaptiveSurfaceStates>(mut f, p, shape_opt, mat, rules, states, mut ctx, mut biomes, mut aquifer, has_aquifer, carving, cx, cz)
+    }
+}
+
+interface SurfaceStates {
+    const compact: bool
+}
+
+struct CompactSurfaceStates {}
+struct AdaptiveSurfaceStates {}
+
+impl SurfaceStates for CompactSurfaceStates {
+    const compact = true
+}
+
+impl SurfaceStates for AdaptiveSurfaceStates {
+    const compact = false
+}
+
+fn paint_surface<B: BlockBiomes, S: SurfaceStates>(f: mut Filled, p: Program, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, has_aquifer: bool, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
     let level_min = f.min_y
     let noise_low = if f.provider_materials { level_min } else if f.col_max_y.is_empty() { mat.low } else { f.noise_low }
     let noise_height = if f.col_max_y.is_empty() { f.height } else { f.noise_height }
@@ -2065,18 +2089,25 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
         let solid1 = (states.entry(1u32) & (AIR | FLUID)) == 0
         let def_state = 1u32
         unsafe {
-            let sp = f.state_reader()
+            let compact = f.states.as_ptr()
+            let adaptive: StateReader? = if S.compact { none } else { some(f.state_reader()) }
             let ep = states.entries_ptr()
             var y = max_block_y
             while y >= noise_low {
                 let row = usize.wrap(y - level_min) << 8
                 var all_def = false
                 if solid1 and y <= min_col_top_y {
-                    var diff = 0u32
-                    for k in 0..256usize {
-                        diff = diff | (sp.at(row + k) ^ def_state)
+                    if S.compact {
+                        let ptr = compact.add(row)
+                        var diff = 0u16
+                        for k in 0..256usize { diff = diff | (ptr.add(k).read() ^ 1u16) }
+                        all_def = diff == 0u16
+                    } else {
+                        let sp = adaptive!
+                        var diff = 0u32
+                        for k in 0..256usize { diff = diff | (sp.at(row + k) ^ def_state) }
+                        all_def = diff == 0u32
                     }
-                    all_def = diff == 0u32
                 }
                 if all_def {
                     for xz in 0..256usize {
@@ -2093,8 +2124,8 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                         if y > col_top_y[xz] {
                             continue
                         }
-                        let st16 = sp.at(row + xz)
-                        if solid1 and st16 == def_state {
+                        let st = if S.compact { u32(compact.add(row + xz).read()) } else { adaptive!.at(row + xz) }
+                        if solid1 and st == def_state {
                             let na = ab_a[xz] + 1
                             ab_a[xz] = na
                             if top_a[xz] == i32.MIN {
@@ -2104,7 +2135,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                             }
                             continue
                         }
-                        if air_zero and st16 == 0u32 {
+                        if air_zero and st == 0u32 {
                             let t = top_a[xz]
                             if t != i32.MIN {
                                 let ri = i32.wrap(pre_top.len())
@@ -2127,7 +2158,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                             wat_a[xz] = i32.MIN
                             continue
                         }
-                        let flags = ep.add(usize(st16)).read()
+                        let flags = ep.add(usize(st)).read()
                         if (flags & AIR) != 0 {
                             let t = top_a[xz]
                             if t != i32.MIN {
@@ -2248,10 +2279,11 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                 var idx = (usize.wrap(y - level_min) << 8) | col_off
                 var last_solid: usize = 0xFFFFFFFFusize
                 unsafe {
-                    let sp = f.state_reader()
+                    let compact = f.states.as_ptr()
+                    let adaptive: StateReader? = if S.compact { none } else { some(f.state_reader()) }
                     let ep = states.entries_ptr()
                     while y >= noise_low {
-                        let st = usize(sp.at(idx))
+                        let st = if S.compact { usize(compact.add(idx).read()) } else { usize(adaptive!.at(idx)) }
                         if st == last_solid {
                             if top == i32.MIN {
                                 above += 1
@@ -2262,12 +2294,12 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                                 idx = idx.wrapping_sub(256usize)
                             }
                             let last_state = u32.wrap(last_solid)
-                            while y >= noise_low + 3 and sp.at(idx) == last_state and sp.at(idx.wrapping_sub(256usize)) == last_state and sp.at(idx.wrapping_sub(512usize)) == last_state and sp.at(idx.wrapping_sub(768usize)) == last_state {
+                            while y >= noise_low + 3 and (if S.compact { u32(compact.add(idx).read()) } else { adaptive!.at(idx) }) == last_state and (if S.compact { u32(compact.add(idx.wrapping_sub(256usize)).read()) } else { adaptive!.at(idx.wrapping_sub(256usize)) }) == last_state and (if S.compact { u32(compact.add(idx.wrapping_sub(512usize)).read()) } else { adaptive!.at(idx.wrapping_sub(512usize)) }) == last_state and (if S.compact { u32(compact.add(idx.wrapping_sub(768usize)).read()) } else { adaptive!.at(idx.wrapping_sub(768usize)) }) == last_state {
                                 above += 4
                                 y -= 4
                                 idx = idx.wrapping_sub(1024usize)
                             }
-                            while y >= noise_low and sp.at(idx) == last_state {
+                            while y >= noise_low and (if S.compact { u32(compact.add(idx).read()) } else { adaptive!.at(idx) }) == last_state {
                                 above += 1
                                 y -= 1
                                 idx = idx.wrapping_sub(256usize)
@@ -2283,11 +2315,11 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                             water = i32.MIN
                             y -= 1
                             idx = idx.wrapping_sub(256usize)
-                            while y >= noise_low + 3 and (sp.at(idx) | sp.at(idx.wrapping_sub(256usize)) | sp.at(idx.wrapping_sub(512usize)) | sp.at(idx.wrapping_sub(768usize))) == 0u32 {
+                            while y >= noise_low + 3 and ((if S.compact { u32(compact.add(idx).read()) } else { adaptive!.at(idx) }) | (if S.compact { u32(compact.add(idx.wrapping_sub(256usize)).read()) } else { adaptive!.at(idx.wrapping_sub(256usize)) }) | (if S.compact { u32(compact.add(idx.wrapping_sub(512usize)).read()) } else { adaptive!.at(idx.wrapping_sub(512usize)) }) | (if S.compact { u32(compact.add(idx.wrapping_sub(768usize)).read()) } else { adaptive!.at(idx.wrapping_sub(768usize)) })) == 0u32 {
                                 y -= 4
                                 idx = idx.wrapping_sub(1024usize)
                             }
-                            while y >= noise_low and sp.at(idx) == 0u32 {
+                            while y >= noise_low and (if S.compact { u32(compact.add(idx).read()) } else { adaptive!.at(idx) }) == 0u32 {
                                 y -= 1
                                 idx = idx.wrapping_sub(256usize)
                             }
@@ -2357,6 +2389,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                 unsafe {
                     let ep = states.entries_ptr()
                     let mp = col.made.as_mut_ptr()
+                    let out = if S.compact { f.states.as_mut_ptr() } else { null_ptr<u16>() }
                     for r in 0..nruns_col {
                         var at_y = col.top[r]
                         let bot_y = col.bottom[r]
@@ -2374,12 +2407,12 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                             let state = mp.add(at).read()
                             if state != NONE {
                                 mp.add(at).write(NONE)
-                                f.set_state((at << 8) | col_xz, state)
+                                if S.compact { out.add((at << 8) | col_xz).write(u16.wrap(state)) } else { f.set_state((at << 8) | col_xz, state) }
                                 if (ep.add(usize(state)).read() & FLUID) != 0 {
                                     col_rule_marks.push(at_y)
                                 }
                             } else {
-                                f.set_state((at << 8) | col_xz, AIR_STATE)
+                                if S.compact { out.add((at << 8) | col_xz).write(u16.wrap(AIR_STATE)) } else { f.set_state((at << 8) | col_xz, AIR_STATE) }
                             }
                             at_y -= 1
                         }
@@ -2424,6 +2457,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                     let carve_bits = cd.bits.as_ptr()
                     let made_ptr = col.made.as_mut_ptr()
                     let flags_ptr = states.entries_ptr()
+                    let out = if S.compact { f.states.as_mut_ptr() } else { null_ptr<u16>() }
                     var prev_bot = i32.MIN
                     for r in 0..nruns_col {
                         let run_top = col.top[r]
@@ -2483,12 +2517,12 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                                     let block = made_ptr.add(at).read()
                                     if block != NONE {
                                         made_ptr.add(at).write(NONE)
-                                        f.set_state((at << 8) | col_xz, block)
+                                        if S.compact { out.add((at << 8) | col_xz).write(u16.wrap(block)) } else { f.set_state((at << 8) | col_xz, block) }
                                         if (flags_ptr.add(usize(block)).read() & FLUID) != 0 {
                                             col_rule_marks.push(at_y)
                                         }
                                     } else {
-                                        f.set_state((at << 8) | col_xz, AIR_STATE)
+                                        if S.compact { out.add((at << 8) | col_xz).write(u16.wrap(AIR_STATE)) } else { f.set_state((at << 8) | col_xz, AIR_STATE) }
                                     }
                                     at_y -= 1
                                 }
@@ -2512,7 +2546,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                                                 let sched = aquifer.schedules()
                                                 if let aq_block = sub {
                                                     carved_top = carved_top or (solid_base - at_y == 1)
-                                                    f.set_state(idx, aq_block)
+                                                    if S.compact { out.add(idx).write(u16.wrap(aq_block)) } else { f.set_state(idx, aq_block) }
                                                     if aq_block != AIR_STATE and sched {
                                                         col_rule_marks.push(at_y)
                                                     }
@@ -2536,12 +2570,12 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                                             carved_top = false
                                         }
                                         if block != NONE {
-                                            f.set_state(idx, block)
+                                            if S.compact { out.add(idx).write(u16.wrap(block)) } else { f.set_state(idx, block) }
                                             if (flags_ptr.add(usize(block)).read() & FLUID) != 0 {
                                                 col_rule_marks.push(at_y)
                                             }
                                         } else {
-                                            f.set_state(idx, AIR_STATE)
+                                            if S.compact { out.add(idx).write(u16.wrap(AIR_STATE)) } else { f.set_state(idx, AIR_STATE) }
                                         }
                                     }
                                     at_y -= 1
@@ -2557,6 +2591,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                         }
                     }
                     // Merge noise fluid marks and carved/rule fluid marks in Y-descending order.
+                    let placed: StateReader? = if S.compact { none } else { some(f.state_reader()) }
                     var rmi: usize = 0
                     let rm_len = col_rule_marks.len()
                     while rmi < rm_len or (nm_idx < nm_len and (noise_marks[nm_idx] >> 32) == mark_col) {
@@ -2566,7 +2601,8 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, p: Program, shape_opt: Shap
                         if has_nm and (rmi >= rm_len or nm_y >= rm_y) {
                             if nm_y <= max_col_y and nm_y >= w_low and nm_y <= w_high {
                                 let nm_at = usize.wrap(nm_y - level_min)
-                                let nm_st = f.state_at((nm_at << 8) | col_xz)
+                                let idx = (nm_at << 8) | col_xz
+                                let nm_st = if S.compact { u32(out.add(idx).read()) } else { placed!.at(idx) }
                                 if (flags_ptr.add(usize(nm_st)).read() & FLUID) != 0 {
                                     mark(mut f, x, z, nm_y)
                                 }
