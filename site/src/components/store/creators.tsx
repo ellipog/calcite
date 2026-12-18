@@ -9,7 +9,7 @@ import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { STORE_BASE, STUDIO, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
-import { count, number } from '@/lib/store/format';
+import { count } from '@/lib/store/format';
 import { hostOf } from '@/lib/store/safe';
 import { Avatar } from './avatar';
 import { Card } from './card';
@@ -76,7 +76,7 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 	const downloads = projects.reduce((n, p) => n + p.downloads, 0);
 	const kinds: Kind[] = of.plugins.length && of.ports.length ? ['all', 'plugins', 'ports'] : [];
 	return (
-		<div className="creator">
+		<div className="creator-profile">
 			<div className="project-nav">
 				<Link className="back" href={href(CREATORS)}>
 					<Icon name="back" /> {d.creators.title}
@@ -91,12 +91,9 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 						{profile.website && <Out href={profile.website}>{hostOf(profile.website) ?? d.creators.website}</Out>}
 						{profile.discord && <Out href={profile.discord}>{d.creators.discord}</Out>}
 						{profile.x && <Out href={`https://x.com/${profile.x}`}>{`${d.creators.x} @${profile.x}`}</Out>}
+						<span>{fill(d.page.downloads, { n: count(intl, downloads) })}</span>
 					</div>
 					{profile.bio && <p>{profile.bio}</p>}
-				</div>
-				<div className="creator-stats">
-					<strong title={number(intl, downloads)}>{count(intl, downloads)}</strong>
-					<small>{d.creators.downloads}</small>
 				</div>
 			</header>
 			{kinds.length > 0 && (
@@ -108,11 +105,12 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 					))}
 				</nav>
 			)}
-			<div className="portfolio">
+			{!projects.length && <p className="creator-no-projects">{d.creators.noProjects}</p>}
+			{projects.length > 0 && <div className="portfolio">
 				{of[kind].map((p) => (
 					<Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} />
 				))}
-			</div>
+			</div>}
 		</div>
 	);
 }

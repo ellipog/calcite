@@ -524,4 +524,10 @@ test('a creator page shows the profile as text, with tabs only when there are bo
 	assert.ok(html.includes('aria-pressed="true"'), 'tabs for plugins and ports');
 	const one = render([plugins[0]], { ...RECORD, profile: { name: '', bio: '' } });
 	assert.ok(one.includes('<h1>some-one</h1>') && !one.includes('@some-one') && !one.includes('class="tabs"'), one);
+	assert.match(one, /class="creator-profile".*class="project-nav".*class="creator-header".*class="portfolio"/);
+	assert.match(one, /src="https:\/\/avatars\.githubusercontent\.com\/u\//);
+	const empty = render([], RECORD);
+	assert.match(empty, /0 downloads/);
+	assert.match(empty, /No published plugins yet/);
+	assert.doesNotMatch(empty, /class="portfolio"/);
 });
