@@ -268,6 +268,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				>
 					<Icon name="back" /> {d.tabs[project.tab]}
 				</Link>
+				<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 			</div>
 			<div className="identity">
 				<Emblem listing={listing} />
@@ -291,10 +292,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 						<span>{fill(d.page.downloads, { n: count(intl, project.downloads) })}</span>
 					</div>
 				</div>
-				<div className="project-actions">
-					{!listing.gallery.length && trailer}
-					<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
-				</div>
+				{!listing.gallery.length && trailer}
 				<div className="project-summary">
 					<p>{directory.summary}</p>
 					<AllTags project={project} />

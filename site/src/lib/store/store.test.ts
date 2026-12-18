@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
 import { CreatorPage } from '@/components/store/creators';
+import { SaveButton } from '@/components/store/parts';
 import { Rich } from '@/components/store/rich';
 import { projectMetadata } from '@/components/store/routes';
 import { IssuedKey } from '@/components/store/studio/publishing';
@@ -23,6 +24,17 @@ const entry = (id: string, version: string, targets: Entry['targets']): Entry =>
 	...INDEX.releases[0].entry,
 	approval: { decision: 'manually_approved', id, version, sha256: `${id}@${version}`.padEnd(64, '0'), size: 1 },
 	targets,
+});
+
+test('the project save control labels both states and exposes its pressed state', () => {
+	const project = catalogueOf(NEWEST).plugins[0];
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	for (const saved of [false, true]) {
+		const html = renderToStaticMarkup(createElement(StoreProvider, store,
+			createElement(SaveButton, { project, saved, onToggle: () => {}, text: true })));
+		assert.match(html, new RegExp(`aria-pressed="${saved}"`));
+		assert.match(html, saved ? />Saved<\/button>/ : />Save<\/button>/);
+	}
 });
 
 test('a listing shows the weakest badge of any build', () => {
