@@ -1,4 +1,4 @@
-import { buildPluginApi, buildProtocol } from '@/lib/downloads';
+import { buildPluginApi, buildProtocol, buildWasmtimeVersion } from '@/lib/downloads';
 import { fetchReleaseCatalog } from '@/lib/releases';
 
 // Lightweight edge-cached release index for Calcite's self-updater (`update` and `upgrade`,
@@ -21,6 +21,7 @@ export async function GET() {
 				tag: b.tag,
 				plugin_api: buildPluginApi(b),
 				protocol: buildProtocol(b),
+				wasmtime_version: buildWasmtimeVersion(b),
 				commit: b.nightly?.commit ?? '',
 				built: b.nightly?.built ?? b.publishedAt,
 				changes: b.nightly?.changes?.length ?? 0,
@@ -32,6 +33,7 @@ export async function GET() {
 				tag: line.tag,
 				plugin_api: current?.plugin_api,
 				protocol: current?.protocol,
+				wasmtime_version: current?.wasmtime_version,
 				commit: newest?.nightly?.commit ?? '',
 				built: newest?.nightly?.built ?? newest?.publishedAt ?? '',
 				changes: newest?.nightly?.changes?.length ?? 0,

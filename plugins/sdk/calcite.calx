@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 183
+pub const FN_COUNT: u32 = 185
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 53
 /// How many providers the ABI defines.
@@ -119,8 +119,7 @@ pub const FEATURE_CUSTOM_REGISTRIES: u32 = 3
 pub const FEATURE_PROVIDERS: u32 = 4
 /// The `virtual` feature's bit, for `has_feature`. Packet-only objects shown to chosen players:
 /// fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams, tab list entries,
-/// cameras and player-only world borders. Other kinds and `inventory_open_virtual` return
-/// `unsupported`.
+/// cameras and player-only world borders. Other kinds return `unsupported`.
 pub const FEATURE_VIRTUAL: u32 = 5
 /// The `async_io` feature's bit, for `has_feature`. Off-tick HTTP, files in the plugin's folder, a
 /// per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21).
@@ -184,8 +183,8 @@ pub const CAP_RAW_PACKETS: u32 = 15
 pub const CAP_AUTH: u32 = 16
 /// The `modded_clients` capability's bit. Register custom payload channels and configuration tasks,
 /// send custom payloads, remap registry IDs per connection, register items with no `base`, which
-/// only a modded client shows, and register blocks a vanilla client would be shown otherwise than
-/// the server has them.
+/// only a modded client shows, register blocks a vanilla client would be shown otherwise than the
+/// server has them, and register entities whose dimensions differ from their vanilla `template`.
 pub const CAP_MODDED_CLIENTS: u32 = 17
 /// The `session_op` capability's bit. Override online players' operator levels until disconnect.
 /// Requires an explicit grant, even for trusted plugins.
@@ -408,10 +407,11 @@ pub const VIRTUAL_KIND_FAKE_ENTITY: u32 = 1
 pub const VIRTUAL_KIND_HOLOGRAM: u32 = 2
 /// `VirtualKind.boss_bar`: A boss bar.
 pub const VIRTUAL_KIND_BOSS_BAR: u32 = 3
-/// `VirtualKind.scoreboard`: A sidebar, list or below-name objective, or a team, shown without
-/// changing the world's scoreboard.
+/// `VirtualKind.scoreboard`: A sidebar with configurable scores, a list or below-name objective, or
+/// a team with viewer-side rules, without changing the world's scoreboard.
 pub const VIRTUAL_KIND_SCOREBOARD: u32 = 4
-/// `VirtualKind.tab_list`: A synthetic entry or header and footer in the player's tab list.
+/// `VirtualKind.tab_list`: A synthetic entry, header and footer, or a set of players hidden from
+/// this viewer's tab list.
 pub const VIRTUAL_KIND_TAB_LIST: u32 = 5
 /// `VirtualKind.dialog`: A dialog screen.
 pub const VIRTUAL_KIND_DIALOG: u32 = 6
@@ -936,6 +936,18 @@ pub const PROVIDER_SPAWNING: u32 = 4
 pub const PROVIDER_SPAWNING_OP_NATURAL: u32 = 0
 /// The `spawning` provider's `special` op. Runs a special spawner.
 pub const PROVIDER_SPAWNING_OP_SPECIAL: u32 = 1
+/// The `spawning` provider's `spawner_block` op. Runs once per due cycle for a `minecraft:spawner`
+/// block, not a minecart. A replacement applies to this cycle only. The server retains delays,
+/// nearby limits and effects; a skip counts as failed tries.
+pub const PROVIDER_SPAWNING_OP_SPAWNER_BLOCK: u32 = 2
+/// The `spawning` provider's `trial_spawner` op. Runs once per due attempt for a
+/// `minecraft:trial_spawner` block. A replacement applies to this attempt only. The server retains
+/// effects, delays, and UUID tracking; a skip counts as a failed attempt.
+pub const PROVIDER_SPAWNING_OP_TRIAL_SPAWNER: u32 = 3
+/// The `spawning` provider's `caps` op. Sets a claimed category's natural mob caps once per level
+/// tick before filtering chunks. Region limits apply only in a split level. Select this op
+/// explicitly with `provider_claim_ops`.
+pub const PROVIDER_SPAWNING_OP_CAPS: u32 = 4
 /// The `combat` provider. Damage, armor, enchantment, knockback, sweep, shield and invulnerability
 /// formulas. A claim's target is the type of the op's subject, `minecraft:player` included, or `*`
 /// for every type; a type claim takes the place of the same plugin's `*` claim for that type. Each
@@ -975,7 +987,9 @@ pub const PROVIDER_COMBAT: u32 = 5
 /// witch's resistance leave of a hit, after the armor's wear. Absorption, health, the combat
 /// tracker and statistics follow the answer as vanilla's.
 pub const PROVIDER_COMBAT_OP_DAMAGE: u32 = 0
-/// The `combat` provider's `attack_strength` op. Works out a melee attack's strength.
+/// The `combat` provider's `attack_strength` op. Overrides prepared base damage and the sweep and
+/// critical decisions of a player's melee attack before the victim is hurt. The separate
+/// enchantment contribution stays vanilla. Sweep damage uses the substituted base.
 pub const PROVIDER_COMBAT_OP_ATTACK_STRENGTH: u32 = 1
 /// The `combat` provider's `invulnerability` op. Decides what a hit does against its victim's
 /// damage cooldown, before `damage`. `excess` sets `last_hurt` to the hit's damage; `full` sets it
@@ -5211,6 +5225,22 @@ fn do_player_give_experience(token: u64, player: Player, points: i32) ! AbiError
     }
 }
 
+fn do_player_data_read(token: u64, uuid: Uuid, name: String) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.player_data_read(token, uuid.encode(), name, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_player_data_write(token: u64, uuid: Uuid, name: String, nbt: List<u8>) ! AbiError {
+    let status = abi.player_data_write(token, uuid.encode(), name, nbt)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 fn do_storage_file_read(token: u64, store: u64, name: String) -> List<u8> ! AbiError {
     var out: List<u8> = []
     let status = abi.storage_file_read(token, store, name, mut out)
@@ -5661,8 +5691,8 @@ impl RegionCtx {
         try do_inventory_set(self.token, inventory, slot, item)
     }
 
-    /// Opens a container screen backed by no block, whose clicks come to the plugin as
-    /// `inventory_click` events.
+    /// Queues a chest, anvil, or hopper screen without a backing block. Clicks emit
+    /// `inventory_click` without moving items.
     pub fn inventory_open_virtual(self, player: Player, menu: RegistryEntry, title: List<u8>) -> Inventory ! AbiError {
         return try do_inventory_open_virtual(self.token, player, menu, title)
     }
@@ -6734,6 +6764,18 @@ impl GlobalCtx {
     /// disconnect, plugin unload or successful plugin reload.
     pub fn player_set_prefix_layer(self, player: Player, prefix: String) ! AbiError {
         try do_player_set_prefix_layer(self.token, player, prefix)
+    }
+
+    /// Reads the calling plugin's saved player record without requiring a live player. Does not
+    /// read session data.
+    pub fn player_data_read(self, uuid: Uuid, name: String) -> List<u8> ! AbiError {
+        return try do_player_data_read(self.token, uuid, name)
+    }
+
+    /// Writes the calling plugin's saved player record, even for a UUID that has never joined. Does
+    /// not create a player profile or session.
+    pub fn player_data_write(self, uuid: Uuid, name: String, nbt: List<u8>) ! AbiError {
+        try do_player_data_write(self.token, uuid, name, nbt)
     }
 }
 

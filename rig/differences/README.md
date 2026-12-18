@@ -68,7 +68,6 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
 | [`rcon-client-cap.md`](rcon-client-cap.md) | exploit | Open RCON client connections are capped at 32 instead of growing without bound |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
-| [`set-game-rule-entry-cap.md`](set-game-rule-entry-cap.md) | exploit | `ServerboundSetGameRule` rejects packets with more than 64 entries before decoding them |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
 | [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |

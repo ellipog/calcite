@@ -230,7 +230,7 @@ Lê um arquivo regular no armazenamento atual. Se não existir, retorna `not_fou
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -249,7 +249,7 @@ Substitui atomicamente um arquivo regular no armazenamento atual.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
@@ -269,7 +269,7 @@ Move atomicamente um arquivo regular dentro do armazenamento atual.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
@@ -289,7 +289,7 @@ Remove um arquivo regular do armazenamento atual.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 183 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
@@ -308,7 +308,7 @@ Persiste um arquivo ou diretório do armazenamento.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 184 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
