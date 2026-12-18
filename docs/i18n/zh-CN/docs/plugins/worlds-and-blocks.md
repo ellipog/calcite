@@ -49,6 +49,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
 
+## 真实世界边界 {#real-world-borders}
+
+在具有操作员授予的 `console` 权限的全局调用中，将 `command_run_console("execute in example:arena run worldborder set 40 30s")` 加入队列。服务器会在 30 秒内将该已加载世界的真实边界缩至直径 40 方块，不影响其他世界。命令在刻屏障处执行；入队成功不代表执行成功。与虚拟边界不同，真实边界会影响游戏玩法。
+
 ## 方块 {#blocks}
 
 写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。

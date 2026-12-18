@@ -49,6 +49,10 @@ Un plugin que no es de confianza solo recibe la capacidad `dynamic_worlds` si el
 
 `storage_claim(target, format)` registra al cargar una oferta de almacenamiento con nombre y una versión de formato distinta de cero. `anvil` y `memory` son nombres reservados. La selección negociada de proveedores sigue desactivada; registrar una oferta no abre el almacenamiento.
 
+## Bordes reales del mundo {#real-world-borders}
+
+Desde una llamada global con la capacidad `console` concedida por el operador, encola `command_run_console("execute in example:arena run worldborder set 40 30s")`. El servidor reduce el borde real de ese mundo cargado a 40 bloques de diámetro en 30 segundos, sin cambiar otros mundos. El comando se ejecuta en la barrera del tick; el éxito al encolarlo no indica si se ejecutó correctamente. A diferencia del borde virtual, el real afecta al juego.
+
 ## Bloques {#blocks}
 
 Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como `setBlock` de vanilla. El valor habitual es `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Las escrituras requieren `world_write`.
