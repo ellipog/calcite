@@ -411,7 +411,7 @@ import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
-import world.natural.{SpawnChooser, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
+import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_chunk_with, spawn_for_chunk_span_with, spawning_categories_with_caps}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -3450,6 +3450,9 @@ struct SpawnTurn {
     next: usize = 0
     chunk: SpawnChunk? = none
     ask: SpawnRead? = none
+    reads: List<(i64, i32)> = []
+    read_cursor: usize = 0
+    read_cuts: Deque<(usize, i32, i32)> = Deque<(usize, i32, i32)>()
     categories: List<i32>
     state: SpawnState
     blocks: Box<Level>
@@ -3480,12 +3483,22 @@ impl SpawnTurn {
                     err(e) => self.errors.push("Natural spawning in {pos.x}, {pos.z} threw {e.exception}: {e.message}"),
                 }
             }
-            if self.ask != none {
-                return
+            if let ask = self.ask.take() {
+                if let SpawnRead.Overrides(bricks, category, x, _, z) = ask {
+                    if self.blocks.value.spawn_override_absent(bricks, category, x, z) {
+                        self.blocks.value.stage_spawn_reads(mut self.reads)
+                        self.read_cuts.push_last((self.reads.len(), x, z))
+                        if let chunk = mut self.chunk { chunk.resume(SpawnReadResult.Overrides(none)) }
+                        continue
+                    }
+                }
+                self.ask = some(ask)
+                break
             }
             self.chunk = none
             self.next += 1
         }
+        self.blocks.value.stage_spawn_reads(mut self.reads)
     }
 }
 
@@ -16678,6 +16691,8 @@ impl Network {
             self.maps_to(d, ch_watery)
             self.tick_chunks(d)
             self.maps_back(d)
+        } else {
+            self.levels[d].release_spawn_terrain()
         }
         if self.levels[d].taping() {
             self.levels[d].set_random_site(String("entities"))
@@ -21844,6 +21859,9 @@ impl Network {
                 ran_hoisted = true
             }
         }
+        if not ran_hoisted {
+            self.levels[d].release_spawn_terrain()
+        }
         if not ran_hoisted and not self.force_unhoisted_spawning {
             if let p = place {
                 if self.spawn_state != none and self.making != none and self.world.natural != none {
@@ -22715,8 +22733,9 @@ impl Network {
     }
 
     fn run_spawn_turns(mut self, d: usize, chunks: List<ChunkPos>, eligible: List<bool>, masks: List<List<i32>>, place: SpawnPlace) {
-        let inputs = self.levels[d].snapshot_spawn_inputs(chunks)
-        let terrain = self.levels[d].mob_terrain(none)
+        let mobs = self.world.mobs[d].copy()
+        let inputs = self.levels[d].snapshot_spawn_inputs(chunks, mobs)
+        let terrain = self.levels[d].spawn_terrain_snapshot()
         let state = self.spawn_state.take()!
         var maker = self.making.take()!
         _ = self.mob_facts_ready()
@@ -22757,26 +22776,64 @@ impl Network {
         es.regions = some(regions)
         self.put_entities(d, es)
         let natural = self.world.natural.take()!
-        let mobs = self.world.mobs[d].copy()
-        loop {
-            parallel for turn in mut turns {
-                turn.run(natural, mobs, place)
+        let audit = self.profiler.active and variable("CALCITE_SPAWN_WAVE_AUDIT") != none
+        var waves = 0usize
+        var requests = [0usize; 3]
+        var submitted = 0usize
+        var local = 0usize
+        var ready = turns
+        var parked = List<SpawnTurn>()
+        var completed = List<SpawnTurn>()
+        while not ready.is_empty() or not parked.is_empty() {
+            if not ready.is_empty() {
+                waves += 1
+                submitted += ready.len()
+                parallel for turn in mut ready {
+                    turn.run(natural, mobs, place)
+                }
+                while let turn = ready.pop() { parked.push(turn) }
+                parked.sort_by(|a, b| b.slot.cmp(a.slot))
             }
-            var waiting = false
-            for turn in mut turns {
-                self.levels[d].accept_mob_reads(turn.blocks.value)
+            // Publish staged reads in the original wave and slot order.
+            var next = List<SpawnTurn>()
+            while let pending = parked.pop() {
+                var turn = pending
+                if let (end, x, z) = turn.read_cuts.pop_first() {
+                    self.levels[d].accept_spawn_reads(turn.reads, turn.read_cursor, end)
+                    self.levels[d].read_references(x, z)
+                    turn.read_cursor = end
+                    local += 1
+                    next.push(turn)
+                    continue
+                }
+                self.levels[d].accept_spawn_reads(turn.reads, turn.read_cursor, turn.reads.len())
+                turn.reads.clear()
+                turn.read_cursor = 0
                 if let ask = turn.ask.take() {
+                    if audit {
+                        match ask {
+                            SpawnRead.Overrides(_, _, _, _, _) => requests[0] += 1,
+                            SpawnRead.Context(_, _, _) => requests[1] += 1,
+                            SpawnRead.Biome(_, _, _) => requests[2] += 1,
+                        }
+                    }
                     let answer = ask.resolve(mobs, mut self.levels[d])
                     if let chunk = mut turn.chunk {
                         chunk.resume(answer)
                     }
-                    waiting = true
+                    ready.push(turn)
+                } else {
+                    completed.push(turn)
                 }
             }
-            if not waiting {
-                break
-            }
+            next.reverse()
+            parked = next
         }
+        if audit {
+            println("audit-spawn-cuts tick={self.ticks} dim={d} waves={waves} submitted={submitted} overrides={requests[0]} context={requests[1]} biome={requests[2]} local_overrides={local}")
+        }
+        turns = completed
+        turns.sort_by(|a, b| a.slot.cmp(b.slot))
         self.world.natural = some(natural)
         self.living_facts = facts.value.living.copy()
         self.mob_facts = facts.value.mobs.copy()
