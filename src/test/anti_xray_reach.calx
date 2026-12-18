@@ -1,0 +1,557 @@
+/// Checks `server.rays`'s `Reach`, anti-xray ray tracing's far range a section at a time, on a
+/// small world of its own. Over random caves, with eyes in them and in the air over them: every
+/// line from the eyes to a sample point on an exposed block's open side that crosses no block
+/// stopping sight, walked here block by block, goes only through sections the reach has in
+/// sight, and ends in one or next to one. And the cases: a room shut in sees nothing past its
+/// section, nor a cave sealed off; a tunnel takes sight along it to the cave it leads to and no
+/// farther, and one ending at a section's side the ore across it; open air reaches every section of it and the ground under it, and a shaft down from
+/// it the cave it leads to; eyes over the world see in from the top; a column dropped stops sight
+/// through it, the sections past it going dark `GRACE` ticks on and not before, and set again
+/// brings them back; `wants` asks for a walk for changes near and not far; and a section handed
+/// to the watch from the far range starts shown, keeps what's in sight, and lets go of the rest
+/// `GRACE` ticks on, without a word for either at the start; and eyes crossing a side into another
+/// section keep what was in sight from the one they left shown, not in sight, a grace longer, and
+/// going farther keep nothing.
+module test.anti_xray_reach
+
+import server.rays.{Eyes, GRACE, MISSING, MIXED, NEVER, OPEN, Reach, Reached, SOLID, Terrain, TerrainSource, Watch, section_of}
+
+const AIR: u8 = 0
+const STONE: u8 = 1
+const ORE: u8 = 2
+// The world: seven chunks by seven, from y 0 to 64, four sections high.
+const WIDE: i32 = 112
+const HIGH: i32 = 64
+const CHUNKS: i32 = 7
+const FAR: i32 = 3
+
+struct Grid {
+    blocks: List<u8>
+}
+
+impl Grid {
+    fn new(fill: u8) -> Grid {
+        var blocks = List<u8>()
+        for _ in 0..WIDE * WIDE * HIGH {
+            blocks.push(fill)
+        }
+        return Grid { blocks: blocks }
+    }
+
+    fn get(self, x: i32, y: i32, z: i32) -> u8 {
+        if x < 0 or z < 0 or y < 0 or x >= WIDE or z >= WIDE or y >= HIGH {
+            return if y >= HIGH { AIR } else { STONE }
+        }
+        return self.blocks[usize.wrap((y * WIDE + z) * WIDE + x)]
+    }
+
+    fn put(mut self, x: i32, y: i32, z: i32, b: u8) {
+        self.blocks[usize.wrap((y * WIDE + z) * WIDE + x)] = b
+    }
+
+    // A box of blocks, from x0, y0, z0 up to but not x1, y1, z1.
+    fn fill(mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, b: u8) {
+        for y in y0..y1 {
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    self.put(x, y, z, b)
+                }
+            }
+        }
+    }
+
+    fn solid(self, x: i32, y: i32, z: i32) -> bool {
+        let b = self.get(x, y, z)
+        return b == STONE or b == ORE
+    }
+
+    // The ores of the section at sx, sy, sz with a side open.
+    fn candidates(self, sx: i32, sy: i32, sz: i32) -> List<u16> {
+        var out = List<u16>()
+        for i in 0..4096 {
+            let (x, y, z) = (sx * 16 + (i & 15), sy * 16 + (i >> 8), sz * 16 + ((i >> 4) & 15))
+            if self.get(x, y, z) != ORE {
+                continue
+            }
+            if not self.solid(x - 1, y, z) or not self.solid(x + 1, y, z) or not self.solid(x, y - 1, z) or not self.solid(x, y + 1, z) or not self.solid(x, y, z - 1) or not self.solid(x, y, z + 1) {
+                out.push(u16.wrap(i))
+            }
+        }
+        return out
+    }
+}
+
+impl TerrainSource for Grid {
+    fn solid_bits(self, section: i64, out: mut List<u64>) -> u8 {
+        let (sx, sy, sz) = (i32.wrap(section >> 42), i32.wrap((section << 44) >> 44), i32.wrap((section << 22) >> 42))
+        if sx < 0 or sz < 0 or sx >= CHUNKS or sz >= CHUNKS {
+            return MISSING
+        }
+        out.clear()
+        var any = false
+        var all = true
+        for w in 0..64 {
+            var word = 0u64
+            for b in 0..64 {
+                let i = w * 64 + b
+                if self.solid(sx * 16 + (i & 15), sy * 16 + (i >> 8), sz * 16 + ((i >> 4) & 15)) {
+                    word = word | (1u64 << u64.wrap(i64(b)))
+                }
+            }
+            any = any or word != 0u64
+            all = all and word == 0xFFFFFFFFFFFFFFFFu64
+            out.push(word)
+        }
+        return if all { SOLID } else if not any { OPEN } else { MIXED }
+    }
+}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+// A level's terrain and a player's reach, as a level keeps them.
+struct Land {
+    g: Grid
+    terrain: Terrain
+    reach: Reach
+    tick: i64 = 0
+}
+
+impl Land {
+    fn new(g: own Grid) -> Land {
+        var terrain = Terrain.new(0, HIGH / 16)
+        for cz in 0..CHUNKS {
+            for cx in 0..CHUNKS {
+                terrain.set_chunk(g, cx, cz)
+            }
+        }
+        return Land { g: g, terrain: terrain, reach: Reach.new() }
+    }
+
+    fn set(mut self, x: i32, y: i32, z: i32, b: u8) {
+        self.g.put(x, y, z, b)
+        self.terrain.block_changed(x, y, z, self.g.solid(x, y, z))
+    }
+
+    // A tick, with a walk from the eyes at x, y, z.
+    fn walk(mut self, x: f64, y: f64, z: f64) -> Reached {
+        self.tick += 1
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        let v = self.terrain.far_view(bx >> 4, bz >> 4, FAR)
+        return self.reach.step(v, section_of(bx >> 4, by >> 4, bz >> 4), self.tick)
+    }
+
+    fn wants(mut self, x: f64, y: f64, z: f64, far: i32) -> bool {
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        return self.reach.wants(self.terrain, section_of(bx >> 4, by >> 4, bz >> 4), far, self.tick + 1)
+    }
+
+    fn at(self, sx: i32, sy: i32, sz: i32) -> bool {
+        return self.reach.reached(section_of(sx, sy, sz))
+    }
+}
+
+// Stone, with a room shut in in the section 3, 1, 3, its eyes at 56.5, 24.5, 56.5; and a cave
+// sealed off in the section 6, 1, 3, with an ore in its wall.
+fn room() -> Grid {
+    var g = Grid.new(STONE)
+    g.fill(52, 20, 52, 60, 28, 60, AIR)
+    g.fill(98, 20, 52, 106, 26, 58, AIR)
+    g.put(97, 22, 54, ORE)
+    return g
+}
+
+fn sealed() {
+    var l = Land.new(room())
+    let r = l.walk(56.5, 24.5, 56.5)
+    check(l.reach.count() == 1usize and l.at(3, 1, 3), "a room shut in sees only its own section")
+    check(r.show.len() == 1usize and r.show[0] == section_of(3, 1, 3) and r.hide.is_empty(), "the first walk shows the room's section")
+    check(not l.at(6, 1, 3), "the cave sealed off isn't in sight")
+    check(r.again == NEVER, "nothing's due")
+    println("ok sealed")
+}
+
+// A tunnel from the room along x to the sealed cave: sight goes down it, a section at a time, to
+// the cave, and no farther; nor to a second cave sealed off beside it.
+fn tunnel() {
+    var g = room()
+    g.fill(56, 22, 54, 99, 24, 56, AIR)
+    g.fill(98, 20, 20, 106, 26, 26, AIR)
+    var l = Land.new(g)
+    _ = l.walk(56.5, 24.5, 56.5)
+    for sx in 3..7 {
+        check(l.at(sx, 1, 3), "the tunnel's section {sx}, 1, 3 is in sight")
+    }
+    check(l.reach.count() == 4usize, "only the tunnel's sections are in sight, not {l.reach.count()}")
+    check(not l.at(6, 1, 1), "the cave beside it, sealed off, isn't")
+    check(not l.at(2, 1, 3), "behind the room isn't")
+    println("ok tunnel")
+}
+
+// A tunnel ending at a section's side, at an ore in the next one, all stone but for it: that
+// section's in sight across the side, though no line gets into it, and the one past it isn't.
+fn wall_face() {
+    var g = room()
+    g.fill(56, 22, 54, 96, 24, 56, AIR)
+    g.put(96, 22, 54, ORE)
+    g.fill(98, 20, 52, 106, 26, 58, STONE)
+    var l = Land.new(g)
+    _ = l.walk(56.5, 24.5, 56.5)
+    check(l.g.candidates(6, 1, 3).len() == 1usize, "the ore's exposed")
+    check(l.at(5, 1, 3) and l.at(6, 1, 3), "the ore's section is in sight across the side")
+    check(l.reach.count() == 4usize, "and nothing past it: {l.reach.count()}")
+    println("ok wall_face")
+}
+
+// A column dropped where the tunnel runs stops sight through it: the sections past it go dark
+// `GRACE` ticks on, and not before, and come back once it's set again.
+fn dropped() {
+    var g = room()
+    g.fill(56, 22, 54, 99, 24, 56, AIR)
+    var l = Land.new(g)
+    let (x, y, z) = (56.5, 24.5, 56.5)
+    _ = l.walk(x, y, z)
+    check(l.at(6, 1, 3) and l.reach.in_sight(section_of(6, 1, 3)), "the cave's in sight down the tunnel")
+    check(not l.wants(x, y, z, FAR), "no walk's wanted with nothing changed")
+    l.terrain.drop_chunk(4, 3)
+    check(l.wants(x, y, z, FAR), "a walk's wanted once a column in range is dropped")
+    let r = l.walk(x, y, z)
+    let gone = l.tick
+    check(r.hide.is_empty() and l.at(6, 1, 3) and l.at(5, 1, 3), "past the column, still shown in its grace")
+    check(not l.reach.in_sight(section_of(6, 1, 3)) and not l.reach.in_sight(section_of(5, 1, 3)), "but not in sight")
+    check(l.reach.in_sight(section_of(4, 1, 3)) and l.reach.in_sight(section_of(3, 1, 3)), "the column's own section and the room's are")
+    check(not l.reach.in_sight(section_of(6, 1, 1)), "nor is one never shown")
+    check(r.again == gone + GRACE, "again at the grace's end, {gone + GRACE}, not {r.again}")
+    check(not l.wants(x, y, z, FAR), "no walk's wanted in the grace")
+    while l.tick < gone + GRACE - 2 {
+        l.tick += 1
+    }
+    check(not l.wants(x, y, z, FAR), "nor the tick before it ends")
+    let early = l.walk(x, y, z)
+    check(early.hide.is_empty() and early.again == gone + GRACE, "a walk the tick before hides nothing")
+    check(l.wants(x, y, z, FAR), "one's wanted as it ends")
+    let late = l.walk(x, y, z)
+    check(late.hide.len() == 2usize, "those past the column go dark at the grace's end, not {late.hide.len()}")
+    check(not l.at(5, 1, 3) and not l.at(6, 1, 3), "past it is dark")
+    check(l.at(4, 1, 3) and l.at(3, 1, 3), "the column's own section is in sight across its side, and the room's")
+    check(late.again == NEVER, "nothing more's due")
+    l.terrain.set_chunk(l.g, 4, 3)
+    check(l.wants(x, y, z, FAR), "a walk's wanted once it's set again")
+    let back = l.walk(x, y, z)
+    check(back.show.len() == 2usize and l.at(6, 1, 3) and l.reach.in_sight(section_of(6, 1, 3)), "and they come back")
+    println("ok dropped")
+}
+
+// Ground at y 32 under open air: every section of the air is in sight, and those of the ground
+// under it; a shaft down from it takes sight to the cave it leads to, and a cave sealed off stays
+// dark; eyes over the world see in from the top.
+fn ground() -> Grid {
+    var g = Grid.new(STONE)
+    g.fill(0, 32, 0, WIDE, HIGH, WIDE, AIR)
+    g.fill(100, 8, 100, 102, 32, 102, AIR)
+    g.fill(96, 4, 96, 110, 10, 110, AIR)
+    g.fill(2, 4, 2, 10, 10, 10, AIR)
+    return g
+}
+
+fn open_air() {
+    var l = Land.new(ground())
+    _ = l.walk(56.5, 40.5, 56.5)
+    for sz in 0..CHUNKS {
+        for sx in 0..CHUNKS {
+            check(l.at(sx, 2, sz) and l.at(sx, 3, sz), "the air over {sx}, {sz} is in sight")
+            check(l.at(sx, 1, sz), "the ground under it, from above")
+        }
+    }
+    check(l.at(6, 0, 6), "the cave down the shaft is in sight")
+    check(not l.at(0, 0, 0), "the cave sealed off isn't")
+    check(l.reach.count() == usize.wrap(CHUNKS * CHUNKS * 3 + 1), "nothing else, not {l.reach.count()}")
+    var over = Land.new(ground())
+    _ = over.walk(56.5, 80.5, 56.5)
+    check(over.at(0, 3, 0) and over.at(6, 1, 6) and over.at(6, 0, 6) and not over.at(0, 0, 0), "eyes over the world see in from the top")
+    println("ok open_air")
+}
+
+// Which changes `wants` takes a walk for: the eyes' section, the range, and a column in range set,
+// or a section of one changing which sides it links; not a block that changes none, nor any
+// change out of range.
+fn wants() {
+    var l = Land.new(room())
+    let (x, y, z) = (56.5, 24.5, 56.5)
+    check(l.wants(x, y, z, 1), "the first is wanted")
+    l.tick += 1
+    _ = l.reach.step(l.terrain.far_view(3, 3, 1), section_of(3, 1, 3), l.tick)
+    check(not l.wants(x, y, z, 1), "none with nothing changed")
+    check(l.wants(x + 16.0, y, z, 1), "one once the eyes are in another section")
+    check(l.wants(x, y, z, 2), "one for another range")
+    l.set(40, 24, 40, AIR)
+    check(not l.wants(x, y, z, 1), "none for a block in range that links nothing")
+    l.set(16, 16, 16, AIR)
+    check(not l.wants(x, y, z, 1), "none for a change out of range")
+    l.set(32, 16, 32, AIR)
+    check(l.wants(x, y, z, 1), "one for a section in range linking sides it didn't")
+    check(l.reach.stats.quiet >= 3, "the noes counted")
+    println("ok wants")
+}
+
+// A section handed from the far range to the watch: its candidates start shown, with no word of
+// it; the one in sight stays so, and the one out of it goes back `GRACE` ticks on.
+fn handover() {
+    var g = room()
+    g.fill(56, 22, 54, 99, 24, 56, AIR)
+    // An ore at the tunnel's side in sight, and one in a pocket off it.
+    g.put(70, 22, 53, ORE)
+    g.fill(72, 27, 54, 74, 29, 56, AIR)
+    g.put(72, 29, 54, ORE)
+    let l = Land.new(g)
+    let near = l.g.candidates(4, 1, 3)
+    check(near.len() == 2usize, "two candidates, not {near.len()}")
+    var w = Watch.new()
+    w.add_section_shown(section_of(4, 1, 3), near)
+    check(w.shown(70, 22, 53) and w.shown(72, 29, 54), "both start shown")
+    let e = Eyes { x: 57.5, y: 23.5, z: 55.0 }
+    var hid = -1i64
+    for t in 1..GRACE + 3 {
+        let c = w.step(l.terrain.view(3, 3), e, t, 18446744073709551615u64)
+        check(c.show.is_empty(), "no word to show what's shown")
+        for (x, y, z) in c.hide {
+            check(x == 72 and y == 29 and z == 54, "only the one out of sight goes back")
+            hid = t
+        }
+    }
+    check(hid == 1 + GRACE, "it goes back at the grace's end, {1 + GRACE}, not {hid}")
+    check(w.shown(70, 22, 53) and not w.shown(72, 29, 54), "the one in sight stays")
+    w.add_section_shown(section_of(4, 1, 3), near)
+    check(not w.shown(72, 29, 54), "handed over again, what the watch had keeps what it was")
+    println("ok handover")
+}
+
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.s = self.s ^ (self.s >> 12)
+        self.s = self.s ^ (self.s << 25)
+        self.s = self.s ^ (self.s >> 27)
+        return self.s * 0x2545F4914F6CDD1Du64
+    }
+
+    fn unit(mut self) -> f64 {
+        return f64.nearest(self.next() >> 11) / 9007199254740992.0
+    }
+
+    fn int(mut self, lo: i32, hi: i32) -> i32 {
+        return lo + i32.wrap(self.next() % u64.wrap(i64(hi - lo + 1)))
+    }
+}
+
+// Stone up to y 44 under open air, with worm caves through it, steep enough to cross sections up
+// and down, and one stone in 12 an ore.
+fn caves(d: mut Dice) -> Grid {
+    var g = Grid.new(STONE)
+    g.fill(0, 44, 0, WIDE, HIGH, WIDE, AIR)
+    for _ in 0..40 {
+        var cx = f64(d.int(4, WIDE - 5))
+        var cy = f64(d.int(6, 40))
+        var cz = f64(d.int(4, WIDE - 5))
+        let (dx, dy, dz) = (d.unit() * 2.0 - 1.0, (d.unit() * 2.0 - 1.0) * 0.8, d.unit() * 2.0 - 1.0)
+        let r = d.int(1, 3)
+        for _ in 0..60 {
+            for y in -r..r + 1 {
+                for z in -r..r + 1 {
+                    for x in -r..r + 1 {
+                        let (px, py, pz) = (i32.saturate(cx.floor()) + x, i32.saturate(cy.floor()) + y, i32.saturate(cz.floor()) + z)
+                        if px >= 0 and pz >= 0 and px < WIDE and pz < WIDE and py > 0 and py < 44 and x * x + y * y + z * z <= r * r + 1 {
+                            g.put(px, py, pz, AIR)
+                        }
+                    }
+                }
+            }
+            cx += dx
+            cy += dy
+            cz += dz
+        }
+    }
+    for i in 0..g.blocks.len() {
+        if g.blocks[i] == STONE and d.unit() < 0.08 {
+            g.blocks[i] = ORE
+        }
+    }
+    return g
+}
+
+// The sections of the blocks a line from a to b goes through, its ends' too, walked here block by
+// block; none where one of them, but for the first, stops sight.
+fn line(g: Grid, a: (f64, f64, f64), b: (f64, f64, f64)) -> List<(i32, i32, i32)>? {
+    var cell = [i32.saturate(a.0.floor()), i32.saturate(a.1.floor()), i32.saturate(a.2.floor())]
+    let to = [i32.saturate(b.0.floor()), i32.saturate(b.1.floor()), i32.saturate(b.2.floor())]
+    let from = [a.0, a.1, a.2]
+    let d = [b.0 - a.0, b.1 - a.1, b.2 - a.2]
+    var step = [0, 0, 0]
+    var next = [1.0e30, 1.0e30, 1.0e30]
+    var delta = [1.0e30, 1.0e30, 1.0e30]
+    for k in 0usize..3 {
+        if d[k] > 0.0 {
+            step[k] = 1
+            delta[k] = 1.0 / d[k]
+            next[k] = (f64(cell[k]) + 1.0 - from[k]) * delta[k]
+        } else if d[k] < 0.0 {
+            step[k] = -1
+            delta[k] = -1.0 / d[k]
+            next[k] = (from[k] - f64(cell[k])) * delta[k]
+        }
+    }
+    var out = List<(i32, i32, i32)>()
+    out.push((cell[0] >> 4, cell[1] >> 4, cell[2] >> 4))
+    while cell[0] != to[0] or cell[1] != to[1] or cell[2] != to[2] {
+        var k = 0usize
+        if next[1] < next[k] {
+            k = 1usize
+        }
+        if next[2] < next[k] {
+            k = 2usize
+        }
+        if next[k] > 1.0 {
+            break
+        }
+        cell[k] += step[k]
+        next[k] += delta[k]
+        if g.solid(cell[0], cell[1], cell[2]) {
+            return none
+        }
+        out.push((cell[0] >> 4, cell[1] >> 4, cell[2] >> 4))
+    }
+    return some(out)
+}
+
+// One way, over random caves, from eyes in them and over them: every clear line to a sample
+// point on an exposed block's open side goes through sections in sight only, and the block's in
+// sight. The reach can only show more than that, never less.
+fn lines() {
+    var d = Dice { s: 0x9E3779B97F4A7C15u64 }
+    var clear = 0
+    var far = 0
+    for _ in 0..6 {
+        var l = Land.new(caves(mut d))
+        for k in 0..6 {
+            // Eyes in an open block in the middle columns, in a cave for half of them, over the
+            // ground for the rest.
+            var e = (0.0, 0.0, 0.0)
+            loop {
+                let (x, y, z) = (d.int(40, 71), if k % 2 == 0 { d.int(1, 43) } else { d.int(44, 62) }, d.int(40, 71))
+                if not l.g.solid(x, y, z) {
+                    e = (f64(x) + d.unit(), f64(y) + d.unit(), f64(z) + d.unit())
+                    break
+                }
+            }
+            _ = l.walk(e.0, e.1, e.2)
+            for _ in 0..16000 {
+                let (hx, hz) = (i32.saturate(e.0.floor()) >> 4, i32.saturate(e.2.floor()) >> 4)
+                let (x, y, z) = (d.int(0, WIDE - 1), d.int(0, HIGH - 1), d.int(0, WIDE - 1))
+                if not l.g.solid(x, y, z) or (x >> 4) - hx > FAR or hx - (x >> 4) > FAR or (z >> 4) - hz > FAR or hz - (z >> 4) > FAR {
+                    continue
+                }
+                let a = d.int(0, 2)
+                let s = if d.unit() < 0.5 { -1 } else { 1 }
+                var n = [x, y, z]
+                n[usize.wrap(a)] += s
+                if l.g.solid(n[0], n[1], n[2]) or n[1] < 0 or n[1] >= HIGH {
+                    continue
+                }
+                // A point on that side, just out of it, the eyes in front of it.
+                var p = [f64(x) + d.unit(), f64(y) + d.unit(), f64(z) + d.unit()]
+                p[usize.wrap(a)] = if s < 0 { f64([x, y, z][usize.wrap(a)]) - 0.001 } else { f64([x, y, z][usize.wrap(a)]) + 1.001 }
+                let ea = [e.0, e.1, e.2][usize.wrap(a)]
+                if (s < 0 and ea >= p[usize.wrap(a)]) or (s > 0 and ea <= p[usize.wrap(a)]) {
+                    continue
+                }
+                let crossed = line(l.g, e, (p[0], p[1], p[2])) else continue
+                clear += 1
+                for (sx, sy, sz) in crossed {
+                    check(l.at(sx, sy, sz), "a clear line to {x}, {y}, {z} crosses {sx}, {sy}, {sz}, not in sight")
+                }
+                check(l.at(x >> 4, y >> 4, z >> 4), "{x}, {y}, {z} has a clear line but its section isn't in sight")
+                if (x >> 4) - hx > 1 or hx - (x >> 4) > 1 or (z >> 4) - hz > 1 or hz - (z >> 4) > 1 {
+                    far += 1
+                }
+            }
+        }
+        check(l.reach.stats.walks == 6, "a walk each")
+    }
+    check(clear > 500 and far > 250, "enough clear lines, {clear}, {far} of them past the next column")
+    println("ok lines ({clear} clear, {far} past the next column)")
+}
+
+// A shaft up from the room to a tunnel over the stone, and down into the cave past it: from the
+// room's section alone the cave's out of sight, as the way to it comes back down, but from the
+// section above it's in sight.
+fn shaft() -> Grid {
+    var g = room()
+    g.fill(55, 27, 55, 58, 40, 58, AIR)
+    g.fill(55, 36, 55, 103, 39, 58, AIR)
+    g.fill(100, 25, 55, 103, 39, 58, AIR)
+    return g
+}
+
+// Eyes coming down into the room keep the cave shown, though not in sight, for `GRACE` ticks
+// after `GRACE` ticks, what's in sight from the section they left taken from the walk made from it,
+// not walked again; no walk's wanted as the first `GRACE` ticks end (D2490).
+fn crossing() {
+    let cave = section_of(6, 1, 3)
+    var l = Land.new(shaft())
+    let (x, z) = (56.5, 56.5)
+    _ = l.walk(x, 33.5, z)
+    check(l.reach.in_sight(cave), "from the section above the room, the cave's in sight")
+    _ = l.walk(x, 30.5, z)
+    let crossed = l.reach.stats.entered
+    check(l.at(6, 1, 3) and not l.reach.in_sight(cave), "come down into the room, it's shown, not in sight")
+    _ = l.walk(x, 29.5, z)
+    let room_only = l.reach.stats.entered
+    check(room_only > 0 and crossed == room_only, "the section left wasn't walked from again")
+    l.tick += GRACE
+    check(not l.wants(x, 29.5, z, FAR), "no walk's wanted as the section left's time is up")
+    _ = l.walk(x, 29.5, z)
+    check(l.at(6, 1, 3) and not l.reach.in_sight(cave), "and it's still shown, in its grace")
+    l.tick += GRACE
+    let r = l.walk(x, 29.5, z)
+    check(not l.at(6, 1, 3) and r.hide.contains(cave), "and then it's hidden")
+    println("ok crossing")
+}
+
+// Eyes going farther than one side at once, as by a teleport to a pocket sealed off two sections
+// over and up, keep nothing in sight from where
+// they were: neither the cave they saw nor their own section, only both in their grace (D2490).
+fn jump() {
+    var g = shaft()
+    g.fill(66, 50, 50, 70, 55, 54, AIR)
+    let (cave, above) = (section_of(6, 1, 3), section_of(3, 2, 3))
+    var l = Land.new(g)
+    _ = l.walk(56.5, 33.5, 56.5)
+    check(l.reach.in_sight(cave) and l.reach.in_sight(above), "from the section above the room, the cave's in sight")
+    _ = l.walk(67.5, 52.5, 51.5)
+    check(l.at(6, 1, 3) and not l.reach.in_sight(cave), "jumped to a pocket far off, the cave's only in its grace")
+    check(l.at(3, 2, 3) and not l.reach.in_sight(above), "and so's the section they left")
+    l.tick += GRACE
+    let r = l.walk(67.5, 52.5, 51.5)
+    check(not l.at(6, 1, 3) and not l.at(3, 2, 3) and r.hide.contains(cave) and r.hide.contains(above), "both hidden once it's out")
+    println("ok jump")
+}
+
+fn main() {
+    sealed()
+    tunnel()
+    wall_face()
+    dropped()
+    open_air()
+    wants()
+    handover()
+    crossing()
+    jump()
+    lines()
+    println("ok")
+}

@@ -1,0 +1,1098 @@
+/// Checks anti-xray in the server's level (D2490), with block facts made from the built-in block
+/// and fluid registries: a diamond and a chest walled in granite are sent as deepslate, the chest's
+/// block entity left out, and so is walled-in infested stone; without `hide-ores-raycast`, what's
+/// open to the air is sent as it is at any distance and nothing's kept for players near; with it,
+/// a diamond and a chest beside a dark pocket of air in it are sent as the ground and as air, the chest's block entity left out,
+/// till a player is near, while a diamond and a chest on its top, in the sky's light, are sent
+/// as they are; a player near is sent the traced blocks that aren't covered, as they are now;
+/// daylight, however dim, shows a traced block; the sections a player is sent as they move;
+/// breaking the granite beside the walled-in diamond sends it as it is to the players who have
+/// its chunk, and in its chunk's next packet; a block broken at a chunk's side has the packet kept
+/// of the chunk beside it made again; the settings give each dimension its own; and a level
+/// without anti-xray sends everything as it is.
+module test.anti_xray_level
+
+import protocol.play.{ClientboundLevelChunkWithLight}
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{ChunkPacket, FillRow, Level, SPAWN_RADIUS, SectionChanges, section_key}
+import server.rays.{Eyes as RayEyes, Reach as RayReach, Watch as RayWatch}
+import server.sending.{ChunkReveal, PendingChunk, SectionReveal, encode_pending}
+import std.palette.{BitStorage}
+import storage.chunk.{ChunkFormat}
+import world.anti_xray.{Scratch as HideScratch, Settings, columns_near, defaults}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT}
+import world.light.{LightStates, SkySources}
+import world.pos.{BlockPos, ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320, with sky
+// light where `sky`.
+fn context_sky(sky: bool) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: sky }
+}
+
+fn flat_world() -> FlatWorld {
+    return FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = flat_world()
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+// The block facts, from the built-in block and fluid registries (5 and 2).
+fn facts() -> Facts {
+    var blocks = Registry.new(full("block"), false)
+    for e in builtin_entries(5) {
+        blocks.add(full(e), none)
+    }
+    var fluids = Registry.new(full("fluid"), false)
+    for e in builtin_entries(2) {
+        fluids.add(full(e), none)
+    }
+    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("lava"), values: [2] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level, its spawn's chunks full and given the facts, hiding the Overworld's blocks where
+// `on`.
+fn flat_level(f: Facts, on: bool) -> Level {
+    return level_in(f, on, "minecraft:overworld", true)
+}
+
+// A flat level as `flat_level` makes it, with `hide-ores-raycast`, whose `near` hides what's
+// open in the dark till a player's near it (D2490).
+fn near_level(f: Facts) -> Level {
+    return level_rays(f, true, "minecraft:overworld", true, true)
+}
+
+// A flat level as `flat_level` makes it, of the dimension `dim`, with sky light where `sky`.
+fn level_in(f: Facts, on: bool, dim: str, sky: bool) -> Level {
+    return level_rays(f, on, dim, sky, false)
+}
+
+// A level as `level_in` makes it, tracing rays where `ray` (D2490).
+fn level_rays(f: Facts, on: bool, dim: str, sky: bool, ray: bool) -> Level {
+    return level_read(f, on, dim, sky, ray, none)
+}
+
+// A level as `level_rays` makes it, the last chunk read east of the spawn, at `SPAWN_RADIUS + 1`,
+// 0, read as `edge` where it's given.
+fn level_read(f: Facts, on: bool, dim: str, sky: bool, ray: bool, edge: SavedChunk?) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context_sky(sky), none)
+    level.set_dimension(0, String(dim))
+    if on {
+        var config = defaults(String(dim), [])
+        config.ray = ray
+        level.set_anti_xray(some(config))
+    }
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            var loaded = Loaded.Generate
+            if x == reach and z == 0 {
+                if let e = edge {
+                    loaded = Loaded.Saved(e.copy())
+                }
+            }
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], loaded, []), String("a spawn chunk wasn't asked for"))
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), String("the spawn isn't full"))
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: sky, gen_depth: 384 })
+    return level
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), "the block at {x}, {y}, {z} wasn't set")
+}
+
+// A box of `state` from `x0`, `y0`, `z0` to `x1`, `y1`, `z1`, each included.
+fn fill(level: mut Level, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u32) {
+    for y in y0..y1 + 1 {
+        for z in z0..z1 + 1 {
+            for x in x0..x1 + 1 {
+                set(mut level, x, y, z, state)
+            }
+        }
+    }
+}
+
+// What the chunk at `pos` is sent as: its blocks, by section from the bottom and index in it,
+// and where its block entities are, each as x, y, z.
+struct Sent {
+    sections: List<List<u32>>
+    entities: List<(i32, i32, i32)>
+}
+
+impl Sent {
+    fn block(self, x: i32, y: i32, z: i32) -> u32 {
+        let up = y + 64
+        return self.sections[usize.wrap(up >> 4)][usize.wrap(((up & 15) << 8) | ((z & 15) << 4) | (x & 15))]
+    }
+
+    fn has_entity(self, x: i32, y: i32, z: i32) -> bool {
+        for (ex, ey, ez) in self.entities {
+            if ex == x and ey == y and ez == z {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn bytes_of(p: ChunkPacket) -> List<u8> {
+    return match p {
+        ChunkPacket.Plain(b) => b.copy(),
+        ChunkPacket.Shared { packet, .. } => packet.copy(),
+        ChunkPacket.Compressed { .. } => panic("a packet was given compressed"),
+        _ => panic("a packet was given deferred"),
+    }
+}
+
+fn sent(level: mut Level, pos: ChunkPos, keep: bool, registry: u32) -> Sent {
+    // Its light brought up to date first, as the sky's light decides what's hidden.
+    level.pump()
+    var r = Reader.new(bytes_of(level.packet(pos, flat_world(), keep)))
+    _ = r.varint()!
+    let p = ClientboundLevelChunkWithLight.read(mut r)!
+    var sections = List<List<u32>>()
+    var s = Reader.new(p.chunk.sections.copy())
+    while s.left() != 0 {
+        _ = s.i16()!
+        _ = s.i16()!
+        sections.push(read_container(mut s, 4096usize, 8, registry)!)
+        _ = read_container(mut s, BIOME_ENTRIES, BIOME_MAX_BITS, 1u32 << 20)!
+    }
+    var entities = List<(i32, i32, i32)>()
+    for be in p.chunk.block_entities {
+        let xz = i32(be.packed_xz)
+        entities.push((pos.x * 16 + (xz >> 4), i32(be.y), pos.z * 16 + (xz & 15)))
+    }
+    return Sent { sections: sections, entities: entities }
+}
+
+// A paletted container of `size` entries, as a chunk packet sends it.
+fn read_container(r: mut Reader, size: usize, most_local: i32, registry: u32) -> List<u32> ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        return [v; size]
+    }
+    var palette = List<u32>()
+    let local = i32(bits) <= most_local
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(st) => st,
+        err(_) => fail DecodeError { message: "a container doesn't read" },
+    }
+    var values = storage.values()
+    if local {
+        for i in 0..values.len() {
+            values[i] = palette[usize(values[i])]
+        }
+    }
+    for v in values {
+        if v >= registry {
+            fail DecodeError { message: "a state {v} past the registry" }
+        }
+    }
+    return values
+}
+
+// Whether the level's changes to send hold the block at x, y, z.
+fn changed(level: mut Level, x: i32, y: i32, z: i32) -> bool {
+    var found = false
+    for c in level.take_changes() {
+        if c.chunk.x != x >> 4 or c.chunk.z != z >> 4 or c.section_y != y >> 4 {
+            continue
+        }
+        let want = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+        for p in c.places {
+            if p == want {
+                found = true
+            }
+        }
+    }
+    return found
+}
+
+// The scene: a box of granite from 1, -60, 1 to 7, -56, 7, a diamond walled in at its middle, a
+// chest walled in at 2, -58, 2, a dark pocket of air at 6, -58, 2 with a diamond and a chest beside
+// it, and on its top, in the sky's light, a diamond, a chest and planks.
+fn scene(f: Facts, level: mut Level) {
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "granite"))
+    set(mut level, 4, -58, 4, named(f, "diamond_ore"))
+    set(mut level, 2, -58, 2, named(f, "chest"))
+    set(mut level, 4, -56, 4, named(f, "diamond_ore"))
+    set(mut level, 6, -55, 6, named(f, "chest"))
+    set(mut level, 3, -55, 3, named(f, "oak_planks"))
+    set(mut level, 6, -58, 2, AIR_STATE)
+    set(mut level, 5, -58, 2, named(f, "diamond_ore"))
+    set(mut level, 6, -58, 3, named(f, "chest"))
+    set(mut level, 2, -60, 6, named(f, "infested_stone"))
+}
+
+// With `ray` (D2490): covered blocks hidden as without it, and what's open in the dark too till a
+// player is near.
+fn hidden_and_shown() {
+    let f = facts()
+    let registry = f.table.len()
+    let granite = named(f, "granite")
+    let diamond = named(f, "diamond_ore")
+    // Covered blocks are sent as the dimension's stone for their height: deepslate down here.
+    let deep = named(f, "deepslate")
+    var level = near_level(f)
+    scene(f, mut level)
+    let first = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(first.block(4, -58, 4) == deep, String("the walled-in diamond isn't sent as deepslate"))
+    check(first.block(2, -58, 2) == deep, String("the walled-in chest isn't sent as deepslate"))
+    check(not first.has_entity(2, -58, 2), String("the hidden chest's block entity was sent"))
+    check(first.block(4, -56, 4) == diamond, String("the diamond in the sky's light wasn't sent as it is"))
+    check(first.block(6, -55, 6) == named(f, "chest") and first.has_entity(6, -55, 6), String("the chest in the sky's light wasn't sent as it is"))
+    // Not covered, but no daylight reaches them: sent as another till a player is near, the
+    // diamond as the ground and the chest as air, without its block entity.
+    check(first.block(5, -58, 2) == deep, String("the diamond beside the dark pocket wasn't sent as the ground"))
+    check(first.block(6, -58, 3) == AIR_STATE and not first.has_entity(6, -58, 3), String("the chest beside the dark pocket wasn't sent as air"))
+    // A player near is sent them as they are, but not what's in the sky's light, which they have,
+    // nor anything walled in.
+    let near = level.reveal(0, -4, 0)
+    check(shows(near, 5, -58, 2, diamond) and shows(near, 6, -58, 3, named(f, "chest")), String("the blocks beside the dark pocket weren't sent a player near"))
+    check(not shown_at(near, 4, -56, 4) and not shown_at(near, 6, -55, 6), String("a block in the sky's light was sent a player near again"))
+    check(not shown_at(near, 4, -58, 4) and not shown_at(near, 2, -58, 2) and not shown_at(near, 2, -60, 6), String("a walled-in block was sent a player near"))
+    check(not shown_at(near, 3, -55, 3), String("planks, which aren't traced, were sent a player near"))
+    check(level.reveal_reach() == some(3), String("the level doesn't send what's near within 3 sections"))
+    check(first.block(2, -60, 6) == deep, String("the walled-in infested stone wasn't sent as deepslate"))
+    check(first.block(3, -55, 3) == named(f, "oak_planks"), String("planks open to the air weren't sent as they are"))
+    check(first.block(4, -57, 4) == granite and first.block(1, -60, 1) == granite, String("the granite isn't sent as it is"))
+    // Breaking the granite beside the walled-in diamond, where the place it leaves stays dark,
+    // doesn't send the diamond as it is to everyone who has the chunk, as a plank burning away
+    // out of sight would: it's withheld, for the network to send to those near the change and
+    // the players' watches to find in sight.
+    _ = level.take_changes()
+    set(mut level, 5, -58, 4, AIR_STATE)
+    var withheld = false
+    for (x, y, z, st) in level.take_withheld() {
+        if x == 4 and y == -58 and z == 4 and st == diamond {
+            withheld = true
+        }
+    }
+    check(withheld, String("the diamond beside the granite broken in the dark wasn't withheld"))
+    check(not changed(mut level, 4, -58, 4), String("the diamond beside the granite broken in the dark was sent to everyone with its chunk"))
+    let after = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+    // Open now, in the dark: the chunk's next packet sends it as the ground, and a player near
+    // is sent it, as what's kept of the section is found again once a block in it changes.
+    check(after.block(4, -58, 4) == deep, String("the chunk's next packet doesn't hide the diamond that's open in the dark now"))
+    check(shows(level.reveal(0, -4, 0), 4, -58, 4, diamond), String("the diamond open now wasn't sent a player near"))
+    // A block mined is read as it is now, never as it was kept.
+    set(mut level, 5, -58, 2, AIR_STATE)
+    check(not shows(level.reveal(0, -4, 0), 5, -58, 2, diamond), String("a mined diamond was sent a player near"))
+    check(after.block(2, -58, 2) == deep, String("the chest far from the air was shown"))
+    check(diamond != granite, String("diamond and granite are one state"))
+    println("ok hidden_and_shown")
+}
+
+fn beside_chunks() {
+    let f = facts()
+    let registry = f.table.len()
+    let stone = named(f, "stone")
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level(f, true)
+    // Stone across the side between chunks 0 and 1, and a diamond at 16, -58, 4, in chunk 1,
+    // walled in by chunk 0's stone at 15, -58, 4.
+    fill(mut level, 13, -60, 2, 18, -56, 6, stone)
+    set(mut level, 16, -58, 4, diamond)
+    _ = sent(mut level, ChunkPos { x: 1, z: 0 }, true, registry)
+    check(level.kept() == 1, String("the packet wasn't kept for the next player"))
+    // Breaking a block of chunk 0 on its side remakes chunk 1's kept packet; one away from its
+    // side doesn't.
+    set(mut level, 13, -56, 4, AIR_STATE)
+    check(level.kept() == 1, String("a block away from the side remade the chunk beside"))
+    set(mut level, 15, -57, 4, AIR_STATE)
+    check(level.kept() == 0, String("a block at the side didn't remake the chunk beside's packet"))
+    println("ok beside_chunks")
+}
+
+// Whether `near`, what a player near is sent, has x, y, z as `state`.
+fn shows(near: List<(BlockPos, u32)>, x: i32, y: i32, z: i32, state: u32) -> bool {
+    for (p, st) in near {
+        if p.x == x and p.y == y and p.z == z and st == state {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether `near` has x, y, z as anything.
+fn shown_at(near: List<(BlockPos, u32)>, x: i32, y: i32, z: i32) -> bool {
+    for (p, _) in near {
+        if p.x == x and p.y == y and p.z == z {
+            return true
+        }
+    }
+    return false
+}
+
+// With `ray` (D2490): daylight shows a traced block that isn't covered, however dim: a chest under a shaft open to
+// the sky, and one at the end of a tunnel from the shaft's foot, are sent as they are; one in a
+// closed room no daylight reaches is sent as air, without its block entity, as is a diamond
+// beside it as the ground, and both are sent a player near as they are.
+fn near_daylight() {
+    let f = facts()
+    let registry = f.table.len()
+    let chest = named(f, "chest")
+    let diamond = named(f, "diamond_ore")
+    var level = near_level(f)
+    fill(mut level, 0, -61, 0, 14, -52, 8, named(f, "stone"))
+    fill(mut level, 2, -58, 3, 2, -52, 3, AIR_STATE)
+    fill(mut level, 3, -58, 3, 10, -58, 3, AIR_STATE)
+    set(mut level, 2, -59, 3, chest)
+    set(mut level, 11, -58, 3, chest)
+    // The closed room, at 12, -58, 6.
+    set(mut level, 12, -58, 6, AIR_STATE)
+    set(mut level, 12, -59, 6, chest)
+    set(mut level, 13, -58, 6, diamond)
+    let p = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(p.block(2, -59, 3) == chest and p.has_entity(2, -59, 3), String("the chest under the open sky wasn't sent as it is"))
+    check(p.block(11, -58, 3) == chest and p.has_entity(11, -58, 3), String("the chest in the sky's dimmed light wasn't sent as it is"))
+    check(p.block(12, -59, 6) == AIR_STATE and not p.has_entity(12, -59, 6), String("the chest in the dark room wasn't sent as air"))
+    check(p.block(13, -58, 6) == named(f, "deepslate"), String("the diamond in the dark room wasn't sent as the ground"))
+    let near = level.reveal(0, -4, 0)
+    check(shows(near, 12, -59, 6, chest) and shows(near, 13, -58, 6, diamond), String("the dark room's blocks weren't sent a player near"))
+    check(not shown_at(near, 2, -59, 3) and not shown_at(near, 11, -58, 3), String("a chest daylight reaches was sent a player near again"))
+    println("ok near_daylight")
+}
+
+// Which sections a player is sent the blocks of as they come near, as columns, nearest first:
+// none where they stay and are sent no chunk; the slab that comes near as they cross into the next
+// section; every one near on a new level or far away; and those near of a chunk sent them, as it
+// hides them again.
+fn near_sections() {
+    check(columns_near(some((0, 4, 0)), (0, 4, 0), 3, []).is_empty(), String("a player who stayed was sent sections"))
+    let east = columns_near(some((0, 4, 0)), (1, 4, 0), 3, [])
+    check(east.len() == 7, "a step east sent {east.len()} columns, not 7")
+    for (x, z, lo, hi) in east {
+        check(x == 4 and z.abs() <= 3 and lo == 1 and hi == 7, "a step east sent {x} {z} from {lo} to {hi}")
+    }
+    let down = columns_near(some((0, 4, 0)), (0, 3, 0), 3, [])
+    check(down.len() == 49 and down.all(|c| c.2 == 0 and c.3 == 0), String("a step down didn't send the layer below"))
+    let new = columns_near(none, (0, 4, 0), 3, [])
+    check(new.len() == 49 and new.all(|c| c.2 == 1 and c.3 == 7), String("a player new to the level wasn't sent every section near"))
+    check(new[0].0 == 0 and new[0].1 == 0 and new[48].0.abs() == 3 and new[48].1.abs() == 3, String("the columns near weren't nearest first"))
+    check(columns_near(some((40, 4, 0)), (0, 4, 0), 3, []).len() == 49, String("a player far from where they were wasn't sent every section near"))
+    let fresh = columns_near(some((0, 4, 0)), (0, 4, 0), 3, [(2, -1), (9, 0)])
+    check(fresh.len() == 1 and fresh[0] == (2, -1, 1, 7), String("a chunk sent a player near wasn't sent its sections near, or one far was"))
+    // A chunk sent them as they cross is sent once.
+    let both = columns_near(some((0, 4, 0)), (1, 4, 0), 3, [(4, 0)])
+    check(both.len() == 7 and both.all(|c| c.0 == 4 and c.2 == 1 and c.3 == 7), "a chunk sent as they crossed came to {both.len()} columns, not 7")
+    println("ok near_sections")
+}
+
+// The packet of the chunk at `pos` as a player's queued, before it's encoded.
+fn pending_of(level: mut Level, pos: ChunkPos) -> Shared<PendingChunk> {
+    level.pump()
+    return match level.packet_deferred(pos, flat_world(), false) {
+        ChunkPacket.Pending(p) => Shared(p),
+        ChunkPacket.PendingShared { pending, .. } => pending.copy(),
+        _ => panic("a packet wasn't given deferred"),
+    }
+}
+
+// What `pending` sends as another but to a player near it, as its encoding gives it back.
+fn told(pending: Shared<PendingChunk>) -> List<ChunkReveal> {
+    var sec = List<u8>()
+    var hide = HideScratch()
+    var out = List<ChunkReveal>()
+    _ = encode_pending(pending, mut sec, mut hide, mut out)
+    return out
+}
+
+// The blocks a section's reveal sends, each as x, y, z and state, of the chunk at 0, 0.
+fn sends(r: SectionReveal) -> List<(BlockPos, u32)> {
+    return sends_packet(r.packet)
+}
+
+// The blocks a section update packet sends, as `sends` reads them.
+fn sends_packet(packet: Shared<List<u8>>) -> List<(BlockPos, u32)> {
+    var rd = Reader.new(packet.value.copy())
+    _ = rd.varint()!
+    let section = rd.i64()!
+    let sy = i32.wrap((section << 44) >> 44)
+    let n = rd.varint()!
+    var out = List<(BlockPos, u32)>()
+    for _ in 0..n {
+        let e = rd.varlong()!
+        let at = i32.wrap(e & 4095)
+        out.push((BlockPos { x: at >> 8, y: sy * 16 + (at & 15), z: (at >> 4) & 15 }, u32.wrap(e >> 12)))
+    }
+    return out
+}
+
+// With `near` (D2490), what a player near is sent, as the level keeps it: nothing till the
+// chunk's packet's encoded, then what its encoding gave back, with no block found on the tick
+// thread; a section a block changed in found again on the tick thread, as it is now, within the
+// budget given; a section a block changed in while the packet was away found again too, not taken
+// from it; and a packet of a chunk whose every section's known asks for nothing.
+fn near_cached() {
+    let f = facts()
+    let diamond = named(f, "diamond_ore")
+    let chest = named(f, "chest")
+    var level = near_level(f)
+    scene(f, mut level)
+    level.pump()
+    // Made as the first packet's queued.
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    var out = List<SectionReveal>()
+    var budget = 0
+    check(not level.reveal_column(0, 0, -4, -4, false, mut budget, mut out), String("a section was sent before its chunk's packet was queued"))
+    let first = pending_of(mut level, ChunkPos { x: 0, z: 0 })
+    check(not level.reveal_column(0, 0, -4, -4, false, mut budget, mut out), String("a section was sent before its chunk's packet told it"))
+    var back = told(first)
+    check(back.len() == 1, String("the packet gave nothing back"))
+    level.reveal_back(back.pop()!)
+    check(level.reveal_column(0, 0, -7, -1, false, mut budget, mut out), String("the column wasn't ready once its packet told it"))
+    check(out.len() == 1 and out[0].index == 0usize, "the column sent {out.len()} sections")
+    let blocks = sends(out[0])
+    check(shows(blocks, 5, -58, 2, diamond) and shows(blocks, 6, -58, 3, chest), String("the packet's reveal didn't send the pocket's blocks"))
+    check(blocks.len() == 2, "the packet's reveal sent {blocks.len()} blocks")
+    check(out[0].entities.len() == 1 and out[0].entities[0].0 == BlockPos { x: 6, y: -58, z: 3 }, String("the chest's block entity isn't sent after"))
+    // A block changed: found again here, as it is now.
+    set(mut level, 5, -58, 2, AIR_STATE)
+    out.clear()
+    check(not level.reveal_column(0, 0, -4, -4, false, mut budget, mut out), String("a changed section was sent with no budget"))
+    budget = 8
+    check(level.reveal_column(0, 0, -4, -4, false, mut budget, mut out) and budget == 7, String("a changed section wasn't found again within its budget"))
+    let now = sends(out[0])
+    check(not shown_at(now, 5, -58, 2) and shows(now, 6, -58, 3, chest), String("a changed section wasn't sent as it is now"))
+    // Every section known: its next packet asks for nothing.
+    check(told(pending_of(mut level, ChunkPos { x: 0, z: 0 })).is_empty(), String("a packet asked again for what's known"))
+    // A block changed while the packet's away: that section's found here, not taken from it.
+    set(mut level, 12, -62, 12, named(f, "granite"))
+    let second = pending_of(mut level, ChunkPos { x: 0, z: 0 })
+    set(mut level, 6, -58, 3, AIR_STATE)
+    back = told(second)
+    check(back.len() == 1, String("the second packet gave nothing back"))
+    level.reveal_back(back.pop()!)
+    out.clear()
+    budget = 0
+    check(not level.reveal_column(0, 0, -4, -4, false, mut budget, mut out), String("a section changed while its packet was away was taken from it"))
+    budget = 1
+    check(level.reveal_column(0, 0, -4, -4, false, mut budget, mut out) and out.is_empty(), String("the section changed while its packet was away isn't as it is now"))
+    println("ok near_cached")
+}
+
+// With `near` (D2490), an ore at a chunk's side, open to a shaft of daylight in the chunk beside,
+// is sent as it is, as one open to a shaft in its own chunk is; one at the side open to a dark
+// pocket in the chunk beside is sent as the ground.
+fn near_edge() {
+    let f = facts()
+    let registry = f.table.len()
+    let diamond = named(f, "diamond_ore")
+    var level = near_level(f)
+    fill(mut level, 9, -61, 2, 21, -52, 8, named(f, "stone"))
+    // The shafts, at 16 in the chunk beside and 12 in its own, and the pocket at 16, -58, 7.
+    fill(mut level, 16, -58, 4, 16, -52, 4, AIR_STATE)
+    fill(mut level, 12, -58, 4, 12, -52, 4, AIR_STATE)
+    set(mut level, 16, -58, 7, AIR_STATE)
+    set(mut level, 15, -58, 4, diamond)
+    set(mut level, 11, -58, 4, diamond)
+    set(mut level, 15, -58, 7, diamond)
+    let p = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(p.block(11, -58, 4) == diamond, String("the ore open to a shaft in its chunk wasn't sent as it is"))
+    check(p.block(15, -58, 4) == diamond, String("the ore at the side open to a shaft past it wasn't sent as it is"))
+    check(p.block(15, -58, 7) == named(f, "deepslate"), String("the ore at the side open to a dark pocket past it wasn't sent as the ground"))
+    println("ok near_edge")
+}
+
+// Without `ray`, `hide-ores` alone (D2490): what's covered is hidden, and an ore, a chest and a
+// spawner open to a dark pocket, far from any player, are sent as they are, the chest's and the
+// spawner's block entities with them, in the Overworld and in the Nether, which has no sky light;
+// nothing's kept for a player near, and no chunk's packet asks for it; breaking a cover sends
+// the block behind it as it is.
+fn normal_open() {
+    let f = facts()
+    let registry = f.table.len()
+    let deep = named(f, "deepslate")
+    let diamond = named(f, "diamond_ore")
+    let chest = named(f, "chest")
+    let spawner = named(f, "spawner")
+    var level = flat_level(f, true)
+    scene(f, mut level)
+    set(mut level, 6, -59, 2, spawner)
+    let p = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(p.block(4, -58, 4) == deep and p.block(2, -58, 2) == deep and not p.has_entity(2, -58, 2), String("a walled-in block wasn't hidden"))
+    check(p.block(5, -58, 2) == diamond, String("the diamond open to the dark pocket wasn't sent as it is"))
+    check(p.block(6, -58, 3) == chest and p.has_entity(6, -58, 3), String("the chest open to the dark pocket wasn't sent as it is"))
+    check(p.block(6, -59, 2) == spawner and p.has_entity(6, -59, 2), String("the spawner open to the dark pocket wasn't sent as it is"))
+    check(not level.ray_mode() and level.reveal_reach() == none, String("hide-ores alone tracks players near"))
+    check(level.reveal(0, -4, 0).is_empty(), String("hide-ores alone keeps what's near"))
+    check(told(pending_of(mut level, ChunkPos { x: 0, z: 0 })).is_empty(), String("a chunk's packet asked for what's near"))
+    _ = level.take_changes()
+    set(mut level, 5, -58, 4, AIR_STATE)
+    check(changed(mut level, 4, -58, 4), String("the diamond beside the broken granite wasn't sent as it is"))
+    check(sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry).block(4, -58, 4) == diamond, String("the diamond open now wasn't sent as it is"))
+    // The Nether: a chest, a spawner and ancient debris open, a debris walled in.
+    var nether = level_in(f, true, "minecraft:the_nether", false)
+    let debris = named(f, "ancient_debris")
+    let netherrack = named(f, "netherrack")
+    set(mut nether, 9, -60, 3, chest)
+    set(mut nether, 11, -60, 3, debris)
+    set(mut nether, 13, -60, 3, spawner)
+    fill(mut nether, 2, -60, 8, 6, -56, 12, netherrack)
+    set(mut nether, 4, -58, 10, debris)
+    let n = sent(mut nether, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(n.block(9, -60, 3) == chest and n.has_entity(9, -60, 3), String("the Nether's open chest wasn't sent as it is"))
+    check(n.block(11, -60, 3) == debris, String("the Nether's open debris wasn't sent as it is"))
+    check(n.block(13, -60, 3) == spawner and n.has_entity(13, -60, 3), String("the Nether's open spawner wasn't sent as it is"))
+    check(n.block(4, -58, 10) == netherrack, String("the Nether's walled-in debris wasn't sent as netherrack"))
+    println("ok normal_open")
+}
+
+// The cell a block at x, y, z has in its section, as a watch is told it.
+fn cell(x: i32, y: i32, z: i32) -> u16 {
+    return u16.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+}
+
+// With `ray` (D2490): the level says so, and near mode alone doesn't; a chunk's packet's encoding
+// gives back its sections' candidates, the pocket's diamond and chest, and what stops sight in
+// each section, which the level keeps for the watches' terrain; a watch stepped with eyes in the
+// pocket is shown both, sent as they are with the chest's block entity, and with eyes out of
+// sight above the granite hides them again after its grace, sent as the chunk's packet sends
+// them, without the block entity; a block shown that was mined since isn't sent again, and the
+// change is told the watches.
+fn rays() {
+    let f = facts()
+    let diamond = named(f, "diamond_ore")
+    let chest = named(f, "chest")
+    var plain = flat_level(f, true)
+    check(not plain.ray_mode(), String("near mode traces rays"))
+    var level = level_rays(f, true, "minecraft:overworld", true, true)
+    check(level.ray_mode(), String("the level doesn't trace rays"))
+    scene(f, mut level)
+    let first = pending_of(mut level, ChunkPos { x: 0, z: 0 })
+    var back = told(first)
+    check(back.len() == 1, String("the packet gave nothing back"))
+    let r = back.pop()!
+    check(r.solid.len() == 24usize, "the packet told what stops sight in {r.solid.len()} sections")
+    check(r.sections.len() == 1usize, "the packet gave back {r.sections.len()} sections")
+    let key = section_key(0, -4, 0)
+    var want = List<u16>()
+    want.push(cell(5, -58, 2))
+    want.push(cell(6, -58, 3))
+    check(r.sections[0].section == key, String("the section's place isn't packed as the watch has it"))
+    check(r.sections[0].cells == want, "the section's candidates are {r.sections[0].cells.len()}, not the pocket's two")
+    level.reveal_back(r)
+    let cells = level.reveal_cells(0, -4, 0) else panic("the level didn't keep the section's candidates")
+    check(cells == want, String("the level kept other candidates"))
+    var budget = 0
+    let view = level.ray_view(0, 0, mut budget) else panic("the level gave no terrain")
+    // The reach, from eyes in the pocket's section, walks the level's terrain once, and not again
+    // while nothing changes.
+    var reach = RayReach.new()
+    check(level.ray_wants(mut reach, key, 2, 1), String("a new reach didn't want to walk"))
+    let far = level.ray_far_view(0, 0, 2) else panic("the level gave no far terrain")
+    _ = reach.step(far, key, 1)
+    check(reach.reached(key), String("the reach doesn't show its own section"))
+    check(not level.ray_wants(mut reach, key, 2, 2), String("the reach wanted to walk with nothing changed"))
+    check(level.ray_terrain_bytes() > 0usize, String("the terrain says it holds nothing"))
+    // Eyes in the pocket see both.
+    var watch = RayWatch.new()
+    watch.add_section(key, cells)
+    check(watch.count() == 2usize, "the watch holds {watch.count()} candidates")
+    let seen = watch.step(view, RayEyes { x: 6.5, y: -57.5, z: 2.5, ahead: 0.0 }, 1, 100000000)
+    check(seen.show.len() == 2usize and seen.hide.is_empty(), "eyes in the pocket were shown {seen.show.len()} and hidden {seen.hide.len()}")
+    var ups = level.ray_updates(seen.show, seen.hide)
+    check(ups.len() == 1usize, "the shown went as {ups.len()} section updates")
+    let shown = sends(ups[0])
+    check(shows(shown, 5, -58, 2, diamond) and shows(shown, 6, -58, 3, chest) and shown.len() == 2usize, String("the shown weren't sent as they are"))
+    check(ups[0].entities.len() == 1 and ups[0].entities[0].0 == BlockPos { x: 6, y: -58, z: 3 }, String("the shown chest's block entity isn't sent after"))
+    // Eyes above the granite: out of sight, hidden again after the grace.
+    let above = RayEyes { x: 4.5, y: -50.5, z: 4.5, ahead: 0.0 }
+    var lost = watch.step(view, above, 2, 100000000)
+    check(lost.hide.is_empty(), String("the lost were hidden before their grace"))
+    var t = 3i64
+    while lost.hide.is_empty() and t < 200 {
+        lost = watch.step(view, above, t, 100000000)
+        t += 1
+    }
+    check(lost.hide.len() == 2usize and lost.show.is_empty(), "eyes above were hidden {lost.hide.len()} and shown {lost.show.len()}")
+    ups = level.ray_updates(lost.show, lost.hide)
+    check(ups.len() == 1usize and ups[0].entities.is_empty(), String("the hidden went with a block entity"))
+    let hidden = sends(ups[0])
+    let kept = level.reveal_hidden(0, -4, 0) else panic("the level kept no packet to hide the section again")
+    let p = sent(mut level, ChunkPos { x: 0, z: 0 }, false, f.table.len())
+    let (d1, d2) = (p.block(5, -58, 2), p.block(6, -58, 3))
+    // The kept packet, made on the codec thread, hides them as the chunk's packet does.
+    let again = sends_packet(kept)
+    check(again.len() == 2usize and shows(again, 5, -58, 2, d1) and shows(again, 6, -58, 3, d2), String("the kept packet doesn't hide the section's blocks as the chunk's packet does"))
+    check(shows(hidden, 5, -58, 2, d1) and shows(hidden, 6, -58, 3, d2) and d1 != diamond and d2 != chest, String("the hidden weren't sent as the chunk's packet sends them"))
+    // Mined since it was shown: not sent again; and the change told.
+    set(mut level, 5, -58, 2, AIR_STATE)
+    ups = level.ray_updates([(5, -58, 2)], [])
+    check(ups.is_empty(), String("a mined block was sent as shown"))
+    let changes = level.take_ray_changes()
+    var told_it = false
+    for (x, y, z, _) in changes {
+        if x == 5 and y == -58 and z == 2 {
+            told_it = true
+        }
+    }
+    check(told_it, String("the mined block wasn't told the watches"))
+    check(level.take_ray_changes().is_empty(), String("the changes were told twice"))
+    println("ok rays")
+}
+
+// With `ray` (D2490), in a dimension without sky light, where no block a player sees is lit by
+// the sky: what's open to the air is sent as it is but the containers, the spawners and the ores that aren't the
+// dimension's own surface ones, which are sent as another till a player comes near; what's
+// covered is hidden as anywhere.
+fn dark_dimensions() {
+    let f = facts()
+    let registry = f.table.len()
+    let chest = named(f, "chest")
+    let diamond = named(f, "diamond_ore")
+    // The End: an obsidian pillar, a gateway and a portal frame on the ground, a chest beside
+    // them, and a diamond walled in end stone.
+    var end = level_rays(f, true, "minecraft:the_end", false, true)
+    let end_stone = named(f, "end_stone")
+    let obsidian = named(f, "obsidian")
+    let gateway = named(f, "end_gateway")
+    let frame = named(f, "end_portal_frame")
+    fill(mut end, 3, -60, 3, 3, -55, 3, obsidian)
+    set(mut end, 6, -60, 3, gateway)
+    set(mut end, 6, -60, 6, frame)
+    set(mut end, 9, -60, 3, chest)
+    fill(mut end, 10, -60, 10, 14, -56, 14, end_stone)
+    set(mut end, 12, -58, 12, diamond)
+    let e = sent(mut end, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(e.block(3, -60, 3) == obsidian and e.block(3, -55, 3) == obsidian, String("the End's obsidian pillar wasn't sent as it is"))
+    check(e.block(6, -60, 3) == gateway, String("the End gateway wasn't sent as it is"))
+    check(e.block(6, -60, 6) == frame, String("the End portal frame wasn't sent as it is"))
+    check(e.block(9, -60, 3) == AIR_STATE and not e.has_entity(9, -60, 3), String("the End's open chest wasn't sent as air"))
+    check(e.block(12, -58, 12) == end_stone, String("the End's covered diamond wasn't sent as end stone"))
+    // The Nether: a bastion's gilded blackstone, lanterns and chest, and ancient debris, open.
+    var nether = level_rays(f, true, "minecraft:the_nether", false, true)
+    let gilded = named(f, "gilded_blackstone")
+    let lantern = named(f, "lantern")
+    let soul = named(f, "soul_lantern")
+    let debris = named(f, "ancient_debris")
+    set(mut nether, 3, -60, 3, gilded)
+    set(mut nether, 5, -60, 3, lantern)
+    set(mut nether, 7, -60, 3, soul)
+    set(mut nether, 9, -60, 3, chest)
+    set(mut nether, 11, -60, 3, debris)
+    set(mut nether, 13, -60, 3, named(f, "nether_quartz_ore"))
+    let n = sent(mut nether, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(n.block(3, -60, 3) == gilded, String("the Nether's gilded blackstone wasn't sent as it is"))
+    check(n.block(5, -60, 3) == lantern and n.block(7, -60, 3) == soul, String("the Nether's lanterns weren't sent as they are"))
+    check(n.block(13, -60, 3) == named(f, "nether_quartz_ore"), String("the Nether's open quartz wasn't sent as it is"))
+    check(n.block(9, -60, 3) == AIR_STATE and not n.has_entity(9, -60, 3), String("the bastion's open chest wasn't sent as air"))
+    check(n.block(11, -60, 3) == named(f, "netherrack"), String("the open ancient debris wasn't sent as netherrack"))
+    let near = nether.reveal(0, -4, 0)
+    check(shows(near, 9, -60, 3, chest) and shows(near, 11, -60, 3, debris), String("the Nether's chest and debris weren't sent a player near"))
+    check(not shown_at(near, 3, -60, 3) and not shown_at(near, 5, -60, 3), String("what the Nether sends as it is was sent a player near again"))
+    println("ok dark_dimensions")
+}
+
+fn off() {
+    let f = facts()
+    let registry = f.table.len()
+    var level = flat_level(f, false)
+    scene(f, mut level)
+    let p = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+    check(p.block(4, -58, 4) == named(f, "diamond_ore") and p.block(2, -58, 2) == named(f, "chest") and p.has_entity(2, -58, 2), String("a level without anti-xray hid blocks"))
+    println("ok off")
+}
+
+fn settings() {
+    let s = Settings.parse(true, String(" Diamond_Ore, minecraft:chest,, "))
+    check(s.hidden == [String("minecraft:diamond_ore"), String("minecraft:chest")], String("the hidden blocks weren't read with their namespace"))
+    let over = s.for_dimension(String("minecraft:overworld")) else panic("the Overworld hides nothing")
+    check(over.extra == s.hidden and over.low == "minecraft:deepslate" and over.high == "minecraft:stone", String("the Overworld's settings"))
+    let nether = s.for_dimension(String("minecraft:the_nether")) else panic("the Nether hides nothing")
+    check(nether.high == "minecraft:netherrack", String("the Nether's settings"))
+    let end = Settings.parse(true, String("")).for_dimension(String("minecraft:the_end")) else panic("the End hides nothing")
+    check(end.high == "minecraft:end_stone" and end.extra.is_empty(), String("the End's settings"))
+    if let _ = Settings.parse(false, String("diamond_ore")).for_dimension(String("minecraft:overworld")) {
+        panic("off hides blocks")
+    }
+    println("ok settings")
+}
+
+// Whether `changes` hold the block at x, y, z as `state`.
+fn holds_change(changes: List<SectionChanges>, x: i32, y: i32, z: i32, state: u32) -> bool {
+    let want = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+    for c in changes {
+        if c.chunk.x != x >> 4 or c.chunk.z != z >> 4 or c.section_y != y >> 4 {
+            continue
+        }
+        for i in 0usize..c.places.len() {
+            if c.places[i] == want and c.states[i] == state {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A chunk that's held but doesn't tick, as one past the simulation distance a wider view sends
+// (D2490): a block set in it, and a diamond in it a block broken in the ticking chunk beside
+// uncovers, go to the players who have it, and are dropped for a chunk no one has, as vanilla
+// drops them all; the changes of the chunks that tick are as they were.
+fn held_unticked() {
+    let f = facts()
+    let stone = named(f, "stone")
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level(f, true)
+    // The first chunk east of the spawn that's held but doesn't tick, beside one that does.
+    var cx = 0
+    while level.sendable(ChunkPos { x: cx + 1, z: 0 }) {
+        cx += 1
+    }
+    check(level.sendable(ChunkPos { x: cx, z: 0 }) and cx < SPAWN_RADIUS + 1, String("no ticking chunk beside one that doesn't tick"))
+    let edge = (cx + 1) * 16
+    // Made first, as a server's first chunk packet makes it before any block's sent.
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    // Stone across the side, a diamond on the far side's first column walled in.
+    fill(mut level, edge - 3, -60, 2, edge + 2, -56, 6, stone)
+    set(mut level, edge, -58, 4, diamond)
+    _ = level.take_changes()
+    _ = level.take_held_changes(OpenHashSet<i64>())
+    var watched = OpenHashSet<i64>()
+    watched.insert(ChunkPos { x: cx + 1, z: 0 }.pack())
+    // Broken in the ticking chunk: the diamond beside, in the one that doesn't tick, is sent as it is.
+    set(mut level, edge - 1, -58, 4, AIR_STATE)
+    check(level.has_held_changes(), String("the diamond uncovered in a chunk that doesn't tick wasn't marked"))
+    let held = level.take_held_changes(watched)
+    check(holds_change(held, edge, -58, 4, diamond), String("the diamond uncovered in a chunk that doesn't tick wasn't sent as it is"))
+    check(changed(mut level, edge - 1, -58, 4), String("the block broken in the ticking chunk wasn't sent"))
+    // Set in the chunk that doesn't tick: to those who have it, never among the ticking chunks'.
+    set(mut level, edge + 1, -57, 4, AIR_STATE)
+    check(not changed(mut level, edge + 1, -57, 4), String("a block set in a chunk that doesn't tick went with the ticking chunks'"))
+    check(holds_change(level.take_held_changes(watched), edge + 1, -57, 4, AIR_STATE), String("a block set in a chunk that doesn't tick wasn't sent to those who have it"))
+    // No one has it: dropped.
+    set(mut level, edge + 2, -57, 4, AIR_STATE)
+    check(level.take_held_changes(OpenHashSet<i64>()).is_empty(), String("a chunk no one has gave changes"))
+    check(not level.has_held_changes(), String("the changes of a chunk no one has were kept"))
+    println("ok held_unticked")
+}
+
+// A block set by `fill`'s own path, `fill_set_block`, in a chunk that's held but doesn't tick
+// (D2490): sent to the players who have it, and the diamond it uncovers beside it sent as it is,
+// as a block set any other way is (`held_unticked`).
+fn fill_unticked() {
+    let f = facts()
+    let stone = named(f, "stone")
+    let diamond = named(f, "diamond_ore")
+    var level = flat_level(f, true)
+    var cx = 0
+    while level.sendable(ChunkPos { x: cx + 1, z: 0 }) {
+        cx += 1
+    }
+    check(level.sendable(ChunkPos { x: cx, z: 0 }) and cx < SPAWN_RADIUS + 1, String("no ticking chunk beside one that doesn't tick"))
+    let edge = (cx + 1) * 16
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    // Stone in the chunk that doesn't tick, a diamond walled in it.
+    fill(mut level, edge + 1, -60, 2, edge + 5, -56, 6, stone)
+    set(mut level, edge + 3, -58, 4, diamond)
+    _ = level.take_changes()
+    _ = level.take_held_changes(OpenHashSet<i64>())
+    var watched = OpenHashSet<i64>()
+    watched.insert(ChunkPos { x: cx + 1, z: 0 }.pack())
+    // The stone beside it filled with air, as `fill` sets it.
+    let env = level.shared_env() else panic("the level has no env")
+    var row = FillRow {}
+    check(level.fill_set_block(env.value, edge + 2, -58, 4, AIR_STATE, UPDATE_ALL, UPDATE_LIMIT, mut row), String("the fill's block wasn't set"))
+    check(level.has_held_changes(), String("a block filled in a chunk that doesn't tick wasn't marked"))
+    let held = level.take_held_changes(watched)
+    check(holds_change(held, edge + 2, -58, 4, AIR_STATE), String("a block filled in a chunk that doesn't tick wasn't sent to those who have it"))
+    check(holds_change(held, edge + 3, -58, 4, diamond), String("the diamond a fill uncovered in a chunk that doesn't tick wasn't sent as it is"))
+    println("ok fill_unticked")
+}
+
+// A flat chunk as saved, its blocks at the local x, y, z of `blocks` set to their states.
+fn saved_flat(blocks: List<(i32, i32, i32, u32)>) -> SavedChunk {
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = flat_chunk().chunk.copy()
+    for (x, y, z, st) in blocks {
+        _ = chunk.set_block(table, x, y, z, st)
+    }
+    var sources = SkySources.new(-64)
+    sources.fill_from(chunk, LightStates.new())
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for _ in 0..26 {
+        sky.push(none)
+        block.push(none)
+    }
+    return SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false, whole: true, rest: none }
+}
+
+// Stone from local 13, -60, 2 to 15, -56, 6, a diamond walled in at 15, -58, 4 on the east side.
+fn walled_east(stone: u32, diamond: u32) -> List<(i32, i32, i32, u32)> {
+    var out = List<(i32, i32, i32, u32)>()
+    for y in -60..-55 {
+        for z in 2..7 {
+            for x in 13..16 {
+                out.push((x, y, z, if x == 15 and y == -58 and z == 4 { diamond } else { stone }))
+            }
+        }
+    }
+    return out
+}
+
+// A chunk's packet made while the chunk beside isn't held takes that side as covering, as at a
+// server's start; once the chunk beside comes and leaves a block on the side open, that block's
+// sent as it is to those who have the chunk (D2490). The last chunk read east of the spawn, read
+// as saved with a diamond on its east side, and the one beyond it, which isn't read till later.
+fn edge_late() {
+    let f = facts()
+    let registry = f.table.len()
+    let diamond = named(f, "diamond_ore")
+    let last = SPAWN_RADIUS + 1
+    var level = level_read(f, true, "minecraft:overworld", true, false, some(saved_flat(walled_east(named(f, "stone"), diamond))))
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    let edge = (last + 1) * 16
+    let pos = ChunkPos { x: last, z: 0 }
+    var watched = OpenHashSet<i64>()
+    watched.insert(pos.pack())
+    let before = level.edge_counts()
+    let first = sent(mut level, pos, false, registry)
+    check(first.block(edge - 1, -58, 4) != diamond, String("the diamond beside a chunk that isn't held was sent as it is"))
+    check(level.edge_counts().owed_held > before.owed_held, String("the side of a held chunk sent while the chunk beside wasn't held wasn't counted owed"))
+    _ = level.take_changes()
+    _ = level.take_held_changes(OpenHashSet<i64>())
+    // Nothing's sent while the chunk beside isn't held.
+    level.repair_edges()
+    check(not holds_change(level.take_held_changes(watched), edge - 1, -58, 4, diamond) and not changed(mut level, edge - 1, -58, 4), String("a side was repaired before the chunk beside came"))
+    // The chunk beside comes, flat: air beside the diamond.
+    let beside = ChunkPos { x: last + 1, z: 0 }
+    _ = level.set_forced(beside, true)
+    _ = level.read_chunk(beside, [], Loaded.Generate, [])
+    level.pump()
+    level.repair_edges()
+    let shown = holds_change(level.take_held_changes(watched), edge - 1, -58, 4, diamond) or changed(mut level, edge - 1, -58, 4)
+    check(shown, String("the diamond the chunk beside left open once it came wasn't sent as it is"))
+    let after = level.edge_counts()
+    check(after.arrivals > before.arrivals and after.sides == before.sides + 1u64 and after.blocks > before.blocks, String("the repair wasn't counted: arrivals, a side and its blocks"))
+    // Once only.
+    level.repair_edges()
+    check(not holds_change(level.take_held_changes(watched), edge - 1, -58, 4, diamond) and not changed(mut level, edge - 1, -58, 4), String("a side was repaired twice"))
+    println("ok edge_late")
+}
+
+// As `edge_late`, with `ray` (D2490): the chunk beside comes with a sealed pocket of air beside the
+// diamond, which no daylight reaches, so the diamond the repair finds open is traced and dark: it's
+// withheld for the players near it and their watches, not sent to everyone with its chunk.
+fn edge_late_dark() {
+    let f = facts()
+    let registry = f.table.len()
+    let stone = named(f, "stone")
+    let diamond = named(f, "diamond_ore")
+    let last = SPAWN_RADIUS + 1
+    var level = level_read(f, true, "minecraft:overworld", true, true, some(saved_flat(walled_east(stone, diamond))))
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    let edge = (last + 1) * 16
+    let pos = ChunkPos { x: last, z: 0 }
+    var watched = OpenHashSet<i64>()
+    watched.insert(pos.pack())
+    let first = sent(mut level, pos, false, registry)
+    check(first.block(edge - 1, -58, 4) != diamond, String("the diamond beside a chunk that isn't held was sent as it is"))
+    _ = level.take_changes()
+    _ = level.take_held_changes(OpenHashSet<i64>())
+    // The chunk beside comes as saved: stone round a pocket of air at its local 0, -58, 4, beside
+    // the diamond.
+    var pocket = List<(i32, i32, i32, u32)>()
+    for y in -60..-55 {
+        for z in 2..7 {
+            for x in 0..3 {
+                if not (x == 0 and y == -58 and z == 4) {
+                    pocket.push((x, y, z, stone))
+                }
+            }
+        }
+    }
+    let beside = ChunkPos { x: last + 1, z: 0 }
+    _ = level.set_forced(beside, true)
+    _ = level.read_chunk(beside, [], Loaded.Saved(saved_flat(pocket)), [])
+    level.pump()
+    level.repair_edges()
+    var withheld = false
+    for (x, y, z, st) in level.take_withheld() {
+        if x == edge - 1 and y == -58 and z == 4 and st == diamond {
+            withheld = true
+        }
+    }
+    check(withheld, String("the traced diamond the chunk beside left open in the dark wasn't withheld"))
+    check(not holds_change(level.take_held_changes(watched), edge - 1, -58, 4, diamond) and not changed(mut level, edge - 1, -58, 4), String("the traced diamond the chunk beside left open in the dark was sent to everyone with its chunk"))
+    println("ok edge_late_dark")
+}
+
+// How the block change at x, y, z is among `changes`: 0 not there, 1 there for its section's
+// candidates alone, 2 there for the watches' lines too.
+fn told_as(changes: List<(i32, i32, i32, bool)>, x: i32, y: i32, z: i32) -> i32 {
+    for (cx, cy, cz, lines) in changes {
+        if cx == x and cy == y and cz == z {
+            return if lines { 2 } else { 1 }
+        }
+    }
+    return 0
+}
+
+// With `ray` (D2490), the block changes the watches are told: a state of the same block that
+// changes neither what stops sight nor a candidate, water at another level beside a diamond, is
+// told no one, so the section's candidates aren't found again and its proof stays; air a fluid
+// flows into, and the fluid gone again, is told for the section's candidates alone, as what the
+// diamond is sent as beside it and the light at it may change, but no line is looked at again;
+// stone broken beside it, which stopped sight, is told for the lines too.
+fn quiet_changes() {
+    let f = facts()
+    let stone = named(f, "stone")
+    let water = named(f, "water")
+    let diamond = named(f, "diamond_ore")
+    var level = near_level(f)
+    check(level.anti_xray() != none, String("the level has no anti-xray"))
+    // A diamond in stone, open on its east to a pocket of air.
+    fill(mut level, 0, -60, 0, 6, -56, 6, stone)
+    set(mut level, 3, -58, 3, diamond)
+    set(mut level, 4, -58, 3, AIR_STATE)
+    _ = level.take_ray_changes()
+    check(told_as(level.take_ray_changes(), 4, -58, 3) == 0, String("a change was told twice"))
+    // Water flows into the pocket.
+    set(mut level, 4, -58, 3, water)
+    check(told_as(level.take_ray_changes(), 4, -58, 3) == 1, String("air water flowed into wasn't told for its section's candidates alone"))
+    // The water at another level.
+    let skipped = level.ray_changes_skipped()
+    set(mut level, 4, -58, 3, water + 1u32)
+    check(level.take_ray_changes().is_empty(), String("water at another level beside a diamond was told the watches"))
+    check(level.ray_changes_skipped() == skipped + 1u64, String("the change told no one wasn't counted"))
+    // Gone again.
+    set(mut level, 4, -58, 3, AIR_STATE)
+    check(told_as(level.take_ray_changes(), 4, -58, 3) == 1, String("water gone to air wasn't told for its section's candidates alone"))
+    // Stone beside the diamond broken.
+    set(mut level, 3, -58, 4, AIR_STATE)
+    check(told_as(level.take_ray_changes(), 3, -58, 4) == 2, String("stone broken beside a diamond wasn't told for the lines"))
+    // The diamond itself mined.
+    set(mut level, 3, -58, 3, AIR_STATE)
+    check(told_as(level.take_ray_changes(), 3, -58, 3) == 2, String("a mined diamond wasn't told for the lines"))
+    println("ok quiet_changes")
+}
+
+// Sculk, a sculk vein and an amethyst block in a closed room no daylight reaches, beside a
+// budding amethyst, and sculk walled in: with ray tracing the three are sent as they are, as
+// they're hidden only where covered, and the budding amethyst, traced, isn't; the walled-in
+// sculk is sent as the ground with ray tracing and without (D2490).
+fn sculk_open() {
+    for ray in [false, true] {
+        let f = facts()
+        let registry = f.table.len()
+        let sculk = named(f, "sculk")
+        // A vein on the floor, as one needs a face to stay.
+        let vein = match f.with_bool(named(f, "sculk_vein"), String("down"), true) {
+            ok(st) => st,
+            err(_) => panic("a sculk vein has no down"),
+        }
+        let amethyst = named(f, "amethyst_block")
+        let budding = named(f, "budding_amethyst")
+        var level = level_rays(f, true, "minecraft:overworld", true, ray)
+        fill(mut level, 0, -61, 0, 12, -53, 12, named(f, "stone"))
+        fill(mut level, 3, -59, 3, 9, -55, 9, AIR_STATE)
+        set(mut level, 4, -59, 4, sculk)
+        set(mut level, 5, -59, 4, vein)
+        set(mut level, 6, -59, 4, amethyst)
+        set(mut level, 7, -59, 4, budding)
+        set(mut level, 11, -57, 6, sculk)
+        let p = sent(mut level, ChunkPos { x: 0, z: 0 }, false, registry)
+        let mode = if ray { "with ray tracing" } else { "without it" }
+        check(p.block(4, -59, 4) == sculk, "the sculk in the dark room was sent as {p.block(4, -59, 4)}, {mode}")
+        check(p.block(5, -59, 4) == vein, "the sculk vein in the dark room was sent as {p.block(5, -59, 4)}, not {vein}, {mode}")
+        check(p.block(6, -59, 4) == amethyst, "the amethyst block in the dark room was sent as {p.block(6, -59, 4)}, {mode}")
+        check((p.block(7, -59, 4) == budding) != ray, "the budding amethyst in the dark room was sent as {p.block(7, -59, 4)}, {mode}")
+        check(p.block(11, -57, 6) != sculk, "the walled-in sculk was sent as it is, {mode}")
+    }
+    println("ok sculk_open")
+}
+
+pub fn main() {
+    settings()
+    sculk_open()
+    near_sections()
+    hidden_and_shown()
+    near_daylight()
+    near_cached()
+    near_edge()
+    dark_dimensions()
+    beside_chunks()
+    normal_open()
+    held_unticked()
+    fill_unticked()
+    edge_late()
+    edge_late_dark()
+    rays()
+    quiet_changes()
+    off()
+    println("ok")
+}

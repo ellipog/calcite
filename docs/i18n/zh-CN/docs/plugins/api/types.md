@@ -349,6 +349,21 @@ description: calcite_v1 的枚举及批量记录布局。
 | `main` | 0 | 主手。 |
 | `off` | 1 | 副手。 |
 
+### ResourcePackAction
+
+客户端报告的资源包状态。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | 资源包已加载。 |
+| `declined` | 1 | 客户端拒绝了资源包。 |
+| `failed_download` | 2 | 下载失败。 |
+| `accepted` | 3 | 客户端接受了资源包。 |
+| `downloaded` | 4 | 下载已完成。 |
+| `invalid_url` | 5 | URL 无效。 |
+| `failed_reload` | 6 | 加载已下载的资源包失败。 |
+| `discarded` | 7 | 客户端丢弃了资源包。 |
+
 ### VirtualInteractAction
 
 玩家尝试对假实体执行的操作。

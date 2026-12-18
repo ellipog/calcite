@@ -61,10 +61,10 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `unsupported`。 |
-| `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。需要 `world_write`。 | `unsupported`。 |
+| `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `stale_handle`, `out_of_region`。 |
+| `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。需要 `world_write`。 | `stale_handle`, `out_of_region`, `denied`。 |
 
-宿主尚未实现：`entity_nbt_read`、`entity_nbt_merge`。它们返回 `unsupported`。
+读取包含玩家的 NBT 和自定义实体保留的键。合并会保留实体的 UUID，与命令一样不能修改玩家。选择器接受已注册的类型，例如 `@e[type=my_plugin:wisp]`。如果保留键与自定义数据槽同名，且其值符合该槽的编解码器，就用该值填充数据槽。
 
 ## 自定义实体类型 {#custom-entity-types}
 

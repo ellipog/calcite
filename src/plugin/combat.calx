@@ -9,7 +9,9 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{COOLDOWN_IN_SIZE, CooldownIn, CooldownOut, DAMAGE_IN_SIZE, DAMAGE_SOURCE_SIZE, DamageIn, DamageSource, ENTITY_SNAPSHOT_SIZE, EntitySnapshot}
 import plugin.abi_v1.{HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, HIT_COOLDOWN_IGNORE, KNOCKBACK_IN_SIZE, KnockbackIn, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY}
 import plugin.abi_v1.{PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_KNOCKBACK, Vec3}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD}
 import plugin.stats.{SLOT_COMBAT_ATTACK_STRENGTH, SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE, SLOT_COMBAT_KNOCKBACK}
+import plugin.stats.{SLOT_COMBAT_SHIELD}
 import std.bytes.{f32_le, put_f32_le, put_u32_le, u32_le}
 import world.damage.{BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_RESISTANCE, Damage, DamageTypes, IS_EXPLOSION, IS_PROJECTILE, NO_KNOCKBACK}
 import world.entity_data.{CROUCHING_FLAG, GLOWING_FLAG, INVISIBLE_FLAG, SPRINTING_FLAG}
@@ -18,7 +20,7 @@ import world.living.{Knock, Reductions, Victim, cooldown_rule, knock_motion, red
 /// The `combat` ops this server runs, as bits `1 << op`.
 pub const COMBAT_RUNS: u32 = COMBAT_NAMED
 /// How many `combat` ops the ABI names, its last op's ID and one.
-pub const COMBAT_OPS: u32 = PROVIDER_COMBAT_OP_KNOCKBACK + 1
+pub const COMBAT_OPS: u32 = PROVIDER_COMBAT_OP_SHIELD + 1
 /// Every `combat` op the ABI names, as bits.
 pub const COMBAT_NAMED: u32 = (1u32 << COMBAT_OPS) - 1
 
@@ -55,6 +57,7 @@ pub fn op_handler(op: u32) -> (str, usize) {
     if op == PROVIDER_COMBAT_OP_DAMAGE { return ("combat.damage", SLOT_COMBAT_DAMAGE) }
     if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH { return ("combat.attack_strength", SLOT_COMBAT_ATTACK_STRENGTH) }
     if op == PROVIDER_COMBAT_OP_KNOCKBACK { return ("combat.knockback", SLOT_COMBAT_KNOCKBACK) }
+    if op == PROVIDER_COMBAT_OP_SHIELD { return ("combat.shield", SLOT_COMBAT_SHIELD) }
     return ("combat.invulnerability", SLOT_COMBAT_COOLDOWN)
 }
 
@@ -229,6 +232,13 @@ pub fn knock_of(k: KnockbackIn) -> Knock {
 /// Vanilla's answer to the op `op` from `input` alone, as a plugin's `provider_call_vanilla`
 /// gets it; none where `input` isn't that op's whole input.
 pub fn vanilla_answer(op: u32, input: List<u8>) -> List<u8>? {
+    if op == PROVIDER_COMBAT_OP_SHIELD {
+        let (warded, seconds) = shield_fallback(input) else return none
+        var out = List<u8>()
+        put_f32_le(mut out, warded)
+        put_f32_le(mut out, seconds)
+        return some(out)
+    }
     if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH {
         if input.len() < 4 or u32_le(input, 0) != op { return none }
         return vanilla_attack_strength(input)
@@ -304,6 +314,12 @@ pub fn answer_in_range(op: u32, input: List<u8>, out: List<u8>) -> bool {
     if op == PROVIDER_COMBAT_OP_DAMAGE { return damage_answer(out) != none }
     if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH { return attack_strength_answer(out) != none }
     if op == PROVIDER_COMBAT_OP_KNOCKBACK { return knockback_answer(out) != none }
+    if op == PROVIDER_COMBAT_OP_SHIELD {
+        let fields = strength_fields(input, 4) else return false
+        let Tag.Float(damage) = fields.find(String("damage")) else return false
+        let fallback = shield_fallback(input) else return false
+        return shield_answer(out, damage, fallback) != none
+    }
     if op == PROVIDER_COMBAT_OP_INVULNERABILITY {
         let head = 4 + ENTITY_SNAPSHOT_SIZE + DAMAGE_SOURCE_SIZE
         if input.len() != head + COOLDOWN_IN_SIZE { return false }
@@ -311,4 +327,39 @@ pub fn answer_in_range(op: u32, input: List<u8>, out: List<u8>) -> bool {
         return cooldown_answer(out, c.amount, c.last_hurt) != none
     }
     return false
+}
+
+pub fn shield_input(victim: u64, damage: f32, angle: f64, reductions: List<JavaHashMap<String, Tag>>, warded: f32, seconds: f32) -> List<u8>? {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("victim"), Tag.Long(i64.wrap(victim)))
+    fields.insert(String("damage"), Tag.Float(damage))
+    fields.insert(String("angle"), Tag.Double(angle))
+    fields.insert(String("reductions"), Tag.List(reductions.map(|r| Tag.Compound(r.copy()))))
+    fields.insert(String("blocked"), Tag.Float(warded))
+    fields.insert(String("disable_seconds"), Tag.Float(seconds))
+    var input = List<u8>()
+    put_u32_le(mut input, PROVIDER_COMBAT_OP_SHIELD)
+    if let err(_) = Tag.Compound(fields).write_any(mut input) { return none }
+    return some(input)
+}
+
+fn shield_fallback(input: List<u8>) -> (f32, f32)? {
+    if input.len() < 4 or u32_le(input, 0) != PROVIDER_COMBAT_OP_SHIELD { return none }
+    let fields = strength_fields(input, 4) else return none
+    let Tag.Long(_) = fields.find(String("victim")) else return none
+    let Tag.Float(damage) = fields.find(String("damage")) else return none
+    let Tag.Double(_) = fields.find(String("angle")) else return none
+    let Tag.List(_) = fields.find(String("reductions")) else return none
+    let Tag.Float(warded) = fields.find(String("blocked")) else return none
+    let Tag.Float(seconds) = fields.find(String("disable_seconds")) else return none
+    if not damage.is_finite() or damage <= 0.0f32 or not warded.is_finite() or warded < 0.0f32 or warded > damage or not seconds.is_finite() or seconds < 0.0f32 { return none }
+    return some((warded, seconds))
+}
+
+pub fn shield_answer(out: List<u8>, damage: f32, vanilla: (f32, f32)) -> (f32, f32)? {
+    if out.len() != 8 { return none }
+    let warded = f32_le(out, 0)
+    let seconds = f32_le(out, 4)
+    if not warded.is_finite() or warded < 0.0f32 or warded > damage or not seconds.is_finite() or seconds < 0.0f32 or (seconds > 60.0f32 and (warded, seconds) != vanilla) { return none }
+    return some((warded, seconds))
 }
