@@ -325,7 +325,9 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 - `damage`，操作 0，在攻击生效后调用。它用小端序 `f32` 回答留给伤害吸收和生命值的伤害。
 - `knockback`，操作 3，在攻击每次推开受击者时调用：受伤本身的推开、攻击的额外推开、横扫攻击的推开、弹射物因其武器造成的推开，以及攻击被玩家的盾牌挡下一部分时玩家受到的推开。爆炸也会为它推开的每个活着的实体询问这个操作。输入中的 `KnockbackIn` 说明这是哪种推开、力度多大、受击者能抵抗多少以及推开的方向；原版随机抽取的方向已经抽好。它用 `Vec3` 回答受击者的新速度。
 
-操作 1 `attack_strength` 仅在玩家近战时调用，时机在目标进入受伤流程之前。它按攻击者匹配 `minecraft:player` 调用链，而不按受击者的类型匹配。`damage` 替换计算好的基础伤害，横扫伤害也使用这个值；单独计算的附魔伤害仍遵循原版。`sweep` 和 `critical` 分别覆盖横扫和暴击判定。生物近战不调用此操作。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+操作 1 `attack_strength` 在玩家和生物近战时调用，时机在目标进入受伤流程之前。它按攻击者的类型匹配调用链，而不是按受击者的类型。`damage` 替换计算好的基础伤害，单独计算的附魔伤害仍遵循原版。玩家的 `sweep` 和 `critical` 覆盖横扫和暴击判定，横扫使用替换后的基础伤害。生物没有这些判定，所以这两个字段在输入中均为零，响应中的值会被忽略。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+
+`sweep`（操作 5）可以跳过次要目标，或修改附魔与攻击强度缩放前的基础伤害，但不能添加目标或绕过队伍和 PvP 规则。
 
 操作 4 `shield` 在格挡资格检查后、物品磨损前使用防御方玩家的链。它可以更改格挡伤害和禁用的基础时长。磨损、攻击方反应、推力、冷却和声音仍由服务器处理。
 
@@ -404,7 +406,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然生成器和特殊生成器。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`、4 `shield` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`、4 `shield`、5 `sweep` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 由服务器控制且已被提供器声明的生物在碰撞前的移动。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水和熔岩的计划扩散。见[流体规则](#fluid-rules)。 |
@@ -417,7 +419,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`attack_strength`、`invulnerability`、`knockback`、`shield` 和 `sweep` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
 
 为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。矿车及区块生成时的刷怪不在此范围内。
 
