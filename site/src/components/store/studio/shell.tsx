@@ -8,7 +8,7 @@ import { usePathname } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { stripLocale } from '@/lib/i18n/config';
 import type { StoreDict } from '@/lib/i18n/store-en';
-import { ApiError, session as loadSession, SIGN_IN, type Account, type Session } from '@/lib/store/admin';
+import { ApiError, session as loadSession, signInTo, type Account, type Session } from '@/lib/store/admin';
 import { STORE_BASE, STUDIO } from '@/lib/store/config';
 import {
 	drafts as loadDrafts,
@@ -196,9 +196,10 @@ export function StudioShell({ children }: { children: ReactNode }) {
 				)}
 			</div>
 			{state.kind === 'out' && (
-				<div className="connect">
-					<a className="action" href={SIGN_IN}>
-						{d.admin.signIn} <Icon name="arrow" />
+				<div className="creator-entry">
+					<h2>{s.publishFirst}</h2>
+					<a className="action" href={signInTo(href(path || STUDIO))}>
+						{s.signIn} <Icon name="arrow" />
 					</a>
 				</div>
 			)}

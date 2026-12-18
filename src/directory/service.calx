@@ -56,7 +56,7 @@ import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Rou
 import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
-import directory.sign_in.{SignIn, token_of, unanswered, user_of}
+import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
 import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data}
 import plugin.directory_featured.{Event, Shelf, ShelfProblem, event_of, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
@@ -1074,6 +1074,7 @@ struct Call {
     at: Parked
     call: http.Request
     user: bool
+    return_to: String
 }
 
 // A CI upload waiting for the key set, and whether its token has been retried after a fetch.
@@ -2192,7 +2193,9 @@ impl Loop {
             return
         }
         let go = Response.redirect(started.location.copy()).with_header(String("Cache-Control"), String("no-store"))
-        let res = go.with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, started.state.copy(), self.secure, SIGN_IN_SECONDS))
+        let return_to = store_return(param(form_decode(at.req.query.copy()), "return_to"))
+        let kept = if return_to.is_empty() { started.state.copy() } else { "{started.state}~{return_to}" }
+        let res = go.with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, kept, self.secure, SIGN_IN_SECONDS))
         self.send(at, res)
     }
 
@@ -2205,7 +2208,9 @@ impl Loop {
         let code = param(q.copy(), "code")
         let state = param(q.copy(), "state")
         let kept = cookie(at.req.header(String("Cookie")), SIGN_IN_COOKIE) ?? String()
-        if code.is_empty() or state.is_empty() or not compare_digest(kept.to_bytes(), state.to_bytes()) {
+        let end = kept.find("~") ?? kept.len()
+        let return_to = if end == kept.len() { String() } else { store_return(kept[end + 1..].copy()) }
+        if code.is_empty() or state.is_empty() or not compare_digest(kept[..end].copy().to_bytes(), state.to_bytes()) {
             self.sign_in_failed(at, if param(q.copy(), "error").is_empty() { String("the state or code is missing or isn't this browser's") } else { "the provider answered {escaped(param(q.copy(), "error"))}" })
             return
         }
@@ -2229,7 +2234,7 @@ impl Loop {
         }
         let call = self.sign_in.exchange(code, verifier)
         call.wake_on(self.waker)
-        self.calls.push(Call { at: at, call: call, user: false })
+        self.calls.push(Call { at: at, call: call, user: false, return_to: return_to })
     }
 
     fn sign_in_failed(mut self, at: own Parked, detail: String) {
@@ -2260,20 +2265,20 @@ impl Loop {
                     ok(token) => {
                         let next = self.sign_in.user(token)
                         next.wake_on(self.waker)
-                        self.calls.push(Call { at: c.at, call: next, user: true })
+                        self.calls.push(Call { at: c.at, call: next, user: true, return_to: c.return_to })
                     },
                     err(why) => self.sign_in_failed(c.at, why),
                 }
                 continue
             }
             match user_of(resp) {
-                ok((account, login)) => self.signed_in(c.at, account, login, now),
+                ok((account, login)) => self.signed_in(c.at, account, login, now, c.return_to),
                 err(why) => self.sign_in_failed(c.at, why),
             }
         }
     }
 
-    fn signed_in(mut self, at: own Parked, account: Account, login: String?, now: i64) {
+    fn signed_in(mut self, at: own Parked, account: Account, login: String?, now: i64, return_to: own String) {
         if let l = login {
             if let err(e) = self.db.set_login(account.copy(), l) {
                 self.note("{e}")
@@ -2287,7 +2292,8 @@ impl Loop {
                 return
             },
         }
-        let home = Response.redirect(self.settings.public_url.copy()).with_header(String("Cache-Control"), String("no-store"))
+        let destination = if return_to.is_empty() { self.settings.public_url.copy() } else { return_to }
+        let home = Response.redirect(destination).with_header(String("Cache-Control"), String("no-store"))
         let session = home.with_header(String("Set-Cookie"), set_cookie(SESSION_COOKIE, token, self.secure, SESSION_SECONDS))
         let res = session.with_header(String("Set-Cookie"), set_cookie(SIGN_IN_COOKIE, String(), self.secure, 0))
         self.send(at, res)

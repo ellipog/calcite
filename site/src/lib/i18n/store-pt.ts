@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_PT: StoreDict = {
 	meta: { title: 'Loja de plugins', description: 'Plugins e ports de mods para servidores Calcite.' },
 	tabs: { plugins: 'Plugins', ports: 'Ports de mods', label: 'Seções do diretório' },
-	creators: { title: 'Criadores', project: '1 projeto', projects: '{n} projetos', downloads: 'Downloads', website: 'Site', discord: 'Discord', x: 'X', unnamed: 'Criador' },
+	creators: { empty: 'Ainda não há criadores com projetos publicados', title: 'Criadores', project: '1 projeto', projects: '{n} projetos', downloads: 'Downloads', website: 'Site', discord: 'Discord', x: 'X', unnamed: 'Criador' },
 	search: { label: 'Pesquisar', plugins: 'Pesquisar plugins', ports: 'Pesquisar ports de mods', one: '{n} resultado', many: '{n} resultados' },
 	featured: {
 		plugins: 'Plugins em destaque',
@@ -160,6 +160,8 @@ export const STORE_PT: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: 'Mídia aguardando revisão',
+		noMedia: 'Nenhuma mídia pendente',
 		title: 'Administração da loja',
 		nav: 'Administração da loja',
 		reviews: 'Revisões',
@@ -306,6 +308,9 @@ export const STORE_PT: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'Entrar com GitHub',
+		publishPlugin: 'Publicar um plugin',
+		publishFirst: 'Publique seu primeiro plugin',
 		title: 'Estúdio de criadores',
 		nav: 'Estúdio de criadores',
 		projects: 'Projetos',

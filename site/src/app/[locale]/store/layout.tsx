@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { StoreProvider } from '@/components/store/context';
+import { StoreHeader } from '@/components/store/header';
 import { isLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { catalogue } from '@/lib/store/api';
@@ -20,6 +21,7 @@ export default async function StoreLayout({ children, params }: { children: Reac
 	return (
 		<div className="store">
 			<StoreProvider d={getStoreDict(locale)} asOf={asOf} categories={CATEGORIES} names={names}>
+				<StoreHeader />
 				{children}
 			</StoreProvider>
 		</div>

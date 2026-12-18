@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
-import { STORE_BASE, type Tab } from '@/lib/store/config';
+import { STORE_BASE, STUDIO, type Tab } from '@/lib/store/config';
 import { avatarOf, CREATORS, creatorPath, displayName, type Creator, type Publisher } from '@/lib/store/creators';
 import type { Account } from '@/lib/store/listing';
 import { count, number } from '@/lib/store/format';
@@ -46,8 +46,17 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 					<Icon name="back" /> {d.tabs.plugins}
 				</Link>
 			</div>
-			<h1>{d.creators.title}</h1>
-			<ul className="people">
+			<div className="creator-title">
+				<h1>{d.creators.title}</h1>
+				{creators.length > 0 && <Link className="btn" href={href(STUDIO)}>{d.studio.publishPlugin} <Icon name="arrow" /></Link>}
+			</div>
+			{!creators.length && (
+				<div className="creator-entry">
+					<h2>{d.creators.empty}</h2>
+					<Link className="action" href={href(STUDIO)}>{d.studio.publishPlugin} <Icon name="arrow" /></Link>
+				</div>
+			)}
+			{creators.length > 0 && <ul className="people">
 				{creators.map((c) => (
 					<li key={`${c.account.provider}/${c.account.account_id}`}>
 						<Link href={href(creatorPath(c.account))}>
@@ -62,7 +71,7 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 						</Link>
 					</li>
 				))}
-			</ul>
+			</ul>}
 		</div>
 	);
 }

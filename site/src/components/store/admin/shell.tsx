@@ -9,7 +9,7 @@ import { usePathname } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { stripLocale } from '@/lib/i18n/config';
 import type { StoreDict } from '@/lib/i18n/store-en';
-import { ApiError, pending as loadPending, session as loadSession, SIGN_IN, type ReleaseDetails, type Session } from '@/lib/store/admin';
+import { ApiError, pending as loadPending, session as loadSession, signInTo, type ReleaseDetails, type Session } from '@/lib/store/admin';
 import { STORE_BASE } from '@/lib/store/config';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -159,8 +159,8 @@ export function AdminShell({ children }: { children: ReactNode }) {
 			</div>
 			{state.kind === 'out' && (
 				<div className="connect">
-					<a className="action" href={SIGN_IN}>
-						{d.admin.signIn} <Icon name="arrow" />
+					<a className="action" href={signInTo(href(path || ADMIN))}>
+						{d.studio.signIn} <Icon name="arrow" />
 					</a>
 				</div>
 			)}

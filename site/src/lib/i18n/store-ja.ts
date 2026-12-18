@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_JA: StoreDict = {
 	meta: { title: 'プラグインストア', description: 'Calcite サーバー向けのプラグインと Mod 移植。' },
 	tabs: { plugins: 'プラグイン', ports: 'Mod 移植', label: 'ディレクトリの区分' },
-	creators: { title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター' },
+	creators: { empty: '公開済みの作品があるクリエイターはまだいません', title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター' },
 	search: { label: '検索', plugins: 'プラグインを検索', ports: 'Mod 移植を検索', one: '{n} 件', many: '{n} 件' },
 	featured: {
 		plugins: '注目のプラグイン',
@@ -155,6 +155,8 @@ export const STORE_JA: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: '審査待ちのメディア',
+		noMedia: '審査待ちのメディアはありません',
 		title: 'ストア管理',
 		nav: 'ストア管理',
 		reviews: '審査',
@@ -301,6 +303,9 @@ export const STORE_JA: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'GitHub でサインイン',
+		publishPlugin: 'プラグインを公開',
+		publishFirst: '最初のプラグインを公開',
 		title: 'クリエイタースタジオ',
 		nav: 'クリエイタースタジオ',
 		projects: 'プロジェクト',

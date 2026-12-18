@@ -9,7 +9,7 @@ import type { Badge, Capability, Target } from '@/lib/store/directory';
 export interface StoreDict {
 	meta: { title: string; description: string };
 	tabs: { plugins: string; ports: string; label: string };
-	creators: { title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
+	creators: { empty: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
 	event: { browse: string; browseOne: string };
@@ -133,6 +133,8 @@ export interface AdminDict {
 	awaiting: string;
 	recent: string;
 	noPending: string;
+	mediaReview: string;
+	noMedia: string;
 	noReleases: string;
 	states: { pending: string; approved: string; rejected: string };
 	original: string;
@@ -245,6 +247,9 @@ export interface AdminDict {
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
 export interface StudioDict {
+	signIn: string;
+	publishPlugin: string;
+	publishFirst: string;
 	title: string;
 	nav: string;
 	projects: string;
@@ -354,7 +359,7 @@ export interface StudioDict {
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
-	creators: { title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator' },
+	creators: { empty: 'No published creators yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',
@@ -506,6 +511,8 @@ export const STORE_EN: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: 'Media awaiting review',
+		noMedia: 'No pending media',
 		title: 'Store admin',
 		nav: 'Store admin',
 		reviews: 'Reviews',
@@ -652,6 +659,9 @@ export const STORE_EN: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'Sign in with GitHub',
+		publishPlugin: 'Publish a plugin',
+		publishFirst: 'Publish your first plugin',
 		title: 'Creator studio',
 		nav: 'Creator studio',
 		projects: 'Projects',
