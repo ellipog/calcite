@@ -24,7 +24,7 @@
 module server.plugin_set
 
 import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, ReadError, discover, may_have_plugins, read_bundle_bytes}
-import plugin.directory_index.{VerifiedBlob}
+import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
 import plugin.manifest.{Manifest, id_problem}
 import server.i18n.{
@@ -35,8 +35,8 @@ import server.i18n.{
 }
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, read, read_link, read_text, remove_dir_all, remove_file, rename, rename_synced, write_parts}
-import std.hash.{sha256}
+import std.fs.{File, FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, open_read, read, read_link, read_text, remove_dir_all, remove_file, rename, rename_synced, write_parts}
+import std.hash.{Algorithm, Digest, sha256}
 import std.path
 import std.thread.{sleep}
 import std.time.{Timestamp}
@@ -990,6 +990,11 @@ pub struct Release {
     pub bytes: List<u8>
 }
 
+enum InstallInput {
+    Bytes(List<u8>)
+    File(String, String, u64)
+}
+
 /// Why `install` refused or stopped.
 pub enum InstallProblem {
     /// The ID isn't one a plugin can have: it, and why.
@@ -1072,7 +1077,7 @@ fn check_release(r: Release) ! InstallProblem {
 // Where each installed plugin is, by ID, as the loader finds it.
 fn installed_at(dir: String) -> List<(String, String, bool)> {
     var out = List<(String, String, bool)>()
-    let (found, _) = discover(dir)
+    let (found, _) = discover(dir, concurrent: false)
     for a in found {
         let text = a.manifest.copy() else continue
         let r = match submission_id(text) {
@@ -1095,40 +1100,44 @@ fn submission_id(text: String) -> String? {
 /// goes. It takes effect at the next restart. On a failure every change is put back, or
 /// `Stuck` says what to copy back by hand.
 pub fn install(paths: PluginPaths, backups: String, releases: own List<Release>, fault: String = String()) -> Installed ! InstallProblem {
-    for release in releases {
+    var pending = releases
+    pending.reverse()
+    var inputs: List<(String, InstallInput)> = []
+    while let release = pending.pop() {
         try check_release(release)
+        inputs.push((release.id, InstallInput.Bytes(release.bytes)))
     }
-    return try install_checked(paths, backups, releases, false, false, fault)
+    return try install_checked(paths, backups, inputs, false, false, fault)
 }
 
-/// Installs only bytes checked against the signed directory index.
-pub fn install_verified(paths: PluginPaths, backups: String, blobs: own List<VerifiedBlob>, plugins_only: bool) -> Installed ! InstallProblem {
+/// Installs only staged files checked against the signed directory index.
+pub fn install_verified(paths: PluginPaths, backups: String, blobs: own List<VerifiedFile>, plugins_only: bool) -> Installed ! InstallProblem {
     var pending = blobs
     pending.reverse()
-    var releases = List<Release>()
+    var releases: List<(String, InstallInput)> = []
     while let blob = pending.pop() {
-        let release = blob.release()
-        releases.push(Release { id: release.id, version: release.version, sha256: release.sha256, bytes: blob.into_bytes() })
+        let (id, file, digest, size) = blob.parts()
+        releases.push((id, InstallInput.File(file, digest, size)))
     }
     return try install_checked(paths, backups, releases, true, plugins_only, String())
 }
 
-fn install_checked(paths: PluginPaths, backups: String, releases: own List<Release>, verified_update: bool, plugins_only: bool, fault: String) -> Installed ! InstallProblem {
+fn install_checked(paths: PluginPaths, backups: String, releases: own List<(String, InstallInput)>, verified_update: bool, plugins_only: bool, fault: String) -> Installed ! InstallProblem {
     var run = Run.new(fault)
     var ids = List<String>()
-    for r in releases {
-        if ids.contains(r.id.copy()) {
-            fail InstallProblem.Twice(r.id.copy())
+    for (id, _) in releases {
+        if ids.contains(id.copy()) {
+            fail InstallProblem.Twice(id.copy())
         }
-        ids.push(r.id.copy())
+        ids.push(id.copy())
     }
     var places = List<Placed>()
     let found = installed_at(paths.plugins.copy())
-    for r in releases {
-        let to = path.join(paths.plugins.copy(), "{r.id}{BUNDLE_EXT}")
-        var place = Placed { id: r.id.copy(), to: to.copy() }
-        for (id, at, is_bundle) in found {
-            if id == r.id {
+    for (id, _) in releases {
+        let to = path.join(paths.plugins.copy(), "{id}{BUNDLE_EXT}")
+        var place = Placed { id: id.copy(), to: to.copy() }
+        for (installed_id, at, is_bundle) in found {
+            if installed_id == id {
                 if not is_bundle {
                     fail InstallProblem.FromFolder(id.copy(), at.copy())
                 }
@@ -1217,15 +1226,18 @@ fn move_install_file(from: own String, to: own String, swapped: mut bool, run: m
     }
 }
 
-fn put_all(paths: PluginPaths, releases: own List<Release>, places: mut List<Placed>, run: mut Run) ! SetProblem {
+fn put_all(paths: PluginPaths, releases: own List<(String, InstallInput)>, places: mut List<Placed>, run: mut Run) ! SetProblem {
     var pending = releases
     pending.reverse()
     var i: usize = 0
-    while let r = pending.pop() {
-        let part = part_of(paths.copy(), r.id.copy())
+    while let (id, input) = pending.pop() {
+        let part = part_of(paths.copy(), id)
         try remove_part(part.copy())
         try run.hit("write")
-        try write_verified(part.copy(), r.bytes, mut run)
+        match input {
+            InstallInput.Bytes(bytes) => try write_verified(part.copy(), bytes, mut run),
+            InstallInput.File(file, digest, size) => try copy_release(file, part.copy(), digest, size),
+        }
         try run.hit("swap")
         let to = places[i].to.copy()
         try move_install_file(part, to, mut places[i].swapped, mut run, "swap-sync")
@@ -1240,6 +1252,79 @@ fn put_all(paths: PluginPaths, releases: own List<Release>, places: mut List<Pla
         }
         i += 1
     }
+}
+
+fn copy_release(from: String, to: String, digest: String, size: u64) ! SetProblem {
+    let src = match open_read(from.copy()) {
+        ok(f) => f,
+        err(e) => fail SetProblem.Copy(from.copy(), fs_words(e)),
+    }
+    let dst = match create_new(to.copy(), 0o644) {
+        ok(f) => f,
+        err(e) => {
+            if let err(_) = src.close() {}
+            fail SetProblem.Write(to.copy(), fs_words(e))
+        },
+    }
+    if let err(e) = copy_release_bytes(src, dst, size) {
+        if let err(_) = src.close() {}
+        if let err(_) = dst.close() {}
+        fail e
+    }
+    if let err(e) = src.close() {
+        if let err(_) = dst.close() {}
+        fail SetProblem.Copy(from.copy(), fs_words(e))
+    }
+    if let err(e) = dst.close() { fail SetProblem.Write(to.copy(), fs_words(e)) }
+    let checked = match open_read(to.copy()) {
+        ok(f) => f,
+        err(e) => fail SetProblem.Copy(to.copy(), fs_words(e)),
+    }
+    let hash = match release_digest(checked, size) {
+        ok(h) => h,
+        err(e) => {
+            if let err(_) = checked.close() {}
+            fail e
+        },
+    }
+    if let err(e) = checked.close() { fail SetProblem.Copy(to.copy(), fs_words(e)) }
+    if hash != digest { fail SetProblem.Mismatch(to.copy()) }
+}
+
+fn copy_release_bytes(src: File, dst: File, size: u64) ! SetProblem {
+    var at: u64 = 0
+    while at < size {
+        let count = usize.wrap((size - at).min(1048576))
+        let bytes = match src.read_part(at, count) {
+            ok(b) => b,
+            err(e) => fail SetProblem.Copy(src.path(), fs_words(e)),
+        }
+        if bytes.len() != count { fail SetProblem.Mismatch(src.path()) }
+        if let err(e) = dst.write_parts([(at, bytes)], false) { fail SetProblem.Write(dst.path(), fs_words(e)) }
+        at += u64(count)
+    }
+    let actual = match src.size() {
+        ok(m) => m,
+        err(e) => fail SetProblem.Copy(src.path(), fs_words(e)),
+    }
+    if actual != size { fail SetProblem.Mismatch(src.path()) }
+    if let err(e) = dst.sync() { fail SetProblem.Write(dst.path(), fs_words(e)) }
+}
+
+fn release_digest(file: File, size: u64) -> String ! SetProblem {
+    var digest = Digest.new(Algorithm.Sha256)
+    var at: u64 = 0
+    while at < size {
+        let count = usize.wrap((size - at).min(1048576))
+        let bytes = match file.read_part(at, count) {
+            ok(b) => b,
+            err(e) => fail SetProblem.Copy(file.path(), fs_words(e)),
+        }
+        if bytes.len() != count { fail SetProblem.Mismatch(file.path()) }
+        digest.add(bytes)
+        at += u64(count)
+    }
+    return hex(digest.finish())
 }
 
 fn remove_part(part: String) ! SetProblem {

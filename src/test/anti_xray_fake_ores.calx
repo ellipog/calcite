@@ -1,0 +1,562 @@
+/// Checks `hide-ores-decoys` (D2490) in `world.anti_xray` and the chunk writer: which states are
+/// the ground and which may be picked, that each dimension's table names only ores that generate
+/// there at each height, that a pick and a vein's anchors are the same every time and change with
+/// the key, and that a chunk written with it sends as fakes exactly the blocks a plain reading of
+/// the rule makes fakes, `full` and `veins`: each ground or hidden block with every block within
+/// `FAKE_REACH` in the field, a chunk not there out of it, and with veins only anchors and the
+/// blocks that join them, each its anchor's kind across section and chunk sides; so none within
+/// `FAKE_REACH` of air, a fluid or a block a player sees past, with and without ray tracing.
+module test.anti_xray_fake_ores
+
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries}
+import std.palette.{BitStorage}
+import world.anti_xray.{AntiXray, Band, FAKEABLE, FAKE_REACH, FIELD_COVERS, GROUND, HIDES, IN_FIELD, Scratch, Setup, Sky, TRACED, VEIN_SIDES, scatter_pick, scatter_table}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
+
+fn check(got: i64, want: i64, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_true(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn block_id(name: String) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn state(name: str) -> u32 {
+    let b = block_id(String(name))
+    return first_states()[b] + default_offsets()[b]
+}
+
+// Every state of the block `name`.
+fn states_of(name: str) -> List<u32> {
+    let b = block_id(String(name))
+    let firsts = first_states()
+    var out = List<u32>()
+    for s in firsts[b]..firsts[b + 1] {
+        out.push(s)
+    }
+    return out
+}
+
+// The state of a block named by its ID, `minecraft:` and all.
+fn state_id(id: String) -> u32 {
+    let path = if id.starts_with("minecraft:") { id[10..] } else { id.copy() }
+    let b = block_id(path)
+    return first_states()[b] + default_offsets()[b]
+}
+
+// A cheap random, a step of SplitMix64.
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.s = self.s + 0x9E3779B97F4A7C15u64
+        var x = self.s
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBu64
+        return x ^ (x >> 31)
+    }
+
+    fn below(mut self, n: u64) -> u64 {
+        return self.next() % n
+    }
+}
+
+fn flags_of(table: BlockStates) -> List<u32> {
+    var flags = List<u32>()
+    for st in 0u32..table.len() {
+        flags.push(table.flags(st))
+    }
+    return flags
+}
+
+// The Overworld's anti-xray with scatter, its table as `scatter_table` gives it, hiding diamonds
+// and chests, tracing them where `ray`, with the extra picks `junk` in its first band, which
+// mustn't be picked, and the key `key`; in veins where `veins`.
+fn overworld(flags: List<u32>, ray: bool, junk: List<u32>, key: u64, veins: bool = false) -> AntiXray {
+    let t = scatter_table(String("minecraft:overworld"))
+    var ground = List<u32>()
+    for g in t.ground {
+        let b = block_id(if g.starts_with("minecraft:") { g[10..] } else { g.copy() })
+        let firsts = first_states()
+        for s in firsts[b]..firsts[b + 1] {
+            ground.push(s)
+        }
+    }
+    var bands = List<Band>()
+    for b in t.bands {
+        var band = Band { from: b.from, high: [], low: [] }
+        for n in b.high {
+            band.high.push(state_id(n))
+        }
+        for n in b.low {
+            band.low.push(state_id(n))
+        }
+        if bands.is_empty() {
+            band.high.extend(junk.copy())
+            band.low.extend(junk.copy())
+        }
+        bands.push(band)
+    }
+    var hidden = states_of("diamond_ore")
+    hidden.extend(states_of("chest"))
+    let lava = state("lava")
+    let water = state("water")
+    return AntiXray.new(Setup { hidden: if ray { [] } else { hidden.copy() }, traced: if ray { hidden.copy() } else { [] }, lava: [lava], low: state("deepslate"), high: state("stone"), split: 0, near: if ray { 3 } else { 0 }, ray: ray, air: AIR_STATE, water: water, scatter: true, ground: ground, bands: bands, key: key, veins: veins }, flags)
+}
+
+// The ground is `GROUND` only with scatter and a pick to make; a pick is never a block entity, a
+// light, a block that isn't a full cube, air or a fluid; the hidden kinds keep their class; and a
+// pick is the same for the same place and key.
+fn table_classes() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let flags = flags_of(table)
+    let stone = state("stone")
+    let deepslate = state("deepslate")
+    let granite = state("granite")
+    let diamond = state("diamond_ore")
+    let junk: List<u32> = [state("chest"), state("torch"), state("glowstone"), state("oak_slab"), AIR_STATE, state("water"), state("lava")]
+    let xray = overworld(flags.copy(), false, junk, 7u64)
+    check_true(xray.scatter, String("scatter with picks isn't on"))
+    check_true(xray.class(stone) & GROUND != 0u8 and xray.class(granite) & GROUND != 0u8, String("stone or granite isn't ground"))
+    for st in states_of("deepslate") {
+        check_true(xray.class(st) & GROUND != 0u8, "deepslate state {st} isn't ground")
+    }
+    check_true(xray.hides(stone), String("the ground isn't hidden where it's covered"))
+    check_true(xray.class(diamond) & HIDES != 0u8 and xray.class(diamond) & GROUND == 0u8, String("a diamond's class changed"))
+    check_true(xray.class(AIR_STATE) & (GROUND | HIDES) == 0u8 and xray.class(state("dirt")) & GROUND == 0u8 and xray.class(state("water")) & GROUND == 0u8, String("air, dirt or water is ground"))
+    check_true(xray.covers(state("lava")) and not xray.solid_covers(state("lava")) and xray.solid_covers(stone), String("lava covers but isn't solid"))
+    check_true(not xray.uncovers(stone, state("lava")) and xray.uncovers(stone, AIR_STATE) and not xray.uncovers(stone, granite), String("what uncovers"))
+    check_true(xray.leaves_field(stone, state("lava")) and xray.leaves_field(stone, AIR_STATE) and xray.leaves_field(stone, state("water")) and not xray.leaves_field(stone, granite) and not xray.leaves_field(stone, state("chest")), String("what leaves the field"))
+    check_true(xray.leaves_field(state("chest"), AIR_STATE) and xray.field_of(state("chest")) == IN_FIELD | FAKEABLE and xray.field_of(state("glass")) == 0u8 and xray.field_of(state("dirt")) == IN_FIELD | FIELD_COVERS, String("the field's bits"))
+    var seen = List<u32>()
+    for x in -40..40 {
+        for z in -40..40 {
+            for y in [-60, -20, -1, 0, 5, 20, 40, 70, 100, 200] {
+                let p = xray.pick(x, y, z)
+                check_true(p == xray.pick(x, y, z), String("a pick isn't the same twice"))
+                check_true(not junk.contains(p), "a pick at {x}, {y}, {z} was {p}, which can't be picked")
+                check_true(flags[usize(p)] != 0u32 and xray.solid_covers(p), "a pick at {x}, {y}, {z} isn't solid")
+                if not seen.contains(p) {
+                    seen.push(p)
+                }
+            }
+        }
+    }
+    check_true(seen.len() >= 10usize, "only {seen.len()} kinds picked")
+    // Without scatter, nothing is ground.
+    let plain = AntiXray.new(Setup { hidden: states_of("diamond_ore"), lava: [], low: deepslate, high: stone, split: 0, ground: [stone], bands: [Band { from: -64, high: [diamond], low: [diamond] }] }, flags.copy())
+    check_true(not plain.scatter and plain.class(stone) & GROUND == 0u8 and not plain.hides(stone), String("the ground hidden without scatter"))
+    // Scatter with nothing to pick is off.
+    let empty = AntiXray.new(Setup { hidden: [], lava: [], low: deepslate, high: stone, split: 0, scatter: true, ground: [stone], bands: [Band { from: -64, high: [state("chest")], low: [] }] }, flags.copy())
+    check_true(not empty.scatter and empty.class(stone) & GROUND == 0u8, String("scatter on with nothing to pick"))
+    // Another key, other picks.
+    let other = overworld(flags.copy(), false, [], 8u64)
+    var differ = 0
+    for x in 0..64 {
+        if other.pick(x, 5, 3) != xray.pick(x, 5, 3) {
+            differ += 1
+        }
+    }
+    check_true(differ > 10, String("another key gives the same picks"))
+    check_true(scatter_pick(1u64, 1, 2, 3, [5u32]) == 5u32, String("a pick of one"))
+    println("ok table_classes")
+}
+
+// Each dimension's table: every block it names is one, the Overworld's ores only at the heights
+// they generate at, the Nether's only below its roof, and the End's none.
+fn tables() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let flags = flags_of(table)
+    let xray = overworld(flags.copy(), false, [], 99u64)
+    let diamonds: List<u32> = [state("diamond_ore"), state("deepslate_diamond_ore")]
+    let redstones: List<u32> = [state("redstone_ore"), state("deepslate_redstone_ore")]
+    let golds: List<u32> = [state("gold_ore"), state("deepslate_gold_ore")]
+    let coals: List<u32> = [state("coal_ore"), state("deepslate_coal_ore")]
+    let coppers: List<u32> = [state("copper_ore"), state("deepslate_copper_ore")]
+    for x in 0..48 {
+        for z in 0..48 {
+            for y in [16, 40, 70, 100, 150, 300] {
+                let p = xray.pick(x, y, z)
+                check_true(not diamonds.contains(p) and not redstones.contains(p), "a diamond or redstone picked at y {y}")
+                if y >= 32 {
+                    check_true(not golds.contains(p), "gold picked at y {y}")
+                }
+                if y >= 112 {
+                    check_true(not coppers.contains(p), "copper picked at y {y}")
+                }
+            }
+            for y in [-64, -40, -17] {
+                let p = xray.pick(x, y, z)
+                check_true(not coals.contains(p) and not coppers.contains(p), "coal or copper picked at y {y}")
+            }
+            // Below the split, deepslate ores; from it, stone ones.
+            let deep = xray.pick(x, -5, z)
+            check_true(deep == state("deepslate_iron_ore") or deep == state("deepslate_copper_ore") or deep == state("deepslate_gold_ore") or deep == state("deepslate_redstone_ore") or deep == state("deepslate_lapis_ore") or deep == state("deepslate_diamond_ore"), "the pick at y -5 is {deep}, not a deepslate ore")
+        }
+    }
+    let nether = scatter_table(String("minecraft:the_nether"))
+    check_true(nether.ground.contains(String("minecraft:netherrack")) and nether.bands.len() == 2usize and nether.bands[1].from == 128 and nether.bands[1].high.is_empty(), String("the Nether's table"))
+    for n in nether.bands[0].high {
+        _ = state_id(n)
+    }
+    let end = scatter_table(String("minecraft:the_end"))
+    check_true(end.ground.is_empty() and end.bands.is_empty(), String("the End has a table"))
+    println("ok tables")
+}
+
+// Each section's counts and block states, read back from a chunk packet's sections.
+fn read_sections(data: own List<u8>, registry: u32) -> List<(i32, i32, List<u32>)> ! DecodeError {
+    var r = Reader.new(data)
+    var out = List<(i32, i32, List<u32>)>()
+    while r.left() != 0 {
+        let non_empty = i32(try r.i16())
+        let fluid = i32(try r.i16())
+        let blocks = try read_container(mut r, 4096usize, 8, registry)
+        _ = try read_container(mut r, BIOME_ENTRIES, BIOME_MAX_BITS, 1u32 << 20)
+        out.push((non_empty, fluid, blocks))
+    }
+    return out
+}
+
+// A paletted container of `size` entries, as a chunk packet sends it.
+fn read_container(r: mut Reader, size: usize, most_local: i32, _registry: u32) -> List<u32> ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        return [v; size]
+    }
+    var palette = List<u32>()
+    let local = i32(bits) <= most_local
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(st) => st,
+        err(_) => fail DecodeError { message: "a container doesn't read" },
+    }
+    var values = storage.values()
+    if local {
+        for i in 0..values.len() {
+            values[i] = palette[usize(values[i])]
+        }
+    }
+    return values
+}
+
+// A chunk of stone and deepslate from the bottom of the world to y 15, with caves of air, water
+// and lava, `holes` of them, more near its sides and section sides, and diamonds, chests, glass,
+// dirt and granite here and there.
+fn rough_chunk(table: BlockStates, d: mut Dice, holes: i32) -> Chunk {
+    var c = Chunk.new(table, -64, 24, 0)
+    let stone = state("stone")
+    let deepslate = state("deepslate")
+    for y in -64..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                _ = c.set_block(table, x, y, z, if y < 0 { deepslate } else { stone })
+            }
+        }
+    }
+    let caves: List<u32> = [AIR_STATE, AIR_STATE, state("water"), state("lava"), state("glass")]
+    for _ in 0..holes {
+        var x = i32.wrap(d.below(16u64))
+        var z = i32.wrap(d.below(16u64))
+        var y = -64 + i32.wrap(d.below(80u64))
+        let side = d.below(4u64)
+        let edge = if d.below(2u64) == 0u64 { 0 } else { 15 }
+        if side == 0u64 {
+            x = edge
+        } else if side == 1u64 {
+            z = edge
+        } else if side == 2u64 {
+            y = (y & ~15) + edge
+        }
+        let fill = caves[usize.wrap(d.below(u64(caves.len())))]
+        let r = i32.wrap(d.below(2u64))
+        for dy in -r..r + 1 {
+            for dz in -r..r + 1 {
+                for dx in -r..r + 1 {
+                    let (px, py, pz) = (x + dx, y + dy, z + dz)
+                    if px >= 0 and px < 16 and pz >= 0 and pz < 16 and py >= -64 and py < 16 {
+                        _ = c.set_block(table, px, py, pz, fill)
+                    }
+                }
+            }
+        }
+    }
+    let kinds: List<u32> = [state("diamond_ore"), state("deepslate_diamond_ore"), state("chest"), state("dirt"), state("granite"), state("diamond_ore")]
+    for _ in 0..400 {
+        let (x, y, z) = (i32.wrap(d.below(16u64)), -64 + i32.wrap(d.below(80u64)), i32.wrap(d.below(16u64)))
+        _ = c.set_block(table, x, y, z, kinds[usize.wrap(d.below(u64(kinds.len())))])
+    }
+    return c
+}
+
+// The index of x, y, z in a `Grid`.
+fn cell(x: i32, y: i32, z: i32) -> usize {
+    return usize.wrap(((y + 64) * 48 + (z + 16)) * 48 + (x + 16))
+}
+
+// The 3 by 3 chunks around the one written, as a plain reading of the rule takes them: whether
+// each block is in the field and whether it may be a fake by its kind, x and z from -16 to 31.
+struct Grid {
+    field: List<bool>
+    kind: List<bool>
+    covers: List<bool>
+    traced: List<bool>
+}
+
+impl Grid {
+    // Whether x, y, z covers: below the world does, above it doesn't; a chunk not there does.
+    fn covers_at(self, x: i32, y: i32, z: i32) -> bool {
+        if y < -64 or x < -16 or x > 31 or z < -16 or z > 31 {
+            return true
+        }
+        if y >= 320 {
+            return false
+        }
+        return self.covers[cell(x, y, z)]
+    }
+
+    // Whether x, y, z is in the field: below the world is, above it isn't, nor a chunk not there.
+    fn in_field(self, x: i32, y: i32, z: i32) -> bool {
+        if y < -64 {
+            return true
+        }
+        if y >= 320 or x < -16 or x > 31 or z < -16 or z > 31 {
+            return false
+        }
+        return self.field[cell(x, y, z)]
+    }
+
+    // Whether x, y, z may be a fake: a ground or hidden block where `xray` makes fakes, with every
+    // block within `FAKE_REACH` in the field.
+    fn fakeable(self, xray: AntiXray, x: i32, y: i32, z: i32) -> bool {
+        if y < -64 or y >= 320 or x < -16 or x > 31 or z < -16 or z > 31 or not self.kind[cell(x, y, z)] or not xray.fakes_at(y) {
+            return false
+        }
+        // Hidden where it's seen and not covered: never a fake.
+        if self.traced[cell(x, y, z)] {
+            for (dx, dy, dz) in VEIN_SIDES {
+                if not self.covers_at(x + dx, y + dy, z + dz) {
+                    return false
+                }
+            }
+        }
+        let r = FAKE_REACH
+        for dy in -r..r + 1 {
+            for dz in -r..r + 1 {
+                for dx in -r..r + 1 {
+                    if dx.abs() + dy.abs() + dz.abs() <= r and not self.in_field(x + dx, y + dy, z + dz) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    // What x, y, z is sent as by the rule, the chunk's west and north sides at 0: its pick with
+    // `full`, its vein's with `veins`; none where it isn't a fake.
+    fn fake(self, xray: AntiXray, x: i32, y: i32, z: i32) -> u32? {
+        if not self.fakeable(xray, x, y, z) {
+            return none
+        }
+        if not xray.veins {
+            return some(xray.pick(x, y, z))
+        }
+        if xray.anchor_at(x, y, z) {
+            return some(xray.vein_pick(x, y, z, y))
+        }
+        for d in 0usize..6 {
+            let (dx, dy, dz) = VEIN_SIDES[d]
+            if xray.anchor_at(x + dx, y + dy, z + dz) and xray.arm_at(x, y, z, d) and self.fakeable(xray, x + dx, y + dy, z + dz) {
+                return some(xray.vein_pick(x + dx, y + dy, z + dz, y))
+            }
+        }
+        return none
+    }
+}
+
+fn grid(xray: AntiXray, chunks: List<Shared<Chunk>?>) -> Grid {
+    var g = Grid { field: [false; 48 * 48 * 384], kind: [false; 48 * 48 * 384], covers: [true; 48 * 48 * 384], traced: [false; 48 * 48 * 384] }
+    for k in 0usize..9 {
+        let c = chunks[k].copy() else continue
+        let (ox, oz) = (i32.wrap(k % 3usize) * 16 - 16, i32.wrap(k / 3usize) * 16 - 16)
+        for y in -64..320 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let f = xray.field_of(c.value.block(x, y, z))
+                    let i = cell(ox + x, y, oz + z)
+                    g.field[i] = f & IN_FIELD != 0u8
+                    g.kind[i] = f & FAKEABLE != 0u8
+                    g.covers[i] = xray.covers(c.value.block(x, y, z))
+                    g.traced[i] = xray.class(c.value.block(x, y, z)) & TRACED != 0u8
+                }
+            }
+        }
+    }
+    return g
+}
+
+// Rough chunks, 3 by 3, some of those around missing, the middle one written with fake ores, read
+// back: each block is sent as the rule makes it, a fake where it makes one, and otherwise as it
+// is, or a hidden block as the stone around it, or with `ray` as near hides what's open; the
+// counts of blocks and fluids are the chunk's. With veins, some veins cross a section's or a
+// chunk's side, each one kind.
+fn writer(ray: bool, veins: bool) {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let flags = flags_of(table)
+    let xray = overworld(flags.copy(), ray, [], 12345u64, veins)
+    var d = Dice { s: if ray { 77u64 } else { 11u64 } }
+    var faked = 0
+    var picked = 0
+    var crossing = 0
+    for round in 0..4 {
+        var chunks = List<Shared<Chunk>?>()
+        for k in 0usize..9 {
+            // From round 2, the south-east corner and then the east side too aren't there.
+            let missing = (round >= 2 and k == 8usize) or (round >= 3 and k == 5usize)
+            chunks.push(if missing { none } else { some(Shared(rough_chunk(table, mut d, 30))) })
+        }
+        let c = chunks[4].copy() else panic("no middle")
+        // West, east, north, south, then north-west, north-east, south-west, south-east.
+        var around = List<Shared<Chunk>?>()
+        for k in [3usize, 5usize, 1usize, 7usize, 0usize, 2usize, 6usize, 8usize] {
+            around.push(chunks[k].copy())
+        }
+        let g = grid(xray, chunks)
+        var out = List<u8>()
+        var s = Scratch()
+        _ = c.value.write_sections_hidden(mut out, xray, around, mut s, Sky())
+        var plain = List<u8>()
+        c.value.write_sections(mut plain)
+        let got = read_sections(out, table.len())!
+        let want = read_sections(plain, table.len())!
+        for i in 0usize..got.len() {
+            let (ne, fl, blocks) = got[i].copy()
+            let (wne, wfl, wblocks) = want[i].copy()
+            if not ray {
+                check(i64(ne), i64(wne), "round {round} section {i}'s blocks")
+                check(i64(fl), i64(wfl), "round {round} section {i}'s fluids")
+            }
+            for j in 0usize..4096 {
+                let x = i32.wrap(j & 15usize)
+                let z = i32.wrap((j >> 4) & 15usize)
+                let y = -64 + i32.wrap(i) * 16 + i32.wrap(j >> 8)
+                let real = wblocks[j]
+                let sent = blocks[j]
+                let c_ = xray.class(real)
+                if let f = g.fake(xray, x, y, z) {
+                    check(i64(sent), i64(f), "round {round}: the block {real} at {x}, {y}, {z} not sent as its fake")
+                    picked += 1
+                    if veins and not xray.anchor_at(x, y, z) {
+                        for e in 0usize..6 {
+                            let (dx, dy, dz) = VEIN_SIDES[e]
+                            let (ax, ay, az) = (x + dx, y + dy, z + dz)
+                            if (ax >> 4 != x >> 4 or ay >> 4 != y >> 4 or az >> 4 != z >> 4) and xray.anchor_at(ax, ay, az) and f == xray.vein_pick(ax, ay, az, y) {
+                                crossing += 1
+                            }
+                        }
+                    }
+                    continue
+                }
+                if sent == real {
+                    continue
+                }
+                faked += 1
+                check_true(c_ & HIDES != 0u8, "round {round}: the block {real} at {x}, {y}, {z}, no fake and not hidden, sent as {sent}")
+                check_true(sent == xray.sent_as(c_, y, false) or (ray and c_ & TRACED != 0u8 and sent == xray.sent_as(c_, y, true)), "round {round}: the hidden block {real} at {x}, {y}, {z}, no fake, sent as {sent}")
+            }
+        }
+    }
+    check_true(picked > (if veins { 50 } else { 20000 }), "only {picked} blocks sent as fakes")
+    if veins {
+        check_true(crossing > 0, String("no vein crossed a section's or a chunk's side"))
+    }
+    let mode = if ray { "with ray tracing" } else { "without ray tracing" }
+    let kind = if veins { "veins" } else { "full" }
+    println("ok writer {kind} {mode}: {picked} fakes, {faked} hidden as before, {crossing} across a side")
+}
+
+// A vein's anchors and arms are the same every time for a key and change with it, about 1/128 and
+// 1/2 of the blocks.
+fn vein_bits() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let flags = flags_of(table)
+    let a = overworld(flags.copy(), false, [], 5u64, true)
+    let b = overworld(flags.copy(), false, [], 6u64, true)
+    var (anchors, arms, differ) = (0, 0, 0)
+    for x in -64..64 {
+        for z in -64..64 {
+            for y in [-60, -3, 0, 15, 16, 40] {
+                if a.anchor_at(x, y, z) {
+                    anchors += 1
+                }
+                if a.arm_at(x, y, z, 2usize) {
+                    arms += 1
+                }
+                check_true(a.anchor_at(x, y, z) == a.anchor_at(x, y, z), String("an anchor isn't the same twice"))
+                if a.anchor_at(x, y, z) != b.anchor_at(x, y, z) {
+                    differ += 1
+                }
+            }
+        }
+    }
+    let n = 128 * 128 * 6
+    check_true(anchors > n / 160 and anchors < n / 100, "{anchors} anchors of {n}")
+    check_true(arms > n * 45 / 100 and arms < n * 55 / 100, "{arms} arms of {n}")
+    check_true(differ > anchors, String("another key gives the same anchors"))
+    // A vein's blocks are its anchor's kind, the stone's or the deepslate's one as they are.
+    for x in 0..40 {
+        let p = a.vein_pick(x, 0, 3, -1)
+        let q = a.vein_pick(x, 0, 3, 0)
+        var same = false
+        for o in ["iron", "copper", "gold", "redstone", "lapis", "diamond", "coal"] {
+            if q == state_id("minecraft:{o}_ore") and p == state_id("minecraft:deepslate_{o}_ore") {
+                same = true
+            }
+        }
+        check_true(same, "the vein at {x}, 0, 3 is {q} above the split and {p} below")
+    }
+    println("ok vein_bits: {anchors} anchors, {arms} arms of {n}")
+}
+
+pub fn main() {
+    table_classes()
+    tables()
+    vein_bits()
+    writer(false, false)
+    writer(true, false)
+    writer(false, true)
+    writer(true, true)
+    println("ok")
+}

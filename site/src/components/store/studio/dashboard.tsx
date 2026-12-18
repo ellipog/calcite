@@ -7,6 +7,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { utc } from '@/lib/store/admin';
 import { STUDIO, studioPath } from '@/lib/store/config';
+import { directoryText } from '@/lib/store/safe';
 import { STATUSES, type ProjectStatus } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -49,7 +50,7 @@ export function Dashboard() {
 								<Link href={href(studioPath(p.id))}>
 									<Mark id={p.id} />
 									<span>
-										<b>{p.name}</b>
+										<b>{directoryText(p.name)}</b>
 										<small>
 											{p.port ? d.tabs.ports : d.tabs.plugins} · <code>{p.id}</code>
 										</small>

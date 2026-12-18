@@ -349,6 +349,21 @@ Qué mano se usa en una interacción.
 | `main` | 0 | La mano principal. |
 | `off` | 1 | La mano secundaria. |
 
+### ResourcePackAction
+
+Estado del paquete de recursos comunicado por el cliente.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | Se cargó el paquete. |
+| `declined` | 1 | Rechazó el paquete. |
+| `failed_download` | 2 | Falló la descarga. |
+| `accepted` | 3 | Aceptó la oferta. |
+| `downloaded` | 4 | Terminó la descarga. |
+| `invalid_url` | 5 | La URL no era válida. |
+| `failed_reload` | 6 | Falló la carga del paquete descargado. |
+| `discarded` | 7 | Descartó el paquete. |
+
 ### VirtualInteractAction
 
 Lo que el jugador intentó hacer con una entidad falsa.
