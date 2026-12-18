@@ -121,7 +121,7 @@ O host chama o plugin que registrou um bloco ou tipo de entidade personalizado p
 | `tick` de entidade | Depois do próprio tick, quando o turno dela termina. | Nada. |
 | `interact` de entidade | Antes do padrão, quando um jogador a usa. | 1 quando o plugin tratou o uso, e então o padrão não roda, ou nada. |
 
-`physics`, `collide` e `hurt` são aceitos, mas ainda não são chamados.
+`physics`: Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. `collide`: Só informa sobreposições; não empurra. `hurt`: Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora.
 
 Um atraso é um `u32` little-endian de 1 a 72000 ticks, depois dos quais o bloco recebe outro tick, se ainda estiver no mesmo estado. Qualquer outra resposta faz a chamada falhar, e uma chamada que falha não muda nada.
 
