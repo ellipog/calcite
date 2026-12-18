@@ -3332,9 +3332,9 @@ struct SeeCache {
     p_cold_due: f64 = 1.0e30
     v_hot_len: usize = 0
     v_cold_due: f64 = 1.0e30
-    watch_entities_set: OpenHashSet<i32>
-    watch_players_set: OpenHashSet<i32>
-    watch_viewers_set: OpenHashSet<i32>
+    watch_entities_set: OpenHashMap<i32, usize>
+    watch_players_set: OpenHashMap<i32, usize>
+    watch_viewers_set: OpenHashMap<i32, usize>
     stamp_gen: u32 = 0
     stamp_e: List<u32> = List<u32>()
     stamp_p: List<u32> = List<u32>()
@@ -12362,7 +12362,7 @@ impl Network {
                 chunk_entries.push((k, pos, false, 0usize))
             }
         }
-        if jobs.len() >= 4 {
+        if jobs.len() >= 16 {
             let n_jobs = jobs.len()
             let lanes = if n_jobs < 4usize { n_jobs } else { 4usize }
             var lane_jobs = List<List<(ChunkPos, List<i32>, List<Tag>, Tag?)>>()
@@ -12391,7 +12391,6 @@ impl Network {
                         job.3 = write_entities(job.0, some(tags))
                     }
                 }
-                unsafe { cx_alloc_idle() }
             }
             // Restore into `jobs` indexed by original jidx (reverse of pop order).
             var flat = List<Tag?>()
@@ -14346,19 +14345,21 @@ impl Network {
             if self.levels[d].debug_views.entities[usize.wrap(DEBUG_GOAL_SELECTORS)].contains(u) {
                 continue
             }
-            let m = es.list.lend_mob(id) else continue
+            let mbx = es.list.lend_mob_box(id) else continue
             self.levels[d].debug_views.register_entity(DEBUG_ENTITY_PATHS, u, id)
             self.levels[d].debug_views.register_entity(DEBUG_GOAL_SELECTORS, u, id)
-            if m.brain_alive() {
-                self.levels[d].debug_views.register_entity(DEBUG_BRAINS, u, id)
+            if let Entity.Mob(m) = mbx.value {
+                if m.brain_alive() {
+                    self.levels[d].debug_views.register_entity(DEBUG_BRAINS, u, id)
+                }
+                if m.species == BEE {
+                    self.levels[d].debug_views.register_entity(DEBUG_BEES, u, id)
+                }
+                if m.species == BREEZE {
+                    self.levels[d].debug_views.register_entity(DEBUG_BREEZES, u, id)
+                }
             }
-            if m.species == BEE {
-                self.levels[d].debug_views.register_entity(DEBUG_BEES, u, id)
-            }
-            if m.species == BREEZE {
-                self.levels[d].debug_views.register_entity(DEBUG_BREEZES, u, id)
-            }
-            es.list.give_back_mob(m)
+            es.list.give_back_mob_box(mbx)
         }
         self.put_entities(d, es)
     }
@@ -14709,15 +14710,16 @@ impl Network {
         var held = Set<i32>()
         var ghosts = List<(i32, (i64, i64))>()
         for id in brains {
-            let lent = es.list.lend_mob(id) else continue
-            let m = lent
-            for h in held_ids(m) {
-                held.insert(h)
+            let lent = es.list.lend_mob_box(id) else continue
+            if let Entity.Mob(m) = lent.value {
+                for h in held_ids(m) {
+                    held.insert(h)
+                }
+                for g in m.ghosts {
+                    ghosts.push((g.id, g.uuid))
+                }
             }
-            for g in m.ghosts {
-                ghosts.push((g.id, g.uuid))
-            }
-            es.list.give_back_mob(m)
+            es.list.give_back_mob_box(lent)
         }
         self.put_entities(d, es)
         for (id, name) in self.levels[d].debug_views.names_seen {
@@ -23956,9 +23958,36 @@ impl Network {
         self.fast_send[slot].fast_only = can_fast and idle_raw and not con.listed
         self.fast_send[slot].no_fakes = no_fakes
         self.fast_send[slot].gated = is_gated
-        self.fast_send[slot].listed = con.listed
+        self.fast_send[slot].listed = con.listed or (not self.fast_send[slot].raw_buf.is_empty() and self.fast_send[slot].listed)
         self.fast_send[slot].threshold = thr
         self.sync_player_hot(slot, con)
+    }
+
+    fn sync_fast_send_move(mut self, slot: usize, con: Connection) {
+        if slot < self.fast_send.len() and slot < self.player_hot.len() and self.fast_send[slot].fast_play and self.fast_send[slot].entity_id == con.player.entity_id and self.player_hot[slot].valid and self.player_hot[slot].entity_id == con.player.entity_id {
+            let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
+            if can_raw and not con.gone and not con.closing and not con.player.stats.has_scored() {
+                self.fast_send[slot].fast_only = idle_raw and not con.listed
+                self.fast_send[slot].gated = is_gated
+                self.fast_send[slot].listed = con.listed or (not self.fast_send[slot].raw_buf.is_empty() and self.fast_send[slot].listed)
+                self.fast_send[slot].threshold = thr
+                let (scx, scz, sview) = con.player.sender.placed()
+                self.player_hot[slot].sender_all_sent = con.player.sender.all_sent()
+                self.player_hot[slot].center_x = con.player.center_x
+                self.player_hot[slot].center_z = con.player.center_z
+                self.player_hot[slot].sender_cx = scx
+                self.player_hot[slot].sender_cz = scz
+                self.player_hot[slot].sender_view = sview
+                self.player_hot[slot].x = con.player.x
+                self.player_hot[slot].y = con.player.y
+                self.player_hot[slot].z = con.player.z
+                self.player_hot[slot].bx = i32.saturate(con.player.x.floor())
+                self.player_hot[slot].by = i32.saturate(con.player.y.floor())
+                self.player_hot[slot].bz = i32.saturate(con.player.z.floor())
+                return
+            }
+        }
+        self.sync_fast_send(slot, con)
     }
 
     fn sync_fast_send_slot(mut self, slot: usize) {
@@ -67139,8 +67168,18 @@ impl Network {
                                                 let e_lim = cur_e_prog + SEE_EPS
                                                 let cur_len = cache_box.value.watch_entities.len()
                                                 let hot_len = if cache_box.value.e_hot_len <= cur_len { cache_box.value.e_hot_len } else { cur_len }
-                                                let scan_cold = has_dwe or e_lim >= cache_box.value.e_cold_due
+                                                let scan_cold = e_lim >= cache_box.value.e_cold_due
                                                 let scan_end = if scan_cold { cur_len } else { hot_len }
+                                                if has_dwe {
+                                                    for di in 0..cache_box.value.scratch_dwe.len() {
+                                                        let did = cache_box.value.scratch_dwe[di]
+                                                        if let pos = cache_box.value.watch_entities_set.get(did) {
+                                                            if pos < cur_len {
+                                                                cache_box.value.watch_e_due[pos] = -1.0
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 let ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and me_slot < 128usize
                                                 let ents_len = if ents_ok { state_box.value.ents.len() } else { 0usize }
                                                 let has_e_idx = cache_box.value.watch_e_idx.len() == cur_len
@@ -67154,9 +67193,12 @@ impl Network {
                                                 }
                                                 var w_e: usize = 0
                                                 for r_e in 0..scan_end {
-                                                    if has_dwe and cache_box.value.scratch_dwe.contains(cache_box.value.watch_entities[r_e]) {
+                                                    let due = cache_box.value.watch_e_due[r_e]
+                                                    if due < 0.0 {
+                                                        let wid = cache_box.value.watch_entities[r_e]
                                                         if w_e != r_e {
-                                                            cache_box.value.watch_entities[w_e] = cache_box.value.watch_entities[r_e]
+                                                            cache_box.value.watch_entities[w_e] = wid
+                                                            cache_box.value.watch_entities_set.insert(wid, w_e)
                                                             if has_e_idx {
                                                                 cache_box.value.watch_e_idx[w_e] = cache_box.value.watch_e_idx[r_e]
                                                             }
@@ -67165,14 +67207,15 @@ impl Network {
                                                         w_e += 1
                                                         continue
                                                     }
-                                                    let due = cache_box.value.watch_e_due[r_e]
                                                     if due > e_lim {
                                                         let rem = due - cur_e_prog
                                                         if rem < min_m {
                                                             min_m = rem
                                                         }
                                                         if w_e != r_e {
-                                                            cache_box.value.watch_entities[w_e] = cache_box.value.watch_entities[r_e]
+                                                            let wid = cache_box.value.watch_entities[r_e]
+                                                            cache_box.value.watch_entities[w_e] = wid
+                                                            cache_box.value.watch_entities_set.insert(wid, w_e)
                                                             cache_box.value.watch_e_due[w_e] = due
                                                             if has_e_idx {
                                                                 cache_box.value.watch_e_idx[w_e] = cache_box.value.watch_e_idx[r_e]
@@ -67204,12 +67247,12 @@ impl Network {
                                                     }
                                                     if not hit_hot {
                                                         if not all_tracked_eq and not es_ref.tracked.contains(id) {
-                                                            cache_box.value.watch_entities_set.remove(id)
+                                                            _ = cache_box.value.watch_entities_set.remove(id)
                                                             continue
                                                         }
                                                         let tr_ref = es_ref.trackers.find(id) else {
                                                             if all_tracked_eq {
-                                                                cache_box.value.watch_entities_set.remove(id)
+                                                                _ = cache_box.value.watch_entities_set.remove(id)
                                                                 continue
                                                             }
                                                             ok_cache = false
@@ -67257,6 +67300,7 @@ impl Network {
                                                     }
                                                     if w_e != r_e {
                                                         cache_box.value.watch_entities[w_e] = id
+                                                        cache_box.value.watch_entities_set.insert(id, w_e)
                                                     }
                                                     if has_e_idx {
                                                         cache_box.value.watch_e_idx[w_e] = cur_eidx
@@ -67273,7 +67317,7 @@ impl Network {
                                                                 _ = cache_box.value.watch_e_idx.pop()
                                                             }
                                                         }
-                                                        let hot_cut = cur_e_prog + 4.0
+                                                        let hot_cut = cur_e_prog + 1.5
                                                         var h_end: usize = 0
                                                         var new_cold = 1.0e30
                                                         for pi in 0..w_e {
@@ -67281,8 +67325,11 @@ impl Network {
                                                             if di <= hot_cut {
                                                                 if pi != h_end {
                                                                     let tid = cache_box.value.watch_entities[h_end]
-                                                                    cache_box.value.watch_entities[h_end] = cache_box.value.watch_entities[pi]
+                                                                    let pid = cache_box.value.watch_entities[pi]
+                                                                    cache_box.value.watch_entities[h_end] = pid
                                                                     cache_box.value.watch_entities[pi] = tid
+                                                                    cache_box.value.watch_entities_set.insert(pid, h_end)
+                                                                    cache_box.value.watch_entities_set.insert(tid, pi)
                                                                     if has_e_idx {
                                                                         let tix = cache_box.value.watch_e_idx[h_end]
                                                                         cache_box.value.watch_e_idx[h_end] = cache_box.value.watch_e_idx[pi]
@@ -67305,7 +67352,9 @@ impl Network {
                                                         while dst < hot_len {
                                                             let last = cache_box.value.watch_entities.len() - 1
                                                             if last >= hot_len {
-                                                                cache_box.value.watch_entities[dst] = cache_box.value.watch_entities[last]
+                                                                let moved_id = cache_box.value.watch_entities[last]
+                                                                cache_box.value.watch_entities[dst] = moved_id
+                                                                cache_box.value.watch_entities_set.insert(moved_id, dst)
                                                                 cache_box.value.watch_e_due[dst] = cache_box.value.watch_e_due[last]
                                                                 if has_e_idx {
                                                                     cache_box.value.watch_e_idx[dst] = cache_box.value.watch_e_idx[last]
@@ -67330,10 +67379,26 @@ impl Network {
                                                 for ei in 0..cache_box.value.scratch_extra_e.len() {
                                                     let id = cache_box.value.scratch_extra_e[ei]
                                                     if not all_tracked_eq and not es_ref.tracked.contains(id) {
+                                                        if let pos = cache_box.value.watch_entities_set.get(id) {
+                                                            if pos < cache_box.value.watch_e_due.len() {
+                                                                cache_box.value.watch_e_due[pos] = 0.0
+                                                                if pos >= cache_box.value.e_hot_len {
+                                                                    cache_box.value.e_cold_due = 0.0
+                                                                }
+                                                            }
+                                                        }
                                                         continue
                                                     }
                                                     let tr_ref = es_ref.trackers.find(id) else {
                                                         if all_tracked_eq {
+                                                            if let pos = cache_box.value.watch_entities_set.get(id) {
+                                                                if pos < cache_box.value.watch_e_due.len() {
+                                                                    cache_box.value.watch_e_due[pos] = 0.0
+                                                                    if pos >= cache_box.value.e_hot_len {
+                                                                        cache_box.value.e_cold_due = 0.0
+                                                                    }
+                                                                }
+                                                            }
                                                             continue
                                                         }
                                                         ok_cache = false
@@ -67371,15 +67436,23 @@ impl Network {
                                                     let hi = range + promo_band
                                                     if d2 >= lo * lo and d2 <= hi * hi {
                                                         let m = (d2.sqrt() - range).abs()
-                                                        if not cache_box.value.watch_entities_set.contains(id) {
-                                                            let nd = cur_e_prog + m
-                                                            let keep_idx = cache_box.value.watch_e_idx.len() == cache_box.value.watch_entities.len()
+                                                        let nd = cur_e_prog + m
+                                                        if let pos = cache_box.value.watch_entities_set.get(id) {
+                                                            if pos < cache_box.value.watch_e_due.len() {
+                                                                cache_box.value.watch_e_due[pos] = nd
+                                                                if pos >= cache_box.value.e_hot_len and nd < cache_box.value.e_cold_due {
+                                                                    cache_box.value.e_cold_due = nd
+                                                                }
+                                                            }
+                                                        } else {
+                                                            let new_pos = cache_box.value.watch_entities.len()
+                                                            let keep_idx = cache_box.value.watch_e_idx.len() == new_pos
                                                             cache_box.value.watch_entities.push(id)
                                                             if keep_idx {
                                                                 cache_box.value.watch_e_idx.push(tr_ref.see_ent_idx)
                                                             }
                                                             cache_box.value.watch_e_due.push(nd)
-                                                            cache_box.value.watch_entities_set.insert(id)
+                                                            cache_box.value.watch_entities_set.insert(id, new_pos)
                                                             if nd < cache_box.value.e_cold_due {
                                                                 cache_box.value.e_cold_due = nd
                                                             }
@@ -67387,6 +67460,15 @@ impl Network {
                                                         let lim = e_base + m
                                                         if lim < cache_box.value.e_inner {
                                                             cache_box.value.e_inner = lim
+                                                        }
+                                                    } else if let pos = cache_box.value.watch_entities_set.get(id) {
+                                                        if pos < cache_box.value.watch_e_due.len() {
+                                                            let m = (d2.sqrt() - range).abs()
+                                                            let nd = cur_e_prog + m
+                                                            cache_box.value.watch_e_due[pos] = nd
+                                                            if pos >= cache_box.value.e_hot_len and nd < cache_box.value.e_cold_due {
+                                                                cache_box.value.e_cold_due = nd
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -67398,6 +67480,7 @@ impl Network {
                                                         if es_ref.tracked.contains(wid) {
                                                             if w_e != r_e {
                                                                 cache_box.value.watch_entities[w_e] = wid
+                                                                cache_box.value.watch_entities_set.insert(wid, w_e)
                                                                 cache_box.value.watch_e_due[w_e] = cache_box.value.watch_e_due[r_e]
                                                                 if keep_idx {
                                                                     cache_box.value.watch_e_idx[w_e] = cache_box.value.watch_e_idx[r_e]
@@ -67405,7 +67488,7 @@ impl Network {
                                                             }
                                                             w_e += 1
                                                         } else {
-                                                            cache_box.value.watch_entities_set.remove(wid)
+                                                            _ = cache_box.value.watch_entities_set.remove(wid)
                                                         }
                                                     }
                                                     while cache_box.value.watch_entities.len() > w_e {
@@ -67425,8 +67508,18 @@ impl Network {
                                                 let p_lim = cur_p_prog + SEE_EPS
                                                 let cur_len = cache_box.value.watch_players.len()
                                                 let hot_len = if cache_box.value.p_hot_len <= cur_len { cache_box.value.p_hot_len } else { cur_len }
-                                                let scan_cold = has_dwp or p_lim >= cache_box.value.p_cold_due
+                                                let scan_cold = p_lim >= cache_box.value.p_cold_due
                                                 let scan_end = if scan_cold { cur_len } else { hot_len }
+                                                if has_dwp {
+                                                    for di in 0..cache_box.value.scratch_dwp.len() {
+                                                        let did = cache_box.value.scratch_dwp[di]
+                                                        if let pos = cache_box.value.watch_players_set.get(did) {
+                                                            if pos < cur_len {
+                                                                cache_box.value.watch_p_due[pos] = -1.0
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 var min_m = if not scan_cold and hot_len < cur_len {
                                                     let cr = cache_box.value.p_cold_due - cur_p_prog
                                                     if cr < SEE_BAND + 1.0 { cr } else { SEE_BAND + 1.0 }
@@ -67435,22 +67528,26 @@ impl Network {
                                                 }
                                                 var w_p: usize = 0
                                                 for r_p in 0..scan_end {
-                                                    if has_dwp and cache_box.value.scratch_dwp.contains(cache_box.value.watch_players[r_p]) {
+                                                    let due = cache_box.value.watch_p_due[r_p]
+                                                    if due < 0.0 {
+                                                        let wid = cache_box.value.watch_players[r_p]
                                                         if w_p != r_p {
-                                                            cache_box.value.watch_players[w_p] = cache_box.value.watch_players[r_p]
+                                                            cache_box.value.watch_players[w_p] = wid
+                                                            cache_box.value.watch_players_set.insert(wid, w_p)
                                                         }
                                                         cache_box.value.watch_p_due[w_p] = 0.0
                                                         w_p += 1
                                                         continue
                                                     }
-                                                    let due = cache_box.value.watch_p_due[r_p]
                                                     if due > p_lim {
                                                         let rem = due - cur_p_prog
                                                         if rem < min_m {
                                                             min_m = rem
                                                         }
                                                         if w_p != r_p {
-                                                            cache_box.value.watch_players[w_p] = cache_box.value.watch_players[r_p]
+                                                            let wid = cache_box.value.watch_players[r_p]
+                                                            cache_box.value.watch_players[w_p] = wid
+                                                            cache_box.value.watch_players_set.insert(wid, w_p)
                                                             cache_box.value.watch_p_due[w_p] = due
                                                         }
                                                         w_p += 1
@@ -67458,19 +67555,19 @@ impl Network {
                                                     }
                                                     let id = cache_box.value.watch_players[r_p]
                                                     if not all_tracked_eq and not es_ref.tracked.contains(id) {
-                                                        cache_box.value.watch_players_set.remove(id)
+                                                        _ = cache_box.value.watch_players_set.remove(id)
                                                         continue
                                                     }
                                                     let tr_ref = es_ref.trackers.find(id) else {
                                                         if all_tracked_eq {
-                                                            cache_box.value.watch_players_set.remove(id)
+                                                            _ = cache_box.value.watch_players_set.remove(id)
                                                             continue
                                                         }
                                                         ok_cache = false
                                                         break
                                                     }
                                                     let slot = self.slot_of_entity(id) else {
-                                                        cache_box.value.watch_players_set.remove(id)
+                                                        _ = cache_box.value.watch_players_set.remove(id)
                                                         continue
                                                     }
                                                     var tx = 0.0
@@ -67490,7 +67587,7 @@ impl Network {
                                                     }
                                                     if not t_ok {
                                                         let cx_cb_65691 = self.connections[slot] else {
-                                                            cache_box.value.watch_players_set.remove(id)
+                                                            _ = cache_box.value.watch_players_set.remove(id)
                                                             continue
                                                         }
                                                         let target_ref = cx_cb_65691.value else panic("empty conn")
@@ -67529,6 +67626,7 @@ impl Network {
                                                     }
                                                     if w_p != r_p {
                                                         cache_box.value.watch_players[w_p] = id
+                                                        cache_box.value.watch_players_set.insert(id, w_p)
                                                     }
                                                     cache_box.value.watch_p_due[w_p] = next_due
                                                     w_p += 1
@@ -67539,7 +67637,7 @@ impl Network {
                                                             _ = cache_box.value.watch_players.pop()
                                                             _ = cache_box.value.watch_p_due.pop()
                                                         }
-                                                        let hot_cut = cur_p_prog + 4.0
+                                                        let hot_cut = cur_p_prog + 1.5
                                                         var h_end: usize = 0
                                                         var new_cold = 1.0e30
                                                         for pi in 0..w_p {
@@ -67547,8 +67645,11 @@ impl Network {
                                                             if di <= hot_cut {
                                                                 if pi != h_end {
                                                                     let tid = cache_box.value.watch_players[h_end]
-                                                                    cache_box.value.watch_players[h_end] = cache_box.value.watch_players[pi]
+                                                                    let pid = cache_box.value.watch_players[pi]
+                                                                    cache_box.value.watch_players[h_end] = pid
                                                                     cache_box.value.watch_players[pi] = tid
+                                                                    cache_box.value.watch_players_set.insert(pid, h_end)
+                                                                    cache_box.value.watch_players_set.insert(tid, pi)
                                                                     let tdu = cache_box.value.watch_p_due[h_end]
                                                                     cache_box.value.watch_p_due[h_end] = di
                                                                     cache_box.value.watch_p_due[pi] = tdu
@@ -67566,7 +67667,9 @@ impl Network {
                                                         while dst < hot_len {
                                                             let last = cache_box.value.watch_players.len() - 1
                                                             if last >= hot_len {
-                                                                cache_box.value.watch_players[dst] = cache_box.value.watch_players[last]
+                                                                let moved_id = cache_box.value.watch_players[last]
+                                                                cache_box.value.watch_players[dst] = moved_id
+                                                                cache_box.value.watch_players_set.insert(moved_id, dst)
                                                                 cache_box.value.watch_p_due[dst] = cache_box.value.watch_p_due[last]
                                                             }
                                                             _ = cache_box.value.watch_players.pop()
@@ -67639,11 +67742,19 @@ impl Network {
                                                         let hi = range + promo_band
                                                         if d2 >= lo * lo and d2 <= hi * hi {
                                                             let m = (d2.sqrt() - range).abs()
-                                                            if not cache_box.value.watch_players_set.contains(id) {
-                                                                let nd = cur_p_prog + m
+                                                            let nd = cur_p_prog + m
+                                                            if let pos = cache_box.value.watch_players_set.get(id) {
+                                                                if pos < cache_box.value.watch_p_due.len() {
+                                                                    cache_box.value.watch_p_due[pos] = nd
+                                                                    if pos >= cache_box.value.p_hot_len and nd < cache_box.value.p_cold_due {
+                                                                        cache_box.value.p_cold_due = nd
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                let new_pos = cache_box.value.watch_players.len()
                                                                 cache_box.value.watch_players.push(id)
                                                                 cache_box.value.watch_p_due.push(nd)
-                                                                cache_box.value.watch_players_set.insert(id)
+                                                                cache_box.value.watch_players_set.insert(id, new_pos)
                                                                 if nd < cache_box.value.p_cold_due {
                                                                     cache_box.value.p_cold_due = nd
                                                                 }
@@ -67651,6 +67762,22 @@ impl Network {
                                                             let lim = p_base + m
                                                             if lim < cache_box.value.p_inner {
                                                                 cache_box.value.p_inner = lim
+                                                            }
+                                                        } else if let pos = cache_box.value.watch_players_set.get(id) {
+                                                            if pos < cache_box.value.watch_p_due.len() {
+                                                                let m = (d2.sqrt() - range).abs()
+                                                                let nd = cur_p_prog + m
+                                                                cache_box.value.watch_p_due[pos] = nd
+                                                                if pos >= cache_box.value.p_hot_len and nd < cache_box.value.p_cold_due {
+                                                                    cache_box.value.p_cold_due = nd
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if let pos = cache_box.value.watch_players_set.get(id) {
+                                                        if pos < cache_box.value.watch_p_due.len() {
+                                                            cache_box.value.watch_p_due[pos] = 0.0
+                                                            if pos >= cache_box.value.p_hot_len {
+                                                                cache_box.value.p_cold_due = 0.0
                                                             }
                                                         }
                                                     }
@@ -67669,6 +67796,7 @@ impl Network {
                                                                 if self.connections[slot] != none {
                                                                     if w_p != r_p {
                                                                         cache_box.value.watch_players[w_p] = wid
+                                                                        cache_box.value.watch_players_set.insert(wid, w_p)
                                                                         cache_box.value.watch_p_due[w_p] = cache_box.value.watch_p_due[r_p]
                                                                     }
                                                                     w_p += 1
@@ -67677,7 +67805,7 @@ impl Network {
                                                             }
                                                         }
                                                         if not keep_p {
-                                                            cache_box.value.watch_players_set.remove(wid)
+                                                            _ = cache_box.value.watch_players_set.remove(wid)
                                                         }
                                                     }
                                                     while cache_box.value.watch_players.len() > w_p {
@@ -67700,8 +67828,18 @@ impl Network {
                                                         let v_lim = cur_p_prog + SEE_EPS
                                                         let cur_len = cache_box.value.watch_viewers.len()
                                                         let hot_len = if cache_box.value.v_hot_len <= cur_len { cache_box.value.v_hot_len } else { cur_len }
-                                                        let scan_cold = has_dwv or v_lim >= cache_box.value.v_cold_due
+                                                        let scan_cold = v_lim >= cache_box.value.v_cold_due
                                                         let scan_end = if scan_cold { cur_len } else { hot_len }
+                                                        if has_dwv {
+                                                            for di in 0..cache_box.value.scratch_dwv.len() {
+                                                                let did = cache_box.value.scratch_dwv[di]
+                                                                if let pos = cache_box.value.watch_viewers_set.get(did) {
+                                                                    if pos < cur_len {
+                                                                        cache_box.value.watch_v_due[pos] = -1.0
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                         var min_m = if not scan_cold and hot_len < cur_len {
                                                             let cr = cache_box.value.v_cold_due - cur_p_prog
                                                             if cr < SEE_BAND + 1.0 { cr } else { SEE_BAND + 1.0 }
@@ -67710,22 +67848,26 @@ impl Network {
                                                         }
                                                         var w_v: usize = 0
                                                         for r_v in 0..scan_end {
-                                                            if has_dwv and cache_box.value.scratch_dwv.contains(cache_box.value.watch_viewers[r_v]) {
+                                                            let due = cache_box.value.watch_v_due[r_v]
+                                                            if due < 0.0 {
+                                                                let wid = cache_box.value.watch_viewers[r_v]
                                                                 if w_v != r_v {
-                                                                    cache_box.value.watch_viewers[w_v] = cache_box.value.watch_viewers[r_v]
+                                                                    cache_box.value.watch_viewers[w_v] = wid
+                                                                    cache_box.value.watch_viewers_set.insert(wid, w_v)
                                                                 }
                                                                 cache_box.value.watch_v_due[w_v] = 0.0
                                                                 w_v += 1
                                                                 continue
                                                             }
-                                                            let due = cache_box.value.watch_v_due[r_v]
                                                             if due > v_lim {
                                                                 let rem = due - cur_p_prog
                                                                 if rem < min_m {
                                                                     min_m = rem
                                                                 }
                                                                 if w_v != r_v {
-                                                                    cache_box.value.watch_viewers[w_v] = cache_box.value.watch_viewers[r_v]
+                                                                    let wid = cache_box.value.watch_viewers[r_v]
+                                                                    cache_box.value.watch_viewers[w_v] = wid
+                                                                    cache_box.value.watch_viewers_set.insert(wid, w_v)
                                                                     cache_box.value.watch_v_due[w_v] = due
                                                                 }
                                                                 w_v += 1
@@ -67733,7 +67875,7 @@ impl Network {
                                                             }
                                                             let vid = cache_box.value.watch_viewers[r_v]
                                                             let slot = self.slot_of_entity(vid) else {
-                                                                cache_box.value.watch_viewers_set.remove(vid)
+                                                                _ = cache_box.value.watch_viewers_set.remove(vid)
                                                                 continue
                                                             }
                                                             var vx = 0.0
@@ -67751,7 +67893,7 @@ impl Network {
                                                                 let vh = self.player_hot[slot]
                                                                 if vh.valid and self.connections[slot] != none {
                                                                     if not vh.phase_play or vh.gone or vh.dim != d or vh.entity_id == me_id or not vh.in_world {
-                                                                        cache_box.value.watch_viewers_set.remove(vid)
+                                                                        _ = cache_box.value.watch_viewers_set.remove(vid)
                                                                         continue
                                                                     }
                                                                     vx = vh.x
@@ -67769,12 +67911,12 @@ impl Network {
                                                             }
                                                             if not v_ok {
                                                                 let cx_cb_65854 = self.connections[slot] else {
-                                                                    cache_box.value.watch_viewers_set.remove(vid)
+                                                                    _ = cache_box.value.watch_viewers_set.remove(vid)
                                                                     continue
                                                                 }
                                                                 let viewer_ref = cx_cb_65854.value else panic("empty conn")
                                                                 if viewer_ref.phase != Phase.Play or viewer_ref.gone or viewer_ref.player.dim != d or viewer_ref.player.entity_id == me_id or not in_world(viewer_ref) {
-                                                                    cache_box.value.watch_viewers_set.remove(vid)
+                                                                    _ = cache_box.value.watch_viewers_set.remove(vid)
                                                                     continue
                                                                 }
                                                                 vx = viewer_ref.player.x
@@ -67813,6 +67955,7 @@ impl Network {
                                                             }
                                                             if w_v != r_v {
                                                                 cache_box.value.watch_viewers[w_v] = vid
+                                                                cache_box.value.watch_viewers_set.insert(vid, w_v)
                                                             }
                                                             cache_box.value.watch_v_due[w_v] = next_due
                                                             w_v += 1
@@ -67822,7 +67965,7 @@ impl Network {
                                                                 _ = cache_box.value.watch_viewers.pop()
                                                                 _ = cache_box.value.watch_v_due.pop()
                                                             }
-                                                            let hot_cut = cur_p_prog + 4.0
+                                                            let hot_cut = cur_p_prog + 1.5
                                                             var h_end: usize = 0
                                                             var new_cold = 1.0e30
                                                             for pi in 0..w_v {
@@ -67830,8 +67973,11 @@ impl Network {
                                                                 if di <= hot_cut {
                                                                     if pi != h_end {
                                                                         let tid = cache_box.value.watch_viewers[h_end]
-                                                                        cache_box.value.watch_viewers[h_end] = cache_box.value.watch_viewers[pi]
+                                                                        let pid = cache_box.value.watch_viewers[pi]
+                                                                        cache_box.value.watch_viewers[h_end] = pid
                                                                         cache_box.value.watch_viewers[pi] = tid
+                                                                        cache_box.value.watch_viewers_set.insert(pid, h_end)
+                                                                        cache_box.value.watch_viewers_set.insert(tid, pi)
                                                                         let tdu = cache_box.value.watch_v_due[h_end]
                                                                         cache_box.value.watch_v_due[h_end] = di
                                                                         cache_box.value.watch_v_due[pi] = tdu
@@ -67849,7 +67995,9 @@ impl Network {
                                                             while dst < hot_len {
                                                                 let last = cache_box.value.watch_viewers.len() - 1
                                                                 if last >= hot_len {
-                                                                    cache_box.value.watch_viewers[dst] = cache_box.value.watch_viewers[last]
+                                                                    let moved_id = cache_box.value.watch_viewers[last]
+                                                                    cache_box.value.watch_viewers[dst] = moved_id
+                                                                    cache_box.value.watch_viewers_set.insert(moved_id, dst)
                                                                     cache_box.value.watch_v_due[dst] = cache_box.value.watch_v_due[last]
                                                                 }
                                                                 _ = cache_box.value.watch_viewers.pop()
@@ -67929,11 +68077,19 @@ impl Network {
                                                                 let hi = r + promo_band
                                                                 if d2 >= lo * lo and d2 <= hi * hi {
                                                                     let m = (d2.sqrt() - r).abs()
-                                                                    if not cache_box.value.watch_viewers_set.contains(vid) {
-                                                                        let nd = cur_p_prog + m
+                                                                    let nd = cur_p_prog + m
+                                                                    if let pos = cache_box.value.watch_viewers_set.get(vid) {
+                                                                        if pos < cache_box.value.watch_v_due.len() {
+                                                                            cache_box.value.watch_v_due[pos] = nd
+                                                                            if pos >= cache_box.value.v_hot_len and nd < cache_box.value.v_cold_due {
+                                                                                cache_box.value.v_cold_due = nd
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        let new_pos = cache_box.value.watch_viewers.len()
                                                                         cache_box.value.watch_viewers.push(vid)
                                                                         cache_box.value.watch_v_due.push(nd)
-                                                                        cache_box.value.watch_viewers_set.insert(vid)
+                                                                        cache_box.value.watch_viewers_set.insert(vid, new_pos)
                                                                         if nd < cache_box.value.v_cold_due {
                                                                             cache_box.value.v_cold_due = nd
                                                                         }
@@ -67941,6 +68097,22 @@ impl Network {
                                                                     let lim = v_base + m
                                                                     if lim < cache_box.value.v_inner {
                                                                         cache_box.value.v_inner = lim
+                                                                    }
+                                                                } else if let pos = cache_box.value.watch_viewers_set.get(vid) {
+                                                                    if pos < cache_box.value.watch_v_due.len() {
+                                                                        let m = (d2.sqrt() - r).abs()
+                                                                        let nd = cur_p_prog + m
+                                                                        cache_box.value.watch_v_due[pos] = nd
+                                                                        if pos >= cache_box.value.v_hot_len and nd < cache_box.value.v_cold_due {
+                                                                            cache_box.value.v_cold_due = nd
+                                                                        }
+                                                                    }
+                                                                }
+                                                            } else if let pos = cache_box.value.watch_viewers_set.get(vid) {
+                                                                if pos < cache_box.value.watch_v_due.len() {
+                                                                    cache_box.value.watch_v_due[pos] = 0.0
+                                                                    if pos >= cache_box.value.v_hot_len {
+                                                                        cache_box.value.v_cold_due = 0.0
                                                                     }
                                                                 }
                                                             }
@@ -67961,6 +68133,7 @@ impl Network {
                                                                         if viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref) {
                                                                             if w_v != r_v {
                                                                                 cache_box.value.watch_viewers[w_v] = vid
+                                                                                cache_box.value.watch_viewers_set.insert(vid, w_v)
                                                                                 cache_box.value.watch_v_due[w_v] = cache_box.value.watch_v_due[r_v]
                                                                             }
                                                                             w_v += 1
@@ -67969,7 +68142,7 @@ impl Network {
                                                                     }
                                                                 }
                                                                 if not keep_v {
-                                                                    cache_box.value.watch_viewers_set.remove(vid)
+                                                                    _ = cache_box.value.watch_viewers_set.remove(vid)
                                                                 }
                                                             }
                                                             while cache_box.value.watch_viewers.len() > w_v {
@@ -68064,9 +68237,9 @@ impl Network {
                     var watch_e_due = List<f64>()
                     var watch_p_due = List<f64>()
                     var watch_v_due = List<f64>()
-                    var watch_e_set = OpenHashSet<i32>()
-                    var watch_p_set = OpenHashSet<i32>()
-                    var watch_v_set = OpenHashSet<i32>()
+                    var watch_e_set = OpenHashMap<i32, usize>()
+                    var watch_p_set = OpenHashMap<i32, usize>()
+                    var watch_v_set = OpenHashMap<i32, usize>()
                     let build_e_drift0 = if build_cache { es_ref.see_state!.value.entity_drift } else { 0.0 }
                     let build_p_drift0 = if build_cache { es_ref.see_state!.value.player_drift_base } else { 0.0 }
                     var e_inner = SEE_BAND + 1.0
@@ -68127,9 +68300,9 @@ impl Network {
                                 let lo = if range > SEE_BAND { range - SEE_BAND } else { 0.0 }
                                 let hi = range + SEE_BAND
                                 if d2 >= lo * lo and d2 <= hi * hi {
+                                    watch_e_set.insert(id, watch_e.len())
                                     watch_e.push(id)
                                     watch_e_idx.push(tr_ref.see_ent_idx)
-                                    watch_e_set.insert(id)
                                     let m = (d2.sqrt() - range).abs()
                                     watch_e_due.push(build_e_drift0 + m)
                                     if m < e_inner {
@@ -68163,8 +68336,8 @@ impl Network {
                                         let lo = if r > SEE_BAND { r - SEE_BAND } else { 0.0 }
                                         let hi = r + SEE_BAND
                                         if d2 >= lo * lo and d2 <= hi * hi {
+                                            watch_v_set.insert(viewer_ref.player.entity_id, watch_v.len())
                                             watch_v.push(viewer_ref.player.entity_id)
-                                            watch_v_set.insert(viewer_ref.player.entity_id)
                                             let m = (d2.sqrt() - r).abs()
                                             watch_v_due.push(build_p_drift0 + m)
                                             if m < v_inner {
@@ -68209,8 +68382,8 @@ impl Network {
                                     let lo = if range > SEE_BAND { range - SEE_BAND } else { 0.0 }
                                     let hi = range + SEE_BAND
                                     if d2 >= lo * lo and d2 <= hi * hi {
+                                        watch_p_set.insert(id, watch_p.len())
                                         watch_p.push(id)
-                                        watch_p_set.insert(id)
                                         let m = (d2.sqrt() - range).abs()
                                         watch_p_due.push(build_p_drift0 + m)
                                         if m < p_inner {
@@ -68232,6 +68405,74 @@ impl Network {
                         let watch_e_len = watch_e.len()
                         let watch_p_len = watch_p.len()
                         let watch_v_len = watch_v.len()
+                        let e_hot_cut = e_drift0 + 1.5
+                        var e_hot_end: usize = 0
+                        var e_cold_min = 1.0e30
+                        for pi in 0..watch_e_len {
+                            let di = watch_e_due[pi]
+                            if di <= e_hot_cut {
+                                if pi != e_hot_end {
+                                    let tid = watch_e[e_hot_end]
+                                    let pid = watch_e[pi]
+                                    watch_e[e_hot_end] = pid
+                                    watch_e[pi] = tid
+                                    watch_e_set.insert(pid, e_hot_end)
+                                    watch_e_set.insert(tid, pi)
+                                    let tix = watch_e_idx[e_hot_end]
+                                    watch_e_idx[e_hot_end] = watch_e_idx[pi]
+                                    watch_e_idx[pi] = tix
+                                    let tdu = watch_e_due[e_hot_end]
+                                    watch_e_due[e_hot_end] = di
+                                    watch_e_due[pi] = tdu
+                                }
+                                e_hot_end += 1
+                            } else if di < e_cold_min {
+                                e_cold_min = di
+                            }
+                        }
+                        let p_hot_cut = p_drift0 + 1.5
+                        var p_hot_end: usize = 0
+                        var p_cold_min = 1.0e30
+                        for pi in 0..watch_p_len {
+                            let di = watch_p_due[pi]
+                            if di <= p_hot_cut {
+                                if pi != p_hot_end {
+                                    let tid = watch_p[p_hot_end]
+                                    let pid = watch_p[pi]
+                                    watch_p[p_hot_end] = pid
+                                    watch_p[pi] = tid
+                                    watch_p_set.insert(pid, p_hot_end)
+                                    watch_p_set.insert(tid, pi)
+                                    let tdu = watch_p_due[p_hot_end]
+                                    watch_p_due[p_hot_end] = di
+                                    watch_p_due[pi] = tdu
+                                }
+                                p_hot_end += 1
+                            } else if di < p_cold_min {
+                                p_cold_min = di
+                            }
+                        }
+                        var v_hot_end: usize = 0
+                        var v_cold_min = 1.0e30
+                        for pi in 0..watch_v_len {
+                            let di = watch_v_due[pi]
+                            if di <= p_hot_cut {
+                                if pi != v_hot_end {
+                                    let tid = watch_v[v_hot_end]
+                                    let pid = watch_v[pi]
+                                    watch_v[v_hot_end] = pid
+                                    watch_v[pi] = tid
+                                    watch_v_set.insert(pid, v_hot_end)
+                                    watch_v_set.insert(tid, pi)
+                                    let tdu = watch_v_due[v_hot_end]
+                                    watch_v_due[v_hot_end] = di
+                                    watch_v_due[pi] = tdu
+                                }
+                                v_hot_end += 1
+                            } else if di < v_cold_min {
+                                v_cold_min = di
+                            }
+                        }
                         built_cache = some(SeeCache {
                             dim: d,
                             me_id: me_id,
@@ -68266,12 +68507,12 @@ impl Network {
                             watch_e_due: watch_e_due,
                             watch_p_due: watch_p_due,
                             watch_v_due: watch_v_due,
-                            e_hot_len: watch_e_len,
-                            e_cold_due: 1.0e30,
-                            p_hot_len: watch_p_len,
-                            p_cold_due: 1.0e30,
-                            v_hot_len: watch_v_len,
-                            v_cold_due: 1.0e30,
+                            e_hot_len: e_hot_end,
+                            e_cold_due: e_cold_min,
+                            p_hot_len: p_hot_end,
+                            p_cold_due: p_cold_min,
+                            v_hot_len: v_hot_end,
+                            v_cold_due: v_cold_min,
                             watch_entities_set: watch_e_set,
                             watch_players_set: watch_p_set,
                             watch_viewers_set: watch_v_set,
@@ -102169,7 +102410,11 @@ impl Network {
                 }
             }
                 if let con = con_box.value {
-                    self.sync_fast_send(slot, con)
+                    if keep_see_sync {
+                        self.sync_fast_send_move(slot, con)
+                    } else {
+                        self.sync_fast_send(slot, con)
+                    }
                 }
                 self.connections[slot] = some(con_box)
             if skip_packet {

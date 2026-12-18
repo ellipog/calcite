@@ -235,11 +235,13 @@ struct TicketSlot {
     extra: Box<List<Ticket>>? = none
     len: u32 = 0
     timed: u32 = 0
+    in_timed: bool = false
+    last_purge_gen: u64 = 0
 }
 
 impl TicketSlot {
     fn single(t: Ticket, timed: u32) -> TicketSlot {
-        return TicketSlot { t0: t, len: 1u32, timed: timed }
+        return TicketSlot { t0: t, len: 1u32, timed: timed, in_timed: timed > 0u32 }
     }
 
     fn count(self) -> usize {
@@ -355,7 +357,8 @@ pub struct TicketStorage {
     tickets: OpenHashMap<i64, TicketSlot>
     deactivated: OpenHashMap<i64, List<Ticket>>
     forced: OpenHashSet<i64>
-    timed_keys: OpenHashSet<i64> = OpenHashSet<i64>()
+    timed_list: List<i64> = List<i64>()
+    purge_gen: u64 = 0
     // Chunks kept ticking by non-player simulating tickets (`Forced`, `Portal`, `EnderPearl`,
     // `Dragon` at `level <= TICKING_LEVEL`), mapped to their max ticking radius
     // (`TICKING_LEVEL - level`), maintained incrementally so `server.layout` skips player views.
@@ -493,6 +496,7 @@ impl TicketStorage {
         var old_simulation = NO_TICKET
         var old_loading = NO_TICKET
         let has_to = ticket.kind.has_timeout()
+        var push_timed = false
         if let slot = mut self.tickets.find(chunk) {
             let n = slot.count()
             for i in 0..n {
@@ -514,13 +518,20 @@ impl TicketStorage {
             slot.push(ticket)
             if has_to {
                 slot.timed += 1u32
+                if not slot.in_timed {
+                    slot.in_timed = true
+                    push_timed = true
+                }
             }
         } else {
             self.tickets.insert(chunk, TicketSlot.single(ticket, if has_to { 1u32 } else { 0u32 }))
+            push_timed = has_to
         }
         if has_to {
             self.timed += 1
-            self.timed_keys.insert(chunk)
+            if push_timed {
+                self.timed_list.push(chunk)
+            }
         }
         if ticket.kind.simulates() and ticket.level < old_simulation {
             listener.simulation(chunk, ticket.level, true)
@@ -555,7 +566,6 @@ impl TicketStorage {
     pub fn remove<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
         var found = false
         var empty_after = false
-        var drop_timed_key = false
         var has_simulation = false
         var has_loading = false
         var simulation = NO_TICKET
@@ -583,9 +593,6 @@ impl TicketStorage {
                 if slot.remove_at(i).kind.has_timeout() {
                     self.timed -= 1
                     slot.timed -= 1u32
-                    if slot.timed == 0u32 {
-                        drop_timed_key = true
-                    }
                 }
                 if n == 1usize {
                     empty_after = true
@@ -594,9 +601,6 @@ impl TicketStorage {
         }
         if not found {
             return false
-        }
-        if drop_timed_key {
-            self.timed_keys.remove(chunk)
         }
         if empty_after {
             _ = self.tickets.remove(chunk)
@@ -733,80 +737,155 @@ impl TicketStorage {
     // then the rest of each chunk's tickets changed and its trackers told, in the order vanilla
     // gets to them.
     fn remove_if<H: Holders, L: TicketListener>(mut self, purging: bool, holders: H, listener: mut L) {
-        // Fast path when purging: inspect only chunks known to hold timed tickets first. If no
-        // ticket expires (pure countdown), or at most one chunk notifies listeners and no chunk
-        // empties, update only `timed_keys` with zero full-table scan and identical semantics.
         let skip_unchanged = listener.skip_unchanged_level()
-        if purging and self.timed_keys.len() * 2usize < self.tickets.len() {
-            var any_expiring = false
+        var pending_filter = OpenHashSet<i64>()
+        var use_pending_filter = false
+        if purging {
+            self.purge_gen += 1
+            let pgen = self.purge_gen
+            var notifying = List<i64>()
             var any_emptying = false
-            var notify_chunks = 0usize
-            for k in self.timed_keys {
-                let slot = self.tickets.find(k) else continue
-                var left = false
-                var kinds: i32 = 0
-                var old_loading = NO_TICKET
-                var old_sim = NO_TICKET
-                var new_loading = NO_TICKET
-                var new_sim = NO_TICKET
-                let n = slot.count()
-                for ti in 0..n {
-                    let t = slot.get(ti)
-                    if skip_unchanged {
-                        if t.kind.loads() and t.level < old_loading {
-                            old_loading = t.level
-                        }
-                        if t.kind.simulates() and t.level < old_sim {
-                            old_sim = t.level
-                        }
-                    }
-                    if runs_down(t, k, holders) and t.ticks_left - 1 < 0 {
-                        any_expiring = true
-                        kinds = kinds | t.kind.flags()
+            var timed_out_fast: usize = 0
+            var forced_gone_fast = false
+            var refresh_npt_fast = List<i64>()
+            var w_list: usize = 0
+            let t_len = self.timed_list.len()
+            for li in 0..t_len {
+                let k = self.timed_list[li]
+                var keep_in_list = false
+                var lost_npt = false
+                if let slot = mut self.tickets.find(k) {
+                    if slot.last_purge_gen == pgen {
+                        // Duplicate entry in `timed_list`; drop it cleanly.
+                    } else if slot.timed == 0u32 {
+                        slot.in_timed = false
+                        slot.last_purge_gen = pgen
                     } else {
-                        left = true
-                        if skip_unchanged {
-                            if t.kind.loads() and t.level < new_loading {
-                                new_loading = t.level
+                        slot.last_purge_gen = pgen
+                        let n = slot.count()
+                        var any_exp = false
+                        var left = false
+                        var kinds: i32 = 0
+                        var old_loading = NO_TICKET
+                        var old_sim = NO_TICKET
+                        var new_loading = NO_TICKET
+                        var new_sim = NO_TICKET
+                        var run_mask: u32 = 0u32
+                        var exp_mask: u32 = 0u32
+                        let small = n <= 32usize
+                        for ti in 0..n {
+                            let t = slot.get(ti)
+                            if skip_unchanged {
+                                if t.kind.loads() and t.level < old_loading {
+                                    old_loading = t.level
+                                }
+                                if t.kind.simulates() and t.level < old_sim {
+                                    old_sim = t.level
+                                }
                             }
-                            if t.kind.simulates() and t.level < new_sim {
-                                new_sim = t.level
+                            let runs = runs_down(t, k, holders)
+                            if runs and small {
+                                run_mask = run_mask | (1u32 << u32.wrap(ti))
                             }
+                            if runs and t.ticks_left - 1 < 0 {
+                                any_exp = true
+                                if small {
+                                    exp_mask = exp_mask | (1u32 << u32.wrap(ti))
+                                }
+                                kinds = kinds | t.kind.flags()
+                            } else {
+                                left = true
+                                if skip_unchanged {
+                                    if t.kind.loads() and t.level < new_loading {
+                                        new_loading = t.level
+                                    }
+                                    if t.kind.simulates() and t.level < new_sim {
+                                        new_sim = t.level
+                                    }
+                                }
+                            }
+                        }
+                        if not any_exp {
+                            for ti in 0..n {
+                                let runs = if small { (run_mask & (1u32 << u32.wrap(ti))) != 0u32 } else { runs_down(slot.get(ti), k, holders) }
+                                if runs {
+                                    slot.dec_ticks_left(ti)
+                                }
+                            }
+                            keep_in_list = true
+                        } else if left and (kinds & (LOADING | SIMULATION) == 0 or (skip_unchanged and ((kinds & LOADING) == 0 or new_loading == old_loading) and ((kinds & SIMULATION) == 0 or new_sim == old_sim))) {
+                            var w: usize = 0
+                            var kept_timed = 0u32
+                            for ti in 0..n {
+                                var u = slot.get(ti)
+                                let runs = if small { (run_mask & (1u32 << u32.wrap(ti))) != 0u32 } else { runs_down(u, k, holders) }
+                                let out = if small { (exp_mask & (1u32 << u32.wrap(ti))) != 0u32 } else { runs and u.ticks_left - 1 < 0 }
+                                if out {
+                                    if u.kind.has_timeout() {
+                                        timed_out_fast += 1
+                                    }
+                                    if u.kind == TicketType.Forced {
+                                        forced_gone_fast = true
+                                    }
+                                    if is_non_player_ticking(u) {
+                                        lost_npt = true
+                                    }
+                                } else {
+                                    if runs {
+                                        u.ticks_left -= 1
+                                    }
+                                    if u.kind.has_timeout() {
+                                        kept_timed += 1u32
+                                    }
+                                    if w != ti or runs {
+                                        slot.set(w, u)
+                                    }
+                                    w += 1usize
+                                }
+                            }
+                            slot.truncate(w)
+                            slot.timed = kept_timed
+                            if kept_timed > 0u32 {
+                                keep_in_list = true
+                            } else {
+                                slot.in_timed = false
+                            }
+                        } else {
+                            if not left {
+                                any_emptying = true
+                            }
+                            notifying.push(k)
+                            keep_in_list = true
                         }
                     }
                 }
-                if kinds & (LOADING | SIMULATION) != 0 {
-                    if not left {
-                        any_emptying = true
-                        notify_chunks += 1
-                        break
-                    } else if not skip_unchanged or ((kinds & LOADING) != 0 and new_loading != old_loading) or ((kinds & SIMULATION) != 0 and new_sim != old_sim) {
-                        notify_chunks += 1
-                        if notify_chunks > 1usize {
-                            break
-                        }
+                if lost_npt {
+                    refresh_npt_fast.push(k)
+                }
+                if keep_in_list {
+                    if w_list != li {
+                        self.timed_list[w_list] = k
                     }
+                    w_list += 1
                 }
             }
-            if not any_expiring {
-                for k in self.timed_keys {
-                    if let slot = mut self.tickets.find(k) {
-                        let n = slot.count()
-                        for ti in 0..n {
-                            if runs_down(slot.get(ti), k, holders) {
-                                slot.dec_ticks_left(ti)
-                            }
-                        }
-                    }
-                }
+            while self.timed_list.len() > w_list {
+                _ = self.timed_list.pop()
+            }
+            self.timed -= timed_out_fast
+            for k in refresh_npt_fast {
+                self.refresh_non_player_ticking(k)
+            }
+            if forced_gone_fast {
+                self.update_forced_chunks()
+            }
+            if notifying.is_empty() {
                 return
             }
-            if not any_emptying and notify_chunks <= 1usize {
-                var drop_keys = List<i64>()
-                var refresh_npt = List<i64>()
-                var forced_gone = false
-                var timed_out: usize = 0
-                for k in self.timed_keys {
+            if not any_emptying and (notifying.len() == 1usize or skip_unchanged) {
+                var timed_out_n: usize = 0
+                var forced_n = false
+                for k in notifying {
                     var lost_kinds: i32 = 0
                     var has_loading = false
                     var has_simulation = false
@@ -814,77 +893,60 @@ impl TicketStorage {
                     var old_simulation = NO_TICKET
                     var loading = NO_TICKET
                     var simulation = NO_TICKET
+                    var kept_timed_n = 0u32
                     if let slot = mut self.tickets.find(k) {
                         let n = slot.count()
-                        var has_out = false
+                        var w: usize = 0
                         for ti in 0..n {
-                            let t = slot.get(ti)
-                            if runs_down(t, k, holders) and t.ticks_left - 1 < 0 {
-                                has_out = true
-                                break
+                            var u = slot.get(ti)
+                            if skip_unchanged {
+                                if u.kind.loads() and u.level < old_loading {
+                                    old_loading = u.level
+                                }
+                                if u.kind.simulates() and u.level < old_simulation {
+                                    old_simulation = u.level
+                                }
+                            }
+                            var out = false
+                            if runs_down(u, k, holders) {
+                                u.ticks_left -= 1
+                                out = u.timed_out()
+                            }
+                            if out {
+                                if u.kind.has_timeout() {
+                                    timed_out_n += 1
+                                }
+                                lost_kinds = lost_kinds | u.kind.flags()
+                                if u.kind == TicketType.Forced {
+                                    forced_n = true
+                                }
+                                if is_non_player_ticking(u) {
+                                    lost_kinds = lost_kinds | LOST_NON_PLAYER_TICKING
+                                }
+                            } else {
+                                if u.kind.has_timeout() {
+                                    kept_timed_n += 1u32
+                                }
+                                if u.kind.loads() and (not has_loading or u.level < loading) {
+                                    loading = u.level
+                                    has_loading = true
+                                }
+                                if u.kind.simulates() and (not has_simulation or u.level < simulation) {
+                                    simulation = u.level
+                                    has_simulation = true
+                                }
+                                slot.set(w, u)
+                                w += 1usize
                             }
                         }
-                        if not has_out {
-                            for ti in 0..n {
-                                if runs_down(slot.get(ti), k, holders) {
-                                    slot.dec_ticks_left(ti)
-                                }
-                            }
-                        } else {
-                            var w: usize = 0
-                            var kept_timed = 0u32
-                            for ti in 0..n {
-                                var u = slot.get(ti)
-                                if skip_unchanged {
-                                    if u.kind.loads() and u.level < old_loading {
-                                        old_loading = u.level
-                                    }
-                                    if u.kind.simulates() and u.level < old_simulation {
-                                        old_simulation = u.level
-                                    }
-                                }
-                                var out = false
-                                if runs_down(u, k, holders) {
-                                    u.ticks_left -= 1
-                                    out = u.timed_out()
-                                }
-                                if out {
-                                    if u.kind.has_timeout() {
-                                        timed_out += 1
-                                    }
-                                    lost_kinds = lost_kinds | u.kind.flags()
-                                    if u.kind == TicketType.Forced {
-                                        lost_kinds = lost_kinds | LOST_FORCED
-                                        forced_gone = true
-                                    }
-                                    if is_non_player_ticking(u) {
-                                        lost_kinds = lost_kinds | LOST_NON_PLAYER_TICKING
-                                    }
-                                } else {
-                                    if u.kind.has_timeout() {
-                                        kept_timed += 1u32
-                                    }
-                                    if u.kind.loads() and (not has_loading or u.level < loading) {
-                                        loading = u.level
-                                        has_loading = true
-                                    }
-                                    if u.kind.simulates() and (not has_simulation or u.level < simulation) {
-                                        simulation = u.level
-                                        has_simulation = true
-                                    }
-                                    slot.set(w, u)
-                                    w += 1usize
-                                }
-                            }
-                            slot.truncate(w)
-                            slot.timed = kept_timed
-                            if kept_timed == 0u32 {
-                                drop_keys.push(k)
-                            }
+                        slot.truncate(w)
+                        slot.timed = kept_timed_n
+                        if kept_timed_n == 0u32 {
+                            slot.in_timed = false
                         }
                     }
                     if lost_kinds & LOST_NON_PLAYER_TICKING != 0 {
-                        refresh_npt.push(k)
+                        self.refresh_non_player_ticking(k)
                     }
                     if lost_kinds & (LOADING | SIMULATION) != 0 {
                         if lost_kinds & LOADING != 0 and (not skip_unchanged or loading != old_loading) {
@@ -896,17 +958,15 @@ impl TicketStorage {
                         self.dirty = true
                     }
                 }
-                self.timed -= timed_out
-                for k in drop_keys {
-                    self.timed_keys.remove(k)
-                }
-                for k in refresh_npt {
-                    self.refresh_non_player_ticking(k)
-                }
-                if forced_gone {
+                self.timed -= timed_out_n
+                if forced_n {
                     self.update_forced_chunks()
                 }
                 return
+            }
+            use_pending_filter = true
+            for nk in notifying {
+                pending_filter.insert(nk)
             }
         }
         // The chunks that lose a tick or a ticket, by their places in the loop: the kinds of
@@ -920,7 +980,7 @@ impl TicketStorage {
         var timed_out: usize = 0
         var at: usize = 0
         for (k, slot) in self.tickets {
-            if purging and slot.timed == 0u32 {
+            if purging and (slot.timed == 0u32 or (use_pending_filter and not pending_filter.contains(k))) {
                 at += 1
                 continue
             }
@@ -1018,7 +1078,6 @@ impl TicketStorage {
             var loading = NO_TICKET
             var simulation = NO_TICKET
             if is_emptied {
-                self.timed_keys.remove(k)
                 if not purging {
                     self.keep_deactivated(k, whole[j])
                 }
@@ -1066,9 +1125,9 @@ impl TicketStorage {
                     }
                     slot.truncate(w)
                     slot.timed = kept_timed
-                }
-                if kept_timed == 0u32 {
-                    self.timed_keys.remove(k)
+                    if kept_timed == 0u32 {
+                        slot.in_timed = false
+                    }
                 }
                 if lost_j & LOST_NON_PLAYER_TICKING != 0 {
                     self.refresh_non_player_ticking(k)
@@ -1101,9 +1160,9 @@ impl TicketStorage {
                     }
                     slot.truncate(w)
                     slot.timed = kept_timed
-                }
-                if kept_timed == 0u32 {
-                    self.timed_keys.remove(k)
+                    if kept_timed == 0u32 {
+                        slot.in_timed = false
+                    }
                 }
                 if not purging {
                     self.keep_deactivated(k, removed)
