@@ -186,6 +186,7 @@ import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
+import worldgen.secret.{Keyed}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
 import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
@@ -2487,8 +2488,11 @@ pub struct Level {
     ray_chunks: List<(i32, i32)> = List<(i32, i32)>()
     // The columns the rays' terrain let go as their chunks changed, to be read again.
     ray_refill: List<i64> = List<i64>()
-    // Nanoseconds the anti-xray took of the tick thread as blocks changed, since `take_xray_ns`.
+    // Nanoseconds the anti-xray took of the tick thread as blocks changed, since `take_xray_ns`:
+    // the rays told, and apart, `repair_ns`, the blocks uncovered sent and the fakes that ended
+    // (D2490).
     xray_ns: u64 = 0
+    repair_ns: u64 = 0
     // With its `near`, what each chunk's packet sends as another but to a player near it, by
     // chunk, each section's as its packet's encoded, or as it's found here where a block in it
     // changed since; and what finding them here is done with (D2490).
@@ -2744,6 +2748,9 @@ pub struct Level {
     pub shared_items: Shared<ItemCodecs>? = none
     pub sequences: Sequences? = none
     pub world_seed: i64 = 0
+    /// With `seed-protection`, the keyed draws new random sequences are made from in place of
+    /// the world's seed (D2491).
+    pub sequence_keys: Keyed? = none
     pub block_drops: bool = true
     /// The damage of the explosion breaking blocks, which a creaking heart's creaking dies of,
     /// `getDamageSource` (CAL-412).
@@ -5187,6 +5194,14 @@ impl Level {
         return ns
     }
 
+    /// Of what the anti-xray took as blocks changed, the blocks uncovered sent and the fakes that
+    /// ended, `flush_fakes`, since this was last asked, for the profiler (D2490).
+    pub fn take_repair_ns(mut self) -> u64 {
+        let ns = self.repair_ns
+        self.repair_ns = 0
+        return ns
+    }
+
     /// The level's lowest section and how many it has, in sections.
     pub fn section_span(self) -> (i32, i32) {
         return (self.min_section, self.sections)
@@ -5511,8 +5526,10 @@ impl Level {
         if y > xray.value.max_y or not xray.value.uncovers(old, now) {
             return
         }
+        let start = unsafe { Instant.now() }
         self.show_beside(xray.value, x, y, z)
         self.forget_beside(x, z)
+        self.repair_ns += unsafe { Instant.now() }.nanos_since(start)
     }
 
     // A block set at x, y, z over `old` that was set again before its own set was done, as fire
@@ -5651,7 +5668,7 @@ impl Level {
                 none => self.mark_shown(pos, k, x, y, z),
             }
         }
-        self.xray_ns += unsafe { Instant.now() }.nanos_since(start)
+        self.repair_ns += unsafe { Instant.now() }.nanos_since(start)
     }
 
     // Whether the block at x, y, z is among those `show_beside` left the watches, `withheld`.
@@ -25460,12 +25477,12 @@ impl PushUps for Level {
     }
 }
 
-fn roll_cached_simple_drop(cache: List<SimpleBlockDrop?>, bi: usize, sequences: mut Sequences?, world_seed: i64, radius: f32?) -> i32 {
+fn roll_cached_simple_drop(cache: List<SimpleBlockDrop?>, bi: usize, sequences: mut Sequences?, world_seed: i64, keyed: Keyed?, radius: f32?) -> i32 {
     let sd = cache[bi] else return -2
     if sd.empty {
         if let seq = sd.seq {
             if let seqs = mut sequences {
-                seqs.ensure(seq, world_seed, none)
+                seqs.ensure(seq, world_seed, none, keyed)
             } else {
                 return -2
             }
@@ -25476,7 +25493,7 @@ fn roll_cached_simple_drop(cache: List<SimpleBlockDrop?>, bi: usize, sequences: 
         if let r = radius {
             if let seq = sd.seq {
                 if let seqs = mut sequences {
-                    if seqs.draw_float(seq, world_seed, none) > 1.0f32 / r {
+                    if seqs.draw_float(seq, world_seed, none, keyed) > 1.0f32 / r {
                         return -1
                     }
                     return 0
@@ -25488,7 +25505,7 @@ fn roll_cached_simple_drop(cache: List<SimpleBlockDrop?>, bi: usize, sequences: 
     }
     if let seq = sd.seq {
         if let seqs = mut sequences {
-            seqs.ensure(seq, world_seed, none)
+            seqs.ensure(seq, world_seed, none, keyed)
         } else {
             return -2
         }
@@ -25631,7 +25648,7 @@ impl DropLevel for Level {
 
     fn lend_sequence(mut self, name: String) -> SequenceRandom? {
         var s = self.sequences.take() else return none
-        let r = s.lend(name, self.world_seed, none)
+        let r = s.lend(name, self.world_seed, none, self.sequence_keys)
         self.sequences = some(s)
         return some(r)
     }
@@ -25701,7 +25718,7 @@ impl DropLevel for Level {
         if bi >= self.simple_drop_cache.len() {
             return SimpleDropOutcome.Fallback
         }
-        let outcome = roll_cached_simple_drop(self.simple_drop_cache, bi, mut self.sequences, self.world_seed, radius)
+        let outcome = roll_cached_simple_drop(self.simple_drop_cache, bi, mut self.sequences, self.world_seed, self.sequence_keys, radius)
         if outcome == -2 {
             return SimpleDropOutcome.Fallback
         }
@@ -25723,14 +25740,14 @@ impl DropLevel for Level {
 
     fn draw_sequence_float(mut self, name: String) -> f32? {
         if let seqs = mut self.sequences {
-            return some(seqs.draw_float(name, self.world_seed, none))
+            return some(seqs.draw_float(name, self.world_seed, none, self.sequence_keys))
         }
         return none
     }
 
     fn ensure_sequence(mut self, name: String) -> bool {
         if let seqs = mut self.sequences {
-            seqs.ensure(name, self.world_seed, none)
+            seqs.ensure(name, self.world_seed, none, self.sequence_keys)
             return true
         }
         return false

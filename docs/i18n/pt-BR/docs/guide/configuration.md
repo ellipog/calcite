@@ -86,6 +86,20 @@ O que um chunk oculta depende só dos seus blocos, nunca de quem está olhando, 
 
 Uma mudança vale a partir da próxima inicialização, e o servidor diz ao iniciar o que está ligado. Enquanto o anti-xray está ligado, o `/mspt` tem uma linha com o tempo dele.
 
+## Quebra da semente {#seed-cracking}
+
+A semente de um mundo decide onde ficam os minérios, as estruturas e os saques. Quem conhece a semente, ou a descobre a partir do que o cliente do jogo mostra, consegue mapear o mundo inteiro offline e ir direto aos diamantes, às fortalezas e às cidades antigas. O Calcite é de código aberto, então a forma como ele transforma uma semente em um mundo também não é segredo.
+
+Com `seed-protection=true` no `calcite.properties`, o Calcite posiciona os minérios (inclusive os grandes veios de ferro e cobre), os outros elementos do terreno, as estruturas, as salas e tesouros dentro delas e o saque sorteado sem semente própria, como as recompensas de cofres, a pesca e o que blocos e criaturas deixam cair, a partir de uma chave secreta em vez da semente. O terreno, os biomas e as cavernas continuam seguindo a semente, então o mundo tem a mesma cara, se joga do mesmo jeito e os jogadores não percebem nada. Uma semente conhecida ou quebrada mostra onde ficam os morros, mas não onde há algo de valor. Isso não impede o x-ray.
+
+- A chave é criada na primeira vez que o servidor inicia com a opção ativada e é salva na hora na pasta do mundo, em `data/calcite/worldgen_secret.dat`. Ela nunca é enviada aos jogadores, gravada no log nem exibida. Faça backup dela junto com o mundo e deixe-a de fora das cópias do mundo que você compartilhar: com ela, qualquer um consegue descobrir de novo onde tudo fica.
+- Só os chunks gerados enquanto a opção está ativada são posicionados assim. Ativada em um mundo já jogado, o que já foi gerado continua como está. Chunks novos ao lado de antigos podem cortar um veio ou uma árvore na borda, como qualquer troca de semente faria. `/locate` e os olhos de ender só encontram estruturas posicionadas com a chave, então uma vila gerada antes, em terreno já explorado, deixa de ser encontrada por eles.
+- Desativada de novo, os chunks novos voltam a seguir a semente. Ativada de novo, continua com a mesma chave.
+- Se o arquivo da chave for perdido, a próxima inicialização com a opção ativada cria uma chave nova, e os chunks novos ficam posicionados de forma diferente dos antigos. Se o arquivo existir mas não puder ser lido, o servidor não inicia e pede para restaurar uma cópia ou apagá-lo.
+- O mundo continua sendo um mundo comum: o vanilla o abre, ignora o arquivo da chave e gera os chunks novos a partir da semente.
+- `/seed` continua mostrando a semente aos operadores.
+- Custa alguns microssegundos por chunk, e só quando chunks são gerados.
+
 ## Idioma {#language}
 
 Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`) e português do Brasil (`pt`).

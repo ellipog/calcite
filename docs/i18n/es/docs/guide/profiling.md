@@ -61,6 +61,25 @@ El heap de un plugin, que muestran `/health`, `/profile plugins`, el informe de 
 - Con `enable-query`, la consulta completa incluye los plugins activos y sus versiones, como hace Bukkit. `query-plugins=false` en `calcite.properties` no incluye ninguno, igual que vanilla.
 - El servidor de gestión responde a `calcite:plugins` con las filas de cada plugin en JSON, etapas en hilos de trabajo y métodos RPC de gestión que registró incluidos. `rpc.discover` no lo lista, así que su documento sigue siendo el de vanilla.
 
+## Anti-xray {#anti-xray}
+
+Con el anti-xray activado, su tiempo se mide siempre, haya o no un perfil en marcha, en diez partes. Cada parte se ejecuta en uno de tres sitios, y solo uno de ellos puede ralentizar el servidor:
+
+| Dónde | Partes | ¿Puede ralentizar los ticks? |
+| --- | --- | --- |
+| Hilo del tick | `rays` (resultados de la línea de visión recogidos y avisados de los cambios), `sight` (bloques ocultos mostrados cuando los jugadores llegan a verlos), `far` (secciones lejanas mostradas), `keep` (paquetes de revelado guardados), `block_changes` (la línea de visión avisada de cambios de bloques), `repair` (bloques ocultos que un cambio destapó, enviados, y menas falsas que retiró) | Sí. Este tiempo está dentro del tick, sobre todo en las fases de red y de chunks |
+| Hilos de rayos | `watch` (los rayos de la línea de visión), `reach` (sus secciones lejanas) | No, se ejecutan a la vez que el tick |
+| Escritores de chunks | `writer` (bloques ocultados al escribir los paquetes de chunk), `decoys` (las menas falsas en ellos) | No, se ejecutan a la vez que el tick, en los mismos hilos que escriben todos los paquetes de chunk |
+
+- `/mspt` muestra la parte del trabajo del hilo del tick que se lleva el anti-xray en 10 s, 1 min y 5 min, y su tiempo por tick en los hilos de rayos y en los escritores de chunks.
+- `/health` muestra sus capas, su tiempo por tick en cada sitio durante el último minuto y la memoria que ocupa ahora, con un botón para `/profile xray`.
+- Una línea de pico de lag o de `/profile monitor` nombra al anti-xray y su parte más lenta cuando se llevó una décima parte de ese tick o más.
+- El informe de un perfil tiene una sección `hide_ores`: su modo y sus capas; su tiempo en el hilo del tick en total, por tick, como parte del trabajo de los ticks y en su tick más lento; su tiempo en los hilos de rayos y los escritores de chunks; el tiempo, los ticks y el máximo de cada parte; lo que contó durante la grabación; y su memoria ahora y el máximo desde el arranque. Su resumen tiene `xray_ns`, `xray_share` y `xray_off_tick_ns`, cada tick su `xray_ns` y cada pico su `xray_ns`, `xray_part` y `xray_part_ns`. El árbol pone bajo la fase de red las partes que se ejecutan en ella, como `hide_ores`.
+- Lo que cuenta: los chunks enviados ocultando bloques, los bloques que enviaron como otro y las menas falsas con que se enviaron; los pasos de la línea de visión, las líneas que probó, los pasos cortados por su presupuesto de tiempo y los recorridos de sus secciones lejanas; los bloques que mostró y volvió a ocultar, las secciones que mostró de una vez, las entidades de bloque que envió y sus bytes; los cambios que mostró un tick tarde; y cuántas veces respondió a un cliente que preguntaba por un bloque oculto para él, y cuántas de ellas se limitaron.
+- Su memoria: las vigilancias y secciones lejanas de la línea de visión, el terreno que leen sus rayos, las cachés de revelado de cada nivel y los paquetes de chunk que guardan, con el máximo de cada uno, y cuántos bloques que su chunk ocultaba se mostraron a los jugadores.
+- Con el anti-xray desactivado, nada de esto se mide ni se muestra, y un perfil no tiene sección `hide_ores`.
+- Ninguna fila nombra a un jugador. Los recuentos y tiempos son totales.
+
 ## Avisos de sobrecarga {#overload-warnings}
 
 Al igual que en vanilla, Calcite avisa cuando el bucle de ticks acumula más de `1 s + 20 * step` de retraso (2 s a 20 TPS) y han pasado al menos `10 s + 100 * step` de tiempo de juego (15 s, o 300 ticks a 20 TPS) desde el aviso anterior. `logs/latest.log` y `console-style=vanilla` conservan la línea exacta de vanilla: `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.
