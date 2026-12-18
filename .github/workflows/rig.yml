@@ -3,10 +3,9 @@
 #   consume the original plan artifact.
 # - `Resolve Calx compiler` keys its baseline on the `Rig gate` job result (never whole-run
 #   conclusion), so a non-gating failure can never push PRs back to `mode=full`.
-# - Smart PR plans fold `Rig gate` into the Linux job and run the selected checks inline.
-# - Adding the `windows-ci` label to a smart PR plan also runs `Build release (windows-latest)` inline; the
-#   Linux `Rig gate` job then polls and verifies Windows peer completion and plan parity (`calx_sha`,
-#   `mode`, `inline_release`, suites), failing closed on red, cancelled, skipped, or mismatched peers.
+# - Smart PR plans run the selected release checks in the build job. Inline source tests run in
+#   separate Linux release and debug jobs, and the final `Rig gate` requires both when selected.
+# - The `windows-ci` label also requires the Windows peer, including matching Calx and plan.
 # - Full plans, including ordinary PRs affected by a Calx baseline change, use static shards
 #   (`Release tests (ubuntu-latest 1/2, 2/2)`, `Release tests (windows-latest 1/2, 2/2)`,
 #   `Score & lockstep (ubuntu-latest)`, `Score & lockstep (windows-latest)`) plus the standalone
@@ -84,7 +83,7 @@ jobs:
       contents: read
       actions: read
     outputs:
-      folded: ${{ steps.route.outputs.folded }}
+      inline_sources: ${{ steps.route.outputs.inline_sources }}
     steps:
       - name: Calx baseline refresh
         if: github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == ''
@@ -294,19 +293,17 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
 
-      - name: Route release jobs
+      - name: Select inline source tests
         id: route
-        env:
-          ORDINARY_PR: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
         run: |
           set -euo pipefail
           plan="$RUNNER_TEMP/rig-plan/plan.env"
           cat "$RUNNER_TEMP/rig-plan/markers" "$plan"
-          folded=false
-          if [ "$ORDINARY_PR" = "true" ] && grep -qxE '(inline_release=true|run_ci=false)' "$plan"; then
-            folded=true
+          inline_sources=false
+          if grep -qx 'run_ci=true' "$plan" && grep -qxE '(need_release_bin|run_docs|run_rig_tests|run_oracle_tests)=true' "$plan"; then
+            inline_sources=true
           fi
-          echo "folded=$folded" >> "$GITHUB_OUTPUT"
+          echo "inline_sources=$inline_sources" >> "$GITHUB_OUTPUT"
 
       - name: Save original Rig plan
         if: github.run_attempt == '1'
@@ -317,7 +314,7 @@ jobs:
           if-no-files-found: error
 
   release-build-linux:
-    name: ${{ needs.plan.outputs.folded == 'true' && 'Rig gate' || 'Build release (ubuntu-latest)' }}
+    name: Build release (ubuntu-latest)
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -356,7 +353,8 @@ jobs:
           path: calcite
           fetch-depth: 2
 
-      - name: Put LLVM on PATH
+      - &linux_llvm
+        name: Put LLVM on PATH
         run: |
           llvm=""
           for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
@@ -377,7 +375,8 @@ jobs:
           done
           exit 1
 
-      - name: Install bootstrap Calx
+      - &linux_bootstrap
+        name: Install bootstrap Calx
         id: bootstrap-calx
         env:
           GH_TOKEN: ${{ github.token }}
@@ -411,7 +410,8 @@ jobs:
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
           echo "release=$plan_release" >> "$GITHUB_OUTPUT"
 
-      - name: Download shared Rig plan
+      - &linux_rig_plan
+        name: Download shared Rig plan
         uses: actions/download-artifact@v4
         with:
           name: rig-plan
@@ -419,20 +419,23 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
 
-      - name: Read shared Calx selection
+      - &linux_calx_selection
+        name: Read shared Calx selection
         id: calx
         run: |
           set -euo pipefail
           cat "$RUNNER_TEMP/rig-plan/markers"
           cat "$RUNNER_TEMP/rig-plan/calx.env" >> "$GITHUB_OUTPUT"
 
-      - name: Read shared CI plan
+      - &linux_ci_plan
+        name: Read shared CI plan
         id: plan
         run: |
           set -euo pipefail
           tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/rig-plan/plan.env"
 
-      - name: Install resolved prebuilt calx
+      - &linux_prebuilt_calx
+        name: Install resolved prebuilt calx
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release != '' && steps.calx.outputs.release != steps.bootstrap-calx.outputs.release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -449,26 +452,30 @@ jobs:
           tar -xzf "$ARCHIVE"
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/checkout@v4
+      - &linux_calx_checkout
+        uses: actions/checkout@v4
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == ''
         with:
           repository: ellipog/calx
           ref: ${{ steps.calx.outputs.sha }}
           path: calx
 
-      - uses: actions/cache/restore@v4
+      - &linux_calx_cache
+        uses: actions/cache/restore@v4
         id: calx-build
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == ''
         with:
           path: calx/build/compiler/linux
           key: calx-build-linux-${{ steps.calx.outputs.sha }}
 
-      - uses: actions/setup-python@v5
+      - &linux_calx_build_deps
+        uses: actions/setup-python@v5
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
         with:
           python-version: "3.x"
 
-      - name: Build calx from source
+      - &linux_calx_build
+        name: Build calx from source
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -476,13 +483,15 @@ jobs:
           cmake -S calx/compiler -B calx/build/compiler/linux -G Ninja -DCMAKE_CXX_COMPILER=clang++
           ninja -C calx/build/compiler/linux
 
-      - uses: actions/cache/save@v4
+      - &linux_save_calx
+        uses: actions/cache/save@v4
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == '' && steps.calx-build.outputs.cache-hit != 'true'
         with:
           path: calx/build/compiler/linux
           key: calx-build-linux-${{ steps.calx.outputs.sha }}
 
-      - name: Put built calx on PATH
+      - &linux_built_calx
+        name: Put built calx on PATH
         if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true') && steps.calx.outputs.release == ''
         run: |
           set -euo pipefail
@@ -495,7 +504,8 @@ jobs:
 
       # A Calx release archive carries no clang. It names the toolchain it builds with (clang and
       # lld, an archive of its own in the same release) in toolchain.txt: file, SHA-256, VERSION.
-      - name: Find the toolchain the Calx release builds with
+      - &linux_toolchain
+        name: Find the toolchain the Calx release builds with
         id: calx-toolchain
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release != ''
         run: |
@@ -511,14 +521,16 @@ jobs:
             echo "name=$(sed -n 3p "$root/toolchain.txt")"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - &linux_toolchain_cache
+        uses: actions/cache@v4
         id: calx-toolchain-cache
         if: steps.calx-toolchain.outputs.sum != ''
         with:
           path: ${{ steps.calx-toolchain.outputs.root }}/toolchain
           key: calx-toolchain-linux-x64-${{ steps.calx-toolchain.outputs.sum }}
 
-      - name: Install the Calx toolchain and pick the clang CI builds with
+      - &linux_clang
+        name: Install the Calx toolchain and pick the clang CI builds with
         id: clang
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         env:
@@ -580,14 +592,16 @@ jobs:
             echo "key=${RELEASE:-source}-clang-$("$real_clang" -dumpversion)-$digest"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - &linux_ci_cc_cache
+        uses: actions/cache@v4
         id: ci-cc-cache
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         with:
           path: calcite/build/ci-cc
           key: ci-cc-v3-linux-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
 
-      - name: Build -O1 compiler wrapper for CI release builds
+      - &linux_ci_cc
+        name: Build -O1 compiler wrapper for CI release builds
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
         env:
@@ -619,7 +633,8 @@ jobs:
           echo "CI_REAL_CLANG=$REAL_CLANG" >> "$GITHUB_ENV"
           echo "CI_WRAP_CLANG=$wrap" >> "$GITHUB_ENV"
 
-      - uses: actions/cache/restore@v4
+      - &linux_server_cache
+        uses: actions/cache/restore@v4
         if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
         id: obj-cache-server
         with:
@@ -1032,23 +1047,6 @@ jobs:
             calx rig/runner/rig.calx list
           fi
 
-      # The @test functions inside the program's own source, under src/ outside src/test/, which
-      # the suites above don't run (CAL-2207), in release and debug, wherever the plan installs the
-      # resolved calx.
-      - name: Inline source tests
-        if: steps.plan.outputs.run_ci == 'true' && (steps.plan.outputs.need_release_bin == 'true' || steps.plan.outputs.run_docs == 'true' || steps.plan.outputs.run_rig_tests == 'true' || steps.plan.outputs.run_oracle_tests == 'true')
-        working-directory: calcite
-        env:
-          CALX_CACHE: ${{ github.workspace }}/calx-cache/server
-          WRAP_CLANG: ${{ env.CI_WRAP_CLANG }}
-        run: |
-          set -euo pipefail
-          # Build release as the server suite does, with its objects where the wrapper exists.
-          if [ -n "$WRAP_CLANG" ]; then export CALX_CC="$WRAP_CLANG" CI_CC_PROFILE=server; fi
-          calx test tools/run_inline_tests.calx
-          calx tools/run_inline_tests.calx --release
-          calx tools/run_inline_tests.calx
-
       - name: Doc examples
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.run_docs == 'true'
         working-directory: calcite
@@ -1059,28 +1057,58 @@ jobs:
           set -euo pipefail
           calx src/test/run.calx --no-tests --no-builds --no-packets --mode debug
 
-      - name: Verify Windows peer (Rig gate)
-        if: ${{ needs.plan.outputs.folded == 'true' && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'windows-ci') }}
+  inline-source-tests:
+    name: Inline source tests (${{ matrix.mode }})
+    needs: plan
+    if: needs.plan.outputs.inline_sources == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [release, debug]
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: calcite
+      - *linux_llvm
+      - *linux_bootstrap
+      - *linux_rig_plan
+      - *linux_calx_selection
+      - *linux_ci_plan
+      - *linux_prebuilt_calx
+      - *linux_calx_checkout
+      - *linux_calx_cache
+      - *linux_calx_build_deps
+      - *linux_calx_build
+      - *linux_save_calx
+      - *linux_built_calx
+      - *linux_toolchain
+      - *linux_toolchain_cache
+      - *linux_clang
+      - *linux_ci_cc_cache
+      - *linux_ci_cc
+      - *linux_server_cache
+
+      # The @test functions under src/ outside src/test/ are not in the release or debug shards.
+      - name: Run inline source tests
         working-directory: calcite
         env:
-          GH_TOKEN: ${{ github.token }}
-          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
-          EXPECTED_CALX_SHA: ${{ steps.calx.outputs.sha }}
-          EXPECTED_MODE: ${{ steps.plan.outputs.mode }}
-          EXPECTED_INLINE: ${{ steps.plan.outputs.inline_release }}
-          EXPECTED_SUITES: ${{ steps.plan.outputs.build_server_suite }}/${{ steps.plan.outputs.build_unit_suite }}
+          CALX_CACHE: ${{ github.workspace }}/calx-cache/server
+          WRAP_CLANG: ${{ env.CI_WRAP_CLANG }}
+          MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          calx tools/ci_plan.calx --verify-peer-job \
-            --repo "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" \
-            --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --peer-job "Build release (windows-latest)" \
-            --self-job "Rig gate" \
-            --expected-calx-sha "$EXPECTED_CALX_SHA" \
-            --expected-mode "$EXPECTED_MODE" \
-            --expected-inline "$EXPECTED_INLINE" \
-            --expected-suites "$EXPECTED_SUITES"
+          if [ -n "$WRAP_CLANG" ]; then export CALX_CC="$WRAP_CLANG" CI_CC_PROFILE=server; fi
+          if [ "$MODE" = "release" ]; then
+            calx test tools/run_inline_tests.calx
+            calx tools/run_inline_tests.calx --release
+          else
+            calx tools/run_inline_tests.calx
+          fi
 
   release-build-windows:
     name: Build release (windows-latest)
@@ -1091,7 +1119,6 @@ jobs:
     permissions:
       contents: read
       actions: write
-      checks: write
     outputs:
       calx_sha: ${{ steps.calx.outputs.sha }}
       calx_release: ${{ steps.calx.outputs.release }}
@@ -1115,71 +1142,6 @@ jobs:
       build_server_suite: ${{ steps.plan.outputs.build_server_suite }}
       build_unit_suite: ${{ steps.plan.outputs.build_unit_suite }}
     steps:
-      - name: Guard Rig gate on Windows-only rerun
-        id: windows-gate-guard
-        if: ${{ github.run_attempt > 1 && needs.plan.outputs.folded == 'true' && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'windows-ci') }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          # When a user clicks "Re-run this job" only on Windows after an earlier green run,
-          # Linux ("Rig gate") is inherited from an earlier attempt and does not rerun. Post a
-          # fresh in_progress "Rig gate" check run immediately so branch protection never treats
-          # the stale attempt-1 green as valid if this Windows rerun fails, cancels, or drifts.
-          jobs_json=""
-          for _ in 1 2 3; do
-            if jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"); then
-              break
-            fi
-            sleep 2
-          done
-          if [ -z "$jobs_json" ]; then
-            echo "::error::Failed to query attempt $GITHUB_RUN_ATTEMPT jobs while guarding Rig gate on Windows rerun."
-            exit 1
-          fi
-          truncated=$(jq -r 'if (.total_count // 0) > ((.jobs // []) | length) then "true" else "false" end' <<< "$jobs_json")
-          if [ "$truncated" = "true" ]; then
-            echo "::error::Attempt jobs response truncated while checking whether Rig gate is running in attempt $GITHUB_RUN_ATTEMPT."
-            exit 1
-          fi
-          gate_in_attempt=$(jq -r --argjson attempt "$GITHUB_RUN_ATTEMPT" '
-            if (.jobs | type) == "array" and (.jobs | any(.name == "Rig gate" and .run_attempt == $attempt)) then "true" else "false" end
-          ' <<< "$jobs_json")
-          if [ "$gate_in_attempt" = "true" ]; then
-            echo "windows_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid pull request head SHA '$PR_HEAD_SHA' during Windows-only rerun guard."
-            exit 1
-          fi
-          started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
-          jq -n \
-            --arg name "Rig gate" \
-            --arg head_sha "$PR_HEAD_SHA" \
-            --arg status "in_progress" \
-            --arg started_at "$started_at" \
-            --arg details_url "$details_url" \
-            --arg title "Re-verifying Windows rerun (attempt $GITHUB_RUN_ATTEMPT)" \
-            --arg summary "Build release (windows-latest) was rerun independently of Rig gate; holding Rig gate until Windows and Linux plan parity are re-verified." \
-            '{name:$name, head_sha:$head_sha, status:$status, started_at:$started_at, details_url:$details_url, output:{title:$title, summary:$summary}}' \
-            > "$RUNNER_TEMP/rig-gate-guard-start.json"
-          if ! check_id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
-            --input "$RUNNER_TEMP/rig-gate-guard-start.json" --jq '.id'); then
-            echo "::error::Cannot update required Rig gate check on a Windows-only rerun (read-only token or Checks API error); use 'Re-run all jobs' instead."
-            exit 1
-          fi
-          if ! [[ "$check_id" =~ ^[0-9]+$ ]]; then
-            echo "::error::Unexpected check run ID '$check_id' while guarding Rig gate on Windows-only rerun."
-            exit 1
-          fi
-          echo "windows_only=true" >> "$GITHUB_OUTPUT"
-          echo "check_run_id=$check_id" >> "$GITHUB_OUTPUT"
-          echo "Holding required Rig gate check (check run $check_id) during Windows-only rerun attempt $GITHUB_RUN_ATTEMPT."
-
       - uses: actions/checkout@v4
         with:
           path: calcite
@@ -1805,66 +1767,6 @@ jobs:
           path: calcite/build/lockstep/*/world
           retention-days: 7
 
-      - name: Finalize Rig gate on Windows-only rerun
-        if: ${{ always() && steps.windows-gate-guard.outputs.check_run_id != '' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
-          CHECK_RUN_ID: ${{ steps.windows-gate-guard.outputs.check_run_id }}
-          JOB_STATUS: ${{ job.status }}
-          EXPECTED_CALX_SHA: ${{ steps.calx.outputs.sha }}
-          EXPECTED_MODE: ${{ steps.plan.outputs.mode }}
-          EXPECTED_INLINE: ${{ steps.plan.outputs.inline_release }}
-          EXPECTED_SUITES: ${{ steps.plan.outputs.build_server_suite }}/${{ steps.plan.outputs.build_unit_suite }}
-        run: |
-          set -euo pipefail
-          conclusion="failure"
-          title="Windows rerun failed"
-          summary="Build release (windows-latest) failed on attempt $GITHUB_RUN_ATTEMPT."
-          fail_step=false
-          if [ "$JOB_STATUS" = "success" ]; then
-            if verify_out=$(cd calcite && calx tools/ci_plan.calx --verify-peer-job \
-              --repo "$GITHUB_REPOSITORY" \
-              --run-id "$GITHUB_RUN_ID" \
-              --run-attempt "$GITHUB_RUN_ATTEMPT" \
-              --peer-job "Rig gate" \
-              --self-job "Build release (windows-latest)" \
-              --expected-calx-sha "$EXPECTED_CALX_SHA" \
-              --expected-mode "$EXPECTED_MODE" \
-              --expected-inline "$EXPECTED_INLINE" \
-              --expected-suites "$EXPECTED_SUITES" 2>&1); then
-              echo "$verify_out"
-              conclusion="success"
-              title="Windows rerun verified"
-              summary="$verify_out"
-            else
-              echo "$verify_out"
-              conclusion="failure"
-              title="Windows rerun peer verification failed"
-              summary="$verify_out"
-              fail_step=true
-            fi
-          elif [ "$JOB_STATUS" = "cancelled" ]; then
-            conclusion="cancelled"
-            title="Windows rerun cancelled"
-            summary="Build release (windows-latest) was cancelled on attempt $GITHUB_RUN_ATTEMPT."
-          fi
-          completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          jq -n \
-            --arg status "completed" \
-            --arg conclusion "$conclusion" \
-            --arg completed_at "$completed_at" \
-            --arg title "$title" \
-            --arg summary "$summary" \
-            '{status:$status, conclusion:$conclusion, completed_at:$completed_at, output:{title:$title, summary:$summary}}' \
-            > "$RUNNER_TEMP/rig-gate-guard-finish.json"
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_RUN_ID" \
-            --input "$RUNNER_TEMP/rig-gate-guard-finish.json" > /dev/null
-          if [ "$fail_step" = "true" ]; then
-            exit 1
-          fi
-
   release-tests-linux:
     name: Release tests (ubuntu-latest ${{ matrix.shard }})
     needs: [release-build-linux]
@@ -2449,9 +2351,9 @@ jobs:
           retention-days: 7
 
   gate:
-    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && 'Rig gate (ignored label)' || ((needs.plan.result == 'success' && needs.plan.outputs.folded == 'true') && 'Rig gate (sharded)' || 'Rig gate') }}
-    needs: [plan, release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && (needs.plan.result != 'success' || needs.plan.outputs.folded != 'true') }}
+    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && 'Rig gate (ignored label)' || 'Rig gate' }}
+    needs: [plan, release-build-linux, inline-source-tests, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -2464,12 +2366,16 @@ jobs:
         id: verify
         env:
           LINUX_RESULT: ${{ needs.release-build-linux.result }}
+          INLINE_REQUIRED: ${{ needs.plan.outputs.inline_sources }}
+          INLINE_RESULT: ${{ needs.inline-source-tests.result }}
           WINDOWS_RESULT: ${{ needs.release-build-windows.result }}
           WINDOWS_REQUIRED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'windows-ci') }}
           LINUX_CALX_SHA: ${{ needs.release-build-linux.outputs.calx_sha }}
           WINDOWS_CALX_SHA: ${{ needs.release-build-windows.outputs.calx_sha }}
           LINUX_MODE: ${{ needs.release-build-linux.outputs.mode }}
           WINDOWS_MODE: ${{ needs.release-build-windows.outputs.mode }}
+          LINUX_INLINE: ${{ needs.release-build-linux.outputs.inline_release }}
+          WINDOWS_INLINE: ${{ needs.release-build-windows.outputs.inline_release }}
           LINUX_SUITES: ${{ needs.release-build-linux.outputs.build_server_suite }}/${{ needs.release-build-linux.outputs.build_unit_suite }}
           WINDOWS_SUITES: ${{ needs.release-build-windows.outputs.build_server_suite }}/${{ needs.release-build-windows.outputs.build_unit_suite }}
           RESULTS: ${{ toJSON(needs.*.result) }}
@@ -2478,6 +2384,10 @@ jobs:
           echo "Job results: $RESULTS"
           if [ "$LINUX_RESULT" != "success" ] || { [ "$WINDOWS_REQUIRED" = "true" ] && [ "$WINDOWS_RESULT" != "success" ]; }; then
             echo "::error::Required release builds did not succeed (linux=$LINUX_RESULT, windows=$WINDOWS_RESULT)."
+            exit 1
+          fi
+          if [ "$INLINE_REQUIRED" = "true" ] && [ "$INLINE_RESULT" != "success" ]; then
+            echo "::error::Required inline source tests did not succeed (inline=$INLINE_RESULT)."
             exit 1
           fi
           if echo "$RESULTS" | grep -qE '"(failure|cancelled)"'; then
@@ -2491,8 +2401,8 @@ jobs:
             echo "::error::Linux and Windows resolved different Calx commits (linux=$LINUX_CALX_SHA, windows=$WINDOWS_CALX_SHA)."
             exit 1
           fi
-          if [ "$LINUX_MODE" != "$WINDOWS_MODE" ]; then
-            echo "::error::Linux and Windows computed different CI plan modes (linux=$LINUX_MODE, windows=$WINDOWS_MODE)."
+          if [ "$LINUX_MODE" != "$WINDOWS_MODE" ] || [ "$LINUX_INLINE" != "$WINDOWS_INLINE" ]; then
+            echo "::error::Linux and Windows computed different CI plan modes (linux=$LINUX_MODE/$LINUX_INLINE, windows=$WINDOWS_MODE/$WINDOWS_INLINE)."
             exit 1
           fi
           if [ "$LINUX_SUITES" != "$WINDOWS_SUITES" ]; then
