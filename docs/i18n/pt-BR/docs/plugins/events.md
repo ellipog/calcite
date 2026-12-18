@@ -271,6 +271,8 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | sim | `world`, `raining`*, `thundering`* |
 
+`"block_physics"` usa o orçamento do tick na região do bloco que reage, antes do manipulador de mudanças nos vizinhos. `source` é a posição que originou a notificação, mesmo quando ela é retransmitida. O cancelamento pula essa reação, sem desfazer a mudança na origem nem impedir atualizações de forma separadas.
+
 `"redstone_change"` usa o orçamento do tick na região do pó de redstone, antes que qualquer um dos dois avaliadores aplique uma mudança de potência. As alterações em `new_power` são limitadas a 0–15 e afetam o pó que recebe o sinal. Outros componentes de redstone não disparam esse evento.
 
 `"weather_change"` roda na instância global.
@@ -292,6 +294,6 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O campo `inventory` é uma cópia somente para leitura, válida apenas durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Cancelar impede a abertura do menu e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.
