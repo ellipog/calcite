@@ -278,10 +278,18 @@ pub struct Call {
     broadcasts: List<Broadcast> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
+    undo_service: u64? = none
     // Its changes to packet-only objects, kept as it ends well.
     virtuals: Draft? = none
     // Set when the call stages any service effect that `finish` must commit or discard.
     dirty: bool = false
+}
+
+pub struct ServiceUndo {
+    pub plugin: String
+    pub scope: u32
+    pub target: u64
+    pub input: List<u8>
 }
 
 pub struct Broadcast {
@@ -506,6 +514,7 @@ pub struct ServiceHost {
     next_command: u32
     next_rpc: u32 = 1
     next_service: u64
+    service_undos: Map<u32, List<ServiceUndo>> = Map<u32, List<ServiceUndo>>()
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
     service_owners: Map<u64, String> = Map<u64, String>()
@@ -1197,6 +1206,14 @@ impl ServiceHost {
         return some(id.copy())
     }
 
+    pub fn service_name(self, owner: String, handle: AbiHandle) -> String? {
+        let p = self.plugins.find(owner) else return none
+        for s in p.services {
+            if s.handle.raw == handle.raw and s.pending == none { return some(s.name.copy()) }
+        }
+        return none
+    }
+
     /// Whether any plugin exports a service now.
     pub fn exports_services(self) -> bool {
         return self.exporting
@@ -1259,8 +1276,9 @@ impl ServiceHost {
 
     /// Ends a service's call begun with `begin_service` that was handed `mark` from its parent: kept
     /// until its outermost call ends if it succeeded, else dropped with the calls it made.
-    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool) {
+    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool, undo: u64? = none) {
         let root = self.root_of(token)
+        if let c = mut self.calls[usize(token.slot())] { c.undo_service = undo }
         if success {
             if not self.nested.contains(root) { self.nested.insert(root, []) }
             self.nested[root].push(token)
@@ -1268,6 +1286,10 @@ impl ServiceHost {
         }
         self.abort(token)
         self.rewind_root(root, mark)
+    }
+
+    pub fn take_service_undos(mut self, outer: CtxToken) -> List<ServiceUndo> {
+        return self.service_undos.remove(outer.slot()) ?? []
     }
 
     /// Drops the services' calls kept within the outermost call of the live call `token` since
@@ -1322,6 +1344,13 @@ impl ServiceHost {
         }
         var call = self.calls[idx].take()!
         self.free_slots.push(token.slot())
+        if not success {
+            if let target = call.undo_service {
+                let root = call.root!
+                if not self.service_undos.contains(root) { self.service_undos.insert(root, []) }
+                self.service_undos[root].push(ServiceUndo { plugin: call.plugin.copy(), scope: token.scope(), target: target, input: call.input.copy() })
+            }
+        }
         if not call.dirty and self.nested.is_empty() and self.held.is_empty() and not token.in_load() {
             return some(call)
         }

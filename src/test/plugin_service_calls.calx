@@ -11,8 +11,9 @@ module test.plugin_service_calls
 import json.strict.{parse_lenient}
 import json.tree.{Json, get}
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL, STATUS_MISSING_CAPABILITY}
+import plugin.abi_v1.{CALL_KIND_PROVIDER, CALL_KIND_SERVICE, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, SCOPE_REGION, STATUS_BUDGET_EXCEEDED}
 import plugin.bundle.{native_ext}
-import plugin.host.{OnlinePlayer, PlayerChange}
+import plugin.host.{MobCall, OnlinePlayer, PlayerChange}
 import plugin.isolation.{Budget, FUEL_PER_MS, FaultKind, NATIVE_ROUTED_WALL_MIN_NS}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
@@ -96,11 +97,13 @@ fn hop(ctx: GlobalCtx, path: List<u8>) -> List<u8> {
 // The service `bank`, raw: the function index picks what it does. Its input is the function, the
 // caller's ID after its length, then the arguments.
 const BANK: str = #"
-import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO}
+import calcite.{CALL_KIND_SERVICE, CALL_KIND_SERVICE_UNDO, DATA_OWNER_GLOBAL, GlobalCtx, RegionCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, Entity, STATUS_WRONG_PHASE}
 
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
     _ = GlobalCtx { token: token }.service_export(String("bank"), String("1.2.0"))!
+    _ = GlobalCtx { token: token }.service_export(String("query"), String("1.0.0"))!
+    _ = GlobalCtx { token: token }.service_export(String("undo"), String("1.0.0"))!
     return 0
 }
 
@@ -109,13 +112,35 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = target
     let ctx = GlobalCtx { token: token }
     let data = ctx.invocation_input()!
+    if kind == CALL_KIND_SERVICE_UNDO {
+        assert(target != 0 and data.len() == usize(len), "undo context")
+        if data[0] == 19 {
+            ctx.log(LOG_LEVEL_INFO, "undo {data[data.len() - 1]}")!
+        }
+        return 0
+    }
     if kind != CALL_KIND_SERVICE or data.len() != usize(len) or data.len() < 5 { return -1 }
     let f = data[0]
     let named = usize(data[4])
     if data.len() < 5 + named { return -1 }
     let caller = data[5..5 + named]
     let args = data[5 + named..]
-    if f == 0 {
+    if f == 19 {
+        put(ctx, "n", count(ctx, "n") + 1)
+        ctx.invocation_output([])!
+    } else if f == 20 {
+        let region = RegionCtx { token: token }
+        let write = match region.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("n"), []) {
+            ok => 0,
+            err(e) => e.code,
+        }
+        let order = match region.mob_stop(Entity { raw: 0 }) {
+            ok => 0,
+            err(e) => e.code,
+        }
+        assert(write == STATUS_WRONG_PHASE and order == STATUS_WRONG_PHASE, "query mutation")
+        region.invocation_output(args)!
+    } else if f == 0 {
         let n = count(ctx, "n") + 1
         put(ctx, "n", n)
         ctx.invocation_output([u8.wrap(n)])!
@@ -284,7 +309,7 @@ pub fn vault(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! AbiE
 
 // A link in a chain of calls, raw: its input's arguments are the rest of the chain.
 const HOP: str = #"
-import calcite.{CALL_KIND_SERVICE, GlobalCtx}
+import calcite.{CALL_KIND_SERVICE, CALL_KIND_SERVICE_UNDO, GlobalCtx, LOG_LEVEL_INFO}
 
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
@@ -299,7 +324,18 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = len
     let ctx = GlobalCtx { token: token }
     let data = ctx.invocation_input()!
+    if kind == CALL_KIND_SERVICE_UNDO {
+        assert(target != 0, "undo context")
+        if data[0] == 19 {
+            ctx.log(LOG_LEVEL_INFO, "undo hop {data[data.len() - 1]}")!
+        }
+        return 0
+    }
     if kind != CALL_KIND_SERVICE or data.len() < 5 or data.len() < 5 + usize(data[4]) { return -1 }
+    if data[0] == 19 {
+        ctx.invocation_output(ask(ctx, "bank", "undo", data[5 + usize(data[4])..], 19))!
+        return 0
+    }
     ctx.invocation_output(hop(ctx, data[5 + usize(data[4])..]))!
     return 0
 }
@@ -307,7 +343,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 
 // The caller. Each task is one scenario, and logs what each call answered.
 const DESK: str = #"
-import calcite.{CALL_KIND_MESSAGE, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, STATUS_SERVICE_FAILED}
+import calcite.{CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, RegionCtx, LOG_LEVEL_INFO, STATUS_DENIED, STATUS_SERVICE_FAILED}
 
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
@@ -327,6 +363,21 @@ fn vault(ctx: GlobalCtx, op: u8) -> List<u8> {
 fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = len
     let ctx = GlobalCtx { token: token }
+    if kind == CALL_KIND_PROVIDER {
+        let region = RegionCtx { token: token }
+        let ordinary = region.service_lookup("bank", "bank", "1")!
+        match region.service_call(ordinary, 0, []) {
+            ok(_) => panic("ordinary service ran"),
+            err(e) => assert(e.code == STATUS_DENIED, "ordinary: {e.code}"),
+        }
+        let query = region.service_lookup("bank", "query", "1")!
+        let got = match region.service_call(query, 20, region.invocation_input()!) {
+            ok(bytes) => bytes,
+            err(e) => return e.code,
+        }
+        region.invocation_output(got)!
+        return 0
+    }
     if kind == CALL_KIND_SERVICE {
         ctx.invocation_output([99])!
         return 0
@@ -451,6 +502,13 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         "stopped bank {bank(ctx, 17, [])}"
     } else if target == 36 {
         "fuel bank {bank(ctx, 18, [])}"
+    } else if target == 37 or target == 38 or target == 39 {
+        let first = ask(ctx, "bank", "undo", [1], 19)
+        let second = ask(ctx, "hop1", "hop1", [2], 19)
+        assert(first.is_empty() and second.is_empty(), "service did not return")
+        if target == 38 { return -100 }
+        if target == 39 { panic("outer fault") }
+        "committed"
     } else if target == 33 {
         for _ in 0..8 {
             let got = ask(ctx, "sleeper", "sleeper", [100], 0)
@@ -748,7 +806,8 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     // The console, spinner and rawrpc ask for management RPC. So does the WASM nocap, which isn't
     // trusted, so it's refused; the native one, which is, never asks.
     let asks_rpc = if id == "console" or id == "spinner" or id == "rawrpc" or (id == "nocap" and wasm) { "\"management_rpc\", " } else { "" }
-    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}{asks_rpc}\"messaging\", \"persistence\", \"world_write\"]\n")!
+    let modes = if id == "bank" { "query_services = [\"query\"]\nservice_undo = [\"undo\"]\n" } else if id == "hop1" { "service_undo = [\"hop1\"]\n" } else { "" }
+    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}{asks_rpc}\"messaging\", \"persistence\", \"world_write\"]\n{modes}")!
 }
 
 // What each scenario logs, and the faults it leaves, in order. Byte lists are a call's output, or
@@ -1834,6 +1893,52 @@ fn rpc_held(dir: String, wasm: bool) {
 }
 
 // Runs the part `name` of the checks on the plugins in `dir`.
+fn query_call(host: mut PluginHost, acting: bool, input: List<u8>) -> (i32, List<u8>) {
+    host.new_tick()
+    host.bindings.mob = some(MobCall { entity: 0, acting: acting, seed: 0, mobs: Shared([]), index: Shared(Map<u64, usize>()) })
+    let i = host.find("desk")!
+    let out = host.call(i, "mob_ai", SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, u64(if acting { PROVIDER_MOB_AI_OP_ACT } else { PROVIDER_MOB_AI_OP_SENSE }), input)
+    host.bindings.mob = none
+    assert(out.fault == none or out.status != none, "query trapped: {out.fault}")
+    return (out.code(), host.output(i))
+}
+
+fn query_services(dir: String) {
+    var host = started(settings_for(dir.copy(), join(dir.copy(), "plugins")))
+    host.use_set_clock()
+    host.record_routes()
+    let sense = query_call(mut host, false, [42, 0])
+    assert(sense == (0, [42, 0]), "query sense: {sense}, {host.take_notices()}")
+    assert(query_call(mut host, true, []) == (0, []), "empty query act")
+    takes(mut host, "bank", 0, 70000000000)
+    assert(query_call(mut host, true, [1]).0 == STATUS_BUDGET_EXCEEDED, "query overrun")
+    let recorded = host.take_routes()
+    let ran = service_calls(host, "bank")
+    assert(ran == 3, "expected three live query calls, got {ran}")
+    assert(host.replay_routes(recorded), "query tape damaged")
+    assert(query_call(mut host, false, [42, 0]) == (0, [42, 0]), "replayed query sense")
+    assert(query_call(mut host, true, []) == (0, []), "replayed empty query act")
+    assert(query_call(mut host, true, [1]).0 == STATUS_BUDGET_EXCEEDED, "replayed query overrun")
+    assert(service_calls(host, "bank") == ran and host.routes_unmatched() == (0, 0), "replay invoked the query or missed its record")
+    assert(query_call(mut host, false, [42, 0]).0 < 0 and service_calls(host, "bank") == ran, "missing query answer ran the callee")
+    host.shutdown()
+}
+
+fn service_undos(dir: String) {
+    var host = started(settings_for(dir.copy(), join(dir.copy(), "plugins")))
+    var lines = List<String>()
+    assert(task(mut host, 37, [], mut lines).is_empty() and lines == ["committed"], "successful call: {lines}")
+    for target in [38u64, 39] {
+        lines.clear()
+        let faults = task(mut host, target, [], mut lines)
+        assert(faults.len() == 1 and lines == ["undo 1", "undo 2", "undo hop 2"], "failed call {target}: {lines}, {faults}")
+    }
+    let bank = host.find("bank")!
+    let out = host.call(bank, "service inspection", SCOPE_GLOBAL, Budget.Service, CALL_KIND_SERVICE, 0, [1, 0, 0, 0, 0])
+    assert(out.code() == 0 and host.output(bank) == [2], "undone writes survived")
+    host.shutdown()
+}
+
 fn run_part(dir: String, name: String, wasm: bool) {
     for p in ROUTE_PARTS {
         if name == p {
@@ -1847,7 +1952,11 @@ fn run_part(dir: String, name: String, wasm: bool) {
             return
         }
     }
-    if name == "reserve" {
+    if name == "query-services" {
+        query_services(dir)
+    } else if name == "service-undos" {
+        service_undos(dir)
+    } else if name == "reserve" {
         fuel_reserve(dir)
     } else if name == "report" {
         report_time(dir)
@@ -1949,7 +2058,7 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
-        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc", "rpc-held", "nested-fault-charge"]
+        var parts: List<str> = ["calls", "calls", "query-services", "service-undos", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc", "rpc-held", "nested-fault-charge"]
         // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
         // So is the store's fuel, which only a WASM caller has.
         if wasm {

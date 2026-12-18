@@ -205,6 +205,8 @@ Um serviço roda dentro da chamada de quem o chama, no escopo de quem chama, e o
 
 Desfazer uma chamada alcança o que ela pediu ao host, não o plugin do serviço em si: a memória dele, as linhas que registrou, o que tirou do próprio fluxo aleatório e as métricas ficam. Um serviço que guarda estado em memória o deriva dos dados salvos em vez de contar chamadas, assim uma chamada desfeita o deixa certo.
 
+Liste os nomes exportados em `service_undo = ["bank"]` no `plugin.toml` para receber `CALL_KIND_SERVICE_UNDO` uma vez por chamada desfeita. Ao terminar a chamada mais externa, o host envia a notificação no mesmo escopo com o handle e a entrada originais. A notificação não pode chamar outros serviços.
+
 Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap continua quebrado: cada chamada seguinte a ele recebe `service_failed` e conta mais uma falha grave, até que falhas suficientes desativem o plugin dele e as chamadas recebam `stale_handle`.
 
 Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do serviço, não de quem o chamou: esse plugin pode desfazê-la, e ela some quando esse plugin é desativado.
@@ -213,7 +215,7 @@ Um plugin não pode chamar os próprios serviços, nem um plugin que já está r
 
 Uma [recarga ao vivo](reloading.md#services) do plugin do serviço mantém o handle quando a nova versão dele exporta o serviço de novo numa versão que atende a cada requisito com que quem chama o buscou, então quem chama continua chamando a nova versão. Se não, o handle fica obsoleto.
 
-As chamadas de um provedor `"mob_ai"` não podem chamar serviços: `service_call` a partir de uma retorna `denied`. Na chamada de um serviço, as ordens de mob `mob_navigate`, `mob_stop`, `mob_look_at` e `entity_set_velocity` retornam `wrong_phase`.
+Em `plugin.toml`, liste os nomes exportados em `query_services = ["lookup"]` para permitir chamadas de `sense` e `act` de `mob_ai`. Os demais serviços retornam `denied`. Consultas podem ler e responder; alterações no host, sorteios aleatórios, chamadas aninhadas e ordens de mob retornam `wrong_phase`. WASM usa uma instância descartável com os registros da carga, não a memória ativa. Código nativo confiável não deve alterar estado persistente fora da ABI. A reprodução devolve o status e os bytes registrados, inclusive recusas por orçamento ou atrasos, sem executar o serviço.
 
 ## Tempo {#time}
 
@@ -281,7 +283,7 @@ Com o que `service_call` falha:
 | Status | Quando |
 | --- | --- |
 | `stale_handle` | O plugin do serviço foi desativado ou descarregado depois da busca, ou uma recarga ao vivo colocou uma versão dele que não exporta o serviço numa versão que todas as buscas dele aceitem. |
-| `denied` | O serviço é do próprio chamador, o plugin dele já está rodando nesta cadeia de chamadas ou roda em um runtime diferente de nativo ou WebAssembly, a cadeia tem 4 chamadas de profundidade, ou quem chama é um provedor `"mob_ai"`. |
+| `denied` | O serviço é do próprio chamador, o plugin dele já está rodando nesta cadeia de chamadas ou roda em um runtime diferente de nativo ou WebAssembly, a cadeia tem 4 chamadas de profundidade, ou uma chamada de `"mob_ai"` não pode acessar esse serviço. |
 | `service_failed` | O serviço entrou em pânico, gerou um trap ou respondeu com mais de 1 MiB, ou o próprio orçamento acabou: sobrava mais para quem chama, e o serviço parou no orçamento dele ou terminou mais de 2 ms depois dele (18 ms para um serviço WebAssembly no Windows). Nada do que ele fez permanece. Cada um desses casos conta uma falha grave para o serviço, exceto uma resposta acima de 1 MiB, que não conta nenhuma. |
 | `budget_exceeded` | Quem chama não tinha nada além da reserva de 1 ms de tempo ou de combustível quando a chamada começou, uma chamada anterior dentro da mesma chamada mais externa esgotou o orçamento de roteamento, o serviço parou no teto que o tempo ou o combustível de quem chama definiu ou terminou depois dele, um serviço no próprio orçamento terminou até 2 ms depois dele, ou o que o serviço mudou levaria as mudanças na fila de quem chama além do limite. Nada do que o serviço fez permanece. O serviço só tem culpa quando terminou mais de 2 ms depois do teto (18 ms para um serviço WebAssembly no Windows). |
 | `bad_argument` | `input` passa de 1 MiB. |
