@@ -281,10 +281,10 @@ Os callbacks de um tipo de entidade personalizado, um bit por callback, conforme
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `tick` | 1 | Seu tick, depois do tick do modelo. A entrada é `EntityTickCall`. |
-| `physics` | 2 | Seu movimento e sua física. A entrada é `EntityPhysicsCall`. Ainda não é chamado. |
-| `collide` | 4 | A colisão com outras entidades. A entrada é `EntityCollideCall`. Ainda não é chamado. |
+| `physics` | 2 | Seu movimento e sua física. A entrada é `EntityPhysicsCall`. Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. |
+| `collide` | 4 | A colisão com outras entidades. A entrada é `EntityCollideCall`. Só informa sobreposições; não empurra. |
 | `interact` | 8 | A interação de um jogador com a entidade, antes da lógica do modelo. A entrada é `EntityInteractCall`. |
-| `hurt` | 16 | O dano que recebe. A entrada é `EntityHurtCall`. Ainda não é chamado. |
+| `hurt` | 16 | O dano que recebe. A entrada é `EntityHurtCall`. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. |
 
 ### GoalSelector
 
@@ -737,7 +737,7 @@ O callback `interact` de uma entidade personalizada, após os 4 bytes que codifi
 
 ### EntityPhysicsCall
 
-O callback `physics` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Ainda não é chamado. 72 bytes, com alinhamento de 8.
+O callback `physics` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. 72 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -754,7 +754,7 @@ O callback `physics` de uma entidade personalizada, após os 4 bytes que codific
 
 ### EntityCollideCall
 
-O callback `collide` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Ainda não é chamado. 32 bytes, com alinhamento de 8.
+O callback `collide` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Só informa sobreposições; não empurra. 32 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -765,7 +765,7 @@ O callback `collide` de uma entidade personalizada, após os 4 bytes que codific
 
 ### EntityHurtCall
 
-O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Ainda não é chamado. 40 bytes, com alinhamento de 8.
+O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam o bit do callback. Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora. 40 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
