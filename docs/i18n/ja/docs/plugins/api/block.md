@@ -194,7 +194,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 ## chunk_nbt_read
 
-Anvil が保存する形式のチャンク NBT を一時バッファーで返します。
+非圧縮の Anvil ファイル形式のチャンク NBT を一時バッファーで返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

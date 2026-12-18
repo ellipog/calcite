@@ -31,6 +31,7 @@ import std.zlib.{crc32_range}
 import test.support.directory_catalog_v2.{SCHEMA as CATALOG_V2}
 import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
 import test.support.fake_dav.{finish, start}
+import test.support.unchecked_media_origin.{UncheckedMediaOrigin}
 import test.support.webm_files.{trailer}
 
 const MONTH: i64 = 2592000
@@ -413,6 +414,11 @@ fn backends() {
     check(match small.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "the bytes when nothing's kept")
     small.close()!
 
+    let unchecked = CachedBlobs.open("{dir}/unchecked", 1 << 20, UncheckedMediaOrigin { bytes: other })!
+    check(match unchecked.media_copy(d.copy(), MediaType.Png, LIMIT) { err(BlobError.Mismatch) => true, _ => false }, "the cache refuses mismatched bytes itself")
+    check(unchecked.usage()!.entries == 0 and not exists("{dir}/unchecked/media/{d}.png"), "the mismatched image was not cached")
+    unchecked.close()!
+
     // On WebDAV: staged under incoming/, moved into media/, read back, and removed, with a
     // second removal counting as done. A store that serves other bytes is never cached.
     let fake = start("", String())
@@ -622,6 +628,8 @@ fn catalog() {
     check(store.decide_media(String("sample"), g0.copy(), false, some(String("blurry")), admin(), NOW)!, "one rejected")
     check(not exists("{root}/staging/media/{g0}.jpg") and public_file(store, g0.copy(), MediaType.Jpeg) == none, "a rejected image is kept nowhere")
     check(shown(store) == ["icon {icon2.sha256}", "gallery {g1}"], "the listing shows approved images only: {shown(store)}")
+    check(outcome(stage(store, MediaKind.Icon, gallery[1].copy(), "", alice.copy(), 8, String(TOKEN))) == "other_media_kind", "an approved gallery image can't be staged as an icon")
+    check(shown(store) == ["icon {icon2.sha256}", "gallery {g1}"], "refusing the upload keeps the approved icon and gallery image")
     check(store.remove_media(String("sample"), g2.copy(), alice.copy())!, "its owner removes a pending one")
     check(not store.remove_media(String("sample"), g2.copy(), alice.copy())! and not store.remove_media(String("sample"), g1.copy(), bob.copy())!, "once, and by its owner only")
     check(not exists("{root}/staging/media/{g2}.jpg"), "its file goes")
@@ -850,17 +858,25 @@ fn same_input() {
     let source = png(1200, 1200, 45)
     let icon = taken(MediaKind.Icon, source.copy())
     let gallery = taken(MediaKind.Gallery, source.copy())
+    let other = staged(store, upload("other", "1.0.0", "shared-media"), alice.copy())
+    check(store.decide(other, Decision.ManuallyApproved, false, admin(), NOW)!, "other owned")
     check(icon.input_sha256 == gallery.input_sha256 and icon.sha256 != gallery.sha256, "one upload, two outputs")
     _ = accepted(stage(store, MediaKind.Icon, icon.copy(), "", alice.copy(), 8, fresh(icon)))
     _ = accepted(stage(store, MediaKind.Gallery, gallery.copy(), "A view", alice.copy(), 8, fresh(gallery)))
     check(store.decide_media(String("sample"), icon.sha256.copy(), true, none, admin(), NOW)!, "icon approved")
     check(store.decide_media(String("sample"), gallery.sha256.copy(), true, none, admin(), NOW)!, "gallery approved")
+    _ = accepted(store.stage_media("other", MediaKind.Icon, icon.copy(), "", alice.copy(), 8, String(OTHER_TOKEN), NOW)!)
+    let staged_icon = "{root}/staging/media/{icon.sha256}.png"
+    let public_icon = "{root}/media/{icon.sha256}.png"
+    check(exists(staged_icon.copy()) and exists(public_icon.copy()), "both copies of the shared icon are kept")
     let keys = "{dir}/keys"
     make_dir_all(keys.copy())!
     let signer = loaded(keys, 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)]), NOW)
     check(store.publish(first.sha256.copy(), signer, NOW)!, "published")
     check(shown(store).len() == 2, "both shown")
     check(store.takedown_media(icon.sha256.copy(), String("not theirs to post"), admin(), NOW)!, "taken down")
+    check(not exists(staged_icon) and not exists(public_icon), "takedown removes both copies of the shared icon")
+    check(store.preview_media(String(OTHER_TOKEN), icon.sha256.copy(), MediaType.Png)! == none, "the other listing can no longer preview the icon")
     check(shown(store).is_empty(), "the gallery image from the same upload is gone too: {shown(store)}")
     check(public_file(store, gallery.sha256.copy(), MediaType.Png) == none, "and not served")
     check(not exists("{root}/media/{gallery.sha256}.png"), "its public file goes")
@@ -1043,6 +1059,15 @@ fn staged_orphans() {
     _ = accepted(reopened.stage_media("other", MediaKind.Icon, icon.copy(), "", owner.copy(), 8, String(OTHER_TOKEN), NOW)!)
     check(reopened.decide_media("other", icon.sha256.copy(), true, none, admin(), NOW)!, "the other listing's image approved")
     let public_path = "{root}/media/{icon.sha256}.png"
+    let replacement = taken(MediaKind.Icon, png(256, 256, 21))
+    _ = accepted(reopened.stage_media("other", MediaKind.Icon, replacement.copy(), "", owner.copy(), 8, fresh(replacement), NOW)!)
+    check(reopened.decide_media("other", replacement.sha256.copy(), true, none, admin(), NOW)!, "the replacement icon was approved")
+    check(read(public_path.copy())! == icon.bytes, "replacing one approved reference keeps the other listing's image")
+    let replacement_path = "{root}/media/{replacement.sha256}.png"
+    check(read(replacement_path.copy())! == replacement.bytes, "the new icon is public")
+    _ = accepted(reopened.stage_media("other", MediaKind.Icon, icon.copy(), "", owner.copy(), 8, String(OTHER_TOKEN), NOW)!)
+    check(reopened.decide_media("other", icon.sha256.copy(), true, none, admin(), NOW)!, "the shared image was restored")
+    check(not exists(replacement_path), "replacing the last approved reference deletes its image")
     check(reopened.remove_media("sample", icon.sha256.copy(), owner.copy())!, "the first approved reference was removed")
     check(read(public_path.copy())! == icon.bytes, "the other approved reference keeps the public file")
     check(reopened.remove_media("other", icon.sha256.copy(), owner)!, "the last approved reference was removed")

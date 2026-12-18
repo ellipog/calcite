@@ -122,7 +122,7 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | データパックや新ビルドによるタグ、レシピ、進捗 | タグ、レシピ、レシピブック、進捗 |
 | その他のゲーム内状態 | タブリスト、時刻、天候、スポーン地点、ティックレート、体力、経験値、ステータス効果、属性、ボスバー、コマンド、インベントリを再送信 |
 
-以下の設定はクライアントへの通知を必要とせず、新プロセスの起動時点から適用されます：`allow-flight`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`、各種リスナー（`enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`）、および `calcite.properties` の全項目（`console-style`, `console-dashboard`, `chunk-send-cap`, `chunk-send-multiplier`, `chunk-send-boost`, `chunk-send-batches`, `player-chunk-loads`, `chunk-workers`, `hot-restart`, `restart-binary`, `restart-messages` とそのメッセージ群, `restart-rejoin-message`, `restart-timeout`, `restart-into-from-rcon`, `restart-transfer-address`, `level-random-seed`, `rig-gate`, `rescue-journal`, `rescue-interval-ticks`, `rescue-journal-max-mb`, `anti-xray` とその `anti-xray-*` 設定）。
+以下の設定はクライアントへの通知を必要とせず、新プロセスの起動時点から適用されます：`allow-flight`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`、各種リスナー（`enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`）、および `calcite.properties` の全項目（`console-style`, `console-dashboard`, `chunk-send-cap`, `chunk-send-multiplier`, `chunk-send-boost`, `chunk-send-batches`, `player-chunk-loads`, `chunk-workers`, `hot-restart`, `restart-binary`, `restart-messages` とそのメッセージ群, `restart-rejoin-message`, `restart-timeout`, `restart-into-from-rcon`, `restart-transfer-address`, `level-random-seed`, `rig-gate`, `rescue-journal`, `rescue-interval-ticks`, `rescue-journal-max-mb`, `hide-ores` とその `hide-ores-*` 設定）。
 
 **接続済みプレイヤーには元の値を維持。** 既存接続はログイン時に割り当てられた値を維持し、新しい値はその後のログインから適用されます。
 
@@ -237,6 +237,8 @@ Calcite を PID 1 とし `restart: unless-stopped` を設定したコンテナ�
 クッキーが拒否された場合は理由がログに記録され、通常の参加扱いになります。クッキーは認証の代わりにはなりません。オンラインモードではすべてのプレイヤーが Mojang のセッションサーバーで認証され、クッキーの UUID は認証済みプロフィールと一致している必要があります。クッキーが決めるのは静かな参加にするかどうかと、保存データに位置情報がない場合の出現場所だけであり、インベントリやその他の状態はすべて保存データから読み込まれます。
 
 ## アップグレードとロールバックでのプラグイン {#plugins-across-upgrades-and-rollbacks}
+
+バイナリの更新やロールバックが中断された場合は、実行ファイルを手作業で古いビルドに置き換えないでください。古いビルドは入れ替えのジャーナルを解釈できず、起動を拒否することがあります。ダウングレードする前に、ジャーナルを解釈できるビルドで復旧を完了させてください。実行ファイルと Wasmtime ライブラリが対応していない可能性があるので、ジャーナルは削除しないでください。
 
 `upgrade` はワールドのバックアップの後、何かをダウンロードする前に、`plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へコピーします。各ファイルは書き込み後に読み戻して SHA-256 で検証され、フォルダ内の `plugin-set.txt` に全ファイルの SHA-256 とサイズが記録されます。コピーはワールドのバックアップと同じくサーバーの稼働中に行うため、その瞬間にプラグインが書き込んでいるファイルは途中の状態で写ることがあります。コピーに失敗するとアップグレードは中止され、使用中のものは何も変わりません。
 
