@@ -118,7 +118,7 @@ import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPA
 import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, RAID_CHAIN, RaidWaveAnswer, RaidWaveLimits, SPAWNER_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
 import plugin.abi_v1.{PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
 import plugin.abi_v1.{BLOCK_POS_SIZE, PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
-import plugin.pathfinding.{is_vanilla_path, node_price, path_answer_valid, path_handler, path_input}
+import plugin.pathfinding.{is_vanilla_path, node_price, path_answer_valid, path_find_input, path_handler, path_input}
 import plugin.physics.{move_answer, move_input, vanilla_move}
 import plugin.stats.{SLOT_PHYSICS_MOVE}
 import plugin.stats.{SLOT_SPAWNING_RAID_WAVE}
@@ -1574,8 +1574,9 @@ impl PathCalls for PathCaller {
         return (if chain[0].is_empty() { 0u32 } else { 1u32 }) | (if chain[1].is_empty() { 0u32 } else { 2u32 })
     }
 
-    fn find(self, subject: PathSubject, goal: (i32, i32, i32)) -> List<(i32, i32, i32)>? {
-        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_FIND_PATH, goal, none) else return none
+    fn find(self, subject: PathSubject, goals: List<(i32, i32, i32)>) -> List<(i32, i32, i32)>? {
+        let input = path_find_input(mob_handle(subject.id), goals)
+        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_FIND_PATH, input, none) else return none
         if is_vanilla_path(raw) { return none }
         var nodes = List<(i32, i32, i32)>()
         for i in 0..raw.len() / BLOCK_POS_SIZE {
@@ -1588,25 +1589,27 @@ impl PathCalls for PathCaller {
     fn price(self, subject: PathSubject, node: (i32, i32, i32), vanilla: f32) -> f32? {
         var base = List<u8>()
         put_f32_le(mut base, vanilla)
-        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_NODE_COST, node, some(Shared(base))) else return none
+        let (x, y, z) = node
+        let input = path_input(PROVIDER_PATHFINDING_OP_NODE_COST, mob_handle(subject.id), x, y, z)
+        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_NODE_COST, input, some(Shared(base))) else return none
         return node_price(raw)
     }
 }
 
 impl PathCaller {
-    fn call_path(self, subject: PathSubject, op: u32, at: (i32, i32, i32), vanilla: Shared<List<u8>>?) -> List<u8>? {
+    fn call_path(self, subject: PathSubject, op: u32, input: own List<u8>, vanilla: Shared<List<u8>>?) -> List<u8>? {
         let ops = self.kinds.value.find(subject.kind) else return none
         let chain = ops[usize(op)].copy()
         if chain.is_empty() { return none }
         let snapshot = self.subjects.value.find(subject.id) else return none
         var turn = unsafe { turn_at(self.at) }
-        let result = path_call(mut turn.value.driver, self, subject, snapshot, chain, op, at, vanilla)
+        let result = path_call(mut turn.value.driver, self, subject, snapshot, chain, op, input, vanilla)
         unsafe { _ = turn.into_ptr() }
         return result
     }
 }
 
-fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot: EntitySnapshot, chain: List<(usize, u64)>, op: u32, at: (i32, i32, i32), vanilla: Shared<List<u8>>?) -> List<u8>? {
+fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot: EntitySnapshot, chain: List<(usize, u64)>, op: u32, input: own List<u8>, vanilla: Shared<List<u8>>?) -> List<u8>? {
     let (i, claim) = chain[0]
     if not dr.host.plugins[i].enabled { return none }
     if dr.pathfinding_time != caller.time {
@@ -1616,8 +1619,6 @@ fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot:
     let n = dr.pathfinding_count
     dr.pathfinding_count += 1
     let entity = snapshot.entity
-    let (x, y, z) = at
-    let input = path_input(op, entity, x, y, z)
     var layers = List<MobLayer>()
     for (slot, handle) in chain {
         let seed = seed_mix(caller.seed, "{dr.host.plugins[slot].manifest.id}\0pathfinding {op} {caller.d} {entity} {caller.time} {n}")
@@ -28854,6 +28855,19 @@ impl Network {
         return answer
     }
 
+    fn filter_paths_ahead(self, d: usize, asked: mut List<(i32, i32, i32, List<PathAsk>)>) {
+        let paths = self.pathfinding_types else return
+        for row in mut asked {
+            let kind = self.entities[d]!.list.mob_kind(row.0) else continue
+            let chains = paths.value.find(kind) else continue
+            if not chains[0].is_empty() {
+                row.3.clear()
+            } else if not chains[1].is_empty() {
+                row.3.retain(|ask| ask.targets.len() != 1)
+            }
+        }
+    }
+
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
     // tick, before any of them moves (CAL-2038): each mob's, `Entities.path_asks`, in the order
     // they came, all found at once in parallel, each reading the level with its chunk cache set
@@ -28889,18 +28903,15 @@ impl Network {
         let min_y = self.world.dims[d].min_y
         self.levels[d].set_reads_aside(true)
         var asked = self.entities[d]!.list.path_asks(lf, f, self.levels[d], players, min_y)
+        if self.pathfinding_types != none { self.filter_paths_ahead(d, mut asked) }
         asked.reverse()
         var searches = List<AheadSearch>()
         while let row = asked.pop() {
             let (id, cx, cz, asks) = row
             if self.levels[d].ticks_entities(cx, cz) {
-                let routed = if self.pathfinding_types != none {
-                    if let kind = self.entities[d]!.list.mob_kind(id) { self.levels[d].serial_paths(kind) } else { false }
-                } else { false }
                 var mine = asks
                 mine.reverse()
                 while let ask = mine.pop() {
-                    if routed and ask.targets.len() == 1 { continue }
                     searches.push(AheadSearch { id: id, ask: some(ask) })
                 }
             }

@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_ES: StoreDict = {
 	meta: { title: 'Tienda de plugins', description: 'Plugins y ports de mods para servidores Calcite.' },
 	tabs: { plugins: 'Plugins', ports: 'Ports de mods', label: 'Secciones del directorio' },
-	creators: { title: 'Creadores', project: '1 proyecto', projects: '{n} proyectos', downloads: 'Descargas', website: 'Sitio web', discord: 'Discord', x: 'X', unnamed: 'Creador' },
+	creators: { empty: 'Aún no hay creadores con proyectos publicados', noProjects: 'Aún no hay plugins publicados', title: 'Creadores', project: '1 proyecto', projects: '{n} proyectos', downloads: 'Descargas', website: 'Sitio web', discord: 'Discord', x: 'X', unnamed: 'Creador' },
 	search: { label: 'Buscar', plugins: 'Buscar plugins', ports: 'Buscar ports de mods', one: '{n} resultado', many: '{n} resultados' },
 	featured: {
 		plugins: 'Plugins destacados',
@@ -20,6 +20,7 @@ export const STORE_ES: StoreDict = {
 	},
 	browse: {
 		heading: 'Explorar',
+		loading: 'Cargando…',
 		results: 'Resultados',
 		saved: 'Guardados',
 		filters: 'Filtros',
@@ -84,6 +85,7 @@ export const STORE_ES: StoreDict = {
 		console: 'Consola del servidor',
 		version: 'Versión del plugin',
 		install: 'Instalar',
+		downloadBundle: 'Descargar .calcite',
 		updateAll: 'Actualizar todos los plugins',
 		copy: 'copiar',
 		copied: 'copiado',
@@ -160,6 +162,8 @@ export const STORE_ES: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: 'Archivos multimedia pendientes de revisión',
+		noMedia: 'No hay archivos multimedia pendientes',
 		title: 'Administración de la tienda',
 		nav: 'Administración de la tienda',
 		reviews: 'Revisiones',
@@ -306,6 +310,9 @@ export const STORE_ES: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'Iniciar sesión con GitHub',
+		publishPlugin: 'Publicar un plugin',
+		publishFirst: 'Publica tu primer plugin',
 		title: 'Estudio de creadores',
 		nav: 'Estudio de creadores',
 		projects: 'Proyectos',
@@ -339,6 +346,10 @@ export const STORE_ES: StoreDict = {
 		gallery: 'Galería',
 		iconFile: 'Imagen del icono',
 		imageFile: 'Imagen',
+		addImages: 'Selecciona, arrastra o pega imágenes',
+		imagesOnly: 'Usa imágenes PNG o JPEG.',
+		galleryRoom: 'Espacios disponibles: {n}',
+		uploadProgress: 'Subiendo {n} de {total}',
 		alt: 'Texto alternativo',
 		mediaUploaded: 'Subido para revisión',
 		mediaRemoved: 'Eliminado',
@@ -434,6 +445,8 @@ export const STORE_ES: StoreDict = {
 			revoke: 'Revocar',
 			confirmRevoke: 'Revocar clave',
 			keyIssued: 'Clave creada',
+			revealKey: 'Mostrar',
+			hideKey: 'Ocultar',
 			keyRevoked: 'Clave revocada',
 			tools: 'Herramientas',
 			required: 'Argumentos obligatorios',

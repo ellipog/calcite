@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_JA: StoreDict = {
 	meta: { title: 'プラグインストア', description: 'Calcite サーバー向けのプラグインと Mod 移植。' },
 	tabs: { plugins: 'プラグイン', ports: 'Mod 移植', label: 'ディレクトリの区分' },
-	creators: { title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター' },
+	creators: { empty: '公開済みの作品があるクリエイターはまだいません', noProjects: '公開済みのプラグインはまだありません', title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター' },
 	search: { label: '検索', plugins: 'プラグインを検索', ports: 'Mod 移植を検索', one: '{n} 件', many: '{n} 件' },
 	featured: {
 		plugins: '注目のプラグイン',
@@ -20,6 +20,7 @@ export const STORE_JA: StoreDict = {
 	},
 	browse: {
 		heading: '一覧',
+		loading: '読み込み中…',
 		results: '検索結果',
 		saved: '保存済み',
 		filters: '絞り込み',
@@ -79,6 +80,7 @@ export const STORE_JA: StoreDict = {
 		console: 'サーバーコンソール',
 		version: 'プラグインのバージョン',
 		install: 'インストール',
+		downloadBundle: '.calcite をダウンロード',
 		updateAll: 'すべてのプラグインを更新',
 		copy: 'コピー',
 		copied: 'コピーしました',
@@ -155,6 +157,8 @@ export const STORE_JA: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: '審査待ちのメディア',
+		noMedia: '審査待ちのメディアはありません',
 		title: 'ストア管理',
 		nav: 'ストア管理',
 		reviews: '審査',
@@ -301,6 +305,9 @@ export const STORE_JA: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'GitHub でサインイン',
+		publishPlugin: 'プラグインを公開',
+		publishFirst: '最初のプラグインを公開',
 		title: 'クリエイタースタジオ',
 		nav: 'クリエイタースタジオ',
 		projects: 'プロジェクト',
@@ -334,6 +341,10 @@ export const STORE_JA: StoreDict = {
 		gallery: 'ギャラリー',
 		iconFile: 'アイコン画像',
 		imageFile: '画像',
+		addImages: '画像を選択、ドロップ、または貼り付け',
+		imagesOnly: 'PNG または JPEG の画像を使用してください。',
+		galleryRoom: '残りの画像枠：{n}',
+		uploadProgress: '{total} 枚中 {n} 枚目をアップロード中',
 		alt: '代替テキスト',
 		mediaUploaded: '審査用にアップロードしました',
 		mediaRemoved: '削除しました',
@@ -429,6 +440,8 @@ export const STORE_JA: StoreDict = {
 			revoke: '取り消し',
 			confirmRevoke: 'キーを取り消す',
 			keyIssued: 'キーを作成しました',
+			revealKey: '表示',
+			hideKey: '非表示',
 			keyRevoked: 'キーを取り消しました',
 			tools: 'ツール',
 			required: '必須の引数',

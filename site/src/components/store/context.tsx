@@ -17,8 +17,13 @@ interface StoreData {
 
 const StoreContext = createContext<StoreData>({ d: STORE_EN, asOf: '1970-01-01', categories: [], names: {} });
 
-export function StoreProvider({ children, ...value }: StoreData & { children?: ReactNode }) {
-	return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
+export function StoreProvider({ children, asOf = '1970-01-01', names = {}, ...value }: Omit<StoreData, 'asOf' | 'names'> & Partial<Pick<StoreData, 'asOf' | 'names'>> & { children?: ReactNode }) {
+	return <StoreContext.Provider value={{ ...value, asOf, names }}>{children}</StoreContext.Provider>;
+}
+
+export function StoreCatalogueData({ children, ...data }: Partial<Pick<StoreData, 'asOf' | 'names'>> & { children: ReactNode }) {
+	const store = useContext(StoreContext);
+	return <StoreContext.Provider value={{ ...store, ...data }}>{children}</StoreContext.Provider>;
 }
 
 export function useStore(): StoreData & { locale: Locale; intl: string; href: (path: string) => string } {

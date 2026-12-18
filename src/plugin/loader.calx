@@ -71,6 +71,7 @@ import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
@@ -586,6 +587,7 @@ struct StagePlan {
     vanilla: List<u8>
     base: Chunk? = none
     registries: TerrainRegistries?
+    density: DensitySource?
 }
 
 impl WorldgenContinuation for StageChain {
@@ -678,7 +680,7 @@ impl StagePlan {
                 self.release(mut frame.value)
                 return none
             }
-            var worker = slot.value.worker(guard!, self.registries)
+            var worker = slot.value.worker(guard!, self.registries, self.density)
             if slot.value.terrain_inputs { worker.guard.input_time(0) }
             var store: WasmInstance? = none
             if let stores = worker.stores() {
@@ -776,8 +778,8 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?) -> StartOutput? {
-        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy() }
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartOutput? {
+        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy() }
         let answer = chain.run() else return none
         if answer.status >= 0 and answer.output.bytes == vanilla { return none }
         if answer.status < 0 {
@@ -795,11 +797,11 @@ impl TerrainProvider for TerrainChain {
         return self.chunk_stage(stage).any(|c| not c.pool.account.disabled())
     }
 
-    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?) -> TerrainResult {
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
         vanilla = true
         let choices = self.chunk_stage(stage)
         if choices.is_empty() { return TerrainResult.Vanilla }
-        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy() }
+        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
         let answer = chain.run() else return TerrainResult.Vanilla
         if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
         let next = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
@@ -809,25 +811,21 @@ impl TerrainProvider for TerrainChain {
         return TerrainResult.Replaced(answer.output.id.copy())
     }
 
-    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
-        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy() }
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
         let answer = chain.run() else return TerrainResult.Vanilla
         if answer.status < 0 and answer.vanilla { return TerrainResult.Vanilla }
         chunk = if answer.status < 0 { source.copy() } else { answer.chunk.copy() }
         return TerrainResult.Replaced(answer.output.id.copy())
     }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
-        return self.run(x, z, states, mut chunk, none)
-    }
-
-    fn replace_with_registries(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries) -> TerrainResult {
-        return self.run(x, z, states, mut chunk, some(registries.copy()))
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        return self.run(x, z, states, mut chunk, registries, density)
     }
 }
 
 impl TerrainChain {
-    fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
+    fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
         for choice in self.choices {
             if choice.pool.account.disabled() { continue }
             var permits = choice.pool.permits.value.share()
@@ -841,7 +839,7 @@ impl TerrainChain {
             // permit before propagating one to the generator's normal retry.
             // Only a native stage took a scratch heap to give back.
             let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, registries)) {
+            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, registries, density)) {
                 ok(generated) => generated,
                 err(p) => {
                     if native { self.scratch.release() }
@@ -1212,6 +1210,7 @@ pub struct TerrainWorker {
     info: StageInfo
     seed: i64
     bindings: Bindings
+    density: DensitySource?
     runner: StageRunner
     guard: Guard
     host: HostBox
@@ -1226,7 +1225,7 @@ const STORE_UNAVAILABLE: i32 = i32.MIN
 impl TerrainSlot {
     pub fn start(own self) -> TerrainWorker? {
         let guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: self.native()) else return none
-        var worker = self.worker(guard, none)
+        var worker = self.worker(guard, none, none)
         worker.owner = self.owner
         return some(worker)
     }
@@ -1239,11 +1238,11 @@ impl TerrainSlot {
         }
     }
 
-    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?) -> (i32, Chunk, List<u8>)? {
+    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: DensitySource?) -> (i32, Chunk, List<u8>)? {
         // A WASM stage runs in its store's own memory, with no scratch heap.
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
-        var worker = self.worker(guard, registries)
+        var worker = self.worker(guard, registries, density)
         worker.guard.stages = some(self.account.copy())
         if self.terrain_inputs { worker.guard.input_time(0) }
         var candidate = chunk.copy()
@@ -1258,7 +1257,7 @@ impl TerrainSlot {
         return some((if out.fault != none { STATUS_SERVICE_FAILED } else { out.code() }, candidate, out.output.copy()))
     }
 
-    fn worker(self, given: own Guard, registries: TerrainRegistries?) -> TerrainWorker {
+    fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
         guard.reports_out = self.reports_out.copy()
@@ -1285,7 +1284,7 @@ impl TerrainSlot {
         }
         bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
-        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, runner: self.runner.copy(), guard: guard, host: host, table: words }
+        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
 }
 
@@ -1343,6 +1342,7 @@ impl TerrainWorker {
         info.chunk_z = z
         var bindings = self.bindings.copy()
         var generation = try Generation.bind(info, bindings.worlds, bindings.custom.value, states, chunk)
+        generation.density = self.density.copy()
         generation.seed_stage(self.seed, self.guard.id)
         bindings.generation = some(Shared(generation))
         let target = self.claim.raw
