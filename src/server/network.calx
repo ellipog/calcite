@@ -185,7 +185,7 @@ import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, R
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
-import server.sending.{INLINE_BYTES, Outbox, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, written as write_encoded}
+import server.sending.{INLINE_BYTES, Outbox, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
@@ -5851,15 +5851,98 @@ enum TestUndo {
 }
 
 // A configuration or play packet that waits for the next tick, with the connection it came on
-// (CAL-150).
+// (CAL-150). Common high-frequency play packets are stored inline in compact variants so the
+// `Deque<Scheduled>` ring buffer avoids 704-byte `Inbound` copies on every move and tick-end.
 struct Scheduled {
     conn: Conn
-    packet: Inbound
+    packet: ScheduledPacket
+}
+
+enum ScheduledPacket {
+    MovePos(f64, f64, f64, u8)
+    MovePosRot(f64, f64, f64, f32, f32, u8)
+    MoveRot(f32, f32, u8)
+    MoveStatus(u8)
+    TickEnd
+    Other(Box<Inbound>)
 }
 
 enum Inbound {
     Configuration(ConfigurationIn)
     Play(PlayIn)
+}
+
+fn read_be_u64(b: List<u8>, off: usize) -> u64 {
+    return (u64(b[off]) << 56) | (u64(b[off + 1usize]) << 48) | (u64(b[off + 2usize]) << 40) | (u64(b[off + 3usize]) << 32) | (u64(b[off + 4usize]) << 24) | (u64(b[off + 5usize]) << 16) | (u64(b[off + 6usize]) << 8) | u64(b[off + 7usize])
+}
+
+fn read_be_u32(b: List<u8>, off: usize) -> u32 {
+    return (u32(b[off]) << 24) | (u32(b[off + 1usize]) << 16) | (u32(b[off + 2usize]) << 8) | u32(b[off + 3usize])
+}
+
+fn try_decode_fast_scheduled(first: i32, body: List<u8>, id_move_pos: i32, id_move_pos_rot: i32, id_move_rot: i32, id_move_status: i32, id_tick_end: i32) -> ScheduledPacket? {
+    if first == id_tick_end {
+        if body.len() == 1usize {
+            return some(ScheduledPacket.TickEnd)
+        }
+        return none
+    }
+    if first == id_move_pos {
+        if body.len() != 26usize {
+            return none
+        }
+        let x = f64.from_bits(read_be_u64(body, 1usize))
+        let y = f64.from_bits(read_be_u64(body, 9usize))
+        let z = f64.from_bits(read_be_u64(body, 17usize))
+        return some(ScheduledPacket.MovePos(x, y, z, body[25usize]))
+    }
+    if first == id_move_pos_rot {
+        if body.len() != 34usize {
+            return none
+        }
+        let x = f64.from_bits(read_be_u64(body, 1usize))
+        let y = f64.from_bits(read_be_u64(body, 9usize))
+        let z = f64.from_bits(read_be_u64(body, 17usize))
+        let yr = f32.from_bits(read_be_u32(body, 25usize))
+        let xr = f32.from_bits(read_be_u32(body, 29usize))
+        return some(ScheduledPacket.MovePosRot(x, y, z, yr, xr, body[33usize]))
+    }
+    if first == id_move_rot {
+        if body.len() != 10usize {
+            return none
+        }
+        let yr = f32.from_bits(read_be_u32(body, 1usize))
+        let xr = f32.from_bits(read_be_u32(body, 5usize))
+        return some(ScheduledPacket.MoveRot(yr, xr, body[9usize]))
+    }
+    if first == id_move_status {
+        if body.len() != 2usize {
+            return none
+        }
+        return some(ScheduledPacket.MoveStatus(body[1usize]))
+    }
+    return none
+}
+
+fn push_varint_fast(out: mut List<u8>, v: i32) {
+    var u = u32.wrap(v)
+    loop {
+        if (u & ~0x7Fu32) == 0u32 {
+            out.push(u8.wrap(u))
+            return
+        }
+        out.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        u = u >> 7
+    }
+}
+
+fn varint_byte_len(v: i32) -> usize {
+    let u = u32.wrap(v)
+    if u < 0x80u32 { return 1usize }
+    if u < 0x4000u32 { return 2usize }
+    if u < 0x200000u32 { return 3usize }
+    if u < 0x10000000u32 { return 4usize }
+    return 5usize
 }
 
 // A creative slot's stack as it's read: nothing to read it by, a component whose stream Calcite
@@ -8149,6 +8232,10 @@ impl Network {
     /// stop after it, shows the stop's lines in it, a store's too (CAL-1828). The language given,
     /// for the updater, or none.
     pub fn log_to(mut self, out: mut Log) -> Locale? {
+        return self.log_to_with(mut out, true)
+    }
+
+    pub fn log_to_with(mut self, out: mut Log, flush_now: bool) -> Locale? {
         let changed = self.give_locale(mut out)
         let logs = self.take_logs()
         if not logs.is_empty() {
@@ -8156,7 +8243,9 @@ impl Network {
             for e in logs {
                 out.entry(String("Server thread"), e)
             }
-            out.end_batch()
+            out.end_batch_or_hold(flush_now)
+        } else if flush_now and out.buffered_stdout_len() > 0usize {
+            out.flush_buffered()
         }
         return changed
     }
@@ -14440,8 +14529,12 @@ impl Network {
             return false
         }
         for s in self.scheduled {
-            if s.conn.id() == c.conn.id() and answers_task(s.packet) {
-                return false
+            if s.conn.id() == c.conn.id() {
+                if let ScheduledPacket.Other(bx) = s.packet {
+                    if answers_task(bx.value) {
+                        return false
+                    }
+                }
             }
         }
         return true
@@ -18479,7 +18572,7 @@ impl Network {
         }
         if es.trackers.len() == es.tracked.len() {
             if not es.list.sec_moved_all {
-                var cand_ids = List<(i32, bool)>()
+                var cand_ids = List<(u64, i32, bool)>()
                 for slot in self.level_slots(d) {
                     if slot < self.player_hot.len() {
                         let h = self.player_hot[slot]
@@ -18488,7 +18581,7 @@ impl Network {
                             if let tr_ref = es.trackers.find(id) {
                                 let (ox, oy, oz) = tr_ref.section
                                 if section(h.x) != ox or section(h.y) != oy or section(h.z) != oz {
-                                    cand_ids.push((id, true))
+                                    cand_ids.push((tr_ref.order, id, true))
                                 }
                             }
                             continue
@@ -18501,7 +18594,7 @@ impl Network {
                             if let tr_ref = es.trackers.find(id) {
                                 let (ox, oy, oz) = tr_ref.section
                                 if section(c.player.x) != ox or section(c.player.y) != oy or section(c.player.z) != oz {
-                                    cand_ids.push((id, true))
+                                    cand_ids.push((tr_ref.order, id, true))
                                 }
                             }
                         }
@@ -18524,49 +18617,24 @@ impl Network {
                     }
                     if not same_section {
                         var dup = false
-                        for (cid, _) in cand_ids {
+                        for (_, cid, _) in cand_ids {
                             if cid == raw_id {
                                 dup = true
                                 break
                             }
                         }
                         if not dup {
-                            cand_ids.push((raw_id, false))
+                            cand_ids.push((tr_ref.order, raw_id, false))
                         }
                     }
                 }
                 es.list.sec_moved_ids.clear()
-                if cand_ids.len() <= 1 {
-                    slow_order = cand_ids
-                } else {
-                    let want = cand_ids.len()
-                    var id_bloom = 0u64
-                    var min_cid = cand_ids[0].0
-                    var max_cid = min_cid
-                    for ci in 0..want {
-                        let cid = cand_ids[ci].0
-                        id_bloom |= 1u64 << (u64.wrap(cid) & 63u64)
-                        if cid < min_cid { min_cid = cid }
-                        if cid > max_cid { max_cid = cid }
-                    }
-                    for tr_ref in es.trackers.values() {
-                        let tid = tr_ref.id
-                        if tid < min_cid or tid > max_cid {
-                            continue
-                        }
-                        if (id_bloom & (1u64 << (u64.wrap(tid) & 63u64))) == 0u64 {
-                            continue
-                        }
-                        for ci in 0..want {
-                            if cand_ids[ci].0 == tid {
-                                slow_order.push(cand_ids[ci])
-                                break
-                            }
-                        }
-                        if slow_order.len() == want {
-                            break
-                        }
-                    }
+                if cand_ids.len() > 1 {
+                    cand_ids.sort()
+                }
+                slow_order.reserve(cand_ids.len())
+                for (_, cid, is_p) in cand_ids {
+                    slow_order.push((cid, is_p))
                 }
             } else {
             for tr_ref in es.trackers.values() {
@@ -18693,9 +18761,37 @@ impl Network {
         }
         var moved_slots = List<(i32, usize)>()
         moved_slots.reserve(moved.len())
+        var moved_hot = List<(usize, f64, f64, i32, i32, i32, i32, i32, bool)>()
+        var all_moved_fast = true
+        var moved_bits0 = 0u64
+        var moved_bits1 = 0u64
+        var min_mx = 1.0e30
+        var max_mx = -1.0e30
+        var min_mz = 1.0e30
+        var max_mz = -1.0e30
+        var max_view_blocks = 0
         for p in moved {
             if let s = self.slot_of_entity(p) {
                 moved_slots.push((p, s))
+                if s < 128usize and s < self.player_hot.len() {
+                    let h = self.player_hot[s]
+                    if h.valid and h.in_world and h.dim == d and self.connections[s] != none {
+                        if s < 64usize {
+                            moved_bits0 |= 1u64 << s
+                        } else {
+                            moved_bits1 |= 1u64 << (s - 64usize)
+                        }
+                        if h.x < min_mx { min_mx = h.x }
+                        if h.x > max_mx { max_mx = h.x }
+                        if h.z < min_mz { min_mz = h.z }
+                        if h.z > max_mz { max_mz = h.z }
+                        let vb = h.view * 16
+                        if vb > max_view_blocks { max_view_blocks = vb }
+                        moved_hot.push((s, h.x, h.z, h.sender_cx, h.sender_cz, h.sender_view, vb, h.entity_id, h.sender_all_sent))
+                        continue
+                    }
+                }
+                all_moved_fast = false
             }
         }
         var es_moved_bx = self.take_entities_box(d)
@@ -18711,6 +18807,11 @@ impl Network {
         }
         var any_tracker_mut = false
         var changed_slots = List<usize>()
+        let bcast_pct = self.world.settings.entity_broadcast_range_percentage
+        let no_group_ranges = self.group_ranges.is_empty()
+        let no_opening = self.opening.is_empty()
+        var last_ec_k = i64.MIN
+        var last_ec_open = false
         for (id, player) in order {
             if player {
                 var any_changed = false
@@ -18772,78 +18873,121 @@ impl Network {
                 continue
             }
             if let es_moved = mut es_moved_bx.value {
-            let place = es_moved.list.track_place(id)
+            var place: (f64, f64, bool)? = none
             changed_slots.clear()
             var any_unchanged = false
             var fast_checked = false
-            if let (ex, ez, _) = place {
-                if let tr_ref = es_moved.trackers.find(id) {
-                    fast_checked = true
-                    let ec = ChunkPos.containing(ex, ez)
-                    let ec_open = self.levels[d].accessible(ec) and (self.opening.is_empty() or self.coming_full == some((d, ec.pack())) or not self.chunk_opening(d, ec.pack()))
-                    let base_reach = if self.group_ranges.is_empty() { tr_ref.reach() } else { tr_ref.reach().max(self.group_range(tr_ref.id)) }
-                    let scaled_reach = self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100
+            if let tr_ref = es_moved.trackers.find(id) {
+                var hint = tr_ref.see_hot_idx
+                place = es_moved.list.track_place_hint(id, mut hint)
+                if let (ex, ez, _) = place {
+                    let base_reach = if no_group_ranges { tr_ref.reach() } else { tr_ref.reach().max(self.group_range(tr_ref.id)) }
+                    let scaled_reach = bcast_pct * (base_reach * 16) / 100
                     let use_slots = tr_ref.seen_slots.len() == tr_ref.seen_by.len()
-                    for (_, slot) in moved_slots {
-                        var used_hot = false
-                        if slot < self.player_hot.len() {
-                            let h = self.player_hot[slot]
-                            if h.valid and self.connections[slot] != none and h.dim == d {
-                                used_hot = true
-                                if not h.in_world {
-                                    any_unchanged = true
-                                    continue
-                                }
-                                var sight = false
-                                if ec_open {
-                                    let dx = h.x - ex
-                                    let dz = h.z - ez
-                                    let range = f64(min(scaled_reach, h.view * 16))
-                                    if dx * dx + dz * dz <= range * range {
-                                        if h.sender_all_sent {
-                                            sight = in_view(ChunkPos { x: h.sender_cx, z: h.sender_cz }, h.sender_view, ec.x, ec.z)
-                                        } else if let cx_cb_17387 = self.connections[slot] {
-                                            let c_ref = cx_cb_17387.value else panic("empty conn")
-                                            sight = self.chunk_tracked(c_ref, ec)
-                                        }
-                                    }
-                                }
-                                let seen_now = if use_slots { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(h.entity_id) }
-                                if sight == seen_now {
-                                    any_unchanged = true
-                                } else {
-                                    changed_slots.push(slot)
-                                }
-                            }
+                    fast_checked = true
+                    if all_moved_fast and use_slots and (tr_ref.seen_bits0 & moved_bits0) == 0u64 and (tr_ref.seen_bits1 & moved_bits1) == 0u64 {
+                        let max_r = f64(min(scaled_reach, max_view_blocks))
+                        if ex < min_mx - max_r or ex > max_mx + max_r or ez < min_mz - max_r or ez > max_mz + max_r {
+                            any_unchanged = true
                         }
-                        if not used_hot {
-                            if let cx_cb_17387 = self.connections[slot] {
-                                let c_ref = cx_cb_17387.value else panic("empty conn")
-                                if not in_world(c_ref) {
-                                    any_unchanged = true
-                                    continue
-                                }
-                                var sight = false
-                                if ec_open and c_ref.player.dim == d {
-                                    let dx = c_ref.player.x - ex
-                                    let dz = c_ref.player.z - ez
-                                    let range = f64(min(scaled_reach, c_ref.player.view * 16))
-                                    if dx * dx + dz * dz <= range * range {
+                    }
+                    if not any_unchanged {
+                    let ec = ChunkPos.containing(ex, ez)
+                    let eck = ec.pack()
+                    let ec_open = if eck == last_ec_k {
+                        last_ec_open
+                    } else {
+                        let open_now = self.levels[d].accessible(ec) and (no_opening or self.coming_full == some((d, eck)) or not self.chunk_opening(d, eck))
+                        last_ec_k = eck
+                        last_ec_open = open_now
+                        open_now
+                    }
+                    if all_moved_fast {
+                        for (slot, hx, hz, scx, scz, hsview, vb, peid, all_sent) in moved_hot {
+                            var sight = false
+                            if ec_open {
+                                let dx = hx - ex
+                                let dz = hz - ez
+                                let range = f64(min(scaled_reach, vb))
+                                if dx * dx + dz * dz <= range * range {
+                                    if all_sent {
+                                        sight = in_view(ChunkPos { x: scx, z: scz }, hsview, ec.x, ec.z)
+                                    } else if let cx_cb_17387 = self.connections[slot] {
+                                        let c_ref = cx_cb_17387.value else panic("empty conn")
                                         sight = self.chunk_tracked(c_ref, ec)
                                     }
-                                } else if ec_open and c_ref.player.dim != d {
-                                    sight = self.in_sight(tr_ref, ex, ez, c_ref)
                                 }
-                                let seen_now = if use_slots { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(c_ref.player.entity_id) }
-                                if sight == seen_now {
-                                    any_unchanged = true
-                                } else {
-                                    changed_slots.push(slot)
-                                }
+                            }
+                            let seen_now = if use_slots { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(peid) }
+                            if sight == seen_now {
+                                any_unchanged = true
                             } else {
                                 changed_slots.push(slot)
                             }
                         }
+                    } else {
+                        for (_, slot) in moved_slots {
+                            var used_hot = false
+                            if slot < self.player_hot.len() {
+                                let h = self.player_hot[slot]
+                                if h.valid and self.connections[slot] != none and h.dim == d {
+                                    used_hot = true
+                                    if not h.in_world {
+                                        any_unchanged = true
+                                        continue
+                                    }
+                                    var sight = false
+                                    if ec_open {
+                                        let dx = h.x - ex
+                                        let dz = h.z - ez
+                                        let range = f64(min(scaled_reach, h.view * 16))
+                                        if dx * dx + dz * dz <= range * range {
+                                            if h.sender_all_sent {
+                                                sight = in_view(ChunkPos { x: h.sender_cx, z: h.sender_cz }, h.sender_view, ec.x, ec.z)
+                                            } else if let cx_cb_17387 = self.connections[slot] {
+                                                let c_ref = cx_cb_17387.value else panic("empty conn")
+                                                sight = self.chunk_tracked(c_ref, ec)
+                                            }
+                                        }
+                                    }
+                                    let seen_now = if use_slots { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(h.entity_id) }
+                                    if sight == seen_now {
+                                        any_unchanged = true
+                                    } else {
+                                        changed_slots.push(slot)
+                                    }
+                                }
+                            }
+                            if not used_hot {
+                                if let cx_cb_17387 = self.connections[slot] {
+                                    let c_ref = cx_cb_17387.value else panic("empty conn")
+                                    if not in_world(c_ref) {
+                                        any_unchanged = true
+                                        continue
+                                    }
+                                    var sight = false
+                                    if ec_open and c_ref.player.dim == d {
+                                        let dx = c_ref.player.x - ex
+                                        let dz = c_ref.player.z - ez
+                                        let range = f64(min(scaled_reach, c_ref.player.view * 16))
+                                        if dx * dx + dz * dz <= range * range {
+                                            sight = self.chunk_tracked(c_ref, ec)
+                                        }
+                                    } else if ec_open and c_ref.player.dim != d {
+                                        sight = self.in_sight(tr_ref, ex, ez, c_ref)
+                                    }
+                                    let seen_now = if use_slots { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(c_ref.player.entity_id) }
+                                    if sight == seen_now {
+                                        any_unchanged = true
+                                    } else {
+                                        changed_slots.push(slot)
+                                    }
+                                } else {
+                                    changed_slots.push(slot)
+                                }
+                            }
+                        }
+                    }
                     }
                 }
             }
@@ -26063,17 +26207,22 @@ impl Network {
                                             let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
                                             if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end {
                                                 con.last_received = (State.Play, first)
-                                                var r = Reader.new(body)
-                                                match PlayIn.read(mut r) {
-                                                    ok(p) => {
-                                                        con.received += 1
-                                                        self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: Inbound.Play(p) })
-                                                    },
-                                                    err(e) => {
-                                                        fallback_err = some(e.message)
-                                                        hit_slow = true
-                                                        break
-                                                    },
+                                                if let fast_pkt = try_decode_fast_scheduled(first, body, id_move_pos, id_move_pos_rot, id_move_rot, id_move_status, id_tick_end) {
+                                                    con.received += 1
+                                                    self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: fast_pkt })
+                                                } else {
+                                                    var r = Reader.new(body)
+                                                    match PlayIn.read(mut r) {
+                                                        ok(p) => {
+                                                            con.received += 1
+                                                            self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: ScheduledPacket.Other(Box(Inbound.Play(p))) })
+                                                        },
+                                                        err(e) => {
+                                                            fallback_err = some(e.message)
+                                                            hit_slow = true
+                                                            break
+                                                        },
+                                                    }
                                                 }
                                             } else {
                                                 fallback_body = some(body)
@@ -26209,6 +26358,7 @@ impl Network {
         let id_chunk_ack = ServerboundChunkBatchReceived.id(State.Play)
         let id_player_input = ServerboundPlayerInput.id(State.Play)
         let n = self.connections.len()
+        var read_buf = List<u8>()
         for slot in 0..n {
             if slot >= self.connections.len() {
                 break
@@ -26225,12 +26375,12 @@ impl Network {
                         fallback_conn = some(con.conn)
                         fallback_full = true
                     } else {
-                        let chunk = self.link.read(con.conn)
-                        if chunk.is_empty() {
+                        self.link.read_into(con.conn, mut read_buf)
+                        if read_buf.is_empty() {
                             con.last_read = now
                         } else if fast_play_allowed and con.phase == Phase.Play and not con.registry_configuring and not con.carried.reconfiguring and con.pending_handshake == none {
-                            con.bytes_in += u64(chunk.len())
-                            con.codec.push(chunk)
+                            con.bytes_in += u64(read_buf.len())
+                            con.codec.push(read_buf.copy())
                             con.last_read = now
                             loop {
                                 match con.codec.next() {
@@ -26238,17 +26388,22 @@ impl Network {
                                         let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
                                         if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end or first == id_chunk_ack or first == id_player_input {
                                             con.last_received = (State.Play, first)
-                                            var r = Reader.new(body)
-                                            match PlayIn.read(mut r) {
-                                                ok(p) => {
-                                                    con.received += 1
-                                                    self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: Inbound.Play(p) })
-                                                },
-                                                err(e) => {
-                                                    fallback_conn = some(con.conn)
-                                                    fallback_err = some(e.message)
-                                                    break
-                                                },
+                                            if let fast_pkt = try_decode_fast_scheduled(first, body, id_move_pos, id_move_pos_rot, id_move_rot, id_move_status, id_tick_end) {
+                                                con.received += 1
+                                                self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: fast_pkt })
+                                            } else {
+                                                var r = Reader.new(body)
+                                                match PlayIn.read(mut r) {
+                                                    ok(p) => {
+                                                        con.received += 1
+                                                        self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: ScheduledPacket.Other(Box(Inbound.Play(p))) })
+                                                    },
+                                                    err(e) => {
+                                                        fallback_conn = some(con.conn)
+                                                        fallback_err = some(e.message)
+                                                        break
+                                                    },
+                                                }
                                             }
                                         } else {
                                             fallback_conn = some(con.conn)
@@ -26266,7 +26421,7 @@ impl Network {
                             }
                         } else {
                             fallback_conn = some(con.conn)
-                            fallback_chunk = chunk
+                            fallback_chunk = read_buf.copy()
                         }
                     }
                 }
@@ -26517,7 +26672,7 @@ impl Network {
                     return self.configuration_packet(mut con, p, now)
                 }
                 con.held = ends_configuration(p)
-                self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: Inbound.Configuration(p) })
+                self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: ScheduledPacket.Other(Box(Inbound.Configuration(p))) })
                 return true
             },
             Phase.Play => {
@@ -26593,7 +26748,7 @@ impl Network {
                     self.fault(mut con, decode_exception(fault))
                     return false
                 }
-                self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: Inbound.Play(p) })
+                self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: ScheduledPacket.Other(Box(Inbound.Play(p))) })
                 return true
             },
         }
@@ -104747,25 +104902,60 @@ impl Network {
             if not active {
                 continue
             }
+            let is_fast_play = match s.packet {
+                ScheduledPacket.Other(bx) => match bx.value {
+                    Inbound.Play(_) => true,
+                    Inbound.Configuration(_) => false,
+                },
+                _ => true,
+            }
             if self.connections[slot]!.value!.registry_configuring {
-                if let Inbound.Play(_) = s.packet { continue }
+                if is_fast_play { continue }
             }
             if not self.has_pending_cleanup() {
-                if let Inbound.Play(p) = s.packet {
-                    var handled = false
-                    if let cx_cb_99603 = mut self.connections[slot] {
-                        if let con = mut cx_cb_99603.value {
-                        if not con.held {
-                            handled = Network.apply_simple_play_state(mut con, p)
+                match s.packet {
+                    ScheduledPacket.TickEnd => {
+                        var handled = false
+                        if let cx_cb_99603 = mut self.connections[slot] {
+                            if let con = mut cx_cb_99603.value {
+                                if not con.held and con.player.vehicle == none {
+                                    if not con.player.moved_this_tick {
+                                        con.player.known_x = 0.0
+                                        con.player.known_y = 0.0
+                                        con.player.known_z = 0.0
+                                    }
+                                    con.player.moved_this_tick = false
+                                    con.player.position_this_tick = false
+                                    handled = true
+                                }
+                            }
                         }
+                        if handled {
+                            if self.world.settings.rig_gate {
+                                self.flush()
+                            }
+                            continue
                         }
-                    }
-                    if handled {
-                        if self.world.settings.rig_gate {
-                            self.flush()
+                    },
+                    ScheduledPacket.Other(bx) => {
+                        if let Inbound.Play(p) = bx.value {
+                            var handled = false
+                            if let cx_cb_99603 = mut self.connections[slot] {
+                                if let con = mut cx_cb_99603.value {
+                                    if not con.held {
+                                        handled = Network.apply_simple_play_state(mut con, p)
+                                    }
+                                }
+                            }
+                            if handled {
+                                if self.world.settings.rig_gate {
+                                    self.flush()
+                                }
+                                continue
+                            }
                         }
-                        continue
-                    }
+                    },
+                    _ => {},
                 }
             }
             var con_box = self.connections[slot].take() else continue
@@ -104781,10 +104971,17 @@ impl Network {
                     skip_packet = true
                 } else {
                     let is_move_packet = match s.packet {
-                        Inbound.Play(PlayIn.MovePlayerPos(_)) => true,
-                        Inbound.Play(PlayIn.MovePlayerPosRot(_)) => true,
-                        Inbound.Play(PlayIn.MovePlayerRot(_)) => true,
-                        Inbound.Play(PlayIn.MovePlayerStatusOnly(_)) => true,
+                        ScheduledPacket.MovePos(_, _, _, _) => true,
+                        ScheduledPacket.MovePosRot(_, _, _, _, _, _) => true,
+                        ScheduledPacket.MoveRot(_, _, _) => true,
+                        ScheduledPacket.MoveStatus(_) => true,
+                        ScheduledPacket.Other(bx) => match bx.value {
+                            Inbound.Play(PlayIn.MovePlayerPos(_)) => true,
+                            Inbound.Play(PlayIn.MovePlayerPosRot(_)) => true,
+                            Inbound.Play(PlayIn.MovePlayerRot(_)) => true,
+                            Inbound.Play(PlayIn.MovePlayerStatusOnly(_)) => true,
+                            _ => false,
+                        },
                         _ => false,
                     }
                     let wp_dim = con.player.dim
@@ -104795,12 +104992,16 @@ impl Network {
                     let wp_veh_none = con.player.vehicle == none
                     let wp_sender_gen = con.player.sender.gen
                     let keeps_player_sync = is_move_packet or match s.packet {
-                        Inbound.Play(PlayIn.ClientTickEnd(_)) => true,
-                        Inbound.Play(PlayIn.KeepAlive(_)) => true,
-                        Inbound.Play(PlayIn.Pong(_)) => true,
-                        Inbound.Play(PlayIn.PlayerInput(_)) => true,
-                        Inbound.Play(PlayIn.ChatAck(_)) => true,
-                        Inbound.Play(PlayIn.Chat(_)) => not self.net_hooks.active() and self.driver.value == none,
+                        ScheduledPacket.TickEnd => true,
+                        ScheduledPacket.Other(bx) => match bx.value {
+                            Inbound.Play(PlayIn.ClientTickEnd(_)) => true,
+                            Inbound.Play(PlayIn.KeepAlive(_)) => true,
+                            Inbound.Play(PlayIn.Pong(_)) => true,
+                            Inbound.Play(PlayIn.PlayerInput(_)) => true,
+                            Inbound.Play(PlayIn.ChatAck(_)) => true,
+                            Inbound.Play(PlayIn.Chat(_)) => not self.net_hooks.active() and self.driver.value == none,
+                            _ => false,
+                        },
                         _ => false,
                     }
                     if keeps_player_sync {
@@ -104814,10 +105015,32 @@ impl Network {
                     self.playing_slot = some(slot)
                     let resuming = con.registry_configuring
                     open = match s.packet {
-                        Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
-                        Inbound.Play(p) => {
+                        ScheduledPacket.MovePos(x, y, z, flags) => {
                             is_play = true
-                            self.client_play_packet(mut con, p, now)
+                            self.moved(mut con, true, x, y, z, false, 0.0, 0.0, flags)
+                        },
+                        ScheduledPacket.MovePosRot(x, y, z, yr, xr, flags) => {
+                            is_play = true
+                            self.moved(mut con, true, x, y, z, true, yr, xr, flags)
+                        },
+                        ScheduledPacket.MoveRot(yr, xr, flags) => {
+                            is_play = true
+                            self.moved(mut con, false, 0.0, 0.0, 0.0, true, yr, xr, flags)
+                        },
+                        ScheduledPacket.MoveStatus(flags) => {
+                            is_play = true
+                            self.moved(mut con, false, 0.0, 0.0, 0.0, false, 0.0, 0.0, flags)
+                        },
+                        ScheduledPacket.TickEnd => {
+                            is_play = true
+                            self.client_play_packet(mut con, PlayIn.ClientTickEnd(ServerboundClientTickEnd {}), now)
+                        },
+                        ScheduledPacket.Other(bx) => match bx.value {
+                            Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
+                            Inbound.Play(p) => {
+                                is_play = true
+                                self.client_play_packet(mut con, p, now)
+                            },
                         },
                     }
                     self.playing_slot = none
@@ -125412,6 +125635,15 @@ impl Network {
             var filt_tail: List<u8>? = none
             var pass_z: DeflatedTail? = none
             var filt_z: DeflatedTail? = none
+            // Zero-alloc direct wire framing when below compression threshold on plain `fast_play` connections.
+            let chat_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
+            let chat_plain_cap = pid_len + 5usize + pass_tail.len()
+            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.net_hooks.active() and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filter_metadata(self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
+            let fast_len_chat = self.fast_send.len()
+            var fast_wire = List<u8>()
+            if chat_fast_global {
+                fast_wire.reserve(chat_plain_cap + 8usize)
+            }
             // Share pre-compressed frames across recipients with the same `(filtered, chat_index)`.
             var chat_keys = List<(bool, i32, List<u8>)>()
             var chat_fans = List<Fanout>()
@@ -125438,6 +125670,29 @@ impl Network {
                 }
                 if not want_send {
                     continue
+                }
+                if chat_fast_global and not want_filtered and i < fast_len_chat {
+                    if self.fast_send[i].fast_play and self.fast_send[i].threshold == chat_threshold {
+                        let pkt_len = pid_len + varint_byte_len(chat_index) + pass_tail.len()
+                        let frame_len = if chat_threshold < 0 { pkt_len } else { pkt_len + 1usize }
+                        fast_wire.clear()
+                        push_varint_fast(mut fast_wire, i32.wrap(frame_len))
+                        if chat_threshold >= 0 {
+                            fast_wire.push(0u8)
+                        }
+                        push_varint_fast(mut fast_wire, pid)
+                        push_varint_fast(mut fast_wire, chat_index)
+                        append_raw_bytes(mut fast_wire, pass_tail)
+                        self.fast_send[i].last_pid = pid
+                        append_fast_raw_slice(mut self.fast_send[i].raw_buf, self.fast_send[i].gated, fast_wire, 0usize, fast_wire.len())
+                        if not self.fast_send[i].listed {
+                            self.fast_send[i].listed = true
+                            if let fc = self.fast_send[i].conn {
+                                self.to_flush.push(fc)
+                            }
+                        }
+                        continue
+                    }
                 }
                 if want_filtered and filt_tail == none {
                     let fs = encode_play_with(ClientboundPlayerChat { global_index: 0, sender: message.sender, index: message.index, signature: none, body: SignedBody { content: message.body.content.copy(), time_stamp: message.body.time_stamp, salt: message.body.salt, last_seen: List<PackedSignature>() }, unsigned_content: none, filter_mask: message.filter_mask.copy(), chat_type: chat.copy() }, self.world.registries)
