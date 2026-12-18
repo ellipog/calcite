@@ -205,6 +205,7 @@ import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
 import server.saving.{Save, Saving}
 import storage.pin.{pin_read}
+import storage.world_templates.{publish as publish_template, recover_world, stage_template}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
 import std.c.{CLibrary}
@@ -6008,6 +6009,7 @@ pub struct Network {
     push_grid_slot_in: List<bool> = List<bool>()
     level_name: String = "world"
     dynamic_root: String? = none
+    world_templates: String? = none
     deferred_worlds: Map<String, String> = Map<String, String>()
     dynamic_stores: StoreOwners? = none
     dynamic_journal: LiveJournal? = none
@@ -6819,6 +6821,7 @@ struct AnvilOpen {
     request: OpenRequest
     source: AnvilSource
     root: String?
+    templates: String?
     locale: Locale
     journal: bool
     deferred: String?
@@ -9393,6 +9396,10 @@ impl Network {
     /// Saves players' data to `players`, and the world's `level.dat` to its folder at `world`,
     /// from now on, on the saver's thread (D189). Until this, and replaying, nothing is saved.
     /// With `coalesce` off, recovery tests exercise every unheld request boundary.
+    pub fn set_world_templates(mut self, folder: String) {
+        self.world_templates = some(folder.copy())
+    }
+
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
         self.dynamic_root = some(world.copy())
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
@@ -28080,7 +28087,7 @@ impl Network {
         if let worker = mut self.anvil_worker {
             for open in requests {
                 let deferred = if let why = self.deferred_worlds.find(open.name.to_string()) { some(why.copy()) } else { none }
-                worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(),
+                worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(), templates: self.world_templates.copy(),
                     locale: self.locale, journal: self.dynamic_journal != none, deferred: deferred,
                     gate: self.anvil_gate_for_test.take(), registry: self.anvil_registry }))
             }
@@ -28627,34 +28634,52 @@ impl Network {
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
         var folder = root.copy()
-        let relative = "dimensions/{world.namespace}/{world.path}"
-        for part in relative.split("/") {
-            folder = join_path(folder, part.copy())
-            try Network.world_directory(folder)
+        let parts = "dimensions/{world.namespace}/{world.path}".split("/")
+        for i in 0..parts.len() {
+            folder = join_path(folder, parts[i].copy())
+            if i + 1 < parts.len() { try Network.world_directory(folder) }
         }
+        try recover_world(root.copy(), world.to_string(), folder.copy())
         let storage = if let Tag.Str(target) = fields.find(String("storage")) { target.copy() } else { String("anvil") }
         let provider = storage != "anvil" and storage != "minecraft:anvil"
-        let pin = match pin_read(folder.copy()) {
-            ok(found) => found,
-            err(why) => fail why.words(job.locale),
-        }
-        if not provider and pin != none { fail String("the world is pinned to a storage provider") }
         if provider and not job.journal { fail String("provider worlds require the rescue journal") }
         if not provider and job.journal { fail String("dynamic Anvil worlds require the rescue journal to be disabled") }
-        if not provider {
-            for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
-                try Network.world_directory(join_path(folder, String(kind.folder())))
-            }
-        }
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
-        let metadata = join_path(folder, "calcite-world.dat")
         var settings = JavaHashMap<String, Tag>()
         settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
         settings.insert("generator", Tag.Str(generator.copy()))
         settings.insert("seed", Tag.Long(gen.seed))
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
+        if let given = fields.find(String("source")) {
+            if provider { fail String("Anvil templates cannot open in provider storage") }
+            let Tag.Str(name) = given else fail String("invalid Anvil template name")
+            let templates = job.templates else fail String("world-templates is not configured")
+            match fs_kind(folder.copy()) {
+                ok(none) => {
+                    let stage = try stage_template(root, templates, name)
+                    let meta = join_path(stage.copy(), "calcite-world.dat")
+                    if let err(e) = write_compressed(expected, meta.copy()) { fail "{meta}: {e}" }
+                    try publish_template(stage, folder.copy())
+                    return (dim, folder, none)
+                },
+                ok(some(FsKind.Dir)) => {},
+                _ => fail "{folder} is not a directory",
+            }
+        }
+        try Network.world_directory(folder)
+        let pin = match pin_read(folder.copy()) {
+            ok(found) => found,
+            err(why) => fail why.words(job.locale),
+        }
+        if not provider and pin != none { fail String("the world is pinned to a storage provider") }
+        if not provider {
+            for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+                try Network.world_directory(join_path(folder, String(kind.folder())))
+            }
+        }
+        let metadata = join_path(folder, "calcite-world.dat")
         match fs_kind(metadata) {
             ok(none) => if let err(e) = write_compressed(expected, metadata) { fail "{metadata}: {e}" },
             ok(some(FsKind.File)) => {
