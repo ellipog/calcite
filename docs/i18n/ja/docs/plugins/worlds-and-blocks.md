@@ -53,7 +53,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 実際のワールド境界 {#real-world-borders}
 
-オペレーターが付与した `console` 権限を持つグローバル呼び出しから、`command_run_console("execute in example:arena run worldborder set 40 30s")` をキューに追加します。サーバーはロード済みのそのワールドの境界を 30 秒かけて直径 40 ブロックに縮め、ほかのワールドは変更しません。コマンドはティックのバリアで実行され、キューへの追加が成功しても実行結果はわかりません。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
+グローバルコンテキストから `world_border(world)` を呼び出すと、実際の境界の中心、現在と目標の直径、移行の残りティック数を取得できます。`world_write` 権限があれば `world_set_border_center(world, x, z)` と `world_set_border_size(world, diameter, ticks)` を使えます。30 秒で直径 40 ブロックに縮めるには `40.0, 600` を渡し、即時に変更するにはティック数を 0 にします。`console` 権限は不要です。変更は検証してキューに追加され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。変更されるのは指定したワールドだけです。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
 
 ## ブロック {#blocks}
 

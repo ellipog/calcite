@@ -53,7 +53,7 @@ In a pinned provider callback, `storage_file_read`, `storage_file_replace`, `sto
 
 ## Real world borders {#real-world-borders}
 
-From a global call with the operator-granted `console` capability, queue `command_run_console("execute in example:arena run worldborder set 40 30s")`. The server shrinks that loaded world's real border to 40 blocks across over 30 seconds, leaving other worlds unchanged. The command runs at the tick barrier; a successful queue call does not report whether the command ran successfully. Unlike the virtual border, the real border applies to gameplay.
+Call `world_border(world)` from a global context to read the real border's center, current and target diameters, and remaining transition ticks. With `world_write`, call `world_set_border_center(world, x, z)` and `world_set_border_size(world, diameter, ticks)`. For a 30-second shrink to 40 blocks, pass `40.0, 600`; pass zero ticks to resize immediately. Neither call needs `console`. The setters validate and queue the change; it takes effect at the tick barrier after a successful plugin call, and is dropped if the call faults. Only that world changes. Unlike the virtual border, the real border applies to gameplay.
 
 ## Blocks
 

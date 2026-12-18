@@ -53,7 +53,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 真实世界边界 {#real-world-borders}
 
-在具有操作员授予的 `console` 权限的全局调用中，将 `command_run_console("execute in example:arena run worldborder set 40 30s")` 加入队列。服务器会在 30 秒内将该已加载世界的真实边界缩至直径 40 方块，不影响其他世界。命令在刻屏障处执行；入队成功不代表执行成功。与虚拟边界不同，真实边界会影响游戏玩法。
+在全局上下文中调用 `world_border(world)` 可读取真实边界的中心、当前和目标直径以及过渡剩余刻数。有 `world_write` 权限时，可调用 `world_set_border_center(world, x, z)` 和 `world_set_border_size(world, diameter, ticks)`。要在 30 秒内缩至直径 40 方块，请传入 `40.0, 600`；传入零刻则立即调整。两种调用都不需要 `console` 权限。设置函数会验证并将更改入队，调用成功后在刻屏障处应用，调用失败则丢弃。更改仅影响指定世界。与虚拟边界不同，真实边界会影响游戏玩法。
 
 ## 方块 {#blocks}
 

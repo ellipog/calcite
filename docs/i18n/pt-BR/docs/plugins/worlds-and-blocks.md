@@ -53,7 +53,7 @@ No callback de um provedor fixado, `storage_file_read`, `storage_file_replace`, 
 
 ## Bordas reais do mundo {#real-world-borders}
 
-Em uma chamada global com a capacidade `console` concedida pelo operador, enfileire `command_run_console("execute in example:arena run worldborder set 40 30s")`. O servidor reduz a borda real desse mundo carregado para 40 blocos de diâmetro em 30 segundos, sem alterar os outros mundos. O comando roda na barreira do tick; o sucesso ao enfileirar não indica se ele foi executado com sucesso. Ao contrário da borda virtual, a borda real afeta o jogo.
+Em um contexto global, use `world_border(world)` para ler o centro, os diâmetros atual e alvo e os ticks restantes da borda real. Com `world_write`, use `world_set_border_center(world, x, z)` e `world_set_border_size(world, diameter, ticks)`. Para reduzir a borda para 40 blocos em 30 segundos, passe `40.0, 600`; use zero ticks para mudar o tamanho imediatamente. Nenhuma chamada precisa de `console`. As funções validam e enfileiram a mudança, aplicada na barreira do tick após uma chamada bem-sucedida e descartada se a chamada falhar. Apenas esse mundo muda. Ao contrário da borda virtual, a real afeta o jogo.
 
 ## Blocos {#blocks}
 
