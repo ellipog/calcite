@@ -106,9 +106,9 @@ The plugin directory accepts only archives in the form `--pack-plugin` writes. I
 
 With the server stopped, copy only `package.calcite` to `plugins/hello.calcite` in the server directory. Do not unpack it. Keep loose libraries, source directories and older bundles with the same ID outside `plugins/` to avoid duplicate discovery.
 
-If Calcite refuses the prebuilt library, check the manifest ID in [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permits local `--safe-only` builds when source compilation is enabled. It does not authorize prebuilt libraries, even with `--dev`. A bundle that also has `plugin.wasm` can run it instead, without trust, when `wasm-plugins` names its ID.
+Start the server. By default, an unlisted bundle runs `plugin.wasm` if present, or its native library otherwise. With `require-trusted-plugins=true`, add its manifest ID to `trusted-plugins` to allow the native library, or select its WASM build with `wasm-plugins`. `trusted-source-plugins` only authorizes local `--safe-only` source builds. See [calcite.properties](../guide/configuration.md#plugins).
 
-Native code can run as soon as the library opens. `trusted-plugins` grants every requested capability except `session_op` and trusts the ID, not a specific file. Only if you trust this binary, add its ID to the comma-separated list (`trusted-plugins=hello` for an otherwise empty list). Verify each replacement before restarting. Check the startup log for `hello` and the native runtime.
+Native code runs without a sandbox and can run as soon as the library opens. `trusted-plugins` grants every requested capability except `session_op` and trusts the ID, not a specific file. Verify any native binary before installing it, including replacements.
 
 ## Player ranks
 
@@ -123,3 +123,7 @@ Native and WASM plugins can use `player_join` or global `tick_start`. Changes fr
 Issue a creator key from a signed-in directory account. HTTP clients send it as a bearer token to `POST /mcp`. For stdio, build the agent with `calx build src/directory/agent.calx -o build/directory-agent`. Give it the full MCP URL, an absolute key-file path and an absolute path to a dedicated, trusted bundle directory. Use HTTPS except on local loopback.
 
 Create a private draft with `create_project`. Read the current revision with `get_project` before editing or uploading. Use `upload_release` with a base64 archive, or `upload_file` in stdio with a `.calcite` basename. The draft does not reserve the plugin ID or change its signed listing.
+
+Use `update_project` for the listing name, summary, Markdown description, category, tags, links, and translations (`en`, `zh`, `ja`, `es`, `pt`). Use `delete_project` to remove a private draft, not a published release. `list_releases`, `get_release`, and `list_events` show review status and feedback. Only a Store admin can approve or publish a release.
+
+After the first release is approved, use `list_media` to see media digests and review states. Submit an `icon`, `gallery` image, or `trailer` with `upload_media`: give one direct public HTTPS `url` (no redirects) or a `base64` string. Gallery images need `alt` text. Media still goes through review. A new icon or trailer replaces the old one after approval. For a gallery replacement, upload the new image, then use `delete_media` on the old one. If the gallery is full, remove an image first. Set the gallery order with `order_media` using its digests, and set the banner crop with `focus_media`.

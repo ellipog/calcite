@@ -1,0 +1,104 @@
+module bench.wide_states
+
+import bench.kit.{json_num}
+import bench.terralith.{one_calcite_run}
+import std.cli.{cli}
+import std.fs.{absolute, read_text}
+import std.json.{Json}
+import std.time.{Timestamp}
+
+@cli(name: "wide-states")
+struct Args {
+    server: String
+    baseline: String? = none
+    passes: i64 = 5
+    workers: i64 = 1
+    warmup: i64 = 256
+    radius: i64 = 512
+}
+
+fn cpu_ticks() -> (i64, i64)? {
+    let ok(some(stat)) = read_text(String("/proc/stat")) else return none
+    for line in stat.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() < 9 or fields[0] != "cpu" { return none }
+        var ticks: i64 = 0
+        for i in 1..9usize { ticks += i64.parse(fields[i]) ?? 0 }
+        return some((ticks, i64.parse(fields[8]) ?? 0))
+    }
+    return none
+}
+
+pub fn main() {
+    let args = Args.parse()
+    assert(args.passes > 1 and args.workers >= 0 and args.warmup > 0 and args.radius > 0)
+    let server = absolute(args.server)!
+    var servers: List<(String, String)> = []
+    if let baseline = args.baseline { servers.push(("baseline", absolute(baseline)!)) }
+    servers.push(("candidate", server))
+    var rates: List<List<f64>> = []
+    for _ in servers { rates.push([]) }
+    for pass in 0..args.passes {
+        for i in 0..servers.len() {
+            let at = if pass % 2 == 0 { i } else { servers.len() - i - 1 }
+            let (name, bin) = servers[at]
+            let before = cpu_ticks()
+            let began = unsafe { Timestamp.now() }.format("%H:%M:%S", 0)
+            println("{name} pass {pass + 1} started {began} UTC")
+            let result = one_calcite_run(bin.copy(), [], args.workers, args.warmup, args.radius)
+            let rate = json_num(result.get(String("chunks_per_second")) ?? Json.Null) ?? 0.0
+            assert(rate > 0.0)
+            rates[at].push(rate)
+            println("{name} pass {pass + 1}: {rate:.2} chunks/s")
+            if let (all0, steal0) = before {
+                if let (all1, steal1) = cpu_ticks() {
+                    if all1 > all0 {
+                        let steal = 100.0 * f64.nearest(steal1 - steal0) / f64.nearest(all1 - all0)
+                        println("  VM steal during pass: {steal:.2}%")
+                    }
+                }
+            }
+            let chunks = json_num(result.get(String("chunks")) ?? Json.Null) ?? 0.0
+            let stages = result.get(String("stage_seconds")) ?? Json.Null
+            if chunks > 0.0 {
+                let terrain = json_num(stages.get(String("terrain")) ?? Json.Null) ?? 0.0
+                let features = json_num(stages.get(String("features")) ?? Json.Null) ?? 0.0
+                let finish = json_num(stages.get(String("finish")) ?? Json.Null) ?? 0.0
+                println("  ms/chunk: terrain {1000.0 * terrain / chunks:.3}, features {1000.0 * features / chunks:.3}, finish {1000.0 * finish / chunks:.3}")
+            }
+        }
+    }
+    for i in 0..servers.len() {
+        var sum = 0.0
+        var low = f64.MAX
+        var high = 0.0
+        for rate in rates[i] {
+            sum += rate
+            if rate < low { low = rate }
+            if rate > high { high = rate }
+        }
+        let name = servers[i].0.copy()
+        println("{name}, workers {args.workers}, passes {args.passes}: mean {sum / f64.nearest(args.passes):.2} chunks/s, range {low:.2}-{high:.2}, spread {high - low:.2}")
+    }
+    if servers.len() == 2 and args.passes >= 10 {
+        var changes: List<f64> = []
+        var total = 0.0
+        for i in 0..rates[0].len() {
+            let change = 100.0 * (rates[1][i] - rates[0][i]) / rates[0][i]
+            changes.push(change)
+            total += change
+        }
+        let n = f64.nearest(args.passes)
+        let mean = total / n
+        var squares = 0.0
+        for change in changes {
+            squares += (change - mean) * (change - mean)
+        }
+        let df = n - 1.0
+        let z = 1.959964
+        let z2 = z * z
+        let t = z + z * (z2 + 1.0) / (4.0 * df) + z * (5.0 * z2 * z2 + 16.0 * z2 + 3.0) / (96.0 * df * df)
+        let margin = t * (squares / (df * n)).sqrt()
+        println("paired change: {mean:.2}%, 95% interval [{mean - margin:.2}%, {mean + margin:.2}%]")
+    }
+}

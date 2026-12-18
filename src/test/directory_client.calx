@@ -13,6 +13,7 @@ import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, 
 import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
 import plugin.directory_setting.{SettingProblem}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
+import protocol.ids.{PROTOCOL_VERSION, game_version}
 import server.config.{CalciteConfig}
 import server.build_info.{current_target}
 import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
@@ -129,16 +130,16 @@ fn key(seed_byte: u8) -> Ed25519Key {
     return Ed25519Key.from_seed(seed) ?? panic("seed")
 }
 
-fn signed(doc: Json, k: Ed25519Key, id: str, kind: DocType) -> Json {
-    return match sign(doc, k, String(id), Context { doc: kind, directory: String(DIR) }) {
+fn signed(doc: Json, k: Ed25519Key, id: str, kind: DocType, directory_id: str = DIR) -> Json {
+    return match sign(doc, k, String(id), Context { doc: kind, directory: String(directory_id) }) {
         ok(d) => d,
         err(e) => panic("sign: {e}"),
     }
 }
 
-fn keys_text(issued: i64, expires: i64) -> String {
+fn keys_text(issued: i64, expires: i64, directory_id: str = DIR, root_id: str = "root-1") -> String {
     let online: List<TrustedKey> = [TrustedKey { key_id: String("online-1"), public: key(2).public_key().bytes(), not_after: some(expires) }]
-    return "{signed(key_list(3, issued, expires, 1, online), key(1), "root-1", DocType.Keys)}"
+    return "{signed(key_list(3, issued, expires, 1, online), key(1), root_id, DocType.Keys, directory_id)}"
 }
 
 fn bundle(version: str, payload: str, id: str = "sample") -> List<u8> {
@@ -148,21 +149,21 @@ fn bundle(version: str, payload: str, id: str = "sample") -> List<u8> {
     return zip.finish()
 }
 
-fn release(order: i64, version: str, payload: str, decision: str = "manually_approved", id: str = "sample") -> (Release, List<u8>) {
+fn release(order: i64, version: str, payload: str, decision: str = "manually_approved", id: str = "sample", mc: String = "26.4", protocol: i32 = 778, directory_id: str = DIR) -> (Release, List<u8>) {
     let bytes = bundle(version, payload, id)
     let sha = hex(sha256(bytes.copy()))
     let size = i64.wrap(bytes.len())
     let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "PLUGIN_ID", "version": "VERSION", "sha256": "SHA", "size": SIZE}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
-    let doc = match json.parse(String(text).replace("PLUGIN_ID", id).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}").replace("DECISION", decision)) {
+    let doc = match json.parse(String(text).replace("26.4", mc).replace("778", "{protocol}").replace("PLUGIN_ID", id).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}").replace("DECISION", decision)) {
         ok(d) => d,
         err(e) => panic("entry: {e}"),
     }
-    let e = signed(doc, key(2), "online-1", DocType.Entry)
+    let e = signed(doc, key(2), "online-1", DocType.Entry, directory_id)
     return (Release { order: order, id: String(id), version: String(version), sha256: sha, size: size, entry: e }, bytes)
 }
 
-fn index_text(sequence: i64, releases: List<Release>, issued: i64, expires: i64) -> String {
-    return "{signed(index_document(sequence, issued, expires, releases, List<Withdrawn>()), key(2), "online-1", DocType.Index)}"
+fn index_text(sequence: i64, releases: List<Release>, issued: i64, expires: i64, directory_id: str = DIR) -> String {
+    return "{signed(index_document(sequence, issued, expires, releases, List<Withdrawn>()), key(2), "online-1", DocType.Index, directory_id)}"
 }
 
 fn directory() -> Directory {
@@ -692,6 +693,59 @@ fn installs_approved_updates() {
     finish(h)
 }
 
+fn plugin_directory_commands() {
+    let h = host()
+    let state = temp_dir()!
+    var setup = updater_setup(state.copy(), Locale.En)
+    setup.current_version = game_version()
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = "{state}/plugins"
+    let live = "{setup.plugins_dir}/sample.calcite"
+    let unofficial = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample"), 0))
+    check(unofficial.error == some(String("This command requires the official plugin directory")), "custom directory is refused")
+    setup.plugin_directory = some(official_from_pins([(String("official-root-1"), hex(key(1).public_key().bytes()))]))
+    let (compatible, bytes) = release(1, "1.0.0", "valid", mc: game_version(), protocol: PROTOCOL_VERSION, directory_id: "official")
+    let (incompatible, _) = release(2, "2.0.0", "another Minecraft version", directory_id: "official")
+    let now = unsafe { Timestamp.now() }.unix_ms / 1000
+    put(h, String("keys.json"), keys_text(now - DAY, now + DAY, "official", "official-root-1").to_bytes())
+    let signed_index = index_text(5, [compatible.copy(), incompatible], now - DAY, now + DAY, "official")
+    put(h, String("index.json"), signed_index.to_bytes())
+    let blob = "blobs/{compatible.sha256}.calcite"
+    put(h, blob.copy(), bytes.copy())
+
+    var up = Updater.start_with(setup.copy())
+    up.send(UpdateMsg.SearchPlugins(String("SaMp"), 0))
+    check(lines(mut up, 1, 300) == [String("Matching plugins: sample@2.0.0: Sample")], "search lists one result per ID by latest publication")
+    up.send(UpdateMsg.SearchPlugins(String("nothing"), 0))
+    check(lines(mut up, 1, 300) == [String("No matching plugins in the directory")], "search reports no matches")
+    up.stop()
+    for (wanted, error) in [
+        (String("missing"), String("Plugin missing is not in the directory")),
+        (String("sample@9.0.0"), String("Plugin version sample@9.0.0 is not in the directory")),
+        (String("sample@2.0.0"), String("No compatible release of sample@2.0.0")),
+        (String("sample@"), String("Usage: /plugin install")),
+    ] {
+        let refused = applied(setup.copy(), UpdateMsg.InstallPlugin(wanted.copy(), 0))
+        check(not refused.cold and (refused.error.copy() ?? String()).contains(error), "install {wanted} was refused: {refused.error}")
+    }
+    check(not is_file(live.copy()), "refused releases never install")
+    put(h, blob.copy(), String("wrong size").to_bytes())
+    let bad_blob = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample@1.0.0"), 0))
+    check(not bad_blob.cold and bad_blob.error != none and not is_file(live.copy()), "a mismatching blob never installs")
+    put(h, blob.copy(), bytes.copy())
+    let installed = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample"), 0))
+    check(installed.cold and not installed.binary and installed.error == none, "first install schedules a cold restart: {installed.error}")
+    check(read(live.copy())! == bytes, "first install writes the latest compatible signed bundle")
+    let duplicate = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample@1.0.0"), 0))
+    check(not duplicate.cold and duplicate.error == some(String("Plugin update failed: Plugin sample is already installed")), "duplicate leaves the installed bundle alone: {duplicate.error}")
+    put(h, String("index.json"), signed_index.replace("2.0.0", "3.0.0").to_bytes())
+    let bad_index = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample"), 0))
+    check(not bad_index.cold and (bad_index.error.copy() ?? String()).contains("signature"), "signature failure is reported: {bad_index.error}")
+    remove_dir_all(state)!
+    finish(h)
+}
+
 fn verify_all_before_install() {
     var h = host()
     let state = temp_dir()!
@@ -848,6 +902,7 @@ pub fn main() {
     staged_download()
     plugin_update()
     installs_approved_updates()
+    plugin_directory_commands()
     verify_all_before_install()
     reports_withdrawn()
     configured()

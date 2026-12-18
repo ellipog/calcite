@@ -89,7 +89,7 @@ plugin.wasm
 | --- | --- |
 | 単体の `.wasm`、またはビルドが `plugin.wasm` だけのバンドル | WASM で実行 |
 | `plugin.wasm` と、ほかのシステム向けだけのネイティブビルド | WASM で実行 |
-| `plugin.wasm` と、サーバーの OS と CPU 向けのネイティブビルド | ID が `trusted-plugins` にあればネイティブで実行。なければ拒否されます。ただし `wasm-plugins` がその ID を挙げているか `*` の場合は除きます |
+| `plugin.wasm` と、サーバーの OS と CPU 向けのネイティブビルド | `trusted-plugins` にある ID はネイティブ、それ以外はデフォルトで WASM。`require-trusted-plugins=true` では、`wasm-plugins` で WASM を選ばない限り一覧にないバンドルを拒否 |
 | `plugin.wasm` があり、ID が `wasm-plugins` にあるか `wasm-plugins=*` | 信頼の有無にかかわらず WASM で実行 |
 
 `trusted-plugins` と `wasm-plugins` については [設定ガイド](../guide/configuration.md#plugins) を参照してください。

@@ -106,7 +106,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 
 サーバーを停止し、`package.calcite` だけをサーバーディレクトリ内の `plugins/hello.calcite` にコピーします。展開は不要です。重複検出を避けるため、同じ ID の単体ライブラリ、ソースディレクトリ、古いパッケージは `plugins/` の外に置きます。
 
-ビルド済みライブラリの読み込みが拒否されたら、[calcite.properties](../guide/configuration.md) でマニフェストの ID を確認します。ソースからのコンパイルが有効な場合、`trusted-source-plugins` は `--safe-only` によるローカルビルドを許可します。`--dev` を使っても、ビルド済みライブラリの読み込みは許可されません。`plugin.wasm` も含むバンドルは、`wasm-plugins` にその ID があれば、信頼なしで代わりにそれを実行できます。
+サーバーを起動します。デフォルトでは、信頼リストにないバンドルは `plugin.wasm` を優先します。`require-trusted-plugins=true` の場合は、ネイティブで実行するにはマニフェスト ID を `trusted-plugins` に追加するか、`wasm-plugins` で WASM を選びます。`trusted-source-plugins` はローカルのソースビルド専用です。
 
 ライブラリを開いた時点でネイティブコードが実行されることがあります。`trusted-plugins` は `session_op` 以外の要求された権限を付与し、特定のファイルではなく ID を信頼します。バイナリを信頼できる場合に限り、カンマ区切りのリストに ID を追加します（空の場合は `trusted-plugins=hello`）。差し替えるたびに新しいファイルを検証してから再起動し、起動ログで `hello` がネイティブランタイムで読み込まれたことを確認します。
 
@@ -123,3 +123,7 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 ディレクトリにサインインしてクリエイターキーを発行します。HTTP クライアントは `POST /mcp` に Bearer トークンを送ります。stdio を使う場合は `calx build src/directory/agent.calx -o build/directory-agent` でエージェントをビルドし、MCP の完全な URL、キーファイルの絶対パス、専用の信頼できるバンドルディレクトリの絶対パスを指定します。ループバック以外では HTTPS を使います。
 
 `create_project` で非公開の下書きを作成し、編集やアップロードの前に `get_project` で現在のリビジョンを取得します。Base64 のアーカイブは `upload_release` で送ります。stdio の `upload_file` には `.calcite` のファイル名だけを指定します。下書きはプラグイン ID を予約せず、署名済みの掲載情報も変更しません。
+
+掲載名、概要、Markdown の説明、カテゴリ、タグ、リンク、翻訳（`en`、`zh`、`ja`、`es`、`pt`）は `update_project` で編集します。`delete_project` で削除できるのは非公開の下書きのみです。審査状況とフィードバックは `list_releases`、`get_release`、`list_events` で確認できます。リリースを承認・公開できるのはストア管理者だけです。
+
+最初のリリースが承認されたら、`list_media` でメディアのダイジェストと審査状況を確認できます。`upload_media` でアイコン（`icon`）、ギャラリー画像（`gallery`）、動画（`trailer`）を送信するには、リダイレクトしない公開 HTTPS の `url` または `base64` 文字列を指定します。ギャラリー画像には `alt` が必要です。メディアも審査対象で、新しいアイコンや動画は承認後に既存のものと入れ替わります。ギャラリー画像を差し替えるには、新しい画像を送信し、`delete_media` で古い画像を削除します。空きがない場合は先に削除してください。`order_media` にはダイジェストの順序を指定し、`focus_media` ではバナーの切り抜き位置を設定します。
