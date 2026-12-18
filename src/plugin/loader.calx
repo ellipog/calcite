@@ -62,7 +62,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
+import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -1608,7 +1608,7 @@ fn charged_ns(frame: ServiceFrame) -> u64 {
     // Under `CPU_READ_NS`, the wall time is near enough. Past it, the CPU clock is read only where
     // its last reading is that old: a later one and the time since bound the CPU time now.
     if mine < CPU_READ_NS { return mine }
-    return clock.charge(frame.began, mine, read: clock.due(now))
+    return clock.charge(frame.began, mine, read: clock.due(now), excluded_cpu: clock_ns(fault_cpu_clock(frame.service_clock)))
 }
 
 // The wall time the call `frame` lends for has taken, less what the calls routed in it that
@@ -2113,6 +2113,8 @@ impl Router {
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
             let stalls_held = clock_ns(stalled_clock(clock))
+            let cpu_clock = fault_cpu_clock(clock)
+            let cpu_held = clock_ns(cpu_clock)
             // The call's row is counted below, once its fault is known, as `invoke` counts other
             // calls.
             let outer_ns = clock_ns(b.nest)
@@ -2122,6 +2124,9 @@ impl Router {
             // is its own (CAL-1800).
             let caller_fuel = if layer or query != none { unsafe { cx_fuel_left() } } else { -1 }
             let called = timer.stamp()
+            // The shared stamp can predate the callee. An exact CPU baseline credits only the
+            // callee, without advancing the caller's rate-limited clock.
+            let cpu_started = if timer.walled() or timer.read_since(called.wall) { called.cpu } else { timer.cpu_now() }
             // A layer's status is its own, as any `mob_ai` call's, and a negative one faults it.
             let replay_cap = forced and verdict.end == ROUTE_CAPPED and verdict.clock.fuel != -1
             var saved: WasmInstance? = none
@@ -2160,7 +2165,8 @@ impl Router {
             let faulted_in = if inside + stalls_held > stalls { inside + stalls_held - stalls } else { 0u64 }
             let wall_ns = if faulted_in >= ran_ns { 0u64 } else { ran_ns - faulted_in }
             let held_up = wall_ns > backstop
-            let spent = if run_ns <= cap_ns { run_ns } else { timer.charge(called, run_ns, read: true) }
+            let cpu_inside = clock_ns(cpu_clock).saturating_sub(cpu_held)
+            let spent = if run_ns <= cap_ns { run_ns } else { timer.charge(called, run_ns, read: true, excluded_cpu: cpu_inside) }
             let end = if forced { verdict.end } else if out.outer and (wasm or not held_up) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
@@ -2195,6 +2201,10 @@ impl Router {
             // it, is no stall: its callers' backstops leave it out, as their own time does
             // (CAL-1800).
             if failed != none {
+                if not timer.walled() {
+                    // Replace child credits with the full CPU interval of this failed call.
+                    set_clock(cpu_clock, cpu_held + timer.cpu_now().saturating_sub(cpu_started))
+                }
                 set_clock(clock, held + took)
                 set_clock(stalled_clock(clock), stalls_held)
             } else if charged > limit {
@@ -5435,8 +5445,9 @@ impl PluginHost {
         let plugins = PluginSlots.of(mut self.plugins)
         // The time of service calls that faulted, kept out of each caller's own, then that of every
         // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
-        // (CAL-1760), then the stalls the first holds, which a backstop counts (CAL-1967).
-        var clock: [u64; 4] = [0, 0, 0, 0]
+        // (CAL-1760), then the stalls the first holds, which a backstop counts (CAL-1967),
+        // and the CPU time of faulted calls (CAL-2134).
+        var clock: [u64; 5] = [0; 5]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = self.plugins[i].guard.left_ns(budget)
         var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
@@ -6373,11 +6384,14 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             push_plugin_context(p.manifest.id, handler)
             let start = p.guard.begin_call(budget)
             let nested = clock_ns(clock)
+            let cpu_clock = fault_cpu_clock(bindings.service_clock)
+            let cpu_before = clock_ns(cpu_clock)
             // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
             wasm.limits.cpu_floor = if p.guard.call_on_wall() { u64.MAX } else { start.cpu }
             wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else { 0u64 }
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
+            wasm.limits.fault_cpu_clock = cpu_clock
             wasm.limits.cap_fuel = cap_fuel
             wasm.limits.cap_ns = cap_ns
             wasm.limits.cap_clock = if cap_ns > 0 { bindings.service_clock } else { 0 }
@@ -6415,6 +6429,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.replay_import = -1
             wasm.limits.trace_timing = false
             wasm.limits.clock = 0
+            wasm.limits.fault_cpu_clock = 0
             wasm.limits.cap_fuel = 0
             wasm.limits.cap_ns = 0
             wasm.limits.cap_clock = 0
@@ -6441,7 +6456,8 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 stopped.wall = wall
                 return stopped
             }
-            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), epoch: epoch)
+            let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
+            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: excluded_cpu)
             if import_stop < -1 {
                 p.guard.stopped_at_import(import_stop)
             } else if epoch or fuel_stop {
