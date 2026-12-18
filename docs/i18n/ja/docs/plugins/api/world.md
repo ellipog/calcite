@@ -327,7 +327,7 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 198 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);

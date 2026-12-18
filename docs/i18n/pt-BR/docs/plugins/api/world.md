@@ -327,7 +327,7 @@ Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 198 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);

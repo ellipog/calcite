@@ -327,7 +327,7 @@ Unloads an empty dynamic Anvil world with a durable save and replaces its single
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 198 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
