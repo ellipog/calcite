@@ -241,7 +241,7 @@ import storage.world_gen.{world_gen_id}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
-import protocol.play.{ClientboundInitializeBorder}
+import protocol.play.{ClientboundInitializeBorder, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly}
 import world.clocks.{saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
@@ -14871,6 +14871,20 @@ impl Network {
         for r in 0..self.regions.layout.regions.len() {
             for i in 0..self.regions.layout.regions[r].slots.len() {
                 let slot = self.regions.layout.regions[r].slots[i]
+                var fast_done = false
+                if let c = mut self.connections[slot] {
+                    if c.player.removed or c.registry_configuring {
+                        fast_done = true
+                    } else if not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
+                        self.levels[c.player.dim].serve(c.player.entity_id)
+                        fast_done = true
+                    }
+                } else {
+                    fast_done = true
+                }
+                if fast_done {
+                    continue
+                }
                 var con = self.connections[slot].take() else continue
                 self.send_chunks(mut con)
                 self.connections[slot] = some(con)
@@ -17302,7 +17316,7 @@ impl Network {
         var out = List<Sent>()
         for (id, player) in order {
             if player {
-                var fast_player: (usize, f64, f64, f64, f64, f64, f64, f32, f32, f32, bool, bool, i32?)? = none
+                var fast_player: (usize, f64, f64, f64, f64, f64, f64, f32, f32, f32, bool, bool, i32?, f64, f64, f64)? = none
                 var skip_player = false
                 if let slot = self.slot_of_entity(id) {
                     if let c = self.connections[slot] {
@@ -17310,14 +17324,21 @@ impl Network {
                             skip_player = true
                         } else if not c.player.effects.dirty and not c.player.needs_sync and not c.player.sync_velocity and not c.player.entity_data.is_dirty() and not c.player.attributes.has_synced() {
                             var body_clean = true
+                            var pred_x = 0.0
+                            var pred_y = 0.0
+                            var pred_z = 0.0
                             if let l = c.player.body {
-                                let (px, py, pz) = l.value.body.predicted
-                                if l.value.body.sync_position or px != 0.0 or py != 0.0 or pz != 0.0 {
+                                if l.value.body.sync_position {
                                     body_clean = false
+                                } else {
+                                    let (px, py, pz) = l.value.body.predicted
+                                    pred_x = px
+                                    pred_y = py
+                                    pred_z = pz
                                 }
                             }
                             if body_clean {
-                                fast_player = some((slot, c.player.x, c.player.y, c.player.z, c.player.vx, c.player.vy, c.player.vz, c.player.y_rot, c.player.x_rot, c.player.y_head_rot, c.player.on_ground, gliding(c), c.player.vehicle))
+                                fast_player = some((slot, c.player.x, c.player.y, c.player.z, c.player.vx, c.player.vy, c.player.vz, c.player.y_rot, c.player.x_rot, c.player.y_head_rot, c.player.on_ground, gliding(c), c.player.vehicle, pred_x, pred_y, pred_z))
                             }
                         }
                     } else {
@@ -17329,21 +17350,41 @@ impl Network {
                 if skip_player {
                     continue
                 }
-                if let (slot, px, py, pz, vx, vy, vz, yr, xr, yhr, og, ff, veh) = fast_player {
+                if let (slot, px, py, pz, vx, vy, vz, yr, xr, yhr, og, ff, veh, pred_x, pred_y, pred_z) = fast_player {
                     if es_opt == none {
                         es_opt = some(self.take_entities(d))
                     }
                     out.clear()
                     var seen_by = List<i32>()
+                    var did_sync = false
                     if let es = mut es_opt {
                         if let tr = mut es.trackers.find(id) {
                             let (lx, _, lz) = tr.section
-                            if tr.section_changed or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                            let ticking = if has_last_chunk and lx == last_cx and lz == last_cz {
+                                last_ticking
+                            } else {
+                                let t = self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz })
+                                last_cx = lx
+                                last_cz = lz
+                                last_ticking = t
+                                has_last_chunk = true
+                                t
+                            }
+                            if tr.section_changed or ticking {
+                                tr.apply_predicted(pred_x, pred_y, pred_z)
                                 tr.send_living_state(px, py, pz, vx, vy, vz, yr, xr, yhr, og, false, ff, veh, List<i32>(), mut out)
                                 tr.section_changed = false
+                                did_sync = true
                                 if not out.is_empty() and not tr.seen_by.is_empty() {
                                     seen_by = tr.seen_by.copy()
                                 }
+                            }
+                        }
+                    }
+                    if did_sync and (pred_x != 0.0 or pred_y != 0.0 or pred_z != 0.0) {
+                        if let c = mut self.connections[slot] {
+                            if let l = mut c.player.body {
+                                l.value.body.predicted = (0.0, 0.0, 0.0)
                             }
                         }
                     }
@@ -23470,28 +23511,92 @@ impl Network {
             }
             return
         }
-        var ready = List<(Conn, List<u8>, bool)>()
-        for slot in 0..self.connections.len() {
-            let con = mut self.connections[slot] else continue
-            if con.closing or con.gone {
-                continue
+        let fast_play_allowed = not self.net_hooks.active() and self.driver.value == none
+        let id_move_pos = ServerboundMovePlayerPos.id(State.Play)
+        let id_move_pos_rot = ServerboundMovePlayerPosRot.id(State.Play)
+        let id_move_rot = ServerboundMovePlayerRot.id(State.Play)
+        let id_move_status = ServerboundMovePlayerStatusOnly.id(State.Play)
+        let id_tick_end = ServerboundClientTickEnd.id(State.Play)
+        let n = self.connections.len()
+        for slot in 0..n {
+            if slot >= self.connections.len() {
+                break
             }
-            if con.carried.record_plain or con.held or not con.started {
-                ready.push((con.conn, List<u8>(), true))
-                continue
+            var fallback_conn: Conn? = none
+            var fallback_chunk = List<u8>()
+            var fallback_full = false
+            var fallback_body: List<u8>? = none
+            var fallback_err: String? = none
+            if let con = mut self.connections[slot] {
+                if not con.closing and not con.gone {
+                    if con.carried.record_plain or con.held or not con.started {
+                        fallback_conn = some(con.conn)
+                        fallback_full = true
+                    } else {
+                        let chunk = self.link.read(con.conn)
+                        if chunk.is_empty() {
+                            con.last_read = now
+                        } else if fast_play_allowed and con.phase == Phase.Play and not con.registry_configuring and not con.carried.reconfiguring and con.pending_handshake == none {
+                            con.bytes_in += u64(chunk.len())
+                            con.codec.push(chunk)
+                            con.last_read = now
+                            loop {
+                                match con.codec.next() {
+                                    ok(some(body)) => {
+                                        let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
+                                        if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end {
+                                            con.last_received = (State.Play, first)
+                                            var r = Reader.new(body)
+                                            match PlayIn.read(mut r) {
+                                                ok(p) => {
+                                                    con.received += 1
+                                                    self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: Inbound.Play(p) })
+                                                },
+                                                err(e) => {
+                                                    fallback_conn = some(con.conn)
+                                                    fallback_err = some(e.message)
+                                                    break
+                                                },
+                                            }
+                                        } else {
+                                            fallback_conn = some(con.conn)
+                                            fallback_body = some(body)
+                                            break
+                                        }
+                                    },
+                                    ok(none) => break,
+                                    err(e) => {
+                                        fallback_conn = some(con.conn)
+                                        fallback_err = some(e.message)
+                                        break
+                                    },
+                                }
+                            }
+                        } else {
+                            fallback_conn = some(con.conn)
+                            fallback_chunk = chunk
+                        }
+                    }
+                }
             }
-            let chunk = self.link.read(con.conn)
-            if chunk.is_empty() {
-                con.last_read = now
-                continue
-            }
-            ready.push((con.conn, chunk, false))
-        }
-        for (c, chunk, full) in ready {
-            if full {
-                self.receive(c, now)
-            } else {
-                self.receive_pre_read(c, chunk, now)
+            if let c = fallback_conn {
+                if let msg = fallback_err {
+                    var con = self.connections[slot].take() else continue
+                    self.fault(mut con, decode_exception(msg))
+                    self.close(mut con)
+                    self.connections[slot] = some(con)
+                } else if let body = fallback_body {
+                    var con = self.connections[slot].take() else continue
+                    let open = self.packet(mut con, body, now) and self.decode(mut con, now)
+                    if not open {
+                        self.close(mut con)
+                    }
+                    self.connections[slot] = some(con)
+                } else if fallback_full {
+                    self.receive(c, now)
+                } else {
+                    self.receive_pre_read(c, fallback_chunk, now)
+                }
             }
         }
     }

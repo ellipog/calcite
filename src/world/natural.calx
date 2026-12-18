@@ -686,6 +686,8 @@ pub struct SpawnState {
     grid_max_cz: i32 = 0
     grid_w: i32 = 0
     grid_offsets: List<usize> = List<usize>()
+    grid_cell_mask: List<u32> = List<u32>()
+    grid_cell_masks_gen: u32 = 0u32
     grid_map: OpenHashMap<i64, (usize, usize)> = OpenHashMap<i64, (usize, usize)>()
     grid_players: List<(usize, f64, f64)> = List<(usize, f64, f64)>()
     local_has: List<bool>
@@ -774,6 +776,7 @@ impl SpawnState {
         var grid_max_cz = 0
         var grid_w = 0
         var grid_offsets = List<usize>()
+        var grid_cell_mask = List<u32>()
         var grid_map = OpenHashMap<i64, (usize, usize)>()
         var grid_players = List<(usize, f64, f64)>()
         if active_count > 8 {
@@ -860,6 +863,17 @@ impl SpawnState {
                         write_pos[slot] = dst + 1
                         ai += 1
                     }
+                    grid_cell_mask.reserve(cells)
+                    for ci in 0..cells {
+                        var cm = 0u32
+                        var gi = grid_offsets[ci]
+                        let gend = grid_offsets[ci + 1]
+                        while gi < gend {
+                            cm = cm | player_under_mask[grid_players[gi].0]
+                            gi += 1
+                        }
+                        grid_cell_mask.push(cm)
+                    }
                 } else {
                     var buckets = OpenHashMap<i64, List<(usize, f64, f64)>>(active_count)
                     ai = 0usize
@@ -907,6 +921,8 @@ impl SpawnState {
             grid_max_cz: grid_max_cz,
             grid_w: grid_w,
             grid_offsets: grid_offsets,
+            grid_cell_mask: grid_cell_mask,
+            grid_cell_masks_gen: 0u32,
             grid_map: grid_map,
             grid_players: grid_players,
             local_has: local_has,
@@ -1106,6 +1122,24 @@ impl SpawnState {
         return self.cap_gen
     }
 
+    fn sync_grid_cell_masks(mut self) {
+        if not self.grid_flat or self.grid_cell_masks_gen == self.cap_gen {
+            return
+        }
+        let cells = self.grid_cell_mask.len()
+        for ci in 0..cells {
+            var cm = 0u32
+            var gi = self.grid_offsets[ci]
+            let gend = self.grid_offsets[ci + 1]
+            while gi < gend {
+                cm = cm | self.player_under_mask[self.grid_players[gi].0]
+                gi += 1
+            }
+            self.grid_cell_mask[ci] = cm
+        }
+        self.grid_cell_masks_gen = self.cap_gen
+    }
+
     fn compute_chunk_local_mask(self, chunk_x: i32, chunk_z: i32) -> (usize, u32, bool) {
         let target = self.under_cap_mask
         let mid_x = f64(chunk_x * 16 + 8)
@@ -1116,23 +1150,35 @@ impl SpawnState {
         if self.grid_active {
             if mid_x >= self.grid_min_x - 128.0 and mid_x <= self.grid_max_x + 128.0 and mid_z >= self.grid_min_z - 128.0 and mid_z <= self.grid_max_z + 128.0 {
                 if self.grid_flat {
+                    let cells_fresh = self.grid_cell_masks_gen == self.cap_gen
                     let own_cx = (chunk_x * 16 + 8) >> 6
                     let own_cz = (chunk_z * 16 + 8) >> 6
                     if own_cx >= self.grid_min_cx and own_cx <= self.grid_max_cx and own_cz >= self.grid_min_cz and own_cz <= self.grid_max_cz {
                         let own_slot = usize.wrap((own_cz - self.grid_min_cz) * self.grid_w + (own_cx - self.grid_min_cx))
                         var gi = self.grid_offsets[own_slot]
                         let gend = self.grid_offsets[own_slot + 1]
-                        while gi < gend {
-                            let p = self.grid_players[gi].0
-                            if not found {
-                                first_p = p
+                        if gi < gend {
+                            if cells_fresh {
+                                first_p = self.grid_players[gi].0
                                 found = true
+                                mask = self.grid_cell_mask[own_slot]
+                                if mask == target {
+                                    return (first_p, mask, true)
+                                }
+                            } else {
+                                while gi < gend {
+                                    let p = self.grid_players[gi].0
+                                    if not found {
+                                        first_p = p
+                                        found = true
+                                    }
+                                    mask = mask | self.player_under_mask[p]
+                                    if mask == target {
+                                        return (first_p, mask, true)
+                                    }
+                                    gi += 1
+                                }
                             }
-                            mask = mask | self.player_under_mask[p]
-                            if mask == target {
-                                return (first_p, mask, true)
-                            }
-                            gi += 1
                         }
                     }
                     var cx0 = (chunk_x * 16 + 8 - 128) >> 6
@@ -1168,37 +1214,54 @@ impl SpawnState {
                                     let slot = usize.wrap(row + (cx - self.grid_min_cx))
                                     var gi = self.grid_offsets[slot]
                                     let gend = self.grid_offsets[slot + 1]
-                                    let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
-                                    let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
-                                    if fdx * fdx + fdz * fdz < 16384.0 {
-                                        while gi < gend {
-                                            let p = self.grid_players[gi].0
-                                            if not found {
-                                                first_p = p
-                                                found = true
-                                            }
-                                            mask = mask | self.player_under_mask[p]
-                                            if mask == target {
-                                                return (first_p, mask, true)
-                                            }
-                                            gi += 1
+                                    if gi < gend {
+                                        if cells_fresh and found and (self.grid_cell_mask[slot] & ~mask) == 0u32 {
+                                            cx += 1
+                                            continue
                                         }
-                                    } else {
-                                        while gi < gend {
-                                            let (p, px, pz) = self.grid_players[gi]
-                                            let dx = mid_x - px
-                                            let dz = mid_z - pz
-                                            if dx * dx + dz * dz < 16384.0 {
+                                        let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
+                                        let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
+                                        if fdx * fdx + fdz * fdz < 16384.0 {
+                                            if cells_fresh {
                                                 if not found {
-                                                    first_p = p
+                                                    first_p = self.grid_players[gi].0
                                                     found = true
                                                 }
-                                                mask = mask | self.player_under_mask[p]
+                                                mask = mask | self.grid_cell_mask[slot]
                                                 if mask == target {
                                                     return (first_p, mask, true)
                                                 }
+                                            } else {
+                                                while gi < gend {
+                                                    let p = self.grid_players[gi].0
+                                                    if not found {
+                                                        first_p = p
+                                                        found = true
+                                                    }
+                                                    mask = mask | self.player_under_mask[p]
+                                                    if mask == target {
+                                                        return (first_p, mask, true)
+                                                    }
+                                                    gi += 1
+                                                }
                                             }
-                                            gi += 1
+                                        } else {
+                                            while gi < gend {
+                                                let (p, px, pz) = self.grid_players[gi]
+                                                let dx = mid_x - px
+                                                let dz = mid_z - pz
+                                                if dx * dx + dz * dz < 16384.0 {
+                                                    if not found {
+                                                        first_p = p
+                                                        found = true
+                                                    }
+                                                    mask = mask | self.player_under_mask[p]
+                                                    if mask == target {
+                                                        return (first_p, mask, true)
+                                                    }
+                                                }
+                                                gi += 1
+                                            }
                                         }
                                     }
                                 }
@@ -1267,6 +1330,7 @@ impl SpawnState {
         if not level.players_near(chunk_x, chunk_z) {
             return (0usize, 0usize)
         }
+        self.sync_grid_cell_masks()
         let (first_p, mask, found) = self.compute_chunk_local_mask(chunk_x, chunk_z)
         if not found {
             return (0usize, 0usize)
