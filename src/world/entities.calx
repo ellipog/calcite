@@ -1819,10 +1819,14 @@ impl Entities {
         if i >= self.hot.len() or self.cut_active {
             return
         }
+        let old_has_sec = self.hot[i].has_sec
+        let old_sec_key = self.hot[i].sec_key
         var next = EntityHot()
         if let e = self.stores[self.home[i]].rows[self.offset[i]] {
             next = hot_of_entity(e.value!)
         }
+        next.has_sec = old_has_sec
+        next.sec_key = old_sec_key
         self.hot[i] = next
     }
 
@@ -6952,6 +6956,10 @@ impl Entities {
         let i = self.at[id]
         self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
         if not self.cut_active and i < self.hot.len() {
+            let old_has_sec = self.hot[i].has_sec
+            let old_sec_key = self.hot[i].sec_key
+            hot_entry.has_sec = old_has_sec
+            hot_entry.sec_key = old_sec_key
             self.hot[i] = hot_entry
         }
         if is_cat {
@@ -7001,7 +7009,12 @@ impl Entities {
         let is_cat = m.species == CAT
         let wrapped = Entity.Mob(m)
         if not self.cut_active and i < self.hot.len() {
-            self.hot[i] = hot_of_entity(wrapped)
+            let old_has_sec = self.hot[i].has_sec
+            let old_sec_key = self.hot[i].sec_key
+            var he = hot_of_entity(wrapped)
+            he.has_sec = old_has_sec
+            he.sec_key = old_sec_key
+            self.hot[i] = he
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(wrapped))
         if is_cat {
@@ -7914,7 +7927,6 @@ impl Entities {
             return List<Snapshot>()
         }
         self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -7935,8 +7947,8 @@ impl Entities {
         var handled = false
         var packed: List<u8>? = none
         var attrs = List<Snapshot>()
+        var new_sync = false
         self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -7967,6 +7979,7 @@ impl Entities {
                                 attrs = mb.living.attributes.take_synced()
                             }
                         }
+                        new_sync = mb.living.body.needs_sync or mb.living.effects_dirty
                     },
                     Entity.Stand(a) => {
                         handled = true
@@ -7995,10 +8008,14 @@ impl Entities {
                                 attrs = a.living.attributes.take_synced()
                             }
                         }
+                        new_sync = a.living.body.needs_sync or a.living.effects_dirty
                     },
                     _ => {},
                 }
             }
+        }
+        if handled and idx < self.hot.len() and self.hot[idx].valid {
+            self.hot[idx].needs_sync = new_sync
         }
         return (handled, packed, attrs)
     }
@@ -8008,8 +8025,8 @@ impl Entities {
     pub fn track_item_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> bool {
         let idx = self.at.get(id) else return false
         var handled = false
+        var new_sync = false
         self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -8026,10 +8043,14 @@ impl Entities {
                             tr.send_changes(mut e.body, flags, named, frozen, changed, mut out)
                             tr.section_changed = false
                         }
+                        new_sync = e.body.needs_sync
                     },
                     _ => {},
                 }
             }
+        }
+        if handled and idx < self.hot.len() and self.hot[idx].valid {
+            self.hot[idx].needs_sync = new_sync
         }
         return handled
     }
@@ -8038,8 +8059,8 @@ impl Entities {
         let idx = self.at.get(id) else return (false, none)
         var handled = false
         var packed: List<u8>? = none
+        var new_sync = false
         self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -8068,10 +8089,14 @@ impl Entities {
                                 }
                             }
                         }
+                        new_sync = p.body.needs_sync
                     },
                     _ => {},
                 }
             }
+        }
+        if handled and idx < self.hot.len() and self.hot[idx].valid {
+            self.hot[idx].needs_sync = new_sync
         }
         return (handled, packed)
     }
@@ -8756,13 +8781,46 @@ impl Entities {
         return self.place_at(id)
     }
 
+    /// Whether a player touching mob `id` can have any effect (pufferfish, sulfur cube, or hurting slime).
+    pub fn mob_touch_needed(self, id: i32) -> bool {
+        let idx = self.at.get(id) else return false
+        if not self.cut_active and idx < self.hot.len() {
+            let h = self.hot[idx]
+            if h.valid {
+                return h.can_player_touch
+            }
+        }
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return false
+        return match e.value! {
+            Entity.Mob(m) => m.species == PUFFERFISH or m.is_sulfur_cube() or m.cube_hurts(),
+            _ => false,
+        }
+    }
+
+    /// Zero-copy touch classification for `Network.touch_mob`: 0=no-op, 1=pufferfish, 2=sulfur cube, 3=slime hits player.
+    pub fn mob_touch_kind<B: CollisionBlocks>(self, id: i32, f: Facts, m: MovementStates, blocks: B, p: Follower) -> i32 {
+        let idx = self.at.get(id) else return 0
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return 0
+        let Entity.Mob(mob) = e.value else return 0
+        if mob.species == PUFFERFISH {
+            return 1
+        }
+        if mob.is_sulfur_cube() {
+            return 2
+        }
+        if mob.cube_hurts() and mob.cube_reaches(f, m, blocks, p) {
+            return 3
+        }
+        return 0
+    }
+
     /// Combined `(x, z, needs_settle)` lookup for `items_see` fast scan.
     pub fn track_place(self, id: i32) -> (f64, f64, bool)? {
         let idx = self.at.get(id) else return none
         if not self.cut_active and idx < self.hot.len() {
             let h = self.hot[idx]
             if h.valid {
-                let needs = not h.removed and self.section_of.get(id) != some(section_key(h.x, h.y, h.z))
+                let needs = not h.removed and (not h.has_sec or h.sec_key != section_key(h.x, h.y, h.z))
                 return some((h.x, h.z, needs))
             }
         }
@@ -14923,7 +14981,17 @@ impl Entities {
                         }
                     }
                     if not can_skip {
-                        let slow = self.is_slow_row(e_ref.value!, cand_id, codecs)
+                        var slow = false
+                        var slow_done = false
+                        if not self.cut_active and ci < self.hot.len() {
+                            let h = self.hot[ci]
+                            if h.valid and h.fast_not_slow {
+                                slow_done = true
+                            }
+                        }
+                        if not slow_done {
+                            slow = self.is_slow_row(e_ref.value!, cand_id, codecs)
+                        }
                         let ekind = if need_type { entity_type_index(type_of(e_ref.value!)) } else { -1 }
                         found_res = some((cand_id, slow, ekind, ccx, ccz, ci))
                     }
@@ -20909,10 +20977,21 @@ impl Entities {
                 },
                 _ => none,
             }
-            let hot_done = if paused == none and not self.cut_active { some(hot_of_entity(bx.value!)) } else { none }
+            let hot_done = if not self.cut_active {
+                match paused {
+                    none => some(hot_of_entity(bx.value!)),
+                    some(MobPause.PutBack((_, do_rm))) => if not do_rm { some(hot_of_entity(bx.value!)) } else { none },
+                    _ => none,
+                }
+            } else {
+                none
+            }
             self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
-            if let he = hot_done {
+            if let he_in = hot_done {
                 if i < self.hot.len() {
+                    var he = he_in
+                    he.has_sec = self.hot[i].has_sec
+                    he.sec_key = self.hot[i].sec_key
                     self.hot[i] = he
                 }
             }
@@ -27345,6 +27424,14 @@ impl Entities {
             self.non_player_sections[key].push(id)
         }
         self.section_of.insert(id, key)
+        if not is_player {
+            if let hi = self.at.get(id) {
+                if hi < self.hot.len() {
+                    self.hot[hi].has_sec = true
+                    self.hot[hi].sec_key = key
+                }
+            }
+        }
         if self.is_item(id) {
             self.item_in_section.insert(id)
         }
@@ -27364,6 +27451,13 @@ impl Entities {
             return
         }
         let is_player = self.players_in.contains(id) or self.area_players.contains(id)
+        if not is_player {
+            if let hi = self.at.get(id) {
+                if hi < self.hot.len() {
+                    self.hot[hi].has_sec = false
+                }
+            }
+        }
         if self.journaling and not is_player {
             self.journal_moved.insert(section_chunk(key).pack())
         }
@@ -29537,6 +29631,9 @@ struct EntityHot {
     has_target: bool = false
     owner_away_maybe: bool = false
     begin_scan_interesting: bool = false
+    can_player_touch: bool = false
+    has_sec: bool = false
+    sec_key: i64 = 0
     category: i32 = 0
     kind_id: i32 = 0
     entity_id: i32 = 0
@@ -29617,6 +29714,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
             h.has_target = m.target != none or m.species == IRON_GOLEM
             h.owner_away_maybe = m.tamable() or ((m.ai_claimed or m.ai_wrapped) and m.equine()) or m.species == WARDEN
             h.begin_scan_interesting = m.living.hurt_by_mob != none or m.species == DOLPHIN
+            h.can_player_touch = m.species == PUFFERFISH or m.is_sulfur_cube() or m.cube_hurts()
             h.category = m.category
             h.kind_id = i32.wrap(m.living.kind)
             h
