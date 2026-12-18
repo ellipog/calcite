@@ -51,6 +51,12 @@ Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador
 
 No callback de um provedor fixado, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` e `storage_file_sync` usam o identificador opaco da solicitação de abertura. Só funcionam no worker de armazenamento com o identificador ativo da instância. Os nomes são relativos ao diretório do armazenamento e seguem as regras da sandbox de arquivos do plugin.
 
+## Bordas reais do mundo {#real-world-borders}
+
+Em um contexto global, use `world_border(world)` para ler o centro, os diâmetros atual e alvo e os ticks restantes da borda real. Com `world_write`, use `world_set_border_center(world, x, z)` e `world_set_border_size(world, diameter, ticks)`. Para reduzir a borda para 40 blocos em 30 segundos, passe `40.0, 600`; use zero ticks para mudar o tamanho imediatamente. Nenhuma chamada precisa de `console`. As funções validam e enfileiram a mudança, aplicada na barreira do tick após uma chamada bem-sucedida e descartada se a chamada falhar. Apenas esse mundo muda. Ao contrário da borda virtual, a real afeta o jogo.
+
+Com `world_write`, um plugin global também pode alterar o PvP (`world_set_pvp`), a regra de geração de criaturas (`world_set_spawning`), a dificuldade (`world_set_difficulty`), o relógio padrão (`world_set_time`) e o clima (`world_set_weather`) do mundo selecionado. As mudanças também são aplicadas na barreira do tick após uma chamada bem-sucedida.
+
 ## Blocos {#blocks}
 
 As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como o `setBlock` do vanilla. O valor usual é `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. As escritas exigem `world_write`.

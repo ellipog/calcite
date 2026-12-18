@@ -761,6 +761,18 @@ O callback `hurt` de uma entidade personalizada, após os 4 bytes que codificam 
 | `amount` | `f32` | 32 | A quantidade de dano. |
 | `reserved` | `u32` | 36 | Zero. |
 
+### WorldBorderState
+
+A borda real de um mundo carregado. 40 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Centro X em blocos. |
+| `center_z` | `f64` | 8 | Centro Z em blocos. |
+| `diameter` | `f64` | 16 | Diâmetro atual em blocos. |
+| `target` | `f64` | 24 | Diâmetro alvo em blocos. |
+| `remaining_ticks` | `i64` | 32 | Ticks restantes da transição, ou zero. |
+
 ### DamageSource
 
 A origem do dano de um golpe, tal como as operações de `combat` a recebem. 56 bytes, com alinhamento de 8.

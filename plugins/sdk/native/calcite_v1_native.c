@@ -1551,4 +1551,76 @@ int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t
     return t->player_open_book(t->host, ctx, player, book_ptr, book_len);
 }
 
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 190u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_border) + sizeof(t->world_border) || t->world_border == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_border(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 191u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_border_size) + sizeof(t->world_set_border_size) || t->world_set_border_size == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_border_size(t->host, ctx, world, diameter, ticks);
+}
+
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 192u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_border_center) + sizeof(t->world_set_border_center) || t->world_set_border_center == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_border_center(t->host, ctx, world, x, z);
+}
+
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 193u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_pvp) + sizeof(t->world_set_pvp) || t->world_set_pvp == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_pvp(t->host, ctx, world, enabled);
+}
+
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 194u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_spawning) + sizeof(t->world_set_spawning) || t->world_set_spawning == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_spawning(t->host, ctx, world, enabled);
+}
+
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 195u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_difficulty) + sizeof(t->world_set_difficulty) || t->world_set_difficulty == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_difficulty(t->host, ctx, world, difficulty);
+}
+
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 196u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_time) + sizeof(t->world_set_time) || t->world_set_time == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_time(t->host, ctx, world, ticks);
+}
+
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 197u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_weather) + sizeof(t->world_set_weather) || t->world_set_weather == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_weather(t->host, ctx, world, weather, ticks);
+}
+
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 198u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_selected_slot) + sizeof(t->player_selected_slot) || t->player_selected_slot == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_selected_slot(t->host, ctx, player, out);
+}
+
 #endif

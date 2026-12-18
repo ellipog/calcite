@@ -70,6 +70,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_abilities(player)` | Un `Abilities`: `flags` (1 invulnerable, 2 volando, 4 puede volar, 8 creativo: rompe bloques al instante y no gasta objetos), `fly_speed` y `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | La `Entity` del jugador, para `entity_snapshot`. Reaparecer, cambiar de mundo o irse la invalida. | `unsupported` antes de que exista la entidad del jugador. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | El inventario del jugador, para esta llamada. Consulta [Inventarios](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | La ranura de la barra rápida seleccionada por el jugador, de `0` a `8` (las mismas ranuras que en `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Un `Merchant` para el menú de comercio que el jugador tiene abierto: la `entity` del comerciante, la experiencia de comercio (`xp`) y el nivel (`level`) de un aldeano, y `flags` (1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo). Para un comerciante ambulante, `xp` y `level` valen 0. | `not_found` si no hay ningún menú de comercio abierto. `out_of_region`, `stale_handle`. |
 
 ## Cambiar un jugador {#changing-a-player}
