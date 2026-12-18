@@ -1425,8 +1425,10 @@ CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t
  * spawns. Normal region events, tasks and commands can spawn when they can reserve IDs; otherwise
  * this returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the
  * calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be
- * summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. (ID
- * 41)
+ * summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. In a
+ * `player_death` handler, spawning is allowed outside entity turns. If a death occurs during an
+ * entity tick or while a cross-region entity effect is delivered, the handler still runs but
+ * `entity_spawn` returns `wrong_phase`. (ID 41)
  */
 CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
 /* Removes an entity without killing it, dropping nothing. Normal region calls queue this
