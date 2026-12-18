@@ -389,7 +389,7 @@ Delegar ao vanilla retorna um marcador sem alterar o mundo. O servidor aplica a 
 
 `provider_call_vanilla` e `provider_call_next` após a última reivindicação retornam um único byte zero como marcador do vanilla, não um caminho. O plugin pode repassar ou substituir o marcador, mas não pode inspecionar nem modificar o caminho vanilla. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se a resposta final for o marcador, se a chamada falhar ou se a resposta for inválida. Uma substituição válida não executa a busca. `node_cost` só atua em buscas que `find_path` não intercepta.
 
-Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. Buscas com vários objetivos mantêm o comportamento vanilla.
+Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. `find_path` recebe um ou mais objetivos como registros `BlockPos` consecutivos sem contador. O caminho de substituição usa o objetivo mais próximo do seu último ponto pela distância de Manhattan; em caso de empate, usa o primeiro. `node_cost` continua limitado a buscas de um único objetivo.
 
 `find_path` retorna pontos `BlockPos` em ordem ou uma resposta vazia se não houver caminho. `node_cost` substitui a penalidade vanilla de um candidato. Um valor negativo bloqueia o nó. Para delegar, chame `provider_call_next` ou `provider_call_vanilla` com a entrada original.
 
