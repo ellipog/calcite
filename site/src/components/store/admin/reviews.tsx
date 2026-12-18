@@ -7,7 +7,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { decide, decisions, publish, REASON_MAX, revoke, takeDown, utc, type Named, type ReleaseDetails } from '@/lib/store/admin';
 import { number, size } from '@/lib/store/format';
-import { httpsUrl } from '@/lib/store/safe';
+import { directoryText, httpsUrl } from '@/lib/store/safe';
 import { useStore } from '../context';
 import { Requirement, useAdmin } from './shell';
 
@@ -79,7 +79,7 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 						{targets[t] ?? t}: {badges[b as string] ?? b}
 					</li>
 				))}
-				{r.entry.provenance_badge && <li>{badges[r.entry.provenance_badge] ?? r.entry.provenance_badge}</li>}
+				{r.entry.provenance_badge && <li>{badges[r.entry.provenance_badge] ?? directoryText(r.entry.provenance_badge)}</li>}
 			</ul>
 			<h3>{a.capabilities}</h3>
 			{r.entry.capabilities?.length ? (
@@ -94,7 +94,7 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 				<p>{d.page.none}</p>
 			)}
 			<h3>{a.entry}</h3>
-			<pre>{JSON.stringify(r.entry, null, 2)}</pre>
+			<pre>{JSON.stringify(r.entry, (key, value) => (key === 'name' || key === 'provenance_badge') && typeof value === 'string' ? directoryText(value) : value, 2)}</pre>
 			{r.translations && (
 				<>
 					<h3>{d.studio.translations}</h3>
@@ -123,7 +123,7 @@ function ReviewForm({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<vo
 				...(feedback ? { feedback } : {}),
 			});
 			await onDone();
-			return fill(decision === 'approve' ? a.approved : a.rejected, { name: r.entry.name, version: r.version });
+			return fill(decision === 'approve' ? a.approved : a.rejected, { name: directoryText(r.entry.name), version: r.version });
 		});
 	};
 	return (
@@ -156,7 +156,7 @@ function ReleaseActions({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 	const { token, run } = useAdmin();
 	const [withdrawing, setWithdrawing] = useState<'revoke' | 'take_down' | null>(null);
 	const a = d.admin;
-	const names = { name: r.entry.name, version: r.version };
+	const names = { name: directoryText(r.entry.name), version: r.version };
 	const live = r.revoked_at === null;
 	const submit = (e: FormEvent<HTMLFormElement>) => {
 		e.preventDefault();
@@ -225,7 +225,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 		<details className="submission">
 			<summary>
 				<b>
-					{r.entry.name} v{r.version}
+					{directoryText(r.entry.name)} v{r.version}
 				</b>{' '}
 				<small>{a.states[r.state] ?? r.state}</small>
 			</summary>

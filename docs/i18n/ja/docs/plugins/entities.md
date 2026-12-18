@@ -61,10 +61,10 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_heal(entity, amount)` | 最大体力まで回復します。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | ステータス効果を付与します。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | ステータス効果を取り除きます。 | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `unsupported`。 |
-| `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。`world_write` が必要です。 | `unsupported`。 |
+| `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `stale_handle`, `out_of_region`。 |
+| `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。`world_write` が必要です。 | `stale_handle`, `out_of_region`, `denied`。 |
 
-まだホストにないもの：`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
+読み取りにはプレイヤーの NBT とカスタムエンティティが保持するキーも含まれます。マージはエンティティの UUID を保持し、コマンドと同様にプレイヤーは変更できません。セレクターでは `@e[type=my_plugin:wisp]` のように登録済みの種類を指定できます。 保持されたキーの名前がカスタムデータスロットと同じで、値がそのコーデックに適合する場合、その値がスロットに使われます。
 
 ## カスタムのエンティティタイプ {#custom-entity-types}
 
