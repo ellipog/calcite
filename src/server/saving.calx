@@ -38,12 +38,14 @@ import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached}
 import server.entity_io.{EntityGate}
 import server.player_save.{PlayerSaveSnap, build_player_tag}
 import storage.chunk.{SaveCache}
+import storage.entities.{write_entities}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.world.{gzipped, join, replace_file, save_level_bytes_checked, save_level_in_checked}
 import world.advancements.{Advancements, PlayerAdvancements, TimeOffsets}
+import world.entities.{DeferredEntityItem, materialize_deferred_entity_tags}
 import world.pos.{ChunkPos}
 import world.stats.{PlayerStats}
 
@@ -78,6 +80,8 @@ pub enum Save {
     /// For the rescue journal alone: an entity chunk, by the key of its folder, its NBT as
     /// `storage.entities` makes it, or none where it has no entities.
     Entities(String, ChunkPos, Tag?)
+    /// For the rescue journal alone: an entity chunk serialized to NBT on the saver worker thread.
+    EntitiesSnap(String, ChunkPos, Box<List<DeferredEntityItem>>)
     /// A plugin's data file beside the world's folder, by its key from the folder that holds the
     /// world's, `plugins-data/<plugin>/...`, and its bytes as `plugin.storage` writes them, or none
     /// to remove it once its records are all gone (D36, CAL-1564).
@@ -284,6 +288,7 @@ impl Saver {
                     for s in saves {
                         let record_tick = match s {
                             Save.Entities(_, _, _) => entity_tick ?? t,
+                            Save.EntitiesSnap(_, _, _) => entity_tick ?? t,
                             _ => t,
                         }
                         if let e = self.entry(s, record_tick) {
@@ -718,6 +723,18 @@ impl Saver {
                 }
                 return some((spatial_key(folder, pos), tick, bytes))
             },
+            Save.EntitiesSnap(folder, pos, items) => {
+                let tags = materialize_deferred_entity_tags(items.value)
+                let bytes = if tags.is_empty() {
+                    List<u8>()
+                } else {
+                    match write_entities(pos, some(tags)) {
+                        some(t) => encode_tag(t, Compression.Deflate),
+                        none => List<u8>(),
+                    }
+                }
+                return some((spatial_key(folder, pos), tick, bytes))
+            },
             Save.Plugin(key, bytes, _) => return some((key.copy(), tick, bytes.copy())),
         }
     }
@@ -867,6 +884,7 @@ fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, 
         },
         Save.Chunk(_, _, _) => return true,
         Save.Entities(_, _, _) => return true,
+        Save.EntitiesSnap(_, _, _) => return true,
         Save.Plugin(key, bytes, receipt) => {
             let before = lines.len()
             write_plugin_file(world, loc, key, bytes, mut lines)
@@ -911,6 +929,7 @@ fn file_key(save: Save) -> String {
         Save.Properties(_) => String("properties"),
         Save.Chunk(_, _, _) => String("none"),
         Save.Entities(_, _, _) => String("none"),
+        Save.EntitiesSnap(_, _, _) => String("none"),
         Save.Plugin(key, _, _) => "plugin {key}",
     }
 }

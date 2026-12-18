@@ -1562,6 +1562,8 @@ pub struct Wrapped {
     pub interruptable: bool = true
     /// The priority its type added it at, where a plugin moved it, `FLAG_MOVED` (CAL-1853).
     pub registered: i32 = 0
+    pub pin0: i32 = -1
+    pub pin1: i32 = -1
     pub goal: Box<Goal>?
 }
 
@@ -1594,6 +1596,20 @@ fn goal_kind_bit(g: Goal) -> u32 {
         Goal.EnderLook(_) => KIND_PINNED_PREY,
         Goal.FollowMob(_) => KIND_PINNED_PREY,
         _ => 0u32,
+    }
+}
+
+fn goal_pinned_ids(g: Goal) -> (i32, i32) {
+    return match g {
+        Goal.Avoid(a) => (a.to_avoid ?? -1, -1),
+        Goal.LookAtPlayer(l) => (if l.of != LOOK_PLAYERS { l.look_at ?? -1 } else { -1 }, -1),
+        Goal.Nearest(n) => (n.found ?? -1, n.targeting.target_mob ?? -1),
+        Goal.HurtBy(h) => (h.targeting.target_mob ?? -1, -1),
+        Goal.OwnerHurt(o) => (o.chosen ?? -1, o.targeting.target_mob ?? -1),
+        Goal.EnderLook(el) => (if el.target >= 0 { el.target } else { -1 }, el.targeting.target_mob ?? -1),
+        Goal.Ranged(r) => (if r.target >= 0 { r.target } else { -1 }, -1),
+        Goal.FollowMob(fm) => (fm.following ?? -1, -1),
+        _ => (-1, -1),
     }
 }
 
@@ -1928,61 +1944,13 @@ impl GoalSelector {
             while m != 0u64 {
                 let idx = usize.wrap(m.trailing_zeros())
                 m = m & (m - 1u64)
-                if let b = self.entries[idx].goal {
-                match b.value {
-                    Goal.Avoid(a) => {
-                        if let id = a.to_avoid {
-                            out.push(id)
-                        }
-                    },
-                    Goal.LookAtPlayer(l) => {
-                        if l.of != LOOK_PLAYERS {
-                            if let id = l.look_at {
-                                out.push(id)
-                            }
-                        }
-                    },
-                    Goal.Nearest(n) => {
-                        if let id = n.found {
-                            out.push(id)
-                        }
-                        if let id = n.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.HurtBy(h) => {
-                        if let id = h.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.OwnerHurt(o) => {
-                        if let id = o.chosen {
-                            out.push(id)
-                        }
-                        if let id = o.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.EnderLook(el) => {
-                        if el.target >= 0 {
-                            out.push(el.target)
-                        }
-                        if let id = el.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.Ranged(r) => {
-                        if r.target >= 0 {
-                            out.push(r.target)
-                        }
-                    },
-                    Goal.FollowMob(fm) => {
-                        if let id = fm.following {
-                            out.push(id)
-                        }
-                    },
-                    _ => {},
+                let p0 = self.entries[idx].pin0
+                let p1 = self.entries[idx].pin1
+                if p0 >= 0 {
+                    out.push(p0)
                 }
+                if p1 >= 0 {
+                    out.push(p1)
                 }
             }
             return
@@ -2060,10 +2028,17 @@ impl GoalSelector {
             if self.entries[i].running {
                 rn |= bit
             }
+            var p0 = -1
+            var p1 = -1
             if let b = self.entries[i].goal {
-                if goal_has_pinned_prey(b.value) {
-                    pn |= bit
-                }
+                let (a0, a1) = goal_pinned_ids(b.value)
+                p0 = a0
+                p1 = a1
+            }
+            self.entries[i].pin0 = p0
+            self.entries[i].pin1 = p1
+            if p0 >= 0 or p1 >= 0 {
+                pn |= bit
             }
         }
         self.every_tick_mask = et
@@ -2084,16 +2059,17 @@ impl GoalSelector {
             return
         }
         let idx = self.entries.len()
+        let (p0, p1) = if kb & KIND_PINNED_PREY != 0 { goal_pinned_ids(goal) } else { (-1, -1) }
         if idx < 64 {
             let bit = 1u64 << u64(idx)
             if every_tick {
                 self.every_tick_mask |= bit
             }
-            if kb & KIND_PINNED_PREY != 0 and goal_has_pinned_prey(goal) {
+            if p0 >= 0 or p1 >= 0 {
                 self.pinned_mask |= bit
             }
         }
-        self.entries.push(Wrapped { priority: priority, flags: flags, every_tick: every_tick, goal: some(Box<Goal>(goal)) })
+        self.entries.push(Wrapped { priority: priority, flags: flags, every_tick: every_tick, pin0: p0, pin1: p1, goal: some(Box<Goal>(goal)) })
     }
 
     // `add` of a goal of a type plugins change (CAL-1853): one they take out kept in its place
@@ -2101,16 +2077,17 @@ impl GoalSelector {
     fn add_edited(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
         let (removed, moved) = edit_of(self.edits, goal, priority)
         let idx = self.entries.len()
+        let (p0, p1) = goal_pinned_ids(goal)
         if idx < 64 {
             let bit = 1u64 << u64(idx)
             if every_tick {
                 self.every_tick_mask |= bit
             }
-            if goal_has_pinned_prey(goal) {
+            if p0 >= 0 or p1 >= 0 {
                 self.pinned_mask |= bit
             }
         }
-        var w = Wrapped { priority: priority, flags: flags, every_tick: every_tick, goal: some(Box<Goal>(goal)) }
+        var w = Wrapped { priority: priority, flags: flags, every_tick: every_tick, pin0: p0, pin1: p1, goal: some(Box<Goal>(goal)) }
         if removed {
             w.flags |= FLAG_REMOVED
             self.disabled |= FLAG_REMOVED
@@ -2568,15 +2545,20 @@ impl GoalSelector {
         if i < 64 {
             self.pinned_mask &= ~(1u64 << u64(i))
         }
+        self.entries[i].pin0 = -1
+        self.entries[i].pin1 = -1
         return self.entries[i].goal.take()
     }
 
     pub fn put_box(mut self, i: usize, b: own Box<Goal>) {
         let kb = goal_kind_bit(b.value)
         self.maybe_kinds |= kb
+        let (p0, p1) = if kb & KIND_PINNED_PREY != 0 { goal_pinned_ids(b.value) } else { (-1, -1) }
+        self.entries[i].pin0 = p0
+        self.entries[i].pin1 = p1
         if i < 64 {
             let bit = 1u64 << u64(i)
-            if kb & KIND_PINNED_PREY != 0 and goal_has_pinned_prey(b.value) {
+            if p0 >= 0 or p1 >= 0 {
                 self.pinned_mask |= bit
             } else {
                 self.pinned_mask &= ~bit
@@ -2812,9 +2794,12 @@ impl GoalSelector {
     pub fn put(mut self, i: usize, g: own Goal) {
         let kb = goal_kind_bit(g)
         self.maybe_kinds |= kb
+        let (p0, p1) = if kb & KIND_PINNED_PREY != 0 { goal_pinned_ids(g) } else { (-1, -1) }
+        self.entries[i].pin0 = p0
+        self.entries[i].pin1 = p1
         if i < 64 {
             let bit = 1u64 << u64(i)
-            if kb & KIND_PINNED_PREY != 0 and goal_has_pinned_prey(g) {
+            if p0 >= 0 or p1 >= 0 {
                 self.pinned_mask |= bit
             } else {
                 self.pinned_mask &= ~bit

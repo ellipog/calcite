@@ -97,7 +97,7 @@ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
-import world.entities.{IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity}
+import world.entities.{IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem}
 import plugin.abi_v1.{Abilities as PluginAbilities, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
@@ -13254,8 +13254,6 @@ impl Network {
         es.journal_reloaded.clear()
         es.list.append_chunk_keys_in_slots(from_slot, to_slot, shares, journal_entity_share, mut seen, mut wanted)
         var emitted = OpenHashSet<i64>()
-        var chunk_entries = List<(i64, ChunkPos, bool, usize)>()
-        var jobs = List<(ChunkPos, List<i32>, List<Tag>, Tag?)>()
         for k in wanted {
             if not es.loads.contains(k) or not es.loads[k] {
                 continue
@@ -13267,140 +13265,27 @@ impl Network {
             emitted.insert(k)
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
             if has_np {
-                var save_ids = List<i32>()
-                var kept_tags = List<Tag>()
+                var items = List<DeferredEntityItem>()
                 for id in es.list.in_chunk(pos) {
                     if id < 0 {
                         if es.kept.contains(id) {
-                            kept_tags.push(es.kept[id].copy())
-                            save_ids.push(-1)
+                            items.push(DeferredEntityItem.Ready(es.kept[id].copy()))
                         }
                     } else if es.list.saved_by_itself(id) {
                         if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) and not es.list.one_player_rides(id) {
-                            save_ids.push(id)
+                            items.push(es.list.journal_deferred_item(id))
                         }
                     }
                 }
-                if not save_ids.is_empty() {
-                    let jidx = jobs.len()
-                    jobs.push((pos, save_ids, kept_tags, none))
-                    chunk_entries.push((k, pos, true, jidx))
-                } else {
-                    chunk_entries.push((k, pos, false, 0usize))
-                }
-            } else {
-                chunk_entries.push((k, pos, false, 0usize))
-            }
-        }
-        if jobs.len() >= 16 {
-            let n_jobs = jobs.len()
-            let pool_lanes = self.ensure_tick_pool()
-            let lanes = if pool_lanes > 1usize { if n_jobs < pool_lanes { n_jobs } else { pool_lanes } } else { 1usize }
-            var lane_jobs = List<List<(ChunkPos, List<i32>, List<Tag>, Tag?)>>()
-            for _ in 0..lanes {
-                lane_jobs.push(List<(ChunkPos, List<i32>, List<Tag>, Tag?)>())
-            }
-            var ji: usize = 0
-            while let job = jobs.pop() {
-                lane_jobs[ji % lanes].push(job)
-                ji += 1
-            }
-            if lanes > 1usize {
-                if let pool = self.tick_pool.take() {
-                    parallel(pool) for bucket in mut lane_jobs {
-                        for job in mut bucket {
-                            var tags = List<Tag>()
-                            tags.reserve(job.1.len())
-                            var ki: usize = 0
-                            for id in job.1 {
-                                if id < 0 {
-                                    tags.push(job.2[ki].copy())
-                                    ki += 1
-                                } else {
-                                    tags.push(es.list.saved(id))
-                                }
-                            }
-                            if not tags.is_empty() {
-                                job.3 = write_entities(job.0, some(tags))
-                            }
-                        }
-                    }
-                    self.tick_pool = some(pool)
-                }
-            } else {
-                for bucket in mut lane_jobs {
-                    for job in mut bucket {
-                        var tags = List<Tag>()
-                        tags.reserve(job.1.len())
-                        var ki: usize = 0
-                        for id in job.1 {
-                            if id < 0 {
-                                tags.push(job.2[ki].copy())
-                                ki += 1
-                            } else {
-                                tags.push(es.list.saved(id))
-                            }
-                        }
-                        if not tags.is_empty() {
-                            job.3 = write_entities(job.0, some(tags))
-                        }
-                    }
-                }
-            }
-            // Restore into `jobs` indexed by original jidx (reverse of pop order).
-            var flat = List<Tag?>()
-            flat.reserve(n_jobs)
-            for _ in 0..n_jobs {
-                flat.push(none)
-            }
-            for li in 0..lanes {
-                var pos_in_lane: usize = 0
-                for job in mut lane_jobs[li] {
-                    let orig_rev = pos_in_lane * lanes + li
-                    let orig = n_jobs - 1usize - orig_rev
-                    flat[orig] = job.3.take()
-                    pos_in_lane += 1
-                }
-            }
-            for (k, pos, has_job, jidx) in chunk_entries {
-                if has_job {
-                    let tag = flat[jidx].take()
-                    if tag != none {
-                        es.empty.remove(k)
-                    }
-                    out.push(Save.Entities(folder.copy(), pos, tag))
+                if not items.is_empty() {
+                    // A later empty write must clear this snapshot even if the region is already empty.
+                    es.empty.remove(k)
+                    out.push(Save.EntitiesSnap(folder.copy(), pos, Box(items)))
                 } else {
                     out.push(Save.Entities(folder.copy(), pos, none))
                 }
-            }
-        } else {
-            for job in mut jobs {
-                var tags = List<Tag>()
-                tags.reserve(job.1.len())
-                var ki: usize = 0
-                for id in job.1 {
-                    if id < 0 {
-                        tags.push(job.2[ki].copy())
-                        ki += 1
-                    } else {
-                        tags.push(es.list.saved(id))
-                    }
-                }
-                if not tags.is_empty() {
-                    job.3 = write_entities(job.0, some(tags))
-                }
-            }
-            for (k, pos, has_job, jidx) in chunk_entries {
-                if has_job {
-                    let tag = jobs[jidx].3.take()
-                    if tag != none {
-                        // A later empty write must clear this snapshot even if the region is already empty.
-                        es.empty.remove(k)
-                    }
-                    out.push(Save.Entities(folder.copy(), pos, tag))
-                } else {
-                    out.push(Save.Entities(folder.copy(), pos, none))
-                }
+            } else {
+                out.push(Save.Entities(folder.copy(), pos, none))
             }
         }
         var unloaded_keys = List<i64>()

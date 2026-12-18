@@ -85,7 +85,7 @@ import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, 
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, AXOLOTL, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
-import world.mob.{WakeBedWriter, WakeCtx, despawn_distance}
+import world.mob.{SimpleMobSnap, WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
@@ -1222,6 +1222,25 @@ struct PartCut {
     local: Map<usize, OpenHashMap<i32, i32>> = Map<usize, OpenHashMap<i32, i32>>()
 }
 
+/// Lightweight per-entity snapshot for off-thread journal NBT serialization.
+pub enum DeferredEntityItem {
+    Ready(Tag)
+    SimpleMob(Box<SimpleMobSnap>)
+}
+
+/// Converts deferred entity snapshots into NBT tags in exact entity order (runs on the Saver thread).
+pub fn materialize_deferred_entity_tags(items: List<DeferredEntityItem>) -> List<Tag> {
+    var tags = List<Tag>()
+    tags.reserve(items.len())
+    for item in items {
+        match item {
+            DeferredEntityItem.Ready(t) => tags.push(t.copy()),
+            DeferredEntityItem.SimpleMob(sb) => tags.push(sb.value.to_tag()),
+        }
+    }
+    return tags
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -1352,6 +1371,9 @@ pub struct Entities {
     near_min_z: f64 = 0.0
     near_max_z: f64 = 0.0
     player_idx_ready: bool = false
+    villager_player_nears_ready: bool = false
+    villager_player_nears_kind: i32 = -1
+    villager_player_nears: List<Near> = List<Near>()
     player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     player_idx_fast: List<i32> = List<i32>()
     player_push_boxes: List<Aabb?> = List<Aabb?>()
@@ -2358,6 +2380,7 @@ impl Entities {
         self.empty = 0
         self.stores = next
         self.width = size
+        self.refresh_non_player_section_indices()
     }
 
     // New entities initially arrive in the coordinator's store. Admit them
@@ -4414,14 +4437,21 @@ impl Entities {
             known.remove(k)
         }
         self.accessible = some(known)
-        if not had_set or open != was {
+        if not had_set {
             self.hopper_gen += 1
             self.sec_moved_all = true
+        } else if open != was {
+            self.hopper_gen += 1
         }
         if open and not was {
             for id in self.in_chunk(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }) {
-                if id >= 0 and self.arrival.contains(id) {
-                    self.arrive(id)
+                if id >= 0 {
+                    if not self.sec_moved_all {
+                        self.sec_moved_ids.push(id)
+                    }
+                    if self.arrival.contains(id) {
+                        self.arrive(id)
+                    }
                 }
             }
         }
@@ -5295,6 +5325,24 @@ impl Entities {
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else panic("no entity {id}")
         let Entity.Arrow(a) = slot.value else panic("{id} isn't an arrow")
         return a.copy()
+    }
+
+    /// Snapshots `id` for off-thread journal NBT serialization without copying live mob AI trees.
+    pub fn journal_deferred_item(mut self, id: i32) -> DeferredEntityItem {
+        if let idx = self.at.get(id) {
+            let store = self.source(idx)
+            let off = self.offset[idx]
+            if let slot = mut self.stores[store].rows[off] {
+                if let Entity.Mob(m) = mut slot.value {
+                    if m.living.body.passengers.is_empty() {
+                        if let snap = m.try_simple_save_snap() {
+                            return DeferredEntityItem.SimpleMob(Box(snap))
+                        }
+                    }
+                }
+            }
+        }
+        return DeferredEntityItem.Ready(self.saved(id))
     }
 
     /// What the entity `id`, which must be here, is saved as, `saveAsPassenger`, with what rides
@@ -13895,10 +13943,8 @@ impl Entities {
                 for sz in z0..=z1 {
                     let key = pack(sx, y0, sz)
                     let sec = self.non_player_sections.find(key) else continue
-                    let ck = ChunkPos { x: sx, z: sz }.pack()
-                    if not self.chunk_accessible(ck) {
-                        continue
-                    }
+                    var acc_checked = false
+                    var acc_ok = false
                     for (id, cached_idx) in sec {
                         if id == except or (has_thrown and self.thrown_off.contains(id)) {
                             continue
@@ -13911,34 +13957,48 @@ impl Entities {
                         if not all_local and self.nonlocal(idx) {
                             continue
                         }
+                        var hit = false
                         if not self.cut_active and idx < self.hot.len() {
                             let h = self.hot[idx]
                             if h.valid {
                                 if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > b.min_x and h.min_x < b.max_x and h.max_z > b.min_z and h.min_z < b.max_z and h.max_y > b.min_y and h.min_y < b.max_y {
-                                    return true
+                                    hit = true
+                                } else {
+                                    continue
                                 }
-                                continue
                             }
                         }
-                        let store = if plain_source { self.home[idx] } else { self.source(idx) }
-                        let e = self.stores[store].rows[self.offset[idx]] else continue
-                        match e.value! {
-                            Entity.Mob(mob) => {
-                                if mob_intersects(mob.living.body, b) {
-                                    return true
-                                }
-                            },
-                            Entity.Boat(boat) => {
-                                if mob_intersects(boat.body, b) {
-                                    return true
-                                }
-                            },
-                            Entity.Cart(cart) => {
-                                if mob_intersects(cart.body, b) {
-                                    return true
-                                }
-                            },
-                            _ => {},
+                        if not hit {
+                            let store = if plain_source { self.home[idx] } else { self.source(idx) }
+                            let e = self.stores[store].rows[self.offset[idx]] else continue
+                            match e.value! {
+                                Entity.Mob(mob) => {
+                                    if mob_intersects(mob.living.body, b) {
+                                        hit = true
+                                    }
+                                },
+                                Entity.Boat(boat) => {
+                                    if mob_intersects(boat.body, b) {
+                                        hit = true
+                                    }
+                                },
+                                Entity.Cart(cart) => {
+                                    if mob_intersects(cart.body, b) {
+                                        hit = true
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        if hit {
+                            if not acc_checked {
+                                acc_checked = true
+                                acc_ok = self.chunk_accessible(ChunkPos { x: sx, z: sz }.pack())
+                            }
+                            if acc_ok {
+                                return true
+                            }
+                            break
                         }
                     }
                 }
@@ -14850,6 +14910,7 @@ impl Entities {
         self.end = self.tick_list.len()
         self.near_players_ready = false
         self.player_idx_ready = false
+        self.villager_player_nears_ready = false
         self.iso_early_ran = false
         self.iso_late_ran = false
         self.iso_done.clear()
@@ -22215,12 +22276,32 @@ impl Entities {
         let y1 = section(bb.max_y)
         let z1 = section(bb.max_z + 2.0)
         if x0 == x1 and y0 == y1 and z0 == z1 {
-            if let sec = self.non_player_sections.find(pack(x0, y0, z0)) {
-                if sec.len() == 1usize and sec[0].0 == id {
+            let sec = self.non_player_sections.find(pack(x0, y0, z0)) else return true
+            if sec.len() == 1usize and sec[0].0 == id {
+                return true
+            }
+            if not self.cut_active and self.thrown_off.is_empty() and (self.running == none or self.commanding) {
+                let hlen = self.hot.len()
+                var all_hot_clear = true
+                for (oid, cached_idx) in sec {
+                    if oid == id {
+                        continue
+                    }
+                    if cached_idx < hlen {
+                        let h = self.hot[cached_idx]
+                        if h.valid {
+                            if (h.kind_bit & (8 | BOATS | CARTS)) != 0 and h.max_x > bb.min_x and h.min_x < bb.max_x and h.max_z > bb.min_z and h.min_z < bb.max_z and h.max_y > bb.min_y and h.min_y < bb.max_y {
+                                return not self.chunk_accessible(ChunkPos { x: x0, z: z0 }.pack())
+                            }
+                            continue
+                        }
+                    }
+                    all_hot_clear = false
+                    break
+                }
+                if all_hot_clear {
                     return true
                 }
-            } else {
-                return true
             }
         }
         return not self.any_pushable_in(bb, id)
@@ -22349,6 +22430,20 @@ impl Entities {
     pub fn invalidate_near_players(mut self) {
         self.near_players_ready = false
         self.player_idx_ready = false
+        self.villager_player_nears_ready = false
+    }
+
+    fn ensure_villager_player_nears(mut self, kind: i32, players: List<Follower>) {
+        if self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len() {
+            return
+        }
+        self.villager_player_nears.clear()
+        self.villager_player_nears.reserve(players.len())
+        for pi in 0..players.len() {
+            self.villager_player_nears.push(player_near_flags(players[pi], kind, false, false, false, false, false))
+        }
+        self.villager_player_nears_kind = kind
+        self.villager_player_nears_ready = true
     }
 
     fn ensure_player_push_index(mut self, players: List<Follower>) {
@@ -22837,6 +22932,9 @@ impl Entities {
         a.forget_ghosts()
         if a.has_brain() {
             self.ensure_player_push_index(players)
+            if a.species == VILLAGER {
+                self.ensure_villager_player_nears(i32.wrap(a.living.kind), players)
+            }
             a.near_went = self.hurt_by_went(a, lf, players)
             a.near_away = self.trackers_away(a, lf, players)
             a.near = self.brain_near(a, lf, players)
@@ -25140,6 +25238,8 @@ impl Entities {
                 player_idx.insert(players[pi].id, pi)
             }
         }
+        let use_villager_p_cache = a.species == VILLAGER and self.villager_player_nears_ready and self.villager_player_nears_kind == kind and self.villager_player_nears.len() == players.len()
+        let p_fast_len = self.player_idx_fast.len()
         var placed_mask: List<bool> = if need_all_players { [false; players.len()] } else { List<bool>() }
         for o in ids {
             if self.players_in.contains(o) {
@@ -25147,10 +25247,23 @@ impl Entities {
                 // `getEntitiesOfClass` finds it, so one as near as a mob is before or after it as
                 // the sections have them (CAL-938).
                 if use_shared_idx {
-                    if let pi = self.player_idx_by_id.get(o) {
+                    var pi_opt: usize? = none
+                    if o >= 0 and usize.wrap(o) < p_fast_len {
+                        let raw = self.player_idx_fast[usize.wrap(o)]
+                        if raw >= 0 {
+                            pi_opt = some(usize.wrap(raw))
+                        }
+                    } else {
+                        pi_opt = self.player_idx_by_id.get(o)
+                    }
+                    if let pi = pi_opt {
                         let pb = players[pi].bounds ?? Aabb { min_x: players[pi].x, min_y: players[pi].y, min_z: players[pi].z, max_x: players[pi].x, max_y: players[pi].y, max_z: players[pi].z }
                         if pb.intersects(wide.min_x, wide.min_y, wide.min_z, wide.max_x, wide.max_y, wide.max_z) {
-                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                            if use_villager_p_cache {
+                                out.push(self.villager_player_nears[pi])
+                            } else {
+                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                            }
                             if need_all_players {
                                 placed_mask[pi] = true
                             }
@@ -25215,16 +25328,16 @@ impl Entities {
                         job_site: site,
                         job_site_shared: here,
                         seeks_job_site: seeks,
-                        through: e.path_about(),
-                        food: e.food_points(),
+                        through: if e.has_brain() { e.path_about() } else { none },
+                        food: if e.species == VILLAGER { e.food_points() } else { 0 },
                         sleeping: e.sleeping(),
-                        interacting: e.interaction_target(),
-                        can_breed: e.can_breed(),
+                        interacting: if e.has_brain() { e.interaction_target() } else { none },
+                        can_breed: e.species == VILLAGER and e.can_breed(),
                         villager_type: e.villager_kind(),
                         passenger: e.living.body.vehicle != none,
                         huntable: e.species == HOGLIN and not e.cannot_be_hunted,
-                        hunted_recently: e.brain_has(MEMORY_HUNTED_RECENTLY),
-                        hurt_by: e.brain_has(MEMORY_HURT_BY),
+                        hunted_recently: e.has_brain() and e.brain_has(MEMORY_HUNTED_RECENTLY),
+                        hurt_by: e.has_brain() and e.brain_has(MEMORY_HURT_BY),
                         in_water: e.living.body.in_water,
                         head_y_rot: e.living.y_head_rot,
                         side: e.allegiance(),
@@ -25264,7 +25377,43 @@ impl Entities {
         if need_all_players {
             for pi in 0..players.len() {
                 if not placed_mask[pi] {
-                    out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                    if use_villager_p_cache {
+                        out.push(self.villager_player_nears[pi])
+                    } else {
+                        out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                    }
+                }
+            }
+        } else if watched_player_uuids.is_empty() {
+            for wid in watched_player_ids {
+                if use_shared_idx {
+                    var pi_opt: usize? = none
+                    if wid >= 0 and usize.wrap(wid) < p_fast_len {
+                        let raw = self.player_idx_fast[usize.wrap(wid)]
+                        if raw >= 0 {
+                            pi_opt = some(usize.wrap(raw))
+                        }
+                    } else {
+                        pi_opt = self.player_idx_by_id.get(wid)
+                    }
+                    if let pi = pi_opt {
+                        if use_villager_p_cache {
+                            out.push(self.villager_player_nears[pi])
+                        } else {
+                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                        }
+                    }
+                } else {
+                    for pi in 0..players.len() {
+                        if players[pi].id == wid {
+                            if use_villager_p_cache {
+                                out.push(self.villager_player_nears[pi])
+                            } else {
+                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                            }
+                            break
+                        }
+                    }
                 }
             }
         } else {
@@ -25274,7 +25423,11 @@ impl Entities {
                     if let pi = self.player_idx_by_id.get(wid) {
                         if not added_p.contains(wid) {
                             added_p.insert(wid)
-                            out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                            if use_villager_p_cache {
+                                out.push(self.villager_player_nears[pi])
+                            } else {
+                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                            }
                         }
                     }
                 } else {
@@ -25282,18 +25435,24 @@ impl Entities {
                         if players[pi].id == wid {
                             if not added_p.contains(wid) {
                                 added_p.insert(wid)
-                                out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                                if use_villager_p_cache {
+                                    out.push(self.villager_player_nears[pi])
+                                } else {
+                                    out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
+                                }
                             }
                             break
                         }
                     }
                 }
             }
-            if not watched_player_uuids.is_empty() {
-                for pi in 0..players.len() {
-                    if let pu = players[pi].uuid {
-                        if watched_player_uuids.contains(pu) and not added_p.contains(players[pi].id) {
-                            added_p.insert(players[pi].id)
+            for pi in 0..players.len() {
+                if let pu = players[pi].uuid {
+                    if watched_player_uuids.contains(pu) and not added_p.contains(players[pi].id) {
+                        added_p.insert(players[pi].id)
+                        if use_villager_p_cache {
+                            out.push(self.villager_player_nears[pi])
+                        } else {
                             out.push(player_near_flags(players[pi], kind, p_ax_h, p_ax_p, p_frog, p_fol, p_naut))
                         }
                     }
@@ -28832,6 +28991,16 @@ impl Entities {
         self.offset.truncate(w)
         self.hot.truncate(w)
         self.empty = 0
+        self.refresh_non_player_section_indices()
+    }
+
+    fn refresh_non_player_section_indices(mut self) {
+        for sec in mut self.non_player_sections.values() {
+            for j in 0..sec.len() {
+                let id = sec[j].0
+                sec[j].1 = self.at.get(id) ?? usize(u32.MAX)
+            }
+        }
     }
 }
 
