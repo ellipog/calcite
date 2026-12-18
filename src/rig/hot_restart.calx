@@ -66,17 +66,20 @@ import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.chat.{MessageBody, key_payload, signed_payload}
 import server.rcon.{int_le, packet as rcon_packet}
-import server.updater.{library_path, prev_library_path, staging_binary_path, staging_library_path, swap_in_release}
+import server.build_info.{current_target}
+import server.updater.{archive_name, library_path, prev_library_path, staging_binary_path, staging_library_path, swap_in_release}
 import std.bytes.{base64, hex}
 import std.cli.{cli}
 import std.crypto.{RsaKey, X25519Key, random_bytes}
 import std.env.{os, variable}
 import std.fs.{Kind, absolute, append_text, copy, exists, make_dir_all, metadata, read, read_text, remove_dir_all, rename, set_mode, walk, write, write_text}
-import std.hash.{Algorithm}
+import std.hash.{Algorithm, sha256}
+import std.http.server.{Response, Server}
 import std.net.{Conn, Event, Net}
 import std.palette.{BitStorage}
 import std.path
 import std.process.{Child, Command, Stdio}
+import std.tar.{Writer as TarWriter}
 import std.thread.{Task}
 // The crash guard's phases' (CAL-1038).
 import protocol.login.{ClientboundLoginDisconnect}
@@ -1846,7 +1849,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `stop-hang` or `update-wasm`.
+    /// Only one phase: `cold-upgrade`, `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `stop-hang` or `update-wasm`.
     only: String?
     /// A build from before the console channel (CAL-1756), which the stop-hang phase restarts
     /// into and back from before its hang.
@@ -1958,6 +1961,10 @@ pub fn main() {
     let services = Services { net: web, port: web_port, certificate: base64(mojang.public_der()) }
     let discovery = services.url("/discovery")
     _ = unsafe { Thread.spawn(services) }
+    if args.only == some(String("cold-upgrade")) {
+        cold_upgrade_server(program, dir)
+        return
+    }
     if args.only == some(String("update-wasm")) {
         updated_wasm_server(program, dir)
         return
@@ -1997,6 +2004,7 @@ pub fn main() {
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
         updated_wasm_server(program.copy(), dir.copy())
+        cold_upgrade_server(program.copy(), dir.copy())
     }
     stop_hang_server(program.copy(), discovery.copy(), dir.copy(), older)
     crash_server(program, discovery, dir)
@@ -4121,6 +4129,74 @@ fn new_report(world: String, before: List<String>) -> String ! String {
     }
 }
 
+fn cold_upgrade_server(program: String, dir: String) {
+    let world = path.join(dir, "cold-upgrade-{hex(random_bytes(6))}")
+    let port = crash_port()
+    prepare(world.copy(), Props { port: port, online_mode: false })
+    crash_settings(world.copy(), "auto-update=off\ncrash-guard=true\ncrash-keep-players=true\n")
+    let exe = path.join(world.copy(), "calcite")
+    copy(program.copy(), exe.copy())!
+    set_mode(exe.copy(), 0o755)!
+    let name = archive_name(current_target()!)!
+    let tag = String("nightly-2026-12-18")
+    let manifest = "\{\"latest_version\":\"99.0\",\"lines\":[\{\"version\":\"99.0\",\"kind\":\"nightly\",\"tag\":\"{tag}\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-18T04:00:00Z\",\"changes\":1,\"builds\":[]\}]\}"
+    var tar = TarWriter.new()
+    tar.add_dir(String("calcite"))
+    let marker = String("Cold upgrade replacement")
+    let stub = "#!/bin/sh\nprintf '%s\\n' \"$$\" >> cold-upgrade-starts.txt\nprintf '\\nmotd={marker}\\n' >> server.properties\nexec {shell_arg(program)} \"$@\"\n"
+    tar.add(String("calcite/calcite"), stub.to_bytes(), mode: 0o755)
+    let archive = tar.finish_gz(6)
+    let sums = "{hex(sha256(archive))}  {name}\n"
+    var web = Server.listen(0)!
+    let server = Command.new(exe).args(["--hot-test", "files"]).dir(world.copy()).env("CALCITE_UPDATER_TEST_PORT", "{web.port}").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+    var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+    let original_pid = check.server.id()
+    check.expect_since(0, "Players connect through the supervisor")
+    check.expect_since(0, "Done (")
+    let player = check.connect("Ada", false)
+    check.expect_since(0, "Ada joined the game")
+    let before = status_of(port) ?? check.abort("the original gate did not answer a status request")
+    if before.contains(marker) { check.abort("the replacement was already answering before upgrade") }
+    let from = check.lines.len()
+    check.enter(String("upgrade 99.0 --no-backup --no-plugins"))
+    let began = check.now()
+    while first_line_since(check.lines, from, "Done (") == check.lines.len() {
+        if let req = web.next(5) {
+            let response = if req.path == "/api/releases.json" {
+                Response.json(manifest.copy())
+            } else if req.path == "/releases/download/{tag}/SHA256SUMS" {
+                Response.text(sums.copy())
+            } else if req.path == "/releases/download/{tag}/{name}" {
+                Response.new(200, String("application/octet-stream"), archive.copy())
+            } else {
+                Response.text(String("not found"), 404)
+            }
+            web.respond(req, response)
+        }
+        if check.server.ended() or check.now() - began >= WAIT_MS {
+            check.abort("the panel's original server exited or the cold upgrade timed out")
+        }
+        check.pump(10)
+    }
+    check.until_gone(player)
+    _ = check.connect("Bea", false)
+    check.expect_since(from, "Bea joined the game")
+    let after = status_of(port) ?? check.abort("the gate did not answer after the upgrade")
+    if not after.contains(marker) or check.server.ended() or check.server.id() != original_pid {
+        check.abort("the original supervisor did not serve replacement status: {after}")
+    }
+    let starts = start_lines(path.join(world.copy(), "cold-upgrade-starts.txt"))
+    if starts.len() != 1 or starts[0] == "{original_pid}" {
+        check.abort("expected one replacement worker under the original supervisor, got {starts}")
+    }
+    check.enter(String("stop"))
+    let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("the original supervisor did not stop")
+    if not ended.success() { check.abort("the original supervisor ended with {ended}") }
+    web.shutdown(1000)
+    remove_dir_all(world)!
+    println("cold-upgrade: original supervisor kept its PID and gate, one replacement answered status, and the panel did not restart it")
+}
+
 // The server list's status of what listens on `port`, as a client asks for it: its JSON.
 fn status_of(port: u16) -> String? {
     let net = Net.new()!
@@ -4132,14 +4208,17 @@ fn status_of(port: u16) -> String? {
         },
     }
     var codec = Codec.new()
-    net.write(conn, codec.encode(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Status }, State.Handshake))!)
-    net.write(conn, codec.encode(packet(ServerboundStatusRequest {}, State.Status))!)
+    let hello = codec.encode(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Status }, State.Handshake))!
+    let request = codec.encode(packet(ServerboundStatusRequest {}, State.Status))!
     let began = unsafe { Instant.now() }
     var events = List<Event>()
     while ms_since(began) < 5000 {
         net.poll(20, mut events)
         for e in events {
-            if e == Event.Received(conn) {
+            if e == Event.Connected(conn) {
+                net.write(conn, hello.copy())
+                net.write(conn, request.copy())
+            } else if e == Event.Received(conn) {
                 _ = codec.read_from(net, conn)
             }
         }
