@@ -600,8 +600,8 @@ struct EntityStore {
 // verifying every remote read, `end_owner`, and `end_tick` against the lazy frozen cut.
 struct EntityOracle {
     stores: List<List<Box<Entity?>?>>
-    cut_chunks: Map<i64, List<i64>>
-    cut_sections: Map<i64, List<i32>>
+    cut_chunks: OpenHashMap<i64, List<i64>>
+    cut_sections: OpenHashMap<i64, List<i32>>
     cut_parts: OpenHashMap<i32, i32>
 }
 
@@ -1219,8 +1219,8 @@ pub struct Entities {
     empty: usize = 0
     // The entities in each section, by `SectionPos.asLong`, in the order they came into it, and
     // the section each is in.
-    sections: Map<i64, List<i32>> = Map<i64, List<i32>>()
-    section_of: Map<i32, i64> = Map<i32, i64>()
+    sections: OpenHashMap<i64, List<i32>> = OpenHashMap<i64, List<i32>>()
+    section_of: OpenHashMap<i32, i64> = OpenHashMap<i32, i64>()
     // Built only for crowded sections doing item merges this tick. Keep section order:
     // the first stack that fits can change which entity survives (CAL-1652).
     merge_boxes: Map<i64, List<(i32, Aabb?)>> = Map<i64, List<(i32, Aabb?)>>()
@@ -1228,7 +1228,11 @@ pub struct Entities {
     // Live item entity IDs currently indexed in `sections` for O(1) empty-item short-circuits.
     item_in_section: OpenHashSet<i32> = OpenHashSet<i32>()
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
-    chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
+    // Parallel non-player section indices so non-player queries (`any_pushable_in`, `any_pickup_in`,
+    // `found_in` without `PLAYERS`) skip all players in O(1) while preserving exact section order.
+    non_player_sections: OpenHashMap<i64, List<i32>> = OpenHashMap<i64, List<i32>>()
+    non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
     // A crossing projectile queries nonlocal rows at their sections at the cut.
     // Sparse overlays record only sections/chunks mutated during a split tick.
     cut_active: bool = false
@@ -1283,6 +1287,7 @@ pub struct Entities {
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
+    non_mob_source_ids: List<i32> = List<i32>()
     /// Whether `refresh_entity_place` must refresh because a Cart or Cat was added, removed, or mutated.
     pub place_dirty: bool = true
     /// Monotonic generation bumped whenever an Item, Minecart, Boat, or chunk accessibility changes.
@@ -3114,6 +3119,41 @@ impl Entities {
     /// the players in any level, as `EntityReference` looks in any.
     pub fn responsible_sources(self, players: List<Follower>, online: List<(i64, i64)>) -> List<EventSource> {
         var out = List<EventSource>()
+        if not self.players_ride() and self.non_mob_source_ids.is_empty() and self.gone_sources.is_empty() {
+            return out
+        }
+        if not self.players_ride() {
+            for id in self.non_mob_source_ids {
+                let i = self.at.get(id) else continue
+                let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
+                var behind: (i64, i64)? = none
+                match e.value! {
+                    Entity.Arrow(a) => behind = a.owner,
+                    Entity.Thrown(p) => behind = p.owner,
+                    Entity.Fireball(b) => behind = b.owner,
+                    Entity.Item(it) => behind = it.thrower,
+                    Entity.Stand(a) => behind = match a.living.last_damage { some(d) => d.player, none => none },
+                    Entity.Hanging(h) => behind = h.last_damager,
+                    Entity.Knot(k) => behind = k.last_damager,
+                    _ => {},
+                }
+                let u = behind else continue
+                if not online.contains(u) {
+                    continue
+                }
+                var by = self.event_source(id)
+                by.responsible = some(u)
+                out.push(by)
+            }
+            for (source, u, at) in self.gone_sources {
+                if self.game_time - at < GONE_SOURCE_TICKS and online.contains(u) {
+                    var by = source
+                    by.responsible = some(u)
+                    out.push(by)
+                }
+            }
+            return out
+        }
         for i in 0..self.home.len() {
             let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
             // Its player, and whether they're an owner, found by UUID, not riding it.
@@ -6083,9 +6123,13 @@ impl Entities {
             Entity.Item(_) => {
                 self.hopper_gen += 1
                 self.item_ids.insert(id)
+                self.non_mob_source_ids.push(id)
             },
             Entity.Cart(_) => self.hopper_gen += 1,
             Entity.Boat(_) => self.hopper_gen += 1,
+            Entity.Arrow(_) | Entity.Thrown(_) | Entity.Fireball(_) | Entity.Stand(_) | Entity.Hanging(_) | Entity.Knot(_) => {
+                self.non_mob_source_ids.push(id)
+            },
             _ => {},
         }
         if is_chicken and not self.chicken_ids.contains(id) {
@@ -7315,8 +7359,13 @@ impl Entities {
 
     /// The chunks with entities or kept ones in them, `getAllChunksWithExistingSections`.
     pub fn chunks(self) -> List<ChunkPos> {
-        var out = List<ChunkPos>()
+        var keys = List<i64>()
         for (k, _) in self.chunk_sections {
+            keys.push(k)
+        }
+        keys.sort()
+        var out = List<ChunkPos>()
+        for k in keys {
             out.push(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
         }
         return out
@@ -13369,7 +13418,7 @@ impl Entities {
     // among the rest, whose box the caller tests (CAL-201).
     /// Zero-allocation check for any local mob, boat, or minecart intersecting `b` (excluding `except`).
     pub fn any_pushable_in(self, b: Aabb, except: i32) -> bool {
-        if self.chunk_sections.is_empty() {
+        if self.non_player_sections.is_empty() {
             return false
         }
         let x0 = section(b.min_x - 2.0)
@@ -13379,27 +13428,65 @@ impl Entities {
         let y1 = section(b.max_y + 0.0)
         let z1 = section(b.max_z + 2.0)
         let has_thrown = not self.thrown_off.is_empty()
-        let has_players = not self.players_in.is_empty()
         let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
         let all_local = self.running == none or self.commanding
+        if y0 == y1 {
+            for sx in x0..=x1 {
+                for sz in z0..=z1 {
+                    let key = pack(sx, y0, sz)
+                    let sec = self.non_player_sections.find(key) else continue
+                    let ck = ChunkPos { x: sx, z: sz }.pack()
+                    if not self.chunk_accessible(ck) {
+                        continue
+                    }
+                    for id in sec {
+                        if id == except or (has_thrown and self.thrown_off.contains(id)) {
+                            continue
+                        }
+                        let idx = self.at.get(id) else continue
+                        if not all_local and self.nonlocal(idx) {
+                            continue
+                        }
+                        let store = if plain_source { self.home[idx] } else { self.source(idx) }
+                        let e = self.stores[store].rows[self.offset[idx]] else continue
+                        match e.value! {
+                            Entity.Mob(mob) => {
+                                if mob_intersects(mob.living.body, b) {
+                                    return true
+                                }
+                            },
+                            Entity.Boat(boat) => {
+                                if mob_intersects(boat.body, b) {
+                                    return true
+                                }
+                            },
+                            Entity.Cart(cart) => {
+                                if mob_intersects(cart.body, b) {
+                                    return true
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+            return false
+        }
         for sx in x0..=x1 {
             for sz in z0..=z1 {
                 let ck = ChunkPos { x: sx, z: sz }.pack()
+                let secs = self.non_player_chunk_sections.find(ck) else continue
                 if not self.chunk_accessible(ck) {
                     continue
                 }
-                let secs = self.chunk_sections.find(ck) else continue
                 for key in secs {
                     let sy = i32.wrap((key << 44) >> 44)
                     if sy < y0 or sy > y1 {
                         continue
                     }
-                    let sec = self.sections.find(key) else continue
+                    let sec = self.non_player_sections.find(key) else continue
                     for id in sec {
                         if id == except or (has_thrown and self.thrown_off.contains(id)) {
-                            continue
-                        }
-                        if has_players and self.players_in.contains(id) {
                             continue
                         }
                         let idx = self.at.get(id) else continue
@@ -13435,7 +13522,7 @@ impl Entities {
 
     /// Zero-allocation check for any local item, orb, mob, or arrow intersecting `b`.
     pub fn any_pickup_in(self, b: Aabb) -> bool {
-        if self.chunk_sections.is_empty() {
+        if self.non_player_sections.is_empty() {
             return false
         }
         let x0 = section(b.min_x - 2.0)
@@ -13445,27 +13532,70 @@ impl Entities {
         let y1 = section(b.max_y + 0.0)
         let z1 = section(b.max_z + 2.0)
         let has_thrown = not self.thrown_off.is_empty()
-        let has_players = not self.players_in.is_empty()
         let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
         let all_local = self.running == none or self.commanding
+        if y0 == y1 {
+            for sx in x0..=x1 {
+                for sz in z0..=z1 {
+                    let key = pack(sx, y0, sz)
+                    let sec = self.non_player_sections.find(key) else continue
+                    let ck = ChunkPos { x: sx, z: sz }.pack()
+                    if not self.chunk_accessible(ck) {
+                        continue
+                    }
+                    for id in sec {
+                        if has_thrown and self.thrown_off.contains(id) {
+                            continue
+                        }
+                        let idx = self.at.get(id) else continue
+                        if not all_local and self.nonlocal(idx) {
+                            continue
+                        }
+                        let store = if plain_source { self.home[idx] } else { self.source(idx) }
+                        let e = self.stores[store].rows[self.offset[idx]] else continue
+                        match e.value! {
+                            Entity.Item(item) => {
+                                if mob_intersects(item.body, b) {
+                                    return true
+                                }
+                            },
+                            Entity.Orb(orb) => {
+                                if mob_intersects(orb.body, b) {
+                                    return true
+                                }
+                            },
+                            Entity.Mob(mob) => {
+                                if mob_intersects(mob.living.body, b) {
+                                    return true
+                                }
+                            },
+                            Entity.Arrow(arrow) => {
+                                if mob_intersects(arrow.body, b) {
+                                    return true
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+            return false
+        }
         for sx in x0..=x1 {
             for sz in z0..=z1 {
                 let ck = ChunkPos { x: sx, z: sz }.pack()
+                let secs = self.non_player_chunk_sections.find(ck) else continue
                 if not self.chunk_accessible(ck) {
                     continue
                 }
-                let secs = self.chunk_sections.find(ck) else continue
                 for key in secs {
                     let sy = i32.wrap((key << 44) >> 44)
                     if sy < y0 or sy > y1 {
                         continue
                     }
-                    let sec = self.sections.find(key) else continue
+                    let sec = self.non_player_sections.find(key) else continue
                     for id in sec {
                         if has_thrown and self.thrown_off.contains(id) {
-                            continue
-                        }
-                        if has_players and self.players_in.contains(id) {
                             continue
                         }
                         let idx = self.at.get(id) else continue
@@ -13513,7 +13643,12 @@ impl Entities {
         if not remote and kinds == 1 and self.item_in_section.is_empty() {
             return out
         }
-        if not remote and self.chunk_sections.is_empty() {
+        let non_player_only = not remote and (kinds & PLAYERS) == 0
+        if non_player_only {
+            if self.non_player_sections.is_empty() {
+                return out
+            }
+        } else if not remote and self.chunk_sections.is_empty() {
             return out
         }
         if remote and self.chunk_sections.is_empty() and self.cut_chunks_saved.is_empty() {
@@ -13526,7 +13661,7 @@ impl Entities {
         let y1 = section(b.max_y + 0.0)
         let z1 = section(b.max_z + 2.0)
         let has_thrown = not self.thrown_off.is_empty()
-        let has_players = if remote { not self.area_players.is_empty() } else { not self.players_in.is_empty() }
+        let has_players = if remote { not self.area_players.is_empty() } else if non_player_only { false } else { not self.players_in.is_empty() }
         let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
         let all_local = self.running == none or self.commanding
         let pos_z0 = if z0 < 0 { 0 } else { z0 }
@@ -13542,10 +13677,10 @@ impl Entities {
                 }
                 for sz in zs..=ze {
                     let ck = ChunkPos { x: sx, z: sz }.pack()
-                    if not self.chunk_accessible(ck) {
-                        continue
-                    }
                     if remote {
+                        if not self.chunk_accessible(ck) {
+                            continue
+                        }
                         if self.oracle != none {
                             _ = self.cut_chunk_list(ck, "found_in")
                         }
@@ -13558,11 +13693,35 @@ impl Entities {
                         }
                     } else if y0 == y1 and not merging {
                         let key = pack(sx, y0, sz)
-                        if let sec = self.sections.find(key) {
-                            self.scan_found_section(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                        if non_player_only {
+                            if let sec = self.non_player_sections.find(key) {
+                                if self.chunk_accessible(ck) {
+                                    self.scan_found_section(sec, b, except, kinds, false, has_thrown, false, plain_source, all_local, false, mut out)
+                                }
+                            }
+                        } else if let sec = self.sections.find(key) {
+                            if self.chunk_accessible(ck) {
+                                self.scan_found_section(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                            }
+                        }
+                    } else if non_player_only and not merging {
+                        let secs = self.non_player_chunk_sections.find(ck) else continue
+                        if not self.chunk_accessible(ck) {
+                            continue
+                        }
+                        for key in secs {
+                            let sy = i32.wrap((key << 44) >> 44)
+                            if sy < y0 or sy > y1 {
+                                continue
+                            }
+                            let sec = self.non_player_sections.find(key) else continue
+                            self.scan_found_section(sec, b, except, kinds, false, has_thrown, false, plain_source, all_local, false, mut out)
                         }
                     } else {
                         let secs = self.chunk_sections.find(ck) else continue
+                        if not self.chunk_accessible(ck) {
+                            continue
+                        }
                         for key in secs {
                             let sy = i32.wrap((key << 44) >> 44)
                             if sy < y0 or sy > y1 {
@@ -13615,11 +13774,21 @@ impl Entities {
 
     fn scan_found_section(self, sec: List<i32>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
         let want_players = (kinds & PLAYERS) != 0
+        let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.player_idx_ready
         for id in sec {
             if id == except or (has_thrown and self.thrown_off.contains(id)) {
                 continue
             }
-            if want_players and has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
+            if fast_local_player_push {
+                if let pi = self.player_idx_by_id.get(id) {
+                    if let pb = self.player_push_boxes[pi] {
+                        if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            out.push(id)
+                        }
+                    }
+                    continue
+                }
+            } else if want_players and has_players and (if remote { self.area_players.contains(id) } else { self.players_in.contains(id) }) {
                 if (self.remote_player(id) != none) == remote {
                     if filter_player_push and not remote and self.player_idx_ready {
                         if let pi = self.player_idx_by_id.get(id) {
@@ -14172,6 +14341,15 @@ impl Entities {
             }
         }
         self.arrow_ids.truncate(wa)
+        var wns: usize = 0
+        for i in 0..self.non_mob_source_ids.len() {
+            let cid = self.non_mob_source_ids[i]
+            if self.at.contains(cid) {
+                self.non_mob_source_ids[wns] = cid
+                wns += 1
+            }
+        }
+        self.non_mob_source_ids.truncate(wns)
         var wcr: usize = 0
         for i in 0..self.creaking_ids.len() {
             let cid = self.creaking_ids[i]
@@ -20903,12 +21081,16 @@ impl Entities {
     fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>) -> MobPause? {
         let id = a.living.body.id
         if not after_despawn {
-            if let lent = self.level_random.take() {
-                var r = lent
-                if r.taping() {
+            var is_taping = false
+            if let r = self.level_random {
+                is_taping = r.taping()
+            }
+            if is_taping {
+                if let lent = self.level_random.take() {
+                    var r = lent
                     r.site = "entities:{id}"
+                    self.level_random = some(r)
                 }
-                self.level_random = some(r)
             }
             let nearest = self.nearest_to_mob(a, players)
             if a.check_despawn(self.peaceful, nearest) {
@@ -26863,7 +27045,8 @@ impl Entities {
     }
 
     fn into_section(mut self, id: i32, key: i64) {
-        if self.journaling and not self.players_in.contains(id) {
+        let is_player = self.players_in.contains(id) or self.area_players.contains(id)
+        if self.journaling and not is_player {
             self.journal_moved.insert(section_chunk(key).pack())
         }
         self.save_cut_section(key)
@@ -26880,6 +27063,20 @@ impl Entities {
             }
         }
         self.sections[key].push(id)
+        if not is_player {
+            if not self.non_player_sections.contains(key) {
+                self.non_player_sections.insert(key, List<i32>())
+                let k = section_chunk(key).pack()
+                if not self.non_player_chunk_sections.contains(k) {
+                    self.non_player_chunk_sections.insert(k, List<i64>())
+                }
+                self.non_player_chunk_sections[k].push(key)
+                if self.non_player_chunk_sections[k].len() > 1 {
+                    self.non_player_chunk_sections[k].sort()
+                }
+            }
+            self.non_player_sections[key].push(id)
+        }
         self.section_of.insert(id, key)
         if self.is_item(id) {
             self.item_in_section.insert(id)
@@ -26899,7 +27096,8 @@ impl Entities {
         if not self.sections.contains(key) {
             return
         }
-        if self.journaling and not self.players_in.contains(id) {
+        let is_player = self.players_in.contains(id) or self.area_players.contains(id)
+        if self.journaling and not is_player {
             self.journal_moved.insert(section_chunk(key).pack())
         }
         // Preserve arrival order without allocating another list for every merge.
@@ -26933,6 +27131,35 @@ impl Entities {
                     _ = self.chunk_sections.remove(k)
                 } else {
                     self.chunk_sections.insert(k, left)
+                }
+            }
+        }
+        if self.non_player_sections.contains(key) {
+            var np_index = 0usize
+            for other in self.non_player_sections[key] {
+                if other == id {
+                    break
+                }
+                np_index += 1
+            }
+            if np_index < self.non_player_sections[key].len() {
+                _ = self.non_player_sections[key].remove(np_index)
+            }
+            if self.non_player_sections[key].is_empty() {
+                _ = self.non_player_sections.remove(key)
+                let k = section_chunk(key).pack()
+                if self.non_player_chunk_sections.contains(k) {
+                    var left = List<i64>()
+                    for other in self.non_player_chunk_sections[k] {
+                        if other != key {
+                            left.push(other)
+                        }
+                    }
+                    if left.is_empty() {
+                        _ = self.non_player_chunk_sections.remove(k)
+                    } else {
+                        self.non_player_chunk_sections.insert(k, left)
+                    }
                 }
             }
         }
