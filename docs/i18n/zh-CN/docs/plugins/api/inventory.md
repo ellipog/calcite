@@ -68,7 +68,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_open_virtual
 
-打开不关联任何方块的容器界面。点击以 `inventory_click` 事件发送给插件。
+将不关联方块的箱子、铁砧或漏斗界面加入待打开队列。点击会触发 `inventory_click`，但不会移动物品。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | 菜单类型。 |
 | `title` | `bytes` | 采用 NBT 文本组件的标题。 |
 
-结果： [`handle:inventory`](README.md#handles). 容器的物品栏。
+结果： [`handle:inventory`](README.md#handles). 容器的物品栏，可在当前调用中写入。
 
 ## item_make
 
@@ -92,7 +92,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+| 72 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+| 73 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);

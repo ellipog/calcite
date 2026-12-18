@@ -192,8 +192,8 @@ The kinds of packet-only objects.
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
 | `hologram` | 2 | Lines of text floating at a position. |
 | `boss_bar` | 3 | A boss bar. |
-| `scoreboard` | 4 | A sidebar, list or below-name objective, or a team, shown without changing the world's scoreboard. |
-| `tab_list` | 5 | A synthetic entry or header and footer in the player's tab list. |
+| `scoreboard` | 4 | A sidebar with configurable scores, a list or below-name objective, or a team with viewer-side rules, without changing the world's scoreboard. |
+| `tab_list` | 5 | A synthetic entry, header and footer, or a set of players hidden from this viewer's tab list. |
 | `dialog` | 6 | A dialog screen. |
 | `camera` | 7 | A camera position the player sees from. |
 | `world_border` | 8 | A world border shown to the player alone. |

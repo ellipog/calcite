@@ -94,6 +94,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `global` | 2 | `GlobalCtx` | 単一スレッドで動くグローバルフェーズです。ロードとアンロード、`@every` タイマー、グローバルインスタンスへのメッセージ、コンソールコマンドを処理します。リージョンとはメッセージを通じてのみ通信します。 |
 | `worldgen` | 3 | `WorldgenCtx` | チャンクのワーカースレッドで生成ステージやチャンクストレージの呼び出しを処理します。状態を持たず、ワールドシード、プラグイン、チャンク、ステージからシードを決めるため、順不同かつ並列に実行できます。 |
 | `net` | 4 | `NetCtx` | 接続のネットワーク処理です。リージョンのティック前または外で、ステータスの ping、ログイン、設定、生パケット、カスタムペイロードを処理します。 |
+| `storage` | 5 | `StorageCtx` | 固定されたプロバイダーインスタンスのストレージワーカーです。ストアハンドルは他の呼び出しでは無効です。 |
 
 ## コンテキストトークン {#context-tokens}
 
@@ -132,7 +133,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `dynamic_worlds` | 2 | 1.0 | 実行時にワールドを作成、アンロードします。カスタムの生成器とチャンクストレージが使えます。 |
 | `custom_registries` | 3 | 1.0 | ワールドの読み込み前に、カスタムのブロック、ブロック状態、アイテム、データコンポーネント、エンティティ、ブロックエンティティ、流体、メニュー、レシピ、パーティクル、サウンドを登録します。 |
 | `providers` | 4 | 1.0 | 置き換え可能なゲームシステムを登録します。モブ AI、経路探索、スポーン、戦闘、物理、ブロックルール、戦利品、レシピ、取引、チャンクストレージ、認証、権限、プレイヤー別の表示が含まれます。 |
-| `virtual` | 5 | 1.0 | 指定したプレイヤーにパケットだけで表示するオブジェクトです。仮想ブロックとエンティティ、ホログラム、ボスバー、サイドバーのスコアボード、チーム、Tab リストのエントリ、カメラ、プレイヤー個別のワールド境界に対応します。他の種類と `inventory_open_virtual` は `unsupported` を返します。 |
+| `virtual` | 5 | 1.0 | 指定したプレイヤーにパケットだけで表示するオブジェクトです。仮想ブロックとエンティティ、ホログラム、ボスバー、サイドバーのスコアボード、チーム、Tab リストのエントリ、カメラ、プレイヤー個別のワールド境界に対応します。他の種類は `unsupported` を返します。 |
 | `async_io` | 6 | 1.0 | ティック外の HTTP、プラグインのフォルダー内のファイル、プラグインごとの SQLite データベース、ソケットです。結果は記録対象の入力としてティックに入ります（D21）。 |
 | `raw_packets` | 7 | 1.0 | プロトコルバージョンに依存する生パケットとハンドシェイクへのアクセスです。使用するプラグインは `plugin.toml` に `protocol` 範囲を宣言します。 |
 | `modded_clients` | 8 | 1.0 | クライアント MOD のサーバー側移植向けの設定タスク、カスタムペイロードチャンネル、接続単位のレジストリ再割り当てです。 |
@@ -163,7 +164,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `sockets` | 14 | いいえ | TCP、UDP、WebSocket 接続を開きます。 |
 | `raw_packets` | 15 | いいえ | クライアントが送受信する生パケットの読み取り、変更、キャンセル、生パケットの送信、ハンドシェイクの変更を行います。 |
 | `auth` | 16 | いいえ | 認証プロバイダーとしてログインを判定します。 |
-| `modded_clients` | 17 | いいえ | カスタムペイロードのチャンネルと設定タスクを登録し、カスタムペイロードを送信し、接続ごとにレジストリ ID を再割り当てします。また、MOD 入りのクライアントだけに表示される `base` のないアイテムや、バニラのクライアントにはサーバーと異なる形で表示されるブロックを登録します。 |
+| `modded_clients` | 17 | いいえ | カスタムペイロードのチャンネルと設定タスクを登録し、カスタムペイロードを送信し、接続ごとにレジストリ ID を再割り当てします。また、MOD 入りのクライアントだけに表示される `base` のないアイテムや、バニラのクライアントにはサーバーと異なる形で表示されるブロック、バニラの `template` と寸法が異なるエンティティを登録します。 |
 | `session_op` | 18 | いいえ | オンラインプレイヤーのオペレーターレベルを切断まで上書きします。信頼済みプラグインでも明示的な許可が必要です。 |
 | `management_rpc` | 19 | いいえ | 管理サーバーの JSON-RPC API にメソッドを登録します。クライアントは管理用シークレットで呼び出します。 |
 
@@ -177,14 +178,14 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
-| `persistence` | `data_read`, `data_write`, `data_remove` |
+| `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
 | `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |

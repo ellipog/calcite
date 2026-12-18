@@ -1,15 +1,23 @@
 module plugin.virtual_hud
 
-import chat.component.{Component}
-import nbt.tag.{Accounter, read_any}
+import chat.component.{Component, Style}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag as WireTag, read_any}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST}
 import plugin.storage.{fits_depth, fits_payload}
-import protocol.play.{BossShown}
+import protocol.play.{BossShown, NumberFormat}
 import std.nbt.{Tag, encode_any}
 
 pub struct Sidebar {
     pub title: Component
-    pub lines: List<Component>
+    pub lines: List<SidebarLine>
+    pub explicit: bool
+}
+
+pub struct SidebarLine {
+    pub label: Component
+    pub score: i32
+    pub format: NumberFormat? = none
 }
 
 pub struct PlayerScores {
@@ -29,6 +37,9 @@ pub struct TeamView {
     pub suffix: Component
     pub color: i32?
     pub members: List<String>
+    pub name_tags: i32
+    pub collision: i32
+    pub options: i8
 }
 
 pub struct TabEntry {
@@ -44,6 +55,7 @@ pub enum HudView {
     Team(TeamView)
     Tab(TabEntry)
     TabText(TabText)
+    TabHidden(List<Uuid>)
 }
 
 pub struct Hud {
@@ -56,18 +68,21 @@ pub fn hud_kind(kind: u32) -> bool {
     return kind == VIRTUAL_KIND_BOSS_BAR or kind == VIRTUAL_KIND_SCOREBOARD or kind == VIRTUAL_KIND_TAB_LIST
 }
 
-fn text(tag: Tag) -> Component ! i32 {
+fn wire_tag(tag: Tag) -> WireTag ! i32 {
     var size = 1usize
     if not fits_depth(tag, 32) or not fits_payload(tag, mut size) { fail STATUS_BAD_ARGUMENT }
     var bytes = List<u8>()
     encode_any(tag, mut bytes)
     var at = 0usize
     var budget = Accounter.with_quota(2097152)
-    let t = match read_any(bytes, mut at, mut budget) {
+    return match read_any(bytes, mut at, mut budget) {
         ok(t) => t,
         err(_) => fail STATUS_BAD_ARGUMENT,
     }
-    return match Component.from_nbt(t) {
+}
+
+fn text(tag: Tag) -> Component ! i32 {
+    return match Component.from_nbt(try wire_tag(tag)) {
         ok(c) => c,
         err(_) => fail STATUS_BAD_ARGUMENT,
     }
@@ -103,17 +118,70 @@ fn mode_of(m: LinkedMap<String, Tag>, default: str) -> String ! i32 {
     fail STATUS_BAD_ARGUMENT
 }
 
+fn choice(m: LinkedMap<String, Tag>, key: str, names: List<str>) -> i32 ! i32 {
+    let t = m.find(String(key)) else return 0
+    let Tag.String(s) = t else fail STATUS_BAD_ARGUMENT
+    for (i, name) in names.enumerate() {
+        if s == name { return i32.wrap(i) }
+    }
+    fail STATUS_BAD_ARGUMENT
+}
+
+fn flag(m: LinkedMap<String, Tag>, key: str) -> bool ! i32 {
+    let t = m.find(String(key)) else return false
+    let Tag.Byte(b) = t else fail STATUS_BAD_ARGUMENT
+    if b != 0 and b != 1 { fail STATUS_BAD_ARGUMENT }
+    return b == 1
+}
+
+fn number_format(tag: Tag) -> NumberFormat ! i32 {
+    let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    match try mode_of(m, "blank") {
+        "blank" => {
+            if not allowed(m, ["mode"]) { fail STATUS_BAD_ARGUMENT }
+            return NumberFormat { kind: 0 }
+        },
+        "styled" => {
+            if not allowed(m, ["mode", "style"]) { fail STATUS_BAD_ARGUMENT }
+            let raw = m.find(String("style")) else fail STATUS_BAD_ARGUMENT
+            let WireTag.Compound(fields) = try wire_tag(raw.copy()) else fail STATUS_BAD_ARGUMENT
+            let ok(style) = Style.from_nbt(fields) else fail STATUS_BAD_ARGUMENT
+            var encoded = JavaHashMap<String, WireTag>()
+            style.write_nbt(mut encoded)
+            return NumberFormat { kind: 1, payload: some(WireTag.Compound(encoded)) }
+        },
+        "fixed" => {
+            if not allowed(m, ["mode", "text"]) { fail STATUS_BAD_ARGUMENT }
+            return NumberFormat { kind: 2, payload: some((try title(m, "text")).to_nbt()) }
+        },
+        _ => fail STATUS_BAD_ARGUMENT,
+    }
+}
+
 fn board(m: LinkedMap<String, Tag>) -> HudView ! i32 {
     let mode = try mode_of(m, "sidebar")
     if mode == "sidebar" {
-        if not allowed(m, ["mode", "title", "lines"]) { fail STATUS_BAD_ARGUMENT }
-        var lines = List<Component>()
+        if not allowed(m, ["mode", "title", "lines", "entries"]) { fail STATUS_BAD_ARGUMENT }
+        var lines = List<SidebarLine>()
         if let t = m.find(String("lines")) {
             let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
             if list.len() > 15 { fail STATUS_BAD_ARGUMENT }
-            for line in list { lines.push(try text(line.copy())) }
+            for (i, line) in list.enumerate() {
+                lines.push(SidebarLine { label: try text(line.copy()), score: 15 - i32.wrap(i) })
+            }
         }
-        return HudView.Sidebar(Sidebar { title: try title(m, "title"), lines: lines })
+        if let t = m.find(String("entries")) {
+            let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
+            if list.len() > 15 { fail STATUS_BAD_ARGUMENT }
+            for entry in list {
+                let Tag.Compound(e) = entry else fail STATUS_BAD_ARGUMENT
+                if not allowed(e, ["label", "score", "number_format"]) { fail STATUS_BAD_ARGUMENT }
+                let Tag.Int(score) = e.find(String("score")) else fail STATUS_BAD_ARGUMENT
+                let format = if let f = e.find(String("number_format")) { some(try number_format(f.copy())) } else { none }
+                lines.push(SidebarLine { label: try title(e, "label"), score: score, format: format })
+            }
+        }
+        return HudView.Sidebar(Sidebar { title: try title(m, "title"), lines: lines, explicit: m.contains(String("entries")) })
     }
     if mode == "list" or mode == "below_name" {
         if not allowed(m, ["mode", "title", "scores"]) { fail STATUS_BAD_ARGUMENT }
@@ -129,7 +197,7 @@ fn board(m: LinkedMap<String, Tag>) -> HudView ! i32 {
         }
         return HudView.Scores(PlayerScores { slot: if mode == "list" { 0 } else { 2 }, title: try title(m, "title"), scores: scores })
     }
-    if mode != "team" or not allowed(m, ["mode", "title", "prefix", "suffix", "color", "members"]) { fail STATUS_BAD_ARGUMENT }
+    if mode != "team" or not allowed(m, ["mode", "title", "prefix", "suffix", "color", "members", "name_tag_visibility", "collision_rule", "friendly_fire", "see_friendly_invisibles"]) { fail STATUS_BAD_ARGUMENT }
     var members = List<String>()
     if let t = m.find(String("members")) {
         let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
@@ -141,7 +209,10 @@ fn board(m: LinkedMap<String, Tag>) -> HudView ! i32 {
         }
     }
     let color = try integer(m, "color", -1, -1, 15)
-    return HudView.Team(TeamView { name: try title(m, "title"), prefix: try title(m, "prefix", false), suffix: try title(m, "suffix", false), color: if color == -1 { none } else { some(color) }, members: members })
+    let name_tags = try choice(m, "name_tag_visibility", ["always", "never", "hideForOtherTeams", "hideForOwnTeam"])
+    let collision = try choice(m, "collision_rule", ["always", "never", "pushOtherTeams", "pushOwnTeam"])
+    let options = (if try flag(m, "friendly_fire") { 1i8 } else { 0i8 }) | (if try flag(m, "see_friendly_invisibles") { 2i8 } else { 0i8 })
+    return HudView.Team(TeamView { name: try title(m, "title"), prefix: try title(m, "prefix", false), suffix: try title(m, "suffix", false), color: if color == -1 { none } else { some(color) }, members: members, name_tags: name_tags, collision: collision, options: options })
 }
 
 fn tab(m: LinkedMap<String, Tag>) -> HudView ! i32 {
@@ -154,12 +225,34 @@ fn tab(m: LinkedMap<String, Tag>) -> HudView ! i32 {
             if not allowed(m, ["mode", "header", "footer"]) { fail STATUS_BAD_ARGUMENT }
             return HudView.TabText(TabText { header: try title(m, "header", false), footer: try title(m, "footer", false) })
         },
+        "hidden_players" => {
+            if not allowed(m, ["mode", "players"]) { fail STATUS_BAD_ARGUMENT }
+            var players = List<Uuid>()
+            if let t = m.find(String("players")) {
+                let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
+                if list.len() > 64 { fail STATUS_BAD_ARGUMENT }
+                for v in list {
+                    let Tag.String(s) = v else fail STATUS_BAD_ARGUMENT
+                    let id = Uuid.parse(s.copy()) else fail STATUS_BAD_ARGUMENT
+                    if players.contains(id) { fail STATUS_BAD_ARGUMENT }
+                    players.push(id)
+                }
+            }
+            return HudView.TabHidden(players)
+        },
         _ => fail STATUS_BAD_ARGUMENT,
     }
 }
 
 pub fn read_hud(kind: u32, fields: LinkedMap<String, Tag>, old: Hud?, most: usize) -> Hud ! i32 {
     var m = if let before = old { before.fields.copy() } else { LinkedMap<String, Tag>() }
+    if kind == VIRTUAL_KIND_SCOREBOARD {
+        let lines = fields.contains(String("lines"))
+        let entries = fields.contains(String("entries"))
+        if lines and entries { fail STATUS_BAD_ARGUMENT }
+        if lines { _ = m.remove(String("entries")) }
+        if entries { _ = m.remove(String("lines")) }
+    }
     for (key, value) in fields { m.insert(key.copy(), value.copy()) }
     let tag = Tag.Compound(m.copy())
     var size = 1usize

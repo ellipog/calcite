@@ -12,9 +12,11 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.chunk.{ChunkData, ChunkError, ChunkFormat, LoadCache}
+import storage.chunk.{ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, SaveCache, join_chunk_sections}
 import storage.regions.{is_old_chunk}
-import world.chunk.{BlockStates}
+import storage.rescue.{frame, read_section_record, section_record, spatial_key}
+import storage.section_delta.{SectionResult}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.pos.{ChunkPos}
 
 fn check(got: String, want: String, what: String) {
@@ -115,6 +117,12 @@ fn same_bytes(f: ChunkFormat, snbt: String, what: String) {
     var direct = List<u8>()
     b.write_bytes(f, mut direct)!
     check("{direct == tree} {direct.len()}", "true {tree.len()}", "{what}: written straight")
+
+    let c = read(f, snbt, mut lines)! else panic("{what}: no chunk")
+    var cache = SaveCache.new()
+    let split = c.write_sections_cached(f, mut cache)!
+    let joined = join_chunk_sections(split)
+    check("{joined == tree} {joined.len()}", "true {tree.len()}", "{what}: split sections")
 }
 
 pub fn main() {
@@ -157,7 +165,7 @@ pub fn main() {
         Tag.Compound(tags) => {
             let dropped = not tags.contains("entities") and not tags.contains("extra")
             check("{dropped}", "true", "what's dropped")
-            check(tags["DataVersion"].to_snbt(), "5136", "the data version")
+            check(tags["DataVersion"].to_snbt(), "5141", "the data version")
             check(tags["yPos"].to_snbt(), "-4", "the lowest section")
         },
         _ => panic("not a compound"),
@@ -193,7 +201,7 @@ pub fn main() {
     // is_old_chunk threshold 5122 (26.4).
     let old_v = match parse_compound("\{DataVersion: 5121\}")! { Tag.Compound(m) => m, _ => panic("not compound") }
     let new_v = match parse_compound("\{DataVersion: 5122\}")! { Tag.Compound(m) => m, _ => panic("not compound") }
-    let new_blend = match parse_compound("\{DataVersion: 5136, blending_data: \{min_section: -4, max_section: 20\}\}")! { Tag.Compound(m) => m, _ => panic("not compound") }
+    let new_blend = match parse_compound("\{DataVersion: 5141, blending_data: \{min_section: -4, max_section: 20\}\}")! { Tag.Compound(m) => m, _ => panic("not compound") }
     check("{is_old_chunk(old_v)} {is_old_chunk(new_v)} {is_old_chunk(new_blend)}", "true false true", "is_old_chunk 5122")
 
     // A palette entry that isn't a block is air, logged.
@@ -213,7 +221,35 @@ pub fn main() {
     check(thrown(f, "\{status: \"minecraft:full\", sections: [\{Y: 0b, biomes: \{palette: []\}\}]\}"), "IllegalStateException: Missing Palette entry for id 0.", "no biomes in the palette")
     // Direct binary NBT decoding (`parse_bytes` + `parse_proto_bytes` + `LoadCache`, CAL-72).
     test_parse_bytes(f)
+    section_save(f, stone)
     print("ok")
+}
+
+fn section_save(f: ChunkFormat, stone: u32) {
+    let table = BlockStates.new([], [], 1)
+    var chunk = Chunk.new(table, -64, 24, f.plains)
+    let pos = ChunkPos { x: 0, z: 0 }
+    var cache = SaveCache.new()
+    var base = ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24)).write_sections_cached(f, mut cache)!
+    base.revision = 1
+    assert(chunk.set_block(table, 0, 0, 0, stone) == some(AIR_STATE))
+    let changed = ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24)).write_sections_cached(f, mut cache)!
+    let delta = base.change(changed, 2, false)!
+    assert(not delta.snapshot and delta.sections.len() == 1 and delta.sections[0].0 == 4)
+    let retry = base.change(changed, 2, true)!
+    let key = spatial_key(String("region"), pos)
+    let record = section_record(key.copy(), 1, delta)!
+    let snapshot = section_record(key.copy(), 1, retry)!
+    let framed = frame(1, 1, [record.copy()])
+    assert(framed.len() == 28 + 15 + key.len() + record.payload.len())
+    assert(framed.len() < frame(1, 1, [snapshot]).len())
+    assert(base.apply(read_section_record(record)!)! == SectionResult.Applied)
+    assert(base.sections == changed.sections and base.metadata == changed.metadata)
+
+    var timed = ChunkData.generated_for_save(f, pos, chunk, ChunkRest.empty(24))
+    timed.inhabited_time = 10
+    let metadata = base.change(timed.write_sections_cached(f, mut cache)!, 3, false)!
+    assert(metadata.sections.is_empty() and metadata.metadata.len() == 1 and metadata.metadata[0].0 == "InhabitedTime")
 }
 
 fn snbt_to_nbt(snbt: String) -> List<u8> {

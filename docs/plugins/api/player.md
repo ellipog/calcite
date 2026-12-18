@@ -653,7 +653,7 @@ Sends title timings, then the subtitle and title, to one player after a successf
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.1 | region | none | `core` | version-resilient |
+| 185 | 1.1 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
@@ -676,7 +676,7 @@ Clears one player's title and subtitle after a successful call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.1 | region | none | `core` | version-resilient |
+| 186 | 1.1 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
@@ -695,7 +695,7 @@ Reads a player's food level and saturation, including changes staged by this cal
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 180 | 1.1 | region | none | `core` | version-resilient |
+| 187 | 1.1 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -713,7 +713,7 @@ Sets food and saturation after a successful call and synchronizes the client. Do
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 181 | 1.1 | region | `world_write` | `core` | version-resilient |
+| 188 | 1.1 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
@@ -733,7 +733,7 @@ Opens a written book for one player after a successful call without changing the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 182 | 1.1 | region | `virtual` | `core` | version-resilient |
+| 189 | 1.1 | region | `virtual` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);

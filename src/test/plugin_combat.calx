@@ -30,12 +30,12 @@ import plugin.block_rules.{RULE_OPS}
 import plugin.combat.{COMBAT_NAMED, COMBAT_RUNS, SOURCE_BYPASSES_ARMOR, SOURCE_BYPASSES_COOLDOWN, SOURCE_BYPASSES_EFFECTS, SOURCE_BYPASSES_ENCHANTMENTS, SOURCE_BYPASSES_RESISTANCE}
 import plugin.combat.{answer_in_range, cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, vanilla_answer}
 import plugin.host.{CLAIM_OPS, mob_handle, named_claim_ops}
-import plugin.abi_v1.{PROVIDER_FLUID_RULES}
+import plugin.abi_v1.{PROVIDER_FLUID_RULES, PROVIDER_PATHFINDING}
 import plugin.loader.{Notice}
 import plugin.notices.{entries, why}
 import plugin.worldgen_selection.{Claim, Claimant, Selection}
 import protocol.ids.{packet_names}
-import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem}
+import protocol.play.{ClientboundAnimate, ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import random.source.{RandomSource}
@@ -44,7 +44,7 @@ import server.link.{Link}
 import server.log.{Level, Look}
 import std.bytes.{put_f32_le, put_f64_le, put_u32_le, put_u64_le}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
@@ -80,22 +80,23 @@ fn u32_bytes(v: u32) -> List<u8> {
 }
 
 // The server's op IDs, outcomes and push kinds are the ABI's, the ops a worker's turn can reach
-// are the three a hurt or a push asks, which are the ops the server runs, the ops a `combat` claim
+// are the three a hurt or a push asks; the ops a `combat` claim
 // can be limited to are the four the ABI names, only routed op-specific claims name ops, and
 // the layouts and inputs are the sizes the ABI says.
 fn ids() {
     assert(COMBAT_DAMAGE == PROVIDER_COMBAT_OP_DAMAGE and COMBAT_COOLDOWN == PROVIDER_COMBAT_OP_INVULNERABILITY and COMBAT_KNOCKBACK == PROVIDER_COMBAT_OP_KNOCKBACK, "op IDs")
-    assert(COMBAT_NAMED == 15 and named_claim_ops(PROVIDER_COMBAT) == some(15u32) and CLAIM_OPS.len() == 5, "the ops a claim can be limited to")
+    assert(COMBAT_NAMED == 15 and named_claim_ops(PROVIDER_COMBAT) == some(15u32) and CLAIM_OPS.len() == 6, "the ops a claim can be limited to")
     assert(named_claim_ops(PROVIDER_FLUID_RULES) == some(3u32), "fluid rule op mask")
-    assert(named_claim_ops(PROVIDER_SPAWNING) == some(3u32), "spawning names natural and special")
+    assert(named_claim_ops(PROVIDER_SPAWNING) == some(31u32), "spawning names natural, special, spawner block, trial spawner, and caps")
     assert(named_claim_ops(PROVIDER_TRADES) == some(1u32), "trade offer op mask")
+    assert(named_claim_ops(PROVIDER_PATHFINDING) == some(3u32), "pathfinding op mask")
     for kind in 0..PROVIDER_COUNT {
-        assert(kind == PROVIDER_COMBAT or kind == PROVIDER_BLOCK_RULES or kind == PROVIDER_FLUID_RULES or kind == PROVIDER_SPAWNING or kind == PROVIDER_TRADES or named_claim_ops(kind) == none, "provider kind {kind} names ops")
+        assert(kind == PROVIDER_COMBAT or kind == PROVIDER_BLOCK_RULES or kind == PROVIDER_FLUID_RULES or kind == PROVIDER_SPAWNING or kind == PROVIDER_TRADES or kind == PROVIDER_PATHFINDING or named_claim_ops(kind) == none, "provider kind {kind} names ops")
     }
     assert(HIT_IGNORE == HIT_COOLDOWN_IGNORE and HIT_EXCESS == HIT_COOLDOWN_EXCESS and HIT_FULL == HIT_COOLDOWN_FULL, "outcomes")
     assert(KNOCK_HURT == KNOCKBACK_KIND_HURT and KNOCK_ATTACK == KNOCKBACK_KIND_ATTACK and KNOCK_SWEEP == KNOCKBACK_KIND_SWEEP, "push kinds")
     assert(KNOCK_SHIELD == KNOCKBACK_KIND_SHIELD and KNOCK_PROJECTILE == KNOCKBACK_KIND_PROJECTILE and KNOCK_EXPLOSION == KNOCKBACK_KIND_EXPLOSION, "push kinds")
-    assert(WORKER_COMBAT_OPS == 13 and COMBAT_RUNS == 13, "the worker ops {WORKER_COMBAT_OPS} and the ops run {COMBAT_RUNS}")
+    assert(WORKER_COMBAT_OPS == 13 and COMBAT_RUNS == 15, "the worker ops {WORKER_COMBAT_OPS} and the ops run {COMBAT_RUNS}")
     assert(DAMAGE_SOURCE_SIZE == 56 and DAMAGE_IN_SIZE == 28 and COOLDOWN_IN_SIZE == 12 and COOLDOWN_OUT_SIZE == 8, "layout sizes")
     assert(KNOCKBACK_IN_SIZE == 48 and VEC3_SIZE == 24, "push layout sizes")
     let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
@@ -143,7 +144,7 @@ fn vanilla_answers() {
         let got = damage_answer(answer ?? []) ?? -1.0f32
         assert((got - expected).abs() < 0.0001f32, "vanilla's damage of {r.amount} left {got}, not {expected}")
         assert(vanilla_answer(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy()) == none, "a damage input as invulnerability's")
-        assert(vanilla_answer(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, input.copy()) == none, "an op the server doesn't run")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, input.copy()) == none, "a damage input as attack strength's")
         assert(vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input[0..input.len() - 1]) == none, "a short input")
     }
     // A hit while more than 10 ticks of the cooldown are left counts only past the last hurt's
@@ -227,13 +228,13 @@ fn answers() {
         assert(knockback_answer(out.copy()) == expected, "push answer {out}: {knockback_answer(out.copy())}")
     }
     // A layer's answer is held to the same as the first layer's, read against the op's whole
-    // input, and an op this server doesn't run has none in range.
+    // input.
     let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
     let hurt = damage_input(victim, DamageSource {}, Reductions { amount: 4.0f32 })
     for (out, expected) in damages {
         assert(answer_in_range(PROVIDER_COMBAT_OP_DAMAGE, hurt.copy(), out.copy()) == (expected != none), "damage answer {out} in range")
     }
-    assert(not answer_in_range(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, hurt.copy(), f32_bytes(1.0f32)), "an answer to an op not run")
+    assert(not answer_in_range(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, hurt.copy(), f32_bytes(1.0f32)), "a damage answer as attack strength's")
     for (outcome, ticks, amount, last, expected) in cooldowns {
         let input = cooldown_input(victim, DamageSource {}, amount, last, 15)
         let out = CooldownOut { outcome: outcome, cooldown: ticks }.encode()
@@ -494,8 +495,8 @@ fn refused(notices: List<Notice>, name: str) {
 
 // What claims and limits give at a plugin's load, a limit on a `mob_ai` claim, whose kind names
 // no ops, `unsupported`, and on a `block_rules` claim, whose kind names ops 0 to 2, `ok`, but
-// `bad_argument` for op 3 (CAL-2203); no line for a `*` claim limited to an op the server doesn't
-// run, which no type's chains call; the lamp claim appears only in the random tick chain; and
+// `bad_argument` for op 3 (CAL-2203); no line for a `*` claim limited to an op a mob worker doesn't
+// run; the lamp claim appears only in the random tick chain; and
 // for one that keeps every mob off the workers, a line in each language, its chains calling it.
 fn loads(dir: String, plugins: String) {
     var ops = mob_host(dir.copy(), join(plugins.copy(), "combat-ops"), String("ops"), 5000, 1000, false, false)
@@ -517,7 +518,8 @@ fn loads(dir: String, plugins: String) {
     let limited = ops.combat_chains()
     assert(limited.len() == 1 and limited[0].0 == "*", "cops's chains: {limited.len()}")
     for op in 0..limited[0].1.len() {
-        assert(limited[0].1[op].is_empty(), "cops's claim is in op {op}'s chain")
+        let want = if op == usize(PROVIDER_COMBAT_OP_ATTACK_STRENGTH) { 1usize } else { 0usize }
+        assert(limited[0].1[op].len() == want, "cops's claim in op {op}'s chain")
     }
     var every = mob_host(dir, join(plugins, "combat-vanilla"), String("every"), 5000, 1000, false, false)
     let told = every.take_notices()
@@ -1392,7 +1394,7 @@ fn waves(v: Vanilla, dir: String, plugins: String?, name: str) -> usize {
 
 // Pigs in two areas run on workers side by side with no plugin, with a `*` claim limited to an op
 // no worker's turn reaches, and with a claim of every op on `*` whose plugin's pig claim asks
-// none this server runs, but a claim of every op on pigs, or on `*` alone, keeps them on the
+// none a pig runs, but a claim of every op on pigs, or on `*` alone, keeps them on the
 // server's thread.
 fn worker_waves(v: Vanilla, dir: String, plugins: String) {
     let plain = waves(v, dir.copy(), none, "waves")
@@ -1405,6 +1407,53 @@ fn worker_waves(v: Vanilla, dir: String, plugins: String) {
     assert(pigs <= 1, "a claim of every op on pigs let {pigs} pigs' turns run side by side")
     let every = waves(v, dir, some(join(plugins, "combat-vanilla")), "waves-vanilla")
     assert(every <= 1, "a `*` claim of every op let {every} pigs' turns run side by side")
+}
+
+fn strength_fight(v: Vanilla, dir: String, folder: String, wasm: bool) {
+    let name = if wasm { "strength-wasm" } else { "strength" }
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, folder, name, 5000, 1000, false, false, wasm: wasm)
+    refused(host.take_notices(), name)
+    host.bind_registries(v.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("forceload add -16 -16 31 31"))
+    for _ in 0..20 { rig.tick() }
+    let now = rig.game_time()
+    let c = rig.join(String("Fighter"), some(now + 20))
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter 4.5 -60 2.5 90 0"))
+    rig.accept_pending(c)
+    rig.console(String(#"summon pig 2.5 -60 2.5 {NoAI:1b,PersistenceRequired:1b,Tags:["strength"]}"#))
+    rig.console(String(#"summon pig 2.5 -60 3.5 {NoAI:1b,PersistenceRequired:1b,Tags:["swept"]}"#))
+    rig.console(String("attribute Fighter minecraft:sweeping_damage_ratio base set 0.25"))
+    let target = tagged_id(rig.server, "strength")
+    let other = tagged_id(rig.server, "swept")
+    assert(health_of(rig, target) == 10.0f32)
+    assert(health_of(rig, other) == 10.0f32)
+    for _ in 0..10 { rig.tick() }
+    rig.clients[c].play_bytes = some([])
+    rig.send(c, packet(ServerboundAttack { entity_id: target }, State.Play))
+    rig.tick()
+    var f = Fight {}
+    heard(mut rig, mut f, 1)
+    assert(f.logs.contains(String("1 cstrength replaced prepared strength")), "{name}: {f.logs}, faults {faults_of(f.notices, String("cstrength"))}")
+    assert(health_of(rig, target) == 2.0f32, "{name}: health {health_of(rig, target)} after prepared damage of 8")
+    assert(health_of(rig, other) == 7.0f32, "{name}: health {health_of(rig, other)} after sweeping damage of 3")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var crit = false
+    for (id, payload) in rig.clients[c].play_bytes! {
+        if names[usize.wrap(id)] != "animate" { continue }
+        var r = Reader.new(payload.copy())
+        let anim = ClientboundAnimate.read(mut r)!
+        crit = crit or (anim.entity_id == target and anim.action == 1)
+    }
+    assert(crit, "{name}: expected a critical animation for the target")
+    stopped(mut rig)
 }
 
 fn exercise(root: String) {
@@ -1421,6 +1470,9 @@ fn exercise(root: String) {
     loads(dir.copy(), plugins.copy())
     worker_waves(v, dir.copy(), plugins.copy())
     knocks(v, dir.copy(), plugins.copy())
+    strength_fight(v, dir.copy(), join(plugins.copy(), "combat-strength"), false)
+    let wasm = join(plugins.copy(), "combat-strength-wasm")
+    if is_dir(wasm.copy()) { strength_fight(v, dir.copy(), wasm, true) }
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
     fights(v, dir, plugins)

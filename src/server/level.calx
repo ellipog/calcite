@@ -93,7 +93,7 @@ import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import world.level_queue.{LevelQueue, QueueEntry}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, TravelCalls, facing_steps, lid_grown}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{Entities, EntityTicking}
@@ -115,6 +115,7 @@ import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
 import world.push_ups.{PushUps}
 import world.random_ticks.{BlockRandom, RandomTicks, TickPlace}
+import server.terrain_loan.{BlockChange, TerrainLoan}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal}
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, tripwire_entered}
@@ -178,7 +179,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
+import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -404,6 +405,17 @@ fn rest_map_of(c: ChunkTerrain) -> OpenHashMap<BlockPos, Tag> {
 }
 
 impl TerrainColumns {
+    fn display_blocks(self, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {
+        let ct = self.chunk(pos.pack()) else return []
+        if let c = ct.value.live {
+            return chunk_display_blocks(c.value, pos, states)
+        }
+        if let SlotView.Saved(c) = ct.value.slot {
+            return chunk_display_blocks(c.value, pos, states)
+        }
+        return []
+    }
+
     fn chunk(self, k: i64) -> Shared<ChunkTerrain>? {
         if self.buckets.is_empty() {
             return none
@@ -1221,6 +1233,7 @@ enum Ask {
     Spawn
     Chunk(ChunkPos)
     Drop(ChunkPos)
+    TicketLevel(ChunkPos, i32)
     // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
     Proto(ChunkPos, bool)
     // What the generator's to make of a chunk short of full, as `GenIn.InitOnly` says (CAL-901).
@@ -1274,6 +1287,85 @@ enum Update {
     // `MultiNeighborUpdate`: the six around x, y, z told `source` changed, in `UPDATE_ORDER`,
     // but the one toward `skip`, -1 for none; `next` is the next to be told.
     Multi { x: i32, y: i32, z: i32, source: u32, skip: i32, next: i32, o: Orientation? }
+}
+
+fn weather_terrain_block(f: Facts, block: u32) -> bool {
+    return (block == f.ids.dirt or block == f.ids.grass_block or block == f.ids.mycelium) and
+        f.is_plain_place(block) and f.is_plain_removal(block) and f.block_callbacks(block) == 0
+}
+
+fn weather_chunk_states(chunk: Chunk, f: Facts) -> bool {
+    if chunk.section_count() > 64 { return false }
+    for i in 0..chunk.section_count() {
+        if not chunk.section_ticks(i) { continue }
+        for (state, _) in chunk.section_blocks(i).counts() {
+            let flags = f.flags(state)
+            if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
+            if flags & RANDOMLY_TICKING == 0 { continue }
+            let block = f.block(state)
+            if f.block_callbacks(block) != 0 { return false }
+            let class = f.random_tick_class(block)
+            if class != "BlockBehaviour" and class != "SpreadingSnowyBlock" { return false }
+        }
+    }
+    return true
+}
+
+@test
+fn weather_level_revisions_follow_chunk_lifecycle() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    let p = ChunkPos { x: 0, z: 0 }
+    let k = p.pack()
+    let empty = level.weather_revisions()
+    level.accept(k, Loaded.Generate)
+    assert(level.weather_revisions() != empty)
+    assert(not level.weather_chunk_ready(p))
+    level.lit.insert(k)
+    level.sync_loaded(k)
+    let loaded = level.weather_revisions()
+    level.confirm_at(k, FULL)
+    assert(level.weather_revisions() != loaded)
+    assert(level.weather_chunk_ready(p))
+    let table = BlockStates.new([1], [1], 1)
+    let loaded_body = level.weather_revisions()
+    let saved = SavedChunk { chunk: Chunk.new(table, 0, 1, 0).into_shared(), sources: none, sky: [], block: [], lighted: true }
+    level.accept(k, Loaded.Saved(saved))
+    assert(level.weather_revisions() != loaded_body)
+    if let replacement = level.columns.slots.find(k) {
+        assert(match replacement { Body.Saved(_) => true, _ => false })
+    } else {
+        panic("replacement body missing")
+    }
+    level.came_at.insert(k, 1)
+    level.watching.insert(k, 1)
+    let dark = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    level.take_in(LightDone { covered: 1, data: [(k, dark)] })
+    assert(level.light_data[k].value.sky_mask.is_empty())
+    let unlit = level.weather_revisions()
+    let light = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [1u8], empty_block_mask: [], sky: [], block: [] }
+    level.take_in(LightDone { covered: 2, data: [(k, light)] })
+    assert(not level.light_data[k].value.empty_sky_mask.is_empty())
+    assert(level.weather_revisions() != unlit)
+    level.columns.put_live(k, Chunk.new(table, 0, 1, 0))
+    level.table = some(table)
+    let unedited = level.weather_revisions()
+    level.set_section_block(k, 0, 0, 0, 1)
+    assert(level.weather_revisions() != unedited)
+    assert(level.columns.live_chunks[level.columns.live_idx[k]].block(0, 0, 0) == 1)
+    let promoted = level.weather_revisions()
+    level.confirm_at(k, FULL + 1)
+    assert(level.weather_revisions() != promoted)
+    assert(not level.weather_chunk_ready(p))
+    level.confirm_at(k, FULL)
+    let before_unload = level.weather_revisions()
+    level.unloaded(k)
+    assert(level.weather_revisions() != before_unload)
+    assert(not level.weather_chunk_ready(p))
+    let before_bounds = level.weather_revisions()
+    level.set_bounds(-64, 384, 0)
+    assert(level.weather_revisions() != before_bounds)
 }
 
 /// An event at a block, `levelEvent`, for the players within 64 blocks of it (D326), but the
@@ -1756,7 +1848,7 @@ impl LevelRegistryFence {
     }
 }
 
-const READ_OWNER_SLOTS: usize = 64
+const READ_OWNER_SLOTS: usize = 256
 
 struct ReadOwnerSlot {
     key: i64 = 0
@@ -1783,17 +1875,18 @@ impl RegionReadCaches {
     }
 
     fn index(self, k: i64) -> usize {
-        let p = unpacked(k)
         // Path searches share this level with the cache set aside.
         if self.caches[0].aside() {
-            return self.owner_index(p)
+            return self.owner_index(unpacked(k))
         }
-        let slot = usize.wrap(i64(p.x) ^ (i64(p.z) * 7)) & (READ_OWNER_SLOTS - 1)
+        let x = u32.wrap(k)
+        let z = u32.wrap(k >> 32)
+        let slot = usize(x ^ (x >> 6) ^ (z * 7) ^ (z >> 6)) & (READ_OWNER_SLOTS - 1)
         let last = unsafe { self.owner_slot_ptr.add(slot).read() }
         if last.valid and last.key == k {
             return last.index
         }
-        let index = self.owner_index(p)
+        let index = self.owner_index(unpacked(k))
         unsafe { self.owner_slot_ptr.add(slot).write(ReadOwnerSlot { key: k, index: index, valid: true }) }
         return index
     }
@@ -1836,6 +1929,10 @@ fn read_owner_slots_follow_layout() {
 pub struct Level {
     pub straw_leave_default: bool = false
     pub straw_leave_biomes: List<bool?> = List<bool?>()
+    terrain_trial: (Shared<Owners>, TerrainLoan)? = none
+    terrain_trial_failed: bool = false
+    weather_full_revision: u64 = 0
+    weather_config_revision: u64 = 0
     region_reads: RegionReadCaches? = none
     spawn_inputs: Shared<SpawnInputs>? = none
     spawn_ordinal: usize = 0
@@ -1976,6 +2073,7 @@ pub struct Level {
     // reads; and the chunks that came before the block facts, whose points are looked for once
     // they're here.
     poi_jobs: EntityJobs? = none
+    poi_checkpointed: bool = false
     poi_reads: bool = false
     poi_evict: bool = false
     poi_loader_set: bool = false
@@ -2067,6 +2165,7 @@ pub struct Level {
     full_hidden: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks whose holders were at full or lower when their levels last changed.
     full_level: OpenHashSet<i64> = OpenHashSet<i64>()
+    generation_tickets: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks that came to be full while their holders have been there, as vanilla's holder
     // keeps its `LevelChunk` till it unloads (CAL-1193).
     been_full: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -2169,6 +2268,7 @@ pub struct Level {
     // changed first (CAL-1040). Chunks that unload while still queued keep their latest unload
     // snapshot in `journal_unloaded` until snapshotted or confirmed pre-flushed (CAL-1761).
     journaling: bool = false
+    chunks_checkpointed: bool = false
     journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     journal_order: Deque<i64> = Deque<i64>()
     journal_unloaded: Map<i64, Whole> = Map<i64, Whole>()
@@ -2805,6 +2905,8 @@ pub struct Level {
     pub plugin_combat: dyn CombatCalls? = none
     pub physics_types: Shared<Map<u32, List<(usize, u64)>>>? = none
     pub plugin_physics: dyn TravelCalls? = none
+    pub pathfinding_types: Shared<Map<u32, [List<(usize, u64)>; 2]>>? = none
+    pub plugin_paths: dyn PathCalls? = none
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view and a dry run's have the live level's (CAL-2201).
     pub rule_claims: BlockRules = BlockRules {}
@@ -3097,6 +3199,171 @@ impl Level {
             }
         }
         return v
+    }
+
+    pub fn can_try_regional_weather(self) -> bool {
+        return self.opened and self.terrain == none and self.region == none and
+            not self.rule_claims.on and not self.experimental_redstone and
+            not self.debug_views.neighbors and self.max_chained != 0 and self.quarantined.is_empty()
+    }
+
+    // Body, live column and light changes dirty terrain; holder promotions and demotions can
+    // change FULL without replacing the body. Section edits and facts/bounds also affect admission.
+    pub fn weather_revisions(self) -> (u64, u64, u64, u64) {
+        return (self.terrain_revision, self.weather_full_revision, self.block_edits, self.weather_config_revision)
+    }
+
+    pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>) {
+        worker.opened = true
+        worker.min_section = self.min_section
+        worker.sections = self.sections
+        worker.columns.sections = self.columns.sections
+        worker.columns.flat = self.columns.flat.copy()
+        worker.columns.shared_flat = self.columns.shared_flat.copy()
+        worker.flat_light = self.flat_light.copy()
+        worker.table = self.table.copy()
+        worker.has_sky = self.has_sky
+        worker.zoom_seed = self.zoom_seed
+        worker.sea = self.sea
+        worker.void_air_state = self.void_air_state
+        worker.columns.invalidate_rtick()
+        worker.columns.slots.clear()
+        worker.columns.live_idx.clear()
+        worker.columns.live_keys.clear()
+        worker.columns.live_chunks.clear()
+        worker.columns.read_ok = false
+        worker.full_chunks.clear()
+        worker.light_data.clear()
+        for k in keys {
+            if let slot_body = self.columns.slots.find(k) {
+                worker.full_chunks.insert(k)
+                worker.columns.slots.insert(k, slot_body.copy())
+            } else {
+                continue
+            }
+            if let idx = self.columns.live_idx.get(k) {
+                self.columns.live_chunks[idx].share_own()
+                worker.columns.put_live(k, self.columns.live_chunks[idx].copy())
+            }
+            if let light = self.light_data.find(k) {
+                worker.light_data.insert(k, light.copy())
+            }
+        }
+    }
+
+    pub fn start_weather_loan(self, worker: mut Level, owners: own Shared<Owners>, loan: own TerrainLoan, random: own TapedRandom) {
+        worker.place.darken = self.place.darken
+        worker.place.raining = self.place.raining
+        worker.place.max_snow = self.place.max_snow
+        worker.env = self.env.copy()
+        worker.asked_chunks.clear()
+        worker.set_random(random)
+        worker.terrain_trial_failed = false
+        worker.terrain_trial = some((owners, loan))
+    }
+
+    pub fn weather_chunk_ready(self, pos: ChunkPos) -> bool {
+        let key = pos.pack()
+        if not self.full_chunks.contains(key) { return false }
+        let slot_body = self.columns.slots.find(key) else return false
+        return match slot_body {
+            Body.Loading => false,
+            _ => true,
+        }
+    }
+
+    pub fn weather_chunk_supported(self, pos: ChunkPos, f: Facts, flat_supported: mut bool?) -> bool {
+        let k = pos.pack()
+        if let idx = self.columns.live_idx.get(k) {
+            return weather_chunk_states(self.columns.live_chunks[idx], f)
+        }
+        let slot = self.columns.slots.find(k) else return false
+        match slot {
+            Body.Saved(saved) => return weather_chunk_states(saved.chunk.value, f),
+            Body.Flat => {
+                if let supported = flat_supported { return supported }
+                let flat = self.columns.flat else return false
+                let supported = weather_chunk_states(flat.chunk, f)
+                flat_supported = some(supported)
+                return supported
+            },
+            Body.Loading => return false,
+        }
+    }
+
+    pub fn trial_chunk_weather(mut self, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, random: mut BlockRandom) -> bool {
+        let k = pos.pack()
+        for _ in 0..speed {
+            if self.roll_precip_48() {
+                let (x, _, z) = random.next_pos(pos.x * 16, 0, pos.z * 16, 15)
+                if let p = precipitation {
+                    if self.precipitate_resolved(p, env, climate, pos, k, x, z) or self.terrain_trial_failed or not self.queue.is_empty() or not self.lines.is_empty() {
+                        return false
+                    }
+                }
+            }
+        }
+        let (_, _, stopped, tall) = self.tick_chunk_random_step(ticks, env, pos, k, speed, mut random, 0, 0)
+        return not stopped and not tall and not self.terrain_trial_failed and self.lines.is_empty()
+    }
+
+    pub fn take_terrain_trial(mut self) -> TerrainLoan {
+        return self.terrain_trial.take()!.1
+    }
+
+    pub fn publish_terrain_change(mut self, edit: BlockChange) {
+        let p = edit.pos
+        _ = self.set_block_limited(p.x, p.y, p.z, edit.state, edit.flags, edit.limit)
+    }
+
+    fn stage_weather_change(mut self, pos: BlockPos, state: u32, flags: i32, limit: i32) -> bool {
+        let chunk = pos.chunk()
+        let k = chunk.pack()
+        let shared = self.env.copy() else return false
+        let Env { facts: f, .. } = shared.value
+        let old = self.state_here(pos.x, pos.y, pos.z) ?? self.void_air_state
+        if state == old { return false }
+        let before = f.block(old)
+        let after = f.block(state)
+        if not weather_terrain_block(f, before) or not weather_terrain_block(f, after) {
+            self.terrain_trial_failed = true
+            return false
+        }
+        if not self.weather_neighbors_plain(f, pos) {
+            self.terrain_trial_failed = true
+            return false
+        }
+        if not self.columns.slots.contains(k) or not self.made_live(k) {
+            self.terrain_trial_failed = true
+            return false
+        }
+        var staged = false
+        if let trial = mut self.terrain_trial {
+            staged = trial.1.stage_local(trial.0.value, BlockChange { pos: pos, state: state, flags: flags, limit: limit })
+        }
+        if not staged {
+            self.terrain_trial_failed = true
+            return false
+        }
+        let idx = self.columns.live_idx.get(k)!
+        self.columns.invalidate_rtick_at(k)
+        _ = self.columns.live_chunks[idx].set_block(f.table, pos.x & 15, pos.y, pos.z & 15, state)
+        return true
+    }
+
+    fn weather_neighbors_plain(self, f: Facts, pos: BlockPos) -> bool {
+        let trial = self.terrain_trial else return false
+        for d in 0..6 {
+            let x = pos.x + step_x(d)
+            let y = pos.y + step_y(d)
+            let z = pos.z + step_z(d)
+            if trial.0.value.of(trial.1.dimension(), x >> 4, z >> 4) != trial.1.owner_id() { return false }
+            if not self.in_height(y) { continue }
+            let neighbor = self.state_here(x, y, z) else return false
+            let b = f.block(neighbor)
+            if not f.is_plain_shape(b) or not f.is_plain_neighbour(b) { return false }
+        }
+        return true
     }
 
     // A cascade can cross a chunk boundary. Retry from the same initial random
@@ -4080,6 +4347,7 @@ impl Level {
     /// what its chunks are made with, and the world's hashed seed, which zooms its biomes in from
     /// quarts to blocks, as `BiomeManager` zooms them (D317).
     pub fn set_bounds(mut self, min_y: i32, height: i32, zoom_seed: i64) {
+        self.weather_config_revision += 1
         self.min_section = min_y >> 4
         self.sections = height >> 4
         self.columns.sections = usize.wrap(self.sections)
@@ -5811,6 +6079,7 @@ impl Level {
     // its new status at once, so what it waited for no longer counts (CAL-1193).
     fn confirm_at(mut self, k: i64, level: i32) {
         let was_full = self.full_level.contains(k)
+        if was_full != (level <= FULL) { self.weather_full_revision += 1 }
         if level <= FULL {
             self.columns.invalidate_rtick_at(k)
             self.full_level.insert(k)
@@ -7706,6 +7975,7 @@ impl Level {
     /// block set tells nothing around it (D326), and a chunk that comes to tick waits to be
     /// post-processed until it's given them (D329).
     pub fn set_env(mut self, env: own Env) {
+        self.weather_config_revision += 1
         self.flush_hoppers()
         self.cooking_examples.clear()
         self.void_air_state = env.facts.ids.void_air_state
@@ -7743,6 +8013,7 @@ impl Level {
     /// where it hasn't been given them.
     pub fn retagged(mut self, facts: Facts) {
         let held = self.env.take() else return
+        self.weather_config_revision += 1
         self.flush_hoppers()
         self.cooking_examples.clear()
         var env = held.value.copy()
@@ -7759,6 +8030,7 @@ impl Level {
     /// given them.
     pub fn rehooked(mut self, facts: Facts) {
         let held = self.env.take() else return
+        self.weather_config_revision += 1
         var env = held.value.copy()
         env.facts = facts.copy()
         self.env = some(Shared(env))
@@ -8149,25 +8421,6 @@ impl Level {
         self.touched(k)
     }
 
-    // Each config the trial spawner saved as `saved` names by an ID that isn't one of the
-    // `trial_spawner` registry's taken out, the default config, as `RegistryFileCodec` fails to
-    // look it up and `TagValueInput.read` takes the partial value, that field at its default and
-    // the rest as read (CAL-747); none where the level has no loot to look in.
-    fn drop_unnamed_trial_configs(self, saved: mut JavaHashMap<String, Tag>) {
-        let loot = self.loot.copy() else return
-        for key in ["normal_config", "ominous_config"] {
-            var unnamed = false
-            if saved.contains(key) {
-                if let Tag.Str(id) = saved[key] {
-                    unnamed = loot.value.trial_spawner(id.copy()) == none
-                }
-            }
-            if unnamed {
-                _ = saved.remove(key)
-            }
-        }
-    }
-
     /// `BlockInput.place`'s block entity (D592): the one at x, y, z, where there's one, loaded
     /// from `tag`, `loadWithComponents`, as `worldgen.block_entities.loaded` has its type read it,
     /// its items with `items`, and its components, what its `TagValueInput` reports put in
@@ -8197,21 +8450,14 @@ impl Level {
         if let state = self.block_state(x, y, z) {
             across = front_across(f.codec, state)
         }
-        var after = try loaded_reporting(kind.copy(), tag, items, across, mut problems)
-        var components = JavaHashMap<String, Tag>()
-        if tag.contains("components") {
-            let raw = tag["components"].copy()
-            if let codecs = items {
-                let (parsed, comp_err) = codecs.value.component_map_reporting(raw.copy())
-                if let e = comp_err {
-                    problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
-                }
-                if let Tag.Compound(m) = parsed ?? Tag.End {
-                    components = m
-                }
-            } else if let Tag.Compound(m) = raw {
-                components = m.copy()
-            }
+        let trial_loot = self.loot.copy()
+        var after = try loaded_reporting_with(kind.copy(), tag, items, across, |id: String| match trial_loot {
+            some(l) => l.value.trial_spawner(id) != none,
+            none => true,
+        }, mut problems)
+        let (components, comp_err) = components_loaded(tag, items)
+        if let e = comp_err {
+            problems.push(e)
         }
         after.insert(String("components"), Tag.Compound(components))
         for key in ["id", "x", "y", "z", "keepPacked"] {
@@ -8232,10 +8478,6 @@ impl Level {
         // (CAL-1159).
         if kind == "minecraft:command_block" {
             _ = self.untracked_outputs.remove(pos.pack())
-        }
-        // A trial spawner's config that names one the registry hasn't is the default (CAL-747).
-        if kind == "minecraft:trial_spawner" {
-            self.drop_unnamed_trial_configs(mut after)
         }
         // A mob spawner keeps its next spawn where the data has none that reads,
         // `BaseSpawner.load`'s `ifPresent` (CAL-952).
@@ -10097,6 +10339,7 @@ impl Level {
     /// Drops the cached block/fluid environment when the level is completely empty at idle;
     /// `give_env` restores it before the next chunk ticks.
     pub fn clear_env(mut self) {
+        self.weather_config_revision += 1
         self.env = none
         self.climate = none
         self.loot = none
@@ -10555,6 +10798,15 @@ impl Level {
     /// Runs the next waiting block event, deferring non-ticking ones to `finish_block_events`
     /// (CAL-1421).
     pub fn step_block_event(mut self) -> bool {
+        return self.step_block_event_with(false, |pos: BlockPos, extending: bool, moving_blocks: List<BlockPos>| {
+            _ = pos
+            _ = extending
+            _ = moving_blocks
+            false
+        })
+    }
+
+    pub fn step_block_event_with<F: FnMut(BlockPos, bool, List<BlockPos>) -> bool>(mut self, listening: bool, cancel_piston: F) -> bool {
         let some_env = self.env.copy()
         let shared = some_env else {
             self.block_events.clear()
@@ -10581,7 +10833,7 @@ impl Level {
         if f.block(state) != e.block {
             return true
         }
-        let ran = match self.trigger(shared.value, state, e) {
+        let ran = match self.trigger(shared.value, state, e, listening, cancel_piston) {
             ok(r) => r,
             err(thrown) => {
                 self.report(thrown.message)
@@ -12052,11 +12304,11 @@ impl Level {
     // shaking it (CAL-124), and those near hear, which the level's entities do (CAL-160); a
     // decorated pot's wobble, the same (CAL-142); an end gateway's cooldown (D592); the others'
     // come with their blocks.
-    fn trigger(mut self, e: Env, state: u32, ev: BlockEvent) -> bool ! Thrown {
+    fn trigger<F: FnMut(BlockPos, bool, List<BlockPos>) -> bool>(mut self, e: Env, state: u32, ev: BlockEvent, listening: bool, cancel_piston: F) -> bool ! Thrown {
         let Env { facts: f, .. } = e
         let block = f.block(state)
         if block == f.ids.piston or block == f.ids.sticky_piston {
-            return try trigger_event(e, mut self, state, ev.x, ev.y, ev.z, ev.b0, ev.b1)
+            return try trigger_event(e, mut self, state, ev.x, ev.y, ev.z, ev.b0, ev.b1, listening, cancel_piston)
         }
         let kind = f.class_name(block)
         if kind == "NoteBlock" {
@@ -15578,9 +15830,26 @@ impl Level {
         self.give_back_pois(pois)
     }
 
+    pub fn checkpoint_pois(mut self) {
+        self.poi_checkpointed = true
+    }
+
+    pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
+        var out = List<(ChunkPos, Tag)>()
+        if let format = self.poi_format.copy() {
+            if let pois = mut self.pois {
+                for pos in pois.take_dirty() {
+                    out.push((pos, pois.chunk(pos).write(format)))
+                }
+            }
+        }
+        return out
+    }
+
     /// `PoiManager.tick`'s saving, and `flushAll`'s: each chunk whose points of interest changed
     /// written, in the order they did.
     pub fn save_pois(mut self) {
+        if self.poi_checkpointed { return }
         let dirty = match self.pois {
             some(p) => p.has_dirty(),
             none => false,
@@ -15615,6 +15884,7 @@ impl Level {
     /// unloads: its points of interest written where they changed since they last were, and no
     /// longer to be written with the rest (CAL-960).
     fn flush_pois(mut self, k: i64) {
+        if self.poi_checkpointed { return }
         let held = self.poi_jobs.take() else return
         var jobs = held
         if let format = self.poi_format.copy() {
@@ -15735,6 +16005,13 @@ impl Level {
                             control.push(a)
                         }
                     },
+                    Ask.TicketLevel(p, _) => {
+                        if queued_for(batch, p) {
+                            batch.push(a)
+                        } else if not self.queue_control(p, a) {
+                            control.push(a)
+                        }
+                    },
                     _ => control.push(a),
                 }
             }
@@ -15761,6 +16038,7 @@ impl Level {
                 Ask.Spawn => jobs.ask_spawn(),
                 Ask.Chunk(p) => jobs.ask_chunk(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
+                Ask.TicketLevel(p, level) => jobs.ticket_level(p, level),
                 Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
                 Ask.Init(p, what) => jobs.init_only(p, what),
                 Ask.RefsSaved(p) => jobs.refs_saved(p),
@@ -18190,6 +18468,15 @@ impl Level {
         self.mark_terrain_dirty(k)
         self.columns.invalidate_rtick_at(k)
         let level = self.dm.chunk_level(k, false)
+        if self.opened and self.gen != none {
+            if level <= LIGHT_BORDER {
+                self.generation_tickets.insert(k)
+                self.asks.push(Ask.TicketLevel(unpacked(k), level))
+            } else if self.generation_tickets.contains(k) {
+                self.generation_tickets.remove(k)
+                self.asks.push(Ask.TicketLevel(unpacked(k), level))
+            }
+        }
         let was_full = self.full_level.contains(k)
         if level <= TICKING or was_full or self.columns.slots.contains(k) {
             self.ticks_to_check.insert(k)
@@ -18857,6 +19144,15 @@ impl Level {
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
+        if self.chunks_checkpointed {
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
+            if not self.saves_whole(k) {
+                self.journal_unloaded.insert(k, whole.copy())
+            }
+        }
         if let held = self.jobs.take() {
             var jobs = held
             var w = whole
@@ -18864,7 +19160,7 @@ impl Level {
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901).
             let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k)
-            jobs.save_chunk(unpacked(k), w, light)
+            if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE)
             }
@@ -19554,6 +19850,11 @@ impl Level {
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
     pub fn journal_chunks(mut self) {
         self.journaling = true
+    }
+
+    pub fn checkpoint_chunks(mut self) {
+        self.journaling = true
+        self.chunks_checkpointed = true
     }
 
     pub fn chunk_save_point(mut self) {
@@ -20360,29 +20661,25 @@ impl Level {
         let kind = kind_of(saved.copy()) else return saved
         let Tag.Compound(before) = saved else return saved
         var problems = List<String>()
-        var after = match loaded_reporting(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), mut problems) {
+        let trial_loot = self.loot.copy()
+        var after = match loaded_reporting_with(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), |id: String| match trial_loot {
+            some(l) => l.value.trial_spawner(id) != none,
+            none => true,
+        }, mut problems) {
             ok(a) => a,
             err(_) => return Tag.Compound(before),
         }
         // `BlockEntity.loadWithComponents` decodes `components` via `DataComponentMap.CODEC`
         // (`DataComponentType.VALUE_MAP_CODEC`), reporting errors and dropping malformed entries
         // (CAL-1424).
-        var components = Tag.Compound(JavaHashMap<String, Tag>())
-        if let raw = tag_at(before, "components") {
-            let (parsed, comp_err) = items.value.component_map_reporting(raw.copy())
-            if let e = comp_err {
-                problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
-            }
-            if let Tag.Compound(m) = parsed ?? Tag.End {
-                components = Tag.Compound(m)
-            }
+        let (kept_components, comp_err) = components_loaded(before.copy(), some(items.copy()))
+        if let e = comp_err {
+            problems.push(e)
         }
+        let components = Tag.Compound(kept_components)
         if not problems.is_empty() {
             let path = "{kind} // {block_entity_class(kind.copy())}@BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
             lines.push(Entry.warn("[net.minecraft.world.level.block.entity.BlockEntity] Serialization errors:\n{tree_report([(path, problems)].to_list())}"))
-        }
-        if kind == "minecraft:trial_spawner" {
-            self.drop_unnamed_trial_configs(mut after)
         }
         // `saveWithoutMetadata` writes its components whatever they are, none as `{}`.
         after.insert(String("components"), components)
@@ -23411,6 +23708,10 @@ impl NavLevel for Level {
 
 impl LevelWriter for Level {
     fn set_block(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        if self.terrain_trial != none {
+            if not self.in_height(y) or not in_valid_across(x, z) { return false }
+            return self.stage_weather_change(BlockPos { x: x, y: y, z: z }, state, flags, UPDATE_LIMIT)
+        }
         return self.set_block_limited(x, y, z, state, flags, UPDATE_LIMIT)
     }
 }
@@ -27666,6 +27967,10 @@ pub enum Push {
 }
 
 impl CollisionBlocks for Level {
+    fn path_calls(self) -> dyn PathCalls? {
+        return self.plugin_paths.copy()
+    }
+
     fn claims_travel(self, kind: u32) -> bool {
         return self.plugin_physics != none and self.serial_travel(kind)
     }
@@ -27930,6 +28235,14 @@ impl Level {
         return self.own_state(k, x, y, z)
     }
 
+    /// The positions of selected states in a tracked chunk, in section and local index order.
+    pub fn display_blocks(self, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {
+        if let t = self.terrain {
+            return t.value.columns.display_blocks(pos, states)
+        }
+        return self.columns.display_blocks(pos, states)
+    }
+
     // The block at x, y, z as the chunk at `k` it's in holds it, whatever the chunk's level, as
     // a `LevelChunk`'s own `getBlockState` reads its sections, which a chunk keeps once it's let
     // down from full (CAL-987); none where the chunk's blocks aren't here.
@@ -28158,6 +28471,19 @@ impl Columns {
         return false
     }
 
+    fn display_blocks(self, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {
+        let k = pos.pack()
+        if let idx = self.live_idx.get(k) {
+            return chunk_display_blocks(self.live_chunks[idx], pos, states)
+        }
+        if let slot = self.slots.find(k) {
+            if let Body.Saved(s) = slot {
+                return chunk_display_blocks(s.chunk.value, pos, states)
+            }
+        }
+        return []
+    }
+
     fn state(self, k: i64, x: i32, y: i32, z: i32) -> u32? {
         if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
             return some(self.cached_block(x, y, z))
@@ -28181,6 +28507,25 @@ impl Columns {
     }
 }
 
+fn chunk_display_blocks(chunk: Chunk, pos: ChunkPos, states: Map<u32, String>) -> List<(i32, i32, i32, u32)> {
+    var out = List<(i32, i32, i32, u32)>()
+    var wire = List<u8>()
+    var values = List<u32>()
+    for sec in 0..chunk.section_count() {
+        if chunk.section_only_air(sec) { continue }
+        let uniform = chunk.unpack_section(sec, mut wire, mut values)
+        if uniform >= 0 and not states.contains(u32.wrap(uniform)) { continue }
+        let base_y = chunk.min_y() + i32.wrap(sec) * 16
+        for at in 0i32..4096 {
+            let state = if uniform >= 0 { u32.wrap(uniform) } else { values[usize.wrap(at)] }
+            if uniform >= 0 or states.contains(state) {
+                out.push(((pos.x << 4) | (at & 15), base_y + (at >> 8), (pos.z << 4) | ((at >> 4) & 15), state))
+            }
+        }
+    }
+    return out
+}
+
 impl PortalLevel for Level {
     fn portal_state(self, x: i32, y: i32, z: i32) -> u32 {
         return self.collision_state(x, y, z) ?? AIR_STATE
@@ -28200,6 +28545,11 @@ impl PortalLevel for Level {
 }
 
 impl EntityTicking for Level {
+    fn serial_paths(self, kind: u32) -> bool {
+        let types = self.pathfinding_types else return false
+        return types.value.contains(kind)
+    }
+
     fn serial_travel(self, kind: u32) -> bool {
         let types = self.physics_types else return false
         return types.value.contains(kind)

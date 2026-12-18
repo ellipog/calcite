@@ -653,7 +653,7 @@ Após uma chamada bem-sucedida, envia ao jogador os tempos, o subtítulo e o tí
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 178 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+| 185 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
@@ -676,7 +676,7 @@ Limpa o título e o subtítulo do jogador após uma chamada bem-sucedida.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 179 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+| 186 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
@@ -695,7 +695,7 @@ Lê o nível de alimento e a saturação, incluindo mudanças desta chamada.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 180 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
+| 187 | 1.1 | region | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -713,7 +713,7 @@ Após uma chamada bem-sucedida, define o nível de alimento e a saturação e si
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 181 | 1.1 | region | `world_write` | `core` | independente da versão do protocolo |
+| 188 | 1.1 | region | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
@@ -733,7 +733,7 @@ Após uma chamada bem-sucedida, abre um livro escrito para o jogador sem mudar s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 182 | 1.1 | region | `virtual` | `core` | independente da versão do protocolo |
+| 189 | 1.1 | region | `virtual` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);

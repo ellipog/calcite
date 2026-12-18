@@ -68,7 +68,7 @@ Returns 0 on success.
 
 ## inventory_open_virtual
 
-Opens a container screen backed by no block, whose clicks come to the plugin as `inventory_click` events.
+Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click` without moving items.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
 | `title` | `bytes` | The title, as an NBT text component. |
 
-Result: [`handle:inventory`](README.md#handles). The container's inventory.
+Result: [`handle:inventory`](README.md#handles). The container's inventory, writable during the current call.
 
 ## item_make
 
@@ -92,7 +92,7 @@ Builds an item stack, checking its data components against their codecs.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 72 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ One data component of an item stack, with the item's default if the stack doesn'
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+| 73 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);

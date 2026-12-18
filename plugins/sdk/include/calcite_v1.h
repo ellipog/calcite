@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 183u
+#define CALCITE_V1_FN_COUNT 190u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -105,6 +105,7 @@ extern "C" {
 #define CALCITE_V1_SCOPE_GLOBAL 2u
 #define CALCITE_V1_SCOPE_WORLDGEN 3u
 #define CALCITE_V1_SCOPE_NET 4u
+#define CALCITE_V1_SCOPE_STORAGE 5u
 
 #define CALCITE_V1_FEATURE_CORE 0u
 #define CALCITE_V1_FEATURE_WORLDGEN 1u
@@ -450,6 +451,9 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_SPAWNING 4u
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_NATURAL 0u
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_SPECIAL 1u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_SPAWNER_BLOCK 2u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_TRIAL_SPAWNER 3u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_CAPS 4u
 #define CALCITE_V1_PROVIDER_COMBAT 5u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_DAMAGE 0u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_ATTACK_STRENGTH 1u
@@ -1247,6 +1251,13 @@ typedef struct CalciteHostV1 {
     int32_t (*player_merchant)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_merchant_reset)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*player_give_experience)(void* host, uint64_t ctx, uint64_t player, int32_t points);
+    int32_t (*player_data_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_data_write)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+    int32_t (*storage_file_read)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*storage_file_replace)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+    int32_t (*storage_file_rename)(void* host, uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+    int32_t (*storage_file_remove)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*storage_file_sync)(void* host, uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
     int32_t (*player_send_title)(void* host, uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
     int32_t (*player_clear_title)(void* host, uint64_t ctx, uint64_t player, uint32_t reset);
     int32_t (*player_food)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1359,27 +1370,32 @@ CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint
 CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
 /* An entity's position, motion, health and flags. Players are served everywhere. Mobs are served
  * in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense`
- * calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those
- * returns `unsupported`. (ID 40)
+ * calls began; and in `combat` calls, as the `combat` provider says. Normal region calls read
+ * local entities from the callback snapshot. (ID 40)
  */
 CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the
  * call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or
  * rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other
- * spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region`
- * for another world or a position outside the calling region, `wrong_scope` in a global command's
- * call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses
- * there. A call that faults spawns nothing. (ID 41)
+ * spawns. Normal region events, tasks and commands can spawn when they can reserve IDs; otherwise
+ * this returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the
+ * calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be
+ * summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. (ID
+ * 41)
  */
 CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
-/* Removes an entity without killing it, dropping nothing. (ID 42) */
+/* Removes an entity without killing it, dropping nothing. Normal region calls queue this
+ * operation. Players cannot be removed (`denied`). (ID 42)
+ */
 CALCITE_V1_IMPORT("entity_remove") int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
-/* Asks to teleport an entity, handed over at the barrier when it leaves the region. (ID 43) */
+/* Asks to teleport an entity, handed over at the barrier when it leaves the region. Normal region
+ * calls queue this operation. (ID 43)
+ */
 CALCITE_V1_IMPORT("entity_teleport") int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
 /* Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`,
  * for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in
- * `sense`, `can_use` and `can_continue`, `denied` for another entity and `unsupported` elsewhere.
- * (ID 44)
+ * `sense`, `can_use` and `can_continue`, `denied` for another entity. Normal region calls queue
+ * this operation. (ID 44)
  */
 CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
 /* Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s
@@ -1387,17 +1403,17 @@ CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(
  * credited with the damage, so an attacker that is a player, or a tame animal or horse with an
  * owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that
  * player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`,
- * `denied` for another entity and `unsupported` elsewhere. (ID 45)
+ * `denied` for another entity. Normal region calls queue this operation. (ID 45)
  */
 CALCITE_V1_IMPORT("entity_damage") int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
 /* Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting
  * mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for
- * another entity and `unsupported` elsewhere. (ID 46)
+ * another entity. Normal region calls queue this operation. (ID 46)
  */
 CALCITE_V1_IMPORT("entity_heal") int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 /* Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as
  * the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`,
- * `denied` for another entity and `unsupported` elsewhere. (ID 47)
+ * `denied` for another entity. Normal region calls queue this operation. (ID 47)
  */
 CALCITE_V1_IMPORT("entity_add_effect") int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
 /* An entity's full NBT, as `/data get entity` shows it. (ID 48) */
@@ -1406,8 +1422,8 @@ CALCITE_V1_IMPORT("entity_nbt_read") int32_t calcite_v1_entity_nbt_read(uint64_t
 CALCITE_V1_IMPORT("entity_nbt_merge") int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
  * players first, then mobs in tick order, as they were before any entity moved this tick, when the
- * `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns
- * `unsupported`. (ID 50)
+ * `sense` calls began; and in `combat` calls, as the `combat` provider says. Normal region calls
+ * list players in join order, then non-players in entity ID order. (ID 50)
  */
 CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* A loaded world by its dimension's ID. (ID 51) */
@@ -1415,8 +1431,8 @@ CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx
 /* A world's dimension ID. (ID 52) */
 CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
 /* Creates or loads a world at run time. The returned handle starts pending. Query it with
- * `world_open_state`; the world is published at the first tick barrier after a successful open.
- * (ID 53)
+ * `world_open_state`; the world is published at the first tick barrier after a successful open. If
+ * the open is still being prepared, the handle can remain pending beyond the next tick. (ID 53)
  */
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this
@@ -1493,8 +1509,8 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. (ID 70) */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
-/* Opens a container screen backed by no block, whose clicks come to the plugin as
- * `inventory_click` events. (ID 71)
+/* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
+ * without moving items. (ID 71)
  */
 CALCITE_V1_IMPORT("inventory_open_virtual") int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
 /* Builds an item stack, checking its data components against their codecs. (ID 72) */
@@ -1798,8 +1814,8 @@ CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t c
  */
 CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied
- * as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity
- * and `unsupported` elsewhere. (ID 152)
+ * as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another
+ * entity. Normal region calls queue this operation. (ID 152)
  */
 CALCITE_V1_IMPORT("entity_remove_effect") int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
 /* Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name,
@@ -1964,20 +1980,38 @@ CALCITE_V1_IMPORT("player_merchant_reset") int32_t calcite_v1_player_merchant_re
  * again. (ID 177)
  */
 CALCITE_V1_IMPORT("player_give_experience") int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+/* Reads the calling plugin's saved player record without requiring a live player. Does not read
+ * session data. (ID 178)
+ */
+CALCITE_V1_IMPORT("player_data_read") int32_t calcite_v1_player_data_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Writes the calling plugin's saved player record, even for a UUID that has never joined. Does not
+ * create a player profile or session. (ID 179)
+ */
+CALCITE_V1_IMPORT("player_data_write") int32_t calcite_v1_player_data_write(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+/* Reads a regular file in the current store. A missing file returns not_found. (ID 180) */
+CALCITE_V1_IMPORT("storage_file_read") int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Atomically replaces a regular file in the current store. (ID 181) */
+CALCITE_V1_IMPORT("storage_file_replace") int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+/* Atomically moves a regular file within the current store. (ID 182) */
+CALCITE_V1_IMPORT("storage_file_rename") int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+/* Removes a regular file in the current store. (ID 183) */
+CALCITE_V1_IMPORT("storage_file_remove") int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+/* Makes a store file or directory durable. (ID 184) */
+CALCITE_V1_IMPORT("storage_file_sync") int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
 /* Sends title timings, then the subtitle and title, to one player after a successful call. (ID
- * 178)
+ * 185)
  */
 CALCITE_V1_IMPORT("player_send_title") int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
-/* Clears one player's title and subtitle after a successful call. (ID 179) */
+/* Clears one player's title and subtitle after a successful call. (ID 186) */
 CALCITE_V1_IMPORT("player_clear_title") int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
-/* Reads a player's food level and saturation, including changes staged by this call. (ID 180) */
+/* Reads a player's food level and saturation, including changes staged by this call. (ID 187) */
 CALCITE_V1_IMPORT("player_food") int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 /* Sets food and saturation after a successful call and synchronizes the client. Does not change
- * exhaustion. (ID 181)
+ * exhaustion. (ID 188)
  */
 CALCITE_V1_IMPORT("player_set_food") int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
 /* Opens a written book for one player after a successful call without changing their inventory.
- * The client sends no page-turn or close event. (ID 182)
+ * The client sends no page-turn or close event. (ID 189)
  */
 CALCITE_V1_IMPORT("player_open_book") int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
 

@@ -1,0 +1,134 @@
+module test.support.boot_settle
+
+import server.plugin_set.{PluginPaths, ROLLBACK_POINT, mark_restore, snapshot}
+import server.updater.{library_path, staging_binary_path, swap_journal_path}
+import std.env.{os}
+import std.fs.{Kind, copy, make_dir_all, read, remove_file, set_mode, walk, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant}
+
+const COLD_REFUSAL: str = "The server won't start, as"
+const HOT_REFUSAL: str = "The restart stops before loading plugins, as"
+
+fn server(exe: String, dir: String) -> Command {
+    return Command.new(exe).dir(dir).env("CALCITE_CI_ROLE", "server").own_group()
+}
+
+fn world(dir: String, program: String) {
+    make_dir_all(join(dir.copy(), "world"))!
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    net.free()
+    write_text(join(dir.copy(), "eula.txt"), "eula=true\n")!
+    write_text(join(dir.copy(), "server.properties"), "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nlevel-type=minecraft:flat\nlevel-seed=12345\nview-distance=2\nsimulation-distance=2\n")!
+    write_text(join(dir, "calcite.properties"), "auto-update=off\nconsole-dashboard=off\nlanguage=en\ncrash-guard=false\nheartbeat=false\nchunk-workers=1\nrestart-binary=../install/{program}\n")!
+}
+
+fn pending_restore(dir: String) {
+    let plugins = join(dir.copy(), "plugins")
+    let data = join(dir.copy(), "plugins-data")
+    let state = join(data.copy(), "p/state")
+    let backups = join(dir, "backups")
+    make_dir_all(plugins.copy())!
+    make_dir_all(join(data.copy(), "p"))!
+    write_text(join(plugins.copy(), "p.wasm"), "saved plugin")!
+    write_text(state.copy(), "saved state")!
+    let saved = join(backups.copy(), "plugins-saved")
+    _ = snapshot(PluginPaths { plugins: plugins.copy(), data: data }, saved.copy())!
+    write_text(join(backups.copy(), ROLLBACK_POINT), "{saved}\n")!
+    assert(mark_restore(backups)! == some(saved))
+    write_text(join(plugins, "p.wasm"), "live plugin")!
+    write_text(state, "live state")!
+}
+
+fn plugin_tree(dir: String) -> List<(String, Kind, List<u8>)> {
+    var tree = List<(String, Kind, List<u8>)>()
+    for name in ["plugins", "plugins-data", "backups"] {
+        for entry in walk(join(dir.copy(), name))! {
+            let bytes = if entry.kind == Kind.File { read(entry.path.copy())! } else { [] }
+            tree.push((entry.path.copy(), entry.kind, bytes))
+        }
+    }
+    return tree
+}
+
+fn expect(child: Child, needle: str, lines: mut List<String>) {
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < 90.0 {
+        if let line = child.read_line(1000) {
+            let found = line.contains(needle)
+            lines.push(line)
+            if found { return }
+        } else if child.ended() {
+            break
+        }
+    }
+    child.kill_tree()
+    panic("server did not say {needle}: {lines.join("\n")}")
+}
+
+fn refused(cmd: own Command, message: str) {
+    let out = cmd.timeout(90000).stderr(Stdio.Stdout).output()!
+    let log = out.text()
+    assert(out.status.code == some(1) and log.contains(message) and log.contains("may not match the Wasmtime library beside it"), log)
+}
+
+pub fn check_boot_settle(program: String, root: String) {
+    let install = join(root.copy(), "install")
+    make_dir_all(install.copy())!
+    let name = String(if os() == "windows" { "calcite.exe" } else { "calcite" })
+    let exe = join(install, name.copy())
+    copy(program, exe.copy())!
+    if os() != "windows" { set_mode(exe.copy(), 0o755)! }
+    let lib = library_path(exe.copy())
+    let journal = swap_journal_path(exe.copy())
+
+    let cold = join(root.copy(), "cold")
+    world(cold.copy(), name.copy())
+    pending_restore(cold.copy())
+    let before = plugin_tree(cold.copy())
+    write_text(lib.copy(), "replacement Wasmtime")!
+    write_text(journal.copy(), "unreadable swap\n")!
+    refused(server(exe.copy(), cold.copy()), COLD_REFUSAL)
+    assert(plugin_tree(cold) == before, "cold rejection changed the plugin set or rollback record")
+    println("ok cold boot rejects a mixed pair before restoring plugins")
+    remove_file(journal.copy())!
+    remove_file(lib.copy())!
+
+    let hot = join(root, "hot")
+    world(hot.copy(), name)
+    var parent: Child? = none
+    var lines = List<String>()
+    if os() != "windows" {
+        let running = server(exe.copy(), hot.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+        expect(running, "Done (", mut lines)
+        parent = some(running)
+    }
+    pending_restore(hot.copy())
+    let before_hot = plugin_tree(hot.copy())
+    let staged = staging_binary_path(exe.copy())
+    write_text(staged.copy(), "staged executable")!
+    write_text(lib.copy(), "replacement Wasmtime")!
+    write_text(journal.copy(), "update replace\n")!
+    // With no control channel to read, only a refusal before taking the handoff can give this error.
+    refused(server(exe, hot.copy()).args(["--handoff", "0", "--prewarm"]), HOT_REFUSAL)
+    if let old = parent.take() {
+        var running = old
+        running.write_text("restart\n")!
+        expect(running, HOT_REFUSAL, mut lines)
+        expect(running, "RESTART FAILED", mut lines)
+        running.write_text("list\n")!
+        expect(running, "There are 0 of a max", mut lines)
+        running.write_text("stop\n")!
+        if running.wait_timeout(30000) == none { running.kill_tree() }
+        let stopped = running.wait()
+        lines.extend(stopped.text().lines())
+        assert(stopped.status.success() and not lines.any(|line| line.contains("Took over ")), lines.join("\n"))
+        println("ok the old server still accepts commands after the child rejects a mixed pair")
+    }
+    assert(plugin_tree(hot) == before_hot, "hot rejection changed the plugin set or rollback record")
+    assert(read(journal)! == "update replace\n".to_bytes() and read(staged)! == "staged executable".to_bytes() and read(lib)! == "replacement Wasmtime".to_bytes(), "hot rejection touched the old server's swap")
+    println("ok handoff boot rejects a mixed pair before restoring plugins")
+}

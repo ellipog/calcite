@@ -42,12 +42,14 @@ O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define b
 | `world_play_sound(world, sound, at, volume, pitch)` | Toca um evento de som para os jogadores ao alcance. Volume e tom normais são 1. | |
 | `world_particles(world, particle, at, spread, count, speed)` | Mostra partículas aos jogadores ao alcance, como `/particle` faz. | |
 | `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. Consulte o identificador retornado com `world_name`: `pending`, o nome do mundo pronto ou `io_error`. | `conflict` se o nome já estiver carregado ou pendente. |
-| `world_open_state(world)` | Retorna `pending`, `ready` ou `failed`. O mundo é publicado no primeiro limite de tick após a abertura bem-sucedida; antes disso, não pode ser encontrado pelo nome. | `stale_handle` |
+| `world_open_state(world)` | Retorna `pending`, `ready` ou `failed`. O mundo é publicado no primeiro limite de tick após a abertura bem-sucedida; antes disso, não pode ser encontrado pelo nome. O identificador pode continuar pendente após o próximo tick enquanto a abertura é preparada. | `stale_handle` |
 | `world_unload(world, save)` | Descarrega um mundo que o plugin criou. Recusa a operação se houver algum jogador no mundo, sem movê-lo. Teletransporte os jogadores para fora e tente novamente. Só informa sucesso após persistir as gravações de forma durável. Exige `dynamic_worlds`. Passe `true` em `save` e repita a chamada para consultar o resultado após `pending`. | `conflict` se houver jogadores ou trabalho pendente. |
 
 Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador a conceder em `plugins/capabilities.toml`. Um plugin confiável a recebe ao pedir. O registro de entradas guarda os resultados de abertura e descarregamento. A reprodução usa esses resultados sem abrir o armazenamento nem gravar alterações. Com `rescue-journal=true` (o padrão), ambas as chamadas retornam `unsupported` porque a recuperação não cobre o armazenamento dos mundos dinâmicos. Consulte o motivo com `last_error`; o servidor também o registra na primeira chamada recusada do plugin.
 
 `storage_claim(target, format)` registra, no carregamento, uma oferta de armazenamento com nome e versão de formato diferente de zero. `anvil` e `memory` são nomes reservados. A seleção negociada de provedores continua desativada; registrar uma oferta não abre o armazenamento.
+
+No callback de um provedor fixado, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` e `storage_file_sync` usam o identificador opaco da solicitação de abertura. Só funcionam no worker de armazenamento com o identificador ativo da instância. Os nomes são relativos ao diretório do armazenamento e seguem as regras da sandbox de arquivos do plugin.
 
 ## Blocos {#blocks}
 
