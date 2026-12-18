@@ -10,7 +10,7 @@ import { projectMetadata } from '@/components/store/routes';
 import { IssuedKey } from '@/components/store/studio/publishing';
 import { STORE_EN } from '@/lib/i18n/store-en';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
-import { catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
+import { bundleUrl, catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
 import { avatarOf, creatorsOf, displayName, githubAvatar, publisherOf } from '@/lib/store/creators';
 import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
@@ -35,6 +35,16 @@ test('the project save control labels both states and exposes its pressed state'
 		assert.match(html, new RegExp(`aria-pressed="${saved}"`));
 		assert.match(html, saved ? />Saved<\/button>/ : />Save<\/button>/);
 	}
+});
+
+test('bundle downloads use the selected published release digest on the official host', () => {
+	const [release] = catalogueOf(NEWEST).plugins[0].releases;
+	for (const sha256 of ['a'.repeat(64), 'b'.repeat(64)]) {
+		const selected = { ...release, entry: { ...release.entry, approval: { ...release.entry.approval, sha256 } } };
+		assert.equal(bundleUrl(selected), `https://plugins.calcitemc.com/blobs/${sha256}.calcite`);
+		assert.equal(bundleUrl({ ...selected, published: '' }), null);
+	}
+	assert.equal(bundleUrl({ ...release, entry: { ...release.entry, approval: { ...release.entry.approval, sha256: '../file' } } }), null);
 });
 
 test('a listing shows the weakest badge of any build', () => {

@@ -79,6 +79,7 @@ export const STORE_ZH: StoreDict = {
 		console: '服务器控制台',
 		version: '插件版本',
 		install: '安装',
+		downloadBundle: '下载 .calcite',
 		updateAll: '更新所有插件',
 		copy: '复制',
 		copied: '已复制',

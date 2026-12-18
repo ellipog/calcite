@@ -79,6 +79,7 @@ export const STORE_JA: StoreDict = {
 		console: 'サーバーコンソール',
 		version: 'プラグインのバージョン',
 		install: 'インストール',
+		downloadBundle: '.calcite をダウンロード',
 		updateAll: 'すべてのプラグインを更新',
 		copy: 'コピー',
 		copied: 'コピーしました',

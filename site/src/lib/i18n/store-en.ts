@@ -74,6 +74,7 @@ export interface StoreDict {
 		console: string;
 		version: string;
 		install: string;
+		downloadBundle: string;
 		updateAll: string;
 		copy: string;
 		copied: string;
@@ -441,6 +442,7 @@ export const STORE_EN: StoreDict = {
 		console: 'Server console',
 		version: 'Plugin version',
 		install: 'Install',
+		downloadBundle: 'Download .calcite',
 		updateAll: 'Update all plugins',
 		copy: 'copy',
 		copied: 'copied',

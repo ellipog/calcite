@@ -84,6 +84,7 @@ export const STORE_PT: StoreDict = {
 		console: 'Console do servidor',
 		version: 'Versão do plugin',
 		install: 'Instalar',
+		downloadBundle: 'Baixar .calcite',
 		updateAll: 'Atualizar todos os plugins',
 		copy: 'copiar',
 		copied: 'copiado',
