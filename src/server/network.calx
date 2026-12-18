@@ -3334,6 +3334,7 @@ struct WeatherPlan {
     owners: Shared<Owners>? = none
     turns: List<WeatherTurn> = []
     dispatch: List<usize?> = []
+    undispatched: List<ChunkPos> = []
     admission: OpenHashMap<i64, WeatherAdmission> = OpenHashMap<i64, WeatherAdmission>()
     fallback: usize = 0
     halo: usize = 0
@@ -3342,6 +3343,15 @@ struct WeatherPlan {
 }
 
 impl WeatherPlan {
+    fn route_chunk(mut self, pos: ChunkPos, slot: usize?) {
+        self.dispatch.push(slot)
+        if let i = slot {
+            self.turns[i].chunks.push(pos)
+        } else {
+            self.undispatched.push(pos)
+        }
+    }
+
     fn matches(self, owner_revision: u64, revisions: (u64, u64, u64, u64), ticking: List<ChunkPos>) -> bool {
         if self.owner_revision != owner_revision or self.revisions != some(revisions) { return false }
         let old = self.ticking else return false
@@ -22085,13 +22095,13 @@ impl Network {
                 plan.turns[i].view_ready = false
             }
             plan.dispatch.clear()
+            plan.undispatched.clear()
             plan.fallback = 0
             plan.halo = 0
             plan.missing = 0
             plan.no_owner = 0
             if plan.admission.len() > ticking.value.len() * 2 { plan.admission.clear() }
             for pos in ticking.value {
-                plan.dispatch.push(none)
                 let k = pos.pack()
                 var entry = if let old = plan.admission.get(k) {
                     old
@@ -22104,12 +22114,14 @@ impl Network {
                 }
                 let slot = match entry.route {
                     WeatherRoute.NoOwner => {
+                        plan.route_chunk(pos, none)
                         plan.no_owner += 1
                         plan.fallback += 1
                         plan.admission.insert(k, entry)
                         continue
                     },
                     WeatherRoute.Halo => {
+                        plan.route_chunk(pos, none)
                         plan.halo += 1
                         plan.fallback += 1
                         plan.admission.insert(k, entry)
@@ -22119,14 +22131,14 @@ impl Network {
                 }
                 entry.check_ready(self.levels[d], pos)
                 if not entry.ready {
+                    plan.route_chunk(pos, none)
                     plan.admission.insert(k, entry)
                     plan.missing += 1
                     plan.fallback += 1
                     continue
                 }
                 plan.admission.insert(k, entry)
-                plan.turns[slot].chunks.push(pos)
-                plan.dispatch[plan.dispatch.len() - 1] = some(slot)
+                plan.route_chunk(pos, some(slot))
             }
             if ticking.value.len() - plan.fallback >= MIN_WEATHER_DISPATCH_CHUNKS {
                 for turn in mut plan.turns {
@@ -22236,7 +22248,11 @@ impl Network {
         for turn in plan.turns {
             if turn.failed { audit_fallback += turn.chunks.len() }
         }
-        if audit_fallback > 0 {
+        if audit_fallback == plan.fallback {
+            for pos in plan.undispatched {
+                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random)
+            }
+        } else {
             for (i, pos) in ticking.value.enumerate() {
                 if let slot = plan.dispatch[i] {
                     if not plan.turns[slot].failed { continue }
@@ -144930,6 +144946,21 @@ fn live_tick_queues_reconcile_new_dimensions_and_layouts() {
     assert(after != before)
     server.reconcile_tick_owners()
     assert(server.tick_owners_revision == some((after, levels + 1)))
+}
+
+@test
+fn weather_plan_keeps_undispatched_chunks_in_tick_order() {
+    let a = ChunkPos { x: 3, z: 0 }
+    let b = ChunkPos { x: 2, z: 0 }
+    let c = ChunkPos { x: 1, z: 0 }
+    var plan = WeatherPlan { turns: [WeatherTurn { owner: 1 }] }
+    plan.route_chunk(a, none)
+    plan.route_chunk(b, some(0))
+    plan.route_chunk(c, none)
+    assert(plan.dispatch == [none, some(0), none])
+    assert(plan.undispatched.len() == 2)
+    assert(plan.undispatched[0].x == a.x and plan.undispatched[1].x == c.x)
+    assert(plan.turns[0].chunks.len() == 1 and plan.turns[0].chunks[0].x == b.x)
 }
 
 @test
