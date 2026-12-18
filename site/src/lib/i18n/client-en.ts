@@ -147,6 +147,12 @@ export interface ClientDict {
 	downloads: {
 		thisMachine: string;
 		minecraft: string;
+		lastUpdated: string;
+		updateDateUnknown: string;
+		maintenanceOnly: string;
+		noLongerSupported: string;
+		maintenanceVersionNote: string;
+		unsupportedVersionNote: string;
 		system: string;
 		architecture: string;
 		appleSilicon: string;
@@ -513,6 +519,12 @@ export const CLIENT_EN: ClientDict = {
 	downloads: {
 		thisMachine: 'this machine',
 		minecraft: 'Minecraft',
+		lastUpdated: 'Last updated {date}',
+		updateDateUnknown: 'Update date unknown',
+		maintenanceOnly: 'Bugfixes only',
+		noLongerSupported: 'No longer supported',
+		maintenanceVersionNote: 'This version only gets bug fixes. Newer versions are faster.',
+		unsupportedVersionNote: 'This version no longer gets updates. Newer versions are faster.',
 		system: 'System',
 		architecture: 'Architecture',
 		appleSilicon: 'Apple Silicon',

@@ -8,7 +8,7 @@ import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
-import { fetchReleaseCatalog } from '@/lib/releases';
+import { fetchMaintainedVersions, fetchReleaseCatalog } from '@/lib/releases';
 import { SITE } from '@/lib/site';
 
 export const revalidate = 300;
@@ -29,7 +29,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 	const day = (iso: string) =>
 		iso ? new Date(iso).toLocaleDateString(locale === 'en' ? 'en-GB' : INTL_LOCALE[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
 
-	const lines = await fetchReleaseCatalog(day);
+	const [lines, maintained] = await Promise.all([fetchReleaseCatalog(day), fetchMaintainedVersions()]);
 	return (
 		<>
 			<JsonLd things={[trail([[sd.pages.download.title, '/download']], locale)]} />
@@ -40,7 +40,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 						{dl.devBefore} <Link href={lp('/docs#what-works-today')} className="link">{dl.devLink}</Link>
 					</p>
 				</header>
-				<DownloadSections lines={lines} defaults={DATA.calciteProperties} setupTitle={sd.home.setup} />
+				<DownloadSections lines={lines} maintained={maintained} defaults={DATA.calciteProperties} setupTitle={sd.home.setup} />
 				<Disclosure big summary={dl.licenseTitle}>{dl.licenseLead}</Disclosure>
 				<div className="flex flex-wrap gap-x-8 gap-y-3 pt-8">
 					<Link href={lp('/docs/start')} className="link">

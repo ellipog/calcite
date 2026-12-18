@@ -159,6 +159,16 @@ export interface VersionLine {
 	builds: ReleaseBuild[];
 }
 
+export function downloadVersionOptions(lines: VersionLine[], maintained: string[] | null) {
+	const latest = lines.find((line) => line.latest) ?? lines[0];
+	const older = lines.filter((line) => line !== latest).sort((a, b) => compareVersionsDesc(a.version, b.version));
+	return (latest ? [latest, ...older] : older).map((line) => {
+		const build = line.builds[0];
+		const support = line === latest ? 'current' : maintained === null ? 'unknown' : maintained.includes(line.version) ? 'maintenance' : 'unsupported';
+		return { tag: line.tag, version: line.version, updatedAt: build?.nightly?.built || build?.publishedAt || '', support } as const;
+	});
+}
+
 export interface BuildTarget {
 	id: TargetId;
 	os: Os;

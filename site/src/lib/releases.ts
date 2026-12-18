@@ -17,7 +17,7 @@ import {
 	type VersionLine,
 } from '@/lib/downloads';
 
-const REPO_API = 'https://api.github.com/repos/ellipog/calcite/releases?per_page=50';
+const REPO_API = 'https://api.github.com/repos/ellipog/calcite';
 const MAX_METADATA_FETCHES = 20;
 const REVALIDATE_SECONDS = 300;
 
@@ -91,7 +91,7 @@ async function fallbackCatalog(formatDate: (iso: string) => string): Promise<Ver
 
 async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | null> {
 	try {
-		const r = await fetch(REPO_API, {
+		const r = await fetch(`${REPO_API}/releases?per_page=50`, {
 			headers: githubHeaders(),
 			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
@@ -104,6 +104,26 @@ async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | nul
 		return null;
 	}
 	return null;
+}
+
+export async function fetchMaintainedVersions(): Promise<string[] | null> {
+	try {
+		// nightly.yml publishes bugfix builds from the live 26.* branches, not from old tags.
+		const r = await fetch(`${REPO_API}/git/matching-refs/heads/26.`, {
+			headers: githubHeaders(),
+			next: { revalidate: REVALIDATE_SECONDS },
+			signal: AbortSignal.timeout(5000),
+		});
+		if (!r.ok) return null;
+		const refs: unknown = await r.json();
+		if (!Array.isArray(refs) || !refs.every((entry) => typeof entry?.ref === 'string')) return null;
+		return refs.flatMap(({ ref }) => {
+			const version = /^refs\/heads\/(26\.\d+(?:\.\d+)?)$/.exec(ref)?.[1];
+			return version ? [version] : [];
+		});
+	} catch {
+		return null;
+	}
 }
 
 export async function fetchReleaseCatalog(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<VersionLine[]> {
