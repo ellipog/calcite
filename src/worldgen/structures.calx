@@ -25,6 +25,7 @@ import worldgen.mineshaft.{mineshaft}
 import worldgen.pieces.{Start}
 import worldgen.predicates.{limited, list_of, vec3}
 import worldgen.providers.{HeightProvider, read_height}
+import worldgen.secret.{Keyed, name_word}
 import worldgen.scattered.{PortalSetup, buried_treasure, desert_pyramid, igloo, jungle_temple, monument, nether_fossil, ocean_ruin, read_portal_setups, ruined_portal, shipwreck, swamp_hut}
 import worldgen.stronghold.{stronghold}
 import worldgen.structure_world.{StructureWorld}
@@ -501,6 +502,9 @@ pub struct StructureState {
     /// The seed the strongholds' rings are drawn from, `concentricRingsSeed`: the world's, or 0
     /// for a flat level, as `createForFlat` has it (CAL-500).
     pub ring_seed: i64
+    /// With `seed-protection`, the dimension's keyed draws, which placements, reducers and rings
+    /// are drawn from in place of the seed (D2491).
+    pub keyed: Keyed? = none
     /// The sets with a structure whose biomes the biome source may give, in the registry's
     /// order.
     pub possible: List<usize>
@@ -545,7 +549,7 @@ impl StructureState {
             match s.sets[set].placement {
                 Placement.Rings { distance, spread, count, preferred, .. } => {
                     if set_has_biomes(s, set, self.possible_biomes) {
-                        searches_of(mut out, set, self.ring_seed, distance, spread, count, preferred)
+                        searches_of(mut out, set, self.ring_seed, self.keyed, s.sets[set].id, distance, spread, count, preferred)
                     }
                 },
                 _ => {},
@@ -617,7 +621,7 @@ impl StructureState {
                 Placement.Rings { distance, spread, count, preferred, .. } => {
                     if set_has_biomes(s, set, self.possible_biomes) {
                         var searches = List<RingSearch>()
-                        searches_of(mut searches, set, self.ring_seed, distance, spread, count, preferred)
+                        searches_of(mut searches, set, self.ring_seed, self.keyed, s.sets[set].id, distance, spread, count, preferred)
                         var list = List<(i32, i32)>()
                         while not searches.is_empty() {
                             list.push(try ring_search(mut biomes, p, searches.remove(0)))
@@ -640,7 +644,7 @@ impl StructureState {
                 return ox == x and oz == z
             },
             Placement.RandomSpread { common, spacing, separation, triangular } => {
-                let (px, pz) = potential_chunk(self.seed, common.salt, spacing, separation, triangular, x, z)
+                let (px, pz) = potential_chunk(self.seed, self.keyed, common.salt, spacing, separation, triangular, x, z)
                 if px != x or pz != z {
                     return false
                 }
@@ -673,7 +677,7 @@ impl StructureState {
 
     // `applyAdditionalChunkRestrictions` and `applyInteractionsWithOtherStructures`.
     fn spreading_allows(mut self, s: Structures, biomes: mut SourceBiomes, p: Program, common: Spreading, x: i32, z: i32) -> bool ! Thrown {
-        if common.frequency < 1.0f32 and not reduce(common.reducer, self.seed, common.salt, x, z, common.frequency) {
+        if common.frequency < 1.0f32 and not reduce(common.reducer, self.seed, self.keyed, common.salt, x, z, common.frequency) {
             return false
         }
         if let other = common.exclusion {
@@ -703,8 +707,9 @@ fn set_has_biomes(s: Structures, set: usize, possible_biomes: List<i32>) -> bool
 }
 
 /// `RandomSpreadStructurePlacement.getPotentialStructureChunk`: the chunk the grid cell of the
-/// chunk places in.
-pub fn potential_chunk(seed: i64, salt: i32, spacing: i32, separation: i32, triangular: bool, x: i32, z: i32) -> (i32, i32) {
+/// chunk places in, drawn from the seed and the salt, or with `seed-protection` from `keyed`
+/// (D2491).
+pub fn potential_chunk(seed: i64, keyed: Keyed?, salt: i32, spacing: i32, separation: i32, triangular: bool, x: i32, z: i32) -> (i32, i32) {
     let gx = x.floor_div(spacing)
     let gz = z.floor_div(spacing)
     let limit = spacing - separation
@@ -712,7 +717,11 @@ pub fn potential_chunk(seed: i64, salt: i32, spacing: i32, separation: i32, tria
         return (gx * spacing, gz * spacing)
     }
     var random = WorldgenRandom.new(LegacyRandom.new(0))
-    random.set_large_feature_with_salt(seed, gx, gz, salt)
+    if let k = keyed {
+        random.set_seed(k.spread(salt, gx, gz))
+    } else {
+        random.set_large_feature_with_salt(seed, gx, gz, salt)
+    }
     var sx = 0
     var sz = 0
     if triangular {
@@ -725,9 +734,27 @@ pub fn potential_chunk(seed: i64, salt: i32, spacing: i32, separation: i32, tria
     return (gx * spacing + sx, gz * spacing + sz)
 }
 
-// The frequency reducers.
-fn reduce(r: Reducer, seed: i64, salt: i32, x: i32, z: i32, probability: f32) -> bool {
+// The frequency reducers, each drawing from the seed as its method does, or with
+// `seed-protection` from `keyed`, the same draws after (D2491).
+fn reduce(r: Reducer, seed: i64, keyed: Keyed?, salt: i32, x: i32, z: i32, probability: f32) -> bool {
     var random = WorldgenRandom.new(LegacyRandom.new(0))
+    if let k = keyed {
+        let kind = match r {
+            Reducer.Default => 0,
+            Reducer.Legacy1 => 1,
+            Reducer.Legacy2 => 2,
+            Reducer.Legacy3 => 3,
+        }
+        random.set_seed(k.reduce(kind, salt, x, z))
+        return match r {
+            Reducer.Legacy1 => {
+                _ = random.next_int()
+                random.next_int_below(i32.saturate(f64(1.0f32 / probability))) == 0
+            },
+            Reducer.Legacy3 => random.next_double() < f64(probability),
+            _ => random.next_float() < probability,
+        }
+    }
     match r {
         // `probabilityReducer`, which passes the salt where the chunk's `x` goes.
         Reducer.Default => {
@@ -753,14 +780,28 @@ fn reduce(r: Reducer, seed: i64, salt: i32, x: i32, z: i32, probability: f32) ->
 }
 
 // `generateRingPositions`: `count` positions on rings about the origin, each to be moved to a
-// preferred biome found within 112 blocks of it, if there's one, by its search.
-fn searches_of(out: mut List<RingSearch>, set: usize, seed: i64, distance: i32, spread_start: i32, count: i32, preferred: List<i32>) {
+// preferred biome found within 112 blocks of it, if there's one, by its search. With
+// `seed-protection`, `keyed`, each ring's starting angle and each position's distance and search
+// are drawn from randoms of their own, keyed by the set's ID `name` and the ring or the position,
+// so a position found says nothing of another ring's, nor of the rest of the draws (D2491). The
+// positions are spread on the rings as vanilla spreads them.
+fn searches_of(out: mut List<RingSearch>, set: usize, seed: i64, keyed: Keyed?, name: String, distance: i32, spread_start: i32, count: i32, preferred: List<i32>) {
     var random = LegacyRandom.new(seed)
+    let named = match keyed {
+        some(_) => name_word(name),
+        none => 0u64,
+    }
+    if let k = keyed {
+        random = LegacyRandom.new(k.ring_angle(named, 0))
+    }
     var angle = random.next_double() * PI * 2.0
     var position = 0
     var circle = 0
     var spread = spread_start
     for i in 0..count {
+        if let k = keyed {
+            random = LegacyRandom.new(k.ring_place(named, i))
+        }
         let dist = f64(4 * distance + distance * circle * 6) + (random.next_double() - 0.5) * (f64(distance) * 2.5)
         let initial_x = i32.wrap(java_round(cos(angle) * dist))
         let initial_z = i32.wrap(java_round(sin(angle) * dist))
@@ -773,6 +814,9 @@ fn searches_of(out: mut List<RingSearch>, set: usize, seed: i64, distance: i32, 
             position = 0
             spread += 2 * spread / (circle + 1)
             spread = spread.min(count - i)
+            if let k = keyed {
+                random = LegacyRandom.new(k.ring_angle(named, circle))
+            }
             angle += random.next_double() * PI * 2.0
         }
     }
@@ -891,7 +935,7 @@ pub fn start_of_set(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Struc
         total += s.sets[set].weights[i]
     }
     var random = WorldgenRandom.new(LegacyRandom.new(0))
-    random.set_large_feature_seed(w.seed, x, z)
+    w.seed_start(mut random, x, z, 0)
     while not options.is_empty() {
         var choice = random.next_int_below(total)
         var index = 0usize
@@ -919,7 +963,7 @@ pub fn generate(w: mut StructureWorld, pools: mut Pools, zip: Data, s: Structure
 // `Structure.generate` of the structure.
 fn generate_structure(w: mut StructureWorld, pools: mut Pools, zip: Data, st: Structure, x: i32, z: i32) -> Start? ! Thrown {
     var random = WorldgenRandom.new(LegacyRandom.new(0))
-    random.set_large_feature_seed(w.seed, x, z)
+    w.seed_start(mut random, x, z, 0)
     let pieces = match st.config {
         Config.BuriedTreasure => try buried_treasure(mut w, x, z, st.biomes),
         Config.DesertPyramid => try desert_pyramid(mut w, x, z, st.biomes, mut random),
