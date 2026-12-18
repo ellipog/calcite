@@ -107,4 +107,12 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `session_op` は、信頼されたプラグインであっても、要求しただけでは付与されません。サーバー管理者が `plugins/capabilities.toml` で付与します。
 
+## タイトル、満腹度、本
+
+ABI 1.1 の `player_send_title` は表示時間（ティック）、サブタイトル、タイトルの順に送信します。テキストには NBT コンポーネントを使い、空のバイト列を渡した行は変更しません。`player_clear_title` は両方を消し、表示時間を初期値に戻すこともできます。
+
+`player_food` は満腹度（0～20）と隠し満腹度（0～満腹度）を返します。同じ呼び出し内での変更も反映します。`player_set_food` には `world_write` が必要です。クライアントと同期しますが、疲労度は変更しません。
+
+`virtual` 権限があれば、`player_open_book` は NBT の署名済みの本をインベントリを変えずに開きます。ページ移動や閉じる操作はサーバーに通知されません。操作を確認するには[ダイアログ](virtual-objects.md)を使います。
+
 リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。

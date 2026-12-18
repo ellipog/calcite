@@ -905,3 +905,12 @@ O mercador cujo menu de troca um jogador tem aberto, como estava quando a chamad
 | `level` | `i32` | 12 | O nível de um aldeão, de 1 a 5, 0 para um vendedor ambulante. |
 | `flags` | `u32` | 16 | Bits: 1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### FoodStatus
+
+O nível de alimento e a saturação do jogador. 8 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Nível de alimento de 0 a 20. |
+| `saturation` | `f32` | 4 | Saturação de 0 até o nível de alimento. |

@@ -13,7 +13,7 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{CPU_MARK, Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
-import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, NativeTiming, tick_cutoff_ns}
+import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, LOAD_BUDGET_MS, NativeTiming, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
 import plugin.permissions.{Answer}
@@ -233,6 +233,11 @@ import calcite.{CALL_KIND_TASK}
 
 @export_c("calcite_v1_on_load")
 fn load(_ctx: u64) -> i32 {
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(_ctx: u64) -> i32 {
     return 0
 }
 
@@ -774,6 +779,46 @@ fn lifecycle_cutoff(run: String, fixtures: String, wasm: String?) {
     host.shutdown()
 }
 
+fn load_clock_replay(run: String, fixtures: String) {
+    let folder = "{run}/plugins-refused-boot"
+    copy_dir_all(join(fixtures, "stall"), folder.copy())!
+    let settings = Settings { dir: folder, trusted: ["staller"], cache: "{run}/cache-refused-boot", reports: "{run}/reports-refused-boot", universe: run.copy() }
+    var recording = Link.record(Net.new()!)
+    recording.keep_load_clocks(encode([Decision.Call(Clocked { ms: i64(LOAD_BUDGET_MS), fault: CLOCK_OVER })]))
+    var replay = Link.replay(recording.take_log())!
+    var host = PluginHost.before_packs_with_inputs(settings, mut replay)
+    assert(host.load_order.is_empty(), "the replay loaded a plugin the recording refused")
+    assert(host.clocks_summary() == (true, 0u64, 0usize))
+    host.shutdown()
+
+    let other = "{run}/plugins-clocked-unload"
+    copy_dir_all(join(fixtures, "stall"), other.copy())!
+    var unloading = Settings { dir: other, trusted: ["staller"], cache: "{run}/cache-clocked-unload", reports: "{run}/reports-clocked-unload", universe: run.copy() }
+    var link = Link.record(Net.new()!)
+    var live = PluginHost.before_packs_with_inputs(unloading.copy(), mut link)
+    let i = live.find("staller")!
+    live.force_clock(i, some(Clocked { ms: i64(LOAD_BUDGET_MS), fault: CLOCK_OVER }))
+    live.prepare_unload()
+    assert(live.take_clock(i).fault == CLOCK_OVER)
+    link.keep_load_clocks(live.take_load_clocks())
+    live.shutdown()
+    var playback = Link.replay(link.take_log())!
+    unloading.dir = "{run}/plugins-clocked-unload-replay"
+    unloading.cache = "{run}/cache-clocked-unload-replay"
+    copy_dir_all(join(fixtures, "stall"), unloading.dir.copy())!
+    var back = PluginHost.before_packs_with_inputs(unloading, mut playback)
+    let j = back.find("staller") else {
+        for n in back.take_notices() {
+            if let Notice.Refused(id, problem) = n { panic("unload replay: {id}: {why(problem, Locale.En)}") }
+        }
+        panic("unload replay: no staller")
+    }
+    back.prepare_unload()
+    assert(back.take_clock(j).fault == CLOCK_OVER, "the replay didn't reproduce the unload fault")
+    assert(back.clocks_summary() == (true, 0u64, 0usize))
+    back.shutdown()
+}
+
 fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
     var live = scene_host(run.copy(), fixtures.copy(), "stall", "import-live", some(wasm.copy()), 10, 1000, 60, false)
     let i = live.find("staller")!
@@ -1171,6 +1216,7 @@ fn exercise(dir: String, runtime: String) {
     let run = join(dir.copy(), "run")
     make_dir_all(run.copy())!
     let fixtures = join(dir, "fixtures")
+    if wasm == none { load_clock_replay(run.copy(), fixtures.copy()) }
     lifecycle_cutoff(run.copy(), fixtures.copy(), wasm.copy())
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)

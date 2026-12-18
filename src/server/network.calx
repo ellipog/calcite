@@ -80,7 +80,7 @@ import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityOrder, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
-import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
+import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, tick_cutoff_ns}
@@ -98,7 +98,7 @@ import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
-import plugin.abi_v1.{Abilities as PluginAbilities, Merchant as PluginMerchant}
+import plugin.abi_v1.{Abilities as PluginAbilities, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, auth_decision, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
@@ -1861,6 +1861,57 @@ impl LentWorlds for LentLevels {
         let f = shared.value.facts.copy()
         let kind = f.block_entity_kind(f.block(state)) else return false
         return loot_container_kind(kind)
+    }
+
+    fn block_entity(self, dim: usize, pos: PluginBlockPos) -> Tag? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let saved = level.value.saved_block_entity(pos.x, pos.y, pos.z)
+        unsafe { _ = level.into_ptr() }
+        if let found = saved { return some(block_data_order(found)) }
+        return none
+    }
+
+    fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let base = sy * 16
+        let found = level.value.plugin_section_biomes(ChunkPos { x: cx, z: cz }, base)
+        let env = level.value.shared_env()
+        let answer: ChunkSection? = if found != none and env != none {
+            var states = List<u32>()
+            states.reserve(4096)
+            var non_air: u32 = 0
+            let f = env!.value.facts.copy()
+            for dy in 0..16 {
+                for dz in 0..16 {
+                    for dx in 0..16 {
+                        let state = level.value.state_here(cx * 16 + dx, base + dy, cz * 16 + dz) ?? f.ids.air_state
+                        if not f.is_air(state) { non_air += 1 }
+                        states.push(state)
+                    }
+                }
+            }
+            some(ChunkSection { states: states, biomes: found!, non_air: non_air })
+        } else { none }
+        unsafe { _ = level.into_ptr() }
+        return answer
+    }
+
+    fn biome_count(self, dim: usize) -> u32 {
+        let lent = self.level(dim) else return 0
+        let level = unsafe { level_at(lent.at) }
+        let count = level.value.plugin_biome_count()
+        unsafe { _ = level.into_ptr() }
+        return count
+    }
+
+    fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let nbt = level.value.plugin_chunk_nbt(ChunkPos { x: cx, z: cz })
+        unsafe { _ = level.into_ptr() }
+        return nbt
     }
 }
 
@@ -10160,6 +10211,7 @@ impl Network {
         if self.link.recording() {
             if let d = mut self.driver.value {
                 self.link.keep_clocks(d.host.take_clocks())
+                self.link.keep_load_clocks(d.host.take_load_clocks())
                 d.host.keep_player_files(mut self.link)
             }
         }
@@ -24334,7 +24386,7 @@ impl Network {
             // The receive loop expires what a plugin disabled here had changed.
             if outcome.disabled { d.disabled_during_dispatch = true }
         }
-        if outcome.actions.is_empty() { return outcome }
+        if outcome.actions.is_empty() or (event == EVENT_PRE_AUTH and outcome.skipped) { return outcome }
         con.hooks.handle = handle
         for (plugin, actions) in outcome.actions {
             self.net_hooks.apply_settings(mut con.hooks, u32.wrap(plugin), actions)
@@ -25923,6 +25975,7 @@ impl Network {
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
+                self.link.keep_load_clocks(old.host.take_load_clocks())
                 old.host.keep_player_files(mut self.link)
             }
             next.adopt_routes(mut old.host)
@@ -26196,6 +26249,7 @@ impl Network {
                 online[i].region = owners.get(online_slots[i]) ?? 0
                 if let c = mut self.connections[online_slots[i]] {
                     online[i].abilities = plugin_abilities(c.player.abilities)
+                    online[i].food = PluginFoodStatus { food: c.player.status.food, saturation: c.player.status.saturation }
                     online[i].gliding = gliding(c)
                     online[i].invisibility_effect = c.player.effects.has(INVISIBILITY)
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
@@ -27842,6 +27896,7 @@ impl Network {
                 PlayerChange.Teleport(_, _) => true,
                 PlayerChange.Mode(_, _) => true,
                 PlayerChange.Abilities(_, _) => true,
+                PlayerChange.Food(_, _) => true,
                 _ => false,
             }
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
@@ -29412,7 +29467,7 @@ impl Network {
         }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy() }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy() }))
         }
         for order in entities {
             let dim = self.plugin_world_slot(order.world) else continue
@@ -29617,6 +29672,35 @@ impl Network {
     // Where it replaces a hopper whose tick yielded, the rest of that tick is dropped.
     fn plugin_set(mut self, d: usize, s: PluginBlock, generation: u32) {
         self.give_env(d)
+        if let biomes = s.biomes {
+            let pos = ChunkPos { x: s.x >> 4, z: s.z >> 4 }
+            if self.levels[d].replace_plugin_biomes(pos, s.y, biomes) and (s.flags & i32.wrap(BLOCK_UPDATE_CLIENTS)) != 0 {
+                let bytes = self.levels[d].biome_bytes(pos) else return
+                let packet = ClientboundChunksBiomes { chunks: [ChunkBiomeData { pos: pos.pack(), buffer: bytes }] }
+                for slot in 0..self.connections.len() {
+                    var con = self.connections[slot].take() else continue
+                    if con.player.dim == d and self.chunk_tracked(con, pos) {
+                        self.send(mut con, packet, State.Play)
+                    }
+                    self.connections[slot] = some(con)
+                }
+            }
+            return
+        }
+        if let (kind, Tag.Compound(patch)) = s.nbt {
+            let at = Accessor.Block(d, s.x, s.y, s.z)
+            let Tag.Compound(saved) = self.data_read(at) else return
+            let Tag.Str(current) = saved.find("id") else return
+            if current != kind { return }
+            var data = saved.copy()
+            merge_compound(mut data, patch)
+            if Tag.Compound(data.copy()) == Tag.Compound(saved.copy()) { return }
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = generation + 1
+            if let err(_) = self.data_write(at, Tag.Compound(data)) {}
+            self.levels[d].queue.generation = outer
+            return
+        }
         if let (table, seed) = s.loot {
             let outer = self.levels[d].queue.generation
             self.levels[d].queue.generation = generation + 1
@@ -29851,6 +29935,50 @@ impl Network {
                 let d = c.player.dim
                 self.connections[slot] = some(c)
                 self.send_level_events(d)
+            },
+            PlayerChange.Food(raw, status) => {
+                let slot = self.plugin_teleport_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                if c.player.status.food != status.food or c.player.status.saturation != status.saturation {
+                    c.player.status.food = status.food
+                    c.player.status.saturation = status.saturation
+                    self.sync_health(mut c, true)
+                }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.Title(raw, title, subtitle, fade_in, stay, fade_out) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.send(mut c, ClientboundSetTitlesAnimation { fade_in: fade_in, stay: stay, fade_out: fade_out }, State.Play)
+                if not subtitle.is_empty() {
+                    var reader = Reader.new(subtitle.copy())
+                    if let ok(text) = Component.read(mut reader) {
+                        self.send(mut c, ClientboundSetSubtitleText { text: text }, State.Play)
+                    }
+                }
+                if not title.is_empty() {
+                    var reader = Reader.new(title.copy())
+                    if let ok(text) = Component.read(mut reader) {
+                        self.send(mut c, ClientboundSetTitleText { text: text }, State.Play)
+                    }
+                }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.ClearTitle(raw, reset) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                self.send(mut c, ClientboundClearTitles { reset: reset }, State.Play)
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.OpenBook(raw, item) => {
+                let slot = self.plugin_teleport_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                let original = self.sent_stack(held_marked(c, 0))
+                let held = c.player.selected
+                self.send(mut c, ClientboundSetPlayerInventory { slot: held, stack: item.copy() }, State.Play)
+                self.send(mut c, ClientboundOpenBook { hand: 0 }, State.Play)
+                self.send(mut c, ClientboundSetPlayerInventory { slot: held, stack: original }, State.Play)
+                self.connections[slot] = some(c)
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -78911,6 +79039,19 @@ impl Network {
         return self.chunks_around(con.player.dim, about)
     }
 
+    fn sync_health(mut self, con: mut Connection, force: bool = false) {
+        let health = con.player.entity_data.float(HEALTH)
+        let s = con.player.status
+        let zero = s.saturation == 0.0f32
+        if force or health != s.sent_health or s.food != s.sent_food or zero != s.sent_saturation_zero {
+            let (food, saturation) = (s.food, s.saturation)
+            self.send(mut con, ClientboundSetHealth { health: health, food: food, saturation: saturation }, State.Play)
+            con.player.status.sent_health = health
+            con.player.status.sent_food = food
+            con.player.status.sent_saturation_zero = zero
+        }
+    }
+
     // `doTick`: the player's own tick, `player_own_tick`, but for a spectator touching a chunk
     // that isn't loaded, `touchingUnloadedChunk` (CAL-614); then what of the maps they carry
     // changed, their health, food and experience sent where they changed, the criteria, and
@@ -78925,16 +79066,7 @@ impl Network {
         self.map_updates(mut con)
         // `ClientboundSetHealthPacket` where their health or food changed, or their saturation
         // ran out or came back; `ClientboundSetExperiencePacket` where their experience did.
-        let health = con.player.entity_data.float(HEALTH)
-        let s = con.player.status
-        let zero = s.saturation == 0.0f32
-        if health != s.sent_health or s.food != s.sent_food or zero != s.sent_saturation_zero {
-            let (food, saturation) = (s.food, s.saturation)
-            self.send(mut con, ClientboundSetHealth { health: health, food: food, saturation: saturation }, State.Play)
-            con.player.status.sent_health = health
-            con.player.status.sent_food = food
-            con.player.status.sent_saturation_zero = zero
-        }
+        self.sync_health(mut con)
         self.record_criteria(mut con)
         if con.player.status.xp_total != con.player.status.sent_xp {
             let t = con.player.status
@@ -102771,13 +102903,8 @@ impl Network {
                 return Tag.Compound(JavaHashMap<String, Tag>())
             },
             Accessor.Block(d, x, y, z) => {
-                // Without the `keepPacked` its chunk saved it with, which `saveWithFullMetadata`
-                // doesn't write (CAL-869).
                 let saved = self.levels[d].saved_block_entity(x, y, z) ?? Tag.Compound(JavaHashMap<String, Tag>())
-                let Tag.Compound(m) = saved else return saved_order(saved)
-                var fields = m.copy()
-                _ = fields.remove("keepPacked")
-                return saved_order(Tag.Compound(fields))
+                return block_data_order(saved)
             },
             Accessor.Storage(id) => {
                 self.ready_storage(id.namespace.copy())
@@ -136970,6 +137097,13 @@ fn page_too_large(pages: Tag) -> bool {
 // `saveAdditional` puts, then its `components`, then `saveMetadata`'s `id`, `x`, `y` and `z`, so
 // a key Calcite set later, as a container's `Items` once its loot's made, goes in the order
 // vanilla's hash map keeps them (CAL-295).
+fn block_data_order(saved: own Tag) -> Tag {
+    let Tag.Compound(m) = saved else return saved_order(saved)
+    var fields = m.copy()
+    _ = fields.remove("keepPacked")
+    return saved_order(Tag.Compound(fields))
+}
+
 fn saved_order(saved: own Tag) -> Tag {
     let Tag.Compound(m) = saved else return saved
     let last: List<str> = ["components", "id", "x", "y", "z"]
