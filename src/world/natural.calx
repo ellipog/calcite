@@ -97,6 +97,21 @@ fn by_identity(c: IntProvider) -> bool {
 pub struct MobSettings {
     pub lists: List<List<Spawner>?>
     pub costs: List<SpawnCost> = List<SpawnCost>()
+    pub totals: List<i32> = List<i32>()
+}
+
+fn totals_of(lists: List<List<Spawner>?>) -> List<i32> {
+    var totals = List<i32>()
+    for opt in lists {
+        var total = 0
+        if let ls = opt {
+            for s in ls {
+                total += s.weight
+            }
+        }
+        totals.push(total)
+    }
+    return totals
 }
 
 /// What a mob of the type `type_id` costs to spawn, `MobSpawnCost`: the most the spawn potential
@@ -111,10 +126,12 @@ impl MobSettings {
     /// `MobSpawnSettings.EMPTY`, the attribute's default: no mobs.
     pub fn empty() -> MobSettings {
         var lists = List<List<Spawner>?>()
+        var totals = List<i32>()
         for _ in categories() {
             lists.push(none)
+            totals.push(0)
         }
-        return MobSettings { lists: lists }
+        return MobSettings { lists: lists, totals: totals }
     }
 
     /// The type's spawn cost, `getMobSpawnCost`: none where it hasn't one.
@@ -151,7 +168,8 @@ impl MobSettings {
         for c in top.costs {
             costs.push(c)
         }
-        return MobSettings { lists: lists, costs: costs }
+        let totals = totals_of(lists)
+        return MobSettings { lists: lists, costs: costs, totals: totals }
     }
 
     /// These settings with the attribute map entry `entry` applied, as a map's entry is: its
@@ -166,7 +184,7 @@ impl MobSettings {
     /// `applied`, each entry it reads numbered from `serials` on, `Spawner.serial` (CAL-1179).
     pub fn applied_counted(self, entry: Tag, entity_types: List<Identifier>, serials: mut i64) -> MobSettings {
         if entry == Tag.End {
-            return MobSettings { lists: self.lists.copy(), costs: self.costs.copy() }
+            return MobSettings { lists: self.lists.copy(), costs: self.costs.copy(), totals: self.totals.copy() }
         }
         match field(entry, "modifier") {
             Tag.Str(op) => {
@@ -190,7 +208,13 @@ fn settings_of(tag: Tag, entity_types: List<Identifier>, serials: mut i64) -> Mo
     let names = category_names()
     for c in 0..names.len() {
         let Tag.List(items) = field_named(by, names[c]) else continue
-        out.lists[c] = some(spawners_counted(items, entity_types, mut serials))
+        let sp = spawners_counted(items, entity_types, mut serials)
+        var total = 0
+        for s in sp {
+            total += s.weight
+        }
+        out.lists[c] = some(sp)
+        out.totals[c] = total
     }
     if let Tag.Compound(costs) = field(tag, "spawn_costs") {
         for (name, cost) in costs {
@@ -2379,7 +2403,7 @@ impl Mobs {
         }
         var made = List<MobSettings>()
         for s in self.fixed {
-            var now = MobSettings { lists: s.lists.copy(), costs: s.costs.copy() }
+            var now = MobSettings { lists: s.lists.copy(), costs: s.costs.copy(), totals: s.totals.copy() }
             for layer in layers {
                 now = now.applied(layer.copy(), self.entity_types)
             }
@@ -3930,7 +3954,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 if not far_from_24 and place.any_player_within_24(fx, fy, fz, mut player_hint) {
                     continue
                 }
-                _ = level.biome(px, y, pz)
+                level.ask_noise_biome(px >> 2, pz >> 2)
                 break
             }
             var d = 0.0
@@ -4010,7 +4034,23 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             var picked_biome = -1
             var picked_below: u32? = none
             if data == none {
-                let (picked, b, from_biome, b_below) = try random_mob_with_biome(n, mobs, mut level, category, px, y, pz, mut r) else break
+                var picked_res: (Spawner, i32, bool, u32?)? = none
+                if uniform_b >= 0 and level.has_no_structure_refs(px, pz) {
+                    level.ask_noise_biome(px >> 2, pz >> 2)
+                    let skip_water = category == WATER_AMBIENT and flag_of(mobs.reduced_water, uniform_b) and r.next_float() < 0.98f32
+                    if not skip_water and usize.wrap(uniform_b) < mobs.by_biome.len() {
+                        let cat_u = usize.wrap(category)
+                        if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u] {
+                            let tot = if cat_u < mobs.by_biome[usize.wrap(uniform_b)].totals.len() { mobs.by_biome[usize.wrap(uniform_b)].totals[cat_u] } else { -1 }
+                            if let sp = pick_spawner_with_total(list, tot, mut r) {
+                                picked_res = some((sp, uniform_b, true, none))
+                            }
+                        }
+                    }
+                } else {
+                    picked_res = try random_mob_with_biome(n, mobs, mut level, category, px, y, pz, mut r)
+                }
+                let (picked, b, from_biome, b_below) = picked_res else break
                 size = try picked.count.sample(mut r)
                 let pt = n.types[usize.wrap(picked.type_id)]
                 data_placement = pt.placement ?? NO_RESTRICTIONS
@@ -4183,7 +4223,7 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
                 if not far_from_24 and place.any_player_within_24(fx, fy, fz, mut player_hint) {
                     continue
                 }
-                _ = level.biome(px, y, pz)
+                level.ask_noise_biome(px >> 2, pz >> 2)
                 break
             }
             var d = 0.0
@@ -4263,7 +4303,23 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
             var picked_biome = -1
             var picked_below: u32? = none
             if data == none {
-                let (picked, b, from_biome, b_below) = try random_mob_with_biome(n, mobs, mut level, category, px, y, pz, mut r) else break
+                var picked_res: (Spawner, i32, bool, u32?)? = none
+                if uniform_b >= 0 and level.has_no_structure_refs(px, pz) {
+                    level.ask_noise_biome(px >> 2, pz >> 2)
+                    let skip_water = category == WATER_AMBIENT and flag_of(mobs.reduced_water, uniform_b) and r.next_float() < 0.98f32
+                    if not skip_water and usize.wrap(uniform_b) < mobs.by_biome.len() {
+                        let cat_u = usize.wrap(category)
+                        if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u] {
+                            let tot = if cat_u < mobs.by_biome[usize.wrap(uniform_b)].totals.len() { mobs.by_biome[usize.wrap(uniform_b)].totals[cat_u] } else { -1 }
+                            if let sp = pick_spawner_with_total(list, tot, mut r) {
+                                picked_res = some((sp, uniform_b, true, none))
+                            }
+                        }
+                    }
+                } else {
+                    picked_res = try random_mob_with_biome(n, mobs, mut level, category, px, y, pz, mut r)
+                }
+                let (picked, b, from_biome, b_below) = picked_res else break
                 size = try picked.count.sample(mut r)
                 let pt = n.types[usize.wrap(picked.type_id)]
                 data_placement = pt.placement ?? NO_RESTRICTIONS
@@ -5150,8 +5206,10 @@ fn random_mob_with_biome<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs,
         return some((picked, biome, false, below_opt))
     }
     if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
-        if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
-            let picked = pick_spawner(list, mut r) else return none
+        let cat_u = usize.wrap(category)
+        if let list = mobs.by_biome[usize.wrap(biome)].lists[cat_u] {
+            let tot = if cat_u < mobs.by_biome[usize.wrap(biome)].totals.len() { mobs.by_biome[usize.wrap(biome)].totals[cat_u] } else { -1 }
+            let picked = pick_spawner_with_total(list, tot, mut r) else return none
             return some((picked, biome, true, below_opt))
         }
     }
@@ -5165,14 +5223,16 @@ fn pick_spawn_mob<T: RandomSource>(mobs: Mobs, category: i32, biome: i32, over: 
         return pick_spawner(list, mut r)
     }
     if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
-        if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
-            return pick_spawner(list, mut r)
+        let cat_u = usize.wrap(category)
+        if let list = mobs.by_biome[usize.wrap(biome)].lists[cat_u] {
+            let tot = if cat_u < mobs.by_biome[usize.wrap(biome)].totals.len() { mobs.by_biome[usize.wrap(biome)].totals[cat_u] } else { -1 }
+            return pick_spawner_with_total(list, tot, mut r)
         }
     }
     return none
 }
 
-fn pick_spawner<T: RandomSource>(list: List<Spawner>, r: mut T) -> Spawner? {
+fn pick_spawner_with_total<T: RandomSource>(list: List<Spawner>, cached_total: i32, r: mut T) -> Spawner? {
     let len = list.len()
     if len == 0usize {
         return none
@@ -5185,9 +5245,12 @@ fn pick_spawner<T: RandomSource>(list: List<Spawner>, r: mut T) -> Spawner? {
         _ = r.next_int_below(w)
         return some(list[0].copy())
     }
-    var total = 0
-    for s in list {
-        total += s.weight
+    var total = cached_total
+    if total < 0 {
+        total = 0
+        for s in list {
+            total += s.weight
+        }
     }
     if total == 0 {
         return none
@@ -5200,6 +5263,10 @@ fn pick_spawner<T: RandomSource>(list: List<Spawner>, r: mut T) -> Spawner? {
         }
     }
     return none
+}
+
+fn pick_spawner<T: RandomSource>(list: List<Spawner>, r: mut T) -> Spawner? {
+    return pick_spawner_with_total(list, -1, mut r)
 }
 
 fn has_spawner(list: List<Spawner>, data: Spawner) -> bool {
