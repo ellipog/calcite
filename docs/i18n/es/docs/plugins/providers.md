@@ -400,7 +400,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | Proveedor | Característica | Ops | Qué cubre |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | La generación de chunks de una dimensión, entera o por etapas. Consulta [Generación de mundos](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Dónde se guardan los chunks de un mundo. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Dónde se guardan los chunks de un mundo. Los archivos del almacén admiten `storage_file_read_at`, `storage_file_write_at` y `storage_file_size`. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | La IA de un tipo de mob, en una fase de solo lectura y otra que modifica, y las metas que añaden los plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Los spawners naturales y especiales. |

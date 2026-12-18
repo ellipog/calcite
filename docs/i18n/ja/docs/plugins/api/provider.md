@@ -320,3 +320,64 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | 相対ファイル名。空の場合はストアのディレクトリを同期します。 |
 
 成功時は 0 を返します。
+
+## storage_file_read_at
+
+ストア内の通常ファイルの `offset` から最大 `len` バイトを読み取ります。ファイルがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。 |
+| `offset` | `u64` | 読み取りを開始するバイト位置。 |
+| `len` | `u32` | 読み取る最大バイト数。上限は 16 MiB です。 |
+
+結果: `bytes`. 読み取ったバイト列。ファイル末尾以降では空になります。
+
+## storage_file_write_at
+
+ファイルを切り詰めずに `offset` から書き込みます。ファイルがなければ作成し、隙間をゼロで埋めます。書き込みはアトミックではなく、同期も行いません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。 |
+| `offset` | `u64` | 書き込みを開始するバイト位置。 |
+| `data` | `bytes` | 書き込むバイト列。上限は 16 MiB です。 |
+
+成功時は 0 を返します。
+
+## storage_file_size
+
+ストア内の通常ファイルのサイズを返します。ファイルがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。 |
+
+結果: `u64`. バイト単位のサイズ。
