@@ -61,10 +61,10 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 | `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `unsupported`. |
-| `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. Exige `world_write`. | `unsupported`. |
+| `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `stale_handle`, `out_of_region`. |
+| `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. Exige `world_write`. | `stale_handle`, `out_of_region`, `denied`. |
 
-Ainda não estão no host: `entity_nbt_read`, `entity_nbt_merge`. Elas retornam `unsupported`.
+A leitura inclui o NBT de jogadores e as chaves mantidas por entidades personalizadas. A mesclagem preserva o UUID da entidade e, assim como o comando, não pode alterar jogadores. Seletores aceitam tipos registrados, por exemplo `@e[type=my_plugin:wisp]`. Uma chave mantida com o mesmo nome de um campo de dados personalizado fornece o valor do campo se for compatível com seu codec.
 
 ## Tipos de entidade personalizados {#custom-entity-types}
 

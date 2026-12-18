@@ -61,10 +61,10 @@ Falla con `stale_handle` para una entidad que no encuentra y con `out_of_region`
 | `entity_heal(entity, amount)` | Cura hasta la salud máxima. | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Añade un efecto. | `bad_argument`, `wrong_phase`, `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Quita un efecto. | `bad_argument`, `wrong_phase`, `out_of_region`. |
-| `entity_nbt_read(entity)` | El NBT de la entidad, tal como lo muestra `/data get entity`. | `unsupported`. |
-| `entity_nbt_merge(entity, nbt)` | Combina NBT con el de la entidad, como hace `/data merge entity`. Requiere `world_write`. | `unsupported`. |
+| `entity_nbt_read(entity)` | El NBT de la entidad, tal como lo muestra `/data get entity`. | `stale_handle`, `out_of_region`. |
+| `entity_nbt_merge(entity, nbt)` | Combina NBT con el de la entidad, como hace `/data merge entity`. Requiere `world_write`. | `stale_handle`, `out_of_region`, `denied`. |
 
-Aún no están en el host: `entity_nbt_read`, `entity_nbt_merge`. Devuelven `unsupported`.
+La lectura incluye el NBT de jugadores y las claves conservadas de entidades personalizadas. La combinación conserva el UUID de la entidad y, al igual que el comando, no puede cambiar jugadores. Los selectores aceptan tipos registrados, por ejemplo `@e[type=my_plugin:wisp]`. Una clave conservada con el mismo nombre que un campo de datos personalizado proporciona su valor si coincide con su códec.
 
 ## Tipos de entidad personalizados {#custom-entity-types}
 
