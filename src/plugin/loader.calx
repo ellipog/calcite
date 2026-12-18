@@ -34,7 +34,7 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER}
-import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, Snapshot}
+import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -47,6 +47,7 @@ import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_ass
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, services_at}
 import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
+import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, PROVIDER_MOB_AI}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -442,6 +443,12 @@ pub struct Plugin {
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
+}
+
+impl Plugin {
+    pub fn replay_hash(self) -> String {
+        return if self.artifact.kind == Kind.Source { self.cache_entry.copy() } else { self.artifact.hash.copy() }
+    }
 }
 
 const MAX_TERRAIN_WORKERS: usize = 16
@@ -1627,6 +1634,14 @@ const ROUTE_LATE: u8 = 2
 // It ended past its cap and the grace: dropped, and the service faults.
 const ROUTE_OVERRAN: u8 = 3
 const ROUTE_STOP_POINT: u8 = 128
+const ROUTE_QUERY: u8 = 64
+
+struct QueryAnswer {
+    key: List<u8>
+    status: i32 = STATUS_BUDGET_EXCEEDED
+    output: List<u8> = []
+    exhausted: bool = true
+}
 
 /// What the clock decided of a routed call: whether its caller's time refused it, the fuel it was
 /// capped at, what became of it, a `ROUTE_*`, and its own budget's verdict (CAL-1760).
@@ -1639,6 +1654,7 @@ pub struct RouteVerdict {
     pub own_cap: bool = false
     /// What its callers were charged for it, in nanoseconds.
     pub charged_ns: u64 = 0
+    query: QueryAnswer? = none
 }
 
 const TAPE_LIVE: u8 = 0
@@ -1663,10 +1679,10 @@ impl RouteTape {
             if let v = self.forced.pop_first() { return (v, true, 0) }
             self.missing += 1
         } else if self.mode == TAPE_RECORDING {
-            self.kept.push(live)
-            return (live, false, self.kept.len() - 1)
+            self.kept.push(live.copy())
+            return (live.copy(), false, self.kept.len() - 1)
         }
-        return (live, false, 0)
+        return (live.copy(), false, 0)
     }
 
     // Recording, what became of the call `begin` kept at `at`.
@@ -1679,7 +1695,7 @@ impl RouteTape {
 }
 
 fn tape_begin(at: u64, live: RouteVerdict) -> (RouteVerdict, bool, usize) {
-    if at == 0 { return (live, false, 0) }
+    if at == 0 { return (live.copy(), false, 0) }
     let cell: [u64; 1] = [at]
     var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
     let got = tape.value.begin(live)
@@ -1695,18 +1711,55 @@ fn tape_end(at: u64, slot: usize, end: u8, clock: Clocked, billed: u64) {
     unsafe { _ = tape.into_ptr() }
 }
 
+fn tape_query(at: u64, slot: usize, routed: Routed, exhausted: bool) {
+    if at == 0 { return }
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    if tape.value.mode == TAPE_RECORDING {
+        if let q = mut tape.value.kept[slot].query {
+            q.status = routed.status
+            q.output = routed.output.copy()
+            q.exhausted = exhausted
+        }
+    }
+    unsafe { _ = tape.into_ptr() }
+}
+
+fn tape_mismatch(at: u64) {
+    let cell: [u64; 1] = [at]
+    var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    tape.value.missing += 1
+    unsafe { _ = tape.into_ptr() }
+}
+
+fn tape_replaying(at: u64) -> bool {
+    if at == 0 { return false }
+    let cell: [u64; 1] = [at]
+    let tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
+    let replaying = tape.value.mode == TAPE_REPLAYING
+    unsafe { _ = tape.into_ptr() }
+    return replaying
+}
+
 fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
     var w = Writer.new()
     for v in verdicts {
         w.bool(v.refused)
         w.i64(v.fuel)
-        w.u8(v.end)
+        w.u8(if v.query != none { v.end | ROUTE_QUERY } else { v.end })
         w.i64(v.clock.ms)
         let stopped = (v.clock.fault == CLOCK_OVER or v.clock.fault == CLOCK_EPOCH or v.clock.fault == CLOCK_FUEL) and v.clock.fuel != -1
         w.u8(if stopped { v.clock.fault | ROUTE_STOP_POINT } else { v.clock.fault })
         if stopped { w.varlong(v.clock.fuel) }
         w.bool(v.own_cap)
         w.i64(i64.wrap(v.charged_ns))
+        if let q = v.query {
+            w.raw(q.key)
+            w.i32(q.status)
+            w.bool(q.exhausted)
+            w.count(q.output.len())
+            w.raw(q.output)
+        }
     }
     return w.into_bytes()
 }
@@ -1717,7 +1770,9 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
     while r.left() > 0 {
         let refused = try r.bool()
         let fuel = try r.i64()
-        let end = try r.u8()
+        let marked = try r.u8()
+        let end = marked & ~ROUTE_QUERY
+        if end > ROUTE_OVERRAN { fail DecodeError { message: "invalid routed call outcome" } }
         let ms = try r.i64()
         let flags = try r.u8()
         let fault = flags & ~ROUTE_STOP_POINT
@@ -1727,7 +1782,16 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
         }
         let own_cap = try r.bool()
         let charged = try r.i64()
-        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault, fuel: stopped }, own_cap: own_cap, charged_ns: u64.wrap(charged) })
+        var query: QueryAnswer? = none
+        if marked & ROUTE_QUERY != 0 {
+            let key = try r.bytes(32)
+            let status = try r.i32()
+            let exhausted = try r.bool()
+            let size = try r.count(MAX_SERVICE_BYTES)
+            let output = try r.bytes(size)
+            query = some(QueryAnswer { key: key, status: status, exhausted: exhausted, output: output })
+        }
+        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault, fuel: stopped }, own_cap: own_cap, charged_ns: u64.wrap(charged), query: query })
     }
     return out
 }
@@ -1747,6 +1811,8 @@ struct Lending {
     stat: usize
     event: EventCall? = none
     mob: MobCall? = none
+    query: List<u8>? = none
+    undo: bool = false
 }
 
 // The plugin lent at `k` of `frame`, if it may run a call: none, and the frame handed back, with
@@ -1770,12 +1836,12 @@ impl ServiceRouter for Router {
         let cell: [u64; 1] = [self.at]
         let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         let found = frame.value.find(owner)
-        // A mob AI provider's call gets no services. The host's `route` denies it first; this
-        // stays as a second guard.
         let bindings = unsafe { frame.value.bindings() }
         let mob = bindings.value.mob != none
+        let sense_or_act = if let m = bindings.value.mob { not m.goal and m.provider == PROVIDER_MOB_AI } else { false }
+        let service_host = bindings.value.services
         unsafe { _ = bindings.into_ptr() }
-        if let status = may_lend(frame.value, if mob { none } else { found }) {
+        if let status = may_lend(frame.value, if mob and not sense_or_act { none } else { found }) {
             unsafe { _ = frame.into_ptr() }
             return Routed { status: status }
         }
@@ -1784,7 +1850,32 @@ impl ServiceRouter for Router {
         given.push(u8.wrap(caller.len()))
         given.extend(caller.to_bytes())
         given.extend(input)
-        let lending = Lending { handler: String("service"), budget: Budget.Service, kind: CALL_KIND_SERVICE, subject: service.raw, stat: SLOT_SERVICE }
+        var query: List<u8>? = none
+        var undo = false
+        {
+            let services = unsafe { services_at(service_host) }
+            let name = services.value.service_name(owner, service)
+            unsafe { _ = services.into_ptr() }
+            let p = unsafe { frame.value.plugins.at(found!) }
+            let supported = match p.value.backend {
+                Backend.Native(_) | Backend.Wasm(_, _) => true,
+                _ => false,
+            }
+            let allowed = supported and (if let n = name { p.value.manifest.query_services.contains(n) } else { false })
+            undo = not mob and (if let n = name { p.value.manifest.service_undo.contains(n) } else { false })
+            unsafe { _ = p.into_ptr() }
+            if mob and not allowed {
+                unsafe { _ = frame.into_ptr() }
+                return Routed { status: STATUS_DENIED }
+            }
+            if mob {
+                var key = Writer.new()
+                key.i64(i64.wrap(service.raw))
+                key.raw(given)
+                query = some(sha256(key.into_bytes()))
+            }
+        }
+        let lending = Lending { handler: String("service"), budget: Budget.Service, kind: CALL_KIND_SERVICE, subject: service.raw, stat: SLOT_SERVICE, query: query, undo: undo }
         return self.run_lent(frame, found!, scope, lending, given, parent, owner)
     }
 
@@ -1935,9 +2026,26 @@ impl Router {
         if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
         // The cap is the call's own budget when its caller has more left, in time and fuel.
         let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
-        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0 or room_left == 0 or unsafe { calcite_deadline_routes_expired() } != 0, fuel: live_fuel, own_cap: own_cap }
+        let query = if let key = lending.query { some(QueryAnswer { key: key.copy() }) } else { none }
+        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0 or room_left == 0 or unsafe { calcite_deadline_routes_expired() } != 0, fuel: live_fuel, own_cap: own_cap, query: query.copy() }
         let tape = frame.value.tape
         let (verdict, forced, slot) = tape_begin(tape, live)
+        if (query != none and tape_replaying(tape)) or (forced and verdict.query != none) {
+            var answer = Routed { status: STATUS_SERVICE_FAILED }
+            if forced {
+                if let q = verdict.query {
+                    if lending.query == some(q.key.copy()) {
+                        answer = Routed { status: q.status, output: q.output.copy() }
+                        if q.exhausted { frame.value.exhausted = true }
+                    } else { tape_mismatch(tape) }
+                } else {
+                    tape_mismatch(tape)
+                }
+            }
+            unsafe { _ = lent.into_ptr() }
+            unsafe { _ = frame.into_ptr() }
+            return answer
+        }
         if verdict.refused {
             unsafe { _ = lent.into_ptr() }
             frame.value.exhausted = true
@@ -1969,6 +2077,8 @@ impl Router {
         // of the whole milliseconds its budget gives (CAL-1800).
         b.service_own = layer and verdict.own_cap
         b.serving = not layer
+        b.query_service = query != none
+        if b.query_service { b.voter = none }
         b.lent = true
         if layer { b.mob = lending.mob.copy() }
         // Release the frame before the call runs: its own calls take it again.
@@ -2009,11 +2119,26 @@ impl Router {
             // A native caller's fuel left as a layer starts: the runtime takes what a native layer
             // burns off its caller's fuel too, and the caller gets it back, since the layer's time
             // is its own (CAL-1800).
-            let caller_fuel = if layer { unsafe { cx_fuel_left() } } else { -1 }
+            let caller_fuel = if layer or query != none { unsafe { cx_fuel_left() } } else { -1 }
             let called = timer.stamp()
             // A layer's status is its own, as any `mob_ai` call's, and a negative one faults it.
             let replay_cap = forced and verdict.end == ROUTE_CAPPED and verdict.clock.fuel != -1
-            let out = invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer, replay_cap: replay_cap)
+            var saved: WasmInstance? = none
+            var ready = true
+            if query != none {
+                if let Backend.Wasm(w, _) = mut lent.value.backend {
+                    match w.new_instance() {
+                        ok(instance) => saved = w.replace_global(some(instance)),
+                        err(_) => ready = false,
+                    }
+                }
+                lent.value.guard.query = true
+            }
+            let out = if ready {
+                invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer, replay_cap: replay_cap)
+            } else {
+                Outcome { status: none, fault: none, micros: 0 }
+            }
             if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
             let ran_ns = timer.since(called.wall)
             let nested_ns = clock_ns(b.nest)
@@ -2045,7 +2170,12 @@ impl Router {
             }
             // Stopping a WASM call poisons its instance: it gets a fresh one, as a pooled worker
             // does. A replay's gets one too, whether or not its own run was stopped.
-            if end == ROUTE_CAPPED {
+            lent.value.guard.query = false
+            if query != none {
+                if ready {
+                    if let Backend.Wasm(w, _) = mut lent.value.backend { _ = w.replace_global(saved) }
+                }
+            } else if end == ROUTE_CAPPED {
                 if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the call's time too.
@@ -2100,7 +2230,7 @@ impl Router {
                 }
             }
             var resumed = unsafe { services_at(b.services) }
-            resumed.value.end_service(token, mark, kept)
+            resumed.value.end_service(token, mark, kept, if lending.undo and out.ran { some(lending.subject) } else { none })
             unsafe { _ = resumed.into_ptr() }
             fault = failed
             if kept { ran = some(out) }
@@ -2122,6 +2252,7 @@ impl Router {
             routed.effects.service_players = []
         }
         if begun != none { back.value.mark_called(k) }
+        if query != none { tape_query(tape, slot, routed, exhausted) }
         unsafe { _ = back.into_ptr() }
         return routed
     }
@@ -5244,20 +5375,34 @@ impl PluginHost {
         self.bindings.service_ctx = 0
         let t = token else return
         let succeeded = out.fault == none and out.status != none and out.code() >= 0
+        var undos = List<ServiceUndo>()
         if let s = mut self.services {
             if not succeeded {
                 s.value.abort(t)
             } else if let call = s.value.end(t) {
                 out.effects.replies = call.replies.copy()
             }
+            undos = s.value.take_service_undos(t)
         }
         self.drain_service_logs()
+        if not undos.is_empty() {
+            let previous = self.bindings.copy()
+            self.bindings.mob = none
+            self.bindings.event = none
+            self.bindings.serving = true
+            for u in undos {
+                if let i = self.find(u.plugin) {
+                    _ = self.call(i, "service.undo", u.scope, Budget.Service, CALL_KIND_SERVICE_UNDO, u.target, u.input, slot: SLOT_SERVICE)
+                }
+            }
+            self.bindings = previous.copy()
+        }
     }
 
     // Whether plugin `i`'s call in `scope` gets the other plugins lent for services (CAL-1760):
     // where it may call one and some plugin exports one. Worldgen never does.
     fn routes_services(self, i: usize, scope: u32) -> bool {
-        if scope == SCOPE_WORLDGEN or self.bindings.services == 0 { return false }
+        if scope == SCOPE_WORLDGEN or self.bindings.services == 0 or self.bindings.serving { return false }
         if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         let s = self.services else return false
         // A plugin event's subscribers are lent as services are (CAL-2085).
@@ -5591,7 +5736,7 @@ impl PluginHost {
         self.route_tape()
         if let t = mut self.routes {
             t.value.mode = TAPE_REPLAYING
-            for v in got { t.value.forced.push_last(v) }
+            for v in got { t.value.forced.push_last(v.copy()) }
         }
         return true
     }

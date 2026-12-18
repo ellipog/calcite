@@ -7,7 +7,7 @@ description: Objetos que existem só em pacotes, como hologramas, barras de chef
 
 Um objeto virtual existe só nos pacotes enviados a alguns jogadores: blocos mostrados no lugar dos reais, entidades, texto flutuante, barras de chefe e assim por diante. O servidor não mantém nenhum bloco ou entidade para ele, e só os jogadores a quem ele é mostrado o veem.
 
-Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, diálogos, câmeras e bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
+Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, diálogos, câmeras e bordas por jogador funcionam. Veja a tabela de [tipos](#kinds). Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
 
 ## Chamadas {#calls}
 
