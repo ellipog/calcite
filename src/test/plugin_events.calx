@@ -5,7 +5,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{CPU_MARK, ClockTape}
@@ -32,6 +32,7 @@ import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.network.{NET_EVENTS_PER_TICK, Network, origin_key}
+import server.regions.{GLOBAL}
 import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{hmac_sha256}
@@ -45,7 +46,7 @@ import test.support.loopback
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
 import test.support.plugin_player_input_events.{input_events, input_events_child}
 import world.digging.{START_DESTROY_BLOCK}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 
 const MIXED: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
@@ -1326,6 +1327,161 @@ fn server_lifecycle(dir: String) {
     rig.server.halt()
     let stopping = logged(mut rig)
     assert(stopping == "stopping", "shutdown callbacks: {stopping}")
+}
+
+const CHUNKS: str = #"
+import calcite.{AbiError, Chunk, LOG_LEVEL_INFO, RegionCtx, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag, decode_named}
+
+@plugin(id: "chunks")
+pub struct Chunks {
+    load: Loaded
+    unload: Unloaded
+}
+
+fn observe(ctx: RegionCtx, event: Event, kind: String) ! AbiError {
+    let world = World { raw: event.get("world") ?? 0u64 }
+    let chunk = Chunk { raw: event.get("chunk") ?? 0u64 }
+    let scratch = try ctx.chunk_nbt_read(chunk)
+    var bytes = List<u8>()
+    loop {
+        let piece = try ctx.scratch_read(scratch, u64(bytes.len()), 65536u32)
+        if piece.is_empty() { break }
+        bytes.extend(piece)
+    }
+    try ctx.scratch_free(scratch)
+    var at = 0usize
+    let (_, Tag.Compound(saved)) = decode_named(bytes, mut at)! else panic("expected Anvil NBT")
+    let Tag.Int(x) = saved["xPos"] else panic("missing xPos")
+    let Tag.Int(z) = saved["zPos"] else panic("missing zPos")
+    assert((try ctx.chunk_at(world, x, z)).raw == chunk.raw)
+    let name = try ctx.world_name(world)
+    try ctx.log(LOG_LEVEL_INFO, "{kind} {name} {x} {z}")
+}
+
+@on("chunk_load")
+pub fn loaded(ctx: RegionCtx, event: Event) ! AbiError {
+    let fresh: bool = event.get("generated") ?? panic("missing generated")
+    try observe(ctx, event, "load {fresh}")
+}
+
+@on("chunk_unload")
+pub fn unloaded(ctx: RegionCtx, event: Event) ! AbiError {
+    try observe(ctx, event, String("unload"))
+}
+"#
+
+fn chunk_host(dir: String, replaying: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir, "reports"), trusted: ["chunks"], replays: replaying, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    let host = PluginHost.start(settings, [])
+    assert(host.listens(EVENT_CHUNK_LOAD) and host.listens(EVENT_CHUNK_UNLOAD), "missing chunk lifecycle subscriptions")
+    return host
+}
+
+fn chunk_events(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(chunk_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let start = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "chunk test preparation timed out")
+        rig.tick()
+    }
+    rig.console("forceload add 0 0")
+    rig.tick_n(10)
+    rig.console("forceload add 1024 0")
+    let started = unsafe { Instant.now() }
+    var trace = logged(mut rig)
+    while not trace.contains("load true minecraft:overworld 64 0") {
+        assert(unsafe { Instant.now() }.secs_since(started) < 60.0, "chunk load: {trace}")
+        rig.tick()
+        trace = "{trace}, {logged(mut rig)}"
+    }
+    rig.console("forceload remove 1024 0")
+    while not trace.contains("unload minecraft:overworld 64 0") {
+        assert(unsafe { Instant.now() }.secs_since(started) < 60.0, "chunk unload: {trace}")
+        rig.tick()
+        trace = "{trace}, {logged(mut rig)}"
+    }
+    assert(not trace.contains("faulted"), trace)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "chunks.log"), rig.server.take_log())!
+}
+
+fn unclaimed_chunk_events(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "unclaimed-world"), true)
+    server.install_plugins(chunk_host(dir, false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let start = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "unclaimed chunk test preparation timed out")
+        rig.tick()
+    }
+    let pos = ChunkPos { x: 64, z: 0 }
+    assert(rig.server.read_chunk_now(1, pos), "unclaimed chunk did not load")
+    assert(rig.server.chunk_lifecycle_for_test(1, 64, 0) == (GLOBAL, true, true), "chunk must be full and unclaimed")
+    while rig.server.chunk_lifecycle_for_test(1, 64, 0).2 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "unclaimed chunk did not unload")
+        rig.tick()
+    }
+    let trace = logged(mut rig)
+    assert(not trace.contains("faulted") and not trace.contains("minecraft:the_nether 64 0"), trace)
+    stopped(mut rig)
+}
+
+fn chunk_replayed(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    let log = read(join(dir.copy(), "chunks.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(chunk_host(dir, true))
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    if let d = mut server.driver.value {
+        let (missing, left) = d.host.clocks_unmatched()
+        assert(missing == 0 and left == 0, "chunk replay: {missing} missing and {left} extra clock decisions")
+        d.host.shutdown()
+    }
+}
+
+fn chunk_cases(prebuilt: String?, publish: String?) {
+    for wasm in [false, true] {
+        let kind = if wasm { String("chunks-wasm") } else { String("chunks-native") }
+        if let root = prebuilt {
+            if wasm and not is_dir(join(root.copy(), kind.copy())) { continue }
+        } else if wasm and (which("wasm-ld") == none or (variable("CALCITE_WASMTIME") == none and variable("CI") == none)) {
+            continue
+        }
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), kind.copy()), plugins.copy())!
+        } else {
+            let calx = variable("CALX") ?? which("calx") else panic("chunk lifecycle fixtures require calx")
+            make_dir_all(plugins.copy())!
+            copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+            build(dir.copy(), calx, "chunks", CHUNKS, "", wasm)
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), kind.copy()))!
+        } else {
+            run_child("plugin_events", "CALCITE_CHUNK_EVENTS_DIR", dir.copy(), true)
+            run_child("plugin_events", "CALCITE_UNCLAIMED_CHUNK_EVENTS_DIR", dir.copy(), true)
+            for threads in [1usize, 4] {
+                run_child_on("plugin_events", "CALCITE_CHUNK_REPLAY_DIR", dir.copy(), threads, true)
+            }
+            println("{kind} events and replay ok")
+        }
+        remove_dir_all(dir)!
+    }
 }
 
 fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
@@ -3503,6 +3659,18 @@ fn gates(prebuilt: String?, publish: String?) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_CHUNK_EVENTS_DIR") {
+        chunk_events(dir)
+        return
+    }
+    if let dir = variable("CALCITE_UNCLAIMED_CHUNK_EVENTS_DIR") {
+        unclaimed_chunk_events(dir)
+        return
+    }
+    if let dir = variable("CALCITE_CHUNK_REPLAY_DIR") {
+        chunk_replayed(dir)
+        return
+    }
     if let dir = variable("CALCITE_INPUT_EVENTS_DIR") {
         input_events_child(dir)
         return
@@ -3597,6 +3765,7 @@ pub fn main() {
     // Release workers receive the suite and its fixtures, not the compiler.
     let prebuilt = variable("CALCITE_EVENT_FIXTURES")
     let publish = variable("CALCITE_BUILD_EVENT_FIXTURES")
+    chunk_cases(prebuilt.copy(), publish.copy())
     for wasm in [false, true] {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {
