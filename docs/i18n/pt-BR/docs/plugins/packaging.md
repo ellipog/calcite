@@ -11,6 +11,10 @@ Emita uma chave de criador em uma conta autenticada no diretório. Clientes HTTP
 
 Crie um rascunho privado com `create_project` e consulte a revisão atual com `get_project` antes de editar ou enviar. Use `upload_release` com um arquivo em Base64 ou `upload_file` no stdio com apenas o nome de um arquivo `.calcite`. O rascunho não reserva o ID do plugin nem altera a ficha assinada.
 
+Use `update_project` para editar o nome, o resumo, a descrição em Markdown, a categoria, as tags, os links e as traduções (`en`, `zh`, `ja`, `es`, `pt`). `delete_project` exclui um rascunho privado, não uma versão publicada. Consulte o estado da revisão e os comentários com `list_releases`, `get_release` e `list_events`. Só um administrador da Loja pode aprovar ou publicar uma versão.
+
+Após a aprovação da primeira versão, use `list_media` para consultar os hashes e o estado de revisão dos arquivos. Envie um ícone (`icon`), uma imagem de galeria (`gallery`) ou um trailer (`trailer`) com `upload_media`. Informe uma `url` HTTPS pública e direta (sem redirecionamentos) ou uma string `base64`. Imagens da galeria precisam de texto `alt`. Esses arquivos também passam por revisão. Um novo ícone ou trailer substitui o anterior após a aprovação. Para trocar uma imagem da galeria, envie a nova e remova a anterior com `delete_media`. Se a galeria estiver cheia, remova uma imagem primeiro. Use `order_media` com os hashes para ordenar a galeria e `focus_media` para ajustar o recorte do banner.
+
 Em uma pasta fora de `plugins/`, coloque o plugin Calx já compilado para Linux x86-64 (`libhello.so`) e o `plugin.toml` correspondente em UTF-8. O exemplo usa o manifesto a seguir. Mantenha o ID, a versão, a versão da API, as dependências e as capacidades do seu plugin.
 
 ```toml
