@@ -82,9 +82,11 @@ import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, Spawn}
 import storage.players.{PlayerFiles}
+import storage.saved.{SavedFiles}
 import storage.world.{read_compressed, write_compressed}
 import test.support.loopback
 import test.support.loopback.{Peer}
+import world.border.{BorderSettings, saved_id as border_id}
 import world.pos.{BlockPos, ChunkPos}
 
 fn check(got: String, want: String) {
@@ -2191,6 +2193,75 @@ fn adopt_players(rig: mut Rig, restart: own HandedServer) {
     rig.settle()
 }
 
+fn border_size_matches(server: mut Network, world: str, expected: str) {
+    server.rcon("execute in {world} store result score #border border_probe run worldborder get")
+    _ = server.rcon_reply()
+    server.rcon("execute if score #border border_probe matches {expected}")
+    let reply = server.rcon_reply()
+    assert(reply == "commands.execute.conditional.pass", "border in {world} did not match {expected}: {reply}")
+}
+
+pub fn typed_border_commands(host: own PluginHost, world: String) {
+    let rx = Receiver<CapturePacket>()
+    let rsa = RsaKey.generate(1024)
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: rsa.copy() }
+    let net = Net.new()!
+    var server = new_server_in(Link.live(net), Services.offline(), 0, 0, World.defaults(), rsa)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx }
+    rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    rig.server.rcon("scoreboard objectives add border_probe dummy")
+    rig.server.rcon("worldborder set 300")
+    rig.server.rcon("execute in minecraft:the_nether run worldborder set 100")
+    let (pvp, spawn_default, difficulty, _, _, _) = rig.server.world_settings_for_test(0)
+    let nether_before = rig.server.world_settings_for_test(1)
+
+    rig.server.rcon("arena_border:shrink")
+    assert(rig.server.rcon_reply() == "queued")
+    border_size_matches(mut rig.server, "minecraft:the_nether", "100")
+    assert(rig.server.world_settings_for_test(1) == nether_before)
+    rig.tick(50)
+    let (nether_pvp, nether_spawning, nether_difficulty, _, nether_rain, nether_thunder) = rig.server.world_settings_for_test(1)
+    assert(not nether_pvp and not nether_spawning and nether_difficulty == 3)
+    assert(not nether_rain and not nether_thunder)
+    let (over_pvp, over_spawns, over_difficulty, over_time, over_rain, over_thunder) = rig.server.world_settings_for_test(0)
+    assert(over_pvp == pvp and over_spawns == spawn_default and over_difficulty == difficulty)
+    assert(over_time >= 6000 and over_time <= 6001 and over_rain and over_thunder)
+    for _ in 0..20 { rig.tick(50) }
+    border_size_matches(mut rig.server, "minecraft:the_nether", "41..99")
+    for _ in 0..21 { rig.tick(50) }
+    border_size_matches(mut rig.server, "minecraft:the_nether", "40")
+    border_size_matches(mut rig.server, "minecraft:overworld", "300")
+
+    rig.server.rcon("arena_border:probe")
+    assert(rig.server.rcon_reply() == "8 -4 40 40 0")
+    rig.server.rcon("arena_border:discard")
+    rig.tick(50)
+    border_size_matches(mut rig.server, "minecraft:the_nether", "40")
+    assert(rig.server.world_settings_for_test(1).2 == 3)
+    let overworld_saved = rig.server.world_settings_for_test(0)
+    let nether_saved = rig.server.world_settings_for_test(1)
+    rig.server.save_everything()
+    rig.saved()
+    var lines = List<Entry>()
+    let overworld = SavedFiles.at("{world}/dimensions/minecraft/overworld/data").load(border_id(), mut lines)!
+    let nether = SavedFiles.at("{world}/dimensions/minecraft/the_nether/data").load(border_id(), mut lines)!
+    let borders: List<BorderSettings> = [BorderSettings.load(overworld, mut lines), BorderSettings.load(nether, mut lines)]
+    assert(lines.is_empty())
+    let reloaded_world = World.defaults()
+    let clocks = reloaded_world.clocks.copy()
+    var reloaded = new_server_in(Link.live(net), Services.offline(), 0, 0, reloaded_world, RsaKey.generate(1024))
+    reloaded.set_world_state(WorldState { weather: Weather(), clocks: clocks, borders: borders, dimension_settings: [some(overworld), some(nether)], seeds: [] })
+    assert(reloaded.world_settings_for_test(0) == overworld_saved)
+    assert(reloaded.world_settings_for_test(1) == nether_saved)
+    reloaded.rcon("scoreboard objectives add border_probe dummy")
+    border_size_matches(mut reloaded, "minecraft:the_nether", "40")
+    reloaded.halt()
+    rig.server.halt()
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
 pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     let rx = Receiver<CapturePacket>()
     let mojang = RsaKey.generate(1024)
@@ -2222,6 +2293,20 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     rig.tick(50)
     let after_console = rig.logs()
     assert(not after_console.contains("multiline command accepted") and not after_console.contains("invalid status:") and not after_console.contains("plugin-console-"), "invalid line accepted or commands repeated: {after_console}")
+    rig.server.rcon("scoreboard objectives add border_probe dummy")
+    _ = rig.server.rcon_reply()
+    rig.server.rcon("worldborder set 300")
+    _ = rig.server.rcon_reply()
+    rig.server.rcon("execute in minecraft:the_nether run worldborder set 100")
+    _ = rig.server.rcon_reply()
+    rig.server.command("policy:shrink_border")
+    rig.tick(50)
+    border_size_matches(mut rig.server, "minecraft:the_nether", "100")
+    for _ in 0..20 { rig.tick(50) }
+    border_size_matches(mut rig.server, "minecraft:the_nether", "41..99")
+    for _ in 0..21 { rig.tick(50) }
+    border_size_matches(mut rig.server, "minecraft:the_nether", "40")
+    border_size_matches(mut rig.server, "minecraft:overworld", "300")
     let steve = rig.join("Steve")
     let admin = permission_tree(mut rig, steve)
     check("{literal_child(admin, admin.root, "give") == none}", "true")
