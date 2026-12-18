@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 202u
+#define CALCITE_V1_FN_COUNT 205u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -140,6 +140,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MODDED_CLIENTS 17u
 #define CALCITE_V1_CAP_SESSION_OP 18u
 #define CALCITE_V1_CAP_MANAGEMENT_RPC 19u
+#define CALCITE_V1_CAP_MODERATION 20u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -1312,6 +1313,9 @@ typedef struct CalciteHostV1 {
     int32_t (*world_snapshot)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*world_rollback)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*world_delete)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*player_ban_create)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+    int32_t (*player_ban_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_ban_pardon)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2104,6 +2108,19 @@ CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t c
  * after `pending`. The template is unchanged. (ID 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+/* Creates a player ban after a successful global command or scheduled callback. An active ban or
+ * another pending change for this player returns conflict. (ID 202)
+ */
+CALCITE_V1_IMPORT("player_ban_create") int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+/* Reads the current active player ban during a global command or scheduled callback, without
+ * pending changes. Returns not_found if no ban is active. (ID 203)
+ */
+CALCITE_V1_IMPORT("player_ban_read") int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+/* Removes a player ban after a successful global command or scheduled callback only if the same
+ * entry is still active. Returns not_found for no active ban and conflict for a different entry or
+ * another pending change. (ID 204)
+ */
+CALCITE_V1_IMPORT("player_ban_pardon") int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
