@@ -3,7 +3,7 @@ module test.plugin_spawning
 import nbt.tag.{Tag}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
-import plugin.spawning.{caps_answer, spawn_choices, spawner_answer, spawning_input}
+import plugin.spawning.{RaidWaveAnswer, RaidWaveLimits, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_input}
 import plugin.wasm.{WasmConfig}
 import server.link.{Link}
 import std.env.{variable}
@@ -16,6 +16,7 @@ import test.plugin_mob_ai.{build, mob_server}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
 import test.support.plugin_spawning_fixture.{SPAWNING_FIXTURE}
 import world.mob.{PHANTOM}
+import world.raids.{PRE_RAID_TICKS, Raid}
 
 fn fixtures(dir: String, calx: String, wasm: bool) {
     let mode = if wasm { "wasm" } else { "native" }
@@ -158,6 +159,62 @@ fn wire() {
     bytes.clear()
     Tag.Compound(caps).write_any(mut bytes)!
     assert(caps_answer(bytes) == none)
+    let raid = Raid.new(1, (0, -60, 0), 3, 0)
+    let limits = RaidWaveLimits { wave: 7, counts: raid.max_wave_spawns(7, 3, false) }
+    let RaidWaveAnswer.Vanilla = raid_wave_answer([0], limits) else panic("expected vanilla")
+    let RaidWaveAnswer.Skip = raid_wave_answer([1], limits) else panic("expected skip")
+    let ravager: List<u8> = [4, 0, 0, 128, 62, 0, 0, 0, 63]
+    var replacement: List<u8> = [2]
+    for b in ravager { replacement.push(b) }
+    let RaidWaveAnswer.Replace(positions) = raid_wave_answer(replacement.copy(), limits) else panic("expected replacement")
+    assert(positions[4] == [(0.25f32, 0.5f32)])
+    assert(raid_wave_answer(replacement.copy(), RaidWaveLimits { wave: 7, counts: [0, 0, 0, 0, 1] }) == none, "rider must fit its type's limit")
+    assert(raid_wave_answer([2, 4, 0, 0, 128, 63, 0, 0, 0, 63], limits) == none, "offset of one is outside the block")
+    assert(raid_wave_answer([2, 4, 0, 0, 192, 127, 0, 0, 0, 63], limits) == none, "NaN is not a position")
+    assert(raid_wave_answer([2, 5, 0, 0, 128, 62, 0, 0, 0, 63], limits) == none, "unknown raider")
+    replacement.push(0)
+    assert(raid_wave_answer(replacement, limits) == none, "partial record")
+}
+
+fn raid_calls(rig: mut Rig) -> usize {
+    let dr = mut rig.server.driver.value else panic("raid provider host missing")
+    let rows = traces(dr.host.take_notices())
+    return rows.filter(|line| line == "spawning_test spawning op 5").len()
+}
+
+fn raid_scene(v: Vanilla, dir: String, mode: str) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-raid-{mode}"))
+    let port = server.listen("127.0.0.1", 0)!
+    let name = if mode == "wasm" { "raid-wasm" } else { "raid-native" }
+    server.install_plugins(host(v, dir, name, mode, false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_time false", "time set day", "difficulty easy", "forceload add -64 -64 64 64"] {
+        rig.console(String(c))
+    }
+    let player = rig.join(String("Raider"), some(160))
+    rig.console(String("tp Raider 0.5 -60 0.5"))
+    rig.accept_pending(player)
+    rig.console(String("setblock 4 -60 1 minecraft:white_bed[facing=north,part=foot]"))
+    rig.console(String("setblock 4 -60 0 minecraft:white_bed[facing=north,part=head]"))
+    rig.console(String(#"summon minecraft:villager 5.5 -60 0.5 {PersistenceRequired:1b}"#))
+    rig.console(String("effect give Raider minecraft:bad_omen 120 0"))
+    var first = false
+    for _ in 0..1100 {
+        rig.tick_n(1)
+        let called = raid_calls(mut rig)
+        if called != 0 {
+            assert(called == 1, "one skip consumed several waves in the same tick")
+            first = true
+            break
+        }
+    }
+    assert(first, "the first raid wave did not reach the provider")
+    rig.tick_n(PRE_RAID_TICKS - 1)
+    assert(raid_calls(mut rig) == 0, "a skip did not preserve the normal countdown")
+    rig.tick_n(1)
+    assert(raid_calls(mut rig) == 1, "the second wave did not run after the normal countdown")
+    stopped(mut rig)
 }
 
 fn exercise(dir: String) {
@@ -173,9 +230,11 @@ fn exercise(dir: String) {
     let dr = mut replay.driver.value else panic("no host after replay")
     assert(traces(dr.host.take_notices()) == recorded, "provider call order differs on replay")
     _ = scene(v, dir.copy(), "native", false, false, split: true)
+    raid_scene(v, dir.copy(), "native")
     println("ok natural spawning providers with two live regions")
     set_workers(1)
     if is_dir(join(dir.copy(), String("wasm"))) {
+        raid_scene(v, dir.copy(), "wasm")
         _ = scene(v, dir, "wasm", false, true)
         println("ok spawning on native and Wasmtime, replay 1 to 4 workers")
     } else {
