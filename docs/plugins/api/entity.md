@@ -29,7 +29,7 @@ Result: [`layout:EntitySnapshot`](types.md#entitysnapshot). The snapshot.
 
 ## entity_spawn
 
-Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Normal region events, tasks and commands can spawn when they can reserve IDs; otherwise this returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing.
+Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Normal region events, tasks and commands can spawn when they can reserve IDs; otherwise this returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing. In a `player_death` handler, spawning is allowed outside entity turns. If a death occurs during an entity tick or while a cross-region entity effect is delivered, the handler still runs but `entity_spawn` returns `wrong_phase`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

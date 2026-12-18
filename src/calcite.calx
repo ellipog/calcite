@@ -91,6 +91,7 @@ import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, 
 import server.threads.{here as thread_plan}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{updater_restart_busy}
+import server.i18n.{log_anti_seed_cracker, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
@@ -129,7 +130,7 @@ import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
 import std.pool.{set_workers}
-import std.path.{parent_dir}
+import std.path.{is_absolute, parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
@@ -148,7 +149,9 @@ import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, file_date, join, level_path, read_compressed, read_gzipped}
+import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, exists, file_date, join, level_path, read_compressed, read_gzipped}
+import storage.worldgen_secret.{secret_id, secret_of, secret_tag}
+import worldgen.secret.{SECRET_BYTES, WorldSecret}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
@@ -1500,6 +1503,53 @@ fn saved_root_lines(folder: WorldFolder?, dim: Identifier?, id: Identifier, link
     }
 }
 
+// With `seed-protection`, the world's secret, `data/calcite/worldgen_secret.dat`, read through
+// the link, so a replay has what the recording read; or, where there's none, 32 bytes from the
+// system's generator, drawn through the link, saved at once, before a chunk is generated from
+// them (D2491). None, after saying why, where there's a file that can't be taken, or a new one
+// can't be saved: the server doesn't start, as another secret would place what's generated from
+// then on apart from what was.
+fn worldgen_secret(folder: WorldFolder?, link: mut Link, out: mut Log, loc: Locale) -> WorldSecret? {
+    let name = "data/calcite/worldgen_secret.dat"
+    if let root = saved_root(folder, none, secret_id(), mut link, mut out) {
+        match secret_of(root) {
+            ok(s) => return some(s),
+            err(why) => {
+                say(mut out, Level.Error, log_seed_key_unusable(Locale.En, name, why.copy()), Look.Words(log_seed_key_unusable(loc, name, why)))
+                return none
+            },
+        }
+    }
+    if let f = folder {
+        if let ok(path) = SavedFiles.world(f).file(secret_id()) {
+            if exists(path) {
+                say(mut out, Level.Error, log_seed_key_unreadable(Locale.En, name), Look.Words(log_seed_key_unreadable(loc, name)))
+                return none
+            }
+        }
+    }
+    let secret = WorldSecret.of(link.random(SECRET_BYTES)) else {
+        say(mut out, Level.Error, log_seed_key_no_random(Locale.En), Look.Words(log_seed_key_no_random(loc)))
+        return none
+    }
+    if let f = folder {
+        var lines = List<Entry>()
+        match SavedFiles.world(f).save(secret_id(), secret_tag(secret), mut lines) {
+            ok => {},
+            err(e) => lines.push(Entry.error(e)),
+        }
+        if not lines.is_empty() {
+            for e in lines {
+                main_log(mut out, e)
+            }
+            say(mut out, Level.Error, log_seed_key_not_saved(Locale.En, name), Look.Words(log_seed_key_not_saved(loc, name)))
+            return none
+        }
+    }
+    say(mut out, Level.Info, log_seed_key_made(Locale.En, name), Look.Words(log_seed_key_made(loc, name)))
+    return some(secret)
+}
+
 // What the world saved of its random sequences, `data/minecraft/random_sequences.dat`, which
 // vanilla reads first, as the server's made, or fresh ones (CAL-153); then of its weather, clocks
 // and borders (CAL-105): `data/minecraft/weather.dat`,
@@ -1982,6 +2032,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if config.fake_ores_bad() {
         out.log("ServerMain", Level.Warn, log_anti_xray_fake_ores_bad(server_locale, String("calcite.properties"), config.anti_xray_fake_ores.copy()))
     }
+    // Whether seed-protection is on (D2491).
+    out.write("ServerMain", Level.Info, log_anti_seed_cracker(Locale.En, config.anti_seed_cracker), Look.Words(log_anti_seed_cracker(server_locale, config.anti_seed_cracker)))
     // A server its supervisor started again after a crash says so first (CAL-1038).
     if let report = flag(arguments, "--after-crash") {
         out.write("ServerMain", Level.Warn, "The server crashed, so it was started again. The crash report is at {report}", Look.Words(console_after_crash(server_locale, report.copy())))
@@ -2723,6 +2775,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             }
         }
     }
+    // With `seed-protection`, the world's features and structures are drawn from its secret,
+    // read or made before a chunk is generated (D2491).
+    if config.anti_seed_cracker {
+        let world_secret = worldgen_secret(folder, mut link, mut out, server_locale) else return
+        world.use_secret(world_secret)
+    }
     world.functions = function_files
     // Where its packs are found again, for `/reload` (D572).
     world.packs_setup = some(setup.copy())
@@ -3111,6 +3169,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // nothing.
     if let f = folder {
         network.open_saving(PlayerFiles.open(f), f.path.copy())
+        if not config.world_templates.is_empty() {
+            let path = config.world_templates.copy()
+            network.set_world_templates(if is_absolute(path.copy()) { path.copy() } else { join(universe.copy(), path.copy()) })
+        }
     }
     network.use_stores(stores)
     network.defer_worlds(deferred_worlds)
