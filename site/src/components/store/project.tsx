@@ -24,6 +24,7 @@ import { arrivedFrom, countView } from '@/lib/store/visits';
 
 // Capabilities a WASM build gets only when the server owner grants them.
 const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
+const OWNER_GRANTED: ReadonlySet<Capability> = new Set(['session_op', 'management_rpc']);
 
 /** An outside link from publisher text: https only, else just the text. */
 function Out({ href, children }: { href: string | undefined; children: ReactNode }) {
@@ -228,7 +229,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 					{entry.capabilities.map((c) => (
 						<li key={c}>
 							{d.capabilities[c]}
-							{GRANTED.has(c) ? ` ${d.page.grant}` : ''}
+							{OWNER_GRANTED.has(c) ? ` ${d.page.ownerGrant}` : GRANTED.has(c) ? ` ${d.page.grant}` : ''}
 						</li>
 					))}
 				</ul>

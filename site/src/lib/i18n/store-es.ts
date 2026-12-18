@@ -102,6 +102,7 @@ export const STORE_ES: StoreDict = {
 		trustNative: 'El código nativo se ejecuta sin aislamiento. Añade {id} a {setting} solo si confías en el binario, por ejemplo si has activado require-trusted-plugins.',
 		capabilities: 'Capacidades',
 		grant: '(requiere permiso si el plugin no está en la lista de confianza)',
+		ownerGrant: '(el propietario del servidor debe concederlo)',
 	},
 	capabilities: {
 		events: 'Reacciona a eventos del juego',
@@ -122,6 +123,8 @@ export const STORE_ES: StoreDict = {
 		raw_packets: 'Lee, cambia y descarta los paquetes que los jugadores envían y reciben',
 		auth: 'Gestiona los inicios de sesión de los jugadores',
 		modded_clients: 'Se comunica con clientes con mods',
+		session_op: 'Otorga permisos de operador durante una sesión',
+		management_rpc: 'Gestiona solicitudes de administración del servidor',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

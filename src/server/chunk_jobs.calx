@@ -45,8 +45,8 @@ import nbt.tag.{Tag}
 import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
-import server.contain.{Budget, ContainTest, Site, contained_report, panic_exception}
-import server.crash.{Category, CrashReport, ReportKind, chunk_file, sanitize_name}
+import server.contain.{Budget, ContainTest, Site, contained_report}
+import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
 import server.threads.{MAX_IO_WORKERS, MAX_IO_WORKERS_BULK, here}
@@ -3964,7 +3964,11 @@ impl Task for ChunkWorker {
                         },
                         err(p) => {
                             load_cache = LoadCache.new()
-                            (Proto(), quarantined(shared.value, pos, read, p, mut decodes, mut to_io))
+                            for e in quarantined(shared.value, pos, read, p, mut decodes, mut to_io) {
+                                done.send(Done.Logged(e.copy()))
+                            }
+                            self.waker.wake()
+                            (Proto(), List<Entry>())
                         },
                     }
                     var lines = logged
@@ -4410,8 +4414,9 @@ fn park_biomes_job(job: own ParkBiomesJob) -> (List<u8>?, SaveCache) {
 fn not_encoded(context: ChunkContext, pos: ChunkPos, p: Panic, budget: mut Budget, done: mut Sender<Done>, waker: Waker) -> List<u8>? {
     budget.spend(p)
     var lines = List<Entry>()
-    lines.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("calx.Panic: {p.message}"))
-    report_chunk_io(context.io_report, "Chunk save failure", panic_exception(p), [contained_category(p)], pos, mut lines)
+    var failure = Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("calx.Panic: {p.message}")
+    failure.contained = contained_chunk_report(context.io_report, "Chunk save failure", p, pos)
+    lines.push(failure)
     lines.push(Entry.warn("Chunk {at(pos)} panicked as it was encoded, so it isn't saved this time: {p.message}"))
     for e in lines {
         done.send(Done.Logged(e.copy().on(String("Worker-Main"))))
@@ -4432,8 +4437,9 @@ fn quarantined(context: ChunkContext, pos: ChunkPos, read: ChunkRead, p: Panic, 
     budget.spend(p)
     to_io.send(Ask.Hold(pos))
     var lines = List<Entry>()
-    lines.push(failed_load(pos).with_thrown("calx.Panic: {p.message}"))
-    report_chunk_io(context.io_report, "Chunk load failure", panic_exception(p), [contained_category(p)], pos, mut lines)
+    var failure = failed_load(pos).with_thrown("calx.Panic: {p.message}")
+    failure.contained = contained_chunk_report(context.io_report, "Chunk load failure", p, pos)
+    lines.push(failure)
     let dimension = sanitize_name(context.dimension.copy() ?? String("minecraft:overworld"))
     let folder = "debug{separator()}quarantine{separator()}{dimension}"
     var kept: String? = none
@@ -4471,6 +4477,15 @@ fn contained_category(p: Panic) -> Category {
         details.push((String("While"), "{f}"))
     }
     return Category { title: String("Contained panic"), details: details }
+}
+
+fn contained_chunk_report(info: IoReport?, title: str, p: Panic, pos: ChunkPos) -> ContainedReport? {
+    let r = info else return none
+    let chunk = Category { title: String("Chunk Info"), details: [(String("Level"), r.level.copy()), (String("Dimension"), r.dimension.copy()), (String("Storage"), String("chunk")), (String("Position"), at(pos))] }
+    return some(ContainedReport {
+        title: String(title), panic: p.copy(), categories: [contained_category(p), chunk],
+        processors: r.processors, at: unsafe { Timestamp.now() }, folder: String("debug"), target: ContainedTarget.Chunk(r.level.copy()),
+    })
 }
 
 /// What's saved of the chunk at `pos`, read from its region file, for the generator's thread to

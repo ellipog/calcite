@@ -131,6 +131,8 @@ Each packet goes to every interception of its type that is on for the connection
 
 The plugins' fake blocks are laid over a packet first, then the interceptions run, and then the connection's [registry remapping](#registry-remapping) puts in the client's IDs, so an interception reads and writes the server's IDs. A replacement goes out as given, up to 1 MiB. Calcite doesn't read it, so a body the client can't read disconnects that client, as with `packet_send`. On a connection with registry remapping, a replacement the remapping can't read goes out as the packet was before it, and the server log says so the first time each interception does it.
 
+Three exceptions are already in the client's ID space when the interception runs: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and the enchantment and beacon effect IDs in `container_set_data`. Use the client's IDs when replacing those fields.
+
 Every interception of a packet the server sends starts on for every connection. `packet_intercept_for` turns it off or on for every connection or for one, so a plugin can intercept only the connections it needs. From a net call the change applies to the packets sent after the call returns, and from a region or the global instance from the start of the next tick. A reload starts each interception again as the new version's load sets it, for every connection.
 
 Calcite prepares chunks on other threads ahead of time, but a connection with an interception of `level_chunk_with_light` on gets its chunks prepared on the network thread as they're sent, so they cost more to send.

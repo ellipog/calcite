@@ -26,7 +26,9 @@ export type Capability =
 	| 'sockets'
 	| 'raw_packets'
 	| 'auth'
-	| 'modded_clients';
+	| 'modded_clients'
+	| 'session_op'
+	| 'management_rpc';
 
 export interface ClientMod {
 	mod: string;
