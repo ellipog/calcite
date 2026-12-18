@@ -6111,6 +6111,7 @@ pub struct Network {
     anvil_ready: Deque<(u64, u64, PreparedAnvil)> = Deque<(u64, u64, PreparedAnvil)>()
     anvil_registry: u64 = 0
     anvil_gate_for_test: Receiver<bool>? = none
+    anvil_copy_gate_for_test: Receiver<bool>? = none
     unloading_world: usize? = none
     dynamic_handles: Map<usize, u64> = Map<usize, u64>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
@@ -6830,6 +6831,7 @@ struct AnvilOpen {
     journal: bool
     deferred: String?
     gate: Receiver<bool>?
+    copy_gate: Receiver<bool>?
     registry: u64
 }
 
@@ -6845,7 +6847,7 @@ enum PreparedAnvil {
 
 enum AnvilJob {
     Prepare(AnvilOpen)
-    Lifecycle(u64, u8, String, Identifier)
+    Lifecycle(u64, u8, String, Identifier, Receiver<bool>?)
     Stop
 }
 
@@ -6868,8 +6870,8 @@ impl ThreadTask for AnvilOpenWorker {
         var worker = self
         while let next_job = worker.requests.wait() {
             let AnvilJob.Prepare(given) = next_job else {
-                if let AnvilJob.Lifecycle(raw, op, root, name) = next_job {
-                    let why: String? = match world_folder_lifecycle(root, name.namespace, name.path, op) {
+                if let AnvilJob.Lifecycle(raw, op, root, name, gate) = next_job {
+                    let why: String? = match world_folder_lifecycle(root, name.namespace, name.path, op, gate) {
                         ok => none,
                         err(problem) => some(problem),
                     }
@@ -6880,8 +6882,9 @@ impl ThreadTask for AnvilOpenWorker {
             }
             var job = given
             if let gate = mut job.gate { _ = gate.wait() }
+            let copy_gate = job.copy_gate.take()
             let result = match job.source {
-                AnvilSource.Available(inputs) => match Network.prepare_anvil_world(job, inputs) {
+                AnvilSource.Available(inputs) => match Network.prepare_anvil_world(job, inputs, copy_gate) {
                     ok((dim, folder, storage)) => {
                         let mobs = inputs.mob_type(dim)
                         PreparedAnvil.Ready(dim, folder, storage, mobs)
@@ -28161,7 +28164,7 @@ impl Network {
                 let deferred = if let why = self.deferred_worlds.find(open.name.to_string()) { some(why.copy()) } else { none }
                 worker.requests.send(AnvilJob.Prepare(AnvilOpen { request: open.copy(), source: source.copy(), root: self.dynamic_root.copy(), templates: self.world_templates.copy(),
                     locale: self.locale, journal: self.dynamic_journal != none, deferred: deferred,
-                    gate: self.anvil_gate_for_test.take(), registry: self.anvil_registry }))
+                    gate: self.anvil_gate_for_test.take(), copy_gate: self.anvil_copy_gate_for_test.take(), registry: self.anvil_registry }))
             }
         }
     }
@@ -28189,6 +28192,14 @@ impl Network {
         if let worker = mut self.anvil_worker {
             for _ in 0..count { self.anvil_ready.push_last(worker.replies.wait()!) }
         }
+    }
+
+    pub fn hold_anvil_copy_for_test(mut self) -> Sender<bool> {
+        assert(self.anvil_copy_gate_for_test == none)
+        let gate = Receiver<bool>()
+        let release = gate.sender()
+        self.anvil_copy_gate_for_test = some(gate)
+        return release
     }
 
     pub fn await_world_lifecycle_for_test(mut self) {
@@ -28810,7 +28821,7 @@ impl Network {
         dim.update_sky_brightness(self.world.clocks)
     }
 
-    fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions) -> (Dimension, String, String?) ! String {
+    fn prepare_anvil_world(job: AnvilOpen, source: DynamicDimensions, copy_gate: own Receiver<bool>?) -> (Dimension, String, String?) ! String {
         let open = job.request.copy()
         let dim = try Network.anvil_template(open, source)
         if let why = job.deferred { fail why.copy() }
@@ -28845,7 +28856,7 @@ impl Network {
             let templates = job.templates else fail String("world-templates is not configured")
             match fs_kind(folder.copy()) {
                 ok(none) => {
-                    let stage = try stage_template(root, templates, name)
+                    let stage = try stage_template(root, templates, name, copy_gate)
                     let meta = join_path(stage.copy(), "calcite-world.dat")
                     if let err(e) = write_compressed(expected, meta.copy()) { fail "{meta}: {e}" }
                     try publish_template(stage, folder.copy())
@@ -29020,7 +29031,7 @@ impl Network {
         if not self.link.replaying() {
             self.start_anvil_worker()
             if let worker = mut self.anvil_worker {
-                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy()))
+                worker.requests.send(AnvilJob.Lifecycle(raw, op, self.dynamic_root.copy()!, self.world.dims[d].id.copy(), self.anvil_copy_gate_for_test.take()))
             }
         }
     }

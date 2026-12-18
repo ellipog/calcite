@@ -26,6 +26,8 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
+import std.process.{Command, Stdio, current_exe}
+import std.thread.{sleep}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, SavedTick}
 import storage.players.{PlayerFiles}
@@ -2395,6 +2397,113 @@ fn exercise_templates(world: World, dir: String, builds: Builds, wasm: String?) 
     println("{kind} template lifecycle replay: {report.to_string()}")
 }
 
+fn template_crash_child(mode: String) {
+    let path = variable("CALCITE_TEMPLATE_CRASH_PATH")!
+    let builds = Builds { calx: variable("CALCITE_TERRAIN_CALX")!, cache: variable("CALCITE_TEMPLATE_CRASH_CACHE")! }
+    let wasm = variable("CALCITE_TEMPLATE_CRASH_WASM")
+    let world = make_world_only()
+    let net = Net.new()!
+    let host = lifecycle_host(world, "{path}/{mode}", builds, wasm, false, false)
+    let (opened, _) = terrain_server("{path}/save", world.setup, world.regs, Link.live(net), host)
+    var server = opened
+    var lines = List<Entry>()
+    let root = WorldFolder.open(path, "save", mut lines)!
+    let target = "{root.path}/dimensions/ridge/arena"
+    let stage = "{root.path}/.calcite-world-ops/copy"
+    server.open_saving(PlayerFiles.open(root), root.path.copy())
+    server.set_world_templates("{path}/templates")
+    let restarting = mode == "recover"
+    let start = if restarting { 5006 } else { 5000 }
+    server.set_game_time_for_test(0, i64(start))
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    if mode == "clone" {
+        var release = rig.server.hold_anvil_copy_for_test()
+        rig.tick()
+        rig.server.await_anvil_opens_for_test(1)
+        release.send(true)
+        panic("clone copy completed before the child could be killed")
+    }
+    rig.tick()
+    rig.server.await_anvil_opens_for_test(1)
+    rig.tick()
+    assert(not is_dir(stage.copy()), "restart left the interrupted copy in staging")
+    assert(read_text("{target}/data/marker")! == some(String(if restarting { "edited" } else { "template" })))
+    if not restarting { write_text("{target}/data/marker", "snapshot")! }
+    if restarting {
+        assert(read_text("{target}/data/tail")! == some(String("template tail")))
+        assert(rig.server.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(1)) == some(WORLD_OPEN_STATE_READY))
+    }
+    for at in (start + 2)..5014 {
+        if at == 5007 or at == 5013 { rig.server.await_anvil_opens_for_test(1) }
+        if at == 5008 and not restarting {
+            write_text("{target}/data/marker", "edited")!
+            var release = rig.server.hold_anvil_copy_for_test()
+            rig.tick()
+            rig.server.await_world_lifecycle_for_test()
+            release.send(true)
+            panic("rollback copy completed before the child could be killed")
+        }
+        if at == 5003 or at == 5009 {
+            rig.server.await_world_lifecycle_for_test()
+        }
+        rig.tick()
+        if at == 5004 or at == 5010 { assert_lifecycle_notice(mut rig, "crash restart", "template lifecycle {at}") }
+    }
+    assert(read_text("{target}/data/marker")! == some(String("snapshot")))
+    assert(read_text("{target}/data/tail")! == some(String("template tail")))
+    assert(not is_dir(stage))
+    terrain_server_halt(mut rig.server, net)
+}
+
+fn template_crash_command(path: String, mode: String, builds: Builds, wasm: String?) -> Command {
+    var cmd = Command.new(current_exe()).arg("plugin_terrain_replay").env("CALCITE_TEMPLATE_CRASH", mode).env("CALCITE_TEMPLATE_CRASH_PATH", path).env("CALCITE_TEMPLATE_CRASH_CACHE", builds.cache)
+    if let fixtures = wasm { cmd = cmd.env("CALCITE_TEMPLATE_CRASH_WASM", fixtures) }
+    return cmd
+}
+
+fn template_copy_in_progress(partial: String, edited: String?) -> bool {
+    if let file = edited {
+        if let ok(some(text)) = read_text(file) {
+            if text != "edited" { return false }
+        } else { return false }
+    }
+    return is_file(partial)
+}
+
+fn kill_template_copy(cmd: own Command, partial: String, edited: String? = none) {
+    var child = cmd.stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+    let began = unsafe { Instant.now() }
+    while not template_copy_in_progress(partial, edited) and child.try_wait() == none and unsafe { Instant.now() }.secs_since(began) < 60.0 {
+        unsafe { sleep(10000000) }
+    }
+    let copying = template_copy_in_progress(partial, edited) and child.try_wait() == none
+    child.kill()
+    let result = child.wait()
+    assert(copying and not result.status.success(), "child did not reach {partial}: {result.text()}{result.error_text()}")
+}
+
+fn exercise_template_crash(dir: String, builds: Builds, wasm: String?) {
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/template-crash-{kind}"
+    let template = "{path}/templates/arena"
+    let target = "{path}/save/dimensions/ridge/arena"
+    let stage = "{path}/save/.calcite-world-ops/copy"
+    make_dir_all("{template}/region")!
+    make_dir_all("{template}/data")!
+    write_text("{template}/data/marker", "template")!
+    write_text("{template}/data/tail", "template tail")!
+    kill_template_copy(template_crash_command(path, "clone", builds, wasm), "{stage}/data/marker")
+    assert(not is_file("{stage}/data/tail") and not is_dir(target.copy()), "{kind}: interrupted clone was published")
+    kill_template_copy(template_crash_command(path, "rollback", builds, wasm), "{stage}/calcite-world.dat", some("{target}/data/marker"))
+    assert(not is_file("{stage}/data/marker"), "{kind}: rollback did not stop during copying")
+    assert(read_text("{target}/data/marker")! == some(String("edited")), "{kind}: rollback replaced the live directory during copy")
+    let result = template_crash_command(path, "recover", builds, wasm).timeout(60000).output()!
+    assert(result.status.success(), "{kind}: restart after rollback failed: {result.text()}{result.error_text()}")
+    assert(read_text("{template}/data/marker")! == some(String("template")))
+    assert(read_text("{template}/data/tail")! == some(String("template tail")))
+    println("{kind}: recovered after killing the server during clone and rollback")
+}
+
 fn exercise_slow_open(world: World, dir: String, builds: Builds, wasm: String?) {
     let kind = if wasm == none { "native" } else { "wasm" }
     let path = "{dir}/slow-open-{kind}"
@@ -2443,6 +2552,10 @@ fn exercise_slow_open(world: World, dir: String, builds: Builds, wasm: String?) 
 }
 
 pub fn run_replay_core() {
+    if let mode = variable("CALCITE_TEMPLATE_CRASH") {
+        template_crash_child(mode)
+        return
+    }
     if not in_child() {
         run_child("plugin_terrain_replay")
         return
@@ -2453,6 +2566,7 @@ pub fn run_replay_core() {
         exercise_lifecycle(make_world_only(), dir, builds, none)
         exercise_slow_open(make_world_only(), dir, builds, none)
         exercise_templates(make_world_only(), dir, builds, none)
+        exercise_template_crash(dir, builds, none)
         for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, none, failed) }
         exercise_lifecycle(make_world_only(), dir, builds, none, rescue: true)
         if let wasm = wasm_builds(dir, builds, stages) {
@@ -2462,6 +2576,7 @@ pub fn run_replay_core() {
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_slow_open(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_templates(make_world_only(), dir, builds, some(wasm.copy()))
+            exercise_template_crash(dir, builds, some(wasm.copy()))
             for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, some(wasm.copy()), failed) }
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm), rescue: true)
         } else {
