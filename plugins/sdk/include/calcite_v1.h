@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 202u
+#define CALCITE_V1_FN_COUNT 203u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1312,6 +1312,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_snapshot)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*world_rollback)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*world_delete)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*worldgen_raw_seed)(void* host, uint64_t ctx, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2104,6 +2105,11 @@ CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t c
  * after `pending`. The template is unchanged. (ID 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+/* The unmodified seed of the world being generated. Vanilla dimensions share the world seed;
+ * dynamic worlds use their own configured seed. Unlike `worldgen_seed`, this value does not depend
+ * on the plugin, chunk or stage. (ID 202)
+ */
+CALCITE_V1_IMPORT("worldgen_raw_seed") int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
