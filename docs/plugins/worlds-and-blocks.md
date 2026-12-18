@@ -61,6 +61,8 @@ Call `world_border(world)` from a global context to read the real border's cente
 
 With `world_write`, a global plugin can also change the selected world's PvP (`world_set_pvp`), mob-spawning rule (`world_set_spawning`), difficulty (`world_set_difficulty`), default clock (`world_set_time`), and weather (`world_set_weather`). These changes also apply at the tick barrier after a successful call.
 
+`terrain_block_get` and `terrain_top_y` can inspect a destination outside the calling region. They return `pending` until the destination chunk is full and never load it. With `world_write`, `terrain_request` can queue a short-lived loading ticket without moving a player. Poll on a later tick rather than waiting in a callback.
+
 ## Blocks
 
 Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBlock` does. The usual value is `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Writes need `world_write`.

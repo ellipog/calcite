@@ -61,6 +61,8 @@ Em um contexto global, use `world_border(world)` para ler o centro, os diâmetro
 
 Com `world_write`, um plugin global também pode alterar o PvP (`world_set_pvp`), a regra de geração de criaturas (`world_set_spawning`), a dificuldade (`world_set_difficulty`), o relógio padrão (`world_set_time`) e o clima (`world_set_weather`) do mundo selecionado. As mudanças também são aplicadas na barreira do tick após uma chamada bem-sucedida.
 
+`terrain_block_get` e `terrain_top_y` consultam destinos fora da região da chamada. Retornam `pending` até o chunk ficar completo, sem carregá-lo. Com `world_write`, `terrain_request` enfileira um ticket temporário sem mover o jogador. Consulte novamente em um tick posterior.
+
 ## Blocos {#blocks}
 
 As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como o `setBlock` do vanilla. O valor usual é `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. As escritas exigem `world_write`.

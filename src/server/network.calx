@@ -82,7 +82,7 @@ import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, player_slot_id}
-import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityOrder, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
+import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityOrder, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
@@ -14065,6 +14065,7 @@ impl Network {
         // The frame callbacks read is made afresh in each tick (CAL-2160).
         self.tick_callbacks = none
         self.link.tick(now)
+        self.settle_terrain_requests()
         if self.handshakes_waiting { self.resume_handshakes(now) }
         self.cut_world_opens()
         self.settle_plugin_terrain()
@@ -27400,6 +27401,8 @@ impl Network {
         if let old = mut self.driver.value {
             next.world_changes.extend(old.host.world_changes)
             next.auth_revision = old.host.auth_revision + 1
+            next.terrain_requests = old.host.terrain_requests.copy()
+            next.terrain_tickets = old.host.terrain_tickets.copy()
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -31308,6 +31311,35 @@ impl Network {
         let es = self.entities[d] else return false
         if let jobs = es.jobs { return not es.closed or jobs.closing() > 0 }
         return false
+    }
+
+    fn settle_terrain_requests(mut self) {
+        var queued = List<TerrainRequest>()
+        var active = List<(TerrainRequest, u64)>()
+        if let d = mut self.driver.value {
+            if d.host.terrain_requests.is_empty() and d.host.terrain_tickets.is_empty() { return }
+            queued = d.host.terrain_requests.copy()
+            active = d.host.terrain_tickets.copy()
+            d.host.terrain_requests.clear()
+        } else { return }
+        var kept = List<(TerrainRequest, u64)>()
+        let ticket = Ticket.with_radius(TicketType.PluginTerrain, 0)
+        for (held, left) in active {
+            let dim = self.plugin_world_slot(held.world) else continue
+            if left > 1 {
+                kept.push((held, left - 1))
+            } else {
+                let k = ChunkPos { x: held.cx, z: held.cz }.pack()
+                _ = self.levels[dim].dm.remove_ticket(k, ticket)
+            }
+        }
+        for destination in queued {
+            let dim = self.plugin_world_slot(destination.world) else continue
+            let k = ChunkPos { x: destination.cx, z: destination.cz }.pack()
+            _ = self.levels[dim].dm.add_ticket(k, ticket)
+            kept.push((destination, 100u64))
+        }
+        if let d = mut self.driver.value { d.host.terrain_tickets = kept }
     }
 
     // Queues the blocks plugins' region calls set, in the order the calls that set them returned,

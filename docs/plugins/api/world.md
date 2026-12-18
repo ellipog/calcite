@@ -374,3 +374,44 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
 
 Returns 0 on success.
+
+## terrain_top_y
+
+Reads one live heightmap column in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. Worldgen heightmaps are not accepted.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 206 | 1.1 | region, global | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `x` | `i32` | Block X, within world bounds. |
+| `z` | `i32` | Block Z, within world bounds. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The live heightmap. |
+
+Result: `i32`. The Y above the highest matching block.
+
+## terrain_request
+
+Queues a temporary loading ticket for one destination chunk after a successful call. Applies on a later tick; no player moves. Success does not mean the chunk is ready. Poll terrain_top_y or terrain_block_get. At most 16 tickets may be pending or active across the server; returns budget_exceeded when full.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 207 | 1.1 | region, global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `x` | `i32` | Block X, within world bounds. |
+| `z` | `i32` | Block Z, within world bounds. |
+
+Returns 0 on success.

@@ -61,6 +61,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `world_write` 権限があれば、グローバルプラグインは対象ワールドの PvP (`world_set_pvp`)、モブのスポーンルール (`world_set_spawning`)、難易度 (`world_set_difficulty`)、既定の時計 (`world_set_time`)、天候 (`world_set_weather`) も変更できます。これらの変更も呼び出し成功後のティックバリアで適用されます。
 
+`terrain_block_get` と `terrain_top_y` は呼び出し元リージョンの外にある移動先も調べられます。チャンクが完全に読み込まれるまでは `pending` を返し、読み込みは行いません。`world_write` があれば、`terrain_request` でプレイヤーを移動せずに一時チケットを予約できます。後続のティックで再確認してください。
+
 ## ブロック {#blocks}
 
 書き込みは、バニラの `setBlock` と同じく [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) フラグを受け取ります。通常の値は `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS` です。書き込みには `world_write` が必要です。
