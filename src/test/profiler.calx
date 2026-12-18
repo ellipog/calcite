@@ -5,8 +5,8 @@ import chat.language.{Language}
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
 import server.i18n.{Locale}
-import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, Profiler, ServerSnapshot, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload}
-import server.profiler_ui.{format_health_lines, format_health_plugins_in, format_monitor_line, format_mspt_lines, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary, format_spikes_lines, format_tps_lines, format_tps_plugins_in, format_upload_done, parse_start_options, parse_stop_options}
+import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, Profiler, ServerSnapshot, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload}
+import server.profiler_ui.{format_health_lines, format_health_plugins_in, format_health_xray_in, format_mspt_xray_in, format_profile_summary_in, format_xray_lines_in, format_monitor_line, format_mspt_lines, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary, format_spikes_lines, format_tps_lines, format_tps_plugins_in, format_upload_done, parse_start_options, parse_stop_options}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
 import std.thread
@@ -386,6 +386,93 @@ pub fn main() {
     let one_call = format_plugins_lines_in([plugin_row("solo", 1, 3000, 1)], true, Locale.En)
     check("{one_call[1].get_string(en).contains("1 call ")} {one_call[1].get_string(en).contains("1 fault")}", "true true", "one call and one fault: {one_call[1].get_string(en)}")
     check("{format_plugins_lines_in([busy.copy()], false, Locale.En)[1].get_string(en).contains("6 calls")}", "true", "calls")
+
+    // Anti-xray (D2490): its parts' time each tick, a spike it took most of naming it and its
+    // part, its share of the ticks on the tick thread apart from its ray threads and chunk
+    // writers, and a profile's `hide_ores` section with what it counted since the profile
+    // started. 20 ticks of 10 ms, the eleventh 80 ms; each tick 0.1 ms handing rays back and
+    // 0.2 ms uncovering blocks and ending fakes, that 30 ms in the slow one; 0.5 ms on the ray
+    // threads and 0.3 + 0.1 ms on the chunk writers.
+    var xp = Profiler.new()
+    var xnow: u64 = 1000000000
+    _ = xp.start(xnow, 1700000000000, 1, ProfileOptions { local_only: true })
+    xp.xray_at_start(XrayCounts { chunks: 10, cells: 1000, fakes: 100, steps: 50, restates: 2 })
+    for i in 0..20 {
+        xp.begin_tick(i + 1, xnow, 1700000000000 + i64(i) * 50)
+        let total: u64 = if i == 10 { 80000000 } else { 10000000 }
+        let repair: u64 = if i == 10 { 30000000 } else { 200000 }
+        // The network phase it runs in, which the tree puts its tick parts under.
+        xp.add_phase(PHASE_NETWORK, 2000000)
+        xp.xray_tick([100000u64, 0u64, 0u64, 0u64, 0u64, repair, 500000u64, 0u64, 300000u64, 100000u64])
+        _ = xp.end_tick_with(total, 0, 0, none)
+        xnow += 50000000
+    }
+    let xshare = xp.xray_share(20)
+    check("{xshare.ticks} {xshare.tick_ns} {xshare.busy_ns} {xshare.tick_per()} {xshare.ray_per()} {xshare.writer_per()}", "20 35800000 270000000 1790000 500000 400000", "anti-xray share")
+    check(format_fixed(xshare.percent(), 1), "13.3", "anti-xray share percent")
+    check("{XrayShare().tick_per()} {format_fixed(XrayShare().percent(), 1)}", "0 0.0", "anti-xray share without ticks")
+    let xsp = xp.spikes()
+    check("{xsp.len()}", "1", "anti-xray spike kept")
+    check("{xsp[0].xray_ns} {xsp[0].xray_part} {xsp[0].xray_part_ns} {xsp[0].names_xray()}", "30100000 repair 30000000 true", "spike names anti-xray's part")
+    var xspike_text = String()
+    for line in format_spikes_lines(xsp.copy(), 50000000, 1700000001000) {
+        xspike_text.push_str(line.get_string(Language.empty()))
+    }
+    check("{xspike_text.contains("anti-xray 30.10 ms, most: repair 30.00 ms")}", "true", "spike line names anti-xray: {xspike_text}")
+    check("{format_monitor_line(xsp[0].copy(), 0).get_string(Language.empty()).contains("anti-xray 30.10 ms")}", "true", "monitor line names anti-xray")
+    // Under a tenth of a tick it isn't named.
+    var small = xsp[0].copy()
+    small.xray_ns = 7000000
+    check("{small.names_xray()}", "false", "a small share of a spike isn't named")
+    let xin = xp.xray_in_profile() else panic("expected anti-xray rows in the profile")
+    let (xrows, xticks, xstart) = xin
+    check("{xticks} {xrows.len()} {xrows[5].total_ns} {xrows[5].ticks} {xrows[5].max_ns} {xstart.chunks}", "20 10 33800000 20 30000000 10", "anti-xray rows in the profile")
+    let xend = XrayCounts { chunks: 30, cells: 4000, fakes: 400, steps: 80, restates: 5, restates_capped: 1 }
+    let xreport = XrayReport { on: true, mode: String("ray"), layers: String("hide ores, fake ores full, line of sight"), counts: xend, memory: XrayMemory { watch_bytes: 1000, terrain_bytes: 2000, terrain_bytes_peak: 5000 } }
+    let xres = xp.finish(xnow, ServerSnapshot { mc_version: String("26.4"), xray: xreport.copy() }, none, none) else panic("expected anti-xray profile")
+    check("{xres.xray_on} {xres.xray_ns} {xres.xray_off_ns} {format_fixed(xres.xray_share, 2)}", "true 35800000 18000000 13.26", "profile anti-xray summary")
+    let xjson = match parse(xres.json.copy()) {
+        ok(j) => j,
+        err(e) => panic("anti-xray profile JSON invalid: {e}"),
+    }
+    check(json_str(xjson, "/hide_ores/mode"), "ray", "anti-xray mode")
+    check(json_str(xjson, "/hide_ores/layers"), "hide ores, fake ores full, line of sight", "anti-xray layers")
+    check("{json_num(xjson, "/hide_ores/ticks")} {json_num(xjson, "/hide_ores/tick_ns")} {json_num(xjson, "/hide_ores/tick_max_ns")}", "20 35800000 30100000", "anti-xray tick time")
+    check(format_fixed(json_f64(xjson, "/hide_ores/tick_share"), 2), "13.26", "anti-xray tick share")
+    check("{json_num(xjson, "/hide_ores/ray_threads_ns")} {json_num(xjson, "/hide_ores/chunk_writers_ns")}", "10000000 8000000", "anti-xray off the tick thread")
+    check("{json_at(xjson, "/hide_ores/parts").len()}", "10", "anti-xray parts")
+    check("{json_str(xjson, "/hide_ores/parts/5/id")} {json_str(xjson, "/hide_ores/parts/5/where")} {json_num(xjson, "/hide_ores/parts/5/total_ns")} {json_num(xjson, "/hide_ores/parts/5/max_ns")}", "repair tick 33800000 30000000", "the repair part")
+    check("{json_str(xjson, "/hide_ores/parts/6/where")} {json_str(xjson, "/hide_ores/parts/9/where")} {json_str(xjson, "/hide_ores/parts/9/id")}", "ray_threads chunk_writers decoys", "where the parts run")
+    check("{json_num(xjson, "/hide_ores/counts/chunks_hidden")} {json_num(xjson, "/hide_ores/counts/blocks_hidden")} {json_num(xjson, "/hide_ores/counts/decoys")} {json_num(xjson, "/hide_ores/counts/watch_steps")} {json_num(xjson, "/hide_ores/counts/restates")} {json_num(xjson, "/hide_ores/counts/restates_capped")}", "20 3000 300 30 3 1", "anti-xray counts since the profile started")
+    check("{json_num(xjson, "/hide_ores/memory/bytes")} {json_num(xjson, "/hide_ores/memory/terrain_bytes_peak")}", "3000 5000", "anti-xray memory")
+    check("{json_num(xjson, "/summary/xray_ns")} {json_num(xjson, "/summary/xray_off_tick_ns")}", "35800000 18000000", "summary anti-xray time")
+    if not xres.json.contains("\"xray_part\":\"repair\"") or not xres.json.contains("\"name\":\"hide_ores\"") {
+        panic("the profile's spike or tree doesn't name anti-xray")
+    }
+    if pres.json.contains("hide_ores") {
+        panic("a profile with anti-xray off has an hide_ores section")
+    }
+    // Its lines in each language carry the same numbers.
+    for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+        let lang = Language.empty()
+        let mline = format_mspt_xray_in(xshare, xshare, xshare, loc).get_string(lang)
+        check("{mline.contains("13.3%")} {mline.contains("0.50 ms")} {mline.contains("0.40 ms")}", "true true true", "mspt anti-xray line {loc.code()}: {mline}")
+        let hline = format_health_xray_in(xreport.copy(), xshare, loc).get_string(lang)
+        check("{hline.contains("fake ores full")} {hline.contains("1.79 ms")} {hline.contains("13.3%")} {hline.contains("0.50 ms")} {hline.contains("3 KB")}", "true true true true true", "health anti-xray line {loc.code()}: {hline}")
+        let listed = format_xray_lines_in(xreport.copy(), xrows.copy(), xend.since(xstart), true, xticks, loc)
+        check("{listed.len()}", "18", "profile xray lines {loc.code()}")
+        let tick_head = listed[1].get_string(lang)
+        check("{tick_head.contains("35.80 ms")} {tick_head.contains("1.79 ms")}", "true true", "tick thread's parts {loc.code()}: {tick_head}")
+        let repair_row = listed[7].get_string(lang)
+        check("{repair_row.contains("(repair)")} {repair_row.contains("33.80 ms")} {repair_row.contains("30.00 ms")}", "true true true", "repair row {loc.code()}: {repair_row}")
+        check("{listed[14].get_string(lang).contains("20")} {listed[14].get_string(lang).contains("3000")}", "true true", "counts {loc.code()}: {listed[14].get_string(lang)}")
+        check("{format_xray_lines_in(XrayReport(), [], XrayCounts(), false, 0, loc).len()}", "1", "profile xray off {loc.code()}")
+        var summary = String()
+        for l in format_profile_summary_in(xres.copy(), none, false, false, String(""), loc) {
+            summary.push_str(l.get_string(lang))
+        }
+        check("{summary.contains("1.79 ms")} {summary.contains("13.3%")} {summary.contains("0.90 ms")}", "true true true", "summary anti-xray line {loc.code()}: {summary}")
+    }
 
     // Default-constructed Profiler ignores end_tick when begin_tick never ran
     var bare = Profiler {}

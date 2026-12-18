@@ -13,6 +13,34 @@ export interface ClientDict {
 		budgetHits: string;
 		faults: string;
 	};
+	profileXray: {
+		tab: string;
+		off: string;
+		layers: string;
+		offValue: string;
+		tickThread: string;
+		longest: string;
+		rayThreads: string;
+		chunkWriters: string;
+		perTick: string;
+		note: string;
+		part: string;
+		time: string;
+		aTick: string;
+		ticks: string;
+		longestCol: string;
+		whatItDid: string;
+		count: string;
+		memory: string;
+		now: string;
+		heldBy: string;
+		nowCol: string;
+		most: string;
+		spike: string;
+		counts: Record<'chunks_hidden' | 'blocks_hidden' | 'decoys' | 'watch_steps' | 'watch_lines' | 'watch_budget_cuts' | 'reach_walks' | 'blocks_shown' | 'blocks_hidden_again' | 'section_reveals' | 'changes_resent_late' | 'restates' | 'restates_capped', string>;
+		memoryRows: Record<'watch' | 'reach' | 'terrain' | 'reveal' | 'kept' | 'seen', string>;
+		parts: Record<'rays' | 'sight' | 'far' | 'keep' | 'block_changes' | 'repair' | 'watch' | 'reach' | 'writer' | 'decoys', string>;
+	};
 	tools: {
 		plan: string; radius: string; estimate: string;
 		search: string; tests: string; differences: string; empty: string; coverage: string; more: string; reset: string;
@@ -306,6 +334,66 @@ export const CLIENT_EN: ClientDict = {
 		longestCall: 'Longest call',
 		budgetHits: 'Budget hits',
 		faults: 'Faults',
+	},
+	profileXray: {
+		tab: 'Hide ores',
+		off: 'Hide ores was off in this profile.',
+		layers: 'Layers',
+		offValue: 'off',
+		tickThread: 'Tick thread',
+		longest: 'Longest in a tick',
+		rayThreads: 'Ray threads',
+		chunkWriters: 'Chunk writers',
+		perTick: '{ms} a tick',
+		note: 'Only time on the tick thread can slow ticks. Ray threads and chunk writers run beside them.',
+		part: 'Part',
+		time: 'Time',
+		aTick: 'A tick',
+		ticks: 'Ticks',
+		longestCol: 'Longest',
+		whatItDid: 'What it did',
+		count: 'Count',
+		memory: 'Memory',
+		now: 'now {size}',
+		heldBy: 'Held by',
+		nowCol: 'Now',
+		most: 'Most since start',
+		spike: 'hide-ores',
+		counts: {
+			chunks_hidden: 'Chunks sent hiding blocks',
+			blocks_hidden: 'Blocks sent as another',
+			decoys: 'Decoys sent',
+			watch_steps: 'Line of sight steps',
+			watch_lines: 'Lines tried',
+			watch_budget_cuts: 'Steps cut by the budget',
+			reach_walks: 'Reach walks',
+			blocks_shown: 'Blocks shown as players came to see them',
+			blocks_hidden_again: 'Blocks hidden again',
+			section_reveals: 'Sections shown at once',
+			changes_resent_late: 'Changes shown a tick late',
+			restates: 'Answers to clients asking after hidden blocks',
+			restates_capped: 'Asks left unanswered past the cap',
+		},
+		memoryRows: {
+			watch: 'Line of sight watches',
+			reach: 'Reaches',
+			terrain: 'Ray terrain',
+			reveal: 'Reveal caches',
+			kept: 'Kept chunk packets',
+			seen: 'Blocks shown, kept',
+		},
+		parts: {
+			rays: 'Rays handed back and told what changed',
+			sight: 'Hidden blocks shown as players come to see them',
+			far: 'Far sections shown',
+			keep: 'Reveal packets kept',
+			block_changes: 'Rays told of block changes',
+			repair: 'Blocks uncovered and fakes ended',
+			watch: 'Line of sight: watches',
+			reach: 'Line of sight: reaches',
+			writer: 'Chunk packets: blocks hidden',
+			decoys: 'Chunk packets: decoys',
+		},
 	},
 	tools: {
 		plan: 'Pregeneration time', radius: 'Square radius in blocks', estimate: 'Estimates use the selected benchmark rates. Disk speed, terrain and online players can change the result.',
