@@ -1273,7 +1273,8 @@ fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) 
     }
     // A listener installed after the join still gets the callback, not another announcement.
     let deferred = c.player.join_message != none
-    let message = player_message(mut host, EVENT_PLAYER_JOIN, player, c.player.join_message.take()) else return none
+    let taken_msg = c.player.join_message.take()
+    let message = player_message(mut host, EVENT_PLAYER_JOIN, player, taken_msg) else return none
     // Adoption has finished by the time the callback runs, even if it replaced the message.
     if not deferred or c.player.join_silent { return none }
     return some((c.player.joined, message))
@@ -3058,7 +3059,8 @@ struct AheadLane {
     searches: List<AheadSearch> = List<AheadSearch>()
 }
 
-const SEE_BAND: f64 = 12.0
+const SEE_BAND: f64 = 32.0
+const SEE_ANCHOR_R: f64 = 10.0
 const SEE_STEP_CAP: f64 = 1.5
 const SEE_EPS: f64 = 1.0e-5
 const SEE_DIRTY_RING: usize = 2048
@@ -3067,6 +3069,8 @@ const SEE_DIRTY_MASK: u64 = 2047
 struct PlayerSnap {
     x: f64
     z: f64
+    anchor_x: f64
+    anchor_z: f64
     chunk: i64
     view: i32
     spec: bool
@@ -3128,29 +3132,40 @@ impl TrackSeeState {
             }
             var disp = if prev.tick_id == tick { prev.tick_disp } else { 0.0 }
             var dirty = meta_changed
-            if not dirty and (prev.x != x or prev.z != z) {
+            var ax = prev.anchor_x
+            var az = prev.anchor_z
+            if prev.x != x or prev.z != z {
                 let dx = x - prev.x
                 let dz = z - prev.z
                 let d2 = dx * dx + dz * dz
-                if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
-                    dirty = true
-                } else {
-                    disp += d2.sqrt()
-                    if disp > SEE_STEP_CAP {
+                if not dirty {
+                    if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
                         dirty = true
-                    } else if disp > self.tick_max_player_step {
-                        self.tick_max_player_step = disp
+                    } else {
+                        disp += d2.sqrt()
+                        if disp > SEE_STEP_CAP {
+                            dirty = true
+                        } else if disp > self.tick_max_player_step {
+                            self.tick_max_player_step = disp
+                        }
+                    }
+                    let adx = x - ax
+                    let adz = z - az
+                    if adx * adx + adz * adz > SEE_ANCHOR_R * SEE_ANCHOR_R {
+                        dirty = true
                     }
                 }
             }
             if dirty {
                 self.push_dirty(id, true)
                 disp = 0.0
+                ax = x
+                az = z
             }
             let keep_sync = if sync_seq != 0 { sync_seq } else { prev.seen_sync }
-            self.player_snap.insert(id, PlayerSnap { x: x, z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, slot: slot, tick_id: tick, tick_disp: disp, seen_sync: keep_sync })
+            self.player_snap.insert(id, PlayerSnap { x: x, z: z, anchor_x: ax, anchor_z: az, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, slot: slot, tick_id: tick, tick_disp: disp, seen_sync: keep_sync })
         } else {
-            self.player_snap.insert(id, PlayerSnap { x: x, z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, slot: slot, tick_id: tick, tick_disp: 0.0, seen_sync: sync_seq })
+            self.player_snap.insert(id, PlayerSnap { x: x, z: z, anchor_x: x, anchor_z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, slot: slot, tick_id: tick, tick_disp: 0.0, seen_sync: sync_seq })
             self.push_dirty(id, true)
         }
     }
@@ -3181,6 +3196,9 @@ struct SeeCache {
     watch_entities: List<i32>
     watch_players: List<i32>
     watch_viewers: List<i32>
+    watch_e_due: List<f64>
+    watch_p_due: List<f64>
+    watch_v_due: List<f64>
     watch_entities_set: OpenHashSet<i32>
     watch_players_set: OpenHashSet<i32>
     watch_viewers_set: OpenHashSet<i32>
@@ -3556,7 +3574,7 @@ fn set_worn(con: mut Connection, slot: usize, stack: own Tag) {
         return
     }
     if slot < con.player.inventory.equipment.len() {
-        con.player.inventory.equipment[slot] = some(stack)
+        con.player.inventory.set_equip_raw(slot, some(stack))
     }
 }
 
@@ -5568,8 +5586,8 @@ impl RegionContents for Whole {
 // Only the predicate is shared. Its result depends on the current player and level.
 enum PlayerCondition {
     Always,
-    Biome(Tag),
-    General(CondReqs),
+    Biome(Tag, i32?),
+    General(CondReqs, Tag, String?, i32?, bool),
 }
 
 struct CachedCondition {
@@ -13416,6 +13434,9 @@ impl Network {
             self.profiler.mark_flag(FLAG_PAUSED)
             let p_net_0 = self.profiler.clock_ns()
             self.tick_connections(now)
+            if not self.world.settings.rig_gate {
+                self.link.flush()
+            }
             self.finish_plugin_reloads()
             self.plugin_barrier()
             self.console_inputs()
@@ -20376,16 +20397,18 @@ impl Network {
             var block_random = self.world.dims[d].block_random
             let shared_env = self.levels[d].shared_env()
             let shared_climate = self.levels[d].shared_climate()
+            var navigation = self.begin_block_navigation(d)
             for pos in ticking.value {
                 if taping {
                     self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
                 }
                 let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+                navigation = self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random, navigation)
                 if self.profiler.active {
                     self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
                 }
             }
+            _ = self.end_block_navigation(d, navigation)
             self.world.dims[d].block_random = block_random
             self.world.random_ticks = ticks
             self.world.precipitation = precipitation
@@ -21583,7 +21606,8 @@ impl Network {
     // vanilla picks them whether or not the world has what random ticks read, and the block at
     // each given its random tick, then its fluid, with what the level's `place` says of it
     // (D338).
-    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
+    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom, navigation: own List<NavigationNotice>) -> List<NavigationNotice> {
+        var nav = navigation
         let min_x = pos.x * 16
         let min_z = pos.z * 16
         let k = pos.pack()
@@ -21592,21 +21616,21 @@ impl Network {
                 let (x, _, z) = block_random.next_pos(min_x, 0, min_z, 15)
                 var needs_flush = false
                 if let p = precipitation {
-                    let navigation = self.begin_block_navigation(d)
                     needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
-                    _ = self.end_block_navigation(d, navigation)
                 }
                 if needs_flush or not self.levels[d].queue.is_empty() {
+                    _ = self.end_block_navigation(d, nav)
                     self.flush_level_work(d)
+                    nav = self.begin_block_navigation(d)
                 }
             }
         }
         var cur_sec: usize = 0
         var cur_roll = 0
+        var first_step = true
         loop {
-            let navigation = self.begin_block_navigation(d)
-            let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
-            _ = self.end_block_navigation(d, navigation)
+            let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll, first_step)
+            first_step = false
             if tall_fallback {
                 var index: usize = 0
                 loop {
@@ -21618,19 +21642,23 @@ impl Network {
                     for _ in 0..speed {
                         let (x, y, z) = block_random.next_pos(min_x, bottom, min_z, 15)
                         if let t = ticks {
-                            let nav_fallback = self.begin_block_navigation(d)
                             self.levels[d].random_tick(t, x, y, z)
-                            _ = self.end_block_navigation(d, nav_fallback)
                         }
-                        self.flush_random_tick_work(d)
+                        if self.levels[d].has_drops() or self.levels[d].has_events() or self.levels[d].portal_spawned != none or not self.levels[d].queue.is_empty() {
+                            _ = self.end_block_navigation(d, nav)
+                            self.flush_random_tick_work(d)
+                            nav = self.begin_block_navigation(d)
+                        }
                     }
                 }
-                return
+                return nav
             }
             if not needs_flush {
-                return
+                return nav
             }
+            _ = self.end_block_navigation(d, nav)
             self.flush_random_tick_work(d)
+            nav = self.begin_block_navigation(d)
             cur_sec = next_sec
             cur_roll = next_roll
         }
@@ -22608,9 +22636,6 @@ impl Network {
             self.release_registry_joins(now)
         }
         self.clear_waypoint_defaults()
-        if not self.world.settings.rig_gate {
-            self.link.flush()
-        }
         var unhandled = false
         for c in self.connections {
             if let con = c {
@@ -23371,18 +23396,58 @@ impl Network {
     // respawn's packets reach it runs before the respawned player's loading tickets raise their
     // chunks, so a block it sets there isn't yet in a ticking chunk and no navigation's told of it
     // (CAL-1389). A read is recorded, nothing as much as something, so a replay reads the same.
+    fn receive_pre_read(mut self, c: Conn, pre_read: List<u8>, now: u64) {
+        let slot = c.slot()
+        var con = self.connections[slot].take() else return
+        if con.closing {
+            self.link.discard(c)
+        } else if not self.serve_pre_read(mut con, pre_read, now) {
+            self.close(mut con)
+        }
+        self.connections[slot] = some(con)
+        self.expire_network_changes()
+        self.run_queued()
+    }
+
     fn read_arrived(mut self, now: u64) {
         self.link.pump()
-        var conns = List<Conn>()
-        for c in self.connections {
-            if let con = c {
-                if not con.closing and not con.gone {
-                    conns.push(con.conn)
+        if self.link.recording() or self.link.replaying() {
+            var conns = List<Conn>()
+            for c in self.connections {
+                if let con = c {
+                    if not con.closing and not con.gone {
+                        conns.push(con.conn)
+                    }
                 }
             }
+            for c in conns {
+                self.receive(c, now)
+            }
+            return
         }
-        for c in conns {
-            self.receive(c, now)
+        var ready = List<(Conn, List<u8>, bool)>()
+        for slot in 0..self.connections.len() {
+            let con = mut self.connections[slot] else continue
+            if con.closing or con.gone {
+                continue
+            }
+            if con.carried.record_plain or con.held or not con.started {
+                ready.push((con.conn, List<u8>(), true))
+                continue
+            }
+            let chunk = self.link.read(con.conn)
+            if chunk.is_empty() {
+                con.last_read = now
+                continue
+            }
+            ready.push((con.conn, chunk, false))
+        }
+        for (c, chunk, full) in ready {
+            if full {
+                self.receive(c, now)
+            } else {
+                self.receive_pre_read(c, chunk, now)
+            }
         }
     }
 
@@ -23440,6 +23505,16 @@ impl Network {
             con.bytes_in += u64(chunk.len())
             con.codec.push(chunk)
         }
+        return self.serve_after_read(mut con, now)
+    }
+
+    fn serve_pre_read(mut self, con: mut Connection, chunk: List<u8>, now: u64) -> bool {
+        con.bytes_in += u64(chunk.len())
+        con.codec.push(chunk)
+        return self.serve_after_read(mut con, now)
+    }
+
+    fn serve_after_read(mut self, con: mut Connection, now: u64) -> bool {
         con.last_read = now
         if not con.started {
             con.started = true
@@ -29103,7 +29178,8 @@ impl Network {
     }
 
     fn expire_prefix_layers(mut self, c: mut Connection, drop_disabled_base: bool = false) {
-        var rank = c.player.rank.take() else return
+        let rank_box = c.player.rank.take() else return
+        var rank = rank_box
         var changed = false
         if drop_disabled_base {
             // Old rank state has no layers. Its owner is the base owner.
@@ -30652,11 +30728,16 @@ impl Network {
         if not self.items_ready() {
             return
         }
+        if con.player.inventory.all_empty_fast() and con.player.menu.all_unchanged_empty() {
+            return
+        }
         var held = self.items.take()
+        var all_skipped = con.player.inventory.all_empty_fast()
         for n in 0..MENU_SLOTS {
             if con.player.inventory.menu_slot_is_empty(n) and con.player.menu.slot_unchanged_empty(n) {
                 continue
             }
+            all_skipped = false
             let current = con.player.inventory.menu_slot(n)
             if con.player.menu.listen(n, current.copy()) and n >= 5 {
                 if let h = held.take() {
@@ -30677,6 +30758,9 @@ impl Network {
             } else {
                 held = some(taken)
             }
+        }
+        if all_skipped and not con.player.menu.is_suppressed() {
+            con.player.menu.mark_all_unchanged_empty()
         }
         let taken = held.take() else return
         let carried = con.player.menu.sync_carried(taken)
@@ -31793,7 +31877,7 @@ impl Network {
     }
 
     // Return the decoded condition on a miss so the first evaluation can use it too.
-    fn player_condition(mut self, loot: Loot, key: Listener, source: Shared<List<u8>>) -> (Shared<CachedCondition>, Tag?) {
+    fn player_condition(mut self, loot: Loot, key: Listener, source: Shared<List<u8>>) -> Shared<CachedCondition> {
         if self.cond_reqs_epoch != loot.epoch {
             self.cond_reqs_cache.clear()
             self.cond_reqs_epoch = loot.epoch
@@ -31801,7 +31885,7 @@ impl Network {
         let cache_key = "{key.at}\t{key.criterion}"
         if let found = self.cond_reqs_cache.find(cache_key) {
             if found.value.source.value == source.value {
-                return (found.copy(), none)
+                return found.copy()
             }
         }
         let condition = field_of(decode_conditions_nbt(source.value), "player")
@@ -31810,14 +31894,39 @@ impl Network {
         } else {
             let reqs = Network.cond_reqs_for(loot, condition)
             if let location = biome_location(condition, reqs) {
-                PlayerCondition.Biome(location)
+                var simple_biome: i32? = none
+                if let Tag.Compound(loc) = location {
+                    if let Tag.Str(b) = loc["biomes"] {
+                        if not b.starts_with("#") {
+                            if let ok(id) = Identifier.read_codec(b) {
+                                if let regs = self.world.registries {
+                                    if let r = regs.value.find(String("worldgen/biome")) {
+                                        simple_biome = regs.value.synced[r].id(id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                PlayerCondition.Biome(location, simple_biome)
             } else {
-                PlayerCondition.General(reqs)
+                let (want_dim, want_biome_str, needs_struct) = fast_location_filter(condition)
+                var want_biome: i32? = none
+                if let bs = want_biome_str {
+                    if let ok(id) = Identifier.read_codec(bs) {
+                        if let regs = self.world.registries {
+                            if let r = regs.value.find(String("worldgen/biome")) {
+                                want_biome = regs.value.synced[r].id(id)
+                            }
+                        }
+                    }
+                }
+                PlayerCondition.General(reqs, condition, want_dim, want_biome, needs_struct)
             }
         }
         let entry = Shared(CachedCondition { source: source.copy(), player: player })
         self.cond_reqs_cache.insert(cache_key, entry.copy())
-        return (entry, some(condition))
+        return entry
     }
 
     fn cond_reqs_for(loot: Loot, condition: Tag) -> CondReqs {
@@ -31907,58 +32016,103 @@ impl Network {
         var looted_failed = false
         var cached_looked: List<LootEntity>? = none
         var cached_clocks: List<(String, i64)>? = none
+        var biome_checked = false
+        var cur_loaded = false
+        var cur_biome_id = -1
+        var struct_checked = false
+        var cur_no_structs = false
+        let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+        let (bx, by, bz) = (i32.saturate(px.floor()), i32.saturate(py.floor()), i32.saturate(pz.floor()))
+        let cur_dim = self.levels[d].dimension_key()
         for (key, source) in listening {
             if source.value.is_empty() {
                 matched.push(key.copy())
                 continue
             }
-            let (entry, decoded) = self.player_condition(shared.value, key, source)
+            let entry = self.player_condition(shared.value, key, source)
             if let PlayerCondition.Always = entry.value.player {
                 matched.push(key.copy())
                 continue
             }
-            if looted_failed {
+            if let PlayerCondition.Biome(location, simple_biome) = entry.value.player {
+                if let want = simple_biome {
+                    if not biome_checked {
+                        biome_checked = true
+                        cur_loaded = self.levels[d].is_loaded(bx, by, bz)
+                        if cur_loaded {
+                            cur_biome_id = self.levels[d].biome_at(bx, by, bz)
+                        }
+                    }
+                    if cur_loaded and cur_biome_id == want {
+                        matched.push(key.copy())
+                    }
+                    continue
+                }
+                var missing = List<String>()
+                if place_holds(shared.value, f, self.levels[d], location, px, py, pz, mut missing) {
+                    matched.push(key.copy())
+                }
                 continue
             }
-            if cached_me == none {
-                let raw = self.looted(con) else {
-                    looted_failed = true
+            if let PlayerCondition.General(reqs, condition, want_dim, want_biome, needs_struct) = entry.value.player {
+                if let wd = want_dim {
+                    if wd != cur_dim {
+                        continue
+                    }
+                }
+                if let wb = want_biome {
+                    if not biome_checked {
+                        biome_checked = true
+                        cur_loaded = self.levels[d].is_loaded(bx, by, bz)
+                        if cur_loaded {
+                            cur_biome_id = self.levels[d].biome_at(bx, by, bz)
+                        }
+                    }
+                    if not cur_loaded or cur_biome_id != wb {
+                        continue
+                    }
+                }
+                if needs_struct {
+                    if not struct_checked {
+                        struct_checked = true
+                        cur_no_structs = self.levels[d].has_no_structure_refs(bx, bz)
+                    }
+                    if cur_no_structs {
+                        continue
+                    }
+                }
+                if looted_failed {
                     continue
                 }
-                cached_me = self.teamed(some(raw))
                 if cached_me == none {
-                    looted_failed = true
-                    continue
+                    let raw = self.looted(con) else {
+                        looted_failed = true
+                        continue
+                    }
+                    cached_me = self.teamed(some(raw))
+                    if cached_me == none {
+                        looted_failed = true
+                        continue
+                    }
+                    cached_clocks = some(self.clock_totals())
                 }
-                cached_clocks = some(self.clock_totals())
-            }
-            if let base = cached_me {
-                if let PlayerCondition.Biome(location) = entry.value.player {
-                    let (x, y, z) = base.at else continue
-                    var missing = List<String>()
-                    if place_holds(shared.value, f, self.levels[d], location, x, y, z, mut missing) {
+                if let base = cached_me {
+                    let clocks = match cached_clocks {
+                        some(c) => c.copy(),
+                        none => List<(String, i64)>(),
+                    }
+                    if reqs.mentions_looking {
+                        if cached_looked == none {
+                            cached_looked = some(self.looked_at(con))
+                        }
+                        var me = base.copy()
+                        me.looking_at = cached_looked.copy()
+                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, clocks) {
+                            matched.push(key.copy())
+                        }
+                    } else if self.entity_condition_cached(con, d, shared.value, f, condition, base, reqs, clocks) {
                         matched.push(key.copy())
                     }
-                    continue
-                }
-                // Keep general data pack predicates compact between triggers.
-                let PlayerCondition.General(reqs) = entry.value.player else continue
-                let condition = decoded ?? field_of(decode_conditions_nbt(source.value), "player")
-                let clocks = match cached_clocks {
-                    some(c) => c.copy(),
-                    none => List<(String, i64)>(),
-                }
-                if reqs.mentions_looking {
-                    if cached_looked == none {
-                        cached_looked = some(self.looked_at(con))
-                    }
-                    var me = base.copy()
-                    me.looking_at = cached_looked.copy()
-                    if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, clocks) {
-                        matched.push(key.copy())
-                    }
-                } else if self.entity_condition_cached(con, d, shared.value, f, condition, base, reqs, clocks) {
-                    matched.push(key.copy())
                 }
             }
         }
@@ -32959,7 +33113,7 @@ impl Network {
             con.player.recorded_air = some(air)
             self.score_criteria(mut con, String("air"), 0, some(air))
         }
-        let armor = i32.saturate(con.player.attributes.value(attribute_id_str("armor") ?? 0).floor())
+        let armor = i32.saturate(con.player.attributes.value(1u32).floor())
         if con.player.recorded_armor != some(armor) {
             con.player.recorded_armor = some(armor)
             self.score_criteria(mut con, String("armor"), 0, some(armor))
@@ -38534,7 +38688,7 @@ impl Network {
         // Then the searches the mobs will likely ask for are found ahead (CAL-2038).
         self.find_paths_ahead(d)
         if order.len() > 8 and self.pairs_held != some(d) {
-            self.build_push_grid(d, order.len() > 160)
+            self.build_push_grid(d, order.len() > 16)
         } else {
             self.push_grid_active = false
         }
@@ -41127,6 +41281,7 @@ impl Network {
                 players = self.owner_followers(d, f, owner)
                 var again = self.take_entities(d)
                 again.list.players_now = players.copy()
+                again.list.invalidate_near_players()
                 self.put_entities(d, again)
             }
             if single {
@@ -41542,6 +41697,7 @@ impl Network {
         let goals_here = not self.goal_frames.is_empty() and self.goal_frames.contains(d)
         let combat_here = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
         let physics_here = self.physics_types != none
+        var last_read_ck: i64? = none
         loop {
             let resuming = fast_es.list.resuming_id()
             if resuming != none {
@@ -41554,30 +41710,28 @@ impl Network {
                     break
                 }
             }
-            fast_es.list.skip_idle(before, self.levels[d], players)
-            let ticking = fast_es.list.next_up(before)
-            if let id = ticking {
-                // A mob a plugin's `mob_ai` claimed takes its orders in `tick_one` first (CAL-1568).
-                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_called(id) {
-                    yielded_for_slow = true
-                    break
-                }
-                let unfrozen = not fast_es.list.frozen or fast_es.list.carries_a_player(id)
-                if unfrozen and fast_es.list.has_equipment(id) and (fast_es.list.is_mob(id) or fast_es.list.is_stand(id)) and not fast_es.list.is_riding(id) and fast_es.list.mob_wears_effects(id, codecs, "minecraft:tick") {
-                    yielded_for_slow = true
-                    break
-                }
-            }
-            self.portal_known_of.clear()
+            var ticking: i32? = none
+            var ticking_row: usize = 0
             var p_ent_info: (i32, i32, i32)? = none
             var p_ent_t0: u64 = 0
-            if let id = ticking {
-                if let (ekind, ecx, ecz) = fast_es.list.type_and_chunk(id) {
-                    self.levels[d].cache_chunk_for_reads(ChunkPos { x: ecx, z: ecz }.pack())
-                    if self.profiler.active {
-                        p_ent_info = some((ekind, ecx, ecz))
-                    }
+            if let (id, slow, ekind, ecx, ecz, row_idx) = fast_es.list.skip_and_peek_fast(before, self.levels[d], players, self.profiler.active, codecs) {
+                if slow {
+                    yielded_for_slow = true
+                    break
                 }
+                ticking = some(id)
+                ticking_row = row_idx
+                let ck = ChunkPos { x: ecx, z: ecz }.pack()
+                if last_read_ck != some(ck) {
+                    last_read_ck = some(ck)
+                    self.levels[d].cache_chunk_for_reads(ck)
+                }
+                if self.profiler.active {
+                    p_ent_info = some((ekind, ecx, ecz))
+                }
+            }
+            if not self.portal_known_of.is_empty() {
+                self.portal_known_of.clear()
             }
             if self.profiler.active {
                 p_ent_t0 = self.profiler.clock_ns()
@@ -41601,9 +41755,20 @@ impl Network {
                 done_all = true
                 break
             }
-            let ghast_sync = if let id = ticking { fast_es.list.ghast_tick_synced(id, pending_sounds.len()) } else { none }
+            let (ghast_sync, is_quiet) = if let id = ticking {
+                fast_es.list.post_tick_fast(ticking_row, id, pending_sounds.len())
+            } else {
+                (none, fast_es.list.is_quiet_after_tick(none))
+            }
+            var plain_sounds = true
+            for ps in pending_sounds {
+                if ps.level_pitch != none or ps.written {
+                    plain_sounds = false
+                    break
+                }
+            }
             // A turn that asked for a plugin call isn't quiet: it ends here, for its calls (CAL-2160).
-            if ghast_sync == none and pending_sounds.is_empty() and fast_es.list.is_quiet_after_tick(ticking) and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() {
+            if ghast_sync == none and plain_sounds and is_quiet and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() {
                 var listener_moved = false
                 if not self.levels[d].listening.is_empty() {
                     for l in self.levels[d].listening {
@@ -41631,6 +41796,10 @@ impl Network {
                     }
                 }
                 if not listener_moved {
+                    if not pending_sounds.is_empty() {
+                        _ = self.play_until(d, pending_sounds, 0, pending_sounds.len())
+                        self.send_level_events(d)
+                    }
                     continue
                 }
             }
@@ -63284,6 +63453,7 @@ impl Network {
     // shuns, what a golden dandelion doesn't lock the age of, what composts and the loot. Made
     // again on `/reload`, as each vanilla check reads the tags bound now (CAL-826).
     fn read_living_tags(mut self, lf: mut LivingFacts, f: Facts) {
+        lf.tag_gen += 1
         // The goals plugins change, as the tick last read them (CAL-1853).
         lf.goal_edits = self.goal_table.copy()
         // And pathfinding (CAL-2138).
@@ -64091,19 +64261,19 @@ impl Network {
                     riders_ranges(mut es)
                 }
                 for (id, is_player) in es.tracked {
-                    if not es.trackers.contains(id) {
+                    let tr = mut es.trackers.find(id) else {
                         all_ok = false
                         break
                     }
                     var dirty_id = false
-                    let r_now = es.trackers[id].riders
-                    if r_now != es.trackers[id].see_snap_riders {
-                        es.trackers[id].see_snap_riders = r_now
+                    let r_now = tr.riders
+                    if r_now != tr.see_snap_riders {
+                        tr.see_snap_riders = r_now
                         dirty_id = true
                     }
-                    let vg_now = es.trackers[id].see_vis_gen
-                    if vg_now != es.trackers[id].see_snap_vis_gen {
-                        es.trackers[id].see_snap_vis_gen = vg_now
+                    let vg_now = tr.see_vis_gen
+                    if vg_now != tr.see_snap_vis_gen {
+                        tr.see_snap_vis_gen = vg_now
                         dirty_id = true
                     }
                     if not is_player {
@@ -64115,35 +64285,48 @@ impl Network {
                             es.list.settle(id)
                         }
                         let ec = ChunkPos.containing(ex, ez).pack()
-                        if es.trackers[id].see_snap_valid {
-                            let ox = es.trackers[id].see_snap_x
-                            let oz = es.trackers[id].see_snap_z
-                            let oc = es.trackers[id].see_snap_ck
+                        if tr.see_snap_valid {
+                            let ox = tr.see_snap_x
+                            let oz = tr.see_snap_z
+                            let oc = tr.see_snap_ck
                             if ex != ox or ez != oz or ec != oc {
-                                es.trackers[id].see_snap_x = ex
-                                es.trackers[id].see_snap_z = ez
-                                es.trackers[id].see_snap_ck = ec
+                                tr.see_snap_x = ex
+                                tr.see_snap_z = ez
+                                tr.see_snap_ck = ec
                                 if ec != oc {
+                                    tr.see_anchor_x = ex
+                                    tr.see_anchor_z = ez
                                     dirty_id = true
                                 } else {
                                     let dx = ex - ox
                                     let dz = ez - oz
                                     let d2 = dx * dx + dz * dz
                                     if d2 > SEE_STEP_CAP * SEE_STEP_CAP {
+                                        tr.see_anchor_x = ex
+                                        tr.see_anchor_z = ez
                                         dirty_id = true
                                     } else {
                                         let step = d2.sqrt()
                                         if step > max_step {
                                             max_step = step
                                         }
+                                        let adx = ex - tr.see_anchor_x
+                                        let adz = ez - tr.see_anchor_z
+                                        if adx * adx + adz * adz > SEE_ANCHOR_R * SEE_ANCHOR_R {
+                                            tr.see_anchor_x = ex
+                                            tr.see_anchor_z = ez
+                                            dirty_id = true
+                                        }
                                     }
                                 }
                             }
                         } else {
-                            es.trackers[id].see_snap_x = ex
-                            es.trackers[id].see_snap_z = ez
-                            es.trackers[id].see_snap_ck = ec
-                            es.trackers[id].see_snap_valid = true
+                            tr.see_snap_x = ex
+                            tr.see_snap_z = ez
+                            tr.see_anchor_x = ex
+                            tr.see_anchor_z = ez
+                            tr.see_snap_ck = ec
+                            tr.see_snap_valid = true
                             dirty_id = true
                         }
                     }
@@ -64288,6 +64471,7 @@ impl Network {
                     if let state_box = es_ref.see_state {
                         if state_box.value.snap_ok {
                             let me_id = con.player.entity_id
+                            let me_slot = con.conn.slot()
                             let me_tracked = es_ref.tracked.contains(me_id)
                             var me_riders = 0
                             if let tr = es_ref.trackers.find(me_id) {
@@ -64316,8 +64500,8 @@ impl Network {
                                     let dx0 = me_x - cache_box.value.x0
                                     let dz0 = me_z - cache_box.value.z0
                                     let me_moved = if dx0 == 0.0 and dz0 == 0.0 { 0.0 } else { (dx0 * dx0 + dz0 * dz0).sqrt() }
-                                    let e_budget = me_moved + (cur_e_drift - cache_box.value.e_drift0) + SEE_EPS
-                                    let p_budget = me_moved + (cur_p_drift - cache_box.value.p_drift0) + SEE_EPS
+                                    let e_budget = me_moved + 2.0 * SEE_ANCHOR_R + SEE_EPS
+                                    let p_budget = me_moved + 2.0 * SEE_ANCHOR_R + SEE_EPS
                                     if e_budget < SEE_BAND and p_budget < SEE_BAND {
                                         let dxl = me_x - cache_box.value.last_x
                                         let dzl = me_z - cache_box.value.last_z
@@ -64333,12 +64517,15 @@ impl Network {
                                             cache_done = true
                                             fast_skip = true
                                         } else {
-                                            var need_watch_e = e_since >= cache_box.value.e_inner and not cache_box.value.watch_entities.is_empty()
-                                            var need_watch_p = p_since >= cache_box.value.p_inner and not cache_box.value.watch_players.is_empty()
-                                            var need_watch_v = v_since >= cache_box.value.v_inner and not cache_box.value.watch_viewers.is_empty()
+                                            let need_watch_e = e_since >= cache_box.value.e_inner and not cache_box.value.watch_entities.is_empty()
+                                            let need_watch_p = p_since >= cache_box.value.p_inner and not cache_box.value.watch_players.is_empty()
+                                            let need_watch_v = v_since >= cache_box.value.v_inner and not cache_box.value.watch_viewers.is_empty()
                                             var extra_e = List<i32>()
                                             var extra_p = List<i32>()
                                             var extra_v = List<i32>()
+                                            var dirty_watch_e = List<i32>()
+                                            var dirty_watch_p = List<i32>()
+                                            var dirty_watch_v = List<i32>()
                                             if cache_box.value.dirty_seq < state_box.value.dirty_seq {
                                                 let dirty_count = state_box.value.dirty_seq - cache_box.value.dirty_seq
                                                 let use_stamps = dirty_count > 8
@@ -64361,9 +64548,7 @@ impl Network {
                                                         continue
                                                     }
                                                     if not is_player {
-                                                        if cache_box.value.watch_entities_set.contains(did) {
-                                                            need_watch_e = true
-                                                        } else if use_stamps and did >= 0 and did < 65536 {
+                                                        if use_stamps and did >= 0 and did < 65536 {
                                                             let uidx = usize.wrap(did)
                                                             if uidx >= cache_box.value.stamp_e.len() {
                                                                 while cache_box.value.stamp_e.len() <= uidx {
@@ -64373,14 +64558,18 @@ impl Network {
                                                             if cache_box.value.stamp_e[uidx] != gen {
                                                                 cache_box.value.stamp_e[uidx] = gen
                                                                 extra_e.push(did)
+                                                                if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
+                                                                    dirty_watch_e.push(did)
+                                                                }
                                                             }
                                                         } else if not extra_e.contains(did) {
                                                             extra_e.push(did)
+                                                            if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
+                                                                dirty_watch_e.push(did)
+                                                            }
                                                         }
                                                     } else {
-                                                        if cache_box.value.watch_players_set.contains(did) {
-                                                            need_watch_p = true
-                                                        } else if use_stamps and did >= 0 and did < 65536 {
+                                                        if use_stamps and did >= 0 and did < 65536 {
                                                             let uidx = usize.wrap(did)
                                                             if uidx >= cache_box.value.stamp_p.len() {
                                                                 while cache_box.value.stamp_p.len() <= uidx {
@@ -64390,39 +64579,57 @@ impl Network {
                                                             if cache_box.value.stamp_p[uidx] != gen {
                                                                 cache_box.value.stamp_p[uidx] = gen
                                                                 extra_p.push(did)
+                                                                extra_v.push(did)
+                                                                if need_watch_p and cache_box.value.watch_players_set.contains(did) {
+                                                                    dirty_watch_p.push(did)
+                                                                }
+                                                                if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
+                                                                    dirty_watch_v.push(did)
+                                                                }
                                                             }
                                                         } else if not extra_p.contains(did) {
                                                             extra_p.push(did)
-                                                        }
-                                                        if cache_box.value.watch_viewers_set.contains(did) {
-                                                            need_watch_v = true
-                                                        } else if use_stamps and did >= 0 and did < 65536 {
-                                                            let uidx = usize.wrap(did)
-                                                            if uidx >= cache_box.value.stamp_v.len() {
-                                                                while cache_box.value.stamp_v.len() <= uidx {
-                                                                    cache_box.value.stamp_v.push(0u32)
-                                                                }
-                                                            }
-                                                            if cache_box.value.stamp_v[uidx] != gen {
-                                                                cache_box.value.stamp_v[uidx] = gen
-                                                                extra_v.push(did)
-                                                            }
-                                                        } else if not extra_v.contains(did) {
                                                             extra_v.push(did)
+                                                            if need_watch_p and cache_box.value.watch_players_set.contains(did) {
+                                                                dirty_watch_p.push(did)
+                                                            }
+                                                            if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
+                                                                dirty_watch_v.push(did)
+                                                            }
                                                         }
                                                     }
                                                 }
                                                 cache_box.value.dirty_seq = state_box.value.dirty_seq
                                             }
                                             let promo_band = SEE_BAND + me_moved
+                                            let cur_e_prog = cache_box.value.me_travel + cur_e_drift
+                                            let cur_p_prog = cache_box.value.me_travel + cur_p_base
                                             var last_ck: i64? = none
                                             var last_ok = false
                                             var ok_cache = true
                                             if me_in_world and need_watch_e {
                                                 var min_m = SEE_BAND + 1.0
                                                 var w_e: usize = 0
+                                                let has_dwe = not dirty_watch_e.is_empty()
                                                 for r_e in 0..cache_box.value.watch_entities.len() {
                                                     let id = cache_box.value.watch_entities[r_e]
+                                                    if has_dwe and dirty_watch_e.contains(id) {
+                                                        cache_box.value.watch_entities[w_e] = id
+                                                        cache_box.value.watch_e_due[w_e] = 0.0
+                                                        w_e += 1
+                                                        continue
+                                                    }
+                                                    let due = cache_box.value.watch_e_due[r_e]
+                                                    if due > cur_e_prog + SEE_EPS {
+                                                        let rem = due - cur_e_prog
+                                                        if rem < min_m {
+                                                            min_m = rem
+                                                        }
+                                                        cache_box.value.watch_entities[w_e] = id
+                                                        cache_box.value.watch_e_due[w_e] = due
+                                                        w_e += 1
+                                                        continue
+                                                    }
                                                     if not es_ref.tracked.contains(id) {
                                                         cache_box.value.watch_entities_set.remove(id)
                                                         continue
@@ -64431,9 +64638,14 @@ impl Network {
                                                         ok_cache = false
                                                         break
                                                     }
-                                                    let (ex, ez, _) = es_ref.list.track_place(id) else {
-                                                        ok_cache = false
-                                                        break
+                                                    let (ex, ez) = if tr_ref.see_snap_valid {
+                                                        (tr_ref.see_snap_x, tr_ref.see_snap_z)
+                                                    } else {
+                                                        let (tx, tz, _) = es_ref.list.track_place(id) else {
+                                                            ok_cache = false
+                                                            break
+                                                        }
+                                                        (tx, tz)
                                                     }
                                                     let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
                                                     let dx = me_x - ex
@@ -64445,11 +64657,12 @@ impl Network {
                                                         let ek = ec.pack()
                                                         if last_ck != some(ek) {
                                                             last_ck = some(ek)
-                                                            last_ok = self.levels[d].accessible(ec) and self.chunk_tracked(con, ec)
+                                                            last_ok = self.chunk_tracked(con, ec) and self.levels[d].accessible(ec)
                                                         }
                                                         vis = last_ok
                                                     }
-                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                    let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
+                                                    if vis != seen_now {
                                                         cache_changed.push((id, false))
                                                     }
                                                     let m = (d2.sqrt() - range).abs()
@@ -64457,11 +64670,13 @@ impl Network {
                                                         min_m = m
                                                     }
                                                     cache_box.value.watch_entities[w_e] = id
+                                                    cache_box.value.watch_e_due[w_e] = cur_e_prog + m
                                                     w_e += 1
                                                 }
                                                 if ok_cache {
                                                     while cache_box.value.watch_entities.len() > w_e {
                                                         _ = cache_box.value.watch_entities.pop()
+                                                        _ = cache_box.value.watch_e_due.pop()
                                                     }
                                                     cache_box.value.watch_e_prune_at = if w_e * 2 > 32 { w_e * 2 } else { 32 }
                                                 }
@@ -64479,9 +64694,14 @@ impl Network {
                                                         ok_cache = false
                                                         break
                                                     }
-                                                    let (ex, ez, _) = es_ref.list.track_place(id) else {
-                                                        ok_cache = false
-                                                        break
+                                                    let (ex, ez) = if tr_ref.see_snap_valid {
+                                                        (tr_ref.see_snap_x, tr_ref.see_snap_z)
+                                                    } else {
+                                                        let (tx, tz, _) = es_ref.list.track_place(id) else {
+                                                            ok_cache = false
+                                                            break
+                                                        }
+                                                        (tx, tz)
                                                     }
                                                     let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
                                                     let dx = me_x - ex
@@ -64493,19 +64713,23 @@ impl Network {
                                                         let ek = ec.pack()
                                                         if last_ck != some(ek) {
                                                             last_ck = some(ek)
-                                                            last_ok = self.levels[d].accessible(ec) and self.chunk_tracked(con, ec)
+                                                            last_ok = self.chunk_tracked(con, ec) and self.levels[d].accessible(ec)
                                                         }
                                                         vis = last_ok
                                                     }
-                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                    let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
+                                                    if vis != seen_now {
                                                         cache_changed.push((id, false))
                                                     }
                                                     let lo = if range > promo_band { range - promo_band } else { 0.0 }
                                                     let hi = range + promo_band
                                                     if d2 >= lo * lo and d2 <= hi * hi {
                                                         let m = (d2.sqrt() - range).abs()
-                                                        cache_box.value.watch_entities.push(id)
-                                                        cache_box.value.watch_entities_set.insert(id)
+                                                        if not cache_box.value.watch_entities_set.contains(id) {
+                                                            cache_box.value.watch_entities.push(id)
+                                                            cache_box.value.watch_e_due.push(cur_e_prog + m)
+                                                            cache_box.value.watch_entities_set.insert(id)
+                                                        }
                                                         let lim = e_base + m
                                                         if lim < cache_box.value.e_inner {
                                                             cache_box.value.e_inner = lim
@@ -64518,6 +64742,7 @@ impl Network {
                                                         let wid = cache_box.value.watch_entities[r_e]
                                                         if es_ref.tracked.contains(wid) {
                                                             cache_box.value.watch_entities[w_e] = wid
+                                                            cache_box.value.watch_e_due[w_e] = cache_box.value.watch_e_due[r_e]
                                                             w_e += 1
                                                         } else {
                                                             cache_box.value.watch_entities_set.remove(wid)
@@ -64525,6 +64750,7 @@ impl Network {
                                                     }
                                                     while cache_box.value.watch_entities.len() > w_e {
                                                         _ = cache_box.value.watch_entities.pop()
+                                                        _ = cache_box.value.watch_e_due.pop()
                                                     }
                                                     cache_box.value.watch_e_prune_at = if w_e * 2 > 32 { w_e * 2 } else { 32 }
                                                 }
@@ -64532,8 +64758,26 @@ impl Network {
                                             if ok_cache and me_in_world and need_watch_p {
                                                 var min_m = SEE_BAND + 1.0
                                                 var w_p: usize = 0
+                                                let has_dwp = not dirty_watch_p.is_empty()
                                                 for r_p in 0..cache_box.value.watch_players.len() {
                                                     let id = cache_box.value.watch_players[r_p]
+                                                    if has_dwp and dirty_watch_p.contains(id) {
+                                                        cache_box.value.watch_players[w_p] = id
+                                                        cache_box.value.watch_p_due[w_p] = 0.0
+                                                        w_p += 1
+                                                        continue
+                                                    }
+                                                    let due = cache_box.value.watch_p_due[r_p]
+                                                    if due > cur_p_prog + SEE_EPS {
+                                                        let rem = due - cur_p_prog
+                                                        if rem < min_m {
+                                                            min_m = rem
+                                                        }
+                                                        cache_box.value.watch_players[w_p] = id
+                                                        cache_box.value.watch_p_due[w_p] = due
+                                                        w_p += 1
+                                                        continue
+                                                    }
                                                     if not es_ref.tracked.contains(id) {
                                                         cache_box.value.watch_players_set.remove(id)
                                                         continue
@@ -64552,6 +64796,7 @@ impl Network {
                                                     }
                                                     let shown = if me_spec { target_ref.player.camera == none } else { target_ref.player.mode != GameType.Spectator }
                                                     var vis = false
+                                                    var next_due = 0.0
                                                     if shown {
                                                         let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
                                                         let dx = me_x - target_ref.player.x
@@ -64570,16 +64815,20 @@ impl Network {
                                                         if m < min_m {
                                                             min_m = m
                                                         }
+                                                        next_due = cur_p_prog + m
                                                     }
-                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                    let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
+                                                    if vis != seen_now {
                                                         cache_changed.push((id, true))
                                                     }
                                                     cache_box.value.watch_players[w_p] = id
+                                                    cache_box.value.watch_p_due[w_p] = next_due
                                                     w_p += 1
                                                 }
                                                 if ok_cache {
                                                     while cache_box.value.watch_players.len() > w_p {
                                                         _ = cache_box.value.watch_players.pop()
+                                                        _ = cache_box.value.watch_p_due.pop()
                                                     }
                                                     cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
                                                 }
@@ -64619,15 +64868,19 @@ impl Network {
                                                         let hi = range + promo_band
                                                         if d2 >= lo * lo and d2 <= hi * hi {
                                                             let m = (d2.sqrt() - range).abs()
-                                                            cache_box.value.watch_players.push(id)
-                                                            cache_box.value.watch_players_set.insert(id)
+                                                            if not cache_box.value.watch_players_set.contains(id) {
+                                                                cache_box.value.watch_players.push(id)
+                                                                cache_box.value.watch_p_due.push(cur_p_prog + m)
+                                                                cache_box.value.watch_players_set.insert(id)
+                                                            }
                                                             let lim = p_base + m
                                                             if lim < cache_box.value.p_inner {
                                                                 cache_box.value.p_inner = lim
                                                             }
                                                         }
                                                     }
-                                                    if vis != tr_ref.seen_set.contains(me_id) {
+                                                    let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
+                                                    if vis != seen_now {
                                                         cache_changed.push((id, true))
                                                     }
                                                 }
@@ -64640,6 +64893,7 @@ impl Network {
                                                             if let slot = self.slot_of_entity(wid) {
                                                                 if self.connections[slot] != none {
                                                                     cache_box.value.watch_players[w_p] = wid
+                                                                    cache_box.value.watch_p_due[w_p] = cache_box.value.watch_p_due[r_p]
                                                                     w_p += 1
                                                                     keep_p = true
                                                                 }
@@ -64651,6 +64905,7 @@ impl Network {
                                                     }
                                                     while cache_box.value.watch_players.len() > w_p {
                                                         _ = cache_box.value.watch_players.pop()
+                                                        _ = cache_box.value.watch_p_due.pop()
                                                     }
                                                     cache_box.value.watch_p_prune_at = if w_p * 2 > 32 { w_p * 2 } else { 32 }
                                                 }
@@ -64659,12 +64914,31 @@ impl Network {
                                                 if let me_tr = es_ref.trackers.find(me_id) {
                                                     let me_acc = self.levels[d].accessible(me_chunk_pos)
                                                     let base_r = pct * (me_tr.reach() * 16) / 100
+                                                    let use_me_slots = me_tr.seen_slots.len() == me_tr.seen_by.len()
                                                     var any_self = false
                                                     if need_watch_v {
                                                         var min_m = SEE_BAND + 1.0
                                                         var w_v: usize = 0
+                                                        let has_dwv = not dirty_watch_v.is_empty()
                                                         for r_v in 0..cache_box.value.watch_viewers.len() {
                                                             let vid = cache_box.value.watch_viewers[r_v]
+                                                            if has_dwv and dirty_watch_v.contains(vid) {
+                                                                cache_box.value.watch_viewers[w_v] = vid
+                                                                cache_box.value.watch_v_due[w_v] = 0.0
+                                                                w_v += 1
+                                                                continue
+                                                            }
+                                                            let due = cache_box.value.watch_v_due[r_v]
+                                                            if due > cur_p_prog + SEE_EPS {
+                                                                let rem = due - cur_p_prog
+                                                                if rem < min_m {
+                                                                    min_m = rem
+                                                                }
+                                                                cache_box.value.watch_viewers[w_v] = vid
+                                                                cache_box.value.watch_v_due[w_v] = due
+                                                                w_v += 1
+                                                                continue
+                                                            }
                                                             let slot = self.slot_of_entity(vid) else {
                                                                 cache_box.value.watch_viewers_set.remove(vid)
                                                                 continue
@@ -64679,6 +64953,7 @@ impl Network {
                                                             }
                                                             let shown = if viewer_ref.player.mode == GameType.Spectator { me_cam_none } else { not me_spec }
                                                             var vis = false
+                                                            var next_due = 0.0
                                                             if shown and me_acc {
                                                                 let r = f64(min(base_r, viewer_ref.player.view * 16))
                                                                 let dx = viewer_ref.player.x - me_x
@@ -64691,16 +64966,20 @@ impl Network {
                                                                 if m < min_m {
                                                                     min_m = m
                                                                 }
+                                                                next_due = cur_p_prog + m
                                                             }
-                                                            if vis != me_tr.seen_set.contains(viewer_ref.player.entity_id) {
+                                                            let seen_now = if use_me_slots { me_tr.sees_slot(slot) } else { me_tr.seen_set.contains(viewer_ref.player.entity_id) }
+                                                            if vis != seen_now {
                                                                 cache_self.push((viewer_ref.player.entered, slot))
                                                                 any_self = true
                                                             }
                                                             cache_box.value.watch_viewers[w_v] = vid
+                                                            cache_box.value.watch_v_due[w_v] = next_due
                                                             w_v += 1
                                                         }
                                                         while cache_box.value.watch_viewers.len() > w_v {
                                                             _ = cache_box.value.watch_viewers.pop()
+                                                            _ = cache_box.value.watch_v_due.pop()
                                                         }
                                                         cache_box.value.watch_v_prune_at = if w_v * 2 > 32 { w_v * 2 } else { 32 }
                                                         cache_box.value.v_inner = min_m
@@ -64729,15 +65008,19 @@ impl Network {
                                                                 let hi = r + promo_band
                                                                 if d2 >= lo * lo and d2 <= hi * hi {
                                                                     let m = (d2.sqrt() - r).abs()
-                                                                    cache_box.value.watch_viewers.push(vid)
-                                                                    cache_box.value.watch_viewers_set.insert(vid)
+                                                                    if not cache_box.value.watch_viewers_set.contains(vid) {
+                                                                        cache_box.value.watch_viewers.push(vid)
+                                                                        cache_box.value.watch_v_due.push(cur_p_prog + m)
+                                                                        cache_box.value.watch_viewers_set.insert(vid)
+                                                                    }
                                                                     let lim = v_base + m
                                                                     if lim < cache_box.value.v_inner {
                                                                         cache_box.value.v_inner = lim
                                                                     }
                                                                 }
                                                             }
-                                                            if vis != me_tr.seen_set.contains(viewer_ref.player.entity_id) {
+                                                            let seen_now = if use_me_slots { me_tr.sees_slot(slot) } else { me_tr.seen_set.contains(viewer_ref.player.entity_id) }
+                                                            if vis != seen_now {
                                                                 cache_self.push((viewer_ref.player.entered, slot))
                                                                 any_self = true
                                                             }
@@ -64751,6 +65034,7 @@ impl Network {
                                                                     if let viewer_ref = self.connections[slot] {
                                                                         if viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref) {
                                                                             cache_box.value.watch_viewers[w_v] = vid
+                                                                            cache_box.value.watch_v_due[w_v] = cache_box.value.watch_v_due[r_v]
                                                                             w_v += 1
                                                                             keep_v = true
                                                                         }
@@ -64762,6 +65046,7 @@ impl Network {
                                                             }
                                                             while cache_box.value.watch_viewers.len() > w_v {
                                                                 _ = cache_box.value.watch_viewers.pop()
+                                                                _ = cache_box.value.watch_v_due.pop()
                                                             }
                                                             cache_box.value.watch_v_prune_at = if w_v * 2 > 32 { w_v * 2 } else { 32 }
                                                         }
@@ -64815,6 +65100,7 @@ impl Network {
                     did_full = true
                     let build_cache = mine and self.see_cache_enabled and self.coming_full == none and es_ref.see_state != none and es_ref.see_state!.value.snap_ok
                     let me_id = con.player.entity_id
+                    let me_slot = con.conn.slot()
                     var me_riders = 0
                     if let tr = es_ref.trackers.find(me_id) {
                         me_riders = tr.riders
@@ -64832,9 +65118,14 @@ impl Network {
                     var watch_e = List<i32>()
                     var watch_p = List<i32>()
                     var watch_v = List<i32>()
+                    var watch_e_due = List<f64>()
+                    var watch_p_due = List<f64>()
+                    var watch_v_due = List<f64>()
                     var watch_e_set = OpenHashSet<i32>()
                     var watch_p_set = OpenHashSet<i32>()
                     var watch_v_set = OpenHashSet<i32>()
+                    let build_e_drift0 = if build_cache { es_ref.see_state!.value.entity_drift } else { 0.0 }
+                    let build_p_drift0 = if build_cache { es_ref.see_state!.value.player_drift_base } else { 0.0 }
                     var e_inner = SEE_BAND + 1.0
                     var p_inner = SEE_BAND + 1.0
                     var v_inner = SEE_BAND + 1.0
@@ -64851,13 +65142,22 @@ impl Network {
                             break
                         }
                         if not player {
-                            let (ex, ez, needs) = es_ref.list.track_place(id) else {
-                                ok_fast = false
-                                break
-                            }
-                            if needs {
-                                ok_fast = false
-                                break
+                            var ex = 0.0
+                            var ez = 0.0
+                            if synced_riders and tr_ref.see_snap_valid {
+                                ex = tr_ref.see_snap_x
+                                ez = tr_ref.see_snap_z
+                            } else {
+                                let (tx, tz, needs) = es_ref.list.track_place(id) else {
+                                    ok_fast = false
+                                    break
+                                }
+                                if needs {
+                                    ok_fast = false
+                                    break
+                                }
+                                ex = tx
+                                ez = tz
                             }
                             if not me_in_world {
                                 continue
@@ -64868,15 +65168,16 @@ impl Network {
                             let d2 = dx * dx + dz * dz
                             var vis = false
                             if d2 <= range * range {
-                                let ec = ChunkPos.containing(ex, ez)
-                                let ek = ec.pack()
+                                let ek = if tr_ref.see_snap_valid { tr_ref.see_snap_ck } else { ChunkPos.containing(ex, ez).pack() }
                                 if last_ck != some(ek) {
                                     last_ck = some(ek)
-                                    last_ok = self.levels[d].accessible(ec) and self.chunk_tracked(con, ec)
+                                    let ec = ChunkPos { x: i32.wrap(ek), z: i32.wrap(ek >> 32) }
+                                    last_ok = self.chunk_tracked(con, ec) and self.levels[d].accessible(ec)
                                 }
                                 vis = last_ok
                             }
-                            if vis != tr_ref.seen_set.contains(me_id) {
+                            let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
+                            if vis != seen_now {
                                 changed.push((id, false))
                             }
                             if build_cache {
@@ -64886,6 +65187,7 @@ impl Network {
                                     watch_e.push(id)
                                     watch_e_set.insert(id)
                                     let m = (d2.sqrt() - range).abs()
+                                    watch_e_due.push(build_e_drift0 + m)
                                     if m < e_inner {
                                         e_inner = m
                                     }
@@ -64919,13 +65221,15 @@ impl Network {
                                             watch_v.push(viewer_ref.player.entity_id)
                                             watch_v_set.insert(viewer_ref.player.entity_id)
                                             let m = (d2.sqrt() - r).abs()
+                                            watch_v_due.push(build_p_drift0 + m)
                                             if m < v_inner {
                                                 v_inner = m
                                             }
                                         }
                                     }
                                 }
-                                if vis != tr_ref.seen_set.contains(viewer_ref.player.entity_id) {
+                                let seen_v = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(viewer_ref.player.entity_id) }
+                                if vis != seen_v {
                                     changed_self.push((viewer_ref.player.entered, slot))
                                     any_self = true
                                 }
@@ -64951,7 +65255,7 @@ impl Network {
                                     let tk = tc.pack()
                                     if last_ck != some(tk) {
                                         last_ck = some(tk)
-                                        last_ok = self.levels[d].accessible(tc) and self.chunk_tracked(con, tc)
+                                        last_ok = self.chunk_tracked(con, tc) and self.levels[d].accessible(tc)
                                     }
                                     vis = last_ok
                                 }
@@ -64962,21 +65266,23 @@ impl Network {
                                         watch_p.push(id)
                                         watch_p_set.insert(id)
                                         let m = (d2.sqrt() - range).abs()
+                                        watch_p_due.push(build_p_drift0 + m)
                                         if m < p_inner {
                                             p_inner = m
                                         }
                                     }
                                 }
                             }
-                            if vis != tr_ref.seen_set.contains(me_id) {
+                            let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
+                            if vis != seen_now {
                                 changed.push((id, true))
                             }
                         }
                     }
                     fast_scanned = ok_fast
                     if ok_fast and build_cache {
-                        let p_drift0 = es_ref.see_state!.value.player_drift_base
-                        let e_drift0 = es_ref.see_state!.value.entity_drift
+                        let p_drift0 = build_p_drift0
+                        let e_drift0 = build_e_drift0
                         built_cache = some(SeeCache {
                             dim: d,
                             me_id: me_id,
@@ -65005,6 +65311,9 @@ impl Network {
                             watch_entities: watch_e,
                             watch_players: watch_p,
                             watch_viewers: watch_v,
+                            watch_e_due: watch_e_due,
+                            watch_p_due: watch_p_due,
+                            watch_v_due: watch_v_due,
                             watch_entities_set: watch_e_set,
                             watch_players_set: watch_p_set,
                             watch_viewers_set: watch_v_set,
@@ -76405,6 +76714,18 @@ impl Network {
                 others.push(slot)
             }
         }
+        if others.is_empty() and con.player.vehicle == none {
+            var skip_push = false
+            if let es_ref = self.entities[d] {
+                if es_ref.list.player_pushes.is_empty() and not es_ref.list.any_pushable_in(b, me) {
+                    skip_push = true
+                }
+            }
+            if skip_push {
+                self.living_facts = some(lf)
+                return
+            }
+        }
         var other_ids = List<i32>()
         for slot in others {
             if let c = self.connections[slot] {
@@ -76529,6 +76850,9 @@ impl Network {
                 if let vb = es.list.bounds_of(v) {
                     area = b.minmax(vb).inflate(1.0, 0.0, 1.0)
                 }
+            }
+            if not es.list.any_pickup_in(area) {
+                return
             }
             found = es.list.find_any(area, -1)
             if found.is_empty() {
@@ -77721,10 +78045,8 @@ impl Network {
         self.sprint_particle(mut con)
         // `Entity.baseTick`'s: whether they were in powder snow kept, `wasInPowderSnow`, and none
         // yet (D698).
-        if let held = con.player.body.take() {
-            var l = held
+        if let l = mut con.player.body {
             l.body.powder_snow_tick()
-            con.player.body = some(l)
         }
         // `wasEyeInWater`, as their fluids were last looked at, before `baseTick` looks again
         // (D444).
@@ -77850,6 +78172,7 @@ impl Network {
             if con.player.effects.has(SLOW_FALLING) or con.player.effects.has(LEVITATION) {
                 self.reset_fall(mut con)
             }
+            self.levels[con.player.dim].cache_chunk_for_reads(ChunkPos.containing(con.player.x, con.player.z).pack())
             let travel_box = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
             self.player_travel(mut con)
             self.player_steps(mut con)
@@ -77945,17 +78268,11 @@ impl Network {
         // more, the time since they died where they're alive, `isAlive`, their time crouching where
         // they hold the key down, `isDiscrete`, and the time since they rested where they're awake
         // (D574).
-        con.player.stats.award_custom_key("play_time", "minecraft.custom:minecraft.play_time", 1)
-        con.player.stats.award_custom_key("total_world_time", "minecraft.custom:minecraft.total_world_time", 1)
-        if con.player.entity_data.float(HEALTH) > 0.0f32 and not con.player.removed {
-            con.player.stats.award_custom_key("time_since_death", "minecraft.custom:minecraft.time_since_death", 1)
-        }
-        if (i32(con.player.entity_data.byte(SHARED_FLAGS)) & CROUCHING_FLAG) != 0 {
-            con.player.stats.award_custom_key("sneak_time", "minecraft.custom:minecraft.sneak_time", 1)
-        }
-        if con.player.sleeping == none {
-            con.player.stats.award_custom_key("time_since_rest", "minecraft.custom:minecraft.time_since_rest", 1)
-        }
+        con.player.stats.award_tick_stats(
+            con.player.entity_data.float(HEALTH) > 0.0f32 and not con.player.removed,
+            (i32(con.player.entity_data.byte(SHARED_FLAGS)) & CROUCHING_FLAG) != 0,
+            con.player.sleeping == none,
+        )
         if con.player.stats.has_scored() {
             self.stat_scores(mut con)
         }
@@ -78355,7 +78672,7 @@ impl Network {
         }
         if con.player.entity_data.number(TICKS_FROZEN) == 0 {
             if let lf = self.living_facts {
-                con.player.attributes.take_off(lf.movement_speed, Identifier { namespace: "minecraft", path: "powder_snow" })
+                con.player.attributes.take_off_minecraft(lf.movement_speed, "powder_snow")
             }
             return
         }
@@ -78403,13 +78720,19 @@ impl Network {
     // random; then the rain, and their fire's end, `after_inside`, its hiss heard by all near.
     fn player_inside(mut self, con: mut Connection, f: Facts, moves: List<Movement>) {
         let d = con.player.dim
+        let asked = self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
+        let pose = con.player.entity_data.number(POSE_ID)
+        let (width, height) = scaled_pose_size(pose, con.player.scale)
+        let (inside, said) = inside_told(f, self.levels[d], moves, width, height, con.player.fall, asked)
+        if not asked and inside.is_empty() and con.player.fire <= 0 and con.player.entity_data.number(TICKS_FROZEN) <= 0 and not self.levels[d].place.raining {
+            if con.player.fire != -20 {
+                set_player_fire(mut con, -20)
+            }
+            return
+        }
         let walking = self.living_facts.take() else return
         var body = body_of(mut con, walking, self.world.portal_delay == 0)
         let was = body.fire_before()
-        // What it met, for the debug view `entity_block_intersections`, where the server's players
-        // ask for it, told as each block it goes into acts on it, `debugBlockIntersection` (CAL-613).
-        let asked = self.levels[d].debug_views.server_on(DEBUG_ENTITY_BLOCK_INTERSECTIONS)
-        let (inside, said) = inside_told(f, self.levels[d], moves, body.body.width, body.body.height, body.body.fall, asked)
         if not asked and inside.is_empty() {
             self.living_facts = some(walking)
             let rained = body.body.in_rain(self.levels[d])
@@ -85809,9 +86132,15 @@ impl Network {
     // their 36 slots ticks, `inventoryTick`: a compass's, `lodestone_ticked`, and a filled map's,
     // `map_carried`, in their main hand where it's the slot they hold (CAL-167).
     fn inventory_tick(mut self, con: mut Connection) {
+        var mask = con.player.inventory.items_mask
+        if mask == 0u64 {
+            return
+        }
         let d = con.player.dim
-        for i in 0..con.player.inventory.items.len() {
-            if con.player.inventory.items[i] == none {
+        while mask != 0u64 {
+            let i = usize.wrap(mask.trailing_zeros())
+            mask &= mask - 1u64
+            if i >= con.player.inventory.items.len() or con.player.inventory.items[i] == none {
                 continue
             }
             if is_filled_map(con.player.inventory.items[i]) {
@@ -85832,9 +86161,15 @@ impl Network {
     // either hand slot drawing; their main hand's is their hotbar's, ticked there, so only a
     // stack their data had kept under it.
     fn equipment_tick(mut self, con: mut Connection) {
+        var mask = con.player.inventory.equip_mask
+        if mask == 0u32 {
+            return
+        }
         let d = con.player.dim
-        for k in 0..con.player.inventory.equipment.len() {
-            if con.player.inventory.equipment[k] == none {
+        while mask != 0u32 {
+            let k = usize.wrap(mask.trailing_zeros())
+            mask &= mask - 1u32
+            if k >= con.player.inventory.equipment.len() or con.player.inventory.equipment[k] == none {
                 continue
             }
             if is_filled_map(con.player.inventory.equipment[k]) {
@@ -87804,12 +88139,14 @@ impl Network {
     fn mark_carried(mut self, con: mut Connection) {
         for i in 0..con.player.inventory.items.len() {
             if wants_mark(con.player.inventory.items[i]) {
-                con.player.inventory.items[i] = self.adventure_kept.marked(con.player.inventory.items[i].copy())
+                let marked = self.adventure_kept.marked(con.player.inventory.items[i].copy())
+                con.player.inventory.set_item_raw(i, marked)
             }
         }
         for i in 0..con.player.inventory.equipment.len() {
             if wants_mark(con.player.inventory.equipment[i]) {
-                con.player.inventory.equipment[i] = self.adventure_kept.marked(con.player.inventory.equipment[i].copy())
+                let marked = self.adventure_kept.marked(con.player.inventory.equipment[i].copy())
+                con.player.inventory.set_equip_raw(i, marked)
             }
         }
     }
@@ -91105,7 +91442,8 @@ impl Network {
             }
             return none
         }
-        let (o, k) = con.player.spin_kept.copy() else return none
+        let sk_box = con.player.spin_kept else return none
+        let (o, k) = sk_box
         let held = self.kept_items(con, o)
         if k >= held.len() {
             return none
@@ -91154,7 +91492,8 @@ impl Network {
             }
             return
         }
-        let (o, k) = con.player.spin_kept.copy() else return
+        let sk_copy = con.player.spin_kept.copy()
+        let (o, k) = sk_copy else return
         var held = self.kept_items(con, o.copy())
         if k >= held.len() or stack_item(held[k].copy()) != stack_item(some(item.copy())) {
             con.player.spin_kept = none
@@ -119146,7 +119485,7 @@ impl Network {
             if (sx, sy, sz) != (tx, ty, tz) or to_yaw != con.player.y_rot or to_pitch != con.player.x_rot { turn = some((to_yaw, to_pitch)) }
         }
         let watching = crossed or turn != none
-        var before = if watching { some(con.copy()) } else { none }
+        var before: Box<Connection>? = if watching { some(Box(con.copy())) } else { none }
         self.client_move(mut con, tx - lx, dy, tz - lz, ground)
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
@@ -119166,7 +119505,8 @@ impl Network {
         // A cancelled `player_move` also puts back the way they faced; `player_move_block`'s keeps
         // the turn, as the server's own rejection does (D2336).
         if watching {
-            let was = before.take()!
+            let b = before.take()!
+            let was = b.value.copy()
             let faced = (was.player.y_rot, was.player.x_rot)
             if let by = self.cancel_walk(mut con, was, (tx, ty, tz), turn, crossed) {
                 let (ry, rx) = if by == EVENT_PLAYER_MOVE { faced } else { (y_rot, x_rot) }
@@ -119742,6 +120082,7 @@ impl Network {
         if not self.living_ready(d) {
             return
         }
+        self.levels[d].cache_chunk_for_reads(ChunkPos.containing(con.player.x, con.player.z).pack())
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
         let lent = self.lend_moving(f) else return
@@ -119754,7 +120095,14 @@ impl Network {
         if taken {
             finds += 1
         }
+        var prev_no_blocks = con.player.no_blocks
+        var first_find = true
         for _ in 0..finds {
+            if not first_find and con.player.no_blocks == prev_no_blocks {
+                break
+            }
+            first_find = false
+            prev_no_blocks = con.player.no_blocks
             let mover = Mover { y: y, fall: con.player.fall, descending: con.player.shift, walks_on_snow: self.player_walks_on_snow(con) }
             let found = support_of(f, m, self.levels[d], b, x, y, z, mover, ground, dx, dz, con.player.no_blocks)
             con.player.support = found
@@ -120907,8 +121255,8 @@ impl Network {
                 none => none,
             }
             con.player.hurt_by_mob = some((con.player.entity_id, con.player.hurt_by_mob_stamp))
-            if named != none {
-                con.player.hurt_by_mob_name = named
+            if let nm = named {
+                con.player.hurt_by_mob_name = some(nm)
             }
             return
         }
@@ -123618,7 +123966,7 @@ impl Network {
         }
         if source.cause >= 0 and (source.living_cause or source.player != none) and not lf.damage.is(kind, NO_ANGER) {
             con.player.hurt_by_mob = some((source.cause, con.player.own_ticks))
-            con.player.hurt_by_mob_name = blame.cause.copy()
+            con.player.hurt_by_mob_name = if let c = blame.cause { some(c.copy()) } else { none }
             con.player.hurt_by_mob_stamp = con.player.own_ticks
             con.player.hurt_by_mob_uuid = source.mob ?? source.player
         }
@@ -125857,7 +126205,7 @@ impl Network {
                 if let s = slot {
                     if s >= 46 and s - 40 < con.player.inventory.equipment.len() {
                         // Their body's or saddle's slot, which the menu hasn't (CAL-1113).
-                        con.player.inventory.equipment[s - 40] = shrunk(projectile.copy(), ammo)
+                        con.player.inventory.set_equip_raw(s - 40, shrunk(projectile.copy(), ammo))
                     } else {
                         con.player.inventory.set_menu_slot(s, shrunk(projectile.copy(), ammo))
                     }
@@ -133305,14 +133653,14 @@ impl Network {
             for i in 0..con.player.inventory.items.len() {
                 if let stack = con.player.inventory.items[i] {
                     if not self.can_drop(stack) {
-                        next.inventory.items[i] = some(stack.copy())
+                        next.inventory.set_item_raw(i, some(stack.copy()))
                     }
                 }
             }
             for i in 0..con.player.inventory.equipment.len() {
                 if let stack = con.player.inventory.equipment[i] {
                     if not self.can_drop(stack) {
-                        next.inventory.equipment[i] = some(stack.copy())
+                        next.inventory.set_equip_raw(i, some(stack.copy()))
                     }
                 }
             }
@@ -133495,7 +133843,7 @@ impl Network {
                     if spinning and spin_slot == menu_i {
                         con.player.spin_taken = some(s.copy())
                     }
-                    con.player.inventory.items[i] = none
+                    con.player.inventory.set_item_raw(i, none)
                 }
             }
         }
@@ -133509,7 +133857,7 @@ impl Network {
                     if spinning and spin_slot == menu_eq {
                         con.player.spin_taken = some(s.copy())
                     }
-                    con.player.inventory.equipment[slot] = none
+                    con.player.inventory.set_equip_raw(slot, none)
                 }
             }
         }
@@ -135159,7 +135507,7 @@ impl Network {
     fn change_virtual_dialog(mut self, id: u64, viewers: List<Uuid>?, dialog: Dialog?, shown_only: bool) {
         for slot in 0..self.connections.len() {
             let sees = if let c = self.connections[slot] {
-                let current = if let (object, _, _) = c.virtual_dialog { object == id } else { false }
+                let current = if let vd = c.virtual_dialog { vd.0 == id } else { false }
                 in_world(c) and c.outbound == State.Play and not c.gone and not c.closing and (not shown_only or current) and (if let v = viewers { viewer_of(c, v) } else { true })
             } else { false }
             if not sees { continue }
@@ -135180,7 +135528,8 @@ impl Network {
 
     fn answer_virtual_dialog(mut self, con: mut Connection, reply: ServerboundCustomClickAction) {
         if reply.action.namespace != "calcite" { return }
-        let (id, seq, dialog) = con.virtual_dialog.copy() else return
+        let vd_copy = con.virtual_dialog.copy()
+        let (id, seq, dialog) = vd_copy else return
         var fields = LinkedMap<String, PluginTag>()
         if dialog.fields.is_empty() {
             if reply.payload.tag != none { return }
@@ -135878,6 +136227,7 @@ impl Network {
     fn flush_by_joining(mut self) {
         self.apply_virtual_ops()
         if self.to_flush.is_empty() {
+            self.link.flush()
             return
         }
         var by_slot = OpenHashMap<usize, Conn>()
@@ -136980,12 +137330,12 @@ fn movement_statistics(con: mut Connection, dx: f64, dy: f64, dz: f64, climbing:
     } else if con.player.on_ground {
         if across > 0 {
             if sprints(con) {
-                con.player.stats.award_custom("sprint_one_cm", across)
+                con.player.stats.award_sprint_cm(across)
                 spent = 0.1f32 * f32.nearest(f64(across)) * 0.01f32
             } else if con.player.entity_data.number(POSE_ID) == CROUCHING {
                 con.player.stats.award_custom("crouch_one_cm", across)
             } else {
-                con.player.stats.award_custom("walk_one_cm", across)
+                con.player.stats.award_walk_cm(across)
             }
         }
     } else if gliding(con) {
@@ -137944,21 +138294,66 @@ fn biome_location(condition: Tag, reqs: CondReqs) -> Tag? {
     if reqs.entities_needed or reqs.scores or reqs.mentions_looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() or not reqs.texts.is_empty() {
         return none
     }
-    let Tag.Compound(m) = condition else return none
-    if m.len() != 3 or field_of(condition, "type") != Tag.Str("minecraft:entity_properties") or field_of(condition, "entity") != Tag.Str("this") {
+    let root = match condition {
+        Tag.List(items) => if items.len() == 1 { items[0].copy() } else { return none },
+        _ => condition.copy(),
+    }
+    let Tag.Compound(m) = root else return none
+    if m.len() != 3 or field_of(root, "type") != Tag.Str("minecraft:entity_properties") or field_of(root, "entity") != Tag.Str("this") {
         return none
     }
-    let Tag.Compound(p) = field_of(condition, "predicate") else return none
+    let Tag.Compound(p) = field_of(root, "predicate") else return none
     if p.len() != 1 {
         return none
     }
-    let location = p.find("minecraft:location") else return none
+    let location = if let l1 = p.find("minecraft:location") { l1.copy() } else if let l2 = p.find("location") { l2.copy() } else { return none }
     let Tag.Compound(loc) = location else return none
     if loc.len() != 1 or not loc.contains("biomes") {
         return none
     }
     let Tag.Str(_) = loc["biomes"] else return none
     return some(location.copy())
+}
+
+fn fast_location_filter(condition: Tag) -> (String?, String?, bool) {
+    var want_dim: String? = none
+    var want_biome: String? = none
+    var needs_struct = false
+    var items = List<Tag>()
+    match condition {
+        Tag.List(l) => {
+            for each in l {
+                items.push(each.copy())
+            }
+        },
+        Tag.Compound(_) => items.push(condition.copy()),
+        _ => return (none, none, false),
+    }
+    for each in items {
+        let Tag.Compound(_) = each else continue
+        let ty = field_of(each, "type")
+        if ty == Tag.Str("minecraft:entity_properties") and field_of(each, "entity") == Tag.Str("this") {
+            let Tag.Compound(p) = field_of(each, "predicate") else continue
+            let loc_tag = if let l1 = p.find("minecraft:location") { l1.copy() } else if let l2 = p.find("location") { l2.copy() } else { continue }
+            let Tag.Compound(loc) = loc_tag else continue
+            if let d = loc.find("dimension") {
+                if let Tag.Str(ds) = d {
+                    want_dim = some(ds.copy())
+                }
+            }
+            if let b = loc.find("biomes") {
+                if let Tag.Str(bs) = b {
+                    if not bs.starts_with("#") {
+                        want_biome = some(bs.copy())
+                    }
+                }
+            }
+            if loc.contains("structures") {
+                needs_struct = true
+            }
+        }
+    }
+    return (want_dim, want_biome, needs_struct)
 }
 
 // The field `key` of the compound `t`, or `Tag.End` where it has none.

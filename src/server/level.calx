@@ -92,7 +92,7 @@ import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import world.level_queue.{LevelQueue, QueueEntry}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
@@ -292,6 +292,24 @@ struct Columns {
     rtick_min_y: i32 = 0
     rtick_sec_count: usize = 0
     rtick_mask: u64 = 0u64
+    rtick_single_biome: i32 = -1
+    rtick_cx: i32 = 0
+    rtick_cz: i32 = 0
+    rtick_flat_around: bool = false
+    rtick_flat_light: bool = false
+    rtick_no_refs: bool = false
+    flat_single_biome: i32 = -1
+    flat_uniform_blocks: bool = false
+    flat_min_y: i32 = 0
+    flat_layer_states: List<u32> = List<u32>()
+    flat_layer_flags: List<u32> = List<u32>()
+    flat_tick_y_masks: List<u32> = List<u32>()
+    flat_tick_mask: u64 = 0u64
+    flat_tick_flags_ready: bool = false
+    flat_uniform_heights: List<i32> = List<i32>()
+    flat_around_ok: OpenHashSet<i64> = OpenHashSet<i64>()
+    non_flat_biomes: bool = false
+    has_saved_or_loading: bool = false
     read_ok: bool = false
     read_key: i64 = 0
     read_idx: usize = 0
@@ -607,12 +625,51 @@ impl TerrainColumns {
 }
 
 impl Columns {
+    fn is_flat_template_k(self, k: i64) -> bool {
+        if self.has_live(k) {
+            return false
+        }
+        let held = self.slots.find(k) else return false
+        return match held {
+            Body.Flat => true,
+            Body.Saved(s) => s.flat_template,
+            Body.Loading => false,
+        }
+    }
+
+    fn update_flat_around(mut self, k: i64) {
+        let cx = i32.wrap(k)
+        let cz = i32.wrap(k >> 32)
+        if not self.is_flat_template_k(k) {
+            for x in cx - 1..cx + 2 {
+                for z in cz - 1..cz + 2 {
+                    self.flat_around_ok.remove(ChunkPos { x: x, z: z }.pack())
+                }
+            }
+            return
+        }
+        for x in cx - 1..cx + 2 {
+            for z in cz - 1..cz + 2 {
+                let np = ChunkPos { x: x, z: z }
+                let nk = np.pack()
+                if flat_columns(self, np) {
+                    self.flat_around_ok.insert(nk)
+                } else {
+                    self.flat_around_ok.remove(nk)
+                }
+            }
+        }
+    }
+
     fn has_live(self, k: i64) -> bool {
         return self.live_idx.contains(k)
     }
 
     fn put_live(mut self, k: i64, c: own Chunk) {
         self.invalidate_rtick()
+        if not self.non_flat_biomes and (self.flat_single_biome < 0 or c.single_biome() != self.flat_single_biome) {
+            self.non_flat_biomes = true
+        }
         // A chunk put in place of another is copied for the next mob wave, however it was made.
         var put = c
         put.mark_changed()
@@ -624,6 +681,7 @@ impl Columns {
         self.live_chunks.push(put)
         self.live_keys.push(k)
         self.live_idx.insert(k, idx)
+        self.update_flat_around(k)
     }
 
     fn remove_live(mut self, k: i64) -> Chunk? {
@@ -635,6 +693,7 @@ impl Columns {
         if idx < self.live_keys.len() {
             self.live_idx.insert(self.live_keys[idx], idx)
         }
+        self.update_flat_around(k)
         return some(gone)
     }
 
@@ -643,6 +702,9 @@ impl Columns {
         if self.rtick_kind != RTICK_NONE {
             self.rtick_kind = RTICK_NONE
             self.rtick_saved = none
+            self.rtick_flat_around = false
+            self.rtick_flat_light = false
+            self.rtick_no_refs = false
         }
     }
 
@@ -656,9 +718,21 @@ impl Columns {
         if self.read_key == k {
             self.read_ok = false
         }
-        if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
-            self.rtick_kind = RTICK_NONE
-            self.rtick_saved = none
+        if self.rtick_kind != RTICK_NONE {
+            if self.rtick_key == k {
+                self.rtick_kind = RTICK_NONE
+                self.rtick_saved = none
+                self.rtick_flat_around = false
+                self.rtick_flat_light = false
+                self.rtick_no_refs = false
+            } else if self.rtick_flat_around {
+                let cx = i32.wrap(k)
+                let cz = i32.wrap(k >> 32)
+                if (cx - self.rtick_cx).abs() <= 1 and (cz - self.rtick_cz).abs() <= 1 {
+                    self.rtick_flat_around = false
+                    self.rtick_flat_light = false
+                }
+            }
         }
     }
 
@@ -670,6 +744,9 @@ impl Columns {
             let n = self.live_chunks[idx].section_count()
             self.rtick_live_idx = idx
             self.rtick_mask = if n <= 64usize { self.live_chunks[idx].ticking_mask() } else { 0u64 }
+            self.rtick_single_biome = self.live_chunks[idx].single_biome()
+            self.rtick_flat_around = false
+            self.rtick_flat_light = false
         } else {
             self.invalidate_rtick_at(k)
         }
@@ -692,6 +769,13 @@ impl Columns {
         } else if self.rtick_kind == RTICK_LIVE {
             return self.live_chunks[self.rtick_live_idx].section_block(sec_idx, x & 15, y & 15, z & 15)
         } else if self.rtick_kind == RTICK_FLAT {
+            if self.flat_uniform_blocks {
+                let ly = y - self.flat_min_y
+                if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
+                    return self.flat_layer_states[usize.wrap(ly)]
+                }
+                return AIR_STATE
+            }
             if let f = self.flat {
                 return f.chunk.section_block(sec_idx, x & 15, y & 15, z & 15)
             }
@@ -707,11 +791,69 @@ impl Columns {
         } else if self.rtick_kind == RTICK_LIVE {
             return self.live_chunks[self.rtick_live_idx].block(x & 15, y, z & 15)
         } else if self.rtick_kind == RTICK_FLAT {
+            if self.flat_uniform_blocks {
+                let ly = y - self.flat_min_y
+                if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
+                    return self.flat_layer_states[usize.wrap(ly)]
+                }
+                return AIR_STATE
+            }
             if let f = self.flat {
                 return f.chunk.block(x & 15, y, z & 15)
             }
         }
         return AIR_STATE
+    }
+
+    fn cached_air_rows(self, y0: i32, y1: i32) -> bool {
+        if self.rtick_kind == RTICK_SAVED {
+            if let sc = self.rtick_saved {
+                return chunk_air_rows(sc.value, y0, y1)
+            }
+        } else if self.rtick_kind == RTICK_LIVE {
+            return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1)
+        } else if self.rtick_kind == RTICK_FLAT {
+            if let f = self.flat {
+                return chunk_air_rows(f.chunk, y0, y1)
+            }
+        }
+        return false
+    }
+
+    fn cached_biome_at(self, x: i32, y: i32, z: i32) -> i32 {
+        if self.rtick_kind == RTICK_SAVED {
+            if let sc = self.rtick_saved {
+                return i32.wrap(sc.value.biome_at(x & 15, y, z & 15))
+            }
+        } else if self.rtick_kind == RTICK_LIVE {
+            return i32.wrap(self.live_chunks[self.rtick_live_idx].biome_at(x & 15, y, z & 15))
+        } else if self.rtick_kind == RTICK_FLAT {
+            if let f = self.flat {
+                return i32.wrap(f.chunk.biome_at(x & 15, y, z & 15))
+            }
+        }
+        return -1
+    }
+
+    fn cached_height_at(self, kind: i32, x: i32, z: i32) -> i32? {
+        if self.rtick_kind == RTICK_SAVED {
+            if let sc = self.rtick_saved {
+                return some(sc.value.height(kind, x & 15, z & 15))
+            }
+        } else if self.rtick_kind == RTICK_LIVE {
+            return some(self.live_chunks[self.rtick_live_idx].height(kind, x & 15, z & 15))
+        } else if self.rtick_kind == RTICK_FLAT {
+            if kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+                let h = self.flat_uniform_heights[usize.wrap(kind)]
+                if h != i32.MIN {
+                    return some(h)
+                }
+            }
+            if let f = self.flat {
+                return some(f.chunk.height(kind, x & 15, z & 15))
+            }
+        }
+        return none
     }
 
     fn has_hoppers(self) -> bool {
@@ -873,7 +1015,37 @@ impl Columns {
         }
         match given {
             Body.Saved(s) => {
+                self.has_saved_or_loading = true
                 var saved = s
+                var is_flat = false
+                var exact_flat = false
+                if self.flat_uniform_blocks {
+                    if let f = self.flat {
+                        if saved.chunk.value.same_blocks_and_heights(f.chunk) {
+                            is_flat = true
+                            exact_flat = saved.chunk.value.same_as(f.chunk)
+                        }
+                    }
+                }
+                saved.flat_template = is_flat
+                if is_flat {
+                    if exact_flat {
+                        if let sf = self.shared_flat {
+                            saved.chunk = sf.copy()
+                        }
+                    }
+                    saved.single_biome_cached = self.flat_single_biome
+                    if let f = self.flat {
+                        saved.ticking_mask_cached = if f.chunk.section_count() <= 64usize { f.chunk.ticking_mask() } else { 0u64 }
+                    }
+                } else {
+                    let sb = saved.chunk.value.single_biome()
+                    saved.single_biome_cached = sb
+                    saved.ticking_mask_cached = if saved.chunk.value.section_count() <= 64usize { saved.chunk.value.ticking_mask() } else { 0u64 }
+                    if not self.non_flat_biomes and (self.flat_single_biome < 0 or sb != self.flat_single_biome) {
+                        self.non_flat_biomes = true
+                    }
+                }
                 if saved.fresh and not saved.map_order.is_empty() {
                     self.orders.insert(k, saved.map_order.copy())
                     saved.map_order.clear()
@@ -891,6 +1063,7 @@ impl Columns {
                 self.slots.insert(k, Body.Saved(saved))
             },
             Body.Loading => {
+                self.has_saved_or_loading = true
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Loading)
             },
@@ -899,6 +1072,7 @@ impl Columns {
                 self.slots.insert(k, Body.Flat)
             },
         }
+        self.update_flat_around(k)
     }
 
     // Takes out the body of the column at `k`, if it has one, with its rest back in it, with the
@@ -906,6 +1080,7 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
+        self.update_flat_around(k)
         _ = self.flush_hoppers()
         self.invalidate_rtick()
         let rest = self.rests.take(k)
@@ -2287,6 +2462,9 @@ pub struct Level {
     block_ticking_dirty: bool = true
     block_ticking_gen: u64 = 1
     flat_light: LightData? = none
+    flat_light_uniform: bool = false
+    flat_sky_layers: List<u8> = List<u8>()
+    flat_block_layers: List<u8> = List<u8>()
     // What a block's set with, its heightmaps and its section's counts, once the level's opened;
     // the chunks with blocks set since the changes were last broadcast, in the order they first
     // had one; and the blocks set in each of their sections, by the section's packed position, as
@@ -4098,6 +4276,51 @@ impl Level {
         self.sections = height >> 4
         self.columns.sections = usize.wrap(self.sections)
         self.zoom_seed = zoom_seed
+        self.rebuild_flat_light_layers()
+    }
+
+    fn rebuild_flat_light_layers(mut self) {
+        self.flat_light_uniform = false
+        self.flat_sky_layers.clear()
+        self.flat_block_layers.clear()
+        if self.sections <= 0 {
+            return
+        }
+        let y0 = self.min_section * 16
+        let y1 = (self.min_section + self.sections) * 16
+        var sky_l = List<u8>()
+        var blk_l = List<u8>()
+        var uniform = false
+        if let f = self.flat_light {
+            sky_l.reserve(usize.wrap(y1 - y0))
+            blk_l.reserve(usize.wrap(y1 - y0))
+            uniform = true
+            for y in y0..y1 {
+                let s0 = light_value(f, true, self.min_section, self.sections, 0, y, 0)
+                let b0 = light_value(f, false, self.min_section, self.sections, 0, y, 0)
+                for z in 0..16 {
+                    for x in 0..16 {
+                        if light_value(f, true, self.min_section, self.sections, x, y, z) != s0 or light_value(f, false, self.min_section, self.sections, x, y, z) != b0 {
+                            uniform = false
+                            break
+                        }
+                    }
+                    if not uniform {
+                        break
+                    }
+                }
+                if not uniform {
+                    break
+                }
+                sky_l.push(u8.wrap(s0))
+                blk_l.push(u8.wrap(b0))
+            }
+        }
+        if uniform {
+            self.flat_sky_layers = sky_l
+            self.flat_block_layers = blk_l
+            self.flat_light_uniform = true
+        }
     }
 
     /// Gives the level the light of a flat chunk among flat ones, which theirs is, for natural
@@ -4105,6 +4328,7 @@ impl Level {
     pub fn set_flat_light(mut self, light: own LightData) {
         self.shared_flat_light = some(Shared(light.copy()))
         self.flat_light = some(light)
+        self.rebuild_flat_light_layers()
         self.mark_terrain_global()
     }
 
@@ -4250,6 +4474,13 @@ impl Level {
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
+        if self.terrain == none and self.columns.rtick_flat_light and self.flat_light_uniform and (self.columns.rtick_key == k or ((pos.x - self.columns.rtick_cx).abs() <= 1 and (pos.z - self.columns.rtick_cz).abs() <= 1 and not self.light_data.contains(k))) {
+            let idx = y - self.min_section * 16
+            if idx >= 0 and usize.wrap(idx) < self.flat_sky_layers.len() {
+                return i32(if sky { self.flat_sky_layers[usize.wrap(idx)] } else { self.flat_block_layers[usize.wrap(idx)] })
+            }
+            return if sky { 15 } else { 0 }
+        }
         if let t = self.terrain {
             if let ld = t.value.columns.light_of(k) {
                 return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
@@ -4264,7 +4495,13 @@ impl Level {
         if let ld = self.light_data.find(k) {
             return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
         }
-        if self.flat_around(pos) {
+        if self.columns.flat_around_ok.contains(k) {
+            if self.flat_light_uniform {
+                let idx = y - self.min_section * 16
+                if idx >= 0 and usize.wrap(idx) < self.flat_sky_layers.len() {
+                    return i32(if sky { self.flat_sky_layers[usize.wrap(idx)] } else { self.flat_block_layers[usize.wrap(idx)] })
+                }
+            }
             if let f = self.flat_light {
                 return light_value(f, sky, self.min_section, self.sections, x, y, z)
             }
@@ -4276,6 +4513,58 @@ impl Level {
     /// light once it's opened.
     pub fn ground(mut self, flat: own FlatChunk) {
         self.columns.invalidate_rtick()
+        self.columns.flat_single_biome = flat.chunk.single_biome()
+        let y0 = self.min_section * 16
+        let y1 = (self.min_section + self.sections) * 16
+        var layers = List<u32>()
+        var uniform_blocks = y1 > y0
+        if uniform_blocks {
+            layers.reserve(usize.wrap(y1 - y0))
+            var y = y0
+            while y < y1 and uniform_blocks {
+                let s0 = flat.chunk.block(0, y, 0)
+                var z = 0
+                while z < 16 and uniform_blocks {
+                    var x = 0
+                    while x < 16 {
+                        if flat.chunk.block(x, y, z) != s0 {
+                            uniform_blocks = false
+                            break
+                        }
+                        x += 1
+                    }
+                    z += 1
+                }
+                layers.push(s0)
+                y += 1
+            }
+        }
+        self.columns.flat_uniform_blocks = uniform_blocks
+        self.columns.flat_min_y = y0
+        self.columns.flat_layer_states = if uniform_blocks { layers } else { List<u32>() }
+        self.columns.flat_layer_flags.clear()
+        self.columns.flat_tick_y_masks.clear()
+        self.columns.flat_tick_mask = if flat.chunk.section_count() <= 64usize { flat.chunk.ticking_mask() } else { 0u64 }
+        self.columns.flat_tick_flags_ready = false
+        var heights = List<i32>()
+        for kind in 0..HEIGHTMAP_KINDS {
+            let h0 = flat.chunk.height(kind, 0, 0)
+            var same = true
+            var z = 0
+            while z < 16 and same {
+                var x = 0
+                while x < 16 {
+                    if flat.chunk.height(kind, x, z) != h0 {
+                        same = false
+                        break
+                    }
+                    x += 1
+                }
+                z += 1
+            }
+            heights.push(if same { h0 } else { i32.MIN })
+        }
+        self.columns.flat_uniform_heights = heights
         self.columns.shared_flat = some(Shared(flat.chunk.copy()))
         self.columns.flat = some(flat)
         self.mark_terrain_all()
@@ -5780,6 +6069,9 @@ impl Level {
         if let t = self.terrain {
             return t.value.columns.is_full(k)
         }
+        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            return true
+        }
         if self.opened {
             return self.full_chunks.contains(k)
         }
@@ -7035,6 +7327,7 @@ impl Level {
                 let min_y = self.columns.live_chunks[idx].min_y()
                 let n = self.columns.live_chunks[idx].section_count()
                 let mask = if n <= 64usize { self.columns.live_chunks[idx].ticking_mask() } else { 0u64 }
+                let sbiome = self.columns.live_chunks[idx].single_biome()
                 self.columns.rtick_key = k
                 self.columns.rtick_kind = RTICK_LIVE
                 self.columns.rtick_live_idx = idx
@@ -7042,6 +7335,12 @@ impl Level {
                 self.columns.rtick_min_y = min_y
                 self.columns.rtick_sec_count = n
                 self.columns.rtick_mask = mask
+                self.columns.rtick_single_biome = sbiome
+                self.columns.rtick_cx = i32.wrap(k)
+                self.columns.rtick_cz = i32.wrap(k >> 32)
+                self.columns.rtick_flat_around = false
+                self.columns.rtick_flat_light = false
+                self.columns.rtick_no_refs = not self.columns.rests.index.contains(k)
                 return true
             }
         }
@@ -7050,24 +7349,41 @@ impl Level {
         var min_y = 0
         var n: usize = 0
         var mask = 0u64
+        var sbiome = -1
         if let slot_body = self.columns.slots.find(k) {
             match slot_body {
                 Body.Saved(s) => {
-                    min_y = s.chunk.value.min_y()
-                    n = s.chunk.value.section_count()
-                    if n <= 64usize {
-                        mask = s.chunk.value.ticking_mask()
+                    if s.flat_template {
+                        min_y = self.columns.flat_min_y
+                        n = usize.wrap(self.sections)
+                        mask = s.ticking_mask_cached
+                        sbiome = self.columns.flat_single_biome
+                        found_kind = RTICK_FLAT
+                    } else {
+                        min_y = s.chunk.value.min_y()
+                        n = s.chunk.value.section_count()
+                        if n <= 64usize {
+                            mask = s.ticking_mask_cached
+                        }
+                        sbiome = if s.single_biome_cached != -2 { s.single_biome_cached } else { s.chunk.value.single_biome() }
+                        found_saved = some(s.chunk.copy())
+                        found_kind = RTICK_SAVED
                     }
-                    found_saved = some(s.chunk.copy())
-                    found_kind = RTICK_SAVED
                 },
                 Body.Flat => {
-                    if let f = self.columns.flat {
+                    if self.columns.flat_uniform_blocks {
+                        min_y = self.columns.flat_min_y
+                        n = usize.wrap(self.sections)
+                        mask = self.columns.flat_tick_mask
+                        sbiome = self.columns.flat_single_biome
+                        found_kind = RTICK_FLAT
+                    } else if let f = self.columns.flat {
                         min_y = f.chunk.min_y()
                         n = f.chunk.section_count()
                         if n <= 64usize {
-                            mask = f.chunk.ticking_mask()
+                            mask = self.columns.flat_tick_mask
                         }
+                        sbiome = self.columns.flat_single_biome
                         found_kind = RTICK_FLAT
                     }
                 },
@@ -7083,6 +7399,13 @@ impl Level {
         self.columns.rtick_min_y = min_y
         self.columns.rtick_sec_count = n
         self.columns.rtick_mask = mask
+        self.columns.rtick_single_biome = sbiome
+        self.columns.rtick_cx = i32.wrap(k)
+        self.columns.rtick_cz = i32.wrap(k >> 32)
+        let flat_around = found_kind == RTICK_FLAT and self.columns.flat_uniform_blocks and self.columns.flat_around_ok.contains(k)
+        self.columns.rtick_flat_around = flat_around
+        self.columns.rtick_flat_light = flat_around and self.flat_light_uniform and not self.light_data.contains(k)
+        self.columns.rtick_no_refs = not self.columns.rests.index.contains(k)
         return true
     }
 
@@ -7211,12 +7534,22 @@ impl Level {
                 if let slot_body = self.columns.slots.find(k) {
                     match slot_body {
                         Body.Saved(s) => {
-                            top = s.chunk.value.height(MOTION_BLOCKING, lx, lz)
-                            biome = i32.wrap(s.chunk.value.biome_at(lx, top, lz))
-                            found = true
+                            if s.flat_template and self.columns.flat_single_biome >= 0 and usize.wrap(MOTION_BLOCKING) < self.columns.flat_uniform_heights.len() and self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)] != i32.MIN {
+                                top = self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)]
+                                biome = self.columns.flat_single_biome
+                                found = true
+                            } else {
+                                top = s.chunk.value.height(MOTION_BLOCKING, lx, lz)
+                                biome = if s.single_biome_cached >= 0 { s.single_biome_cached } else { i32.wrap(s.chunk.value.biome_at(lx, top, lz)) }
+                                found = true
+                            }
                         },
                         Body.Flat => {
-                            if let f = self.columns.flat {
+                            if self.columns.flat_single_biome >= 0 and usize.wrap(MOTION_BLOCKING) < self.columns.flat_uniform_heights.len() and self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)] != i32.MIN {
+                                top = self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)]
+                                biome = self.columns.flat_single_biome
+                                found = true
+                            } else if let f = self.columns.flat {
                                 top = f.chunk.height(MOTION_BLOCKING, lx, lz)
                                 biome = i32.wrap(f.chunk.biome_at(lx, top, lz))
                                 found = true
@@ -7249,22 +7582,123 @@ impl Level {
         return self.has_drops() or self.has_events()
     }
 
+    fn scan_flat_random_ticks(mut self, ticks: RandomTicks?, env: Shared<Env>?, sec_count: usize, cur_sec: usize, cur_roll: i32, speed: i32, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
+        var hit_sec: usize = 0
+        var hit_roll = -1
+        var lx = 0
+        var ly = 0
+        var lz = 0
+        var state = AIR_STATE
+        var flags = 0u32
+        if let shared = env {
+            if ticks != none {
+                if not self.columns.flat_tick_flags_ready {
+                    let n_layers = self.columns.flat_layer_states.len()
+                    self.columns.flat_layer_flags.clear()
+                    self.columns.flat_layer_flags.reserve(n_layers)
+                    for li in 0..n_layers {
+                        let st = self.columns.flat_layer_states[li]
+                        self.columns.flat_layer_flags.push(if st == AIR_STATE { 0u32 } else { shared.value.facts.table.flags(st) })
+                    }
+                    self.columns.flat_tick_y_masks.clear()
+                    self.columns.flat_tick_y_masks.reserve(sec_count)
+                    var si: usize = 0
+                    while si < sec_count {
+                        var ym = 0u32
+                        let base = si * 16usize
+                        var yl: usize = 0
+                        while yl < 16usize and base + yl < n_layers {
+                            if (self.columns.flat_layer_flags[base + yl] & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
+                                ym |= 1u32 << u32.wrap(yl)
+                            }
+                            yl += 1
+                        }
+                        self.columns.flat_tick_y_masks.push(ym)
+                        si += 1
+                    }
+                    self.columns.flat_tick_flags_ready = true
+                }
+                var rem = if cur_sec < 64usize { self.columns.flat_tick_mask & (~0u64 << u64(cur_sec)) } else { 0u64 }
+                if cur_roll > 0 and cur_sec < sec_count and cur_sec < 64usize {
+                    rem |= 1u64 << u64(cur_sec)
+                }
+                var cur = rv
+                while rem != 0u64 {
+                    let si = usize.wrap(rem.trailing_zeros())
+                    if si >= sec_count {
+                        break
+                    }
+                    rem &= rem - 1u64
+                    var r = if si == cur_sec { cur_roll } else { 0 }
+                    let ym = self.columns.flat_tick_y_masks[si]
+                    if ym == 0u32 {
+                        while r < speed {
+                            cur = cur * 3 + 1013904223
+                            r += 1
+                        }
+                        continue
+                    }
+                    let base = si * 16usize
+                    while r < speed {
+                        cur = cur * 3 + 1013904223
+                        let v = cur >> 2
+                        let y_local = (v >> 16) & 15
+                        if (ym & (1u32 << u32.wrap(y_local))) != 0u32 {
+                            hit_sec = si
+                            hit_roll = r
+                            lx = v & 15
+                            ly = y_local
+                            lz = (v >> 8) & 15
+                            state = self.columns.flat_layer_states[base + usize.wrap(y_local)]
+                            flags = self.columns.flat_layer_flags[base + usize.wrap(y_local)]
+                            rem = 0u64
+                            break
+                        }
+                        r += 1
+                    }
+                }
+                return (cur, hit_sec, hit_roll, lx, ly, lz, state, flags)
+            }
+        }
+        var rem = if cur_sec < 64usize { self.columns.flat_tick_mask & (~0u64 << u64(cur_sec)) } else { 0u64 }
+        if cur_roll > 0 and cur_sec < sec_count and cur_sec < 64usize {
+            rem |= 1u64 << u64(cur_sec)
+        }
+        var cur = rv
+        while rem != 0u64 {
+            let si = usize.wrap(rem.trailing_zeros())
+            if si >= sec_count {
+                break
+            }
+            rem &= rem - 1u64
+            var r = if si == cur_sec { cur_roll } else { 0 }
+            while r < speed {
+                cur = cur * 3 + 1013904223
+                r += 1
+            }
+        }
+        return (cur, 0usize, -1, 0, 0, 0, AIR_STATE, 0u32)
+    }
+
     /// Scans and runs random ticks for chunk `(pos, k)` starting at `(start_sec, start_roll)`.
     /// Returns `(next_sec, next_roll, needs_flush, tall_fallback)`:
     /// - `tall_fallback == true`: chunk has >64 sections; caller falls back to `ticking_section`.
     /// - `needs_flush == true`: an active tick produced drops, events, or a portal spawn that
     ///   the caller must flush before resuming at `(next_sec, next_roll)`.
     /// - `needs_flush == false`: chunk random ticks are finished.
-    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32) -> (usize, i32, bool, bool) {
+    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, known_full: bool = false) -> (usize, i32, bool, bool) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
         var cur_sec = start_sec
         var cur_roll = start_roll
+        var first_iter = known_full
         loop {
-            if not self.full_k(k) {
+            if not first_iter and not self.full_k(k) {
                 return (cur_sec, cur_roll, false, false)
             }
+            first_iter = false
             var found = false
+            var hit_flat_chunk = false
             var min_y = 0
             var sec_count: usize = 0
             var next_rv = block_random.value
@@ -7275,7 +7709,21 @@ impl Level {
             var lz = 0
             var state = AIR_STATE
             var flags = 0u32
-            if not self.columns.live_chunks.is_empty() {
+            if self.columns.rtick_kind == RTICK_FLAT and self.columns.rtick_key == k and self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
+                sec_count = usize.wrap(self.sections)
+                min_y = self.columns.flat_min_y
+                found = true
+                let res = self.scan_flat_random_ticks(ticks, env, sec_count, cur_sec, cur_roll, speed, block_random.value)
+                next_rv = res.0
+                hit_sec = res.1
+                hit_roll = res.2
+                lx = res.3
+                ly = res.4
+                lz = res.5
+                state = res.6
+                flags = res.7
+            }
+            if not found and not self.columns.live_chunks.is_empty() {
                 if let idx = self.columns.live_idx.get(k) {
                     sec_count = self.columns.live_chunks[idx].section_count()
                     if sec_count > 64usize {
@@ -7302,36 +7750,83 @@ impl Level {
                     }
                 }
             }
+            if not found and not self.columns.has_saved_or_loading {
+                if self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
+                    sec_count = usize.wrap(self.sections)
+                    min_y = self.columns.flat_min_y
+                    found = true
+                    let res = self.scan_flat_random_ticks(ticks, env, sec_count, cur_sec, cur_roll, speed, block_random.value)
+                    next_rv = res.0
+                    hit_sec = res.1
+                    hit_roll = res.2
+                    lx = res.3
+                    ly = res.4
+                    lz = res.5
+                    state = res.6
+                    flags = res.7
+                } else if let f = self.columns.flat {
+                    sec_count = f.chunk.section_count()
+                    if sec_count > 64usize {
+                        return (0usize, 0, false, true)
+                    }
+                    min_y = f.chunk.min_y()
+                    found = true
+                    if let shared = env {
+                        if ticks != none {
+                            let res = f.chunk.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                            next_rv = res.0
+                            hit_sec = res.1
+                            hit_roll = res.2
+                            lx = res.3
+                            ly = res.4
+                            lz = res.5
+                            state = res.6
+                            flags = res.7
+                        } else {
+                            next_rv = f.chunk.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                        }
+                    } else {
+                        next_rv = f.chunk.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                    }
+                }
+            }
             if not found {
+                var hit_flat_slot = false
                 if let slot_body = self.columns.slots.find(k) {
                     match slot_body {
                         Body.Saved(s) => {
-                            sec_count = s.chunk.value.section_count()
-                            if sec_count > 64usize {
-                                return (0usize, 0, false, true)
-                            }
-                            min_y = s.chunk.value.min_y()
-                            found = true
-                            if let shared = env {
-                                if ticks != none {
-                                    let res = s.chunk.value.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
-                                    next_rv = res.0
-                                    hit_sec = res.1
-                                    hit_roll = res.2
-                                    lx = res.3
-                                    ly = res.4
-                                    lz = res.5
-                                    state = res.6
-                                    flags = res.7
+                            if s.flat_template and self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
+                                hit_flat_slot = true
+                            } else {
+                                sec_count = s.chunk.value.section_count()
+                                if sec_count > 64usize {
+                                    return (0usize, 0, false, true)
+                                }
+                                min_y = s.chunk.value.min_y()
+                                found = true
+                                if let shared = env {
+                                    if ticks != none {
+                                        let res = s.chunk.value.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                        next_rv = res.0
+                                        hit_sec = res.1
+                                        hit_roll = res.2
+                                        lx = res.3
+                                        ly = res.4
+                                        lz = res.5
+                                        state = res.6
+                                        flags = res.7
+                                    } else {
+                                        next_rv = s.chunk.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                                    }
                                 } else {
                                     next_rv = s.chunk.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
                                 }
-                            } else {
-                                next_rv = s.chunk.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
                             }
                         },
                         Body.Flat => {
-                            if let f = self.columns.flat {
+                            if self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
+                                hit_flat_slot = true
+                            } else if let f = self.columns.flat {
                                 sec_count = f.chunk.section_count()
                                 if sec_count > 64usize {
                                     return (0usize, 0, false, true)
@@ -7360,6 +7855,21 @@ impl Level {
                         Body.Loading => {},
                     }
                 }
+                if hit_flat_slot {
+                    sec_count = usize.wrap(self.sections)
+                    min_y = self.columns.flat_min_y
+                    found = true
+                    hit_flat_chunk = true
+                    let res = self.scan_flat_random_ticks(ticks, env, sec_count, cur_sec, cur_roll, speed, block_random.value)
+                    next_rv = res.0
+                    hit_sec = res.1
+                    hit_roll = res.2
+                    lx = res.3
+                    ly = res.4
+                    lz = res.5
+                    state = res.6
+                    flags = res.7
+                }
             }
             if not found {
                 return (cur_sec, cur_roll, false, false)
@@ -7383,7 +7893,23 @@ impl Level {
                 continue
             }
             if self.columns.rtick_kind == RTICK_NONE or self.columns.rtick_key != k {
-                _ = self.cache_rtick_chunk(k)
+                if hit_flat_chunk {
+                    self.columns.rtick_key = k
+                    self.columns.rtick_kind = RTICK_FLAT
+                    self.columns.rtick_saved = none
+                    self.columns.rtick_min_y = min_y
+                    self.columns.rtick_sec_count = sec_count
+                    self.columns.rtick_mask = self.columns.flat_tick_mask
+                    self.columns.rtick_single_biome = self.columns.flat_single_biome
+                    self.columns.rtick_cx = pos.x
+                    self.columns.rtick_cz = pos.z
+                    let flat_around = self.columns.flat_around_ok.contains(k)
+                    self.columns.rtick_flat_around = flat_around
+                    self.columns.rtick_flat_light = flat_around and self.flat_light_uniform and not self.light_data.contains(k)
+                    self.columns.rtick_no_refs = not self.columns.rests.index.contains(k)
+                } else {
+                    _ = self.cache_rtick_chunk(k)
+                }
             }
             if let t = ticks {
                 if let shared = env {
@@ -8903,7 +9429,19 @@ impl Level {
             }
             return -1
         }
-        return self.column_biome(self.columns, pos, x, y, z, self.full(pos) or self.in_region(pos) or self.init_bodies.contains(pos.pack()) or self.border_body(pos.pack()))
+        let k = pos.pack()
+        if not self.columns.non_flat_biomes and self.columns.flat_single_biome >= 0 {
+            if not self.makes_terrain or self.full_k(k) {
+                return self.columns.flat_single_biome
+            }
+        }
+        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            if self.columns.rtick_single_biome >= 0 {
+                return self.columns.rtick_single_biome
+            }
+            return self.columns.cached_biome_at(x, y, z)
+        }
+        return self.column_biome(self.columns, pos, x, y, z, self.full_k(k) or self.in_region(pos) or self.init_bodies.contains(k) or self.border_body(k))
     }
 
     fn column_biome(self, columns: Columns, pos: ChunkPos, x: i32, y: i32, z: i32, loaded: bool) -> i32 {
@@ -8920,7 +9458,7 @@ impl Level {
             return i32.wrap(columns.live_chunks[idx].biome_at(x & 15, y, z & 15))
         }
         match columns.slots[k] {
-            Body.Saved(s) => return i32.wrap(s.chunk.value.biome_at(x & 15, y, z & 15)),
+            Body.Saved(s) => return if s.single_biome_cached >= 0 { s.single_biome_cached } else { i32.wrap(s.chunk.value.biome_at(x & 15, y, z & 15)) },
             Body.Flat => {
                 if let f = columns.flat {
                     return i32.wrap(f.chunk.biome_at(x & 15, y, z & 15))
@@ -18655,6 +19193,7 @@ impl Level {
         self.sync_loaded(k)
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
+        self.columns.invalidate_rtick_at(k)
         self.full_level.remove(k)
         self.full_chunks.remove(k)
         self.been_full.remove(k)
@@ -18984,6 +19523,8 @@ impl Level {
         let n = self.columns.live_chunks[li].fill_biomes(pos.x, pos.z, min, max, biome, takes, registry_size: count)
         _ = self.packets.remove(k)
         if n > 0 {
+            self.columns.non_flat_biomes = true
+            self.columns.invalidate_rtick()
             self.touched(k)
         }
         return n
@@ -21460,6 +22001,7 @@ impl Level {
                 self.notify_loaded_waiters(k)
             }
         } else {
+            self.columns.invalidate_rtick_at(k)
             self.loaded_chunks.remove(k)
             self.full_chunks.remove(k)
         }
@@ -21865,6 +22407,29 @@ impl SpawnLevel for Level {
         return self.collision_state(x, y, z) ?? AIR_STATE
     }
 
+    fn is_flat_around_chunk(self, x: i32, z: i32) -> bool {
+        if not self.columns.rtick_flat_around or self.region != none or self.post_center != none or self.terrain != none {
+            return false
+        }
+        return (x >> 4) == self.columns.rtick_cx and (z >> 4) == self.columns.rtick_cz
+    }
+
+    fn flat_layer_state_at(self, y: i32) -> u32 {
+        let ly = y - self.columns.flat_min_y
+        if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+            return self.columns.flat_layer_states[usize.wrap(ly)]
+        }
+        return AIR_STATE
+    }
+
+    fn has_no_structure_refs(self, x: i32, z: i32) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            return self.columns.rtick_no_refs
+        }
+        return not self.columns.rests.index.contains(k)
+    }
+
     fn ask_noise_biome(self, qx: i32, qz: i32) {
         self.ask_biomes(qx, qz)
     }
@@ -21904,11 +22469,15 @@ impl SpawnLevel for Level {
     // `Level.getHeight`: the world's bottom where the chunk isn't loaded.
     fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        if self.full(pos) or self.in_region(pos) {
+        let k = pos.pack()
+        if self.terrain == none and self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            return self.columns.cached_height_at(kind, x, z) ?? (self.min_section * 16)
+        }
+        if self.full_k(k) or self.in_region(pos) {
             if let t = self.terrain {
-                return t.value.columns.height_at(pos.pack(), kind, x, z) ?? (self.min_section * 16)
+                return t.value.columns.height_at(k, kind, x, z) ?? (self.min_section * 16)
             }
-            return self.columns.height_at(pos.pack(), kind, x, z) ?? (self.min_section * 16)
+            return self.columns.height_at(k, kind, x, z) ?? (self.min_section * 16)
         }
         return self.min_section * 16
     }
@@ -22506,6 +23075,10 @@ impl Level {
     /// `READ_STARTS`, or invoking `start_in` / `load_starts_now` (CAL-1845).
     pub fn structure_mobs_for(mut self, mobs: Mobs, bricks: bool, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if not (category == MONSTER and bricks) and self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k and self.columns.rtick_no_refs {
+            self.read_references(x, z)
+            return none
+        }
         let cat = usize.wrap(category)
         if category == MONSTER and bricks {
             let fortress = String("minecraft:fortress")
@@ -27691,7 +28264,85 @@ impl CollisionBlocks for Level {
         if not self.box_air(x0, y0, z0, x1, y1, z1) {
             return false
         }
-        return self.peek_block_chunk(x0, z0)
+        let cx0 = x0 >> 4
+        let cx1 = x1 >> 4
+        let cz0 = z0 >> 4
+        let cz1 = z1 >> 4
+        if cx0 == cx1 and cz0 == cz1 {
+            return self.peek_block_chunk(x0, z0)
+        }
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if not self.peek_block_chunk(cx * 16, cz * 16) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        if not self.columns.flat_uniform_blocks or self.region != none or self.post_center != none or self.terrain != none {
+            return false
+        }
+        let cx0 = x0 >> 4
+        let cx1 = x1 >> 4
+        let cz0 = z0 >> 4
+        let cz1 = z1 >> 4
+        if self.columns.rtick_flat_around and cx0 >= self.columns.rtick_cx - 1 and cx1 <= self.columns.rtick_cx + 1 and cz0 >= self.columns.rtick_cz - 1 and cz1 <= self.columns.rtick_cz + 1 {
+            if cx0 == cx1 and cz0 == cz1 {
+                if (cx0 == self.columns.rtick_cx and cz0 == self.columns.rtick_cz) or self.full_k(ChunkPos { x: cx0, z: cz0 }.pack()) {
+                    return self.peek_block_chunk(x0, z0)
+                }
+                return false
+            }
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    if (cx != self.columns.rtick_cx or cz != self.columns.rtick_cz) and not self.full_k(ChunkPos { x: cx, z: cz }.pack()) {
+                        return false
+                    }
+                }
+            }
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    if not self.peek_block_chunk(cx * 16, cz * 16) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+        if cx0 == cx1 and cz0 == cz1 {
+            let k = ChunkPos { x: cx0, z: cz0 }.pack()
+            if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
+                return false
+            }
+            return self.peek_block_chunk(x0, z0)
+        }
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let k = ChunkPos { x: cx, z: cz }.pack()
+                if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
+                    return false
+                }
+            }
+        }
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if not self.peek_block_chunk(cx * 16, cz * 16) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fn flat_layer_state(self, y: i32) -> u32 {
+        let ly = y - self.columns.flat_min_y
+        if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+            return self.columns.flat_layer_states[usize.wrap(ly)]
+        }
+        return AIR_STATE
     }
 
     // Every read `collision_state` makes of the box asks the one chunk's cache entry, which
@@ -27700,7 +28351,19 @@ impl CollisionBlocks for Level {
         if not self.box_air(x0, y0, z0, x1, y1, z1) {
             return false
         }
-        self.read_block_chunk(x0, y0, z0)
+        let cx0 = x0 >> 4
+        let cx1 = x1 >> 4
+        let cz0 = z0 >> 4
+        let cz1 = z1 >> 4
+        if cx0 == cx1 and cz0 == cz1 {
+            self.read_block_chunk(x0, y0, z0)
+            return true
+        }
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                self.read_block_chunk(cx * 16, y0, cz * 16)
+            }
+        }
         return true
     }
 
@@ -27720,6 +28383,18 @@ impl CollisionBlocks for Level {
             return false
         }
         let k = pos.pack()
+        if self.columns.flat_uniform_blocks and self.columns.is_flat_template_k(k) {
+            for y in y0..=y1 {
+                let ly = y - self.columns.flat_min_y
+                let state = if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() { self.columns.flat_layer_states[usize.wrap(ly)] } else { AIR_STATE }
+                let s = usize(state)
+                if s >= plain.len() or not plain[s] {
+                    return false
+                }
+            }
+            self.read_block_chunk(x0, y0, z0)
+            return true
+        }
         for y in y0..=y1 {
             for z in z0..=z1 {
                 for x in x0..=x1 {
@@ -27908,15 +28583,39 @@ impl Level {
         if self.region != none or self.post_center != none or self.terrain != none {
             return false
         }
-        if (x0 >> 4) != (x1 >> 4) or (z0 >> 4) != (z1 >> 4) {
-            return false
-        }
         let world_min_y = self.min_section * 16
         if y0 < world_min_y or y1 >= world_min_y + self.sections * 16 {
             return false
         }
-        let pos = ChunkPos { x: x0 >> 4, z: z0 >> 4 }
-        if not self.full(pos) or not self.columns.air_rows(pos.pack(), y0 - world_min_y, y1 - world_min_y) {
+        let cx0 = x0 >> 4
+        let cx1 = x1 >> 4
+        let cz0 = z0 >> 4
+        let cz1 = z1 >> 4
+        if cx0 != cx1 or cz0 != cz1 {
+            if self.columns.rtick_flat_around and cx0 >= self.columns.rtick_cx - 1 and cx1 <= self.columns.rtick_cx + 1 and cz0 >= self.columns.rtick_cz - 1 and cz1 <= self.columns.rtick_cz + 1 {
+                if not self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y) {
+                    return false
+                }
+                for cz in cz0..=cz1 {
+                    for cx in cx0..=cx1 {
+                        if (cx != self.columns.rtick_cx or cz != self.columns.rtick_cz) and not self.full_k(ChunkPos { x: cx, z: cz }.pack()) {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            return false
+        }
+        let pos = ChunkPos { x: cx0, z: cz0 }
+        let k = pos.pack()
+        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y)
+        }
+        if self.columns.rtick_flat_around and (cx0 - self.columns.rtick_cx).abs() <= 1 and (cz0 - self.columns.rtick_cz).abs() <= 1 and self.full_k(k) {
+            return self.columns.cached_air_rows(y0 - world_min_y, y1 - world_min_y)
+        }
+        if not self.full_k(k) or not self.columns.air_rows(k, y0 - world_min_y, y1 - world_min_y) {
             return false
         }
         return true
@@ -27950,6 +28649,17 @@ impl Level {
     fn own_state(self, k: i64, x: i32, y: i32, z: i32) -> u32? {
         if let t = self.terrain {
             return t.value.columns.state(k, x, y, z)
+        }
+        if self.columns.rtick_flat_around {
+            let cx = x >> 4
+            let cz = z >> 4
+            if (cx - self.columns.rtick_cx).abs() <= 1 and (cz - self.columns.rtick_cz).abs() <= 1 {
+                let ly = y - self.columns.flat_min_y
+                if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+                    return some(self.columns.flat_layer_states[usize.wrap(ly)])
+                }
+                return some(AIR_STATE)
+            }
         }
         return self.columns.state(k, x, y, z)
     }
@@ -28064,10 +28774,9 @@ fn flat_columns(columns: Columns, pos: ChunkPos) -> bool {
     for x in pos.x - 1..pos.x + 2 {
         for z in pos.z - 1..pos.z + 2 {
             let k = ChunkPos { x: x, z: z }.pack()
-            if not columns.slots.contains(k) or columns.has_live(k) {
+            if not columns.is_flat_template_k(k) {
                 return false
             }
-            let Body.Flat = columns.slots[k] else return false
         }
     }
     return true
@@ -28090,6 +28799,9 @@ impl Columns {
     // all air, as its sections' masks of rows that may hold a block tell; false where its
     // blocks aren't here.
     fn air_rows(self, k: i64, y0: i32, y1: i32) -> bool {
+        if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
+            return self.cached_air_rows(y0, y1)
+        }
         if not self.live_chunks.is_empty() {
             if let idx = self.live_idx.get(k) {
                 return chunk_air_rows(self.live_chunks[idx], y0, y1)
@@ -28140,12 +28852,29 @@ impl Columns {
     }
 
     fn height_at(self, k: i64, kind: i32, x: i32, z: i32) -> i32? {
+        if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
+            return self.cached_height_at(kind, x, z)
+        }
         if let idx = self.live_idx.get(k) {
             return some(self.live_chunks[idx].height(kind, x & 15, z & 15))
         }
         match self.slots[k] {
-            Body.Saved(s) => return some(s.chunk.value.height(kind, x & 15, z & 15)),
+            Body.Saved(s) => {
+                if s.flat_template and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+                    let h = self.flat_uniform_heights[usize.wrap(kind)]
+                    if h != i32.MIN {
+                        return some(h)
+                    }
+                }
+                return some(s.chunk.value.height(kind, x & 15, z & 15))
+            },
             Body.Flat => {
+                if kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+                    let h = self.flat_uniform_heights[usize.wrap(kind)]
+                    if h != i32.MIN {
+                        return some(h)
+                    }
+                }
                 if let f = self.flat {
                     return some(f.chunk.height(kind, x & 15, z & 15))
                 }
@@ -28196,8 +28925,24 @@ impl Columns {
         }
         let slot_body = self.slots.find(k) else return none
         match slot_body {
-            Body.Saved(s) => return some(s.chunk.value.block(x & 15, y, z & 15)),
+            Body.Saved(s) => {
+                if s.flat_template and self.flat_uniform_blocks {
+                    let ly = y - self.flat_min_y
+                    if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
+                        return some(self.flat_layer_states[usize.wrap(ly)])
+                    }
+                    return some(AIR_STATE)
+                }
+                return some(s.chunk.value.block(x & 15, y, z & 15))
+            },
             Body.Flat => {
+                if self.flat_uniform_blocks {
+                    let ly = y - self.flat_min_y
+                    if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
+                        return some(self.flat_layer_states[usize.wrap(ly)])
+                    }
+                    return some(AIR_STATE)
+                }
                 if let f = self.flat {
                     return some(f.chunk.block(x & 15, y, z & 15))
                 }

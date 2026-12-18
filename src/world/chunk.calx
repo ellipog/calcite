@@ -772,6 +772,7 @@ pub struct Chunk {
     // Empty once `share()` moves the heightmaps into `shared_heightmaps` for copy-on-write sharing.
     heightmaps: List<BitStorage>
     shared_heightmaps: Shared<List<BitStorage>>? = none
+    uniform_heights: [i32; 6] = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
     // The `_WG` heightmaps it holds as a chunk in the world, a bit each as `heightmap_bit` gives
     // it: those a height query primed, or its save held (CAL-912).
     held_wg: u32 = 0
@@ -824,6 +825,7 @@ impl Chunk {
     }
 
     fn own_heightmaps(mut self) {
+        self.uniform_heights = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
         if self.shared_heightmaps != none {
             let hm = match self.shared_heightmaps {
                 some(sh) => sh.value.copy(),
@@ -842,6 +844,59 @@ impl Chunk {
         }
         for i in 0..self.place.len() {
             if not self.section(i).same_as(other.section(i)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn same_blocks_and_heights(self, other: Chunk) -> bool {
+        if self.bottom != other.bottom or self.place.len() != other.place.len() or self.tick_mask != other.tick_mask {
+            return false
+        }
+        if let sa = self.shared_heightmaps {
+            if let sb = other.shared_heightmaps {
+                if sa.value.len() < 4usize or sb.value.len() < 4usize {
+                    return false
+                }
+                for i in 0..4usize {
+                    if sa.value[i] != sb.value[i] {
+                        return false
+                    }
+                }
+            } else {
+                if sa.value.len() < 4usize or other.heightmaps.len() < 4usize {
+                    return false
+                }
+                for i in 0..4usize {
+                    if sa.value[i] != other.heightmaps[i] {
+                        return false
+                    }
+                }
+            }
+        } else if let sb = other.shared_heightmaps {
+            if self.heightmaps.len() < 4usize or sb.value.len() < 4usize {
+                return false
+            }
+            for i in 0..4usize {
+                if self.heightmaps[i] != sb.value[i] {
+                    return false
+                }
+            }
+        } else {
+            if self.heightmaps.len() < 4usize or other.heightmaps.len() < 4usize {
+                return false
+            }
+            for i in 0..4usize {
+                if self.heightmaps[i] != other.heightmaps[i] {
+                    return false
+                }
+            }
+        }
+        for i in 0..self.place.len() {
+            let sa = self.section(i)
+            let sb = other.section(i)
+            if not sa.block_container.same_as(sb.block_container) or sa.biome_container != sb.biome_container {
                 return false
             }
         }
@@ -1025,6 +1080,21 @@ impl Chunk {
             while let h = rev.pop() {
                 hm.push(h)
             }
+            var uh = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
+            for hi in 0usize..hm.len().min(6usize) {
+                let first = hm[hi].get(0usize)
+                var all_same = true
+                for col in 1usize..256usize {
+                    if hm[hi].get(col) != first {
+                        all_same = false
+                        break
+                    }
+                }
+                if all_same {
+                    uh[hi] = i32.wrap(first) + self.bottom
+                }
+            }
+            self.uniform_heights = uh
             self.heightmaps = List<BitStorage>()
             self.shared_heightmaps = some(Shared(hm))
         }
@@ -1093,6 +1163,36 @@ impl Chunk {
             self.mine[o].biome_container = BiomeContainer.from_values(first, old.registry_size().max(registry_size), values)
         }
         return changed
+    }
+
+    /// Returns the single uniform biome ID if every section in the chunk has a 0-bit biome
+    /// container with the same biome, otherwise `-1`.
+    pub fn single_biome(self) -> i32 {
+        if self.place.is_empty() {
+            return -1
+        }
+        var first = -1
+        for i in 0usize..self.place.len() {
+            let p = self.place[i]
+            let (bits, b0) = if p != SHARED {
+                (self.mine[usize(p)].biomes_bits(), self.mine[usize(p)].biome_at_0())
+            } else {
+                match self.kept[i] {
+                    some(s) => (s.value.biomes_bits(), s.value.biome_at_0()),
+                    none => return -1,
+                }
+            }
+            if bits != 0 {
+                return -1
+            }
+            let bi = i32.wrap(b0)
+            if first < 0 {
+                first = bi
+            } else if first != bi {
+                return -1
+            }
+        }
+        return first
     }
 
     /// The biome at block `(x, y, z)` (`x` and `z` in `0..15`, `y` clamped to the chunk's height),
@@ -1210,7 +1310,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections and heightmaps) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask }
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -1821,6 +1921,10 @@ impl Chunk {
         }
         if ((x | z) & ~15) != 0 {
             panic("({x}, {z}) is outside a chunk")
+        }
+        let u = self.uniform_heights[usize.wrap(kind)]
+        if u != i32.MIN {
+            return u
         }
         let col = usize.wrap(x + (z << 4))
         return i32.wrap(self.heightmap_get(usize.wrap(kind), col)) + self.bottom
