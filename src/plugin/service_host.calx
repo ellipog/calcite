@@ -13,6 +13,7 @@ module plugin.service_host
 
 import java.uuid.{Uuid}
 import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
+import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
@@ -22,6 +23,7 @@ import plugin.abi_v1.{
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
+import plugin.abi_v1.{Uuid as PluginUuid}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
@@ -33,6 +35,7 @@ import plugin.text.{checked_wire, component_bytes, component_tag, markup as pars
 import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
+import server.link.{PlayerFileInput, PlayerFileTape}
 import server.saving.{Save, Saving}
 import std.path.{join}
 
@@ -57,15 +60,21 @@ impl DataFiles for FileInput {
 }
 
 fn file_input<T: IoTape>(files: DiskFiles, key: String, tape: mut T) -> FileInput {
+    let live = if tape.tape_replays() { List<u8>() } else { encode_file_input(files, key) }
+    return decode_file_input(tape.tape_pass(live))
+}
+
+fn encode_file_input(files: DiskFiles, key: String) -> List<u8> {
     var live = List<u8>()
-    if not tape.tape_replays() {
-        match files.read_file(key) {
-            ok(none) => live.push(0),
-            ok(some(bytes)) => { live.push(1); live.extend(bytes) },
-            err(e) => { live.push(2); live.extend(e.to_bytes()) },
-        }
+    match files.read_file(key) {
+        ok(none) => live.push(0),
+        ok(some(bytes)) => { live.push(1); live.extend(bytes) },
+        err(e) => { live.push(2); live.extend(e.to_bytes()) },
     }
-    let data = tape.tape_pass(live)
+    return live
+}
+
+fn decode_file_input(data: List<u8>) -> FileInput {
     if data.is_empty() or data[0] == 0 { return FileInput { bytes: none, problem: none } }
     if data[0] == 1 { return FileInput { bytes: some(data[1..].copy()), problem: none } }
     return FileInput { bytes: none, problem: String.from_utf8(data[1..].copy()) }
@@ -269,10 +278,18 @@ pub struct Call {
     broadcasts: List<Broadcast> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
+    undo_service: u64? = none
     // Its changes to packet-only objects, kept as it ends well.
     virtuals: Draft? = none
     // Set when the call stages any service effect that `finish` must commit or discard.
     dirty: bool = false
+}
+
+pub struct ServiceUndo {
+    pub plugin: String
+    pub scope: u32
+    pub target: u64
+    pub input: List<u8>
 }
 
 pub struct Broadcast {
@@ -482,8 +499,11 @@ pub struct ServiceHost {
     /// Commands plugins asked to run as the console, run at the barrier.
     pub console: List<String>
     pub broadcasts: List<Broadcast> = []
+    pub player_files: PlayerFileTape = PlayerFileTape {}
     files: DiskFiles
     world: dyn World
+    chunks: List<(String, i32, i32)> = []
+    chunk_handles: Map<(String, i32, i32), AbiHandle> = Map<(String, i32, i32), AbiHandle>()
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
     // Slot 0 is unused so live call slots start at 1; ended slots are recycled via `free_slots`.
@@ -494,6 +514,7 @@ pub struct ServiceHost {
     next_command: u32
     next_rpc: u32 = 1
     next_service: u64
+    service_undos: Map<u32, List<ServiceUndo>> = Map<u32, List<ServiceUndo>>()
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
     service_owners: Map<u64, String> = Map<u64, String>()
@@ -535,6 +556,10 @@ fn known_world(world: String, worlds: List<String>?) -> bool {
 const GLOBAL_CACHE: u32 = 4294967295
 
 impl ServiceHost {
+    pub fn use_recovered_data(mut self, files: Shared<Map<String, List<u8>>>?) {
+        self.files.recovered = files.copy()
+    }
+
     fn has_call(self, slot: u32) -> bool {
         let i = usize(slot)
         return i < self.calls.len() and self.calls[i] != none
@@ -1181,6 +1206,14 @@ impl ServiceHost {
         return some(id.copy())
     }
 
+    pub fn service_name(self, owner: String, handle: AbiHandle) -> String? {
+        let p = self.plugins.find(owner) else return none
+        for s in p.services {
+            if s.handle.raw == handle.raw and s.pending == none { return some(s.name.copy()) }
+        }
+        return none
+    }
+
     /// Whether any plugin exports a service now.
     pub fn exports_services(self) -> bool {
         return self.exporting
@@ -1243,8 +1276,9 @@ impl ServiceHost {
 
     /// Ends a service's call begun with `begin_service` that was handed `mark` from its parent: kept
     /// until its outermost call ends if it succeeded, else dropped with the calls it made.
-    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool) {
+    pub fn end_service(mut self, token: CtxToken, mark: usize, success: bool, undo: u64? = none) {
         let root = self.root_of(token)
+        if let c = mut self.calls[usize(token.slot())] { c.undo_service = undo }
         if success {
             if not self.nested.contains(root) { self.nested.insert(root, []) }
             self.nested[root].push(token)
@@ -1252,6 +1286,10 @@ impl ServiceHost {
         }
         self.abort(token)
         self.rewind_root(root, mark)
+    }
+
+    pub fn take_service_undos(mut self, outer: CtxToken) -> List<ServiceUndo> {
+        return self.service_undos.remove(outer.slot()) ?? []
     }
 
     /// Drops the services' calls kept within the outermost call of the live call `token` since
@@ -1306,6 +1344,13 @@ impl ServiceHost {
         }
         var call = self.calls[idx].take()!
         self.free_slots.push(token.slot())
+        if not success {
+            if let target = call.undo_service {
+                let root = call.root!
+                if not self.service_undos.contains(root) { self.service_undos.insert(root, []) }
+                self.service_undos[root].push(ServiceUndo { plugin: call.plugin.copy(), scope: token.scope(), target: target, input: call.input.copy() })
+            }
+        }
         if not call.dirty and self.nested.is_empty() and self.held.is_empty() and not token.in_load() {
             return some(call)
         }
@@ -1549,11 +1594,108 @@ impl ServiceHost {
         return none
     }
 
+    fn read_record(self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let ci = usize(ctx.slot())
+        if let writes = self.calls[ci]!.writes {
+            if let bytes = writes.lookup(plugin, o, lifetime, name) {
+                out = bytes
+                return i32.wrap(u64(out.len()))
+            }
+        }
+        if let root = self.calls[ci]!.root {
+            if let bytes = self.kept_write(root, plugin, o, lifetime, name) {
+                out = bytes
+                return i32.wrap(u64(out.len()))
+            }
+        }
+        if let r = self.region_of(ctx) {
+            if let bytes = self.pending.lookup(r, player, plugin, o, lifetime, name, self.calls[ci]!.command) {
+                out = bytes
+                return i32.wrap(u64(out.len()))
+            }
+        }
+        out = self.store.read(self.files, plugin, o, lifetime, name)
+        return i32.wrap(u64(out.len()))
+    }
+
+    fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
+        let ci = usize(ctx.slot())
+        var writes: Pending? = none
+        if let c = mut self.calls[ci] {
+            writes = some(c.writes.take() ?? Pending.new())
+        }
+        let status = self.store.write(self.files, mut writes, plugin, o, lifetime, name, nbt)
+        if let c = mut self.calls[ci] {
+            c.writes = writes
+            c.dirty = true
+        }
+        return status
+    }
+
+    fn prepare_player_record(mut self, plugin: String, owner: Owner) -> bool {
+        let key = owner.file(plugin)
+        if not self.store.knows_file(key) {
+            var data = List<u8>()
+            if self.player_files.replay != none {
+                let next = self.player_files.next
+                if next >= self.player_files.replay!.len() or self.player_files.replay![next].key != key {
+                    if self.player_files.mismatch == none {
+                        self.player_files.mismatch = some("the replay read plugin player file {key} out of order")
+                    }
+                    return false
+                }
+                data = self.player_files.replay![next].data.copy()
+                self.player_files.next += 1
+            } else if self.files.replay {
+                return false
+            } else {
+                data = encode_file_input(self.files, key)
+                if self.player_files.recording {
+                    self.player_files.kept.push(PlayerFileInput { key: key.copy(), data: data.copy() })
+                }
+            }
+            let input = decode_file_input(data)
+            if self.store.load(input, plugin, owner) != none { return false }
+        } else if self.store.load(self.files, plugin, owner) != none {
+            return false
+        }
+        self.pending.commit_player(mut self.store, self.files, plugin, owner)
+        return true
+    }
+
     fn session(self, player: u64?) -> (u64, Uuid)? {
         let raw = player else return none
         if raw == 0 { return none }
         let id = self.world.player_uuid(raw) else return none
         return some((raw, id))
+    }
+
+    pub fn carried_chunks(self) -> List<(String, i32, i32)> {
+        return self.chunks.copy()
+    }
+
+    pub fn restore_chunks(mut self, chunks: List<(String, i32, i32)>) {
+        for (world, x, z) in chunks { _ = self.remember_chunk(world, x, z) }
+    }
+
+    pub fn remember_chunk(mut self, world: String, x: i32, z: i32) -> AbiHandle? {
+        let key = (world.copy(), x, z)
+        if let handle = self.chunk_handles.find(key) { return some(handle) }
+        if self.chunks.len() >= MAX_CHUNK_HANDLES { return none }
+        let handle = AbiHandle.make(HANDLE_CHUNK, u32.wrap(self.chunks.len()), 1)
+        self.chunks.push(key.copy())
+        self.chunk_handles.insert(key, handle)
+        return some(handle)
+    }
+
+    pub fn chunk_location(self, handle: AbiHandle) -> (String, i32, i32)? {
+        if not handle.is(HANDLE_CHUNK) or handle.generation() != 1 { return none }
+        let index = usize(handle.index())
+        if index >= self.chunks.len() { return none }
+        return some(self.chunks[index].copy())
     }
 
     // The owner a data call's `owner` and `key` name, or the status of why not.
@@ -1583,7 +1725,7 @@ impl ServiceHost {
             if not h.is(HANDLE_CHUNK) {
                 fail STATUS_BAD_HANDLE
             }
-            let (w, x, z) = self.world.chunk_at(key) else fail STATUS_STALE_HANDLE
+            let (w, x, z) = self.chunk_location(h) ?? self.world.chunk_at(key) else fail STATUS_STALE_HANDLE
             return Owner.Chunk(w, x, z)
         }
         if owner == DATA_OWNER_WORLD {
@@ -1834,30 +1976,9 @@ impl HostV1 for ServiceHost {
             ok(v) => v,
             err(s) => return s,
         }
-        let plugin = self.plugin_of(ctx)
-        let ci = usize(ctx.slot())
-        if let writes = self.calls[ci]!.writes {
-            if let bytes = writes.lookup(plugin, o, lifetime, name) {
-                out = bytes
-                return i32.wrap(u64(out.len()))
-            }
-        }
-        if let root = self.calls[ci]!.root {
-            if let bytes = self.kept_write(root, plugin, o, lifetime, name) {
-                out = bytes
-                return i32.wrap(u64(out.len()))
-            }
-        }
-        if let r = self.region_of(ctx) {
-            let bound = self.calls[ci]!.guarded_player
-            let player = if owner == DATA_OWNER_PLAYER and bound == some(key) { bound } else { none }
-            if let bytes = self.pending.lookup(r, player, plugin, o, lifetime, name, self.calls[ci]!.command) {
-                out = bytes
-                return i32.wrap(u64(out.len()))
-            }
-        }
-        out = self.store.read(self.files, plugin, o, lifetime, name)
-        return i32.wrap(u64(out.len()))
+        let bound = self.calls[usize(ctx.slot())]!.guarded_player
+        let player = if owner == DATA_OWNER_PLAYER and bound == some(key) { bound } else { none }
+        return self.read_record(ctx, o, lifetime, name, player, mut out)
     }
 
     fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
@@ -1865,19 +1986,21 @@ impl HostV1 for ServiceHost {
             ok(v) => v,
             err(s) => return s,
         }
+        return self.write_record(ctx, o, lifetime, name, nbt)
+    }
+
+    fn player_data_read(mut self, ctx: CtxToken, uuid: PluginUuid, name: String, out: mut List<u8>) -> i32 {
+        let owner = Owner.Player(Uuid.new(i64.wrap(uuid.most), i64.wrap(uuid.least)))
         let plugin = self.plugin_of(ctx)
-        if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
-        let ci = usize(ctx.slot())
-        var writes: Pending? = none
-        if let c = mut self.calls[ci] {
-            writes = some(c.writes.take() ?? Pending.new())
-        }
-        let status = self.store.write(self.files, mut writes, plugin, o, lifetime, name, nbt)
-        if let c = mut self.calls[ci] {
-            c.writes = writes
-            c.dirty = true
-        }
-        return status
+        if not self.prepare_player_record(plugin, owner) { return STATUS_IO_ERROR }
+        return self.read_record(ctx, owner, LIFETIME_SAVED, name, none, mut out)
+    }
+
+    fn player_data_write(mut self, ctx: CtxToken, uuid: PluginUuid, name: String, nbt: List<u8>) -> i32 {
+        let owner = Owner.Player(Uuid.new(i64.wrap(uuid.most), i64.wrap(uuid.least)))
+        let plugin = self.plugin_of(ctx)
+        if not self.prepare_player_record(plugin, owner) { return STATUS_IO_ERROR }
+        return self.write_record(ctx, owner, LIFETIME_SAVED, name, nbt)
     }
 
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {

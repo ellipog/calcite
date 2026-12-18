@@ -5,7 +5,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{CPU_MARK, ClockTape}
@@ -19,10 +19,11 @@ import plugin.wasm.{WasmConfig}
 import protocol.chat.{ClientboundPlayerChat, FilterMask, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.common.{ClientboundTransfer, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
-import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.play.{ClientboundBlockUpdate, ClientboundBundleDelimiter, ClientboundCommandSuggestions, ClientboundLevelChunkWithLight, ClientboundPlayerPosition, ClientboundSetEntityData, ClientboundStartConfiguration, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
@@ -34,7 +35,7 @@ import server.network.{NET_EVENTS_PER_TICK, Network, origin_key}
 import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{hmac_sha256}
-import std.net.{Event, Ip, Net}
+import std.net.{Conn, Event, Ip, Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
@@ -42,11 +43,12 @@ import std.time.{Instant}
 import test.support.hostile.{Client, Rig, check_before, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.loopback
 import test.support.plugin_fixture.{case_workers, run_child, run_child_on, system_chats}
+import test.support.plugin_player_input_events.{input_events, input_events_child}
 import world.digging.{START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const MIXED: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -63,6 +65,24 @@ pub struct Mixed {
     quit_replace: QuitReplace
     quit_unset: QuitUnset
     quit_watch: QuitWatch
+    joined: Joined
+    started: Started
+    stopping: Stopping
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "started")
+}
+
+@on("server_stopping")
+pub fn stopping(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "stopping")
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "joined")
 }
 
 @on("player_move_block", priority: Priority.Early)
@@ -175,17 +195,26 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 // The net events' first handlers, native on the live server. The porter hooks nothing else, yet
 // its net calls read the directory.
 const PORTER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx, Player, STATUS_DENIED}
+import calcite.{AbiError, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "porter")
 pub struct Porter {
+    queries: Queries
     ping: Ping
     pardon: Pardon
     watch: Watch
     configured: Configured
+}
+
+pub struct Queries {}
+
+impl Part for Queries {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("porter:check"), 1u32 << PROTOCOL_STATE_LOGIN)
+    }
 }
 
 fn text(e: Event, name: str) -> String {
@@ -215,6 +244,10 @@ pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
 pub fn pardon(ctx: NetCtx, e: Event) ! AbiError {
     let name = text(e, "name")
     try ctx.log(LOG_LEVEL_INFO, "porter pre_auth {name} {try ctx.event_cancelled()}")
+    if name == "Carol" {
+        let raw: u64? = e.get("connection")
+        try ctx.custom_payload_send(Connection { raw: raw ?? 0 }, String("porter:check"), [1u8])
+    }
     if name == "Bob" { try Event.cancel(ctx, false) }
 }
 
@@ -440,9 +473,9 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 // or what it ran for; the completion of `msg slow` calls it 128 times as often, slow on every
 // call.
 const WARDEN: str = #"
-import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROTOCOL_STATE_PLAY, Player, RegionCtx}
-import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Part, Source, Text}
+import calcite.{AbiError, CALL_KIND_MESSAGE, Connection, GlobalCtx, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, NetCtx, PROTOCOL_STATE_PLAY, Player, RegionCtx}
+import calcite.attrs.{command, message, on, plugin}
+import calcite.kit.{Event, Part, Source, Text, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "warden")
@@ -456,6 +489,8 @@ pub struct Warden {
     completed: Completed
     broke: Broke
     ward: Ward
+    // Ahead of the payloads, which take every message call.
+    relayed: Relayed
     payloads: Payloads
 }
 
@@ -477,8 +512,29 @@ impl Part for Payloads {
         let said = String.from_utf8(data.copy()) ?? String("?")
         if let err(e) = waits(ctx, 1) { return some(e.code) }
         if let err(e) = ctx.log(LOG_LEVEL_INFO, "payload {said}") { return some(e.code) }
+        if said.starts_with("relay ") {
+            if let err(e) = relay(ctx, said) { return some(e.code) }
+        }
         return some(0)
     }
+}
+
+// A payload that starts with `relay`, handed to the region holding the player who sent it.
+fn relay(ctx: NetCtx, said: String) ! AbiError {
+    let player = try ctx.connection_player(Connection { raw: 0x0900000000000000 })
+    let m = Relayed { player: player.raw, text: said.copy() }
+    try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, Relayed.channel(), to_bytes(m.to_nbt()), 0)
+}
+
+@message(region: "arrived")
+pub struct Relayed {
+    player: u64
+    text: String
+}
+
+pub fn arrived(ctx: RegionCtx, m: Relayed) ! AbiError {
+    let name = try ctx.player_name(Player { raw: m.player })
+    try ctx.log(LOG_LEVEL_INFO, "relayed {name} {m.text}")
 }
 
 fn waits(ctx: NetCtx, times: i32) ! AbiError {
@@ -1247,6 +1303,31 @@ fn logged(rig: mut Rig) -> String {
     return lines.join(", ")
 }
 
+fn server_lifecycle(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.listens(EVENT_SERVER_STARTED) and host.listens(EVENT_SERVER_STOPPING), "missing lifecycle subscriptions")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "lifecycle-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    assert(logged(mut rig).is_empty(), "lifecycle callback before startup finished")
+    rig.server.server_started()
+    rig.server.server_started()
+    let started = logged(mut rig)
+    assert(started == "started", "startup callbacks: {started}")
+    assert(not rig.server.stopping())
+    stopped(mut rig)
+    rig.server.halt()
+    let stopping = logged(mut rig)
+    assert(stopping == "stopping", "shutdown callbacks: {stopping}")
+}
+
 fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {
     var w = Writer.new()
     write_packet(p, state, mut w)
@@ -1464,7 +1545,7 @@ fn forwarding(secret: String, name: String, address: String) -> List<u8> {
 // forwards `name` from `address`. Polls till the server closes the connection, or has read the
 // forwarded data and sends nothing more: the packet IDs the proxy got, and why the server closed
 // it, if it did. What earlier logins' connections still get is dropped.
-fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: String, address: String) -> (List<i32>, String?) {
+fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: String, address: String) -> (List<i32>, String?, Conn) {
     var send = List<u8>()
     framed(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake, mut send)
     framed(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login, mut send)
@@ -1502,7 +1583,7 @@ fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: 
                         let id = r.varint()!
                         ids.push(id)
                         // The proxy's query, which it answers with the player it forwards.
-                        if id == 4 {
+                        if id == 4 and not answered {
                             var answer = List<u8>()
                             framed(ServerboundCustomQueryAnswer { transaction_id: r.varint()!, payload: forwarding(secret.copy(), name.copy(), address.copy()) }, State.Login, mut answer)
                             net.write(c, answer)
@@ -1518,7 +1599,7 @@ fn login_behind(net: Net, server: mut Network, port: u16, secret: String, name: 
             }
         }
     }
-    return (ids, if closed { some(reason) } else { none })
+    return (ids, if closed { some(reason) } else { none }, mine)
 }
 
 // What the plugins logged since it was last asked.
@@ -1553,30 +1634,55 @@ fn velocity(dir: String) {
     var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir.copy(), "velocity"), true, true, some(secret.copy()))
     server.install_plugins(gate_host(dir.copy(), false))
     let port = server.listen("127.0.0.1", 0)!
-    let (ids, reason) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.7")
+    let (ids, reason, _) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.7")
     let told = reason ?? String("(open)")
     assert(ids == [4, 0] and told.contains("No Mallory"), "the proxy got {ids}: {told}")
     let said = plugin_lines(mut server)
     assert(said == "keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 203.0.113.7 true true", "behind Velocity: {said}")
     let keeper = server.driver.value!.host.find(String("keeper"))!
     if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
-    let (carol, closed) = login_behind(net, mut server, port, secret.copy(), "Carol", "203.0.113.7")
+    let (carol, closed, peer) = login_behind(net, mut server, port, secret.copy(), "Carol", "203.0.113.7")
     assert(carol == [4] and closed == none, "Carol, the keeper skipped: {carol} {closed ?? String()}")
     let skipped = plugin_lines(mut server)
     assert(skipped == "porter pre_auth Carol false, observe Carol 203.0.113.7 false true", "Carol, the keeper skipped: {skipped}")
     assert(not forwarded_logged(mut server, "Carol"), "Carol went on unasked")
     if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
-    let (dave, throttled) = login_behind(net, mut server, port, secret.copy(), "Dave", "203.0.113.7")
+    let (dave, throttled, _) = login_behind(net, mut server, port, secret.copy(), "Dave", "203.0.113.7")
     let dave_told = throttled ?? String("(open)")
     assert(dave == [4, 0] and dave_told.contains("too soon"), "Dave, from Carol's address: {dave} {dave_told}")
     let daves = plugin_lines(mut server)
     assert(daves == "porter pre_auth Dave false, observe Dave 203.0.113.7 false true", "Dave, the keeper skipped: {daves}")
     if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
-    let (mallory, refused) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.8")
+    let (mallory, refused, _) = login_behind(net, mut server, port, secret.copy(), "Mallory", "203.0.113.8")
     assert(mallory == [4] and refused == none, "Mallory, from another address: {mallory} {refused ?? String()}")
     let mallorys = plugin_lines(mut server)
     assert(mallorys == "porter pre_auth Mallory false, observe Mallory 203.0.113.8 false true", "Mallory, the keeper skipped: {mallorys}")
     server.tick(50000000)
+    var events = List<Event>()
+    var frames = FrameReader.new()
+    var queries = 0
+    for _ in 0..30 {
+        net.poll(1000, mut events)
+        for e in events {
+            if server.handle(e, 50000000) { continue }
+            if let Event.Received(conn) = e {
+                var data = List<u8>()
+                _ = net.read(conn, mut data)
+                if conn != peer { continue }
+                frames.push(data)
+                while let body = frames.next()! {
+                    var reader = Reader.new(body)
+                    if reader.varint()! == ClientboundCustomQuery.id(State.Login) {
+                        let query = ClientboundCustomQuery.read(mut reader)!
+                        assert(query.channel.to_string() == "porter:check" and query.payload == [1u8])
+                        queries += 1
+                    }
+                }
+            }
+        }
+        if queries > 0 { break }
+    }
+    assert(queries == 1, "Carol's retry sent {queries} queries")
     let asked = plugin_lines(mut server)
     assert(asked == "keeper pre_auth Carol false, porter pre_auth Carol false, observe Carol 203.0.113.7 false true, keeper pre_auth Mallory false, porter pre_auth Mallory true, observe Mallory 203.0.113.8 true true", "asked again: {asked}")
     var carol_on = false
@@ -1590,7 +1696,7 @@ fn velocity(dir: String) {
     assert(mallory_told, "Mallory's refusal after her wait isn't logged")
     // Carol's wait over, a login from her address may wait again.
     if let d = mut server.driver.value { d.host.force_clock(keeper, some(Clocked { ms: 0 })) }
-    let (erin, ended) = login_behind(net, mut server, port, secret.copy(), "Erin", "203.0.113.7")
+    let (erin, ended, _) = login_behind(net, mut server, port, secret.copy(), "Erin", "203.0.113.7")
     assert(erin == [4] and ended == none, "Erin, after Carol's wait: {erin} {ended ?? String()}")
     let erins = plugin_lines(mut server)
     assert(erins == "porter pre_auth Erin false, observe Erin 203.0.113.7 false true", "Erin, the keeper skipped: {erins}")
@@ -1619,6 +1725,61 @@ fn turned_away(rig: mut Rig, name: str) -> String {
         if e.message.starts_with("Disconnecting {name}") { said = e.message.copy() }
     }
     return said
+}
+
+fn reconnect_churn(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], fault_limit: 5, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 5
+    var host = PluginHost.start(settings, [])
+    let zeta = host.find(String("zeta"))!
+    host.use_set_clock()
+    assert(host.set_call_time("zeta", 0, 2000000))
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "churn-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..3 {
+        var peers = List<usize>()
+        for name in ["Steve", "Alex", "Sam"] {
+            peers.push(rig.configure(String(name)))
+        }
+        for at in peers {
+            assert(rig.clients[at].finished and not rig.clients[at].closed)
+            rig.clients[at].state = State.Play
+            rig.send(at, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        }
+        rig.tick()
+        let joins = logged(mut rig)
+        assert(joins == "joined, joined, joined", "a join was skipped or faulted: {joins}")
+        let before = rig.server.driver.value!.host.plugins[zeta].guard.calls
+        for at in peers {
+            rig.net.close(rig.clients[at].conn)
+            rig.clients[at].closed = true
+        }
+        rig.settle()
+        rig.tick()
+        let calls = rig.server.driver.value!.host.plugins[zeta].guard.calls - before
+        let faults = rig.server.driver.value!.host.plugins[zeta].guard.faults
+        assert(calls == 3 * u64(peers.len()) and faults == 0 and rig.server.driver.value!.host.plugins[zeta].enabled, "quit callbacks: {calls}, faults: {faults}")
+        _ = logged(mut rig)
+    }
+    if let d = mut rig.server.driver.value { assert(d.host.set_call_time("zeta", 0, 6000000)) }
+    for _ in 0..5 {
+        let at = rig.configure("Steve")
+        assert(rig.clients[at].finished and not rig.clients[at].closed)
+        rig.clients[at].state = State.Play
+        rig.send(at, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        rig.tick()
+        rig.net.close(rig.clients[at].conn)
+        rig.clients[at].closed = true
+        rig.settle()
+        rig.tick()
+    }
+    if let d = mut rig.server.driver.value {
+        assert(d.host.plugins[zeta].guard.faults == 5 and not d.host.plugins[zeta].enabled, "slow lifecycle callbacks did not disable the plugin")
+        d.host.shutdown()
+    }
 }
 
 // The answer to the client at `c` asking for suggestions for `command`: where they start, how
@@ -1871,12 +2032,12 @@ fn usher_behind(dir: String) {
     for i in 0..cap {
         let name = "Early{i}"
         let address = "203.0.113.{20 + i}"
-        let (ids, closed) = login_behind(net, mut rig.server, port, secret.copy(), name, address)
+        let (ids, closed, _) = login_behind(net, mut rig.server, port, secret.copy(), name, address)
         assert(ids == [4] and closed == none, "{name}: {ids} {closed ?? String()}")
         asked.push("login {name} {address} false false")
     }
     for (name, address) in [("Ann", "203.0.113.7"), ("Bob", "203.0.113.7"), ("Cy", "203.0.113.8")] {
-        let (ids, closed) = login_behind(net, mut rig.server, port, secret.copy(), name, address)
+        let (ids, closed, _) = login_behind(net, mut rig.server, port, secret.copy(), name, address)
         assert(ids == [4] and closed == none, "{name}: {ids} {closed ?? String()}")
     }
     now += 50000000
@@ -1894,7 +2055,7 @@ fn usher_behind(dir: String) {
     now += 50000000
     rig.server.tick(now)
     _ = rig.server.take_logs()
-    let (wanda, closed) = login_behind(net, mut rig.server, port, secret.copy(), "Wanda", "203.0.113.40")
+    let (wanda, closed, _) = login_behind(net, mut rig.server, port, secret.copy(), "Wanda", "203.0.113.40")
     assert(wanda == [4] and closed == none, "Wanda: {wanda} {closed ?? String()}")
     now += 50000000
     rig.server.tick(now)
@@ -2279,6 +2440,18 @@ fn flooded(dir: String) {
     unharmed(rig, "a flood of payloads")
     repaid(mut rig)
     _ = warden_lines(mut rig)
+    // A payload's handler hands it to the region holding the player who sent it, which gets it at
+    // a barrier after the call.
+    rig.clients[steve].send(net, packet(ServerboundCustomPayload { channel: Identifier { namespace: String("warden"), path: String("ward") }, payload: "relay hello".to_bytes() }, State.Play))
+    rig.settle()
+    var relayed = List<String>()
+    for _ in 0..4 {
+        rig.tick()
+        relayed.extend(warden_lines(mut rig))
+    }
+    assert(counted(relayed, "relayed ") == 1 and relayed.contains(String("relayed Steve relay hello")), "relayed payloads: {relayed}")
+    repaid(mut rig)
+    _ = warden_lines(mut rig)
     // A completion slow on every call, four times the budget: each that runs is a fault, and the
     // fifth disables the warden. Steve owes what each ran past his quarter, so his next waits
     // some ticks.
@@ -2524,7 +2697,7 @@ fn chat_watches(prebuilt: String?, publish: String?) {
             copy_dir_all(plugins, join(root.copy(), key))!
             remove_dir_all(dir)!
         } else {
-            run_child("plugin_events", "CALCITE_EVENT_CHAT_DIR", dir)
+            run_child("plugin_packet_events", "CALCITE_EVENT_CHAT_DIR", dir)
             println("{key} ok")
         }
     }
@@ -2626,7 +2799,7 @@ fn criers(prebuilt: String?, publish: String?) {
         let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-        build(dir.copy(), calx, "crier", CRIER, "protocol = [778]", false, caps: "\"events\", \"raw_packets\"")
+        build(dir.copy(), calx, "crier", CRIER, "protocol = [779]", false, caps: "\"events\", \"raw_packets\"")
     }
     if let root = publish {
         copy_dir_all(plugins, join(root.copy(), "crier"))!
@@ -2764,14 +2937,14 @@ fn handshake_watches(prebuilt: String?, publish: String?) {
             let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
             make_dir_all(plugins.copy())!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-            build(dir.copy(), calx, "handshake_watch", HANDSHAKE_WATCH, "protocol = [778]", wasm, caps: "\"raw_packets\"")
+            build(dir.copy(), calx, "handshake_watch", HANDSHAKE_WATCH, "protocol = [779]", wasm, caps: "\"raw_packets\"")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), name))!
         } else {
-            run_child("plugin_events", "CALCITE_EVENT_HANDSHAKE_DIR", dir.copy(), true)
+            run_child("plugin_packet_events", "CALCITE_EVENT_HANDSHAKE_DIR", dir.copy(), true)
             for threads in [1usize, 4] {
-                run_child_on("plugin_events", "CALCITE_EVENT_HANDSHAKE_REPLAY_DIR", dir.copy(), threads, true)
+                run_child_on("plugin_packet_events", "CALCITE_EVENT_HANDSHAKE_REPLAY_DIR", dir.copy(), threads, true)
             }
             println("{kind} handshake cap and replay on 1 and 4 workers ok")
         }
@@ -2946,16 +3119,16 @@ fn censors(prebuilt: String?, publish: String?) {
         let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-        build(dir.copy(), calx, "censor", CENSOR, "protocol = [778]", false, caps: "\"raw_packets\"")
+        build(dir.copy(), calx, "censor", CENSOR, "protocol = [779]", false, caps: "\"raw_packets\"")
     }
     if let root = publish {
         copy_dir_all(plugins, join(root.copy(), "censor"))!
         remove_dir_all(dir)!
         return
     }
-    run_child("plugin_events", "CALCITE_EVENT_CENSOR_DIR", dir.copy(), true)
+    run_child("plugin_packet_events", "CALCITE_EVENT_CENSOR_DIR", dir.copy(), true)
     for threads in [1usize, 4] {
-        run_child_on("plugin_events", "CALCITE_EVENT_CENSOR_REPLAY_DIR", dir.copy(), threads, true)
+        run_child_on("plugin_packet_events", "CALCITE_EVENT_CENSOR_REPLAY_DIR", dir.copy(), threads, true)
     }
     remove_dir_all(dir)!
     println("packet interceptions ok")
@@ -3282,18 +3455,18 @@ fn heralds(prebuilt: String?, publish: String?) {
         let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-        build(dir.copy(), calx, "herald", HERALD, "protocol = [778]", false, caps: "\"events\", \"raw_packets\", \"modded_clients\", \"commands\", \"virtual\"")
+        build(dir.copy(), calx, "herald", HERALD, "protocol = [779]", false, caps: "\"events\", \"raw_packets\", \"modded_clients\", \"commands\", \"virtual\"")
     }
     if let root = publish {
         copy_dir_all(plugins, join(root.copy(), "herald"))!
         remove_dir_all(dir)!
         return
     }
-    run_child("plugin_events", "CALCITE_EVENT_HERALD_DIR", dir.copy(), true)
+    run_child("plugin_packet_events", "CALCITE_EVENT_HERALD_DIR", dir.copy(), true)
     for threads in [1usize, 4] {
-        run_child_on("plugin_events", "CALCITE_EVENT_HERALD_REPLAY_DIR", dir.copy(), threads, true)
+        run_child_on("plugin_packet_events", "CALCITE_EVENT_HERALD_REPLAY_DIR", dir.copy(), threads, true)
     }
-    run_child("plugin_events", "CALCITE_EVENT_HERALD_SPIN_DIR", dir.copy(), true)
+    run_child("plugin_packet_events", "CALCITE_EVENT_HERALD_SPIN_DIR", dir.copy(), true)
     remove_dir_all(dir)!
     println("clientbound interceptions ok")
 }
@@ -3312,7 +3485,7 @@ fn gates(prebuilt: String?, publish: String?) {
         // As the WASM event checks decide, so the workers have Wasmtime where it's WASM.
         let wasm = which("wasm-ld") != none and (variable("CALCITE_WASMTIME") != none or variable("CI") != none)
         if not wasm { println("the net events' keeper runs native: need wasm-ld and Wasmtime") }
-        build(dir.copy(), calx.copy(), "porter", PORTER, "", false)
+        build(dir.copy(), calx.copy(), "porter", PORTER, "", false, caps: "\"events\", \"modded_clients\"")
         build(dir.copy(), calx, "keeper", KEEPER, "[dependencies]\nporter = \"*\"", wasm)
     }
     if let root = publish {
@@ -3329,21 +3502,71 @@ fn gates(prebuilt: String?, publish: String?) {
     println("net events ok")
 }
 
-pub fn main() {
+fn packet_event_child() -> bool {
+    if let dir = variable("CALCITE_INPUT_EVENTS_DIR") {
+        input_events_child(dir)
+        return true
+    }
     if let dir = variable("CALCITE_EVENT_HANDSHAKE_DIR") {
         handshake_watched(dir)
-        return
+        return true
     }
     if let dir = variable("CALCITE_EVENT_HANDSHAKE_REPLAY_DIR") {
         handshake_replayed(dir)
-        return
+        return true
     }
     if let dir = variable("CALCITE_EVENT_CHAT_DIR") {
         chat_watch(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_CENSOR_DIR") {
+        censored(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_CENSOR_REPLAY_DIR") {
+        censor_replayed(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_DIR") {
+        heralded(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_REPLAY_DIR") {
+        herald_replayed(dir)
+        return true
+    }
+    if let dir = variable("CALCITE_EVENT_HERALD_SPIN_DIR") {
+        herald_spun(dir)
+        return true
+    }
+    return false
+}
+
+fn packet_events(prebuilt: String?, publish: String?) {
+    handshake_watches(prebuilt.copy(), publish.copy())
+    censors(prebuilt.copy(), publish.copy())
+    heralds(prebuilt.copy(), publish.copy())
+    chat_watches(prebuilt.copy(), publish.copy())
+    input_events(prebuilt, publish)
+}
+
+pub fn run_packet_events() {
+    if packet_event_child() { return }
+    packet_events(variable("CALCITE_EVENT_FIXTURES"), none)
+    println("ok")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EVENT_CHURN_DIR") {
+        reconnect_churn(dir)
         return
     }
     if let dir = variable("CALCITE_EVENT_NATIVE_DIR") {
         exercise(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_LIFECYCLE_DIR") {
+        server_lifecycle(dir)
         return
     }
     if let dir = variable("CALCITE_EVENT_LIVE_DIR") {
@@ -3386,26 +3609,6 @@ pub fn main() {
         crier_replayed(dir)
         return
     }
-    if let dir = variable("CALCITE_EVENT_CENSOR_DIR") {
-        censored(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_CENSOR_REPLAY_DIR") {
-        censor_replayed(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HERALD_DIR") {
-        heralded(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HERALD_REPLAY_DIR") {
-        herald_replayed(dir)
-        return
-    }
-    if let dir = variable("CALCITE_EVENT_HERALD_SPIN_DIR") {
-        herald_spun(dir)
-        return
-    }
     hook_sets()
     origins()
     client_budget()
@@ -3446,6 +3649,8 @@ pub fn main() {
             let child = Command.new(current_exe()).arg("plugin_events").env("CALCITE_EVENT_NATIVE_DIR", dir.copy()).output()!
             assert(child.status.success(), "{child.text()}{child.error_text()}")
         }
+        run_child("plugin_events", "CALCITE_EVENT_LIFECYCLE_DIR", dir.copy(), true)
+        run_child("plugin_events", "CALCITE_EVENT_CHURN_DIR", dir.copy(), true)
         remove_dir_all(dir)!
         println(if wasm { "WASM events ok" } else { "native events ok" })
     }
@@ -3453,9 +3658,8 @@ pub fn main() {
     ushers(prebuilt.copy(), publish.copy())
     wardens(prebuilt.copy(), publish.copy())
     criers(prebuilt.copy(), publish.copy())
-    handshake_watches(prebuilt.copy(), publish.copy())
-    censors(prebuilt.copy(), publish.copy())
-    heralds(prebuilt.copy(), publish.copy())
-    chat_watches(prebuilt.copy(), publish.copy())
+    if publish != none {
+        packet_events(prebuilt, publish)
+    }
     println("ok")
 }

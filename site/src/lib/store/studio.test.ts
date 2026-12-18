@@ -41,6 +41,7 @@ import {
 	listOf,
 	mediaSrc,
 	moved,
+	moveGallery,
 	profile,
 	profileOf,
 	profileProblems,
@@ -107,6 +108,16 @@ function upload(over: Partial<Upload> = {}): Upload {
 }
 
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
+
+test('draft translations round-trip as optional bundle metadata', () => {
+	const translated = draft({ translations: { ja: { name: ' お茶 ', description: '# お茶' }, es: { summary: ' ' } } });
+	const fields = fieldsOf(translated);
+	assert.deepEqual(fields.translations, { ja: { name: 'お茶', description: '# お茶' } });
+	assert.deepEqual(draftOf({ ...fields, id: translated.id, revision: 1 })?.translations, fields.translations);
+	assert.match(directoryToml(translated), /translations_file = "assets\/translations\.json"/);
+	assert.doesNotMatch(directoryToml(draft()), /translations_file/);
+	assert.deepEqual(draftOf({ id: translated.id, revision: 1 })?.translations, {});
+});
 
 function media(over: Partial<MediaItem>): MediaItem {
 	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, focus: 50, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
@@ -186,6 +197,7 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+	assert.deepEqual(moveGallery([...g, { ...g[0], sha256: '3' }], 0, 2), ['1', '3', '2']);
 });
 
 test('a banner crop counts as saved only once the directory takes it', async () => {
@@ -369,8 +381,8 @@ test('a draft makes the [directory] table packaging.md describes', () => {
 			'description_file = "assets/description.md"',
 			'',
 			'[[directory.compatibility]]',
-			'mc_version = "26.4"',
-			'protocol = 778',
+			'mc_version = "26.4.1"',
+			'protocol = 779',
 			'calcite_version = "0.1.0"',
 			'players = "no_client_install"',
 			'',

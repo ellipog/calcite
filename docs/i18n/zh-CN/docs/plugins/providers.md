@@ -134,7 +134,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 当不再有插件替换某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。只是某种类型的包装发生变化时，什么也不会放弃，因为它的 goal 仍在运行。插件给予的效果会保留，与 `/effect give` 相同。
 
-这两种调用都不能调用服务：`service_call` 返回 `denied`。
+`sense` 和 `act` 可以调用[只读查询服务](services.md)。普通服务返回 `denied`。
 
 ### 包装 {#wraps}
 
@@ -325,7 +325,9 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 - `damage`，操作 0，在攻击生效后调用。它用小端序 `f32` 回答留给伤害吸收和生命值的伤害。
 - `knockback`，操作 3，在攻击每次推开受击者时调用：受伤本身的推开、攻击的额外推开、横扫攻击的推开、弹射物因其武器造成的推开，以及攻击被玩家的盾牌挡下一部分时玩家受到的推开。爆炸也会为它推开的每个活着的实体询问这个操作。输入中的 `KnockbackIn` 说明这是哪种推开、力度多大、受击者能抵抗多少以及推开的方向；原版随机抽取的方向已经抽好。它用 `Vec3` 回答受击者的新速度。
 
-`attack_strength`，即操作 1，可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+操作 1 `attack_strength` 仅在玩家近战时调用，时机在目标进入受伤流程之前。它按攻击者匹配 `minecraft:player` 调用链，而不按受击者的类型匹配。`damage` 替换计算好的基础伤害，横扫伤害也使用这个值；单独计算的附魔伤害仍遵循原版。`sweep` 和 `critical` 分别覆盖横扫和暴击判定。生物近战不调用此操作。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+
+操作 4 `shield` 在格挡资格检查后、物品磨损前使用防御方玩家的链。它可以更改格挡伤害和禁用的基础时长。磨损、攻击方反应、推力、冷却和声音仍由服务器处理。
 
 每个操作运行被击中类型的链：先是它的包装，包括类型上的和 `*` 上的，`priority` 最高者在前，其次是先加载的插件；然后是一个替换：有覆盖该操作的、对该类型本身的声明时从中选出，没有则从 `*` 的声明中选出，按[谁胜出](#who-wins)所述；最后是原版。`plugins/overrides.toml` 中的 `[combat]` 为某个类型或 `*` 指定替换，如 `"minecraft:zombie" = "tough"`。没有插件声明该类型本身时，对该类型的指定从 `*` 的声明中选择；`*` 的指定不适用于其插件另行声明的类型。一层只把操作传下去一次，用它的部件的 `call_next` 或 `call_vanilla` 二者之一，并传入该操作的完整输入，无论是否修改过。第二次调用返回 `wrong_phase`。原版的回答只根据这份输入算出，因此包装可以通过改变传下去的内容来改变一次攻击。`@override` 上的 `ops:` 或 `provider_claim_ops` 会把声明限制在部分操作上，每个操作为 `1 << op`。对于其他操作，链的运行就像该声明不存在一样。
 
@@ -383,6 +385,14 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 委托给原版只返回标记，不会修改世界。服务端仅应用一次最终结果，调用失败或结果无效时使用原版行为。区块后处理、气泡柱、熔岩随机刻和推动实体的水流不会调用此提供者。
 
+## 路径搜索 {#pathfinding}
+
+调用 `provider_call_vanilla`，或在最后一项声明中调用 `provider_call_next`，会返回单个零字节作为原版标记，而不是路径。插件可以转发或替换该标记，但不能查看或修改原版路径。调用链返回后，如果最终结果是该标记、调用发生故障或结果无效，服务端才执行一次不应用自定义代价的原版搜索。有效的替换结果不会触发搜索。`node_cost` 只为未被 `find_path` 拦截的搜索定价。
+
+以替换或包装模式为一种生物声明 `pathfinding`。用 `provider_claim_ops` 选择 `find_path`、`node_cost` 或两者。`find_path` 接收连续的一条或多条 `BlockPos` 目标记录，不含数量字段。替换路径采用与最后一个路径点曼哈顿距离最近的目标，距离相同时选择输入中靠前的目标。`node_cost` 仍只适用于单目标搜索。
+
+`find_path` 返回按顺序排列的 `BlockPos` 路径点；没有路径时返回空结果。`node_cost` 替换候选节点的原版惩罚值。负值会阻止经过该节点。要委托处理，请传入原始输入调用 `provider_call_next` 或 `provider_call_vanilla`。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
@@ -393,8 +403,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
-| `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
+| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然生成器和特殊生成器。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`、4 `shield` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 由服务器控制且已被提供器声明的生物在碰撞前的移动。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水和熔岩的计划扩散。见[流体规则](#fluid-rules)。 |
@@ -407,9 +417,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
+当前已路由：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed`、`random_tick` 和 `redstone_power` 会被调用。
 
-为 `spawning` 的 `natural` 声明 `minecraft:monster` 等带命名空间的生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。仅在类别满足条件或特殊生成到期时调用。上限只读。两种操作均返回二进制 NBT 列表（空列表阻止本次生成），或返回字节 `0` 交给原版。委托返回该标记，不会在调用中生成实体。刷怪笼、试炼刷怪笼、矿车、袭击及区块生成时的刷怪不在此范围内。
+为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。矿车及区块生成时的刷怪不在此范围内。
+
+为 `raid_wave` 认领 `minecraft:raid`。服务器选定方块后、抽取组成前调用一次。委托返回原版标记，而不是抽取的生物。跳过计作一波，下一波仍按正常倒计时。服务器按类型、难度、波次和额外波次状态的上限验证整个列表，包含服务器添加并安排骑乘的骑手。位置位于选定方块内，高度与原版一致。袭击状态、首领栏、征兆、队长、袭击者追踪和波次计数仍由服务器管理。
 
 替换巡逻队时，首个通过检查的掠夺者担任队长，服务器按原版方式初始化这些掠夺者。替换行商时，服务器为每个通过检查的行商设置家园、为它牵引的两只羊驼寻找生成位置，并重置行商生成概率。
 

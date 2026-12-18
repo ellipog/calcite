@@ -70,6 +70,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
+| `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
+| `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
 
 ## プレイヤーの変更 {#changing-a-player}
 
@@ -79,12 +81,18 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールドは `stale_handle`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_heal(player, amount)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーを現在の最大体力まで回復する。`world_write` が必要。変更は通常の体力パケットで通知される。`item_consumed` から呼び出せる。 | 負の値や有限でない値は `bad_argument`。死亡したプレイヤーは復活しない。 |
+| `player_give_experience(player, points)` | 呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <プレイヤー> <ポイント> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。負の `points` は 0 を下限として減らします。`world_write` が必要です。 | ここにいないかエンティティを持たないプレイヤーには `stale_handle` または `not_found`。 |
+| `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 
 まだホストにないもの：`player_kick`。これは `unsupported` を返します。
+
+## プレイヤーの BAN {#player-bans}
+
+グローバルコマンドやスケジュール済みコールバックでは、`moderation` 権限で `player_ban_create` を使って UUID でプレイヤーを BAN できます。一時 BAN の期限が切れた後は、最初のログインから残りのアクセスチェックへ進みます。`player_ban_read` で有効な BAN を読み取り、そのエントリートークンを `player_ban_pardon` に渡すと、同じ BAN がまだ有効な場合に限り解除できます。
 
 ## チーム、プレフィックス、OP レベル {#teams-prefixes-and-operator-levels}
 
@@ -97,9 +105,19 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `team_format(team, color, prefix, suffix)` | チームの色（0 から 15、リセットは -1）と、メンバーの名前の前後に付けるマークアップを設定します。ほかのチームオプションは変わりません。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前、範囲外の色、または 256 バイトを超えるプレフィックスやサフィックスは `bad_argument`。 |
 | `player_set_team(player, team)` | プレイヤーをチームに移動します。`""` の場合はチームから外します。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前は `bad_argument`。オンラインでないプレイヤーは `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
+
+`player_prefix(player)` は、プレイヤーのスナップショットからプラグインの有効な接頭辞を NBT テキストコンポーネントとして読み取ります。スコアボードのチームやキュー内の変更は含みません。`[AFK]` のような一時的な接頭辞には、`virtual` 権限で `player_set_prefix_layer(player, prefix)` を使います。新しいレイヤーほど先に表示され、基本の接頭辞が最後になります。レイヤーを更新しても順番は変わらず、`""` で自分のレイヤーだけを解除できます。切断時、プラグインのアンロード時、または再読み込み成功時にレイヤーは削除されます。
 | `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |
 | `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
 
 `session_op` は、信頼されたプラグインであっても、要求しただけでは付与されません。サーバー管理者が `plugins/capabilities.toml` で付与します。
+
+## タイトル、満腹度、本
+
+ABI 1.1 の `player_send_title` は表示時間（ティック）、サブタイトル、タイトルの順に送信します。テキストには NBT コンポーネントを使い、空のバイト列を渡した行は変更しません。`player_clear_title` は両方を消し、表示時間を初期値に戻すこともできます。
+
+`player_food` は満腹度（0～20）と隠し満腹度（0～満腹度）を返します。同じ呼び出し内での変更も反映します。`player_set_food` には `world_write` が必要です。クライアントと同期しますが、疲労度は変更しません。
+
+`virtual` 権限があれば、`player_open_book` は NBT の署名済みの本をインベントリを変えずに開きます。ページ移動や閉じる操作はサーバーに通知されません。操作を確認するには[ダイアログ](virtual-objects.md)を使います。
 
 リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。

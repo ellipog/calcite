@@ -11,7 +11,7 @@ import plugin.notices.{entries}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{SidecarPin, WASMTIME_VERSION, locate, pin_for, this_target}
 import server.i18n.{Locale}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -148,8 +148,7 @@ fn exercise(dir: String, wasm: List<u8>) -> String? {
     bundle(settings.dir, "portable", wasm, none)
     var disabled = PluginHost.start(settings.copy(), [])
     let notices = disabled.take_notices()
-    // NoRuntime lists the bundle's native targets. This one has none.
-    check(disabled.load_order.is_empty() and notices.contains(Notice.Refused("portable", Problem.NoRuntime(""))), "no bundle runtime: {notices}")
+    check(disabled.load_order.is_empty() and notices.contains(Notice.Refused("portable", Problem.NoBundleBuild(target(), ["plugin.wasm"]))), "no bundle runtime: {notices}")
     disabled.shutdown()
 
     let library = test_library() else return none
@@ -157,6 +156,7 @@ fn exercise(dir: String, wasm: List<u8>) -> String? {
     bundle(settings.dir, "foreign", wasm, some("{other}.dll"))
     bundle(settings.dir, "matching", wasm, some("{target()}.{native_ext()}"))
     settings.wasm = some(WasmConfig { library: some(library.copy()) })
+    settings.require_trusted = true
     settings.budgets.tick_ms = 500
     var host = PluginHost.start(settings.copy(), [])
     let startup = host.take_notices()
@@ -222,6 +222,27 @@ fn count_native(notices: List<Notice>) -> List<String> {
     return out
 }
 
+fn deep_bundles(dir: String, builds: Builds, library: String) {
+    var deep = dir.copy()
+    while deep.utf16_len() < 260 {
+        deep = join(deep, "nested-plugin-directory-123456789012")
+    }
+    var settings = settings_at(deep, "bundles", library)
+    if os() == "windows" {
+        check(settings.dir.utf16_len() > 260, "the Windows plugins directory must exceed MAX_PATH")
+    }
+    settings.trusted = ["nativeonly"]
+    package(settings.dir.copy(), "nativeonly", none, some(builds.native.copy()))
+    package(settings.dir.copy(), "portable", some(builds.wasm.copy()), none)
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    check(host.load_order == [String("nativeonly"), String("portable")], "deep bundles must load: {startup}")
+    runs(mut host, "nativeonly", "native", true, 1)
+    runs(mut host, "portable", "wasm", false, 0)
+    host.shutdown()
+    println("ok deeply nested native and WASM bundles")
+}
+
 // `wasm-plugins` (CAL-2091). Without it, a bundle with this system's native library runs it,
 // trusted, with its data pack, and is refused untrusted. Naming it runs its `plugin.wasm`
 // instead, trusted or not, its grants as they were, and a reload agrees. `*` runs every bundle
@@ -235,6 +256,13 @@ fn forced(dir: String, builds: Builds, library: String) {
     package(plain.dir.copy(), "matching", wasm.copy(), native.copy())
     package(plain.dir.copy(), "kept", wasm.copy(), native.copy())
     plain.trusted = ["kept"]
+    var automatic = PluginHost.start(plain.copy(), [])
+    runs(mut automatic, "matching", "wasm", false, 0)
+    runs(mut automatic, "kept", "native", true, 1)
+    automatic.shutdown()
+
+    plain.require_trusted = true
+    plain.cache = join(dir.copy(), "plain-strict-cache")
     var host = PluginHost.start(plain, [])
     let first = host.take_notices()
     check(first.contains(Notice.Refused("matching", Problem.UntrustedBinary)) and host.load_order == [String("kept")], "untrusted native with no wasm-plugins: {first}")
@@ -248,6 +276,7 @@ fn forced(dir: String, builds: Builds, library: String) {
     package(named.dir.copy(), "kept", wasm.copy(), native.copy())
     named.trusted = ["kept"]
     named.wasm_only = ["matching", "missing", "kept"]
+    named.require_trusted = true
     host = PluginHost.start(named, [])
     let second = host.take_notices()
     check(host.load_order.len() == 2 and count_native(second).is_empty(), "both named bundles load: {second}")
@@ -292,6 +321,16 @@ fn forced(dir: String, builds: Builds, library: String) {
     all.trusted = ["nativeonly", "loose"]
     all.wasm_all = true
     all.wasm_only = ["loose"]
+    var default_native = PluginHost.start(all.copy(), [])
+    runs(mut default_native, "closed", "native", false, 0)
+    let warnings = default_native.take_notices().filter(|n| n == Notice.AutoNative("closed"))
+    check(warnings.len() == 1, "the auto-loaded native plugin warns once: {warnings}")
+    let lines = entries(warnings[0].copy(), Locale.En, 0, 0)
+    check(lines.len() == 1 and lines[0].message.contains("without a sandbox") and lines[0].message.contains("require-trusted-plugins=true"), "native warning: {lines}")
+    default_native.shutdown()
+
+    all.require_trusted = true
+    all.cache = join(dir.copy(), "all-strict-cache")
     host = PluginHost.start(all, [])
     let third = host.take_notices()
     check(third.contains(Notice.Refused("loose", Problem.NoWasmBuild)), "a named plugin with no plugin.wasm: {third}")
@@ -307,6 +346,7 @@ pub fn main() {
     if let dir = variable("CALCITE_WASM_BUNDLE_CHILD") {
         let builds = build(dir.copy(), variable("CALX")!)
         if let library = exercise(dir.copy(), builds.wasm.copy()) {
+            deep_bundles(dir.copy(), builds.copy(), library.copy())
             forced(dir, builds, library)
         }
         return

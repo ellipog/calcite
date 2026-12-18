@@ -27,8 +27,10 @@ The offline Ed25519 root signs `keys.json`. The VPS holds a separate online key 
 
 4. Store two encrypted offline copies of `root.pem` and the updated `dropped.txt` on separate media. Verify you can unlock and read both before distributing the list. Keep the latest signed `keys.json` with the ledger for the next ceremony. On renewal pass the last list as `--previous`, increment the sequence, and back up the updated ledger again before distribution. Never start a new ledger or reuse the first-list command for renewal.
 
+Set a calendar reminder 14 days before the earlier of the signed list's `expires` and the active online key's `not_after`. Reset it whenever a new list is installed.
+
 ## Install the public material
 
 - Take only the signed `keys.json` and the root public material (ID and 64 lowercase hex digits) off the offline machine. Compare the public hex with the offline output before using it.
 - On the VPS, set `STORE_DIRECTORY_ID=official`, install `keys.json` at `/var/lib/calcite-store/directory/config/keys.json`, and write one line to `/var/lib/calcite-store/trusted-root`: the root ID, a space, and the root public hex. Keep the online private key at the path used above. Follow the Store deploy ownership instructions and run health.
-- In [`official_directory()`](../src/plugin/directory_index.calx), replace the empty pin list with `[(String("official-root-1"), String("ROOT_PUBLIC_HEX"))]`, substituting the actual root public hex. Commit only the public pin. Verify the built Calcite client trusts the signed index and fetches a known release from the official download origin before announcing it.
+- Check that the root ID and public hex match the pin in [`official_directory()`](../src/plugin/directory_index.calx). The initial root ID is `official-root-1`. Commit only public key material if the pin changes. Verify the built Calcite client trusts the signed index and fetches a known release from the official download origin before announcing it.

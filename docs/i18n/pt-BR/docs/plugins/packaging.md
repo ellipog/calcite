@@ -11,6 +11,10 @@ Emita uma chave de criador em uma conta autenticada no diretório. Clientes HTTP
 
 Crie um rascunho privado com `create_project` e consulte a revisão atual com `get_project` antes de editar ou enviar. Use `upload_release` com um arquivo em Base64 ou `upload_file` no stdio com apenas o nome de um arquivo `.calcite`. O rascunho não reserva o ID do plugin nem altera a ficha assinada.
 
+Use `update_project` para editar o nome, o resumo, a descrição em Markdown, a categoria, as tags, os links e as traduções (`en`, `zh`, `ja`, `es`, `pt`). `delete_project` exclui um rascunho privado, não uma versão publicada. Consulte o estado da revisão e os comentários com `list_releases`, `get_release` e `list_events`. Só um administrador da Loja pode aprovar ou publicar uma versão.
+
+Após a aprovação da primeira versão, use `list_media` para consultar os hashes e o estado de revisão dos arquivos. Envie um ícone (`icon`), uma imagem de galeria (`gallery`) ou um trailer (`trailer`) com `upload_media`. Informe uma `url` HTTPS pública e direta (sem redirecionamentos) ou uma string `base64`. Imagens da galeria precisam de texto `alt`. Esses arquivos também passam por revisão. Um novo ícone ou trailer substitui o anterior após a aprovação. Para trocar uma imagem da galeria, envie a nova e remova a anterior com `delete_media`. Se a galeria estiver cheia, remova uma imagem primeiro. Use `order_media` com os hashes para ordenar a galeria e `focus_media` para ajustar o recorte do banner.
+
 Em uma pasta fora de `plugins/`, coloque o plugin Calx já compilado para Linux x86-64 (`libhello.so`) e o `plugin.toml` correspondente em UTF-8. O exemplo usa o manifesto a seguir. Mantenha o ID, a versão, a versão da API, as dependências e as capacidades do seu plugin.
 
 ```toml
@@ -44,8 +48,8 @@ commands = ["/home set <name>", "/home <name>"]
 trailer = "https://example.org/homes/trailer"
 
 [[directory.compatibility]]
-mc_version = "26.4"
-protocol = 778
+mc_version = "26.4.1"
+protocol = 779
 calcite_version = "0.1.0"
 players = "no_client_install"
 ```
@@ -57,6 +61,7 @@ players = "no_client_install"
 - `license`: a licença da versão, como expressão de licença SPDX de no máximo 256 bytes, por exemplo `MIT` ou `Apache-2.0 OR MIT`. A licença original de um port continua em `license_or_permission`.
 - `notes`: o que mudou nesta versão, no máximo 2000 caracteres. Pode ocupar várias linhas.
 - `description_file`: um arquivo Markdown na pasta `assets/` do arquivo `.calcite`, como `assets/description.md`, que descreve o plugin na página dele no diretório. É UTF-8, tem no máximo 20000 caracteres e segue as mesmas regras de caracteres do restante do texto, exceto por tabulações e quebras de linha. O diretório o verifica no upload e o mostra ao lado da entrada, mas ele não faz parte da entrada assinada.
+- `translations_file`: um arquivo JSON UTF-8 opcional em `assets/`, como `assets/translations.json`. O Studio pode exportá-lo junto da tabela da listagem. Use as chaves `en`, `zh`, `ja`, `es` ou `pt`, por exemplo `{"pt":{"summary":"Salve suas casas"}}`. Cada idioma pode substituir `name`, `summary` e a descrição em Markdown (`description`) separadamente. Os campos omitidos usam o texto padrão. O diretório valida e revisa as traduções com o pacote e as publica fora da entrada assinada.
 - `commands`: como os comandos do plugin são usados, para a página dele no diretório: no máximo 16, sem repetir, cada um com no máximo 128 caracteres e começando com `/` e o nome do comando, como `/home set <name>`.
 - `trailer`: um link `https://` para uma página com um vídeo do plugin, com caminho, com as mesmas regras de `homepage`. A página do diretório aponta para ele e não o reproduz. Como a descrição, `commands` e `trailer` não fazem parte da entrada assinada.
 - `[[directory.compatibility]]` (pelo menos uma linha): uma versão do Minecraft e um protocolo que a versão suporta, e a versão do Calcite em que ela roda. Se `plugin.toml` fixa `mc_version` ou `protocol`, todas as linhas precisam coincidir. `players` é `no_client_install` ou uma tabela `[directory.compatibility.players]` que nomeia o mod que os jogadores instalam: `mod`, `mod_version`, `loader`, `loader_version` e uma tabela `dependencies` opcional com nomes de mods e versões. A entrada dá a cada linha as dependências obrigatórias de `[dependencies]`.
@@ -111,7 +116,7 @@ O diretório de plugins só aceita arquivos na forma que `--pack-plugin` grava. 
 
 Com o servidor parado, copie apenas `package.calcite` para `plugins/hello.calcite` na pasta do servidor. Não descompacte o arquivo. Para evitar duplicatas, deixe fora de `plugins/` as bibliotecas avulsas, as pastas de código-fonte e os pacotes antigos com o mesmo ID.
 
-Se o Calcite recusar a biblioteca pré-compilada, procure o ID do manifesto em [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente com `--safe-only` quando a compilação a partir do código-fonte está habilitada. Essa opção não autoriza bibliotecas pré-compiladas, nem com `--dev`. Um pacote que também tenha `plugin.wasm` pode rodá-lo no lugar, sem confiança, quando `wasm-plugins` cita o ID dele.
+Inicie o servidor. Por padrão, um pacote fora da lista prefere `plugin.wasm`. Com `require-trusted-plugins=true`, adicione o ID do manifesto a `trusted-plugins` para rodar a biblioteca nativa ou selecione WASM com `wasm-plugins`. `trusted-source-plugins` só autoriza builds locais a partir do código-fonte.
 
 O código nativo pode ser executado assim que a biblioteca é aberta. `trusted-plugins` concede todas as capacidades solicitadas exceto `session_op` e confia no ID, não em um arquivo específico. Só adicione o ID à lista separada por vírgulas se confiar no binário (`trusted-plugins=hello` se a lista estiver vazia). Verifique cada substituição antes de reiniciar. Confira no log de inicialização se `hello` foi carregado no ambiente de execução nativo.
 

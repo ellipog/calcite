@@ -194,7 +194,7 @@ Result: [`handle:chunk`](README.md#handles). The chunk.
 
 ## chunk_nbt_read
 
-A chunk's NBT as Anvil saves it, in a scratch buffer.
+A chunk's uncompressed Anvil NBT in file format, in a scratch buffer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -237,7 +237,7 @@ Reads one block in a published world's full chunk, including outside the calling
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region, global | none | `core` | version-resilient |
+| 205 | 1.1 | region, global | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

@@ -47,7 +47,7 @@ Result: `str`. The ID.
 
 ## world_create
 
-Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open.
+Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open. If the open is still being prepared, the handle can remain pending beyond the next tick.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed` and optional string `storage` (defaults to `anvil`, the only supported store). |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (defaults to `anvil`), and optional string `source` (an Anvil template name, used only when the destination does not exist). |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -167,13 +167,221 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 
 Result: [`enum:WorldOpenState`](types.md#worldopenstate). The outcome at the latest tick barrier.
 
+## world_border
+
+Reads the real border of a loaded world, including accepted changes queued in this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 190 | 1.1 | global | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldBorderState`](types.md#worldborderstate). The border state.
+
+## world_set_border_size
+
+Queues a change to the real border diameter, applied at the tick barrier after a successful call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 191 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `diameter` | `f64` | Target diameter in blocks, from 1 through 59999968. |
+| `ticks` | `i32` | Duration in ticks, or zero for an immediate change. |
+
+Returns 0 on success.
+
+## world_set_border_center
+
+Queues a change to the real border center, applied at the tick barrier after a successful call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 192 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `x` | `f64` | Center X in blocks, within 29999984 of zero. |
+| `z` | `f64` | Center Z in blocks, within 29999984 of zero. |
+
+Returns 0 on success.
+
+## world_set_pvp
+
+Queues the selected world's player-versus-player combat toggle at the tick barrier.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 193 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether it is enabled. |
+
+Returns 0 on success.
+
+## world_set_spawning
+
+Queues the selected world's spawn_mobs rule override at the tick barrier.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 194 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether it is enabled. |
+
+Returns 0 on success.
+
+## world_set_difficulty
+
+Sets the selected world's difficulty. Applied at the tick barrier.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 195 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `difficulty` | `i32` | 0 peaceful, 1 easy, 2 normal, or 3 hard. |
+
+Returns 0 on success.
+
+## world_set_time
+
+Sets the selected world's default clock. Applied at the tick barrier.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 196 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `ticks` | `i32` | Nonnegative elapsed clock ticks. |
+
+Returns 0 on success.
+
+## world_set_weather
+
+Sets the selected world's weather. Applied at the tick barrier.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 197 | 1.1 | global | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `weather` | `i32` | 0 clear, 1 rain, or 2 thunder. |
+| `ticks` | `i32` | Positive duration in ticks. |
+
+Returns 0 on success.
+
+## world_snapshot
+
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
+## world_rollback
+
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
+## world_delete
+
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
 ## terrain_top_y
 
 Reads one live heightmap column in a published world's full chunk, including outside the calling region. Returns pending if the chunk is not full. Never loads terrain. Worldgen heightmaps are not accepted.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | region, global | none | `core` | version-resilient |
+| 206 | 1.1 | region, global | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -194,7 +402,7 @@ Queues a temporary loading ticket for one destination chunk after a successful c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | region, global | `world_write` | `core` | version-resilient |
+| 207 | 1.1 | region, global | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);

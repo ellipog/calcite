@@ -47,7 +47,7 @@ Resultado: `str`. El identificador.
 
 ## world_create
 
-Crea o carga un mundo durante la ejecución. El identificador se devuelve en estado pendiente. Consulta su estado con `world_open_state`. El mundo se publica en la primera barrera de tick después de abrirse correctamente.
+Crea o carga un mundo durante la ejecución. El identificador se devuelve en estado pendiente. Consulta su estado con `world_open_state`. El mundo se publica en la primera barrera de tick después de abrirse correctamente. El mundo puede seguir pendiente después del siguiente tick mientras se prepara la apertura.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la nueva dimensión en el espacio de nombres del plugin. |
-| `settings` | `bytes` | Un compuesto NBT: `dimension_type` y `generator` como cadenas (`generator` es un ID de ajustes de ruido de vanilla), `seed` como entero largo y `storage` como cadena opcional (`anvil` por defecto, el único almacenamiento compatible). |
+| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto) y la cadena opcional `source` (nombre de la plantilla Anvil, solo si el destino no existe). |
 
 Resultado: [`handle:world`](README.md#handles). El mundo pendiente.
 
@@ -167,13 +167,221 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 
 Resultado: [`enum:WorldOpenState`](types.md#worldopenstate). Resultado en la última barrera de tick.
 
+## world_border
+
+Lee el borde real de un mundo cargado, incluidos los cambios encolados en esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 190 | 1.1 | global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: [`layout:WorldBorderState`](types.md#worldborderstate). El estado del borde.
+
+## world_set_border_size
+
+Encola un cambio del diámetro del borde real para aplicarlo en la barrera del tick tras una llamada exitosa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 191 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `diameter` | `f64` | Diámetro objetivo en bloques, de 1 a 59999968. |
+| `ticks` | `i32` | Duración en ticks, o cero para un cambio inmediato. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_border_center
+
+Encola un cambio del centro del borde real para aplicarlo en la barrera del tick tras una llamada exitosa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 192 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `x` | `f64` | Centro X en bloques, entre -29999984 y 29999984. |
+| `z` | `f64` | Centro Z en bloques, entre -29999984 y 29999984. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_pvp
+
+Encola el ajuste de combate entre jugadores del mundo seleccionado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 193 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `enabled` | `bool` | Si está activado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_spawning
+
+Encola el ajuste de aparición de criaturas del mundo seleccionado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 194 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `enabled` | `bool` | Si está activado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_difficulty
+
+Establece la dificultad del mundo seleccionado. Se aplica en la barrera del tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 195 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `difficulty` | `i32` | 0 pacífico, 1 fácil, 2 normal o 3 difícil. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_time
+
+Establece el reloj predeterminado del mundo seleccionado. Se aplica en la barrera del tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 196 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `ticks` | `i32` | Ticks transcurridos no negativos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_weather
+
+Establece el clima del mundo seleccionado. Se aplica en la barrera del tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 197 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `weather` | `i32` | 0 despejado, 1 lluvia o 2 tormenta. |
+| `ticks` | `i32` | Duración positiva en ticks. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_snapshot
+
+Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo Anvil dinámico del plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_rollback
+
+Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo Anvil dinámico del plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_delete
+
+Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo Anvil dinámico del plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## terrain_top_y
 
 Lee una columna de un mapa de alturas de un chunk completo de un mundo publicado, incluso fuera de la región de la llamada. Devuelve `pending` si el chunk no está completo. No carga terreno ni acepta mapas de alturas de generación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 206 | 1.1 | region, global | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -194,7 +402,7 @@ Encola un ticket temporal de carga para un chunk de destino tras una llamada cor
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 174 | 1.0 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
+| 207 | 1.1 | region, global | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);

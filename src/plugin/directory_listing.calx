@@ -12,6 +12,7 @@
 /// license = "MIT"
 /// notes = "Homes can have names."
 /// description_file = "assets/description.md"
+/// translations_file = "assets/translations.json"
 /// commands = ["/home set <name>", "/home <name>"]
 /// trailer = "https://example.org/homes/trailer"
 ///
@@ -39,6 +40,7 @@
 module plugin.directory_listing
 
 import plugin.bundle.{name_problem}
+import plugin.directory_canonical.{parse_strict}
 import plugin.escape.{clipped, escaped, hidden}
 import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
 import server.i18n.{DIRECTORY_CATEGORIES}
@@ -60,6 +62,7 @@ pub const LICENSE_MAX: usize = 256
 pub const NOTES_MAX: usize = 2000
 /// The longest description, in characters, a CR LF counted as one.
 pub const DESCRIPTION_MAX: usize = 20000
+pub const TRANSLATIONS_MAX: usize = 450000
 /// The most commands a listing names.
 pub const COMMANDS_MAX: usize = 16
 /// The longest command a listing names, in characters.
@@ -70,7 +73,7 @@ pub const NO_CLIENT_INSTALL: str = "no_client_install"
 /// the directory, never by plugin.toml.
 pub const VERIFIED_CI_BUILD: str = "Verified CI Build"
 
-const KEYS: [str; 13] = ["summary", "category", "tags", "homepage", "source", "issues", "license", "notes", "description_file", "commands", "trailer", "compatibility", "port"]
+const KEYS: [str; 14] = ["summary", "category", "tags", "homepage", "source", "issues", "license", "notes", "description_file", "translations_file", "commands", "trailer", "compatibility", "port"]
 const ROW_KEYS: [str; 4] = ["mc_version", "protocol", "calcite_version", "players"]
 const MOD_KEYS: [str; 5] = ["mod", "mod_version", "loader", "loader_version", "dependencies"]
 const PORT_KEYS: [str; 5] = ["upstream", "project_page", "authors", "maintainers", "license_or_permission"]
@@ -120,6 +123,7 @@ pub struct Listing {
     /// The bundle's Markdown file that describes the plugin: `assets/`, a name `name_problem`
     /// passes, and `.md`.
     pub description_file: String? = none
+    pub translations_file: String? = none
     /// How the plugin's commands are used, each starting with `/`, at most `COMMANDS_MAX`, none
     /// twice.
     pub commands: List<String> = List<String>()
@@ -192,6 +196,7 @@ pub fn read_listing(text: String) -> (Listing?, List<String>) {
     let license = license_at(table, at.copy(), mut problems)
     let notes = notes_at(table, at.copy(), mut problems)
     let description_file = description_file_at(table, at.copy(), mut problems)
+    let translations_file = translations_file_at(table, at.copy(), mut problems)
     let commands = commands_at(table, at.copy(), mut problems)
     let trailer = link_at(table, "trailer", at.copy(), true, mut problems)
     let port = port_at(table, at.copy(), mut problems)
@@ -201,7 +206,7 @@ pub fn read_listing(text: String) -> (Listing?, List<String>) {
     }
     let s = summary else return (none, problems)
     let c = category else return (none, problems)
-    return (some(Listing { summary: s, category: c, tags: tags, homepage: homepage, source: source, issues: issues, license: license, notes: notes, description_file: description_file, commands: commands, trailer: trailer, compatibility: rows, port: port }), problems)
+    return (some(Listing { summary: s, category: c, tags: tags, homepage: homepage, source: source, issues: issues, license: license, notes: notes, description_file: description_file, translations_file: translations_file, commands: commands, trailer: trailer, compatibility: rows, port: port }), problems)
 }
 
 /// The entry members `listing` gives, for a release whose plugin.toml `manifest` read: `summary`,
@@ -644,6 +649,15 @@ fn description_file_at(table: Toml, at: String, problems: mut List<String>) -> S
     return some(s)
 }
 
+fn translations_file_at(table: Toml, at: String, problems: mut List<String>) -> String? {
+    let v = table.get(String("translations_file")) else return none
+    if let path = v.as_str() {
+        if name_problem(path.copy()) == none and path.starts_with("assets/") and path.ends_with(".json") { return some(path) }
+    }
+    problems.push("{at}.translations_file: expected a JSON file in assets/, such as assets/translations.json")
+    return none
+}
+
 fn commands_at(table: Toml, at: String, problems: mut List<String>) -> List<String> {
     var commands: List<String> = []
     let v = table.get(String("commands")) else return commands
@@ -710,12 +724,43 @@ pub fn page_link_problem(link: String) -> String? {
 /// What the directory serves beside a release's entry, unsigned, as `{"description", "commands",
 /// "trailer"}`: `description` the text of the file `listing` names in `description_file`, as
 /// `description_of` gives it, and null for none, as `trailer` is.
-pub fn page_json(listing: Listing, description: String?) -> Json {
+pub fn page_json(listing: Listing, description: String?, translations: Json?) -> Json {
     var m = LinkedMap<String, Json>()
     m.insert(String("description"), if let d = description { Json.Str(d.copy()) } else { Json.Null })
     m.insert(String("commands"), strings_json(listing.commands.copy()))
     m.insert(String("trailer"), if let t = listing.trailer { Json.Str(t.copy()) } else { Json.Null })
+    if let values = translations { m.insert(String("translations"), values.copy()) }
     return Json.Object(m)
+}
+
+pub fn translations_of(value: Json) -> Json ! String {
+    let Json.Object(locales) = value else fail String("translations must be an object")
+    var result = LinkedMap<String, Json>()
+    for (locale, override) in locales {
+        if locale != "en" and locale != "zh" and locale != "ja" and locale != "es" and locale != "pt" {
+            fail String("translations use en, zh, ja, es or pt")
+        }
+        let Json.Object(fields) = override else fail String("a locale's translations must be an object")
+        var clean = LinkedMap<String, Json>()
+        for (field, raw) in fields {
+            let text = raw.as_str() else fail String("a translation must be text")
+            if field == "description" {
+                clean.insert(field.copy(), Json.Str(try long_text(text, DESCRIPTION_MAX)))
+            } else if field == "name" or field == "summary" {
+                if let why = text_problem(text.copy()) { fail why }
+                clean.insert(field.copy(), Json.Str(text))
+            } else {
+                fail String("translations accept only name, summary and description")
+            }
+        }
+        if clean.len() > 0 { result.insert(locale.copy(), Json.Object(clean)) }
+    }
+    return Json.Object(result)
+}
+
+pub fn translations_from_bytes(bytes: own List<u8>) -> Json ! String {
+    let text = String.from_utf8(bytes) else fail String("translations must be UTF-8")
+    return try translations_of(try parse_strict(text))
 }
 
 pub fn characters(s: String) -> usize {

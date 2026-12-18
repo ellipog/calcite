@@ -1,5 +1,7 @@
 import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
+import { LOCALES, localePath } from './src/lib/i18n/config';
+import { PLUGIN_DOCS } from './src/lib/site';
 
 // The brand guide and the component sheet are internal: their files end in .internal.tsx, and
 // that's only a page extension under `next dev`, or in a build made with CALCITE_INTERNAL=1. A
@@ -13,6 +15,10 @@ export default function config(phase: string): NextConfig {
 		typescript: { tsconfigPath: dev ? 'tsconfig.dev.json' : 'tsconfig.json' },
 		reactStrictMode: true,
 		poweredByHeader: false,
+		images: {
+			remotePatterns: [{ protocol: 'https', hostname: 'calcite-media.aaen.studio', port: '', pathname: '/media/*', search: '' }],
+			maximumRedirects: 0,
+		},
 		// The stylesheet stays a file. Next's experimental inlineCss saves the request the first paint
 		// waits on, but puts the stylesheet in the HTML three times, once as <style> and twice in the
 		// RSC payload: 104 KB of HTML became 328 KB, and on Lighthouse's mobile run the first paint
@@ -41,6 +47,8 @@ export default function config(phase: string): NextConfig {
 		async redirects() {
 			return [
 				{ source: '/roadmap', destination: '/', permanent: true },
+				{ source: '/en/plugins', destination: PLUGIN_DOCS, permanent: true },
+				...LOCALES.map((locale) => ({ source: localePath(locale, '/plugins'), destination: localePath(locale, PLUGIN_DOCS), permanent: true })),
 				{ source: '/discord', destination: 'https://discord.gg/NcmFHKeacQ', permanent: false },
 			];
 		},

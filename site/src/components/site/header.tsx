@@ -10,7 +10,7 @@ import { useLocale } from '@/components/locale-provider';
 import { LangSwitcher } from '@/components/site/lang-switcher';
 import { cn } from '@/lib/cn';
 import { stripLocale } from '@/lib/i18n/config';
-import { SITE } from '@/lib/site';
+import { PLUGIN_STORE, SITE } from '@/lib/site';
 
 const on = (path: string, href: string) => path === href || path.startsWith(href + '/');
 
@@ -35,7 +35,7 @@ export function SiteHeader() {
 	const nav = [
 		{ base: '/docs', label: dict.nav.docs },
 		{ base: '/benchmarks', label: dict.nav.benchmarks },
-		{ base: '/plugins', label: dict.nav.plugins },
+		{ base: PLUGIN_STORE, label: dict.nav.plugins },
 		{ base: '/profile', label: dict.nav.profiler },
 		{ base: '/download', label: dict.nav.download },
 	] as const;
@@ -49,7 +49,7 @@ export function SiteHeader() {
 				</Link>
 				<nav aria-label={dict.nav.siteAria} className="flex items-center gap-1 max-lg:hidden">
 					{nav.map((n) => (
-						<Link key={n.base} href={href(n.base)} aria-current={on(path, n.base) ? 'page' : undefined} className="group px-2.5 py-2 text-[15px] leading-none whitespace-nowrap">
+						<Link key={n.base} href={href(n.base)} prefetch={n.base === PLUGIN_STORE && !on(path, n.base) ? true : undefined} aria-current={on(path, n.base) ? 'page' : undefined} className="group px-2.5 py-2 text-[15px] leading-none whitespace-nowrap">
 							<span className={cn('bg-size-[100%_2px] bg-bottom bg-no-repeat pb-1', on(path, n.base) ? 'bg-(image:--solid) font-semibold' : 'group-hover:bg-(image:--solid)')}>{n.label}</span>
 						</Link>
 					))}
@@ -80,7 +80,7 @@ export function SiteHeader() {
 				<nav id="site-menu" aria-label={dict.nav.siteAria} className="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto animate-dis-in rule-b bg-paper lg:hidden">
 					<div className="wrap grid py-2">
 						{nav.map((n) => (
-							<Link key={n.base} href={href(n.base)} aria-current={on(path, n.base) ? 'page' : undefined} className="flex items-center justify-between rule-b py-4 font-display text-[28px] leading-none font-bold tracking-tight">
+							<Link key={n.base} href={href(n.base)} prefetch={n.base === PLUGIN_STORE && !on(path, n.base) ? true : undefined} aria-current={on(path, n.base) ? 'page' : undefined} className="flex items-center justify-between rule-b py-4 font-display text-[28px] leading-none font-bold tracking-tight">
 								{n.label}
 								{on(path, n.base) && <i className="size-2.5 bg-ink" aria-hidden />}
 							</Link>

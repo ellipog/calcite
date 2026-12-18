@@ -26,7 +26,7 @@ import chat.component.{Component}
 import command.reader.{is_unquoted_unit}
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED}
+import plugin.abi_v1.{BLOCK_CALLBACK_TICK, STATUS_BUDGET_EXCEEDED}
 import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
@@ -42,6 +42,7 @@ import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_RANDOM_TICK, BLOCK_USE}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
+import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
@@ -69,6 +70,7 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// `minecraft:redstone_lamp` gives light where its `lit` is true, as the lamp does.
 pub struct BlockDef {
     pub template: String = "minecraft:stone"
+    pub display: String? = none
     pub hardness: f32? = none
     pub resistance: f32? = none
     pub sound: String? = none
@@ -122,12 +124,15 @@ pub struct BlockEntityDef {
     pub sync: bool = true
 }
 
-/// A custom entity type: `width`, `height` and `eye_height`; `category`, the mob category it
+/// A custom entity type: `template`, the type vanilla clients see; `width`, `height` and
+/// `eye_height`; `category`, the mob category it
 /// spawns in (default `misc`); `tracking_range` in chunks and `update_interval` in ticks, as
 /// `EntityType.Builder` has them; `fire_immune`; `summonable`; its own synced data, `data`, a
 /// list of `{name, index, serializer, codec, default}` after its base's; and `callbacks`, a list
 /// of `tick`, `physics`, `collide`, `interact` and `hurt`.
 pub struct EntityDef {
+    pub template: (i32, usize)? = none
+    pub display: String? = none
     pub width: f32 = 0.6f32
     pub height: f32 = 1.8f32
     pub eye_height: f32 = 1.53f32
@@ -963,7 +968,7 @@ impl PluginRegistries {
             ok(t) => t,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
-        var def = match read_def(registry, tag) {
+        var def = match read_def(registry, tag, modded) {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
@@ -1114,6 +1119,11 @@ impl PluginRegistries {
             }
             return none
         }
+        if registry == REGISTRY_BLOCK_ENTITY_TYPE {
+            let e = self.entry(registry, id) else return none
+            let Def.BlockEntity(be) = e.def else return none
+            return if be.ticks { some((e.plugin, entry_handle(registry, id).raw, BLOCK_CALLBACK_TICK)) } else { none }
+        }
         if registry != REGISTRY_ENTITY_TYPE { return none }
         let base = self.bases[usize(registry)]
         if id < base { return none }
@@ -1253,9 +1263,10 @@ impl PluginRegistries {
 
     /// The `set_entity_data` items of the custom entity type `kind` with `values`, by slot name,
     /// in `SynchedEntityData.DataValue` form: each slot's index, its serializer and its value,
-    /// those `values` leaves out at their defaults where `all`, and an end of `0xFF`. Or why
+    /// those `values` leaves out at their defaults where `all`, and an end of `0xFF`.
+    /// The vanilla view sends only slots in the template's layout, in index order. Or why
     /// not: the type isn't custom, or a value isn't its slot's shape.
-    pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool) -> List<u8> ! String {
+    pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool = false) -> List<u8> ! String {
         let e = self.entry(REGISTRY_ENTITY_TYPE, kind) else fail "{kind} isn't a custom entity type"
         let Def.Entity(en) = e.def else fail "{e.name} isn't an entity type"
         for (key, _) in values {
@@ -1268,7 +1279,20 @@ impl PluginRegistries {
             }
         }
         var w = Writer.new()
-        for s in en.data {
+        var slots = List<u8>()
+        if vanilla_view {
+            let limit = if let (_, n) = en.template { n } else { 0usize }
+            for (i, s) in en.data.enumerate() {
+                if usize(s.index) < limit {
+                    slots.push(u8.wrap(i))
+                }
+            }
+            slots.sort_by(|a, b| en.data[usize(a)].index.cmp(en.data[usize(b)].index))
+        }
+        let count = if vanilla_view { slots.len() } else { en.data.len() }
+        for j in 0..count {
+            let i = if vanilla_view { usize(slots[j]) } else { j }
+            let s = en.data[i].copy()
             if not values.contains(s.name) and not all {
                 continue
             }
@@ -1529,7 +1553,7 @@ fn codec_bytes(codec: Codec) -> usize {
 // Count the actual typed copies, including any nested NBT they own.
 fn typed_bytes(def: Def) -> usize {
     match def {
-        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
+        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
         Def.Item(i) => {
             var bytes = optional_bytes(i.block) + optional_bytes(i.base)
             if let components = i.components { bytes += tag_bytes(components) }
@@ -1542,7 +1566,7 @@ fn typed_bytes(def: Def) -> usize {
             return bytes
         },
         Def.Entity(en) => {
-            var bytes = text_bytes(en.category) + 128 * en.data.capacity()
+            var bytes = text_bytes(en.category) + optional_bytes(en.display) + 128 * en.data.capacity()
             for slot in en.data {
                 bytes += text_bytes(slot.name) + codec_bytes(slot.codec) + tag_bytes(slot.default)
             }
@@ -1566,7 +1590,7 @@ pub const ITEM_KEYS: [str; 5] = ["max_stack", "components", "block", "base", "cr
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
-pub const ENTITY_KEYS: [str; 10] = ["width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "data", "callbacks"]
+pub const ENTITY_KEYS: [str; 12] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "data", "callbacks", "display"]
 
 /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
 /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
@@ -1574,11 +1598,12 @@ pub const ENTITY_CALLBACKS: [str; 5] = ["tick", "physics", "collide", "interact"
 
 // What `tag` defines in the registry, or why it doesn't read. The item and entity branches read
 // only the keys in `ITEM_KEYS` and `ENTITY_KEYS`; a new key goes in those lists too.
-fn read_def(registry: u32, tag: Tag) -> Def ! String {
+fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     if registry == REGISTRY_BLOCK {
         var b = BlockDef()
         b.template = try id_or(m, "template", b.template)
+        b.display = try opt_id(m, "display")
         if m.contains("hardness") {
             b.hardness = some(try float_or(m, "hardness", 1.5f32))
         }
@@ -1676,6 +1701,13 @@ fn read_def(registry: u32, tag: Tag) -> Def ! String {
         en.fire_immune = try bool_or(m, "fire_immune", en.fire_immune)
         en.summonable = try bool_or(m, "summonable", en.summonable)
         en.data = try read_slots(m)
+        if let template = (try opt_id(m, "template")) {
+            en.template = some(try entity_template(en, template, modded))
+        }
+        en.display = try opt_id(m, "display")
+        if en.display != none and en.template == none {
+            fail "display requires a vanilla entity template"
+        }
         var callbacks = List<str>()
         for name in ENTITY_CALLBACKS {
             callbacks.push(name)
@@ -1944,7 +1976,7 @@ fn client_states(f: ClientFacts, key: String, b: BlockDef, modded: bool) -> Stri
             err(e) => return some("{key}: {e}"),
         }
     }
-    // The template's use, which a client predicts, reads and sets values by their place.
+    // A client predicts the template's use with the template's properties and values.
     if not modded and (b.callbacks & BLOCK_USE) == 0 and f.predicts_use(template) and not f.same_properties(template, b.properties) {
         return some("{key} keeps the use of {f.codec.blocks.name(template)}, which a vanilla client predicts, and so needs each of its properties with its values in its order, which only a plugin with modded_clients can leave out")
     }
@@ -2225,6 +2257,24 @@ fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {
         out.push(DataSlot { name: name, index: u8.wrap(index), serializer: serializer, codec: codec, default: default })
     }
     return out
+}
+
+fn entity_template(en: EntityDef, key: String, modded: bool) -> (i32, usize) ! String {
+    let registry = builtin_names().position(|n| n == "entity_type") else fail "no vanilla entity types"
+    if not key.starts_with("minecraft:") { fail "{key} isn't a vanilla entity type" }
+    let id = builtin_entries(registry).position(|n| n == key[10..]) else fail "{key} isn't a vanilla entity type"
+    let (width, height, eyes, serializers) = vanilla_entity_template(id) else fail "{key} has no vanilla entity template facts"
+    if not modded and (en.width != width or en.height != height or en.eye_height != eyes) {
+        fail "width, height and eye_height must match {key} without modded_clients"
+    }
+    for s in en.data {
+        let index = usize(s.index)
+        if index < 8 { fail "data slot {index} is reserved for the base entity" }
+        if index < serializers.len() and s.serializer != serializers[index] {
+            fail "data slot {index} must use {key}'s serializer {serializers[index]}"
+        }
+    }
+    return (i32.wrap(id), serializers.len())
 }
 
 // The bits of the names `m[key]` lists, each the bit of its place in `names`.

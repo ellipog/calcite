@@ -536,3 +536,288 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | パーティクルの速さ。 |
 
 成功時は 0 を返します。
+
+## player_prefix
+
+プレイヤーのスナップショットから有効なプラグイン接頭辞を読み取ります。一時レイヤーは基本の接頭辞の前に付きます。スコアボードのチーム書式や保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+
+結果: `bytes`. NBT テキストコンポーネントの接頭辞。接頭辞がなければ空のコンポーネント。
+
+## player_set_prefix_layer
+
+呼び出したプラグインの一時レイヤーをキューに追加します。最後に追加したレイヤーが先頭になり、更新時は位置が変わりません。レイヤーは基本の接頭辞の前に付き、切断、アンロード、またはリロード成功時に削除されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `prefix` | `str` | 最大 256 バイトのマークアップ。空なら自分のレイヤーだけを消去します。 |
+
+成功時は 0 を返します。
+
+## connection_player
+
+プレイ中の現在の接続のプレイヤー（カスタムペイロードの送信者など）。そのハンドルは接続と同じスロットと世代を持ちます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 現在の接続。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。
+
+## player_merchant
+
+プレイヤーが取引メニューを開いている商人。開いていなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー（このリージョン内）。 |
+
+結果: [`layout:Merchant`](types.md#merchant). 商人。
+
+## player_merchant_reset
+
+プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、プレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。開いていなければ `not_found`、行商人のものなら `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー（このリージョン内）。 |
+
+成功時は 0 を返します。
+
+## player_give_experience
+
+呼び出しに成功すると、このリージョンの生存中のプレイヤーに経験値を与えます。`/xp add <プレイヤー> <ポイント> points` と同じく、レベル、経験値バー、合計が更新され、クライアントに再送されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 177 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `points` | `i32` | 加える経験値。負の値なら 0 を下限として減らします。 |
+
+成功時は 0 を返します。
+
+## player_send_title
+
+呼び出しが成功すると、表示時間、サブタイトル、タイトルの順にプレイヤーへ送信します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 185 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `title` | `bytes` | NBT テキストコンポーネントのタイトル。空のバイト列なら変更しません。 |
+| `subtitle` | `bytes` | NBT テキストコンポーネントのサブタイトル。空のバイト列なら変更しません。 |
+| `fade_in` | `i32` | フェードインの時間（0 以上のティック数）。 |
+| `stay` | `i32` | 表示時間（0 以上のティック数）。 |
+| `fade_out` | `i32` | フェードアウトの時間（0 以上のティック数）。 |
+
+成功時は 0 を返します。
+
+## player_clear_title
+
+呼び出しが成功すると、プレイヤーのタイトルとサブタイトルを消します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 186 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `reset` | `bool` | 表示時間もクライアントの初期値に戻します。 |
+
+成功時は 0 を返します。
+
+## player_food
+
+プレイヤーの満腹度と隠し満腹度を読み取ります。同じ呼び出し内での変更も反映します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 187 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: [`layout:FoodStatus`](types.md#foodstatus). 満腹度と隠し満腹度。
+
+## player_set_food
+
+呼び出しが成功すると満腹度と隠し満腹度を設定し、クライアントと同期します。疲労度は変更しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 188 | 1.1 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `food` | `i32` | 0～20 の満腹度。 |
+| `saturation` | `f32` | 0 から満腹度までの隠し満腹度。 |
+
+成功時は 0 を返します。
+
+## player_open_book
+
+呼び出しが成功すると、インベントリを変えずに署名済みの本を開きます。ページ移動や閉じる操作はクライアントから通知されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 189 | 1.1 | region | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `book` | `bytes` | written_book_content を持つ署名済みの本を表す無名の NBT コンパウンド。ページは渡されたまま送信されます。 |
+
+成功時は 0 を返します。
+
+## player_selected_slot
+
+プレイヤーが現在選択しているホットバーのスロット（0〜8、`player_inventory` のホットバーと同じ番号）。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | この領域にいるプレイヤー。 |
+
+結果: `u32`. 選択されているホットバーのスロット番号（0〜8）。
+
+## player_ban_create
+
+グローバルコマンドまたはスケジュールされたコールバックが成功すると、プレイヤーを BAN します。有効な BAN や同じプレイヤーへの保留中の変更があれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | プレイヤー名。 |
+| `expires` | `i64` | 有効期限を Unix 時刻のミリ秒で指定します。0 は無期限です。保存時は秒単位に切り上げます。 |
+| `reason` | `str` | BAN の理由。空文字列なら既定の理由を使います。 |
+
+成功時は 0 を返します。
+
+## player_ban_read
+
+グローバルコマンドまたはスケジュールされたコールバックで、有効な BAN を読み取ります。保留中の変更は含めません。有効な BAN がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+
+結果: `bytes`. 文字列の `entry`、`name`、`source`、Unix 時刻のミリ秒で表す `created`、省略可能な `expires`（Unix 時刻のミリ秒）と `reason` を含む NBT コンパウンド。`entry` はサーバーを再起動すると無効になります。
+
+## player_ban_pardon
+
+グローバルコマンドまたはスケジュールされたコールバックが成功し、同じ BAN エントリーが有効な場合に限り解除します。有効な BAN がなければ `not_found`、別のエントリーや保留中の変更があれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `entry` | `str` | `player_ban_read` が返す `entry` 文字列。 |
+
+成功時は 0 を返します。

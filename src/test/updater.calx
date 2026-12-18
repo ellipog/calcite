@@ -21,11 +21,12 @@ import server.log.{Log}
 import server.plugin_set.{PluginPaths, RESTORE_PENDING, ROLLBACK_POINT, restore_pending, snapshot, unmark_restore}
 import java.properties.{Properties}
 import std.bytes.{hex}
-import std.env.{os}
-import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.env.{os, variable}
+import std.fs.{copy, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path
+import std.process.{Command, current_exe, exit}
 import std.tar.{Writer as TarWriter}
 import std.zip.{Writer as ZipWriter}
 
@@ -162,6 +163,23 @@ fn check_commands() {
         ok(Parsed.Upgrade(UpgradeAsk.Apply(ver, bak, plugs, force))) => check("[{ver}] {bak} {plugs} {force}", "[26.5] false false false"),
         _ => panic("failed to parse `upgrade 26.5 --no-backup --no-plugins`"),
     }
+    match parse_in(t, String("plugin search Sample Tools"), OWNERS, types) {
+        ok(Parsed.Update(UpdateAsk.PluginSearch(query, 0))) => check(query, "Sample Tools"),
+        _ => panic("failed to parse plugin search"),
+    }
+    for release in ["sample", "sample@1.0.0"] {
+        let input = "plugin install {release}"
+        match parse_in(t, input.copy(), OWNERS, types) {
+            ok(Parsed.Update(UpdateAsk.PluginInstall(wanted, 0))) => check(wanted, String(release)),
+            _ => panic("failed to parse plugin install"),
+        }
+        if let ok(_) = parse_in(t, input, OWNERS - 1, types) {
+            panic("non-owner could install a plugin")
+        }
+    }
+    if let ok(_) = parse_in(t, String("plugin search Sample"), OWNERS - 1, types) {
+        panic("non-owner could search the directory")
+    }
 }
 
 fn way_name(w: RestartWay) -> String {
@@ -208,7 +226,37 @@ fn check_restart_ways() {
         }
     }
 }
+fn check_windows_launcher() {
+    let root = temp_dir()!
+    let folder = path.join(root.copy(), "server with spaces")
+    make_dir_all(folder.copy())!
+    let exe = path.join(folder.copy(), "calcite.exe")
+    let kept = "{exe}.kept"
+    let journal = swap_journal_path(exe.copy())
+    let staged = staging_binary_path(exe.copy())
+    copy(".github/nightly/start.cmd", path.join(folder.copy(), "start.cmd"))!
+    let run = Command.new("cmd.exe").args(["/d", "/c", "start.cmd", "updater"]).dir(folder.copy()).env("CALCITE_TEST_WINDOWS_LAUNCHER", "1").timeout(15000)
+
+    copy(current_exe(), kept.copy())!
+    check_bool(run.output()!.status.code == some(1), true, "no recovery without a swap journal")
+    check_bool(is_file(kept.copy()), true, "unrelated backup is untouched")
+    write_text(journal.copy(), String("update replace\n"))!
+    write_text(staged.copy(), String("NEW"))!
+    let lib = library_path(exe.copy())
+    write_text(lib.copy(), String("NEW_LIB"))!
+    write_text("{lib}.kept", String("OLD_LIB"))!
+    check_bool(run.output()!.status.code == some(23), true, "interrupted swap launches the restored executable")
+    check_bool(is_file(exe.copy()) and not is_file(kept), true, "kept executable restored to its original path")
+    check_bool(is_file(journal) and is_file(staged), true, "launcher leaves settlement to the updater")
+    check_bool(settle_swap(exe.copy())! == some(Settled.Undone), true, "updater undoes the interrupted swap")
+    check(text_of(lib), "OLD_LIB")
+    check_bool(run.output()!.status.code == some(23), true, "normal launch preserves the exit code")
+    remove_dir_all(root)!
+}
+
 pub fn main() {
+    if variable("CALCITE_TEST_WINDOWS_LAUNCHER") == some(String("1")) { exit(23) }
+    if os() == "windows" { check_windows_launcher() }
     check_restart_ways()
     // 1. Config defaults and parsing
     let d = CalciteConfig.defaults()

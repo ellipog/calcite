@@ -3,7 +3,7 @@
 // Publishing & MCP: the directory's MCP endpoint, the creator keys MCP clients send to it, its
 // tools, and the same upload the project pages have. Nothing here approves a release.
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { utc } from '@/lib/store/admin';
 import { AGENT_BUILD, creatorKeys, issueCreatorKey, KEYS_MAX, MCP_TOOLS, mcpUrl, revokeCreatorKey, type CreatorKey } from '@/lib/store/publishing';
 import { uploadBundle } from '@/lib/store/studio';
@@ -14,6 +14,41 @@ import { ReleaseRow } from './project';
 import { useStudio } from './shell';
 
 const noChange = () => () => {};
+
+export function IssuedKey({ value }: { value: string }) {
+	const { d } = useStore();
+	const p = d.studio.publishingTab;
+	const [visible, setVisible] = useState(false);
+	const [status, setStatus] = useState<boolean | null>(null);
+	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	useEffect(() => () => clearTimeout(timer.current), []);
+
+	async function copy() {
+		try {
+			await navigator.clipboard.writeText(value);
+			setStatus(true);
+		} catch {
+			setStatus(false);
+		}
+		clearTimeout(timer.current);
+		timer.current = setTimeout(() => setStatus(null), 2000);
+	}
+
+	return (
+		<div className="secret issued-key">
+			<label>
+				{p.token}
+				<input readOnly value={visible ? value : '••••••••••••••••'} autoComplete="off" spellCheck={false} />
+			</label>
+			<button type="button" className="btn" onClick={() => setVisible((shown) => !shown)}>
+				{visible ? p.hideKey : p.revealKey}
+			</button>
+			<button type="button" className="btn" onClick={copy} aria-live="polite">
+				{status === null ? d.admin.copy : status ? d.admin.copied : d.admin.copyFailed}
+			</button>
+		</div>
+	);
+}
 
 export function KeyRow({ k, reload }: { k: CreatorKey; reload: () => Promise<void> }) {
 	const { d, intl } = useStore();
@@ -62,7 +97,7 @@ export function Publishing() {
 	const { token, uploads, run, fail, version } = useStudio();
 	const origin = useSyncExternalStore(noChange, () => window.location.origin, () => '');
 	const [keys, setKeys] = useState<CreatorKey[] | null>(null);
-	const [issued, setIssued] = useState<string | null>(null);
+	const [issued, setIssued] = useState<{ key: CreatorKey; token: string } | null>(null);
 	const recent = [...(uploads ?? [])].sort((a, b) => b.staged_at - a.staged_at).slice(0, 12);
 
 	useEffect(() => {
@@ -88,7 +123,7 @@ export function Publishing() {
 				</section>
 				<section>
 					<h2>{p.keys}</h2>
-					{issued && <CopyField label={p.token} value={issued} />}
+					{issued && <IssuedKey key={issued.key.id} value={issued.token} />}
 					{keys &&
 						(keys.length ? (
 							<ul className="key-list">
@@ -106,7 +141,7 @@ export function Publishing() {
 						onClick={() =>
 							run(async () => {
 								const made = await issueCreatorKey(token);
-								setIssued(made.token);
+								setIssued(made);
 								await reload();
 								return p.keyIssued;
 							})

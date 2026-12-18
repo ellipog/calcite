@@ -3,6 +3,8 @@
 // service's public address; without it the store has nothing in it. Answers are kept for
 // REVALIDATE seconds, and a failed read keeps the page as it was.
 
+import { cache } from 'react';
+import type { Locale } from '@/lib/i18n/config';
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
 import type { Tab } from './config';
 import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
@@ -15,15 +17,33 @@ const PAGES_MAX = 1000;
 /** Reads a path under /api/v1: its JSON, or null for a 404. */
 export type Get = (path: string) => Promise<unknown>;
 
-export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL): Get | null {
-	const root = base?.trim().replace(/\/+$/, '');
-	if (!root) return null;
-	return async (path) => {
-		const r = await fetch(`${root}/api/v1${path}`, { headers: { accept: 'application/json' }, next: { revalidate: REVALIDATE } });
+const directoryReply = cache(async (root: string, path: string) => {
+	for (let attempt = 0; ; attempt++) {
+		let r: Response;
+		try {
+			r = await fetch(`${root}/api/v1${path}`, {
+				headers: { accept: 'application/json' },
+				next: { revalidate: REVALIDATE },
+				signal: AbortSignal.timeout(3000),
+			});
+		} catch (error) {
+			if (attempt === 0) continue;
+			throw error;
+		}
+		if (attempt === 0 && [408, 502, 503, 504].includes(r.status)) {
+			await r.body?.cancel();
+			continue;
+		}
 		if (r.status === 404) return null;
 		if (!r.ok) throw new Error(`directory ${path}: HTTP ${r.status}`);
 		return r.json();
-	};
+	}
+});
+
+export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL): Get | null {
+	const root = base?.trim().replace(/\/+$/, '');
+	if (!root) return null;
+	return (path) => directoryReply(root, path);
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -64,15 +84,15 @@ export async function readShelves(get: Get | null): Promise<Shelf[]> {
 	return body.shelves.map(shelfOf).filter((s): s is Shelf => s !== null);
 }
 
-export async function catalogue(get = directory()): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
+export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
 	const { asOf, listings } = await readListings(get);
-	return { asOf, projects: catalogueOf(listings) };
+	return { asOf, projects: catalogueOf(listings, locale) };
 }
 
 /** The project with `id` under `tab`, with every release. */
-export async function findProject(tab: Tab, id: string, get = directory()): Promise<Project | undefined> {
+export async function findProject(tab: Tab, id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
-	const p = releases ? projectOf(releases) : undefined;
+	const p = releases ? projectOf(releases, locale) : undefined;
 	return p?.tab === tab ? p : undefined;
 }
 

@@ -26,22 +26,70 @@ import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
 import protocol.compression.{decompress}
 import protocol.frame.{MAX_FRAME}
-import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
+import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, LightData}
 import protocol.state.{State}
-import protocol.wire.{Writer}
+import protocol.wire.{Writer, write_packet}
 import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
+import server.ray_work.{section_solid}
+import server.rays.{MIXED as RAY_MIXED}
 import server.threads.{here}
 import std.bytes.{put_u32_be, set_u32_be}
 import std.net.{Conn, Waker}
 import std.panic.{Panic, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
+import world.anti_xray.{AntiXray, ENTITY, Scratch as HideScratch, Sky, SkyLight}
 import world.chunk.{Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE}
-import world.pos.{ChunkPos}
+import world.light.{CompactLayer, CompactLight}
+import world.pos.{BlockPos, ChunkPos}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
+/// What a chunk's packet hides of its blocks (D2490): the level's anti-xray, and the chunks west,
+/// east, north and south of it as they were when it was queued, none where one isn't held, which
+/// tell whether the blocks at its sides are covered. With the anti-xray's `near`: their light
+/// as the level holds it, none where it doesn't, which tells whether daylight reaches a block at
+/// the chunk's side past it; and, where it isn't 0, the level's stamp as it was queued, which
+/// what it sends as another but to a player near it comes back to the level with, as a
+/// `ChunkReveal`.
+pub struct Hiding {
+    pub xray: Shared<AntiXray>
+    pub around: List<Shared<Chunk>?>
+    pub edges: List<Shared<CompactLight>?> = List<Shared<CompactLight>?>()
+    pub stamp: u64 = 0
+}
+
+/// What a chunk's packet sent as another but to a player near it (D2490), worked out as the
+/// packet's encoded: the chunk, the stamp its `Hiding` had, and each section with any.
+pub struct ChunkReveal {
+    pub pos: ChunkPos
+    pub stamp: u64
+    pub sections: List<SectionReveal>
+    /// With the anti-xray's `ray`, which of the chunk's blocks stop sight, as a level's `Terrain`
+    /// takes them: a kind a section from the bottom, and the words of each `MIXED` one.
+    pub solid: List<u8> = List<u8>()
+    pub words: List<Shared<List<u64>>?> = List<Shared<List<u64>>?>()
+}
+
+/// A section's blocks a chunk's packet sent as another but to a player near them (D2490): its
+/// index from the bottom; the section's update packet, its ID and fields, that sends them as they
+/// were; and those with a block entity, by place and state, whose entities go after it.
+pub struct SectionReveal {
+    pub index: usize
+    pub packet: Shared<List<u8>>
+    pub entities: List<(BlockPos, u32)>
+    /// The section, packed as `SectionPos.asLong`.
+    pub section: i64 = 0
+    /// With the anti-xray's `ray`, its blocks' indices in the section, `(y & 15) << 8 | (z & 15)
+    /// << 4 | (x & 15)`, ascending, for a player's `Watch`; empty without.
+    pub cells: List<u16> = List<u16>()
+    /// With `ray`, the section's update packet that sends the same blocks as the chunk's packet
+    /// sends them, hidden again, shared by every player it's sent; none without.
+    pub hidden: Shared<List<u8>>? = none
+}
 
 /// Immutable chunk data queued for off-thread wire serialization and compression on codec workers.
 pub struct PendingChunk {
@@ -49,17 +97,282 @@ pub struct PendingChunk {
     pub chunk: Shared<Chunk>
     pub light: LightData
     pub block_entities: List<BlockEntityInfo>
+    /// What it hides, where its level hides blocks from x-ray clients (D2490).
+    pub hiding: Hiding? = none
 }
 
-/// Serializes a `ClientboundLevelChunkWithLight` packet (ID and fields) from immutable chunk data.
-pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>) -> List<u8> {
+/// Serializes a `ClientboundLevelChunkWithLight` packet (ID and fields) from immutable chunk data,
+/// with the blocks `hiding` hides sent as its anti-xray sends them (D2490).
+pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?) -> List<u8> {
     var sec_buf = List<u8>()
-    return encode_chunk_packet_with_scratch(pos, chunk, light, block_entities, mut sec_buf)
+    var hide = HideScratch()
+    var open = false
+    if let h = hiding {
+        open = h.xray.value.open_too()
+    }
+    if open {
+        var reveals = List<ChunkReveal>()
+        return encode_pending(Shared(PendingChunk { pos: pos, chunk: Shared(chunk.copy()), light: light, block_entities: block_entities, hiding: hiding }), mut sec_buf, mut hide, mut reveals)
+    }
+    return encode_chunk_packet_with_scratch(pos, chunk, light, block_entities, hiding, Sky(), mut sec_buf, mut hide)
 }
 
-fn encode_chunk_packet_with_scratch(pos: ChunkPos, chunk: Chunk, light: LightData, block_entities: List<BlockEntityInfo>, sec_buf: mut List<u8>) -> List<u8> {
+/// The packet of the chunk `pending`, as `encode_chunk_packet`, and what it sends as another but
+/// to a player near it added to `reveals`, where its `Hiding` asks for that (D2490).
+pub fn encode_pending(pending: Shared<PendingChunk>, sec_buf: mut List<u8>, hide: mut HideScratch, reveals: mut List<ChunkReveal>) -> List<u8> {
+    var open = false
+    var stamp = 0u64
+    if let h = pending.value.hiding {
+        open = h.xray.value.open_too()
+        if h.xray.value.near > 0 {
+            stamp = h.stamp
+        }
+    }
+    // Its own light read where it is, and the chunks' beside it only for a block at its side.
+    let sky = PacketSky { pending: pending.copy(), map: if open { sky_map(pending.value.light) } else { List<i32>() } }
+    let body = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, sky, mut sec_buf, mut hide)
+    if stamp != 0 {
+        if let h = pending.value.hiding {
+            reveals.push(reveal_of(pending.value.pos, pending.value.chunk.value, h.xray.value, stamp, hide))
+        }
+    }
+    return body
+}
+
+/// The sections of the packet of the chunk `pending`, into `out`, as `encode_pending` writes them,
+/// and what it sends as another but to a player near it added to `reveals` where its `Hiding`
+/// asks; the block entities it leaves out (D2490). What the rigs time of a packet's encoding.
+pub fn write_pending_sections(pending: Shared<PendingChunk>, out: mut List<u8>, hide: mut HideScratch, reveals: mut List<ChunkReveal>) -> List<i32> {
+    let h = pending.value.hiding.copy() else {
+        pending.value.chunk.value.write_sections(mut out)
+        return List<i32>()
+    }
+    let sky = PacketSky { pending: pending.copy(), map: if h.xray.value.open_too() { sky_map(pending.value.light) } else { List<i32>() } }
+    hide.x0 = pending.value.pos.x * 16
+    hide.z0 = pending.value.pos.z * 16
+    let left = pending.value.chunk.value.write_sections_hidden(mut out, h.xray.value, h.around, mut hide, sky)
+    if h.stamp != 0 and h.xray.value.near > 0 {
+        reveals.push(reveal_of(pending.value.pos, pending.value.chunk.value, h.xray.value, h.stamp, hide))
+    }
+    return left
+}
+
+// What the chunk at `pos` was last written with as another but to a player near it, `s.opened`,
+// as a `ChunkReveal` with the stamp `stamp` (D2490).
+fn reveal_of(pos: ChunkPos, chunk: Chunk, xray: AntiXray, stamp: u64, s: HideScratch) -> ChunkReveal {
+    var out = ChunkReveal { pos: pos, stamp: stamp, sections: List<SectionReveal>() }
+    let bottom = chunk.min_y() >> 4
+    var k = 0usize
+    while k < s.opened.len() {
+        let index = s.opened[k] >> 12
+        var blocks = List<(BlockPos, u32)>()
+        let sy = bottom + index
+        while k < s.opened.len() and s.opened[k] >> 12 == index {
+            let at = s.opened[k] & 4095
+            blocks.push((BlockPos { x: pos.x * 16 + (at & 15), y: sy * 16 + (at >> 8), z: pos.z * 16 + ((at >> 4) & 15) }, s.opened_states[k]))
+            k += 1
+        }
+        let section = ((i64(pos.x) & 4194303) << 42) | (i64(sy) & 1048575) | ((i64(pos.z) & 4194303) << 20)
+        out.sections.push(section_reveal(usize.wrap(index), section, blocks, xray))
+    }
+    if xray.ray {
+        var buf = List<u8>()
+        var words = List<u64>()
+        for i in 0usize..chunk.section_count() {
+            words.clear()
+            let kind = section_solid(chunk, i, xray.classes, mut buf, mut words)
+            out.solid.push(kind)
+            out.words.push(if kind == RAY_MIXED { some(Shared(words.copy())) } else { none })
+        }
+    }
+    return out
+}
+
+/// The blocks `blocks` of the section at index `index` from the bottom, packed as `section`, as
+/// `SectionReveal` sends them as they are, by `xray`'s classes (D2490).
+pub fn section_reveal(index: usize, section: i64, blocks: List<(BlockPos, u32)>, xray: AntiXray) -> SectionReveal {
+    var entries = List<i64>()
+    var entities = List<(BlockPos, u32)>()
+    for (p, st) in blocks {
+        entries.push((i64(st) << 12) | i64(((p.x & 15) << 8) | ((p.z & 15) << 4) | (p.y & 15)))
+        if xray.class(st) & ENTITY != 0u8 {
+            entities.push((p, st))
+        }
+    }
+    var w = Writer.with_capacity(16usize + entries.len() * 6usize)
+    write_packet(ClientboundSectionBlocksUpdate { section: section, blocks: entries }, State.Play, mut w)
+    var cells = List<u16>()
+    var hidden: Shared<List<u8>>? = none
+    if xray.ray {
+        // Each is open, so sent as `sent_as` sends a traced block that isn't covered.
+        var again = List<i64>()
+        for (p, st) in blocks {
+            cells.push(u16.wrap(((p.y & 15) << 8) | ((p.z & 15) << 4) | (p.x & 15)))
+            let disguise = xray.sent_as(xray.class(st), p.y, true)
+            again.push((i64(disguise) << 12) | i64(((p.x & 15) << 8) | ((p.z & 15) << 4) | (p.y & 15)))
+        }
+        cells.sort()
+        var h = Writer.with_capacity(16usize + again.len() * 6usize)
+        write_packet(ClientboundSectionBlocksUpdate { section: section, blocks: again }, State.Play, mut h)
+        hidden = some(Shared(h.into_bytes()))
+    }
+    return SectionReveal { index: index, packet: Shared(w.into_bytes()), entities: entities, section: section, cells: cells, hidden: hidden }
+}
+
+// The sky light `light` sends, by light section: where it is in its sky layers, or -1 where it
+// isn't sent and -2 where it's sent as all dark, its bit of the empty mask (D2490).
+fn sky_map(light: LightData) -> List<i32> {
+    var out = List<i32>()
+    var next = 0
+    // Each mask stops at its last bit set, so either may be the longer.
+    let sections = light.sky_mask.len().max(light.empty_sky_mask.len()) * 8usize
+    for l in 0usize..sections {
+        if bit_of(light.sky_mask, l) and usize.wrap(next) < light.sky.len() {
+            out.push(next)
+            next += 1
+        } else if bit_of(light.empty_sky_mask, l) {
+            out.push(-2)
+        } else {
+            out.push(-1)
+        }
+    }
+    return out
+}
+
+// Whether bit `i` of a `BitSet`'s bytes is set.
+fn bit_of(bits: List<u8>, i: usize) -> bool {
+    return i / 8usize < bits.len() and (i32(bits[i / 8usize]) >> i32.wrap(i % 8usize)) & 1 != 0
+}
+
+// The sky light of a chunk's packet as anti-xray reads it (D2490), read from the packet's own
+// light where it is, `map` saying which layer each light section's is, with no copy; and past its
+// sides from the light the level held for the chunks beside it as it was queued, or, where it
+// held none, their heightmaps, the open sky above the highest block that stops motion, leaves
+// aside. Past a side whose chunk isn't held, it's full, so a block there is sent as it is.
+struct PacketSky {
+    pending: Shared<PendingChunk>
+    map: List<i32>
+}
+
+impl SkyLight for PacketSky {
+    fn sky_at(self, l: usize, i: usize) -> i32 {
+        if self.map.is_empty() {
+            return 0
+        }
+        var k = l
+        var j = i
+        while k < self.map.len() {
+            let m = self.map[k]
+            if m >= 0 {
+                let layer = usize.wrap(m)
+                if self.pending.value.light.sky[layer].data.len() >= 2048usize {
+                    return (i32(self.pending.value.light.sky[layer].data[j >> 1]) >> i32.wrap((j & 1usize) * 4)) & 15
+                }
+            } else if m == -2 {
+                return 0
+            }
+            k += 1
+            j = i & 255usize
+        }
+        return 15
+    }
+
+    fn side_at(self, side: usize, l: usize, i: usize) -> i32 {
+        // A dimension without sky light has none past its sides either.
+        if self.map.is_empty() {
+            return 0
+        }
+        let h = self.pending.value.hiding else return 15
+        return side_sky(h.edges, h.around, side, l, i)
+    }
+}
+
+/// The sky light past a chunk's side `side`, west, east, north or south, at index `i` of the
+/// light section `l` of the chunk beside it, as anti-xray reads it (D2490): from the light the
+/// level holds for it, `edges`, or, where it holds none, its heightmap, from `around`, full
+/// above its highest block that stops motion, leaves aside, and dark below; and full where the
+/// chunk isn't held, so a block whose light that is, is sent as it is.
+pub fn side_sky(edges: List<Shared<CompactLight>?>, around: List<Shared<Chunk>?>, side: usize, l: usize, i: usize) -> i32 {
+    if side < edges.len() {
+        if let c = edges[side] {
+            return compact_sky(c.value, l, i)
+        }
+    }
+    if side < around.len() {
+        if let n = around[side] {
+            let y = n.value.min_y() + (i32.wrap(l) - 1) * 16 + i32.wrap(i >> 8)
+            return if y >= n.value.height(MOTION_BLOCKING_NO_LEAVES, i32.wrap(i & 15usize), i32.wrap((i >> 4) & 15usize)) { 15 } else { 0 }
+        }
+    }
+    return 15
+}
+
+/// The sky light at index `i` of the light section `l` of the chunk whose light the level holds
+/// as `c`, as the client reads it, as `Sky.at` reads a packet's; 0 where it has no sky light
+/// (D2490).
+pub fn compact_sky(c: CompactLight, l: usize, i: usize) -> i32 {
+    let n = c.sky_mask.len().max(c.empty_sky_mask.len()) * 8usize
+    if n == 0 {
+        return 0
+    }
+    var k = l
+    var j = i
+    while k < n {
+        if bit_of(c.sky_mask, k) {
+            // Its layer is after one for each section below it that's sent.
+            var at = 0usize
+            for b in 0usize..k {
+                if bit_of(c.sky_mask, b) {
+                    at += 1
+                }
+            }
+            if at >= c.sky.len() {
+                return 15
+            }
+            let byte = match c.sky[at] {
+                CompactLayer.Uniform(v) => v,
+                CompactLayer.Sliced(sl) => sl.value.byte_at(j >> 1),
+                CompactLayer.Data(d) => d.value[j >> 1],
+            }
+            return (i32(byte) >> i32.wrap((j & 1usize) * 4)) & 15
+        }
+        if bit_of(c.empty_sky_mask, k) {
+            return 0
+        }
+        k += 1
+        j = i & 255usize
+    }
+    return 15
+}
+
+/// The sky light `light` sends, by light section, copied, as anti-xray reads it (D2490); a
+/// packet's own is read where it is, as `encode_pending` reads it.
+pub fn sky_of(light: LightData) -> Sky {
+    var sky = Sky()
+    let map = sky_map(light)
+    for m in map {
+        sky.layers.push(if m >= 0 { light.sky[usize.wrap(m)].data.copy() } else { List<u8>() })
+        sky.dark.push(m == -2)
+    }
+    return sky
+}
+
+fn encode_chunk_packet_with_scratch<T: SkyLight>(pos: ChunkPos, chunk: Chunk, light: LightData, block_entities: List<BlockEntityInfo>, hiding: Hiding?, sky: T, sec_buf: mut List<u8>, hide: mut HideScratch) -> List<u8> {
     sec_buf.clear()
-    chunk.write_sections(mut sec_buf)
+    // The hidden blocks whose entities aren't sent, as their sections' indices times 4096 plus
+    // their indices in them.
+    var left_out = List<i32>()
+    if let h = hiding {
+        // Its sky's light is read only for blocks hidden where they aren't covered, with `trace`
+        // or `near`.
+        let start = unsafe { Instant.now() }
+        hide.x0 = pos.x * 16
+        hide.z0 = pos.z * 16
+        left_out = chunk.write_sections_hidden(mut sec_buf, h.xray.value, h.around, mut hide, sky)
+        hide.hide_ns += unsafe { Instant.now() }.nanos_since(start)
+    } else {
+        chunk.write_sections(mut sec_buf)
+    }
     let cap = sec_buf.len() + light.sky.len() * 2060usize + light.block.len() * 2060usize + 1024usize
     var w = Writer.with_capacity(cap)
     w.varint(ClientboundLevelChunkWithLight.id(State.Play))
@@ -75,9 +388,26 @@ fn encode_chunk_packet_with_scratch(pos: ChunkPos, chunk: Chunk, light: LightDat
         }
     }
     w.byte_array_at_most(sec_buf, 2097152usize)
-    w.count(block_entities.len())
-    for be in block_entities {
-        be.write(mut w)
+    if left_out.is_empty() {
+        w.count(block_entities.len())
+        for be in block_entities {
+            be.write(mut w)
+        }
+    } else {
+        let bottom = chunk.min_y()
+        var sent = List<usize>()
+        for i in 0..block_entities.len() {
+            let up = i32(block_entities[i].y) - bottom
+            let xz = i32(block_entities[i].packed_xz)
+            let key = ((up >> 4) * 4096) | ((up & 15) << 8) | ((xz & 15) << 4) | (xz >> 4)
+            if not left_out.contains(key) {
+                sent.push(i)
+            }
+        }
+        w.count(sent.len())
+        for i in sent {
+            block_entities[i].write(mut w)
+        }
     }
     light.write(mut w)
     return w.into_bytes()
@@ -612,6 +942,23 @@ pub struct Encoded {
     problems: List<String>
     compressed: List<Compressed>
     size: usize
+    // What its chunks' packets send as another but to a player near it (D2490).
+    reveals: List<ChunkReveal> = List<ChunkReveal>()
+    // Its chunks' packets encoded, the nanoseconds that took and their bytes, for `mspt xray`;
+    // of those nanoseconds, those spent writing sections that hide blocks; the packets it holds,
+    // and the bytes its chunks' packets take in it.
+    chunks: u64 = 0
+    chunk_ns: u64 = 0
+    chunk_bytes: u64 = 0
+    hide_ns: u64 = 0
+    // Of those, the fake ores', and the chunks written hiding blocks, the blocks they sent as
+    // another and the fakes among them, for the profiler.
+    fake_ns: u64 = 0
+    hid_chunks: u64 = 0
+    hid_cells: u64 = 0
+    fake_cells: u64 = 0
+    packets: u64 = 0
+    chunk_wire: u64 = 0
 }
 
 extern "C" fn cx_alloc_idle()
@@ -707,7 +1054,18 @@ struct WorkerScratch {
     enc_buf: List<u8> = List<u8>()
     scratch: List<u8> = List<u8>()
     sec_buf: List<u8> = List<u8>()
+    hide: HideScratch = HideScratch()
     dedup: SharedChunkDedup? = none
+    // What the chunks' packets encoded send as another but to a player near it (D2490).
+    reveals: List<ChunkReveal> = List<ChunkReveal>()
+    // The chunks' packets encoded since they were last handed back, the nanoseconds that took
+    // and their bytes, for `mspt xray`.
+    chunks: u64 = 0
+    chunk_ns: u64 = 0
+    chunk_bytes: u64 = 0
+    // The packets encoded, and the bytes the chunks' packets took once framed and compressed.
+    packets: u64 = 0
+    chunk_wire: u64 = 0
 }
 
 impl WorkerScratch {
@@ -715,6 +1073,8 @@ impl WorkerScratch {
         self.enc_buf = List<u8>()
         self.scratch = List<u8>()
         self.sec_buf = List<u8>()
+        self.hide = HideScratch()
+        self.reveals = List<ChunkReveal>()
         if let d = self.dedup {
             d.clear()
         }
@@ -802,6 +1162,16 @@ impl Task for CodecThread {
     }
 }
 
+// The packet of the chunk `pending`, as `encode_pending`, counted with the time it took in `ws`.
+fn pending_counted(pending: Shared<PendingChunk>, ws: mut WorkerScratch) -> List<u8> {
+    let start = unsafe { Instant.now() }
+    let body = encode_pending(pending, mut ws.sec_buf, mut ws.hide, mut ws.reveals)
+    ws.chunk_ns += unsafe { Instant.now() }.nanos_since(start)
+    ws.chunks += 1
+    ws.chunk_bytes += u64(body.len())
+    return body
+}
+
 // A batch encoded, for `isolate_owned` (CAL-1046).
 fn encode_batch(b: own Batch) -> Encoded {
     var ws = WorkerScratch {}
@@ -815,7 +1185,23 @@ fn encode_batch_with(b: own Batch, ws: mut WorkerScratch) -> Encoded {
     var problems = List<String>()
     var compressed = List<Compressed>()
     let bytes = encode(mut encoder, mut steps, size, gated, mut problems, mut compressed, test, mut ws)
-    return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size }
+    var reveals = List<ChunkReveal>()
+    while let r = ws.reveals.pop() {
+        reveals.push(r)
+    }
+    let (chunks, chunk_ns, chunk_bytes, hide_ns, packets, chunk_wire) = (ws.chunks, ws.chunk_ns, ws.chunk_bytes, ws.hide.hide_ns, ws.packets, ws.chunk_wire)
+    let (fake_ns, hid_chunks, hid_cells, fake_cells) = (ws.hide.fake_ns, ws.hide.hid_chunks, ws.hide.hid_cells, ws.hide.fake_cells)
+    ws.chunks = 0
+    ws.chunk_ns = 0
+    ws.chunk_bytes = 0
+    ws.hide.hide_ns = 0
+    ws.hide.fake_ns = 0
+    ws.hide.hid_chunks = 0
+    ws.hide.hid_cells = 0
+    ws.hide.fake_cells = 0
+    ws.packets = 0
+    ws.chunk_wire = 0
+    return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size, reveals: reveals, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, packets: packets, chunk_wire: chunk_wire }
 }
 
 fn flush_encrypted(encoder: mut Encoder, w: mut Enveloped, enc_buf: mut List<u8>) {
@@ -940,7 +1326,16 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
     w.bytes.reserve(reserve_cap)
     ws.enc_buf.clear()
     ws.scratch.clear()
+    // Where the chunk's packet last begun began, in what's written and waiting to be encrypted,
+    // to count the bytes it took once the next step begins.
+    var chunk_from = 0usize
+    var in_chunk = false
     while let s = steps.pop_first() {
+        if in_chunk {
+            ws.chunk_wire += u64((w.bytes.len() + ws.enc_buf.len()).max(chunk_from) - chunk_from)
+            in_chunk = false
+        }
+        ws.packets += 1
         match s {
             Step.Packet(body) => {
                 if test and has_marker(body) {
@@ -1001,22 +1396,27 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 encode_cached_body(mut encoder, body.value, threshold, gated, mut w, mut ws, mut problems)
             },
             Step.Chunk(pending) => {
-                let PendingChunk { pos, chunk, light, block_entities } = pending
-                let body = encode_chunk_packet_with_scratch(pos, chunk.value, light, block_entities, mut ws.sec_buf)
+                in_chunk = true
+                chunk_from = w.bytes.len() + ws.enc_buf.len()
+                let body = pending_counted(Shared(pending), mut ws)
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
             },
             Step.ChunkRef(pending) => {
-                let body = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, mut ws.sec_buf)
+                in_chunk = true
+                chunk_from = w.bytes.len() + ws.enc_buf.len()
+                let body = pending_counted(pending, mut ws)
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
             },
             Step.ChunkViewed { pending, view, kept } => {
-                let packet = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, mut ws.sec_buf)
+                in_chunk = true
+                chunk_from = w.bytes.len() + ws.enc_buf.len()
+                let packet = pending_counted(pending.copy(), mut ws)
                 let translated = match viewed_chunk(view.value.copy(), packet) {
                     ok(t) => t,
                     err(e) => {
@@ -1044,6 +1444,8 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 }
             },
             Step.ChunkShared { pending, key, version } => {
+                in_chunk = true
+                chunk_from = w.bytes.len() + ws.enc_buf.len()
                 let threshold = encoder.compression()
                 if threshold >= 0 {
                     let cached: Shared<List<u8>>? = if let d = ws.dedup { d.get(key, version, threshold) } else { none }
@@ -1052,7 +1454,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                         continue
                     }
                 }
-                let packet = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, mut ws.sec_buf)
+                let packet = pending_counted(pending, mut ws)
                 match encoder.body_with_scratch(packet, mut ws.scratch) {
                     ok(body) => {
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
@@ -1068,12 +1470,34 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             },
         }
     }
+    if in_chunk {
+        ws.chunk_wire += u64((w.bytes.len() + ws.enc_buf.len()).max(chunk_from) - chunk_from)
+    }
     flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
     return w.finish()
 }
 
 /// The codec threads, and the queues to and from them.
 pub struct Sending {
+    /// The chunks' packets the codec threads encoded, the nanoseconds that took and their bytes
+    /// before compression, as the batches came back, for `mspt xray` (D2490).
+    pub codec_chunks: u64 = 0
+    pub codec_ns: u64 = 0
+    pub codec_bytes: u64 = 0
+    /// Of `codec_ns`, those spent writing the sections of chunks whose level hides blocks, which
+    /// hides them as it writes them.
+    pub codec_hide_ns: u64 = 0
+    /// Of those, the fake ores'; the chunks written hiding blocks, the blocks they sent as
+    /// another, and the fakes among them, for the profiler (D2490).
+    pub codec_fake_ns: u64 = 0
+    pub codec_hid_chunks: u64 = 0
+    pub codec_hid_cells: u64 = 0
+    pub codec_fake_cells: u64 = 0
+    /// The packets encoded for the clients, the bytes written to their sockets, and of those
+    /// the chunks' packets' once framed and compressed.
+    pub sent_packets: u64 = 0
+    pub wire_bytes: u64 = 0
+    pub chunk_wire: u64 = 0
     // What wakes the poll once a batch is back, made with the first batch handed over. Without
     // one, everything is encoded on the tick thread.
     waker: Waker?
@@ -1097,6 +1521,9 @@ pub struct Sending {
     big_bytes: usize = 0
     // The shared packets compressed since they were last taken.
     compressed: List<Compressed>
+    // What chunks' packets encoded since it was last taken send as another but to a player near
+    // it (D2490).
+    reveals: List<ChunkReveal> = List<ChunkReveal>()
     chunk_dedup: SharedChunkDedup
     inline_buf: List<u8> = List<u8>()
     /// Whether `--contain-test codec` is on, for the crash rig (CAL-1046).
@@ -1150,6 +1577,7 @@ impl Sending {
         put_u32_be(mut self.inline_buf, u32.wrap(payload.len() + 1))
         self.inline_buf.push(DATA)
         self.inline_buf.extend(payload)
+        self.wire_bytes += u64(self.inline_buf.len())
         link.write(conn, self.inline_buf)
     }
 
@@ -1192,6 +1620,7 @@ impl Sending {
                     if out.raw_gated and out.raw_buf.len() < DATA_SPLIT {
                         let n = u32.wrap(out.raw_buf.len() - 4usize)
                         set_u32_be(mut out.raw_buf, 0, n)
+                        self.wire_bytes += u64(out.raw_buf.len())
                         link.write(conn, out.raw_buf)
                     } else if out.raw_gated {
                         self.write_preframed_records(conn, out.raw_buf[5..], link)
@@ -1199,6 +1628,7 @@ impl Sending {
                         self.write_preframed_records(conn, out.raw_buf, link)
                     }
                 } else {
+                    self.wire_bytes += u64(out.raw_buf.len())
                     link.write(conn, out.raw_buf)
                 }
                 out.clear_raw_buf()
@@ -1244,9 +1674,11 @@ impl Sending {
                                 Step.SharedPreframed(raw) => {
                                     if not out.gated {
                                         if self.inline_buf.len() > hdr_len {
+                                            self.wire_bytes += u64(self.inline_buf.len())
                                             link.write(conn, self.inline_buf)
                                             self.inline_buf.clear()
                                         }
+                                        self.wire_bytes += u64(raw.value.len())
                                         link.write(conn, raw.value)
                                     } else {
                                         self.inline_buf.extend(raw.value)
@@ -1274,6 +1706,7 @@ impl Sending {
                             let n = u32.wrap(self.inline_buf.len() - 4)
                             set_u32_be(mut self.inline_buf, 0, n)
                         }
+                        self.wire_bytes += u64(self.inline_buf.len())
                         link.write(conn, self.inline_buf)
                     }
                     if fast_ok {
@@ -1282,6 +1715,7 @@ impl Sending {
                                 if out.raw_gated and out.raw_buf.len() < DATA_SPLIT {
                                     let n = u32.wrap(out.raw_buf.len() - 4usize)
                                     set_u32_be(mut out.raw_buf, 0, n)
+                                    self.wire_bytes += u64(out.raw_buf.len())
                                     link.write(conn, out.raw_buf)
                                 } else if out.raw_gated {
                                     self.write_preframed_records(conn, out.raw_buf[5..], link)
@@ -1289,6 +1723,7 @@ impl Sending {
                                     self.write_preframed_records(conn, out.raw_buf, link)
                                 }
                             } else {
+                                self.wire_bytes += u64(out.raw_buf.len())
                                 link.write(conn, out.raw_buf)
                             }
                             out.clear_raw_buf()
@@ -1334,7 +1769,17 @@ impl Sending {
                     return
                 },
             }
-            let Encoded { encoder: encoder, bytes: bytes, problems: found, compressed: made, .. } = e
+            let Encoded { encoder: encoder, bytes: bytes, problems: found, compressed: made, reveals: shown, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, packets: packets, chunk_wire: chunk_wire, .. } = e
+            self.codec_chunks += chunks
+            self.codec_ns += chunk_ns
+            self.codec_bytes += chunk_bytes
+            self.codec_hide_ns += hide_ns
+            self.codec_fake_ns += fake_ns
+            self.codec_hid_chunks += hid_chunks
+            self.codec_hid_cells += hid_cells
+            self.codec_fake_cells += fake_cells
+            self.sent_packets += packets
+            self.chunk_wire += chunk_wire
             for p in found {
                 problems.push(p.copy())
             }
@@ -1342,9 +1787,14 @@ impl Sending {
             while let c = made_list.pop() {
                 self.compressed.push(c)
             }
+            var shown_list = shown
+            while let r = shown_list.pop() {
+                self.reveals.push(r)
+            }
             out.encoder = encoder
             out.reset_counts()
             out.now = false
+            self.wire_bytes += u64(bytes.len())
             link.write(conn, bytes)
         }
         if out.ending and not out.ended {
@@ -1384,8 +1834,31 @@ impl Sending {
                 self.big_bytes -= e.size
             }
             var got = e
+            self.codec_chunks += got.chunks
+            self.codec_ns += got.chunk_ns
+            self.codec_bytes += got.chunk_bytes
+            self.codec_hide_ns += got.hide_ns
+            self.codec_fake_ns += got.fake_ns
+            self.codec_hid_chunks += got.hid_chunks
+            self.codec_hid_cells += got.hid_cells
+            self.codec_fake_cells += got.fake_cells
+            self.sent_packets += got.packets
+            self.chunk_wire += got.chunk_wire
+            got.chunks = 0
+            got.chunk_ns = 0
+            got.chunk_bytes = 0
+            got.hide_ns = 0
+            got.fake_ns = 0
+            got.hid_chunks = 0
+            got.hid_cells = 0
+            got.fake_cells = 0
+            got.packets = 0
+            got.chunk_wire = 0
             while let c = got.compressed.pop() {
                 self.compressed.push(c)
+            }
+            while let r = got.reveals.pop() {
+                self.reveals.push(r)
             }
             back.push(got)
         }
@@ -1406,11 +1879,25 @@ impl Sending {
         return out
     }
 
+    pub fn has_reveals(self) -> bool {
+        return not self.reveals.is_empty()
+    }
+
+    /// What the chunks' packets encoded since this was last asked send as another but to a
+    /// player near it, here or on the codec threads (D2490).
+    pub fn take_reveals(mut self) -> List<ChunkReveal> {
+        var out = List<ChunkReveal>()
+        while let r = self.reveals.pop() {
+            out.push(r)
+        }
+        return out
+    }
+
     /// Sends what a batch came back with, gives its connection's encoder back to `out`, and then
     /// dispatches what the connection queued meanwhile.
     pub fn arrived(mut self, e: own Encoded, out: mut Outbox, problems: mut List<String>, link: Link) {
         let conn = e.conn
-        written(e, mut out, mut problems, link)
+        self.wire_bytes += u64(written(e, mut out, mut problems, link))
         self.dispatch(conn, mut out, mut problems, link)
     }
 
@@ -1455,8 +1942,9 @@ impl Sending {
 
 /// Sends what a codec thread encoded, `e`, through `link`, and gives the connection its encoder
 /// back, but leaves what it queued meanwhile for its next flush, as a tick holds flushing till its
-/// chunks go while vanilla's network threads send what they've encoded (D576).
-pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link: Link) {
+/// chunks go while vanilla's network threads send what they've encoded (D576). Gives how many
+/// bytes it wrote to the client, as `wire_bytes` counts them.
+pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link: Link) -> usize {
     // One that panicked lost its encoder, so its connection's closed (CAL-1046).
     if e.encoder == none {
         out.panicked = e.panic
@@ -1467,13 +1955,15 @@ pub fn written(e: own Encoded, out: mut Outbox, problems: mut List<String>, link
             link.write(e.conn, record(CLOSE, [0u8]))
         }
         link.close(e.conn)
-        return
+        return 0
     }
+    let n = e.bytes.len()
     link.write(e.conn, e.bytes)
     for p in e.problems {
         problems.push(p.copy())
     }
     out.encoder = e.encoder
+    return n
 }
 
 // Whether `body` has `--contain-test codec`'s marker in it (CAL-1046).

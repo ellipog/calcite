@@ -7,7 +7,7 @@ description: Objetos que existem só em pacotes, como hologramas, barras de chef
 
 Um objeto virtual existe só nos pacotes enviados a alguns jogadores: blocos mostrados no lugar dos reais, entidades, texto flutuante, barras de chefe e assim por diante. O servidor não mantém nenhum bloco ou entidade para ele, e só os jogadores a quem ele é mostrado o veem.
 
-Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, diálogos, câmeras e bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
+Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, diálogos, câmeras e bordas por jogador funcionam. Veja a tabela de [tipos](#kinds). Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
 
 ## Chamadas {#calls}
 
@@ -27,7 +27,7 @@ Uma chamada do plugin (um handler, uma tarefa ou um comando) pode fazer no máxi
 
 Os objetos de todos os plugins dividem um total de 128 MiB, então os objetos de um plugin podem deixar sem espaço os de outro. Um objeto conta o que um reinício a quente leva dele: 16 bytes por bloco falso, os campos de uma entidade falsa ou holograma (os mesmos bytes que o limite de 256 KiB dele conta), 16 bytes por jogador a quem é mostrado, e 32 bytes mais os nomes do mundo e do plugin dele. Uma criação, uma exibição ou uma atualização que faça um objeto ocupar mais falha com `denied` se passar do total, e o servidor registra um aviso com o nome do plugin, no máximo uma vez por minuto para cada plugin. Destruir ou esconder um objeto, ou uma atualização que o faça ocupar menos, devolve o espaço.
 
-Ainda não estão no host: `inventory_open_virtual`. Ela retorna `unsupported`.
+Abre menus de baú (`minecraft:generic_9x1` a `minecraft:generic_9x6`), `minecraft:anvil` e `minecraft:hopper`. Use o identificador retornado para preencher os espaços durante a chamada de abertura. `inventory_click` fornece um instantâneo somente para leitura. Os cliques não movem itens do menu nem do jogador; fechar restaura o cursor.
 
 As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogadores no fim do tick. As chamadas seguintes na mesma invocação já as veem, então um objeto pode ser criado, mostrado e destruído num só comando. Se a invocação falhar, nenhuma das mudanças dela fica.
 
@@ -64,6 +64,12 @@ Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos,
 - `VIRTUAL_KIND_BOSS_BAR`: `title` é obrigatório. `progress` é um ponto flutuante de 0 a 1 (padrão 1). Os inteiros `color`, `overlay` e `flags` valem 0 por padrão e aceitam 0–6, 0–4 e 0–7.
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada). `mode: list` e `mode: below_name` aceitam `title` e um composto `scores` com até 64 nomes (até 40 bytes cada) associados a inteiros NBT. O maior identificador prevalece em cada posição de exibição. Ao removê-lo, volta a próxima sobreposição ou o objetivo atual do mundo.
 - `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
+
+`mode: sidebar` também aceita até 15 `entries` no lugar de `lines`. Cada composto tem um `label` de texto, um `score` inteiro NBT (que pode ser negativo) e um `number_format` opcional: `{mode:"blank"}` oculta o número, `{mode:"styled",style:{bold:1b}}` aplica um estilo e `{mode:"fixed",text:"Pontos"}` substitui o número por texto. Sem formato, o inteiro aparece sem estilo. Uma atualização que define `entries` substitui `lines`, e vice-versa.
+
+`mode: team` também aceita `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) e os booleanos do tipo byte NBT `friendly_fire` e `see_friendly_invisibles` (`0b` ou `1b`). O padrão é `always` para as regras e `0b` para os dois sinalizadores. Essas opções só são enviadas ao jogador que vê a sobreposição e não mudam as colisões nem o combate no servidor.
+
+`mode: hidden_players` recebe `players`, uma lista de até 64 UUIDs distintos de jogadores em formato de texto. Cada UUID fica fora da lista desse jogador enquanto algum objeto visível o ocultar, mesmo se o jogador ocultado se reconectar. Isso não remove o perfil nem afeta a entidade ou a skin. A entrada volta ao ocultar ou destruir o último objeto que a esconde, ou ao recarregar seu plugin. Uma reinicialização a quente mantém as ocultações dos plugins carregados e restaura as entradas ocultas apenas por plugins que não foram carregados.
 
 ## Blocos falsos {#fake-blocks}
 

@@ -70,6 +70,8 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_abilities(player)` | Um `Abilities`: `flags` (1 invulnerável, 2 voando, 4 pode voar, 8 criativo: quebra blocos na hora e não gasta itens), `fly_speed` e `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | A `Entity` do jogador, para `entity_snapshot`. Renascer, mudar de mundo ou sair a torna obsoleta. | `unsupported` antes de a entidade do jogador existir. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | O inventário do jogador, para esta chamada. Veja [Inventários](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | O índice do slot da barra rápida selecionado pelo jogador, de `0` a `8` (igual aos slots da barra rápida em `player_inventory`). | `out_of_region`, `stale_handle`. |
+| `player_merchant(player)` | Um `Merchant` para o menu de troca que o jogador tem aberto: a `entity` do mercador, a experiência de troca (`xp`) e o nível (`level`) de um aldeão, e `flags` (1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho). Para um vendedor ambulante, `xp` e `level` são 0. | `not_found` quando não há menu de troca aberto. `out_of_region`, `stale_handle`. |
 
 ## Alterar um jogador {#changing-a-player}
 
@@ -79,12 +81,18 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_teleport(player, to)` | Move o jogador para um `Location`. Dentro da região, acontece na hora. Caso contrário, o jogador é passado para a região de destino depois que os chunks dela carregam. Exige `world_write`. | `bad_argument` se uma coordenada, o yaw ou o pitch não for finito, se X ou Z não estiver entre -30.000.000 e 30.000.000 (este excluído), ou se Y não estiver entre -20.000.000 e 20.000.000 (este excluído). `bad_handle` se `to.world` não for um mundo. `stale_handle` para um mundo que não está carregado. |
 | `player_set_game_mode(player, mode)` | Muda o modo de jogo, como `/gamemode` faz. Exige `player_admin`. | `bad_argument` para um modo desconhecido. |
 | `player_heal(player, amount)` | Cura um jogador vivo desta região após uma chamada bem-sucedida, até o máximo atual. Requer `world_write`. O pacote normal de vida informa a mudança. Pode ser chamada de `item_consumed`. | `bad_argument` se o valor for negativo ou não for finito. Não revive jogadores mortos. |
+| `player_give_experience(player, points)` | Dá pontos de experiência a um jogador vivo desta região após uma chamada bem-sucedida, como `/xp add <jogador> <pontos> points`: o nível, a barra e o total são atualizados e reenviados ao cliente. Um `points` negativo remove pontos, até 0. Requer `world_write`. | `stale_handle` ou `not_found` para um jogador que não está aqui ou não tem entidade. |
+| `player_merchant_reset(player)` | Gera novas ofertas para o aldeão cujo menu de troca o jogador tem aberto, como o vanilla gera as primeiras ofertas de um aldeão pela profissão e pelo nível, e as mostra ao jogador com os preços. Aplicado quando a chamada retorna, se o menu ainda estiver aberto. Precisa de `world_write`. Quais aldeões podem ser reiniciados é decisão do plugin: leia `player_merchant` antes. | `not_found` quando não há menu de troca aberto. `bad_argument` para o de um vendedor ambulante. |
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta o jogador com um motivo. | `unsupported`. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 
 Ainda não estão no host: `player_kick`. Ela retorna `unsupported`.
+
+## Banimentos de jogadores {#player-bans}
+
+Em comandos globais e callbacks agendados, `moderation` permite usar `player_ban_create` para banir um jogador pelo UUID. Depois que um banimento temporário expira, a primeira tentativa de conexão segue para as demais verificações de acesso. Use `player_ban_read` para consultar o banimento ativo e passe o token da entrada a `player_ban_pardon` para removê-lo apenas se ainda for o mesmo banimento.
 
 ## Times, prefixos e níveis de operador {#teams-prefixes-and-operator-levels}
 
@@ -97,9 +105,19 @@ Estas funcionam em uma região ou na instância global, com qualquer jogador onl
 | `team_format(team, color, prefix, suffix)` | Define a cor de um time (0 a 15, ou -1 para redefinir) e a marcação antes e depois do nome dos membros. As outras opções do time não mudam. Um time inexistente é ignorado. Exige `world_write`. | `bad_argument` para um nome inválido, uma cor fora do intervalo ou um prefixo ou sufixo com mais de 256 bytes. |
 | `player_set_team(player, team)` | Move o jogador para um time, ou o tira do time com `""`. Um time inexistente é ignorado. Exige `world_write`. | `bad_argument` para um nome inválido. `stale_handle` para um jogador que não está online. |
 | `player_set_prefix(player, prefix)` | Mostra marcação antes do nome do jogador no chat, na lista do Tab e em um rótulo acima da cabeça dele, até ser limpa com `""`. Não altera os times nem o chat assinado. Exige `virtual`. | `bad_argument` acima de 256 bytes. `stale_handle`. |
+
+Use `player_prefix(player)` para ler do snapshot o prefixo efetivo dos plugins como um componente de texto NBT. Ele não inclui times do placar nem mudanças ainda na fila. Para um prefixo temporário como `[AFK]`, use `player_set_prefix_layer(player, prefix)` com `virtual`. A camada mais recente vem antes das antigas e do prefixo base. Atualizá-la mantém a posição; `""` limpa só a sua camada. As camadas são removidas na desconexão, no descarregamento do plugin ou após um recarregamento bem-sucedido.
 | `player_set_op_level(player, level)` | Dá ao jogador um nível de operador de 0 a 4 até que seja limpo, ele se desconecte ou o plugin seja descarregado. `ops.json` não é alterado. Exige `session_op`. | `bad_argument` fora de 0 a 4. `stale_handle`. |
 | `player_clear_op_level(player)` | Remove o nível de operador do plugin, voltando ao nível salvo do jogador. Exige `session_op`. | `stale_handle`. |
 
 `session_op` nunca é concedida mediante solicitação, nem a um plugin confiável. O operador a concede em `plugins/capabilities.toml`.
+
+## Títulos, alimento e livros
+
+Na ABI 1.1, `player_send_title` envia os tempos em ticks, o subtítulo e o título. Use componentes de texto NBT; bytes vazios mantêm a linha como está. `player_clear_title` limpa as duas linhas e pode restaurar os tempos padrão.
+
+`player_food` retorna o nível de alimento (0 a 20) e a saturação (0 até o nível de alimento), incluindo mudanças da chamada atual. `player_set_food` exige `world_write`, sincroniza o cliente e não muda a exaustão.
+
+Com `virtual`, `player_open_book` abre um livro escrito fornecido como item NBT sem mudar o inventário. O cliente não informa quando a página muda ou o livro fecha. Use um [diálogo](virtual-objects.md) se precisar confirmar uma ação.
 
 Referência (em inglês): [player](../../../../../docs/plugins/api/player.md).

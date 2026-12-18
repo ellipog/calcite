@@ -349,6 +349,11 @@ const AUTH_COMPLETION: u8 = 65
 const WORLD_UNLOAD: u8 = 66
 const BOOT_PLUGINS_HELD: u8 = 67
 const AUTH_LOGIN: u8 = 68
+const PLUGIN_PLAYER_FILE: u8 = 69
+const PLUGIN_LOAD_CLOCKS: u8 = 70
+const WORLD_LIFECYCLE: u8 = 71
+const WORLD_LIFECYCLE_DONE: u8 = 72
+const PLUGIN_ROSTER: u8 = 73
 
 const PACK_LISTENER_THREAD: str = "Plugin resource pack"
 
@@ -486,12 +491,15 @@ fn kind_name(tag: u8) -> String {
         TERRAIN => String("took what a terrain call of the generator came to"),
         TERRAIN_SETTLED => String("settled terrain providers' calls"),
         MOB_AI_SETTLED => String("settled what the clock decided of mob AI calls"),
-        ROUTES => String("settled what the clock decided of service calls"),
+        ROUTES => String("settled routed plugin calls and query answers"),
         PLUGIN_CLOCKS => String("settled what the clock decided of plugin calls"),
+        PLUGIN_PLAYER_FILE => String("read a plugin's saved player data file"),
         BLOCK_NUMBERING => String("numbered plugins' block states"),
         WORLDGEN_LOCATE => String("took a worldgen provider's locate answer"),
         WORLD_OPEN => String("settled a provider-backed world open"),
         WORLD_UNLOAD => String("settled a dynamic world unload"),
+        WORLD_LIFECYCLE => String("started a dynamic world lifecycle request"),
+        WORLD_LIFECYCLE_DONE => String("settled a dynamic world lifecycle request"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -507,6 +515,52 @@ const VERSION: i32 = 9
 struct Record {
     tag: u8
     body: List<u8>
+}
+
+pub struct ReplayPlugin {
+    pub id: String
+    pub version: String
+    pub hash: String
+    pub runtime: String
+    pub trusted: bool
+}
+
+fn roster_text(r: mut Reader) -> String ! DecodeError {
+    let bytes = try r.byte_array_in_left()
+    let value = String.from_utf8(bytes) else fail DecodeError { message: String("invalid plugin roster text") }
+    return value
+}
+
+fn read_plugin_roster(body: own List<u8>) -> List<ReplayPlugin> ! DecodeError {
+    var r = Reader.new(body)
+    var plugins = List<ReplayPlugin>()
+    var ids = Map<String, bool>()
+    while r.left() > 0 {
+        let id = try roster_text(mut r)
+        if id.is_empty() or ids.contains(id.copy()) {
+            fail DecodeError { message: String("empty or repeated plugin roster ID") }
+        }
+        ids.insert(id.copy(), true)
+        let version = try roster_text(mut r)
+        let hash = try roster_text(mut r)
+        let runtime = try roster_text(mut r)
+        let trusted = try r.bool()
+        plugins.push(ReplayPlugin { id: id, version: version, hash: hash, runtime: runtime, trusted: trusted })
+    }
+    return plugins
+}
+
+pub struct PlayerFileInput {
+    pub key: String
+    pub data: List<u8>
+}
+
+pub struct PlayerFileTape {
+    pub recording: bool = false
+    pub kept: List<PlayerFileInput> = []
+    pub replay: List<PlayerFileInput>? = none
+    pub next: usize = 0
+    pub mismatch: String? = none
 }
 
 /// Where the server gets what comes from outside, and where what it sends goes.
@@ -542,9 +596,12 @@ pub struct Link {
     // Replaying: the verdicts of routed service calls, every `ROUTES` record's in order, which
     // the plugin host takes whole (CAL-1760).
     routes: List<u8> = []
+    player_files: List<PlayerFileInput>? = none
     // Replaying: what the clock decided of plugins' calls, every `PLUGIN_CLOCKS` record's in
     // order, which the plugin host takes whole; none if the log had none (CAL-1737).
     clocks: List<u8>? = none
+    load_clocks: List<u8>? = none
+    plugin_roster: List<ReplayPlugin>? = none
     // Whether the end of the replay counted what the plugin host left of them, as once.
     clocks_counted: bool = false
     boot_plugins_held: bool = false
@@ -632,6 +689,22 @@ impl Link {
                 link.routes.extend(body)
             } else if tag == PLUGIN_CLOCKS {
                 if let c = mut link.clocks { c.extend(body) } else { link.clocks = some(body) }
+            } else if tag == PLUGIN_LOAD_CLOCKS {
+                if let c = mut link.load_clocks { c.extend(body) } else { link.load_clocks = some(body) }
+            } else if tag == PLUGIN_ROSTER {
+                if link.plugin_roster != none { fail "the log has more than one startup plugin roster" }
+                link.plugin_roster = some(match read_plugin_roster(body) {
+                    ok(plugins) => plugins,
+                    err(e) => fail "the log's startup plugin roster is invalid: {e.message}",
+                })
+            } else if tag == PLUGIN_PLAYER_FILE {
+                var file = Reader.new(body)
+                let key = match file.string(1024) {
+                    ok(key) => key,
+                    err(_) => fail "the log has an invalid plugin player file key",
+                }
+                if link.player_files == none { link.player_files = some(List<PlayerFileInput>()) }
+                if let files = mut link.player_files { files.push(PlayerFileInput { key: key, data: file.rest() }) }
             } else if tag == BLOCK_NUMBERING {
                 link.numbering = some(body)
             } else if tag == BOOT_PLUGINS_HELD and body.is_empty() {
@@ -662,6 +735,52 @@ impl Link {
     pub fn take_log(mut self) -> List<u8> {
         let log = self.log.replace(Writer.new()) ?? Writer.new()
         return log.into_bytes()
+    }
+
+    pub fn keep_plugin_roster(mut self, plugins: List<ReplayPlugin>) {
+        if not self.recording() { return }
+        var w = Writer.new()
+        for p in plugins {
+            w.byte_array(p.id.to_bytes())
+            w.byte_array(p.version.to_bytes())
+            w.byte_array(p.hash.to_bytes())
+            w.byte_array(p.runtime.to_bytes())
+            w.bool(p.trusted)
+        }
+        self.put(PLUGIN_ROSTER, w)
+    }
+
+    pub fn take_plugin_roster(mut self) -> List<ReplayPlugin>? {
+        return self.plugin_roster.take()
+    }
+
+    pub fn take_player_file_tape(mut self) -> PlayerFileTape {
+        if self.replaying() {
+            return PlayerFileTape { replay: some(self.player_files.take() ?? List<PlayerFileInput>()) }
+        }
+        return PlayerFileTape { recording: self.recording() }
+    }
+
+    pub fn keep_player_files(mut self, records: List<PlayerFileInput>) {
+        for input in records {
+            var w = Writer.new()
+            w.string(input.key, 1024)
+            w.raw(input.data)
+            self.put(PLUGIN_PLAYER_FILE, w)
+        }
+    }
+
+    pub fn compare_player_files(mut self, problem: own String?) {
+        if not self.replaying() { return }
+        if let why = problem {
+            self.compared += 1
+            self.differ(why)
+        } else if let unread = self.player_files.take() {
+            if not unread.is_empty() {
+                self.compared += 1
+                self.differ("the replay did not read plugin player file {unread[0].key}")
+            }
+        }
     }
 
     pub fn dump_packets(mut self, path: String) ! String {
@@ -1806,7 +1925,7 @@ impl Link {
         self.put(MOB_AI_SETTLED, w)
     }
 
-    /// Recording, keeps `verdicts`, what the clock decided of the service calls routed since
+    /// Recording, keeps `verdicts`, the timing and query answers of plugin calls routed since
     /// they were last kept, as the plugin host encodes them; nothing for none (CAL-1760).
     pub fn keep_routes(mut self, verdicts: own List<u8>) {
         if not self.recording() or verdicts.is_empty() { return }
@@ -1859,6 +1978,17 @@ impl Link {
     pub fn take_clocks(mut self) -> List<u8>? {
         if not self.replaying() { return none }
         return self.clocks.take()
+    }
+
+    pub fn keep_load_clocks(mut self, clocks: own List<u8>) {
+        if not self.recording() or clocks.is_empty() { return }
+        var w = Writer.new()
+        w.raw(clocks)
+        self.put(PLUGIN_LOAD_CLOCKS, w)
+    }
+
+    pub fn take_load_clock_log(mut self) -> List<u8>? {
+        return self.load_clocks.take()
     }
 
     /// Replaying, whether what the recording kept of the clock's decisions begins with `mark`,
@@ -1935,6 +2065,33 @@ impl Link {
 
     pub fn tick_count(self) -> u64 {
         return self.ticks
+    }
+
+    pub fn world_lifecycle(mut self, request: u64, op: u8, outcome: u8, done: bool = false) -> u8? {
+        let tag = if done { WORLD_LIFECYCLE_DONE } else { WORLD_LIFECYCLE }
+        if self.recording() {
+            var w = Writer.new()
+            w.varlong(i64.wrap(request))
+            w.varlong(i64.wrap(self.ticks))
+            w.u8(op)
+            w.u8(outcome)
+            self.put(tag, w)
+        }
+        if not self.replaying() { return some(outcome) }
+        var r = self.answer(tag) else return none
+        let ok(got) = r.varlong() else { self.stop("invalid world lifecycle request"); return none }
+        let ok(tick) = r.varlong() else { self.stop("invalid world lifecycle tick"); return none }
+        let ok(kind) = r.u8() else { self.stop("invalid world lifecycle operation"); return none }
+        let ok(status) = r.u8() else { self.stop("invalid world lifecycle outcome"); return none }
+        if u64.wrap(got) != request or u64.wrap(tick) != self.ticks or kind != op or (if done { status != 0 and status != 2 } else { status > 3 }) or r.left() != 0 {
+            self.stop("invalid world lifecycle result for request {request}")
+            return none
+        }
+        return some(status)
+    }
+
+    pub fn next_world_lifecycle(self) -> bool {
+        return self.replaying() and self.stopped == none and not self.inputs.is_empty() and self.inputs[0].tag == WORLD_LIFECYCLE_DONE
     }
 
     /// How plugins' custom block states are numbered, `live`, as the plugin host's
@@ -2859,7 +3016,7 @@ fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE or tag == WORLD_OPEN or tag == WORLD_UNLOAD or tag == AUTH_COMPLETION or tag == AUTH_LOGIN
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE or tag == WORLD_OPEN or tag == WORLD_UNLOAD or tag == WORLD_LIFECYCLE or tag == WORLD_LIFECYCLE_DONE or tag == AUTH_COMPLETION or tag == AUTH_LOGIN
 }
 
 fn read_locate_answer(r: mut Reader) -> LocateAnswer ! DecodeError {

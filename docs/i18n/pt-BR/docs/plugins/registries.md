@@ -95,7 +95,7 @@ As duas chamadas só funcionam na instância global enquanto o plugin carrega.
 | `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (padrão 64); `components`, os componentes de dados que toda pilha tem, a menos que ela diga outra coisa; `block`, o bloco que ele coloca; `base`, o item do vanilla que os clientes vanilla veem no lugar dele; `creative`, se um jogador no criativo pode criá-lo (padrão true). |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, os blocos em que ela pode estar; `ticks`; `sync`, se as alterações são enviadas aos jogadores do chunk. |
-| `REGISTRY_ENTITY_TYPE` | `width` e `height`, cada um finito e de 0 ou mais (0 por 0 como o `marker` do vanilla), e `eye_height`; `category`; `tracking_range` em chunks e `update_interval` em ticks; `fire_immune`, `summonable`; `data`, seus próprios slots de dados sincronizados. |
+| `REGISTRY_ENTITY_TYPE` | `template`, o tipo do vanilla mostrado a clientes sem o tipo personalizado; `width` e `height`, cada um finito e de 0 ou mais (0 por 0 como o `marker` do vanilla), e `eye_height`; `category`; `tracking_range` em chunks e `update_interval` em ticks; `fire_immune`, `summonable`; `data`, seus próprios slots de dados sincronizados. |
 | `REGISTRY_FLUID` | `block`, `bucket`, `tick_rate`, `spread` (de 1 a 8), `source_conversion`. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
@@ -121,7 +121,7 @@ O host chama o plugin que registrou um bloco ou tipo de entidade personalizado p
 | `tick` de entidade | Depois do próprio tick, quando o turno dela termina. | Nada. |
 | `interact` de entidade | Antes do padrão, quando um jogador a usa. | 1 quando o plugin tratou o uso, e então o padrão não roda, ou nada. |
 
-`physics`, `collide` e `hurt` são aceitos, mas ainda não são chamados.
+`physics`: Roda depois de `tick`; retorna um `Vec3` para mover a entidade com colisões, ou nada para deixá-la no lugar. `collide`: Só informa sobreposições; não empurra. `hurt`: Roda após a cadeia de combate; 1 aceita o golpe e 0 ou nenhuma resposta o ignora.
 
 Um atraso é um `u32` little-endian de 1 a 72000 ticks, depois dos quais o bloco recebe outro tick, se ainda estiver no mesmo estado. Qualquer outra resposta faz a chamada falhar, e uma chamada que falha não muda nada.
 
@@ -160,11 +160,13 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 As funções `on_neighbor`, `on_tick`, `on_random_tick` e `on_place` de um bloco retornam um atraso, 0 para nenhum; `on_use` e o `on_interact` de uma entidade retornam se trataram o uso; `on_break` e o `on_tick` de uma entidade não retornam nada.
 
+Um bloco personalizado indica o tipo de entidade de bloco em `block_entity`. Com `ticks: 1b` nesse tipo, o plugin que o registrou recebe uma chamada a cada tick em que a entidade pode ser atualizada, na ordem das entidades de bloco. O alvo é o identificador da entrada do tipo; a entrada é `BLOCK_CALLBACK_TICK` seguido de `BlockTickCall`, e a resposta deve estar vazia. Use `block_entity_nbt_read` e `block_entity_nbt_merge` para os dados salvos. Com `sync: 1b` (o padrão), as alterações e os dados iniciais do chunk são enviados aos clientes com um remapeamento ou uma visualização vanilla do tipo.
+
 ## Clientes {#clients}
 
 Biomas, tipos de dimensão, encantamentos e tipos de dano são registros sincronizados: o servidor os envia a cada cliente durante a configuração, e as entradas personalizadas são acrescentadas ao que ele envia.
 
-Os outros registros não são enviados. Um cliente conhece as entradas deles pelos próprios mods, e o servidor envia uma entidade personalizada pelo ID numérico, então um cliente sem um mod que adicione as mesmas entradas não consegue mostrá-la. Os blocos e os itens com `base` são as exceções, abaixo, e também as árvores de comandos: elas nomeiam o `fallback` de um tipo de argumento personalizado no lugar dele. Um cliente com mods que numeram as entradas de outro jeito recebe os próprios IDs por meio de um remapeamento na conexão dele, que [Pacotes brutos e clientes com mods](raw-packets.md) explica.
+Os demais registros não são enviados durante a configuração. Blocos, itens com `base` e entidades com `template` têm uma representação vanilla. Árvores de comandos nomeiam o `fallback` do tipo de argumento personalizado. Um cliente com mods pode usar seus próprios IDs pelo [remapeamento](raw-packets.md#registry-remapping) da conexão.
 
 ### Blocos em clientes vanilla {#blocks-on-vanilla-clients}
 
@@ -175,6 +177,8 @@ Uma propriedade com o mesmo nome de uma do template dá a cada estado o comporta
 Um cliente vanilla prevê parte do que um bloco faz: as formas de colisão e de contorno, a luz e a opacidade, o fluido, se ele é substituível, a dureza e o que usá-lo faz. O servidor recusa um bloco cujo estado difere do estado mostrado em qualquer um desses pontos, a menos que o plugin tenha `modded_clients`, já que um cliente vanilla colidiria com ele, o iluminaria, o mineraria ou o usaria de outro jeito que o servidor. Um bloco com um callback `use` não pode ser mostrado como um bloco cujo uso o cliente prevê, como um baú ou uma porta. Um bloco que mantém o uso do template precisa de todas as propriedades do template, com os valores do template na mesma ordem. Também é recusado um bloco mostrado como um cuja forma o cliente move conforme onde ele está ou o que está sobre ele, como uma flor, o bambu, o andaime ou a neve fofa, já que o servidor não move a forma de um bloco personalizado. Sons, sinais de redstone, resistência a explosões e ticks aleatórios não são previstos e podem diferir. Um `shown` que não é um estado de bloco do vanilla é recusado com ou sem `modded_clients`.
 
 As tags de blocos e as estatísticas enviadas a um cliente vanilla deixam de fora os blocos personalizados. Uma conexão com o próprio remapeamento de blocos, e toda conexão enquanto um plugin remapeia blocos para o servidor, recebe os IDs remapeados no lugar. Um mundo salva os blocos personalizados por ID, e um servidor sem o plugin os lê como ar.
+
+Defina `display` no bloco ou na entidade com um ID de modelo de item como `lamps:lamp`. Use `display: "lamps:lamp"` em `@block`; em `@entity`, use um campo `display` e um `template`. Inclua `assets/lamps/items/lamp.json` no pacote de recursos do plugin. Só os clientes vanilla que carregarem o pacote verão a exibição extra, centralizada no bloco ou acompanhando a entidade. O modelo vanilla ainda determina a colisão e as caixas de acerto. A exibição não é salva nem aceita interações.
 
 ### Itens em clientes vanilla {#items-on-vanilla-clients}
 

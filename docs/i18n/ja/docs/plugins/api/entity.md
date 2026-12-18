@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_snapshot
 
-エンティティの位置、動き、体力、フラグ。プレイヤーはどこでも取得できます。`mob_ai` では行動中の Mob は現在、それ以外はティックの `sense` 開始時点の状態です。`combat` では `combat` プロバイダーの指定に従います。それ以外で Mob のハンドルを渡すと `unsupported` を返します。
+エンティティの位置、動き、体力、フラグ。プレイヤーはどこでも取得できます。`mob_ai` では行動中の Mob は現在、それ以外はティックの `sense` 開始時点の状態です。`combat` では `combat` プロバイダーの指定に従います。それ以外で Mob のハンドルを渡すと `unsupported` を返します。通常のリージョン呼び出しでは、呼び出しのスナップショットからローカルのエンティティを取得します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 ## entity_spawn
 
-呼び出しの戻り後に `/summon` と同じようにエンティティを生成します。呼び出し中に `/summon` と同じ順序で ID と UUID を割り当て、エンダードラゴンの部位には直後の ID を割り当てます。`/summon` が一緒に追加する乗り物や乗り手 (スパイダージョッキーなど) は、呼び出しの他の生成より後に割り当てます。コマンド呼び出し専用で、それ以外は `wrong_phase`。他ワールドやリージョン外は `out_of_region`、グローバルコマンドは `wrong_scope`、召喚できないタイプやピースフルで `/summon` が拒むタイプは `denied`。呼び出しが異常終了すれば何も生成しません。
+呼び出しの戻り後に `/summon` と同じようにエンティティを生成します。呼び出し中に `/summon` と同じ順序で ID と UUID を割り当て、エンダードラゴンの部位には直後の ID を割り当てます。`/summon` が一緒に追加する乗り物や乗り手 (スパイダージョッキーなど) は、呼び出しの他の生成より後に割り当てます。通常のリージョンイベント、タスク、コマンドでは ID を予約できるときに生成できます。それ以外は `wrong_phase` です。他ワールドやリージョン外は `out_of_region`、グローバルコマンドは `wrong_scope`、召喚できないタイプやピースフルで `/summon` が拒むタイプは `denied`。呼び出しが異常終了すれば何も生成しません。 `player_death` ハンドラは、エンティティの処理ターン外でエンティティを生成できます。エンティティのティック中やリージョンをまたぐエンティティ効果の配信中に死亡した場合もハンドラは実行されますが、`entity_spawn` は `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 
 ## entity_remove
 
-エンティティを殺さずに取り除きます。何もドロップしません。
+エンティティを殺さずに取り除きます。何もドロップしません。通常のリージョン呼び出しでは操作をキューに追加します。プレイヤーは取り除けません (`denied`)。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 
 ## entity_teleport
 
-エンティティのテレポートを要求します。リージョン外へ移動する場合はバリアで引き渡します。
+エンティティのテレポートを要求します。リージョン外へ移動する場合はバリアで引き渡します。通常のリージョン呼び出しでは操作をキューに追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t*
 
 ## entity_set_velocity
 
-エンティティの速度を設定します。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` で行動中の Mob に使え、移動前にほかの指示とともに適用されます。`sense`、`can_use`、`can_continue` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
+エンティティの速度を設定します。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` で行動中の Mob に使え、移動前にほかの指示とともに適用されます。`sense`、`can_use`、`can_continue` では `wrong_phase`、別のエンティティには `denied`。通常のリージョン呼び出しでは操作をキューに追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 
 ## entity_damage
 
-バニラのダメージ規則と戦闘プロバイダーに従ってエンティティにダメージを与えます。`mob_ai` の `act` では行動中の Mob のみ対象となり、戻るときに `/damage` と同様に適用されます。プレイヤーにダメージを帰属させないので、攻撃者がプレイヤーや飼い主のいる飼いならした動物・馬なら `bad_argument` です。ただし直前の 100 ティック以内にプレイヤーに傷つけられた Mob の死亡は、バニラの `/damage` と同じくそのプレイヤーの討伐になります。`sense` と `goal` では `wrong_phase`、別のエンティティは `denied`、それ以外では `unsupported`。
+バニラのダメージ規則と戦闘プロバイダーに従ってエンティティにダメージを与えます。`mob_ai` の `act` では行動中の Mob のみ対象となり、戻るときに `/damage` と同様に適用されます。プレイヤーにダメージを帰属させないので、攻撃者がプレイヤーや飼い主のいる飼いならした動物・馬なら `bad_argument` です。ただし直前の 100 ティック以内にプレイヤーに傷つけられた Mob の死亡は、バニラの `/damage` と同じくそのプレイヤーの討伐になります。`sense` と `goal` では `wrong_phase`、別のエンティティは `denied`。通常のリージョン呼び出しでは操作をキューに追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 
 ## entity_heal
 
-生きているエンティティを最大体力まで回復します。`mob_ai` の `act` では行動中の Mob に使用でき、戻るときに適用します。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
+生きているエンティティを最大体力まで回復します。`mob_ai` の `act` では行動中の Mob に使用でき、戻るときに適用します。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`。通常のリージョン呼び出しでは操作をキューに追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 
 ## entity_add_effect
 
-生きているエンティティにステータス効果を付与します。`mob_ai` の `act` では行動中の Mob に対して使え、戻るときに `/effect give` と同じように適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported` を返します。
+生きているエンティティにステータス効果を付与します。`mob_ai` の `act` では行動中の Mob に対して使え、戻るときに `/effect give` と同じように適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`。通常のリージョン呼び出しでは操作をキューに追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t
 
 ## entities_in_box
 
-ボックス内に位置する全エンティティのスナップショットを一度に返します。`mob_ai` 呼び出しでは、プレイヤーの後にティック順で Mob を並べます。`sense` の開始時に、何も移動していない状態です。`combat` 呼び出しでは `combat` プロバイダーの指定に従います。それ以外では `unsupported`。
+ボックス内に位置する全エンティティのスナップショットを一度に返します。`mob_ai` 呼び出しでは、プレイヤーの後にティック順で Mob を並べます。`sense` の開始時に、何も移動していない状態です。`combat` 呼び出しでは `combat` プロバイダーの指定に従います。それ以外では `unsupported`。通常のリージョン呼び出しでは、プレイヤーを参加順に、それ以外のエンティティを ID 順に返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 ## entity_remove_effect
 
-生きているエンティティからステータス効果を取り除きます。`mob_ai` の `act` では行動中の Mob に使え、戻るときに適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
+生きているエンティティからステータス効果を取り除きます。`mob_ai` の `act` では行動中の Mob に使え、戻るときに適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`。通常のリージョン呼び出しでは操作をキューに追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

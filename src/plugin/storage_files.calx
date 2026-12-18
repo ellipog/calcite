@@ -1,0 +1,139 @@
+module plugin.storage_files
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK}
+import plugin.async_io.{MAX_BYTES, sandboxed}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.fs.{FsError, Kind, create_new, kind, make_dir_all, open, read_part, remove_file, rename_synced}
+import std.path.{join, parent_dir}
+
+pub struct StorageFiles {
+    pub handle: u64
+    pub root: String
+}
+
+fn regular(path: String, required: bool) -> i32 {
+    return match kind(path) {
+        ok(some(Kind.File)) => STATUS_OK,
+        ok(none) => if required { STATUS_NOT_FOUND } else { STATUS_OK },
+        ok(_) => STATUS_BAD_ARGUMENT,
+        err(_) => STATUS_IO_ERROR,
+    }
+}
+
+fn file_status(error: FsError) -> i32 {
+    return match error {
+        FsError.NotFound => STATUS_NOT_FOUND,
+        _ => STATUS_IO_ERROR,
+    }
+}
+
+fn temp_name(folder: String) -> String {
+    return join(folder, ".calcite-storage-{hex(random_bytes(16))}")
+}
+
+fn write_temp(path: String, data: List<u8>) ! FsError {
+    let temporary = try create_new(path, 0o600)
+    if let err(e) = temporary.write_parts([(0u64, data.copy())], true) {
+        if let err(_) = temporary.close() {}
+        discard(path)
+        fail e
+    }
+    if let err(e) = temporary.close() {
+        discard(path)
+        fail e
+    }
+}
+
+fn discard(path: String) {
+    if let err(_) = remove_file(path) {}
+}
+
+fn sync_folder(folder: String) -> i32 {
+    match kind(folder) {
+        ok(some(Kind.Dir)) => {},
+        _ => return STATUS_IO_ERROR,
+    }
+    let from = temp_name(folder)
+    let to = temp_name(folder)
+    if let err(e) = write_temp(from, []) { return file_status(e) }
+    let status = match rename_synced(from, to) {
+        ok => STATUS_OK,
+        err(e) => {
+            discard(from)
+            file_status(e)
+        },
+    }
+    discard(to)
+    return status
+}
+
+impl StorageFiles {
+    pub fn read(self, name: String, out: mut List<u8>) -> i32 {
+        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
+        let status = regular(path, true)
+        if status != STATUS_OK { return status }
+        match read_part(path, 0, MAX_BYTES + 1) {
+            ok(bytes) => {
+                if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+                out.extend(bytes)
+                return STATUS_OK
+            },
+            err(e) => return file_status(e),
+        }
+    }
+
+    pub fn replace(self, name: String, bytes: List<u8>) -> i32 {
+        if bytes.len() > MAX_BYTES { return STATUS_BUDGET_EXCEEDED }
+        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
+        let status = regular(path, false)
+        if status != STATUS_OK { return status }
+        let parent = parent_dir(path) ?? self.root.copy()
+        if let err(e) = make_dir_all(parent) { return file_status(e) }
+        let temporary = temp_name(parent)
+        if let err(e) = write_temp(temporary, bytes) { return file_status(e) }
+        if let err(e) = rename_synced(temporary, path) {
+            discard(temporary)
+            return file_status(e)
+        }
+        return STATUS_OK
+    }
+
+    pub fn rename(self, from: String, to: String) -> i32 {
+        let source = sandboxed(self.root, from) else return STATUS_BAD_ARGUMENT
+        let destination = sandboxed(self.root, to) else return STATUS_BAD_ARGUMENT
+        let status = regular(source, true)
+        if status != STATUS_OK { return status }
+        let target_status = regular(destination, false)
+        if target_status != STATUS_OK { return target_status }
+        if source == destination { return STATUS_OK }
+        if let err(e) = rename_synced(source, destination) { return file_status(e) }
+        let parent = parent_dir(source) ?? self.root.copy()
+        return if parent == (parent_dir(destination) ?? self.root.copy()) { STATUS_OK } else { sync_folder(parent) }
+    }
+
+    pub fn remove(self, name: String) -> i32 {
+        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
+        let status = regular(path, true)
+        if status != STATUS_OK { return status }
+        if let err(e) = remove_file(path) { return file_status(e) }
+        return sync_folder(parent_dir(path) ?? self.root.copy())
+    }
+
+    pub fn sync(self, name: String) -> i32 {
+        if name.is_empty() { return sync_folder(self.root) }
+        let path = sandboxed(self.root, name) else return STATUS_BAD_ARGUMENT
+        let status = regular(path, true)
+        if status != STATUS_OK { return status }
+        let file = match open(path) {
+            ok(f) => f,
+            err(e) => return file_status(e),
+        }
+        if let err(e) = file.sync() {
+            if let err(_) = file.close() {}
+            return file_status(e)
+        }
+        if let err(e) = file.close() { return file_status(e) }
+        return STATUS_OK
+    }
+}

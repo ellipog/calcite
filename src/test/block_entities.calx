@@ -9,11 +9,11 @@ import nbt.tag.{Tag}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import world.block_entity_updates.{loaded_crafter, loaded_gateway}
-import world.trial_spawner.{full_numbers}
+import world.trial_spawner.{builtin_config_id, full_numbers}
 import world.vault.{VaultConfig, loaded_vault, reloaded_vault}
 import world.boat.{chest_read}
 import world.brewing.{loaded_ingredient}
-import worldgen.block_entities.{kept_next_spawn, loaded, loaded_reporting, test_instance_reads}
+import worldgen.block_entities.{components_loaded, kept_next_spawn, loaded, loaded_reporting, loaded_reporting_with, test_instance_reads, wide_spawner_counts}
 
 fn check(got: String, want: String, what: str) {
     if got != want {
@@ -90,6 +90,16 @@ pub fn main() {
     // No potentials: one, the next spawn's data, weighted 1; the counts' defaults where missing.
     let alone = loaded(String("minecraft:mob_spawner"), compound([("SpawnData", spider()), ("Delay", Tag.Byte(7))]), none, none)!
     check(shown(alone["Delay"]), "7s", "a delay given as a byte")
+    // A delay read with `getShortOr`: floats and doubles round down and clamp to the short range,
+    // while integer tags keep the low 16 bits.
+    let high = loaded(String("minecraft:mob_spawner"), snbt_map("\{Delay:32768.0f\}"), none, none)!
+    check(shown(high["Delay"]), "32767s", "a delay float above the short range")
+    let low = loaded(String("minecraft:mob_spawner"), snbt_map("\{Delay:-32769.0d\}"), none, none)!
+    check(shown(low["Delay"]), "-32768s", "a delay double below the short range")
+    let wrapped = loaded(String("minecraft:mob_spawner"), snbt_map("\{Delay:32768\}"), none, none)!
+    check(shown(wrapped["Delay"]), "-32768s", "a delay int that wraps")
+    let wide = wide_spawner_counts(snbt_map("\{Delay:32768.0f,MaxNearbyEntities:40000\}"))
+    check(shown(wide["Delay"]), "32767", "a wide spawner's delay float")
     check(shown(alone["SpawnCount"]), "4s", "the spawn count's default")
     check(shown(alone["SpawnPotentials"]), shown(Tag.List([Tag.Compound(compound([("data", spider()), ("weight", Tag.Int(1))]))])), "the potentials made from the next spawn")
 
@@ -144,6 +154,8 @@ pub fn main() {
     vaults_and_locks()
     partial_loads()
     audit_round_5()
+    floored_float_longs()
+    saturated_float_bytes()
     empty_structure_name()
     every_type_loads()
     println("ok")
@@ -308,6 +320,25 @@ fn vault_configs() {
     let good = loaded(String("minecraft:vault"), snbt_map("\{config:\{key_item:\{id:\"ominous_trial_key\"\}\}\}"), some(items.copy()), none)!
     check(shown(good["config"]), "\{key_item:\{count:1,id:\"minecraft:ominous_trial_key\"\}\}", "a vault's key that reads")
     trial_configs()
+    problem_reports()
+    component_loads()
+}
+
+// A block entity's `components` field read by `components_loaded`: invalid data reports its
+// failed decode and leaves no components, valid entries stay while unknown ones are left out and
+// reported, and without item codecs a compound stays as it is.
+fn component_loads() {
+    let items = Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() })))
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("components"), Tag.Int(5))
+    let (empty, bad) = components_loaded(data, some(items.copy()))
+    check("{empty.is_empty()} {bad ?? String()}", "true Failed to decode value '5' from field 'components': Not a map: 5", "components that aren't a map")
+    let (kept, unknown) = components_loaded(snbt_map("\{components:\{\"minecraft:custom_name\":\{text:\"Box\"\},\"minecraft:nope\":1\}\}"), some(items.copy()))
+    check("{kept.contains("minecraft:custom_name")} {kept.contains("minecraft:nope")} {(unknown ?? String()).contains("Unknown registry key")}", "true false true", "components with a valid and an unknown entry")
+    var raw = JavaHashMap<String, Tag>()
+    raw.insert(String("components"), Tag.Compound(compound([("minecraft:custom_name", Tag.Compound(compound([("text", Tag.Str("Box"))])))])))
+    let (given, none_err) = components_loaded(raw, none)
+    check("{given.len()} {none_err == none}", "1 true", "components without item codecs")
 }
 
 // A vault given the data `given`, whose key `ItemStack.CODEC` doesn't read: loaded with no key,
@@ -321,6 +352,62 @@ fn bad_key(items: Shared<ItemCodecs>, given: str, raw: bool, what: str) {
     if raw {
         check("{VaultConfig.of(data).key != none}", String("false"), what)
     }
+}
+
+// Missing problem reports from block entity loads: vault, jukebox, lectern, brushable, sculk
+// catalyst cursors and mob spawner potentials.
+fn problem_reports() {
+    let items = Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() })))
+    var problems = List<String>()
+    let vault = loaded_reporting(String("minecraft:vault"), snbt_map("\{config:5,shared_data:6,server_data:7\}"), none, none, mut problems)!
+    check(problems.join("|"), "Failed to decode value '7' from field 'server_data': Not a map: 7|Failed to decode value '5' from field 'config': Not a map: 5|Failed to decode value '6' from field 'shared_data': Not a map: 6", "a vault's data that isn't a map")
+    check(shown(vault["config"]), "\{key_item:\{count:1,id:\"minecraft:trial_key\"\}\}", "a vault's default config after bad data")
+    var range = List<String>()
+    let bad_range = loaded_reporting(String("minecraft:vault"), snbt_map("\{config:\{activation_range:9.0d,deactivation_range:4.5d\}\}"), none, none, mut range)!
+    check(range.join("|"), "Failed to decode value '\{activation_range:9.0d,deactivation_range:4.5d\}' from field 'config': Activation range must (9.0) be less or equal to deactivation range (4.5)", "a vault's config with bad ranges")
+    check(shown(bad_range["config"]), "\{key_item:\{count:1,id:\"minecraft:trial_key\"\}\}", "a vault's default config after bad ranges")
+
+    var jukebox = List<String>()
+    let bad_jukebox = loaded_reporting(String("minecraft:jukebox"), snbt_map("\{RecordItem:5,ticks_since_song_started:\"x\",playlist_position:\"y\"\}"), some(items.copy()), none, mut jukebox)!
+    check(jukebox.join("|"), "Failed to decode value '5' from field 'RecordItem': Not a map: 5|Expected field 'ticks_since_song_started' to contain number, but got STRING|Expected field 'playlist_position' to contain number, but got STRING", "a jukebox's fields that don't read")
+    check(shown(Tag.Compound(bad_jukebox)), "\{\}", "a jukebox with no record")
+    var ticks = List<String>()
+    let bad_ticks = loaded_reporting(String("minecraft:jukebox"), snbt_map("\{RecordItem:\{id:\"minecraft:music_disc_cat\",count:1\},ticks_since_song_started:\"x\"\}"), some(items.copy()), none, mut ticks)!
+    check(ticks.join("|"), "Expected field 'ticks_since_song_started' to contain number, but got STRING", "a jukebox's ticks that aren't a number")
+    let record = bad_ticks["RecordItem"].copy()
+    let has_ticks = bad_ticks.contains("ticks_since_song_started")
+    check("{shown(record)} {has_ticks}", "\{count:1,id:\"minecraft:music_disc_cat\"\} false", "a jukebox's record without bad ticks")
+
+    var lectern = List<String>()
+    let bad_lectern = loaded_reporting(String("minecraft:lectern"), snbt_map("\{Book:5,Page:\"x\"\}"), some(items.copy()), none, mut lectern)!
+    check(lectern.join("|"), "Failed to decode value '5' from field 'Book': Not a map: 5|Expected field 'Page' to contain number, but got STRING", "a lectern's book and page that don't read")
+    check(shown(Tag.Compound(bad_lectern)), "\{\}", "a lectern with no book")
+    var page_only = List<String>()
+    let no_book = loaded_reporting(String("minecraft:lectern"), snbt_map("\{Page:\"x\"\}"), none, none, mut page_only)!
+    check(page_only.join("|"), "Expected field 'Page' to contain number, but got STRING", "a lectern's page without a book")
+    check(shown(Tag.Compound(no_book)), "\{\}", "a lectern with only a bad page")
+
+    var brush = List<String>()
+    let bad_brush = loaded_reporting(String("minecraft:brushable_block"), snbt_map("\{hit_direction:\"true\",LootTable:5,item:5\}"), some(items.copy()), none, mut brush)!
+    check(brush.join("|"), "Failed to decode value '5' from field 'LootTable': Not a string|Failed to decode value '5' from field 'item': Not a map: 5|Failed to decode value '\"true\"' from field 'hit_direction': Not a number", "a brushable block's fields that don't read")
+    check(shown(Tag.Compound(bad_brush)), "\{\}", "a brushable block with bad data")
+    var brush_ok = List<String>()
+    let good_brush = loaded_reporting(String("minecraft:brushable_block"), snbt_map("\{hit_direction:2\}"), none, none, mut brush_ok)!
+    check("{brush_ok.len()} {shown(Tag.Compound(good_brush))}", "0 \{\}", "a brushable block's numeric hit direction")
+
+    var catalyst = List<String>()
+    let bad_catalyst = loaded_reporting(String("minecraft:sculk_catalyst"), snbt_map("\{cursors:[I;0,1,2]\}"), none, none, mut catalyst)!
+    check(catalyst.join("|"), "Failed to decode value '[I;0,1,2]' from field 'cursors': Not a map: 2; Not a map: 1; Not a map: 0", "a sculk catalyst's cursors as an int array")
+    check(shown(bad_catalyst["cursors"]), "[]", "a sculk catalyst's cursors from an int array")
+    var byte_cursors = List<String>()
+    let byte_catalyst = loaded_reporting(String("minecraft:sculk_catalyst"), snbt_map("\{cursors:[B;1,2]\}"), none, none, mut byte_cursors)!
+    check(byte_cursors.join("|"), "Failed to decode value '[B;1B,2B]' from field 'cursors': Not a map: 2b; Not a map: 1b", "a sculk catalyst's cursors as a byte array")
+    check(shown(byte_catalyst["cursors"]), "[]", "a sculk catalyst's cursors from a byte array")
+
+    var spawner = List<String>()
+    let bad_spawner = loaded_reporting(String("minecraft:mob_spawner"), snbt_map("\{SpawnPotentials:[I;0,1,2]\}"), some(items.copy()), none, mut spawner)!
+    check(spawner.join("|"), "Failed to decode value '[I;0,1,2]' from field 'SpawnPotentials': Not a map: 2; Not a map: 1; Not a map: 0", "a mob spawner's potentials as an int array")
+    check(shown(bad_spawner["SpawnPotentials"]), "[]", "a mob spawner's potentials from an int array")
 }
 
 // A trial spawner's whole config, `FullConfig.MAP_CODEC`, as `TagValueInput.read` takes the
@@ -337,6 +424,19 @@ fn trial_configs() {
     check("{odd.contains("normal_config")} {odd.contains("target_cooldown_length")} {shown(odd["required_player_range"])}", "true false 3", "a cooldown that isn't a number")
     let unnamed = loaded(String("minecraft:trial_spawner"), snbt_map("\{ominous_config:\"Not An ID\",normal_config:\"trial_chamber/breeze/normal\"\}"), none, none)!
     check("{unnamed.contains("ominous_config")} {unnamed.contains("normal_config")}", "false true", "a config ID that isn't one")
+    // Unknown and invalid config IDs through the registry: one it hasn't is left out and reported,
+    // both configs' failures in one map problem, the ominous config's before the normal one's.
+    var unknown_problems = List<String>()
+    let unknown = loaded_reporting_with(String("minecraft:trial_spawner"), snbt_map("\{normal_config:\"minecraft:rig/nope\",ominous_config:\"rig:missing\",required_player_range:20\}"), none, none, builtin_config_id, mut unknown_problems)!
+    check("{unknown.contains("normal_config")} {unknown.contains("ominous_config")} {shown(unknown["required_player_range"])}", "false false 20", "unknown config IDs are left out")
+    check(unknown_problems.join("|"), "Failed to decode from map: Failed to get element rig:missing from registry minecraft:trial_spawner; Failed to get element minecraft:rig/nope from registry minecraft:trial_spawner", "unknown config IDs are reported in map order")
+    var invalid_problems = List<String>()
+    let invalid = loaded_reporting_with(String("minecraft:trial_spawner"), snbt_map("\{normal_config:\"Bad Id\",ominous_config:5\}"), none, none, builtin_config_id, mut invalid_problems)!
+    check("{invalid.contains("normal_config")} {invalid.contains("ominous_config")}", "false false", "invalid config IDs are left out")
+    check(invalid_problems.join("|"), "Failed to decode from map: Not a map: 5; Not a map: \"Bad Id\"", "invalid config IDs are reported in map order")
+    var bare_problems = List<String>()
+    _ = loaded_reporting_with(String("minecraft:trial_spawner"), snbt_map("\{normal_config:\"x\"\}"), none, none, builtin_config_id, mut bare_problems)!
+    check(bare_problems.join("|"), "Failed to decode from map: Failed to get element minecraft:x from registry minecraft:trial_spawner", "a bare unknown config ID")
     let given = loaded(String("minecraft:trial_spawner"), snbt_map("\{normal_config:\{spawn_range:500,total_mobs:3.0f,ticks_between_spawn:\"soon\"\}\}"), none, none)!
     check("{shown(given["normal_config"])}", "\{total_mobs:3.0f\}", "a config given in full with fields that don't read")
     // Its lists read entry by entry, as DFU's `ListCodec` keeps what reads (CAL-812): a spawn of a
@@ -504,6 +604,46 @@ fn audit_round_5() {
     check("{table ?? String("none")} {seed}", "minecraft:chests/x 7", "a chest vehicle's table and seed")
     let (slots, no_table, _) = chest_read(snbt_map("\{LootTable:\"Not An ID\",Items:[\{Slot:2b,id:\"minecraft:stone\",count:1\}]\}"), 27)
     check("{no_table == none} {slots[2] != none}", "true true", "a chest vehicle whose table isn't an ID")
+    piston_and_creaking_problems()
+}
+
+// Missing problem reports from a piston's facing and a creaking heart's creaking UUID.
+fn piston_and_creaking_problems() {
+    var facing = List<String>()
+    let bad_facing = loaded_reporting(String("minecraft:piston"), snbt_map("\{facing:\"x\"\}"), none, none, mut facing)!
+    check(facing.join("|"), "Failed to decode value '\"x\"' from field 'facing': Not a number", "a piston's facing that isn't a number")
+    let facing_tag = bad_facing["facing"].copy()
+    let state_tag = bad_facing["blockState"].copy()
+    check("{shown(facing_tag)} {shown(state_tag)}", "0b \"minecraft:air\"", "a piston with a bad facing")
+    var facing_list = List<String>()
+    _ = loaded_reporting(String("minecraft:piston"), snbt_map("\{facing:[1]\}"), none, none, mut facing_list)!
+    check(facing_list.join("|"), "Failed to decode value '[1]' from field 'facing': Not a number", "a piston's facing as a list")
+    var facing_map = List<String>()
+    _ = loaded_reporting(String("minecraft:piston"), snbt_map("\{facing:\{\}\}"), none, none, mut facing_map)!
+    check(facing_map.join("|"), "Failed to decode value '\{\}' from field 'facing': Not a number", "a piston's facing as a map")
+
+    var creak = List<String>()
+    let bad_creak = loaded_reporting(String("minecraft:creaking_heart"), snbt_map("\{creaking:5\}"), none, none, mut creak)!
+    check(creak.join("|"), "Failed to decode value '5' from field 'creaking': Not a list", "a creaking heart's creaking that isn't a list")
+    check(shown(Tag.Compound(bad_creak)), "\{\}", "a creaking heart with a bad creaking")
+    var short_creak = List<String>()
+    _ = loaded_reporting(String("minecraft:creaking_heart"), snbt_map("\{creaking:[I;1,2,3]\}"), none, none, mut short_creak)!
+    check(short_creak.join("|"), "Failed to decode value '[I;1,2,3]' from field 'creaking': Input is not a list of 4 ints", "a creaking heart's short UUID")
+    var long_creak = List<String>()
+    let kept_creak = loaded_reporting(String("minecraft:creaking_heart"), snbt_map("\{creaking:[1,2,3,4,5]\}"), none, none, mut long_creak)!
+    check(long_creak.join("|"), "Failed to decode value '[1,2,3,4,5]' from field 'creaking': Input is not a list of 4 ints", "a creaking heart's long UUID")
+    let Tag.IntArray(kept_ints) = kept_creak["creaking"].copy() else panic("no creaking UUID")
+    check("{kept_ints.len() == 4 and kept_ints[0] == 1 and kept_ints[1] == 2 and kept_ints[2] == 3 and kept_ints[3] == 4}", "true", "a creaking heart's long UUID keeps its first four ints")
+    var bad_element = List<String>()
+    _ = loaded_reporting(String("minecraft:creaking_heart"), snbt_map("\{creaking:[1,2,3,\"x\"]\}"), none, none, mut bad_element)!
+    check(bad_element.join("|"), "Failed to decode value '[1,2,3,\"x\"]' from field 'creaking': Some elements are not ints: [1,2,3,\"x\"]", "a creaking heart's UUID with a non-int")
+    var creak_string = List<String>()
+    _ = loaded_reporting(String("minecraft:creaking_heart"), snbt_map("\{creaking:\"x\"\}"), none, none, mut creak_string)!
+    check(creak_string.join("|"), "Failed to decode value '\"x\"' from field 'creaking': Not a list", "a creaking heart's creaking as a string")
+    var good_creak = List<String>()
+    let good = loaded_reporting(String("minecraft:creaking_heart"), snbt_map("\{creaking:[1,2,3,4]\}"), none, none, mut good_creak)!
+    let Tag.IntArray(good_ints) = good["creaking"].copy() else panic("no creaking UUID")
+    check("{good_creak.len()} {good_ints.len() == 4 and good_ints[0] == 1 and good_ints[1] == 2 and good_ints[2] == 3 and good_ints[3] == 4}", "0 true", "a creaking heart's UUID")
 }
 
 // The equipment of a trial spawner config's one spawn, given as SNBT.
@@ -516,6 +656,33 @@ fn trial_spawn_equipment(equipment: str) -> JavaHashMap<String, Tag> {
     let Tag.Compound(data) = spawn["data"] else panic("no data")
     let Tag.Compound(table) = data["equipment"] else panic("no equipment")
     return table.copy()
+}
+
+// `getLongOr` floors floats as vanilla's `FloatTag.longValue` does, so a negative fraction reads
+// as the whole below it.
+fn floored_float_longs() {
+    let chest = loaded(String("minecraft:chest"), snbt_map("\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:-1.5f\}"), none, none)!
+    check(shown(chest["LootTableSeed"]), "-2L", "a chest's loot seed as a float")
+    let gateway = loaded(String("minecraft:end_gateway"), snbt_map("\{Age:-1.5f\}"), none, none)!
+    check(shown(gateway["Age"]), "-2L", "an end gateway's age as a float")
+}
+
+// Boolean fields read through `getBooleanOr` with floats and doubles past a byte: a float or a
+// double rounds down and clamps to -128..127, so wide values are true rather than their low byte.
+fn saturated_float_bytes() {
+    let sign = loaded(String("minecraft:sign"), snbt_map("\{allow_op_features:-256.0d,is_waxed:256.0f\}"), none, none)!
+    check("{shown(sign["allow_op_features"])} {shown(sign["is_waxed"])}", "1b 1b", "a sign's wide flags")
+    let piston = loaded(String("minecraft:piston"), snbt_map("\{extending:256.0f,source:-256.0d\}"), none, none)!
+    check("{shown(piston["extending"])} {shown(piston["source"])}", "1b 1b", "a piston's wide flags")
+    let structure = loaded(String("minecraft:structure_block"), snbt_map("\{ignoreEntities:-512.0d,strict:256.0f,powered:-256.0d,showair:512.0f\}"), none, none)!
+    check("{shown(structure["ignoreEntities"])} {shown(structure["strict"])} {shown(structure["powered"])} {shown(structure["showair"])}", "1b 1b 1b 1b", "a structure block's wide flags")
+    let command = loaded(String("minecraft:command_block"), snbt_map("\{TrackOutput:256.0f,auto:-256.0d,powered:512.0f\}"), none, none)!
+    check("{shown(command["TrackOutput"])} {shown(command["auto"])} {shown(command["powered"])}", "1b 1b 1b", "a command block's wide flags")
+    let shelf = loaded(String("minecraft:shelf"), snbt_map("\{align_items_to_bottom:256.0d\}"), none, none)!
+    check(shown(shelf["align_items_to_bottom"]), "1b", "a shelf's wide flag")
+    let instance = loaded(String("minecraft:test_instance_block"), snbt_map("\{data:\{size:[I;1,1,1],rotation:\"none\",ignore_entities:256.0f,status:\"finished\"\}\}"), none, none)!
+    let Tag.Compound(data) = instance["data"] else panic("no test instance data")
+    check(shown(data["ignore_entities"]), "1b", "a test instance's wide flag")
 }
 
 // A structure block's empty name stays empty, `setStructureName`'s `isNullOrEmpty` (CAL-952).

@@ -20,7 +20,7 @@ import plugin.directory_sign.{KeySet}
 import plugin.directory_store.{ReleasePin, pin_version}
 import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{copy_dir_all, is_file, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, is_file, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -330,7 +330,15 @@ fn round(dir: String, tables: String, blob_dir: String) {
     approve(port, admin.copy(), third_sha.copy())
     publish(port, admin.copy(), third_sha.copy())
     let stored = "{blob_dir}/{third_sha}.calcite"
+    remove_file(stored.copy())!
+    let blob_path = "/blobs/{third_sha}.calcite"
+    refused(send("GET", port, blob_path.copy(), [], []), 404, "not_found", "a published blob missing from storage")
+    let missing_head = send("HEAD", port, blob_path.copy(), [], [])
+    check(missing_head.status == 200 and missing_head.body.is_empty() and header(missing_head.headers.copy(), "Content-Length") == some("{third.len()}"), "HEAD of a missing published blob reports the catalog's length")
     write(stored.copy(), upload("sample", "1.2.0", "changed in storage"))!
+    refused(send("GET", port, blob_path.copy(), [], []), 404, "not_found", "a published blob with changed bytes")
+    let changed_head = send("HEAD", port, blob_path, [], [])
+    check(changed_head.status == 200 and changed_head.body.is_empty() and header(changed_head.headers.copy(), "Content-Length") == some("{third.len()}"), "HEAD of a changed published blob reports the catalog's length")
     let kept_out = match installed(client.copy(), port, "sample") {
         ok(b) => b != third,
         err(_) => true,
@@ -377,10 +385,14 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(none_yet.get(String("id")) == some(Json.Str(String("sample"))) and items(none_yet.get(String("handovers"))).is_empty(), "no hand-overs yet: {none_yet}")
     changed(port, mine.copy(), String("/api/v1/ids/sample/handover"), #"{"to":{"provider":"github","account_id":"88"}}"#)
     changed(port, theirs.copy(), String("/api/v1/ids/sample/handover/accept"), "")
-    let records = items(json_of(send("GET", port, String("/api/v1/ids/sample/handovers"), [], [])).get(String("handovers")))
+    changed(port, theirs.copy(), String("/api/v1/ids/sample/handover"), #"{"to":{"provider":"github","account_id":"8999999999990001"}}"#)
+    changed(port, mine.copy(), String("/api/v1/ids/sample/handover/accept"), "")
+    let page = json_of(send("GET", port, String("/api/v1/ids/sample/handovers?limit=1"), [], []))
+    let records = items(page.get(String("handovers")))
     check(records.len() == 1, "one hand-over record: {records.len()}")
     let record = records[0].get(String("record")) ?? Json.Null
-    let list = records[0].get(String("key_list")) ?? Json.Null
+    let Json.Str(sha) = records[0].get(String("key_list")) ?? Json.Null else panic("the record has no key-list digest")
+    let list = page.pointer("/key_lists/{sha}") ?? Json.Null
     let Json.Int(at) = record.get(String("at")) ?? Json.Null else panic("the record has no time")
     let listed_keys = match published_keys(directory(), "{list}", at) {
         ok(k) => k.keys,
@@ -388,6 +400,10 @@ fn round(dir: String, tables: String, blob_dir: String) {
     }
     let handed = read_handover(record, KeySet.of(listed_keys)!, String(DIRECTORY), at)!
     check(handed.id == "sample" and handed.sequence == 1 and handed.from.account == PUBLISHER and handed.to.account == OTHER, "the record hands sample to the other publisher")
+    let Json.Str(cursor) = page.get(String("next")) ?? Json.Null else panic("missing continuation cursor")
+    let rest = json_of(send("GET", port, "/api/v1/ids/sample/handovers?after={cursor}&limit=1", [], []))
+    check(rest.pointer(String("/handovers/0/record/sequence")) == some(Json.Int(2)) and rest.get(String("next")) == some(Json.Null), "the second page ends with sequence 2: {rest}")
+    refused(send("GET", port, String("/api/v1/ids/sample/handovers?limit=101"), [], []), 400, "bad_request", "hand-over page limit too high")
 
     // A store restored from before: its index is older than one the client saw, and refused.
     svc.stop()

@@ -194,7 +194,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 ## chunk_nbt_read
 
-Anvil が保存する形式のチャンク NBT を一時バッファーで返します。
+非圧縮の Anvil ファイル形式のチャンク NBT を一時バッファーで返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -237,7 +237,7 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+| 205 | 1.1 | region, global | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

@@ -8,8 +8,9 @@
 /// plugin's writes, recorded with 1 worker and with 4, replays the same with 1 and with 4.
 module test.plugin_block_write
 
-import plugin.abi_v1.{AbiHandle, BlockBox, BlockPos as AbiBlockPos, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
+import plugin.abi_v1.{AbiHandle, BlockBox, BlockPos as AbiBlockPos, CAP_WORLD_WRITE, ChunkSection, FEATURES_ALL, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.bundle.{native_ext}
 import plugin.host.{Bindings, HostBox, LentWorlds, MobCall, MobView, PermissionSubject, collect_effects}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
@@ -27,24 +28,24 @@ import server.regions.{Owners}
 import std.bytes.{put_u32_le}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, open_server_on, packet, stopped, use_item, use_on}
-import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, recorded_server, run_child_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, run_child_on}
 import world.pos.{BlockPos}
 
 const ID: str = "builder"
-const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\""
+const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\""
 
 const BUILDER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, Player, RegionCtx, World}
+import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, TASK_OWNER_CHUNK, World}
 import calcite.attrs.{command, on, plugin, task}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
-import std.nbt.{Tag}
+import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
 
 @plugin(id: "builder", name: "Builder", version: "1.0.0")
 pub struct Builder {
@@ -68,12 +69,106 @@ pub struct Builder {
     completing: Completing
     loot: Loot
     consumed: Consumed
+    chunk_data: ChunkData
+    chunk_owner: ChunkOwner
+    chunk_owner_due: ChunkOwnerDue
+    chunk_fault: ChunkFault
+    chunk_fault_due: ChunkFaultDue
 }
 
 // The commands take block states as numbers, as the host doesn't name them yet.
 
 fn overworld(ctx: RegionCtx) -> World ! AbiError {
     return try ctx.world_by_name(String("minecraft:overworld"))
+}
+
+fn section_data(ctx: RegionCtx, mode: i32, state: u32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let banner = BlockPos { x: 3, y: -60, z: 3 }
+    let written = try ctx.block_entity_nbt_read(world, banner)
+    var at: usize = 0
+    let Tag.Compound(data) = decode_any(written, mut at)! else panic("not block entity NBT")
+    assert(data["id"] == Tag.String("minecraft:banner") and at == written.len())
+    let chunk = try ctx.chunk_at(world, 0, 0)
+    let scratch = try ctx.chunk_nbt_read(chunk)
+    let prefix = try ctx.scratch_read(scratch, 0u64, 512u32)
+    var bytes = prefix.copy()
+    loop {
+        let piece = try ctx.scratch_read(scratch, u64(bytes.len()), 65536u32)
+        if piece.is_empty() { break }
+        bytes.extend(piece)
+    }
+    assert(prefix.len() == 512)
+    at = 0
+    let (_, Tag.Compound(saved)) = decode_named(bytes, mut at)! else panic("not Anvil NBT")
+    assert(saved["xPos"] == Tag.Int(0) and saved["zPos"] == Tag.Int(0) and at == bytes.len())
+    try ctx.scratch_free(scratch)
+    if let err(e) = ctx.scratch_read(scratch, 0u64, 1u32) { assert(e.code == -3) } else { panic("freed scratch resolved") }
+    let foreign_world = try ctx.world_by_name(String("minecraft:the_nether"))
+    if let err(e) = ctx.chunk_at(foreign_world, 0, 0) { assert(e.code == -11, "foreign chunk: {e.code}") } else { panic("foreign chunk resolved") }
+    var section = try ctx.chunk_section_read(world, 0, 0, 0)
+    assert(section.states.len() == 4096 and section.biomes.len() == 64)
+    if mode == 0 { return "chunk data {section.states[0]} {section.biomes[0]}." }
+    let text = if mode == 2 { "discarded banner" } else { "merged banner" }
+    var patch = List<u8>()
+    encode_any(parse_snbt("\{CustomName:\"{text}\"\}")!, mut patch)
+    try ctx.block_entity_nbt_merge(world, banner, patch)
+    section.states[0] = state
+    section.biomes[0] = (section.biomes[0] + 1u32) % 2u32
+    try ctx.chunk_section_write(world, 0, 0, 0, section, 3u32)
+    assert((try ctx.block_entity_nbt_read(world, banner)) == written)
+    if mode == 2 { fail AbiError { code: -1 } }
+    return "chunk data applied."
+}
+
+@command("bchunk")
+pub fn chunk_data(ctx: RegionCtx, mode: i32, state: i32) -> Text {
+    return Text.plain(match section_data(ctx, mode, u32.wrap(state)) { ok(s) => s, err(e) => "chunk data error {e.code}." })
+}
+
+@command("bchunkfault")
+pub fn chunk_fault(ctx: RegionCtx, src: Source) -> Text {
+    let player = src.player() else return Text.plain(String("no player."))
+    return Text.plain(match schedule(ctx, TaskOn.Player(player), 1, 0, ChunkFaultDue.callback(), []) { ok(_) => String("chunk fault queued."), err(e) => "chunk fault error {e.code}." })
+}
+
+@task
+pub fn chunk_fault_due(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    _ = captures
+    _ = try section_data(ctx, 2, 0u32)
+}
+
+fn schedule_chunk(ctx: RegionCtx) ! AbiError {
+    let world = try overworld(ctx)
+    let chunk = try ctx.chunk_at(world, 0, 0)
+    var record = List<u8>()
+    encode_any(parse_snbt("\{chunk:{i64.wrap(chunk.raw)}L\}")!, mut record)
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "chunk", record)
+    var captures = List<u8>()
+    put_u32_le(mut captures, u32.wrap(chunk.raw))
+    put_u32_le(mut captures, u32.wrap(chunk.raw >> 32))
+    _ = try ctx.task_schedule(TASK_OWNER_CHUNK, chunk.raw, 1, 0, ChunkOwnerDue.callback(), captures)
+}
+
+@command("bchunkowner")
+pub fn chunk_owner(ctx: RegionCtx) -> Text {
+    return Text.plain(match schedule_chunk(ctx) { ok => String("chunk task queued."), err(e) => "chunk task error {e.code}." })
+}
+
+@task
+pub fn chunk_owner_due(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "chunk")
+    var at: usize = 0
+    let Tag.Compound(data) = decode_any(record, mut at)! else panic("not a chunk record")
+    let Tag.Long(raw) = data["chunk"] else panic("no stored chunk handle")
+    let chunk = Chunk { raw: u64.wrap(raw) }
+    assert(chunk.raw == (u64(u32_le(captures, 0)) | (u64(u32_le(captures, 4)) << 32)))
+    let scratch = try ctx.chunk_nbt_read(chunk)
+    assert(not (try ctx.scratch_read(scratch, 0, 1)).is_empty())
+    try ctx.scratch_free(scratch)
+    let world = try overworld(ctx)
+    assert((try ctx.chunk_at(world, 0, 0)).raw == chunk.raw)
+    try ctx.block_set(world, BlockPos { x: 1, y: 0, z: 0 }, 1u32, 3u32)
 }
 
 fn put_loot(ctx: RegionCtx, x: i32, state: i32, table: String, seed: i32) ! AbiError {
@@ -425,6 +520,11 @@ impl LentWorlds for StubWorlds {
         _ = dim
         return state == 1u32
     }
+
+    fn biome_count(self, dim: usize) -> u32 {
+        _ = dim
+        return 1
+    }
 }
 
 // Regions 1 and 2 of the overworld, chunks -4 to 4 each way and chunks 26 to 34 along X.
@@ -539,6 +639,21 @@ fn statuses() {
     check(kept.blocks.len() == 1, "the next call kept {kept.blocks.len()} blocks")
     h.end()
 
+    _ = h.attach(b.copy())
+    ctx = h.begin(SCOPE_REGION, false, [])
+    var section = ChunkSection {}
+    for _ in 0..4096 { section.states.push(1u32) }
+    for _ in 0..64 { section.biomes.push(0u32) }
+    check(host.chunk_section_write(ctx, overworld, 30, -4, 0, section, 3u32) == STATUS_OUT_OF_REGION, String("section in another region"))
+    check(host.chunk_section_write(ctx, overworld, 3, -4, 0, section, 3u32) == STATUS_NOT_FOUND, String("section in a non-full chunk"))
+    for _ in 0..7 {
+        check(host.chunk_section_write(ctx, overworld, 0, -4, 0, section, 3u32) == STATUS_OK, String("a section within the budget"))
+    }
+    check(host.chunk_section_write(ctx, overworld, 0, -4, 0, section, 3u32) == STATUS_BUDGET_EXCEEDED, String("the eighth section would exceed the budget"))
+    kept = collect_effects(state, false)
+    check(kept.blocks.is_empty(), String("discarded section writes"))
+    h.end()
+
     // A `mob_ai` call only reads.
     for acting in [false, true] {
         var m = b.copy()
@@ -582,9 +697,8 @@ fn wasmtime() -> bool {
 
 // A server on a new flat world in `dir` with the builder loaded, on Wasmtime where `wasm`.
 fn builder_host(dir: String, wasm: bool, replays: bool = false) -> PluginHost {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)], fault_limit: 5 }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)], fault_limit: 5, replays: replays }
     settings.budgets.tick_ms = 5000
-    settings.replays = replays
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
     }
@@ -787,6 +901,31 @@ fn loot_and_heal(rig: mut Rig, steve: usize, runtime: String) {
     println("{runtime}: seeded container loot matches data merge, item consumption heals and clamps")
 }
 
+fn chunk_data_roundtrip(rig: mut Rig, steve: usize, stone: u32) {
+    rig.clients[steve].listening = true
+    rig.console(String("setblock 3 -60 3 minecraft:white_banner"))
+    rig.tick()
+    rig.clients[steve].block_entities.clear()
+    rig.clients[steve].play_bytes = some([])
+    let before = expect(mut rig, steve, "bchunk 0 0", "chunk data 0 ")
+    _ = expect(mut rig, steve, "bchunk 1 {stone}", "chunk data applied.")
+    let after = expect(mut rig, steve, "bchunk 0 0", "chunk data {stone} ")
+    let old_biome = u32.parse(before.split("chunk data 0 ")[1].split(".")[0])!
+    check(after.contains("chunk data {stone} {(old_biome + 1u32) % 2u32}."), "biomes: {before} to {after}")
+    check(rig.clients[steve].block_entities.any(|p| p.pos == BlockPos { x: 3, y: -60, z: 3 } and p.tag.to_snbt().contains("merged banner")), String("the client did not receive the merged banner"))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    check(rig.clients[steve].play_bytes!.any(|p| names[usize.wrap(p.0)] == "chunks_biomes"), String("the client did not receive the replaced biomes"))
+    check(told(rig, steve, 0, 0, 0), String("the client did not receive the section's changed block"))
+    _ = expect(mut rig, steve, "bchunkowner", "chunk task queued.")
+    check(rig.server.block_state_for_test(0, 1, 0, 0) == 1u32, String("the chunk-owned task did not run"))
+}
+
+fn discarded_chunk_data(rig: mut Rig, steve: usize, stone: u32) {
+    _ = expect(mut rig, steve, "bchunkfault", "chunk fault queued.")
+    check(rig.server.block_state_for_test(0, 0, 0, 0) == stone, String("the faulted section wrote its block"))
+    check(answer(mut rig, "data get block 3 -60 3 CustomName").contains("merged banner"), String("the faulted merge changed the banner"))
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -939,6 +1078,9 @@ fn exercise(dir: String, runtime: String) {
     loot_and_heal(mut rig, steve, runtime)
     _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
     _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
+    chunk_data_roundtrip(mut rig, steve, s.stone)
+    discarded_chunk_data(mut rig, steve, s.stone)
+    check(faults(mut rig) == [String("failed")], String("the faulted chunk callback was not reported"))
 
     // Last, as a WebAssembly plugin can't run again after a fault until it's reloaded: three
     // tasks in one step, of which only the first, which succeeds, sets its block.
@@ -961,18 +1103,13 @@ fn exercise(dir: String, runtime: String) {
 fn recorded(dir: String) {
     let threads = case_workers()
     set_workers(threads)
-    let wasm = variable("CALCITE_WRITE_RUNTIME") == some(String("wasm"))
-    let world = join(dir.copy(), "world-{threads}")
-    var rig = if wasm {
-        let net = Net.new()!
-        var server = open_server_on(load_vanilla_data(), Link.record(net), world, true)
-        server.install_plugins(builder_host(dir.copy(), true))
-        let port = server.listen("127.0.0.1", 0)!
-        Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    } else {
-        recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), world)
-    }
-    check((rig.server.driver.value!.host.plugins[0].runtime == "wasm") == wasm, String("unexpected terrain fixture runtime"))
+    let host = builder_host(dir.copy(), not is_file(join(dir.copy(), "plugins/builder.{native_ext()}")))
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world-{threads}"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    check(rig.server.driver.value!.host.plugins[0].runtime == (if is_file(join(dir.copy(), "plugins/builder.{native_ext()}")) { "native" } else { "wasm" }), String("unexpected terrain fixture runtime"))
     rig.server.reseed_levels(0, 1685)
     let steve = prepared(mut rig)
     let s = states(mut rig)
@@ -991,6 +1128,8 @@ fn recorded(dir: String) {
     for line in ["bput 3 -60 6 {s.power} 3", "bput 2 -55 26 {s.sand} 3", "bput 8 -55 26 {s.sand} 515", "btiles 14 -60 6 {s.stone} {s.dirt} {s.planks} {s.stone}", "bput 2 -60 22 0 3", "bputget 14 -60 2 {s.stone}"] {
         _ = said(mut rig, steve, line.copy())
     }
+    chunk_data_roundtrip(mut rig, steve, s.stone)
+    discarded_chunk_data(mut rig, steve, s.stone)
     rig.tick_n(40)
     stopped(mut rig)
     _ = rig.server.take_logs()
@@ -1003,8 +1142,7 @@ fn replayed(dir: String, made: usize) {
     let threads = case_workers()
     set_workers(threads)
     var replay = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "writes-{made}.log"))!)!, join(dir.copy(), "replay-{made}-{threads}"), true, false)
-    let wasm = variable("CALCITE_WRITE_RUNTIME") == some(String("wasm"))
-    replay.install_plugins(if wasm { builder_host(dir.copy(), true, true) } else { plugin_host(dir.copy(), [String(ID)], 5, true) })
+    replay.install_plugins(builder_host(dir.copy(), not is_file(join(dir.copy(), "plugins/builder.{native_ext()}")), true))
     replay.reseed_levels(0, 1685)
     let report = replay.replay_all()
     check(report.same(), "the builder's writes recorded with {made} workers, replayed with {threads}: {report.to_string()}")
@@ -1051,7 +1189,7 @@ pub fn main() {
         let child = Command.new(current_exe()).arg("plugin_block_write").env("CALCITE_WRITE_DIR", dir.copy()).env("CALCITE_WRITE_RUNTIME", String(runtime)).output()!
         check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
         print(child.text())
-        if runtime == "native" {
+        if runtime == "native" or wasmtime() {
             for threads in [1usize, 4] {
                 run_child_on("plugin_block_write", "CALCITE_WRITE_RECORD", dir.copy(), threads, true)
             }
@@ -1060,13 +1198,7 @@ pub fn main() {
                     run_child_on("plugin_block_write", key, dir.copy(), threads, true)
                 }
             }
-            println("native: the builder's writes, recorded with 1 and with 4 workers, replayed the same with each")
-        } else {
-            for key in ["CALCITE_WRITE_RECORD", "CALCITE_WRITE_REPLAY_1"] {
-                let playback = Command.new(current_exe()).arg("plugin_block_write").env(key, dir.copy()).env("CALCITE_WRITE_RUNTIME", "wasm").output()!
-                check(playback.status.success(), "wasm terrain replay: {playback.text()}{playback.error_text()}")
-            }
-            println("wasm: destination terrain readiness replayed")
+            println("{runtime}: the builder's writes, recorded with 1 and with 4 workers, replayed the same with each")
         }
         remove_dir_all(dir)!
     }

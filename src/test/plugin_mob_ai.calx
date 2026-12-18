@@ -34,7 +34,7 @@ import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, stopped}
 import test.support.plugin_goal_fixtures.{GOALS, HUNTER, REMOVER}
 import test.support.plugin_block_rules_fixtures.{RANDOM_RULE_KEEP_SET, RANDOM_RULES, RULES, RULES_FOLDERS, RULES_IDS}
 import test.support.plugin_combat_fixtures.{COMBAT, COMBAT_FOLDERS, COMBAT_IDS}
-import test.support.plugin_layer_fixtures.{LAYER, LAYER_FOLDERS, LAYER_IDS}
+import test.support.plugin_layer_fixtures.{CAPPED_WASM_LAYER, LAYER, LAYER_FOLDERS, LAYER_IDS, WASM_LAYER_FALLBACK, WASM_LAYER_STALL}
 import test.support.plugin_path_fixtures.{FAULT_TIME, PATHS, TUFTS}
 import test.support.plugin_state_fixtures.{LONG_NAME, SIGN_PROPERTIES, STATES, VANILLA_TEXTS}
 import world.chunk.{BlockStates}
@@ -212,6 +212,50 @@ fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
 }
 "#
 
+const QUERY: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_SERVICE, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE, Vec3}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.service_export(ctx, String("read"), String("1.0.0"), mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_SERVICE or abi.invocation_input(ctx, mut input) < 0 or input.len() != 10 { return STATUS_BAD_ARGUMENT }
+    if abi.entity_set_velocity(ctx, 0, Vec3 {}.encode()) != STATUS_WRONG_PHASE { return -1 }
+    return abi.invocation_output(ctx, [input[9]])
+}
+"#
+
+const QUERY_CALLER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() < 4 { return -1 }
+    let sense = u32_le(input, 0) == PROVIDER_MOB_AI_OP_SENSE
+    let byte = if sense { 11u8 } else { 22u8 }
+    var h = 0u64
+    if abi.service_lookup(ctx, String("reader"), String("read"), String("1"), mut h) != STATUS_OK { return -2 }
+    var got = List<u8>()
+    if abi.service_call(ctx, h, 0, [byte], mut got) < 0 or got != [byte] { return -3 }
+    return abi.log(ctx, LOG_LEVEL_INFO, if sense { "sense query" } else { "act query" })
+}
+"#
+
 // Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
 // state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
 // zombie to 9.5, 2.5 and fails.
@@ -257,7 +301,8 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
 // Claims the zombie's AI and logs each call: `sense west` or `act west` for the zombie west of
 // x 8, and for the one east of there `sense east` or `act east` with what reading the west one
 // gave, 0 or a status. The west one was summoned just before the east one, so its handle is the
-// same but for an ID one less. The east one's `act` checks it may not order the west one.
+// same but for an ID one less. On the same region the east one's `act` checks it may not order
+// the west one.
 const MORTAL: str = #"
 import calcite.abi
 import calcite.{ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_DENIED, Vec3}
@@ -284,7 +329,7 @@ fn call(ctx: u64, _kind: u32, _target: u64, len: u32) -> i32 {
     if read >= 0 {
         if seen.len() != ENTITY_SNAPSHOT_SIZE or EntitySnapshot.read(seen, 0).x >= 8.0 { return -62 }
     }
-    if op == PROVIDER_MOB_AI_OP_ACT {
+    if op == PROVIDER_MOB_AI_OP_ACT and me.x < 1024.0 {
         if abi.mob_navigate(ctx, west, Vec3 { x: me.x, y: me.y, z: me.z }.encode(), 1.0) != STATUS_DENIED { return -64 }
     }
     let got = if read >= 0 { 0 } else { read }
@@ -887,6 +932,13 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
     build(dir.copy(), calx.copy(), "herd", "herd", herd, join(plugins.copy(), "herd"), wasm: wasm)
     let calm = source(HERD, [("@DRAWS@", "0")])
     build(dir.copy(), calx.copy(), "calm", "herd", calm, join(plugins.copy(), "calm"), wasm: wasm)
+    let queries = join(plugins.copy(), "queries")
+    build(dir.copy(), calx.copy(), "query-caller", "herd", String(QUERY_CALLER), queries.copy(), wasm: wasm)
+    build(dir.copy(), calx.copy(), "query", "reader", String(QUERY), queries.copy(), wasm: wasm)
+    write_text(join(queries.copy(), "herd.toml"), manifest("herd", false).replace("\"providers\"", "\"providers\", \"messaging\""))!
+    var reader = manifest("reader", false).replace("\"providers\"", "\"messaging\"")
+    reader.push_str("query_services = [\"read\"]\n")
+    write_text(join(queries, "reader.toml"), reader)!
     build(dir.copy(), calx.copy(), "idle", "idle", String(IDLE), join(plugins.copy(), "idle"), wasm: wasm)
     let rivals = join(plugins.copy(), "rivals")
     copy_dir_all(join(plugins.copy(), "calm"), rivals.copy())!
@@ -1011,7 +1063,7 @@ pub fn build_paths(dir: String, calx: String, plugins: String) {
 // once, and each server's folder of `LAYER_FOLDERS` with a copy of it for each ID there.
 pub fn build_layers(dir: String, calx: String, plugins: String) {
     let built = join(plugins.copy(), "layer")
-    build(dir, calx, "layer", "layer", String(LAYER), built.copy(), true)
+    build(dir.copy(), calx.copy(), "layer", "layer", String(LAYER), built.copy(), true)
     for line in LAYER_FOLDERS {
         let words = String(line).split_whitespace()
         let folder = join(plugins.copy(), words[0].copy())
@@ -1022,13 +1074,26 @@ pub fn build_layers(dir: String, calx: String, plugins: String) {
             write_text(join(folder.copy(), "{id}.toml"), manifest(id, true))!
         }
     }
+    if which("wasm-ld") != none {
+        let mixed = join(plugins.copy(), "capped-wasm")
+        copy_dir_all(join(plugins, "pass-stack"), mixed.copy())!
+        remove_file(join(mixed.copy(), "next.{native_ext()}"))!
+        remove_file(join(mixed.copy(), "nexts.{native_ext()}"))!
+        let outer = source(CAPPED_WASM_LAYER, [("@PRIORITY@", "5"), ("@STALL_IMPORTS@", ""), ("@BEFORE_NEXT@", ""), ("@HANDOFF_STATUS@", WASM_LAYER_FALLBACK)])
+        let inner = source(CAPPED_WASM_LAYER, [("@PRIORITY@", "0"), ("@STALL_IMPORTS@", ", LOG_LEVEL_INFO, STATUS_OK"), ("@BEFORE_NEXT@", WASM_LAYER_STALL), ("@HANDOFF_STATUS@", "next_status")])
+        build(dir.copy(), calx.copy(), "capped-wasm-outer", "next", outer, mixed.copy(), wasm: true)
+        build(dir, calx, "capped-wasm-inner", "nexts", inner, mixed.copy(), wasm: true)
+        write_text(join(mixed, "capabilities.toml"), "[plugins.next]\ntick-budget-ms = 100\n\n[plugins.nexts]\ntick-budget-ms = 1000\n")!
+    } else {
+        assert(variable("CALCITE_BUILD_MOB_AI_FIXTURES") == none, "CALCITE_BUILD_MOB_AI_FIXTURES requires wasm-ld to build the Wasmtime layer")
+    }
 }
 
 // The fixtures of `test.plugin_combat` (CAL-2186) under `plugins`: the combat library, built once,
 // and each server's folder of `COMBAT_FOLDERS` with a copy of it for each ID there.
 pub fn build_combat(dir: String, calx: String, plugins: String) {
     let built = join(plugins.copy(), "combat")
-    build(dir, calx, "combat", "combat", String(COMBAT), built.copy())
+    build(dir.copy(), calx.copy(), "combat", "combat", String(COMBAT), built.copy())
     for line in COMBAT_FOLDERS {
         let words = String(line).split_whitespace()
         let folder = join(plugins.copy(), words[0].copy())
@@ -1038,6 +1103,10 @@ pub fn build_combat(dir: String, calx: String, plugins: String) {
             copy(join(built.copy(), "combat.{native_ext()}"), join(folder.copy(), "{id}.{native_ext()}"))!
             write_text(join(folder.copy(), "{id}.toml"), manifest(id, false))!
         }
+    }
+    if which("wasm-ld") != none {
+        build(dir.copy(), calx.copy(), "combat-strength-wasm", "cstrength", String(COMBAT), join(plugins.copy(), "combat-strength-wasm"), wasm: true)
+        build(dir, calx, "combat-shield-wasm", "cwatch", String(COMBAT), join(plugins, "combat-shield-wasm"), wasm: true)
     }
 }
 
@@ -1518,6 +1587,48 @@ fn deaths(v: Vanilla, dir: String, plugins: String) {
     assert(west_acts >= 5 and west_senses == west_acts + 1 and last_west == "sense west", "the west zombie had {west_senses} senses and {west_acts} acts, the last {last_west}")
     assert(dying_reads > 0 and stale_reads > 0, "the east zombie read the west one {dying_reads} times as it died and found it stale {stale_reads} times")
     assert(east_senses == east_acts and east_acts >= 40, "the east zombie had {east_senses} senses and {east_acts} acts")
+}
+
+fn distant_snapshots(v: Vanilla, dir: String, plugins: String, threads: usize) -> List<String> {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    let server = mob_server(v, Link.live(net), join(dir.copy(), "world-mortal-{threads}"))
+    var host = mob_host(dir, join(plugins, "mortal"), "mortal-{threads}", 5000, 1000, false, false)
+    var notices = host.take_notices()
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31", "forceload add 1024 1024 1039 1039"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["west"]}"#))
+    rig.console(String(#"summon zombie 1031.5 -60 1031.5 {PersistenceRequired:1b,Tags:["east"]}"#))
+    rig.tick()
+    let west = tagged_id(rig.server, "west")
+    let east = tagged_id(rig.server, "east")
+    assert(west >= 0 and east == west + 1, "west and east must have consecutive entity IDs: {west}, {east}")
+    let near = rig.server.entity_region(0, west)
+    let far = rig.server.entity_region(0, east)
+    assert(near != none and far != none and near != far, "claimed zombies are not in separate regions: {near}, {far}")
+    rig.server.install_plugins(host)
+    var all = List<String>()
+    for tick in 1..11 {
+        rig.tick()
+        var lines = List<(i32, String)>()
+        heard(mut rig, "mortal", tick, mut lines, mut notices)
+        var sorted = List<String>()
+        for (_, line) in lines { sorted.push(line.copy()) }
+        sorted.sort()
+        same_lines(sorted.copy(), ["act east -11", "act west", "sense east -11", "sense west"], "{threads} workers, tick {tick}")
+        all.extend(sorted)
+    }
+    stopped(mut rig)
+    set_workers(original)
+    let faults = faults_of(notices, "mortal")
+    assert(faults.is_empty(), "mortal faulted on {threads} workers: {faults}")
+    return all
 }
 
 // A claimed zombie and a pig with no AI two blocks off on each axis (CAL-1799): the zombie takes
@@ -2450,6 +2561,19 @@ fn clocks(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
 }
 
+fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let queries = join(plugins, "queries")
+    let live = recorded_scene(v, dir.copy(), queries.copy(), "query-live", 5000, herd_ns: 1, wasm: wasm)
+    assert(faults_of(live.notices, "herd").is_empty(), "live mob queries faulted: {live.notices}")
+    let lines = logs_of(live.notices, "herd")
+    assert(lines.contains(String("sense query")) and lines.contains(String("act query")), "missing query calls: {lines}")
+    let reader = live.plugins.split("; ").find(|line| line.starts_with("reader ")) ?? String()
+    assert(reader.starts_with("reader true ") and reader.ends_with(" 0") and reader != "reader true 1 0", "recording did not invoke the query service successfully: {live.plugins}")
+    let back = replayed_scene(v, dir, queries, "query-back", 5000, live.log, herd_ns: 1, wasm: wasm)
+    assert(back.plugins.contains("reader true 1 0;"), "replay invoked the query service: {back.plugins}")
+    same_lines(lines, logs_of(back.notices, "herd"), "mob query answers")
+}
+
 // A level for `block_reads` whose blocks say where they are, with chunk 3, 0 not full, and each
 // heightmap's top 60 below 0 and its kind up.
 struct StubLevel {}
@@ -2820,6 +2944,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     randoms(v, dir.copy(), plugins.copy(), wasm)
     handover(v, dir.copy(), plugins.copy(), wasm)
     limits(v, dir.copy(), plugins.copy(), wasm)
+    query_replay(v, dir.copy(), plugins.copy(), wasm)
     clocks(v, dir, plugins, wasm)
 }
 
@@ -2837,6 +2962,9 @@ fn exercise(root: String) {
         core(v, join(dir.copy(), "wasm"), wasm, true)
     }
     deaths(v, dir.copy(), plugins.copy())
+    let one = distant_snapshots(v, dir.copy(), plugins.copy(), 1)
+    let four = distant_snapshots(v, dir.copy(), plugins.copy(), 4)
+    same_lines(four, one, "distant snapshots across worker counts")
     brawl(v, dir.copy(), plugins.copy())
     reach(v, dir.copy(), plugins.copy())
     pets(v, dir.copy(), plugins.copy())

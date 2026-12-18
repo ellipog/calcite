@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-宿主可以查找世界，在区域调用中读取方块和高度图，并在[生物 AI 提供者](providers.md#mob-ai)、[战斗提供者](providers.md#combat)和[方块规则提供者](providers.md#block-rules)之外的区域调用中设置方块。[权限检查](providers.md#permission-checks)两者都不能做，这些调用在其中返回 `wrong_phase`。其他所有方块、区块、声音和粒子调用都返回 `unsupported`。
+宿主可以查找世界，在区域调用中读取方块和高度图，并在[生物 AI 提供者](providers.md#mob-ai)、[战斗提供者](providers.md#combat)和[方块规则提供者](providers.md#block-rules)之外的区域调用中设置方块。[权限检查](providers.md#permission-checks)两者都不能做，这些调用在其中返回 `wrong_phase`。
 
 ## 世界 {#worlds}
 
@@ -42,12 +42,24 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_play_sound(world, sound, at, volume, pitch)` | 向范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | |
 | `world_particles(world, particle, at, spread, count, speed)` | 向范围内的玩家显示粒子，与 `/particle` 相同。 | |
 | `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 用 `world_name` 查询返回的句柄：结果为 `pending`、已就绪的世界名称或 `io_error`。 | 同名世界已加载或正在等待打开时返回 `conflict`。 |
-| `world_open_state(world)` | 返回 `pending`、`ready` 或 `failed`。世界在成功打开后的第一个游戏刻边界发布；发布前无法按名称查找。 | `stale_handle` |
+| `world_open_state(world)` | 返回 `pending`、`ready` 或 `failed`。世界在成功打开后的第一个游戏刻边界发布；发布前无法按名称查找。如果打开操作仍在准备，句柄在下一个游戏刻后可能仍处于等待状态。 | `stale_handle` |
 | `world_unload(world, save)` | 卸载插件创建的世界。如果世界内有任何玩家，则拒绝卸载，不会移动玩家。请将玩家传送到其他世界后重试。只有在写入持久化之后才报告成功。需要 `dynamic_worlds`。 请将 `save` 设为 `true`，收到 `pending` 后再次调用以查询结果。 | 有玩家或待处理工作时返回 `conflict`。 |
 
 未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。输入日志记录打开和卸载世界的结果。回放使用这些结果，无需打开存储或将更改写入磁盘。`rescue-journal=true`（默认值）时，由于恢复功能不涵盖动态世界的存储，两个函数均返回 `unsupported`。可通过 `last_error` 查看原因；服务器也会在首次拒绝该插件的调用时记录原因。
 
 `storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
+
+在固定存储提供方的回调中，`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove` 和 `storage_file_sync` 使用打开请求中的不透明句柄。只有存储工作线程持有该实例的有效句柄时才能调用这些函数。名称相对于存储目录，并遵循插件文件沙箱规则。
+
+要克隆模板，请在 `calcite.properties` 中将 `world-templates` 设为绝对目录或相对于服务器存档目录的路径。将离线 Anvil 世界放在子目录中，并将子目录名称作为可选 NBT 字符串 `source` 传给 `world_create`。名称只能含 ASCII 小写字母、数字、`_` 和 `-`。Calcite 在 tick 线程之外复制 `region`、`entities`、`poi` 和 `data`，并在 tick 屏障发布世界。目标已存在时直接重新打开，不会覆盖。不会复制 `level.dat` 或玩家文件；维度和生成器仍由创建设置决定。
+
+`world_snapshot(world)` 保存并卸载空世界，然后替换其唯一的快照。`world_rollback(world)` 卸载世界并恢复快照。`world_delete(world)` 卸载并删除实例和快照，不改变模板。这些操作需要动态 Anvil 世界和 `rescue-journal=false`，仅适用于服务器新建或从模板克隆的世界。收到 `pending` 后重复调用查询结果。已有文件夹没有服务器的所有权标记时会返回 `conflict`。世界中有玩家或仍在处理任务时也会返回 `conflict`，不会移动玩家。关闭后，用 `world_create` 按名称重新打开以获取新句柄。回放使用已记录的结果，不执行文件操作。
+
+## 真实世界边界 {#real-world-borders}
+
+在全局上下文中调用 `world_border(world)` 可读取真实边界的中心、当前和目标直径以及过渡剩余刻数。有 `world_write` 权限时，可调用 `world_set_border_center(world, x, z)` 和 `world_set_border_size(world, diameter, ticks)`。要在 30 秒内缩至直径 40 方块，请传入 `40.0, 600`；传入零刻则立即调整。两种调用都不需要 `console` 权限。设置函数会验证并将更改入队，调用成功后在刻屏障处应用，调用失败则丢弃。更改仅影响指定世界。与虚拟边界不同，真实边界会影响游戏玩法。
+
+有 `world_write` 权限时，全局插件还可修改指定世界的 PvP（`world_set_pvp`）、生物生成规则（`world_set_spawning`）、难度（`world_set_difficulty`）、默认时钟（`world_set_time`）和天气（`world_set_weather`）。这些更改也会在调用成功后的刻屏障处应用。
 
 `terrain_block_get` 和 `terrain_top_y` 可查询调用区域以外的目标。区块尚不完整时返回 `pending`，且不会加载区块。具有 `world_write` 时，`terrain_request` 可在不移动玩家的情况下排入临时加载票据。请在之后的刻重新查询。
 
@@ -61,8 +73,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai`、`combat` 或 `block_rules` 调用或权限提供者的调用中返回 `wrong_phase`。 |
 | `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
-| `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `unsupported`。 |
-| `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `unsupported`。 |
+| `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `out_of_region`、`not_found`。 |
+| `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `out_of_region`、`not_found`。 |
 | `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
 
 ## 方块何时被设置 {#when-blocks-are-set}
@@ -77,13 +89,13 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | `unsupported`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | `unsupported`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于读取其 NBT。 | `unsupported`。 |
-| `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `unsupported`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | `out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | `out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于读取其 NBT。 | `out_of_region`、`not_found`。 |
+| `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。 |
 
 `player_play_sound` 和 `player_particles` 只向指定玩家发送，不在服务端检查距离。两个粒子函数都只接受不需要选项的类型。
 
-宿主尚未实现：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。区块句柄可以跨调用保留；每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

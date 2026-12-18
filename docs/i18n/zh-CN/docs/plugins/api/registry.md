@@ -25,7 +25,7 @@ int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint
 | --- | --- | --- |
 | `registry` | [`enum:Registry`](types.md#registry) | 注册表。 |
 | `name` | `str` | 条目的 ID，位于插件的命名空间中。 |
-| `definition` | `bytes` | 条目，采用 NBT 复合标签，结构遵循该注册表的数据包格式或参考文档。 |
+| `definition` | `bytes` | 条目，采用 NBT 复合标签，结构遵循该注册表的数据包格式或参考文档。 方块或实体的 `display` 可以指定其插件所提供资源包中的物品模型 ID。实体还需要指定 `template`。 |
 
 结果： [`handle:registry_entry`](README.md#handles). 条目。
 

@@ -134,7 +134,7 @@ Returns 0 on success.
 
 ## worldgen_density
 
-Samples a density function, vanilla's or a data pack's, at a block, for generators that build on vanilla's noise.
+Samples a vanilla or data-pack density function at a block using the generating dimension's seeded sampler. It does not advance the stage's random stream.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

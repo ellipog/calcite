@@ -536,3 +536,288 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | La velocidad de las partículas. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_prefix
+
+Lee el prefijo efectivo de la instantánea del jugador, con las capas temporales antes del prefijo base. No incluye el formato del equipo ni las escrituras pendientes.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 172 | 1.0 | global, region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+
+Resultado: `bytes`. El prefijo como componente de texto NBT, o un componente vacío si no hay prefijo.
+
+## player_set_prefix_layer
+
+Encola una capa temporal para el complemento que llama. La capa añadida más recientemente va primero; actualizarla no cambia su posición. Las capas preceden al prefijo base y se eliminan al desconectarse el jugador o al descargar o recargar correctamente el complemento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 173 | 1.0 | global, region | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Jugador en línea. |
+| `prefix` | `str` | Marcado de hasta 256 bytes, o vacío para borrar solo tu capa. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_player
+
+El jugador de la conexión actual durante el juego, por ejemplo quien envió una carga útil personalizada. Su identificador tiene la misma ranura y generación que la conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual. |
+
+Resultado: [`handle:player`](README.md#handles). El jugador.
+
+## player_merchant
+
+El comerciante cuyo menú de comercio tiene abierto un jugador. `not_found` si no tiene ninguno abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 175 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: [`layout:Merchant`](types.md#merchant). El comerciante.
+
+## player_merchant_reset
+
+Genera ofertas nuevas para el aldeano cuyo menú de comercio tiene abierto un jugador, igual que vanilla genera las primeras ofertas de un aldeano según su profesión y nivel, y se las muestra al jugador. Se aplica cuando la llamada termina, si el menú sigue abierto. `not_found` si no tiene ninguno abierto, `bad_argument` para el de un comerciante ambulante.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_give_experience
+
+Tras una llamada exitosa, da puntos de experiencia a un jugador vivo de esta región, como hace `/xp add <jugador> <puntos> points`: se actualizan su nivel, su barra y su total, y se le vuelven a enviar al cliente.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 177 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `points` | `i32` | Puntos de experiencia que se añaden. Una cantidad negativa quita puntos, sin bajar de 0. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_send_title
+
+Tras una llamada exitosa, envía al jugador los tiempos, el subtítulo y el título.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 185 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `title` | `bytes` | Título como componente de texto NBT, o bytes vacíos para dejarlo sin cambios. |
+| `subtitle` | `bytes` | Subtítulo como componente de texto NBT, o bytes vacíos para dejarlo sin cambios. |
+| `fade_in` | `i32` | Duración no negativa de la aparición en ticks. |
+| `stay` | `i32` | Duración no negativa de la visualización en ticks. |
+| `fade_out` | `i32` | Duración no negativa de la desaparición en ticks. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_clear_title
+
+Borra el título y el subtítulo del jugador tras una llamada exitosa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 186 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `reset` | `bool` | Restablece también los tiempos predeterminados del cliente. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_food
+
+Lee el alimento y la saturación del jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 187 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: [`layout:FoodStatus`](types.md#foodstatus). El nivel de alimento y la saturación.
+
+## player_set_food
+
+Tras una llamada exitosa, fija el alimento y la saturación y sincroniza el cliente. No cambia el agotamiento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 188 | 1.1 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `food` | `i32` | Nivel de alimento de 0 a 20. |
+| `saturation` | `f32` | Saturación de 0 al nivel de alimento. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_open_book
+
+Tras una llamada exitosa, abre un libro escrito para el jugador sin cambiar su inventario. El cliente no notifica cambios de página ni el cierre.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 189 | 1.1 | region | `virtual` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `book` | `bytes` | Un libro escrito como compuesto NBT sin nombre con written_book_content. Las páginas se envían tal como se proporcionan. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_selected_slot
+
+La ranura de la barra rápida que el jugador tiene seleccionada (de 0 a 8, igual que las ranuras de la barra rápida de `player_inventory`).
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: `u32`. El índice de la ranura seleccionada de la barra rápida, de 0 a 8.
+
+## player_ban_create
+
+Crea un veto de jugador tras un comando global o una llamada programada que termine correctamente. Si ya hay un veto activo u otro cambio pendiente para este jugador, devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 202 | 1.1 | global | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+| `name` | `str` | El nombre del jugador. |
+| `expires` | `i64` | Vencimiento en milisegundos Unix, o cero para un veto permanente. El vencimiento que se guarda se redondea al segundo entero siguiente. |
+| `reason` | `str` | Motivo del veto, o una cadena vacía para usar el predeterminado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_ban_read
+
+Lee el veto activo durante un comando global o una llamada programada, sin incluir cambios pendientes. Si no hay veto activo, devuelve `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 203 | 1.1 | global | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+
+Resultado: `bytes`. Un compuesto NBT con las cadenas `entry`, `name` y `source`, `created` en milisegundos Unix y los campos opcionales `expires` en milisegundos Unix y `reason`. La cadena `entry` solo vale hasta que se reinicie el servidor.
+
+## player_ban_pardon
+
+Elimina el veto tras un comando global o una llamada programada que termine correctamente, solo si la misma entrada sigue activa. Devuelve `not_found` si no hay veto activo y `conflict` si la entrada cambió o hay otro cambio pendiente.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 204 | 1.1 | global | `moderation` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+| `entry` | `str` | La cadena `entry` que devuelve `player_ban_read`. |
+
+Devuelve 0 si la operación se completa correctamente.

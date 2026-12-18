@@ -1,5 +1,7 @@
 module test.support.loopback
 
+import protocol.codec.{Decoder, Encoder}
+import protocol.compression.{decompress}
 import server.network.{Network}
 import server.watchdog.{GEN_DIAG_MS, GenAsks}
 import std.net.{Conn, Event, Net}
@@ -13,6 +15,82 @@ pub interface Peer {
     fn disconnected(mut self)
     fn server_closed(mut self)
     fn compressing(self) -> bool
+}
+
+pub interface Service {
+    fn poll(mut self)
+}
+
+struct NoService {}
+
+impl Service for NoService {
+    fn poll(mut self) {}
+}
+
+/// Retains complete frames but leaves decoding their packet bodies to the test. In particular,
+/// reading a login packet can change the compression of the next frame already in the queue.
+pub struct BufferedPeer {
+    pub conn: Conn
+    pub server_conn: Conn? = none
+    pub closed: bool = false
+    sent: u64 = 0
+    wire: Decoder
+    encoder: Encoder
+    frames: Deque<List<u8>> = Deque<List<u8>>()
+}
+
+impl BufferedPeer {
+    pub fn new(conn: Conn) -> BufferedPeer {
+        return BufferedPeer { conn: conn, wire: Decoder.new(), encoder: Encoder.new() }
+    }
+
+    pub fn send(mut self, net: Net, p: own List<u8>) {
+        let bytes = self.encoder.encode(p)!
+        self.sent += u64(bytes.len())
+        net.write(self.conn, bytes)
+    }
+
+    pub fn close(mut self, net: Net) {
+        net.close(self.conn)
+        self.closed = true
+    }
+
+    pub fn next(mut self) -> List<u8>? {
+        let body = self.frames.pop_first() else return none
+        if not self.compressing() { return some(body) }
+        return some(decompress(body, self.encoder.compression())!)
+    }
+
+    pub fn start_compression(mut self, threshold: i32) {
+        self.encoder.start_compression(threshold)
+    }
+
+    pub fn start_encryption(mut self, in_key: List<u8>, in_iv: List<u8>, out_key: List<u8>, out_iv: List<u8>) {
+        self.wire.start_encryption(in_key, in_iv)
+        self.encoder.start_encryption(out_key, out_iv)
+    }
+}
+
+impl Peer for BufferedPeer {
+    fn ends(self) -> (Conn, Conn?) { return (self.conn, self.server_conn) }
+    fn bytes_sent(self) -> u64 { return self.sent }
+    fn is_closed(self) -> bool { return self.closed }
+    fn disconnected(mut self) { self.closed = true }
+    fn server_closed(mut self) { self.server_conn = none }
+    fn compressing(self) -> bool { return self.encoder.compression() >= 0 }
+
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.wire.read_from(net, self.conn)
+        var fenced = false
+        while let body = self.wire.next()! {
+            if fence(body) or body == [0u8, 255, 255, 255, 255, 15] {
+                fenced = true
+            } else {
+                self.frames.push_last(body)
+            }
+        }
+        return fenced
+    }
 }
 
 // Put a frame with an impossible packet ID (-1) after the server's writes, outside the server's
@@ -31,17 +109,17 @@ fn clients_pending<T: Peer>(server: Network, clients: mut List<T>) -> bool {
     for i in 0..clients.len() {
         let (_, peer_opt) = clients[i].ends()
         let peer = peer_opt else continue
-        let got = server.conn_received(peer)
+        let state = server.loopback_conn_for_test(peer)
         if clients[i].is_closed() {
-            if got == none {
+            if state == none {
                 clients[i].server_closed()
             } else {
                 wait = true
             }
         } else {
-            match got {
-                some(n) => {
-                    if n < clients[i].bytes_sent() {
+            match state {
+                some((n, closing)) => {
+                    if closing or n < clients[i].bytes_sent() {
                         wait = true
                     }
                 },
@@ -130,11 +208,17 @@ fn timeout_work(server: Network) -> String {
     return out
 }
 
-pub fn settle<T: Peer>(net: Net, server: mut Network, now: u64, clients: mut List<T>) {
+pub fn settle<T: Peer>(net: Net, server: mut Network, now: u64, clients: mut List<T>, deadline: (Instant, f64)? = none) {
+    var service = NoService {}
+    settle_with(net, mut server, now, mut clients, mut service, deadline)
+}
+
+pub fn settle_with<T: Peer, S: Service>(net: Net, server: mut Network, now: u64, clients: mut List<T>, service: mut S, deadline: (Instant, f64)? = none) {
     var pump = Pump()
-    let start = unsafe { Instant.now() }
+    let (start, seconds) = deadline ?? (unsafe { Instant.now() }, 60.0)
     loop {
-        if unsafe { Instant.now() }.secs_since(start) >= 60.0 {
+        service.poll()
+        if unsafe { Instant.now() }.secs_since(start) >= seconds {
             panic("loopback timeout: pending {clients_pending(server, mut clients)}, work {server.work_away()}, chunks {server.chunks_away()}, sends {server.sends_away()}, missing fences {pump.waiting.len()}{timeout_work(server)}")
         }
         if clients_pending(server, mut clients) or busy(server) or not pump.waiting.is_empty() {
@@ -149,8 +233,8 @@ pub fn settle<T: Peer>(net: Net, server: mut Network, now: u64, clients: mut Lis
             if client.is_closed() { continue }
             let (conn, peer) = client.ends()
             if let c = peer {
-                if server.conn_received(c) != none {
-                    net.write(c, if client.compressing() { [6u8, 0, 255, 255, 255, 255, 15] } else { [5u8, 255, 255, 255, 255, 15] })
+                if let (_, false) = server.loopback_conn_for_test(c) {
+                    server.write_loopback_fence_for_test(c, [255u8, 255, 255, 255, 15])
                     pump.waiting.insert(conn)
                 }
             }

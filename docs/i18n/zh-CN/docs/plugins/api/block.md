@@ -194,7 +194,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 ## chunk_nbt_read
 
-在临时缓冲区中返回区块的 NBT，与 Anvil 保存的格式一致。
+在临时缓冲区中返回未压缩的 Anvil 文件格式区块 NBT。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -237,7 +237,7 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+| 205 | 1.1 | region, global | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);

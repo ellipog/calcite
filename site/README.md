@@ -207,4 +207,6 @@ The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Ne
 
 The Store deployment uses `STORE_BUILD=public` to include the Store without the brand and component pages. Keep `STORE_PRIVATE=1` until launch is approved.
 
+While the Store is private, every Store page says `noindex, nofollow` and the sitemap leaves it out. `STORE_INDEXED` in `src/lib/store/seo.ts` is that switch: set it to `true` at launch, alongside `STORE_PRIVATE=0`. Creator Studio and the admin pages stay `noindex` either way.
+
 Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than an hour old.

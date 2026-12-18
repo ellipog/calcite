@@ -11,7 +11,7 @@ Entidades accesibles por identificador e instantáneas de entidades en bloque.
 
 ## entity_snapshot
 
-La posición, el movimiento, la salud y las banderas de una entidad. Los jugadores se pueden consultar en cualquier contexto. En `mob_ai`, el mob actuante se lee como está ahora y los demás como estaban al empezar `sense`. En `combat` rige el proveedor `combat`. Un identificador de mob fuera de esos contextos devuelve `unsupported`.
+La posición, el movimiento, la salud y las banderas de una entidad. Los jugadores se pueden consultar en cualquier contexto. En `mob_ai`, el mob actuante se lee como está ahora y los demás como estaban al empezar `sense`. En `combat` rige el proveedor `combat`. Las llamadas regionales normales leen las entidades locales en la instantánea de la llamada.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Resultado: [`layout:EntitySnapshot`](types.md#entitysnapshot). La instantánea.
 
 ## entity_spawn
 
-Genera una entidad al retornar, como `/summon`. Reserva el ID y el UUID durante la llamada en el mismo orden que `/summon`; las partes del dragón del End toman los siguientes. Una montura o jinete añadido por `/summon`, como en un jinete de araña, recibe los suyos después de las demás apariciones de la llamada. Solo se admite en llamadas de comandos; fuera de ellas devuelve `wrong_phase`. Devuelve `out_of_region` para otro mundo o fuera de la región, `wrong_scope` en un comando global y `denied` para tipos no invocables, incluidos los que `/summon` rechaza en Pacífico. Si la llamada falla, no aparece nada.
+Genera una entidad al retornar, como `/summon`. Reserva el ID y el UUID durante la llamada en el mismo orden que `/summon`; las partes del dragón del End toman los siguientes. Una montura o jinete añadido por `/summon`, como en un jinete de araña, recibe los suyos después de las demás apariciones de la llamada. Los eventos, tareas y comandos regionales normales pueden generar entidades si pueden reservar IDs; si no, se devuelve `wrong_phase`. Devuelve `out_of_region` para otro mundo o fuera de la región, `wrong_scope` en un comando global y `denied` para tipos no invocables, incluidos los que `/summon` rechaza en Pacífico. Si la llamada falla, no aparece nada. Un manejador de `player_death` puede generar entidades fuera del turno de una entidad. Si la muerte ocurre durante el tick de una entidad o al entregar un efecto entre regiones, el manejador se ejecuta, pero `entity_spawn` devuelve `wrong_phase`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Resultado: [`handle:entity`](README.md#handles). La entidad nueva.
 
 ## entity_remove
 
-Retira una entidad sin matarla y sin soltar objetos.
+Retira una entidad sin matarla y sin soltar objetos. Las llamadas regionales normales encolan esta operación. No se puede retirar a un jugador (`denied`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_teleport
 
-Solicita teletransportar una entidad. Si sale de la región, se transfiere en la barrera.
+Solicita teletransportar una entidad. Si sale de la región, se transfiere en la barrera. Las llamadas regionales normales encolan esta operación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_set_velocity
 
-Fija la velocidad de una entidad. Se admite para el mob actuante en `act` de `mob_ai` y en `start`, `stop` y `tick` de un objetivo. Se aplica junto con sus otras órdenes antes de que se mueva. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, `denied` para otra entidad y `unsupported` en los demás casos.
+Fija la velocidad de una entidad. Se admite para el mob actuante en `act` de `mob_ai` y en `start`, `stop` y `tick` de un objetivo. Se aplica junto con sus otras órdenes antes de que se mueva. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, `denied` para otra entidad. Las llamadas regionales normales encolan esta operación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_damage
 
-Daña a una entidad según las reglas de vanilla y los proveedores de combate. En `act` de `mob_ai` se aplica al mob actuante al retornar, como `/damage`. No se atribuye el daño a un jugador: si el atacante es un jugador, o un animal domesticado o caballo con dueño, devuelve `bad_argument`. Si un jugador dañó al mob en los últimos 100 ticks, la muerte sí cuenta para ese jugador, como con `/damage` en vanilla. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+Daña a una entidad según las reglas de vanilla y los proveedores de combate. En `act` de `mob_ai` se aplica al mob actuante al retornar, como `/damage`. No se atribuye el daño a un jugador: si el atacante es un jugador, o un animal domesticado o caballo con dueño, devuelve `bad_argument`. Si un jugador dañó al mob en los últimos 100 ticks, la muerte sí cuenta para ese jugador, como con `/damage` en vanilla. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad. Las llamadas regionales normales encolan esta operación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_heal
 
-Cura a una entidad viva hasta su salud máxima. En `act` de `mob_ai` se admite para el mob actuante y se aplica al retornar. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+Cura a una entidad viva hasta su salud máxima. En `act` de `mob_ai` se admite para el mob actuante y se aplica al retornar. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad. Las llamadas regionales normales encolan esta operación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_add_effect
 
-Aplica un efecto de estado a una entidad viva. Se admite en `act` de `mob_ai` para el mob actuante y se aplica al retornar, como `/effect give`. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+Aplica un efecto de estado a una entidad viva. Se admite en `act` de `mob_ai` para el mob actuante y se aplica al retornar, como `/effect give`. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad. Las llamadas regionales normales encolan esta operación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entities_in_box
 
-Devuelve en una llamada una instantánea de cada entidad situada dentro de la caja. En `mob_ai`, primero van los jugadores y luego los mobs en orden de actualización, tal como estaban al empezar `sense`, antes de que se moviera ninguna entidad en el tick. En llamadas `combat` rige el proveedor `combat`. En los demás casos devuelve `unsupported`.
+Devuelve en una llamada una instantánea de cada entidad situada dentro de la caja. En `mob_ai`, primero van los jugadores y luego los mobs en orden de actualización, tal como estaban al empezar `sense`, antes de que se moviera ninguna entidad en el tick. En llamadas `combat` rige el proveedor `combat`. Las llamadas regionales normales ordenan los jugadores por llegada y las demás entidades por ID.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_remove_effect
 
-Quita un efecto de estado de una entidad viva. En `act` de `mob_ai` se admite para el mob actuante y se aplica al retornar. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+Quita un efecto de estado de una entidad viva. En `act` de `mob_ai` se admite para el mob actuante y se aplica al retornar. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad. Las llamadas regionales normales encolan esta operación.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -13,13 +13,14 @@ import chat.language.{Language}
 import chat.component.{Component, ClickEvent, HoverEvent, EntityTooltip}
 import java.text.{java_trim, string_hash}
 import java.number.{parse_long}
-import json.tree.{Json, Member, as_i32, get}
+import json.tree.{Json, Member, as_i32, as_string, get}
 import worldgen.density.{data_json}
 import nbt.tag.{Accounter, Tag, read_any}
 import registry.load.{cats_spawn_in}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
+import world.anti_xray.{Settings as AntiXraySettings}
 import world.attributes.{Modifier, attribute_id, operation_names}
 import world.consume_effects.{ConsumeSound, sound_of}
 import world.sulfur.{Archetype, ArchetypeExplosion, ArchetypeModifier, ContactDamage}
@@ -28,7 +29,8 @@ import server.contain.{ContainTest}
 import server.flat_settings.{FlatSettings}
 import server.functions.{FunctionFiles}
 import server.properties.{ServerProperties}
-import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE}
+import server.log.{Entry}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{PluginRegistries}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression}
@@ -69,6 +71,7 @@ import worldgen.biome_manager.{obfuscate_seed}
 import worldgen.facts.{Facts}
 import worldgen.flat_gen.{FlatGen, spawn_height}
 import worldgen.generator.{GenSetup, RegistryGenTables}
+import worldgen.secret.{Keyed, SEQUENCES, WorldSecret}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y}
 import worldgen.providers.{FloatProvider, IntProvider}
 import worldgen.temperature.{Temperatures}
@@ -104,6 +107,9 @@ pub struct PlaySettings {
     /// `rig-unpaced` from calcite.properties: whether, with `rig-gate`, each tick's end is told the
     /// players and the next tick starts as soon as the gate opens (CAL-1229).
     pub rig_unpaced: bool = false
+    /// The `hide-ores` settings from calcite.properties, which each dimension's level is made
+    /// with (D2490).
+    pub anti_xray: AntiXraySettings = AntiXraySettings()
     /// `--stage-times FILE`: where each dimension's generator writes how long its workers have
     /// spent in each stage, the Overworld's to `FILE` and another's to `FILE.<its place>`.
     pub stage_times: String? = none
@@ -191,6 +197,13 @@ pub struct Dimension {
     /// noise generator, 0 and 384 for a flat or debug one, which `WorldGenerationContext` takes
     /// with its type's own (CAL-1339).
     pub gen_min_y: i32 = FLAT_GEN_MIN_Y
+    /// Its generator's ground as its noise settings' `material_rule` says: `stone` the block the
+    /// rule ends on (stone, netherrack, end stone), and `deep_stone` the one a height gradient
+    /// puts below, from `deep_below` down, one above where the gradient is sure of it, as
+    /// deepslate in the Overworld; none where they can't be read, and anti-xray's own then (D2490).
+    pub stone: String? = none
+    pub deep_stone: String? = none
+    pub deep_below: i32 = 0
     pub gen_depth: i32 = FLAT_GEN_DEPTH
     /// Its type's lowest block and height, the height of what portals and the like reach, whether
     /// it has a ceiling, and the scale of its coordinates, which a portal to another divides by
@@ -210,6 +223,11 @@ pub struct Dimension {
     /// level's (D323).
     pub weather: WeatherLevels = WeatherLevels()
     pub border: Border = Border()
+    pub pvp_override: bool? = none
+    pub spawn_mobs_override: bool? = none
+    pub difficulty_override: Difficulty? = none
+    pub clocks_override: Clocks? = none
+    pub weather_override: Weather? = none
     /// Its environment attributes, as its type and its timelines set them (D313), whether its
     /// type has fixed time, and how far its sky's light is under 15, `skyDarken`.
     pub environment: Environment
@@ -254,6 +272,43 @@ pub struct Dimension {
 }
 
 impl Dimension {
+    pub fn settings_from(mut self, root: JavaHashMap<String, Tag>, clocks: Clocks, lines: mut List<Entry>) {
+        let Tag.Compound(data) = root.find("data") else return
+        let Tag.Compound(settings) = data.find("calcite:world_settings") else return
+        if let pvp = settings.find("pvp") { self.pvp_override = pvp.number_bool() }
+        if let spawning = settings.find("spawning") { self.spawn_mobs_override = spawning.number_bool() }
+        if let difficulty = settings.find("difficulty") {
+            if let id = difficulty.number_int() {
+                if id >= 0 and id <= 3 { self.difficulty_override = some(Difficulty.by_id(id)) }
+            }
+        }
+        if let weather = settings.find("weather") {
+            var nested = JavaHashMap<String, Tag>()
+            nested.insert(String("data"), weather.copy())
+            self.weather_override = some(Weather.load(nested, mut lines))
+        }
+        if let saved = settings.find("clocks") {
+            var nested = JavaHashMap<String, Tag>()
+            nested.insert(String("data"), saved.copy())
+            var names = List<Identifier>()
+            for clock in clocks.clocks { names.push(clock.name.copy()) }
+            self.clocks_override = some(Clocks.load(names, nested, mut lines))
+        }
+    }
+
+    pub fn pack_border(self) -> Tag {
+        let Tag.Compound(payload) = self.border.pack() else return Tag.End
+        var fields = payload
+        var settings = JavaHashMap<String, Tag>()
+        if let pvp = self.pvp_override { settings.insert(String("pvp"), Tag.Byte(if pvp { 1 } else { 0 })) }
+        if let spawning = self.spawn_mobs_override { settings.insert(String("spawning"), Tag.Byte(if spawning { 1 } else { 0 })) }
+        if let difficulty = self.difficulty_override { settings.insert(String("difficulty"), Tag.Int(difficulty.id())) }
+        if let weather = self.weather_override { settings.insert(String("weather"), weather.pack()) }
+        if let clocks = self.clocks_override { settings.insert(String("clocks"), clocks.pack()) }
+        if not settings.is_empty() { fields.insert(String("calcite:world_settings"), Tag.Compound(settings)) }
+        return Tag.Compound(fields)
+    }
+
     /// `SleepStatus.sleepersNeeded` of the game rule `players_sleeping_percentage`, `percent`: at
     /// least one, and the share of those not spectating rounded up, a float's (D574).
     pub fn sleepers_needed(self, percent: i32) -> i32 {
@@ -288,6 +343,7 @@ pub struct WorldState {
     pub clocks: Clocks
     /// Each dimension's border, in the world's order.
     pub borders: List<BorderSettings>
+    pub dimension_settings: List<JavaHashMap<String, Tag>?> = []
     /// The game rules `advance_time` and `advance_weather`.
     pub advance_time: bool = true
     pub advance_weather: bool = true
@@ -434,6 +490,9 @@ pub struct World {
     /// registries gave it, until it's made into what it knows of blocks and entity types and
     /// each dimension's mobs, in `dims`' order (D317).
     pub seed: i64 = 0
+    /// With `seed-protection`, the keyed draws new random sequences are made from in place of
+    /// the seed (D2491).
+    pub sequence_keys: Keyed? = none
     pub natural_source: NaturalSource? = none
     custom_blocks: Shared<PluginRegistries>? = none
     /// The plugins' registries where they register entity types, which its levels make and keep
@@ -442,6 +501,8 @@ pub struct World {
     spawn_templates: List<u32> = List<u32>()
     pub natural: Natural? = none
     pub mobs: List<Mobs> = List<Mobs>()
+    mob_serials: i64 = 0
+    mob_types: Map<i32, MobTypeSettings> = Map<i32, MobTypeSettings>()
     /// Each biome's climate, made with what natural spawning reads, which the levels read where
     /// it rains (D339).
     pub climate: Shared<Temperatures>? = none
@@ -543,6 +604,12 @@ pub struct World {
 }
 
 impl World {
+    pub fn block_entity_registries(self) -> Shared<PluginRegistries>? {
+        let regs = self.custom_blocks else return none
+        if regs.value.custom_count(REGISTRY_BLOCK_ENTITY_TYPE) == 0 { return none }
+        return some(regs.copy())
+    }
+
     pub fn new(flat: own FlatWorld, settings: own PlaySettings, chat_types: own List<Decoration>, chat: i32) -> World {
         let overworld = Dimension { id: Identifier { namespace: "minecraft", path: "overworld" }, type_id: 0, ground: flat, weathered: true, environment: Environment.new(), default_clock: some(0) }
         // Vanilla's clocks, by the IDs the settings have, until the registries say otherwise.
@@ -644,6 +711,10 @@ impl World {
                     let (gen_min_y, gen_depth) = noise_shape(data, noise, inline, min_y, height)
                     dim.gen_min_y = gen_min_y
                     dim.gen_depth = gen_depth
+                    let (stone, deep, below) = noise_stones(data, noise, inline, gen_min_y, gen_depth)
+                    dim.stone = stone
+                    dim.deep_stone = deep
+                    dim.deep_below = below
                     dim.flat = false
                 },
             }
@@ -663,6 +734,26 @@ impl World {
             world.dims.push(dim)
         }
         return world
+    }
+
+    /// Has every dimension's generators draw their features, structure placements and starts from
+    /// the world's secret, keyed by the dimension, in place of the seed, for `seed-protection`
+    /// (D2491).
+    pub fn use_secret(mut self, secret: WorldSecret) {
+        self.sequence_keys = some(secret.keyed(String(SEQUENCES)))
+        for d in 0..self.dims.len() {
+            let keyed = secret.keyed(self.dims[d].id.to_string())
+            if let given = self.dims[d].gen.take() {
+                var gen = given
+                gen.keyed = some(keyed)
+                self.dims[d].gen = some(gen)
+            }
+            if let given = self.dims[d].place_gen.take() {
+                var gen = given
+                gen.keyed = some(keyed)
+                self.dims[d].place_gen = some(gen)
+            }
+        }
     }
 
     /// Has each flat level whose chunks aren't all the same, as the world's `generate_structures`,
@@ -752,24 +843,29 @@ impl World {
 
     pub fn extend_mob_settings(mut self) {
         if let source = self.natural_source.copy() {
-            let name = natural_mob_spawns()
             let shared_biomes = source.biomes.copy()
-            // Each entry read numbered, `Spawner.serial` (CAL-1179).
-            var serials = 0i64
-            for d in 0..self.dims.len() {
-                let type_entry = match self.dims[d].type_attributes {
-                    some(a) => tag_field(a, name.copy()),
-                    none => Tag.End,
+            for d in self.mobs.len()..self.dims.len() {
+                let type_id = self.dims[d].type_id
+                let attributes = self.dims[d].type_attributes.copy() ?? Tag.End
+                var cached = if let value = self.mob_types.find(type_id) { some(value.copy()) } else { none }
+                if cached == none or not cached!.attributes.java_equals(attributes) {
+                    let settings = MobTypeSettings.build(source, attributes)
+                    self.mob_types.insert(type_id, settings.copy())
+                    cached = some(settings)
                 }
-                let base = MobSettings.empty().applied_counted(type_entry, source.entity_types, mut serials)
-                var by_biome = List<MobSettings>()
-                for attributes in shared_biomes.value {
-                    by_biome.push(base.applied_counted(tag_field(attributes, name.copy()), source.entity_types, mut serials))
+                let settings = cached!
+                var by_biome = settings.by_biome.copy()
+                if self.mob_serials != 0 {
+                    for biome in mut by_biome {
+                        for category in mut biome.lists {
+                            if let entries = mut category {
+                                for entry in mut entries { entry.serial += self.mob_serials }
+                            }
+                        }
+                    }
                 }
-                // The chance of a pack of creatures as a chunk generates, its static layers (CAL-1093).
-                let (creature_base, creature_chance) = creature_chances(self.dims[d].type_attributes.copy() ?? Tag.End, shared_biomes.value)
-                if d < self.mobs.len() { continue }
-                var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: creature_base, creature_chance: creature_chance }
+                self.mob_serials += settings.serials
+                var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: settings.creature_base, creature_chance: settings.creature_chance.copy() }
                 mobs.settle_costs()
                 self.mobs.push(mobs)
             }
@@ -787,6 +883,8 @@ impl World {
         self.precipitation = none
         self.climate = none
         self.mobs.clear()
+        self.mob_serials = 0
+        self.mob_types.clear()
     }
 
     pub fn install_registry_tables(mut self, tables: RegistryGenTables, source: own NaturalSource?) {
@@ -924,14 +1022,76 @@ impl World {
         return none
     }
 
-    pub fn dynamic_dimension(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+    pub fn dynamic_dimensions(self) -> DynamicDimensions ! String {
         let registries = self.registries else fail String("world registries are unavailable")
         let base = self.dims[0].context else fail String("chunk format is unavailable")
+        let data = if let g = self.dims[0].gen { g.data.copy() } else if let g = self.dims[0].place_gen { g.data.copy() } else { none }
+        return DynamicDimensions { registries: registries.copy(), base: base.copy(), data: data,
+            difficulty: self.settings.difficulty, custom_blocks: self.custom_blocks.copy(),
+            natural_source: self.natural_source.copy(), mob_types: self.mob_types.copy() }
+    }
+
+    pub fn dynamic_dimension(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+        let source = try self.dynamic_dimensions()
+        return try source.build(id, dimension_type, noise, seed)
+    }
+
+    pub fn cache_mob_type(mut self, type_id: i32, settings: own MobTypeSettings) {
+        self.mob_types.insert(type_id, settings)
+    }
+}
+
+pub struct MobTypeSettings {
+    attributes: Tag
+    by_biome: List<MobSettings>
+    serials: i64
+    creature_base: f32
+    creature_chance: List<f32>
+}
+
+impl MobTypeSettings {
+    fn build(source: NaturalSource, attributes: Tag) -> MobTypeSettings {
+        let name = natural_mob_spawns()
+        var serials = 0i64
+        let base = MobSettings.empty().applied_counted(tag_field(attributes, name.copy()), source.entity_types, mut serials)
+        var by_biome = List<MobSettings>()
+        for biome in source.biomes.value {
+            by_biome.push(base.applied_counted(tag_field(biome, name.copy()), source.entity_types, mut serials))
+        }
+        let (creature_base, creature_chance) = creature_chances(attributes, source.biomes.value)
+        return MobTypeSettings { attributes: attributes.copy(), by_biome: by_biome, serials: serials,
+            creature_base: creature_base, creature_chance: creature_chance }
+    }
+}
+
+pub struct DynamicDimensions {
+    registries: Shared<Registries>
+    base: ChunkContext
+    data: Shared<Data>?
+    difficulty: Difficulty
+    custom_blocks: Shared<PluginRegistries>?
+    natural_source: NaturalSource?
+    mob_types: Map<i32, MobTypeSettings>
+}
+
+impl DynamicDimensions {
+    pub fn mob_type(self, dim: Dimension) -> MobTypeSettings? {
+        let source = self.natural_source else return none
+        let attributes = dim.type_attributes.copy() ?? Tag.End
+        if let cached = self.mob_types.find(dim.type_id) {
+            if cached.attributes.java_equals(attributes) { return none }
+        }
+        return some(MobTypeSettings.build(source, attributes))
+    }
+
+    pub fn build(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+        let registries = self.registries.copy()
+        let base = self.base.copy()
         let type_id = try synced_id_named(registries.value, "dimension_type", dimension_type)
         let t = try type_data(registries.value, type_id)
         let name = id.to_string()
         let settings = if noise == "minecraft:normal" or noise == "minecraft:noise" { String("minecraft:overworld") } else { (try Identifier.parse(noise)).to_string() }
-        let data = if let g = self.dims[0].gen { g.data.copy() } else if let g = self.dims[0].place_gen { g.data.copy() } else { none }
+        let data = self.data.copy()
         if not noise_ids(registries.value).contains(settings.copy()) {
             fail "unknown noise generator {settings}"
         }
@@ -951,7 +1111,7 @@ impl World {
         gen.sky_light = t.sky
         gen.registries = some(registries.copy())
         gen.mob_facts = some(try mob_facts_of(registries.value))
-        gen.difficulty = self.settings.difficulty
+        gen.difficulty = self.difficulty
         gen.dimension = name
         gen.custom_blocks = self.custom_blocks.copy()
         let (min, depth) = noise_shape(data, settings, none, t.min_y, t.height)
@@ -962,10 +1122,16 @@ impl World {
             sea_level: noise_sea_level(data, settings, none), flat: false, gen_min_y: min, gen_depth: depth,
             min_y: t.min_y, height: t.height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale,
             weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: t.sky, default_clock: t.default_clock }
+        let (stone, deep, below) = noise_stones(data, settings, none, min, depth)
+        dim.stone = stone
+        dim.deep_stone = deep
+        dim.deep_below = below
         try spawning_of_type(registries.value, type_id, mut dim)
         return dim
     }
+}
 
+impl World {
     /// Whether the default clock of the dimension at `d`'s type is at the time marker `name`, as
     /// `isAtTimeMarker` says: the marker registered last of that name on the clock, if any, at
     /// the clock's ticks (D314). A type with no default clock is at none.
@@ -1304,6 +1470,147 @@ fn noise_shape(data: Shared<Data>?, noise: String, inline: Json?, level_min: i32
         }
     }
     return (level_min, level_height)
+}
+
+// The stone of the noise settings `noise`, or given `inline`, as their `material_rule` makes it
+// of the noise's stone: the block its rule ends on with no condition, as the Nether's netherrack
+// and the End's end stone, or stone where it has none, as the Overworld; and the block it puts at
+// and below a `vertical_gradient`'s `true_at_and_below`, with one above that height, as the
+// Overworld's deepslate below 0 (D2490). Bedrock's floor and roof are no stone. A generator
+// `min_y` and `depth` high places the anchors from the bottom and top. None, none and 0 where the
+// settings can't be read.
+pub fn noise_stones(data: Shared<Data>?, noise: String, inline: Json?, min_y: i32, depth: i32) -> (String?, String?, i32) {
+    let value = match inline {
+        some(j) => some(j.copy()),
+        none => match data {
+            some(d) => match data_json(d.value, noise.copy(), String("noise_settings")) {
+                ok(j) => some(j),
+                err(_) => none,
+            },
+            none => none,
+        },
+    }
+    let Json.Object(members) = value ?? Json.Null else return (none, none, 0)
+    let given = get(members, String("material_rule")) else return (none, none, 0)
+    let rule = rule_json(data, given, 0) else return (none, none, 0)
+    var stone = String("minecraft:stone")
+    if let last = last_block(data, rule, 0) {
+        stone = last
+    }
+    if let (deep, at) = deep_rule(data, rule, min_y, depth, 0) {
+        return (some(stone), some(deep), at + 1)
+    }
+    return (some(stone), none, 0)
+}
+
+// A material rule as written out: `value`, or the one it names, read from `data`; none past a
+// few names deep, or where it can't be read.
+fn rule_json(data: Shared<Data>?, value: Json, deep: i32) -> Json? {
+    if deep > 8 {
+        return none
+    }
+    if let name = as_string(value) {
+        let d = data.copy() else return none
+        return match data_json(d.value, name, String("material_rule")) {
+            ok(j) => rule_json(data, j, deep + 1),
+            err(_) => none,
+        }
+    }
+    return some(value.copy())
+}
+
+// The block a material rule ends on with no condition: the rule itself where it's a `block`, or
+// a `sequence`'s last such.
+fn last_block(data: Shared<Data>?, rule: Json, deep: i32) -> String? {
+    let Json.Object(members) = rule else return none
+    let kind = as_string(get(members, String("type")) ?? Json.Null) ?? String()
+    if kind == "minecraft:block" {
+        // Written as a state's text, as `minecraft:end_stone`, or as an object with its `Name`.
+        let state = get(members, String("result_state")) ?? Json.Null
+        if let text = as_string(state) {
+            if let at = text.find("[") {
+                let name = text[..at]
+                return some(name)
+            }
+            return some(text)
+        }
+        if let Json.Object(fields) = state {
+            return as_string(get(fields, String("Name")) ?? Json.Null)
+        }
+        return none
+    }
+    if kind == "minecraft:sequence" {
+        if let Json.Array(items) = get(members, String("sequence")) ?? Json.Null {
+            var found: String? = none
+            for item in items {
+                let inner = rule_json(data, item, deep + 1) else continue
+                let Json.Object(m) = inner else continue
+                if as_string(get(m, String("type")) ?? Json.Null) == some(String("minecraft:block")) {
+                    if let b = last_block(data, inner, deep + 1) {
+                        found = some(b)
+                    }
+                }
+            }
+            return found
+        }
+    }
+    return none
+}
+
+// The first rule in `rule`, depth first, that puts a block other than bedrock where a
+// `vertical_gradient` is true: the block's name and the gradient's `true_at_and_below`.
+fn deep_rule(data: Shared<Data>?, given: Json, min_y: i32, depth: i32, deep: i32) -> (String, i32)? {
+    let rule = rule_json(data, given, deep) else return none
+    match rule {
+        Json.Object(members) => {
+            if as_string(get(members, String("type")) ?? Json.Null) == some(String("minecraft:condition")) {
+                if let Json.Object(cond) = get(members, String("if_true")) ?? Json.Null {
+                    if as_string(get(cond, String("type")) ?? Json.Null) == some(String("minecraft:vertical_gradient")) {
+                        let then = rule_json(data, get(members, String("then_run")) ?? Json.Null, deep + 1) ?? Json.Null
+                        if let name = last_block(data, then, deep + 1) {
+                            if name != "minecraft:bedrock" {
+                                if let at = anchor_y(get(cond, String("true_at_and_below")) ?? Json.Null, min_y, depth) {
+                                    return some((name, at))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for m in members {
+                if m.key == "if_true" {
+                    continue
+                }
+                if let found = deep_rule(data, m.value, min_y, depth, deep + 1) {
+                    return some(found)
+                }
+            }
+        },
+        Json.Array(items) => {
+            for item in items {
+                if let found = deep_rule(data, item, min_y, depth, deep + 1) {
+                    return some(found)
+                }
+            }
+        },
+        _ => {},
+    }
+    return none
+}
+
+// The height a `VerticalAnchor` names: `absolute`, `above_bottom` or `below_top`.
+fn anchor_y(anchor: Json, min_y: i32, depth: i32) -> i32? {
+    let Json.Object(members) = anchor else return none
+    if let v = as_i32(get(members, String("absolute")) ?? Json.Null) {
+        return some(v)
+    }
+    if let v = as_i32(get(members, String("above_bottom")) ?? Json.Null) {
+        return some(min_y + v)
+    }
+    if let v = as_i32(get(members, String("below_top")) ?? Json.Null) {
+        return some(min_y + depth - 1 - v)
+    }
+    return none
 }
 
 // A biome source of `kind`, with `preset` if it's given.

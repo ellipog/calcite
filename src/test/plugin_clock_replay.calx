@@ -13,7 +13,7 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{CPU_MARK, Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
-import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, NativeTiming, tick_cutoff_ns}
+import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, LOAD_BUDGET_MS, NativeTiming, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
 import plugin.permissions.{Answer}
@@ -236,6 +236,11 @@ fn load(_ctx: u64) -> i32 {
     return 0
 }
 
+@export_c("calcite_v1_on_unload")
+fn unload(_ctx: u64) -> i32 {
+    return 0
+}
+
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, rounds: u64, _len: u32) -> i32 {
     if kind != CALL_KIND_TASK { return -1 }
@@ -295,10 +300,7 @@ fn rounds(wasm: bool) -> i64 {
     return if wasm { 60000000 } else { 400000 }
 }
 
-// How many host calls the staller makes at most in `stall`. The deadline thread may run late, as
-// Windows timer ticks and loaded runners can hold it back, so the loop is much longer than such a
-// delay: the call stops at a host entry, with a point on the clock to replay.
-const STALL_ROUNDS: i64 = 10000000
+const STALL_ENTRY: i64 = 32
 
 // The tick budget of the scenes whose stalls go over it. On WASM a call the clock stops breaks its
 // instance, and every call after it fails, so the budget is a second: no call but a stall comes
@@ -424,6 +426,7 @@ struct Plan {
     fault_limit: i32 = 1000
     window: i32 = 60
     gap: u64 = 50000000
+    native_entry_stop: i64 = -1
 }
 
 // A scene recorded on the plugins of `plan`, `wasm` as for `scene_host`, or on none: Alex joins,
@@ -431,7 +434,17 @@ struct Plan {
 fn recorded(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?, plan: Plan, plugins: bool = true) -> Scene {
     let net = Net.new()!
     var server = open_server_on(v, Link.record(net), join(run.copy(), "world-{name}"), true)
-    if plugins { server.install_plugins(scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, false)) }
+    if plugins {
+        var host = scene_host(run, fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, false)
+        if plan.native_entry_stop > 0 {
+            host.use_set_clock()
+            for id in ["clocks", "keeper"] {
+                let i = host.find(id)!
+                host.plugins[i].guard.native_entry_stop_for_test = plan.native_entry_stop
+            }
+        }
+        server.install_plugins(host)
+    }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     _ = rig.join("Alex")
@@ -575,7 +588,9 @@ fn stalls(scene: Scene, prefix: str) -> List<i64> {
 // tick to spare; and one with 20 seconds a tick, where nothing faults, replays the same on the
 // tight budget.
 fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> Scene {
-    let tight = recorded(v, run.copy(), fixtures.copy(), "tight", wasm, Plan { tick_ms: tight_ms(wasm) })
+    // Only calls that enter a stall loop make this many ABI calls.
+    let entry = if wasm == none { STALL_ENTRY } else { -1 }
+    let tight = recorded(v, run.copy(), fixtures.copy(), "tight", wasm, Plan { tick_ms: tight_ms(wasm), native_entry_stop: entry })
     let stopped_kind = if wasm == none { "over_budget" } else { "out_of_fuel" }
     assert(tight.faults.contains("clocks task {stopped_kind} false"), "slow's stall didn't fault: {tight.faults}")
     assert(tight.faults.contains("keeper permissions.check {stopped_kind} false"), "the keeper's stall didn't fault: {tight.faults}")
@@ -764,6 +779,46 @@ fn lifecycle_cutoff(run: String, fixtures: String, wasm: String?) {
     host.shutdown()
 }
 
+fn load_clock_replay(run: String, fixtures: String) {
+    let folder = "{run}/plugins-refused-boot"
+    copy_dir_all(join(fixtures, "stall"), folder.copy())!
+    let settings = Settings { dir: folder, trusted: ["staller"], cache: "{run}/cache-refused-boot", reports: "{run}/reports-refused-boot", universe: run.copy() }
+    var recording = Link.record(Net.new()!)
+    recording.keep_load_clocks(encode([Decision.Call(Clocked { ms: i64(LOAD_BUDGET_MS), fault: CLOCK_OVER })]))
+    var replay = Link.replay(recording.take_log())!
+    var host = PluginHost.before_packs_with_inputs(settings, mut replay)
+    assert(host.load_order.is_empty(), "the replay loaded a plugin the recording refused")
+    assert(host.clocks_summary() == (true, 0u64, 0usize))
+    host.shutdown()
+
+    let other = "{run}/plugins-clocked-unload"
+    copy_dir_all(join(fixtures, "stall"), other.copy())!
+    var unloading = Settings { dir: other, trusted: ["staller"], cache: "{run}/cache-clocked-unload", reports: "{run}/reports-clocked-unload", universe: run.copy() }
+    var link = Link.record(Net.new()!)
+    var live = PluginHost.before_packs_with_inputs(unloading.copy(), mut link)
+    let i = live.find("staller")!
+    live.force_clock(i, some(Clocked { ms: i64(LOAD_BUDGET_MS), fault: CLOCK_OVER }))
+    live.prepare_unload()
+    assert(live.take_clock(i).fault == CLOCK_OVER)
+    link.keep_load_clocks(live.take_load_clocks())
+    live.shutdown()
+    var playback = Link.replay(link.take_log())!
+    unloading.dir = "{run}/plugins-clocked-unload-replay"
+    unloading.cache = "{run}/cache-clocked-unload-replay"
+    copy_dir_all(join(fixtures, "stall"), unloading.dir.copy())!
+    var back = PluginHost.before_packs_with_inputs(unloading, mut playback)
+    let j = back.find("staller") else {
+        for n in back.take_notices() {
+            if let Notice.Refused(id, problem) = n { panic("unload replay: {id}: {why(problem, Locale.En)}") }
+        }
+        panic("unload replay: no staller")
+    }
+    back.prepare_unload()
+    assert(back.take_clock(j).fault == CLOCK_OVER, "the replay didn't reproduce the unload fault")
+    assert(back.clocks_summary() == (true, 0u64, 0usize))
+    back.shutdown()
+}
+
 fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
     var live = scene_host(run.copy(), fixtures.copy(), "stall", "import-live", some(wasm.copy()), 10, 1000, 60, false)
     let i = live.find("staller")!
@@ -880,12 +935,14 @@ fn wasm_clock_after_reload(run: String, fixtures: String, wasm: String) {
 // its own verdict, not the slow task's, and the tape keeps each call's own.
 fn verdicts_never_carry_over(run: String, fixtures: String) {
     let skipped = Clocked { ms: 0, fault: CLOCK_NONE }
-    let clean = Clocked { ms: 5, fault: CLOCK_NONE }
+    let clean = Clocked { ms: 50, fault: CLOCK_NONE }
     for taped in [true, false] {
         let name = if taped { "stall-taped" } else { "stall-live" }
         var host = scene_host(run.copy(), fixtures.copy(), String("stall"), name, none, 5, 1000, 60, false)
+        host.use_set_clock()
         if taped { host.record_clocks() }
         let staller = host.find("staller")!
+        host.plugins[staller].guard.native_entry_stop_for_test = STALL_ENTRY
         host.new_tick()
         let first = stall(mut host, staller, name)
         let mob_skipped = mob_once(mut host, staller)
@@ -895,6 +952,7 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
         host.new_tick()
         let second = stall(mut host, staller, name)
         host.new_tick()
+        host.plugins[staller].guard.budgets.tick_ms = 50
         let mob_clean = mob_once(mut host, staller)
         assert(mob_clean.ms == clean.ms and mob_clean.fault == clean.fault, "{name}: a clean mob AI call's own record: {mob_clean.ms} ms, verdict {mob_clean.fault}")
         let tape = host.take_clocks()
@@ -919,35 +977,30 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
     }
 }
 
-// Has the staller run over its 5 ms, with enough host calls to outlast a late deadline thread and
-// little fuel.
+// The staller must stop at the configured ABI entry, not return from its loop.
 fn stall(host: mut PluginHost, staller: usize, name: str) -> Clocked {
-    let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(STALL_ROUNDS), [])
+    let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(STALL_ENTRY + 1), [])
     let f = slow.fault else panic("{name}: the slow task ran inside its 5 ms")
     assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
     let clock = host.plugins[staller].guard.clock()
-    assert(clock.ms == 5 and clock.fault == CLOCK_OVER and clock.fuel > 0, "{name}: no native ABI stop point on the clock")
+    assert(clock.ms == 5 and clock.fault == CLOCK_OVER and clock.fuel == STALL_ENTRY, "{name}: expected native ABI stop at {STALL_ENTRY}, got {clock.fuel}")
     return clock
 }
 
 fn native_poll_replay(run: String, fixtures: String) {
+    let poll = 32i64
     var rec = scene_host(run.copy(), fixtures.copy(), String("poll"), "poll-record", none, 500, 1000, 60, false)
+    rec.use_set_clock()
     rec.record_clocks()
     let staller = rec.find("staller")!
-    rec.plugins[staller].guard.native_timing = some(NativeTiming.with_watch_trace())
-    rec.new_tick(tick_cutoff_ns(50000000, 50000000))
+    // Inject the interrupt at a guest poll, not a verdict in the tape. The recording
+    // must still capture the trap and its position; `stall` checks an ABI entry instead.
+    rec.plugins[staller].guard.native_poll_stop_for_test = u64.wrap(poll)
+    rec.new_tick()
     let live = rec.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
-    let timing = rec.plugins[staller].guard.native_timing.copy()!
-    let kind = if let fault = live.fault { some(fault.kind) } else { none }
-    if kind != some(FaultKind.OverBudget) {
-        let name = if let fault = kind { fault.name() } else { "none" }
-        eprintln("native poll recording: fault={name}; {timing.stop_description()}")
-    }
-    assert(live.fault!.kind == FaultKind.OverBudget)
-    assert(timing.post_trip_wall() != none, "missing live native timing: {timing.stop_description()}")
-    println("native poll timing: {timing.stop_description()}")
+    assert(live.fault != none and live.fault!.kind == FaultKind.OverBudget, "the recording did not stop at the native poll: {live.fault}")
     let stop = rec.take_clock(staller)
-    assert(stop.fault == CLOCK_OVER and stop.fuel < -1, "missing recorded native poll stop")
+    assert(stop.fault == CLOCK_OVER and stop.fuel == ~poll, "missing recorded native poll stop: {stop.fuel}")
     let tape = rec.take_clocks()
     rec.shutdown()
 
@@ -1072,23 +1125,48 @@ fn mob_once(host: mut PluginHost, plugin: usize) -> Clocked {
 }
 
 fn verdicts_clear_after_return(host: mut PluginHost, plugin: usize, name: str, status: i32) {
-    host.new_tick()
-    // An over-budget verdict on a call that returns normally leaves the WASM instance usable.
-    host.force_clock(plugin, some(Clocked { ms: 50, fault: CLOCK_OVER }))
-    let slow = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
-    assert(slow.ran and slow.status == some(status) and slow.fault!.kind == FaultKind.OverBudget, "{name}: the first call must return but go over budget")
-    assert(host.plugins[plugin].guard.clock().fault == CLOCK_OVER)
+    host.use_set_clock()
+    host.plugins[plugin].guard.budgets.tick_ms = 50
+    let over = Clocked { ms: 50, fault: CLOCK_OVER }
+    let skipped = Clocked { ms: 0, fault: CLOCK_NONE }
+    let clean = Clocked { ms: 50, fault: CLOCK_NONE }
+    for taped in [false, true] {
+        if taped { host.record_clocks() }
+        host.new_tick()
+        // An over-budget verdict on a call that returns normally leaves the WASM instance usable.
+        assert(host.set_call_time(name, 0, 60000000))
+        let slow = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(slow.ran and slow.status == some(status) and slow.fault != none and slow.fault!.kind == FaultKind.OverBudget, "{name}: the first call must return but go over budget")
+        assert(host.plugins[plugin].guard.clock().fault == CLOCK_OVER)
 
-    // Do not take the first verdict: the skipped call must clear it itself.
-    let skipped = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
-    assert(not skipped.ran and skipped.fault == none, "{name}: expected the spent budget to skip the call")
-    let clock = host.plugins[plugin].guard.clock()
-    assert(clock.ms == 0 and clock.fault == CLOCK_NONE and clock.fuel == -1, "{name}: the skipped call kept the previous verdict")
+        // Do not take the first verdict: the skipped call must clear it itself.
+        let mob_skipped = mob_once(mut host, plugin)
+        assert(mob_skipped.ms == 0 and mob_skipped.fault == CLOCK_NONE and mob_skipped.fuel == -1, "{name}: the skipped mob AI call kept the previous verdict")
+        let spent = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(not spent.ran and spent.fault == none, "{name}: expected the spent budget to skip the call")
+        let clock = host.plugins[plugin].guard.clock()
+        assert(clock.ms == 0 and clock.fault == CLOCK_NONE and clock.fuel == -1, "{name}: the skipped call kept the previous verdict")
 
-    host.new_tick()
-    let clean = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
-    assert(clean.ran and clean.status == some(status) and clean.fault == none, "{name}: the next tick's call must run cleanly")
-    assert(host.take_clock(plugin).fault == CLOCK_NONE)
+        host.new_tick()
+        let again = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        assert(again.ran and again.status == some(status) and again.fault != none and again.fault!.kind == FaultKind.OverBudget)
+        host.new_tick()
+        assert(host.set_call_time(name, 0, 0))
+        host.bindings.mob = some(mob_call())
+        let healthy = host.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+        host.bindings.mob = none
+        assert(healthy.ran and healthy.status == some(status) and healthy.fault == none, "{name}: the next tick's call must run cleanly")
+        let mob_clean = host.take_clock(plugin)
+        assert(mob_clean.ms == 50 and mob_clean.fault == CLOCK_NONE and mob_clean.fuel == -1, "{name}: the next tick's mob AI call must run cleanly")
+        let tape = host.take_clocks()
+        if taped {
+            var want: List<u8> = [CPU_MARK]
+            want.extend(encode([Decision.Call(over), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(over), Decision.Call(clean)]))
+            assert(tape == want, "{name}: the tape doesn't keep each call's own verdict")
+        } else {
+            assert(tape.is_empty(), "{name}: a host with no tape kept verdicts")
+        }
+    }
 }
 
 fn foreign_verdicts(run: String) {
@@ -1138,6 +1216,7 @@ fn exercise(dir: String, runtime: String) {
     let run = join(dir.copy(), "run")
     make_dir_all(run.copy())!
     let fixtures = join(dir, "fixtures")
+    if wasm == none { load_clock_replay(run.copy(), fixtures.copy()) }
     lifecycle_cutoff(run.copy(), fixtures.copy(), wasm.copy())
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
@@ -1147,7 +1226,7 @@ fn exercise(dir: String, runtime: String) {
         var host = scene_host(run.copy(), fixtures.copy(), "stall", "wasm-verdict", some(lib.copy()), 50, 1000, 60, false)
         let i = host.find("staller")!
         assert(host.plugins[i].runtime == "wasm")
-        verdicts_clear_after_return(mut host, i, "wasm", 0)
+        verdicts_clear_after_return(mut host, i, "staller", 0)
         host.shutdown()
         wasm_stall_backstop(run.copy(), fixtures.copy(), lib.copy())
         wasm_import_deadline(run.copy(), fixtures.copy(), lib.copy())

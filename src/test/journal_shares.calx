@@ -144,7 +144,10 @@ fn journal_spreads_and_restores(v: Vanilla, rsa: RsaKey) {
     }
     // The journal as a crash would leave it, before anything else is saved.
     for name in list(rescue.copy())! {
-        copy("{rescue}/{name}", "{crashed}/{name}")!
+        match copy("{rescue}/{name}", "{crashed}/{name}") {
+            ok => {},
+            err(e) => panic("copying rescue journal file {name}: {e}"),
+        }
     }
     // Each chunk of the square in the journal once, within the 40 batches after it opened, and
     // spread over them: no batch holds more than a quarter of the square.
@@ -623,6 +626,7 @@ fn journal_three_dims_backpressure(v: Vanilla, rsa: RsaKey) {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     // Force-load 4x5 = 20 chunks (>16 budget) in each of the 3 dimensions.
+    rig.server.journal_budget_by_chunks_for_test()
     let dims: List<str> = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
     for dim in dims {
         rig.console("execute in {dim} run forceload add 160 160 223 239")
@@ -654,32 +658,25 @@ fn journal_three_dims_backpressure(v: Vanilla, rsa: RsaKey) {
         rig.tick_n(5)
         assert(rig.server.journal_dim_cursor() == pinned, "cursor advanced under saver_busy in round {round}")
         assert(rig.server.journal_staged_chunks() == 0usize, "chunks staged while saver was busy in round {round}")
-        // Release backpressure: the first eligible step starts at `pinned`, stages 1..=16 chunks
-        // (respecting the 2 ms time budget on busy runners), and advances cursor to `(pinned + 1) % 3`.
+        // Release backpressure: the first step starts at `pinned`, uses its full chunk budget,
+        // and advances the cursor to `(pinned + 1) % 3`.
         rig.server.release_saving()
         wait_saves(mut rig)
         led[pinned] += 1
         rig.tick()
         let first_staged = rig.server.journal_staged_chunks()
-        assert(first_staged >= 1usize and first_staged <= 16usize, "round {round} first eligible step staged {first_staged} chunks (expected 1..=16)")
+        assert(first_staged == 16usize, "round {round} first eligible step staged {first_staged} chunks (expected 16)")
         assert(rig.server.journal_dim_cursor() == (pinned + 1) % 3, "round {round} cursor should advance from {pinned} to {(pinned + 1) % 3}, got {rig.server.journal_dim_cursor()}")
-        // Drain all remaining chunks from all 3 dimensions in a bounded loop, asserting strict
-        // cursor rotation on every eligible chunk-draining step regardless of 1..=16 chunk steps.
-        var turns: usize = 1
-        var drained = false
-        for _ in 0..80 {
+        // Four 16-chunk steps cover 60 dirty chunks, with the final step committing the batch.
+        for step in 1usize..4 {
             let prev_cur = rig.server.journal_dim_cursor()
             led[prev_cur] += 1
             rig.tick()
             assert(rig.server.journal_dim_cursor() == (prev_cur + 1) % 3, "round {round} cursor should rotate from {prev_cur} to {(prev_cur + 1) % 3}, got {rig.server.journal_dim_cursor()}")
-            turns += 1
-            if rig.server.journal_staged_chunks() == 0usize {
-                drained = true
-                break
-            }
+            let staged = rig.server.journal_staged_chunks()
+            let expected = if step == 3 { 0usize } else { (step + 1) * 16 }
+            assert(staged == expected, "round {round} step {step} staged {staged} chunks, expected {expected}")
         }
-        assert(drained, "round {round} left staged chunks uncommitted")
-        assert(turns >= dims.len(), "round {round} did not give each dimension a turn ({turns} turns)")
         wait_saves(mut rig)
     }
     assert(led[0] >= 4 and led[1] >= 4 and led[2] >= 4, "starved dimension under backpressure: {led[0]}, {led[1]}, {led[2]}")
@@ -2468,8 +2465,8 @@ fn saver_coalesced_two_snapshots_failure_unblocks_earlier_flush_at() {
 // Round 6 B3: A transient rescue-journal failure must not discard an unloaded entity snapshot at
 // submission; once journal availability returns, the next atomic checkpoint / shutdown must retry
 // the retained unloaded snapshot so recovery still restores the dropped item (CAL-1761).
-fn journal_transient_failure_retains_unloaded_entity_on_shutdown(v: Vanilla, rsa: RsaKey) {
-    let base = "{WORLDS}/r6-b3-transient-unloaded-entity"
+fn journal_failure_retains_unloaded_entity_on_shutdown(v: Vanilla, rsa: RsaKey, persistent: bool = false) {
+    let base = "{WORLDS}/r6-b3-unloaded-entity-{persistent}"
     let folder = "{base}/world"
     let rescue = "{base}/rescue"
     let crashed = "{base}/crashed"
@@ -2504,6 +2501,16 @@ fn journal_transient_failure_retains_unloaded_entity_on_shutdown(v: Vanilla, rsa
     assert(answer(mut rig, String("execute if block 1028 -60 4 minecraft:bedrock")).contains("not loaded"), "r6-b3 chunk (64,0) did not unload")
     rig.tick_n(6)
     wait_saves(mut rig)
+    if persistent {
+        let entities = "{folder}/dim0/entities"
+        assert(saved_snbt(entities.copy(), ent_pos) == "none", "failed journal let the unloaded diamond reach disk before shutdown")
+        stop_rig(mut rig)
+        assert(is_file(rescue.copy()), "the journal obstruction must remain through clean stop")
+        let saved = saved_snbt(entities, ent_pos)
+        assert(saved.contains("minecraft:diamond"), "persistent journal failure lost the unloaded diamond entity on clean stop: {saved}")
+        println("ok journal_persistent_failure_retains_unloaded_entity_on_shutdown")
+        return
+    }
     // Restore journal directory availability, then shut down cleanly.
     remove_file(rescue.copy())!
     make_dir_all(rescue.copy())!
@@ -2745,7 +2752,8 @@ pub fn main() {
     journal_entity_unload_gated_during_staging(v, rsa)
     journal_crash_keeper_chunk_flush_respects_chunk_gate(v, rsa)
     journal_preflush_and_autosave_probes_respect_chunk_gate(v, rsa)
-    journal_transient_failure_retains_unloaded_entity_on_shutdown(v, rsa)
+    journal_failure_retains_unloaded_entity_on_shutdown(v, rsa)
+    journal_failure_retains_unloaded_entity_on_shutdown(v, rsa, true)
     journal_empty_entity_unload_tombstones_spawned_item(v, rsa)
     journal_preflush_failure_retains_unloaded_snapshot(v, rsa)
     journal_restart_freeze_settle_aborts_on_failed_write(v, rsa)

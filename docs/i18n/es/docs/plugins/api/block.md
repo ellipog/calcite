@@ -194,7 +194,7 @@ Resultado: [`handle:chunk`](README.md#handles). El chunk.
 
 ## chunk_nbt_read
 
-El NBT del chunk tal como lo guarda Anvil, en un búfer temporal.
+El NBT del chunk en formato de archivo Anvil sin comprimir, en un búfer temporal.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -237,7 +237,7 @@ Lee un bloque en un chunk completo de un mundo publicado, incluso fuera de la re
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+| 205 | 1.1 | region, global | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
