@@ -178,7 +178,7 @@ import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
-import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
+import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
@@ -1989,6 +1989,7 @@ pub struct Level {
     // reads; and the chunks that came before the block facts, whose points are looked for once
     // they're here.
     poi_jobs: EntityJobs? = none
+    poi_checkpointed: bool = false
     poi_reads: bool = false
     poi_evict: bool = false
     poi_loader_set: bool = false
@@ -2183,6 +2184,7 @@ pub struct Level {
     // changed first (CAL-1040). Chunks that unload while still queued keep their latest unload
     // snapshot in `journal_unloaded` until snapshotted or confirmed pre-flushed (CAL-1761).
     journaling: bool = false
+    chunks_checkpointed: bool = false
     journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     journal_order: Deque<i64> = Deque<i64>()
     journal_unloaded: Map<i64, Whole> = Map<i64, Whole>()
@@ -8163,25 +8165,6 @@ impl Level {
         self.touched(k)
     }
 
-    // Each config the trial spawner saved as `saved` names by an ID that isn't one of the
-    // `trial_spawner` registry's taken out, the default config, as `RegistryFileCodec` fails to
-    // look it up and `TagValueInput.read` takes the partial value, that field at its default and
-    // the rest as read (CAL-747); none where the level has no loot to look in.
-    fn drop_unnamed_trial_configs(self, saved: mut JavaHashMap<String, Tag>) {
-        let loot = self.loot.copy() else return
-        for key in ["normal_config", "ominous_config"] {
-            var unnamed = false
-            if saved.contains(key) {
-                if let Tag.Str(id) = saved[key] {
-                    unnamed = loot.value.trial_spawner(id.copy()) == none
-                }
-            }
-            if unnamed {
-                _ = saved.remove(key)
-            }
-        }
-    }
-
     /// `BlockInput.place`'s block entity (D592): the one at x, y, z, where there's one, loaded
     /// from `tag`, `loadWithComponents`, as `worldgen.block_entities.loaded` has its type read it,
     /// its items with `items`, and its components, what its `TagValueInput` reports put in
@@ -8211,21 +8194,14 @@ impl Level {
         if let state = self.block_state(x, y, z) {
             across = front_across(f.codec, state)
         }
-        var after = try loaded_reporting(kind.copy(), tag, items, across, mut problems)
-        var components = JavaHashMap<String, Tag>()
-        if tag.contains("components") {
-            let raw = tag["components"].copy()
-            if let codecs = items {
-                let (parsed, comp_err) = codecs.value.component_map_reporting(raw.copy())
-                if let e = comp_err {
-                    problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
-                }
-                if let Tag.Compound(m) = parsed ?? Tag.End {
-                    components = m
-                }
-            } else if let Tag.Compound(m) = raw {
-                components = m.copy()
-            }
+        let trial_loot = self.loot.copy()
+        var after = try loaded_reporting_with(kind.copy(), tag, items, across, |id: String| match trial_loot {
+            some(l) => l.value.trial_spawner(id) != none,
+            none => true,
+        }, mut problems)
+        let (components, comp_err) = components_loaded(tag, items)
+        if let e = comp_err {
+            problems.push(e)
         }
         after.insert(String("components"), Tag.Compound(components))
         for key in ["id", "x", "y", "z", "keepPacked"] {
@@ -8246,10 +8222,6 @@ impl Level {
         // (CAL-1159).
         if kind == "minecraft:command_block" {
             _ = self.untracked_outputs.remove(pos.pack())
-        }
-        // A trial spawner's config that names one the registry hasn't is the default (CAL-747).
-        if kind == "minecraft:trial_spawner" {
-            self.drop_unnamed_trial_configs(mut after)
         }
         // A mob spawner keeps its next spawn where the data has none that reads,
         // `BaseSpawner.load`'s `ifPresent` (CAL-952).
@@ -15601,9 +15573,26 @@ impl Level {
         self.give_back_pois(pois)
     }
 
+    pub fn checkpoint_pois(mut self) {
+        self.poi_checkpointed = true
+    }
+
+    pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
+        var out = List<(ChunkPos, Tag)>()
+        if let format = self.poi_format.copy() {
+            if let pois = mut self.pois {
+                for pos in pois.take_dirty() {
+                    out.push((pos, pois.chunk(pos).write(format)))
+                }
+            }
+        }
+        return out
+    }
+
     /// `PoiManager.tick`'s saving, and `flushAll`'s: each chunk whose points of interest changed
     /// written, in the order they did.
     pub fn save_pois(mut self) {
+        if self.poi_checkpointed { return }
         let dirty = match self.pois {
             some(p) => p.has_dirty(),
             none => false,
@@ -15638,6 +15627,7 @@ impl Level {
     /// unloads: its points of interest written where they changed since they last were, and no
     /// longer to be written with the rest (CAL-960).
     fn flush_pois(mut self, k: i64) {
+        if self.poi_checkpointed { return }
         let held = self.poi_jobs.take() else return
         var jobs = held
         if let format = self.poi_format.copy() {
@@ -18897,6 +18887,15 @@ impl Level {
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
+        if self.chunks_checkpointed {
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
+            if not self.saves_whole(k) {
+                self.journal_unloaded.insert(k, whole.copy())
+            }
+        }
         if let held = self.jobs.take() {
             var jobs = held
             var w = whole
@@ -18904,7 +18903,7 @@ impl Level {
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901).
             let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k)
-            jobs.save_chunk(unpacked(k), w, light)
+            if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE)
             }
@@ -19594,6 +19593,11 @@ impl Level {
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
     pub fn journal_chunks(mut self) {
         self.journaling = true
+    }
+
+    pub fn checkpoint_chunks(mut self) {
+        self.journaling = true
+        self.chunks_checkpointed = true
     }
 
     pub fn chunk_save_point(mut self) {
@@ -20400,29 +20404,25 @@ impl Level {
         let kind = kind_of(saved.copy()) else return saved
         let Tag.Compound(before) = saved else return saved
         var problems = List<String>()
-        var after = match loaded_reporting(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), mut problems) {
+        let trial_loot = self.loot.copy()
+        var after = match loaded_reporting_with(kind.copy(), before.copy(), some(items.copy()), front_across(f.codec, state), |id: String| match trial_loot {
+            some(l) => l.value.trial_spawner(id) != none,
+            none => true,
+        }, mut problems) {
             ok(a) => a,
             err(_) => return Tag.Compound(before),
         }
         // `BlockEntity.loadWithComponents` decodes `components` via `DataComponentMap.CODEC`
         // (`DataComponentType.VALUE_MAP_CODEC`), reporting errors and dropping malformed entries
         // (CAL-1424).
-        var components = Tag.Compound(JavaHashMap<String, Tag>())
-        if let raw = tag_at(before, "components") {
-            let (parsed, comp_err) = items.value.component_map_reporting(raw.copy())
-            if let e = comp_err {
-                problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
-            }
-            if let Tag.Compound(m) = parsed ?? Tag.End {
-                components = Tag.Compound(m)
-            }
+        let (kept_components, comp_err) = components_loaded(before.copy(), some(items.copy()))
+        if let e = comp_err {
+            problems.push(e)
         }
+        let components = Tag.Compound(kept_components)
         if not problems.is_empty() {
             let path = "{kind} // {block_entity_class(kind.copy())}@BlockPos\{x={pos.x}, y={pos.y}, z={pos.z}\}"
             lines.push(Entry.warn("[net.minecraft.world.level.block.entity.BlockEntity] Serialization errors:\n{tree_report([(path, problems)].to_list())}"))
-        }
-        if kind == "minecraft:trial_spawner" {
-            self.drop_unnamed_trial_configs(mut after)
         }
         // `saveWithoutMetadata` writes its components whatever they are, none as `{}`.
         after.insert(String("components"), components)

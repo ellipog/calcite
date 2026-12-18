@@ -6,7 +6,11 @@
 /// rollback` brings both folders back at the restart, the plugin loading again from the backup.
 module test.plugin_upgrade
 
+import calcite.{main as server_main}
 import plugin.bundle.{native_ext, target}
+import plugin.loader.{Settings}
+import plugin.wasm.{WasmConfig, wasmtime_version}
+import plugin.wasm_sidecar.{library_name, locate}
 import server.build_info.{current_target}
 import server.i18n.{
     Locale, updater_plugins_backup_saved, updater_plugins_rollback_marked, updater_plugins_rollback_restart, updater_rollback_ok, updater_rollback_undone,
@@ -18,13 +22,14 @@ import server.plugin_set.{
     InstallProblem, PluginPaths, Release, RestoreProblem, check_snapshot, install, mark_restore, restore_at_boot,
     restore_pending, rollback_point, unmark_restore,
 }
-import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, prev_binary_path, swap_journal_path, update_undone_path}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, prev_binary_path, staging_binary_path, staging_library_path, swap_journal_path, update_undone_path}
 import std.bytes.{hex}
 import std.env.{os, variable}
-import std.fs.{Kind, exists, kind, list, make_dir_all, read, read_text, remove_file, write, write_text}
+import std.fs.{Kind, exists, kind, list, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path.{join}
+import std.process.{exit}
 import std.tar.{Writer as TarWriter}
 import std.zip.{Writer as ZipWriter}
 import std.crypto.{RsaKey}
@@ -121,24 +126,27 @@ fn exe_name() -> str {
 }
 
 // The release archive the loopback server hands out, by its name for this system.
-fn archive() -> (String, List<u8>) {
+fn archive(library: List<u8>) -> (String, List<u8>) {
     let name = archive_name(current_target() ?? String("linux-x64"))!
     if name.ends_with(".zip") {
         var zw = ZipWriter.new()
         zw.add(String("calcite/calcite.exe"), String("NEW").to_bytes(), level: 6, mode: 0o755)
+        if not library.is_empty() { zw.add("calcite/{library_name()}", library, level: 1, mode: 0o644) }
         return (name, zw.finish())
     }
     var tw = TarWriter.new()
     tw.add_dir(String("calcite"))
     tw.add(String("calcite/calcite"), String("NEW").to_bytes(), mode: 0o755)
+    if not library.is_empty() { tw.add("calcite/{library_name()}", library, mode: 0o644) }
     return (name, tw.finish_gz(6))
 }
 
 // releases.json with 26.5 on `api`, the plugin API its build advertises, and `protocol`, the JSON its
 // build gives as its protocol, each left out where empty.
-fn releases(api: str, protocol: str) -> String {
+fn releases(api: str, protocol: str, wasmtime: str = "") -> String {
     let api_field = if api.is_empty() { String() } else { ",\"plugin_api\":\"{api}\"" }
-    let field = if protocol.is_empty() { api_field } else { "{api_field},\"protocol\":{protocol}" }
+    let protocol_field = if protocol.is_empty() { api_field } else { "{api_field},\"protocol\":{protocol}" }
+    let field = if wasmtime.is_empty() { protocol_field } else { "{protocol_field},\"wasmtime_version\":\"{wasmtime}\"" }
     let build = "\{\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3{field}\}"
     return "\{\"latest_version\":\"26.5\",\"lines\":[\{\"version\":\"26.5\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-12\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3{field},\"builds\":[{build}]\},\{\"version\":\"26.4\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-11\",\"commit\":\"aaaaaaa1234567\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":2,\"builds\":[]\}]\}"
 }
@@ -147,6 +155,7 @@ struct Outcome {
     logs: List<String>
     upgraded: bool
     restart: bool
+    downloaded: bool = false
 }
 
 fn has(o: Outcome, line: String) -> bool {
@@ -168,10 +177,10 @@ fn ask(dir: String, api: str, msg: own UpdateMsg) -> Outcome {
     return ask_with(dir, api, "", msg)
 }
 
-fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg) -> Outcome {
-    let (arch, payload) = archive()
+fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg, wasmtime: str = "", library: List<u8> = []) -> Outcome {
+    let (arch, payload) = archive(library)
     let sums = "{hex(sha256(payload))}  {arch}\n"
-    let manifest = releases(api, protocol)
+    let manifest = releases(api, protocol, wasmtime)
     let refused = upgrade_refused_plugins(Locale.En, String(TARGET), String(FORCE))
     var srv = Server.listen(0)!
     srv.log = false
@@ -191,6 +200,7 @@ fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg) -> Outcome
         current_tag: String("nightly-2026-12-10"),
         target: current_target() ?? String("linux-x64"),
         plugins_dir: join(dir.copy(), "plugins"),
+        plugin_settings: Settings { wasm: some(WasmConfig {}) },
     })
     up.send(msg)
     var out = Outcome { logs: [], upgraded: false, restart: false }
@@ -203,6 +213,7 @@ fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg) -> Outcome
             } else if req.path == "/releases/download/nightly-2026-12-12/SHA256SUMS" {
                 srv.respond(req, Response.text(sums.copy()))
             } else if req.path == "/releases/download/nightly-2026-12-12/{arch}" {
+                out.downloaded = true
                 srv.respond(req, Response.new(200, String("application/octet-stream"), payload.copy()))
             } else {
                 srv.respond(req, Response.text(String("not found"), 404))
@@ -211,7 +222,7 @@ fn ask_with(dir: String, api: str, protocol: str, msg: own UpdateMsg) -> Outcome
         while let ev = up.next_event() {
             match ev {
                 UpdateEvent.Log(_, line) => {
-                    if line == refused {
+                    if line == refused or line.starts_with("Upgrade refused for WASM plugin ") {
                         done = true
                     }
                     out.logs.push(line)
@@ -496,7 +507,51 @@ fn restarted(dir: String) {
     stopped(mut rig)
 }
 
+fn wasm_upgrade() {
+    var notes: List<String> = []
+    let real = match locate(none, true, String("cache"), mut notes) {
+        ok(p) => p,
+        err(_) => {
+            check(variable("CI") == none, String("no Wasmtime sidecar for the upgrade preflight test"))
+            return
+        },
+    }
+    let dir = temp_dir()!
+    let exe = join(dir.copy(), exe_name())
+    write_text(exe.copy(), String("OLD"))!
+    write_text(join(dir.copy(), library_name()), String("OLD_LIBRARY"))!
+    write_text(staging_binary_path(exe.copy()), String("OLD_STAGE"))!
+    write_text(staging_library_path(exe.copy()), String("OLD_LIBRARY_STAGE"))!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for id in ["first", "rejected"] {
+        write_text(join(plugins.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n")!
+    }
+    var header: List<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    write(join(plugins.copy(), "first.wasm"), header.copy())!
+    header.extend([0xff, 0x00])
+    write(join(plugins, "rejected.wasm"), header)!
+    let before = tree(dir.copy())
+    let old = ask_with(dir.copy(), "1.0.0", "778", UpdateMsg.ApplyUpgrade { target_version: String(TARGET), backup: true, include_plugins: true, force: true }, "1.0.0")
+    check(not old.upgraded and not old.restart and not old.downloaded, String("out-of-range Wasmtime reached download or restart"))
+    check(starts(old, "Upgrade refused for WASM plugin first: target Wasmtime 1.0.0"), String("the version refusal did not name the plugin"))
+    same(tree(dir.copy()), before.copy(), "out-of-range Wasmtime changed upgrade state")
+    let rejected = ask_with(dir.copy(), "1.0.0", "778", UpdateMsg.ApplyUpgrade { target_version: String(TARGET), backup: true, include_plugins: true, force: true }, wasmtime_version(), read(real)!)
+    check(not rejected.upgraded and not rejected.restart and rejected.downloaded, String("forced upgrade did not stop after probing the downloaded library"))
+    check(starts(rejected.copy(), "Upgrade refused for WASM plugin rejected: the staged Wasmtime could not compile it: "), rejected.logs.join(" | "))
+    same(tree(dir.copy()), before, "a failed compile changed upgrade state")
+    remove_dir_all(dir)!
+    println("ok WASM upgrade preflight")
+}
+
 pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
     if let dir = variable("CALCITE_PLUGIN_UPGRADE_DIR") {
         exercise(dir)
         return
@@ -509,6 +564,7 @@ pub fn main() {
     if published(dir.copy(), "CALCITE_BUILD_PLUGIN_UPGRADE_FIXTURES", "keeper") {
         return
     }
+    wasm_upgrade()
     // A native plugin's library stays mapped on Windows till its process exits.
     run_child("plugin_upgrade", "CALCITE_PLUGIN_UPGRADE_DIR", dir.copy(), true)
     run_child("plugin_upgrade", "CALCITE_PLUGIN_UPGRADE_RESTARTED_DIR", dir)
