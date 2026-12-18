@@ -518,6 +518,10 @@ pub interface SpawnLevel {
         _ = x + z
         return false
     }
+    fn chunk_uniform_biome(self, chunk_x: i32, chunk_z: i32) -> i32 {
+        _ = chunk_x + chunk_z
+        return -1
+    }
     /// The light at the block, the sky's if `sky`, as `getBrightness` gives it.
     fn light(self, sky: bool, x: i32, y: i32, z: i32) -> i32
     /// Whether the chunk's entities tick, `PersistentEntitySectionManager.canPositionTick`.
@@ -687,7 +691,15 @@ pub struct SpawnState {
     grid_w: i32 = 0
     grid_offsets: List<usize> = List<usize>()
     grid_cell_mask: List<u32> = List<u32>()
-    grid_cell_masks_gen: u32 = 0u32
+    grid_cell_masks_gen: u32 = u32.MAX
+    stamp_active: bool = false
+    stamp_maybe_ready: bool = false
+    stamp_ox: i32 = 0
+    stamp_oz: i32 = 0
+    stamp_sure_cats: List<u64> = List<u64>()
+    stamp_maybe_cats: List<u64> = List<u64>()
+    stamp_maybe: List<u64> = List<u64>()
+    stamp_row_hint: List<usize> = List<usize>()
     grid_map: OpenHashMap<i64, (usize, usize)> = OpenHashMap<i64, (usize, usize)>()
     grid_players: List<(usize, f64, f64)> = List<(usize, f64, f64)>()
     local_has: List<bool>
@@ -777,6 +789,13 @@ impl SpawnState {
         var grid_w = 0
         var grid_offsets = List<usize>()
         var grid_cell_mask = List<u32>()
+        var stamp_active = false
+        var stamp_ox = 0
+        var stamp_oz = 0
+        var stamp_sure_cats = List<u64>()
+        var stamp_maybe_cats = List<u64>()
+        var stamp_maybe = List<u64>()
+        var stamp_row_hint = List<usize>()
         var grid_map = OpenHashMap<i64, (usize, usize)>()
         var grid_players = List<(usize, f64, f64)>()
         if active_count > 8 {
@@ -813,6 +832,27 @@ impl SpawnState {
                 grid_min_z = mn_z
                 grid_max_z = mx_z
                 let c0x = i32.saturate(mn_x.floor()) >> 6
+                let min_pcx = i32.saturate(mn_x.floor()) >> 4
+                let max_pcx = i32.saturate(mx_x.floor()) >> 4
+                let min_pcz = i32.saturate(mn_z.floor()) >> 4
+                let max_pcz = i32.saturate(mx_z.floor()) >> 4
+                if max_pcx - min_pcx <= 47 and max_pcz - min_pcz <= 47 {
+                    stamp_active = true
+                    stamp_ox = min_pcx - 8
+                    stamp_oz = min_pcz - 8
+                    stamp_sure_cats.reserve(512usize)
+                    stamp_maybe_cats.reserve(512usize)
+                    for _ in 0..512usize {
+                        stamp_sure_cats.push(0u64)
+                        stamp_maybe_cats.push(0u64)
+                    }
+                    stamp_maybe.reserve(64usize)
+                    stamp_row_hint.reserve(64usize)
+                    for _ in 0..64usize {
+                        stamp_maybe.push(0u64)
+                        stamp_row_hint.push(active[0].0)
+                    }
+                }
                 let c1x = i32.saturate(mx_x.floor()) >> 6
                 let c0z = i32.saturate(mn_z.floor()) >> 6
                 let c1z = i32.saturate(mx_z.floor()) >> 6
@@ -922,7 +962,15 @@ impl SpawnState {
             grid_w: grid_w,
             grid_offsets: grid_offsets,
             grid_cell_mask: grid_cell_mask,
-            grid_cell_masks_gen: 0u32,
+            grid_cell_masks_gen: u32.MAX,
+            stamp_active: stamp_active,
+            stamp_maybe_ready: false,
+            stamp_ox: stamp_ox,
+            stamp_oz: stamp_oz,
+            stamp_sure_cats: stamp_sure_cats,
+            stamp_maybe_cats: stamp_maybe_cats,
+            stamp_maybe: stamp_maybe,
+            stamp_row_hint: stamp_row_hint,
             grid_map: grid_map,
             grid_players: grid_players,
             local_has: local_has,
@@ -1137,16 +1185,95 @@ impl SpawnState {
             }
             self.grid_cell_mask[ci] = cm
         }
+        if self.stamp_active {
+            let sure_stamp: [u64; 17] = [
+                0x0000u64, 0x07C0u64, 0x1FF0u64, 0x3FF8u64, 0x7FFCu64, 0x7FFCu64, 0xFFFEu64, 0xFFFEu64, 0xFFFEu64,
+                0xFFFEu64, 0xFFFEu64, 0x7FFCu64, 0x7FFCu64, 0x3FF8u64, 0x1FF0u64, 0x07C0u64, 0x0000u64,
+            ]
+            let maybe_stamp: [u64; 17] = [
+                0x0FE0u64, 0x3FF8u64, 0x7FFCu64, 0xFFFEu64, 0xFFFEu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64,
+                0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0xFFFEu64, 0xFFFEu64, 0x7FFCu64, 0x3FF8u64, 0x0FE0u64,
+            ]
+            for i in 0..512usize {
+                self.stamp_sure_cats[i] = 0u64
+                self.stamp_maybe_cats[i] = 0u64
+            }
+            let build_maybe = not self.stamp_maybe_ready
+            let min_pcx = self.stamp_ox + 8
+            let min_pcz = self.stamp_oz + 8
+            let target = self.under_cap_mask
+            for (p, px, pz) in self.active_players {
+                let pcx = i32.saturate(px.floor()) >> 4
+                let pcz = i32.saturate(pz.floor()) >> 4
+                let sx = u64.wrap(pcx - min_pcx)
+                let sz = usize.wrap(pcz - min_pcz)
+                if build_maybe {
+                    for r in 0..17usize {
+                        self.stamp_maybe[sz + r] |= maybe_stamp[r] << sx
+                        self.stamp_row_hint[sz + r] = p
+                    }
+                }
+                let u = self.player_under_mask[p] & target
+                if u != 0u32 {
+                    for c in 0..8usize {
+                        if (u & (1u32 << u32.wrap(c))) != 0u32 {
+                            let base = c * 64usize + sz
+                            for r in 0..17usize {
+                                self.stamp_maybe_cats[base + r] |= maybe_stamp[r] << sx
+                                if r >= 1usize and r <= 15usize {
+                                    self.stamp_sure_cats[base + r] |= sure_stamp[r] << sx
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.stamp_maybe_ready = true
+        }
         self.grid_cell_masks_gen = self.cap_gen
     }
 
     fn compute_chunk_local_mask(self, chunk_x: i32, chunk_z: i32) -> (usize, u32, bool) {
         let target = self.under_cap_mask
-        let mid_x = f64(chunk_x * 16 + 8)
-        let mid_z = f64(chunk_z * 16 + 8)
         var mask = 0u32
         var first_p = 0usize
         var found = false
+        if self.stamp_active and self.grid_cell_masks_gen == self.cap_gen {
+            let rx = chunk_x - self.stamp_ox
+            let rz = chunk_z - self.stamp_oz
+            if rx < 0 or rx >= 64 or rz < 0 or rz >= 64 {
+                return (0usize, 0u32, false)
+            }
+            let rzu = usize.wrap(rz)
+            let bit = 1u64 << u64.wrap(rx)
+            if (self.stamp_maybe[rzu] & bit) == 0u64 {
+                return (0usize, 0u32, false)
+            }
+            var sm = 0u32
+            var mm = 0u32
+            for c in 0..8usize {
+                let cbit = 1u32 << u32.wrap(c)
+                if (target & cbit) != 0u32 {
+                    let idx = c * 64usize + rzu
+                    if (self.stamp_maybe_cats[idx] & bit) != 0u64 {
+                        mm |= cbit
+                        if (self.stamp_sure_cats[idx] & bit) != 0u64 {
+                            sm |= cbit
+                        }
+                    }
+                }
+            }
+            if sm != 0u32 {
+                first_p = self.stamp_row_hint[rzu]
+                found = true
+                mask = sm
+            }
+            if (mm & ~sm) == 0u32 {
+                return (first_p, mask, found)
+            }
+        }
+        let mid_x = f64(chunk_x * 16 + 8)
+        let mid_z = f64(chunk_z * 16 + 8)
         if self.grid_active {
             if mid_x >= self.grid_min_x - 128.0 and mid_x <= self.grid_max_x + 128.0 and mid_z >= self.grid_min_z - 128.0 and mid_z <= self.grid_max_z + 128.0 {
                 if self.grid_flat {
@@ -2413,6 +2540,17 @@ pub struct SpawnPlayerIndex {
     alive: List<bool> = List<bool>()
     nodes: List<PlayerNode> = List<PlayerNode>()
     orig_to_bvh: List<usize> = List<usize>()
+    // Compact 32x32-block 2D cell grid for fast L1 nearest-player and <=24 queries.
+    grid_active: bool = false
+    grid_min_cx: i32 = 0
+    grid_max_cx: i32 = 0
+    grid_min_cz: i32 = 0
+    grid_max_cz: i32 = 0
+    grid_w: i32 = 0
+    grid_nonempty: List<u8> = List<u8>()
+    grid_offsets: List<usize> = List<usize>()
+    grid_players: List<ActivePlayer> = List<ActivePlayer>()
+    grid_bvh_idx: List<usize> = List<usize>()
 }
 
 impl SpawnPlayerIndex {
@@ -2455,7 +2593,97 @@ impl SpawnPlayerIndex {
             orig_to_bvh[orig[bi]] = bi
             bi += 1
         }
-        return SpawnPlayerIndex { players: active, alive: alive, nodes: nodes, orig_to_bvh: orig_to_bvh }
+        var grid_active = false
+        var grid_min_cx = 0
+        var grid_max_cx = 0
+        var grid_min_cz = 0
+        var grid_max_cz = 0
+        var grid_w = 0
+        var grid_nonempty = List<u8>()
+        var grid_offsets = List<usize>()
+        var grid_players = List<ActivePlayer>()
+        var grid_bvh_idx = List<usize>()
+        if all_ok and active_len > PLAYER_BVH_THRESHOLD {
+            var mn_cx = i32.MAX
+            var mx_cx = i32.MIN
+            var mn_cz = i32.MAX
+            var mx_cz = i32.MIN
+            for i in 0..active_len {
+                let p = active[i]
+                let cx = i32.saturate(p.x.floor()) >> 5
+                let cz = i32.saturate(p.z.floor()) >> 5
+                if cx < mn_cx { mn_cx = cx }
+                if cx > mx_cx { mx_cx = cx }
+                if cz < mn_cz { mn_cz = cz }
+                if cz > mx_cz { mx_cz = cz }
+            }
+            let gw = mx_cx - mn_cx + 1
+            let gh = mx_cz - mn_cz + 1
+            if gw > 0 and gh > 0 and i64(gw) * i64(gh) <= 256 {
+                grid_active = true
+                grid_min_cx = mn_cx
+                grid_max_cx = mx_cx
+                grid_min_cz = mn_cz
+                grid_max_cz = mx_cz
+                grid_w = gw
+                let cells = usize.wrap(gw * gh)
+                grid_nonempty.reserve(cells)
+                var counts = List<usize>()
+                counts.reserve(cells)
+                for _ in 0..cells {
+                    grid_nonempty.push(0u8)
+                    counts.push(0usize)
+                }
+                for i in 0..active_len {
+                    let p = active[i]
+                    let cx = i32.saturate(p.x.floor()) >> 5
+                    let cz = i32.saturate(p.z.floor()) >> 5
+                    let slot = usize.wrap((cz - mn_cz) * gw + (cx - mn_cx))
+                    counts[slot] += 1usize
+                    grid_nonempty[slot] = 1u8
+                }
+                grid_offsets.reserve(cells + 1)
+                var run = 0usize
+                for ci in 0..cells {
+                    grid_offsets.push(run)
+                    run += counts[ci]
+                    counts[ci] = grid_offsets[ci]
+                }
+                grid_offsets.push(run)
+                grid_players.reserve(active_len)
+                grid_bvh_idx.reserve(active_len)
+                for _ in 0..active_len {
+                    grid_players.push(ActivePlayer { x: 0.0, y: 0.0, z: 0.0 })
+                    grid_bvh_idx.push(0usize)
+                }
+                for i in 0..active_len {
+                    let p = active[i]
+                    let cx = i32.saturate(p.x.floor()) >> 5
+                    let cz = i32.saturate(p.z.floor()) >> 5
+                    let slot = usize.wrap((cz - mn_cz) * gw + (cx - mn_cx))
+                    let at = counts[slot]
+                    grid_players[at] = p
+                    grid_bvh_idx[at] = i
+                    counts[slot] = at + 1usize
+                }
+            }
+        }
+        return SpawnPlayerIndex {
+            players: active,
+            alive: alive,
+            nodes: nodes,
+            orig_to_bvh: orig_to_bvh,
+            grid_active: grid_active,
+            grid_min_cx: grid_min_cx,
+            grid_max_cx: grid_max_cx,
+            grid_min_cz: grid_min_cz,
+            grid_max_cz: grid_max_cz,
+            grid_w: grid_w,
+            grid_nonempty: grid_nonempty,
+            grid_offsets: grid_offsets,
+            grid_players: grid_players,
+            grid_bvh_idx: grid_bvh_idx,
+        }
     }
 
     pub fn hint_for_player(self, orig_idx: usize) -> usize {
@@ -2546,6 +2774,72 @@ impl SpawnPlayerIndex {
             hint = best_i
             return some(best_d)
         }
+    }
+
+    pub fn any_within_24(self, x: f64, y: f64, z: f64, hint: mut usize) -> bool {
+        let n = self.players.len()
+        if n == 0 {
+            return true
+        }
+        unsafe {
+            let pp = self.players.as_ptr()
+            if hint < n {
+                let hp = pp.add(hint).read()
+                let dx = hp.x - x
+                let dy = hp.y - y
+                let dz = hp.z - z
+                if dx * dx + dy * dy + dz * dz <= 576.0 {
+                    return true
+                }
+            }
+            if self.grid_active and player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z) {
+                let bx = i32.saturate(x.floor())
+                let bz = i32.saturate(z.floor())
+                var cx0 = (bx - 24) >> 5
+                var cx1 = (bx + 25) >> 5
+                var cz0 = (bz - 24) >> 5
+                var cz1 = (bz + 25) >> 5
+                if cx0 < self.grid_min_cx { cx0 = self.grid_min_cx }
+                if cx1 > self.grid_max_cx { cx1 = self.grid_max_cx }
+                if cz0 < self.grid_min_cz { cz0 = self.grid_min_cz }
+                if cz1 > self.grid_max_cz { cz1 = self.grid_max_cz }
+                if cx0 > cx1 or cz0 > cz1 {
+                    return false
+                }
+                let ne_p = self.grid_nonempty.as_ptr()
+                let off_p = self.grid_offsets.as_ptr()
+                let gp_p = self.grid_players.as_ptr()
+                let gi_p = self.grid_bvh_idx.as_ptr()
+                let gw = self.grid_w
+                var cz = cz0
+                while cz <= cz1 {
+                    let row_off = (cz - self.grid_min_cz) * gw
+                    var cx = cx0
+                    while cx <= cx1 {
+                        let slot = usize.wrap(row_off + (cx - self.grid_min_cx))
+                        if ne_p.add(slot).read() != 0u8 {
+                            var gi = off_p.add(slot).read()
+                            let gend = off_p.add(slot + 1).read()
+                            while gi < gend {
+                                let p = gp_p.add(gi).read()
+                                let pdx = p.x - x
+                                let pdy = p.y - y
+                                let pdz = p.z - z
+                                if pdx * pdx + pdy * pdy + pdz * pdz <= 576.0 {
+                                    hint = gi_p.add(gi).read()
+                                    return true
+                                }
+                                gi += 1
+                            }
+                        }
+                        cx += 1
+                    }
+                    cz += 1
+                }
+                return false
+            }
+        }
+        return self.nearest_spawn(x, y, z, mut hint) == none
     }
 
     pub fn any_alive_within(self, x: f64, y: f64, z: f64, range_sq: f64) -> bool {
@@ -2668,6 +2962,13 @@ impl SpawnPlace {
             return idx.hint_dist_sq(hint, x, y, z)
         }
         return f64.INFINITY
+    }
+
+    fn any_player_within_24(self, x: f64, y: f64, z: f64, hint: mut usize) -> bool {
+        if let idx = self.player_index {
+            return idx.any_within_24(x, y, z, mut hint)
+        }
+        return nearest_player_spawn(self.players, x, y, z) == none
     }
 
     // `hasNearbyAlivePlayer`: a player alive and not spectating nearer x, y, z than `range`.
@@ -3225,6 +3526,16 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
     }
     let cat_far = despawn_distance(category)
     let cat_far_sq = f64(cat_far * cat_far)
+    let uniform_b = level.chunk_uniform_biome(chunk_x, chunk_z)
+    var uniform_cat_empty = false
+    if uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() {
+        if not (category == WATER_AMBIENT and flag_of(mobs.reduced_water, uniform_b)) {
+            uniform_cat_empty = match mobs.by_biome[usize.wrap(uniform_b)].lists[usize.wrap(category)] {
+                some(ls) => ls.is_empty(),
+                none => true,
+            }
+        }
+    }
     let fy = f64(y)
     let has_respawn = place.respawn != none
     var rx = 0.0
@@ -3276,6 +3587,22 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             let cz = pz >> 4
             if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                 continue
+            }
+            if data == none and uniform_cat_empty and level.has_no_structure_refs(px, pz) {
+                var far_from_24 = false
+                if safe.valid {
+                    let mdx = fx - safe.x
+                    let mdy = fy - safe.y
+                    let mdz = fz - safe.z
+                    if mdx * mdx + mdy * mdy + mdz * mdz < safe.r_sq {
+                        far_from_24 = true
+                    }
+                }
+                if not far_from_24 and place.any_player_within_24(fx, fy, fz, mut player_hint) {
+                    continue
+                }
+                _ = level.biome(px, y, pz)
+                break
             }
             var d = 0.0
             var got_d = false
@@ -3398,6 +3725,16 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
     }
     let cat_far = despawn_distance(category)
     let cat_far_sq = f64(cat_far * cat_far)
+    let uniform_b = level.chunk_uniform_biome(chunk_x, chunk_z)
+    var uniform_cat_empty = false
+    if uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() {
+        if not (category == WATER_AMBIENT and flag_of(mobs.reduced_water, uniform_b)) {
+            uniform_cat_empty = match mobs.by_biome[usize.wrap(uniform_b)].lists[usize.wrap(category)] {
+                some(ls) => ls.is_empty(),
+                none => true,
+            }
+        }
+    }
     let fy = f64(y)
     let has_respawn = place.respawn != none
     var rx = 0.0
@@ -3449,6 +3786,22 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
             let cz = pz >> 4
             if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                 continue
+            }
+            if data == none and uniform_cat_empty and level.has_no_structure_refs(px, pz) {
+                var far_from_24 = false
+                if safe.valid {
+                    let mdx = fx - safe.x
+                    let mdy = fy - safe.y
+                    let mdz = fz - safe.z
+                    if mdx * mdx + mdy * mdy + mdz * mdz < safe.r_sq {
+                        far_from_24 = true
+                    }
+                }
+                if not far_from_24 and place.any_player_within_24(fx, fy, fz, mut player_hint) {
+                    continue
+                }
+                _ = level.biome(px, y, pz)
+                break
             }
             var d = 0.0
             var got_d = false

@@ -6315,6 +6315,9 @@ impl Level {
         if let t = self.terrain {
             return t.value.columns.is_full(k)
         }
+        if self.columns.read_ok and self.columns.read_key == k {
+            return true
+        }
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return true
         }
@@ -7058,6 +7061,152 @@ impl Level {
         let pn = players.len()
         if pn == 0usize {
             return out
+        }
+        if pn > 8usize {
+            var all_finite = true
+            var min_pcx = i32.MAX
+            var max_pcx = i32.MIN
+            var min_pcz = i32.MAX
+            var max_pcz = i32.MIN
+            for i in 0..pn {
+                let (px, pz) = players[i]
+                if px != px or pz != pz or px.abs() > 1.0e8 or pz.abs() > 1.0e8 {
+                    all_finite = false
+                    break
+                }
+                let pcx = i32.saturate(px.floor()) >> 4
+                let pcz = i32.saturate(pz.floor()) >> 4
+                if pcx < min_pcx { min_pcx = pcx }
+                if pcx > max_pcx { max_pcx = pcx }
+                if pcz < min_pcz { min_pcz = pcz }
+                if pcz > max_pcz { max_pcz = pcz }
+            }
+            if all_finite and max_pcx - min_pcx <= 47 and max_pcz - min_pcz <= 47 {
+                let ox = min_pcx - 8
+                let oz = min_pcz - 8
+                var sure: [u64; 64] = [0u64; 64]
+                var maybe: [u64; 64] = [0u64; 64]
+                let sure_stamp: [u64; 17] = [
+                    0x0000u64, 0x07C0u64, 0x1FF0u64, 0x3FF8u64, 0x7FFCu64, 0x7FFCu64, 0xFFFEu64, 0xFFFEu64, 0xFFFEu64,
+                    0xFFFEu64, 0xFFFEu64, 0x7FFCu64, 0x7FFCu64, 0x3FF8u64, 0x1FF0u64, 0x07C0u64, 0x0000u64,
+                ]
+                let maybe_stamp: [u64; 17] = [
+                    0x0FE0u64, 0x3FF8u64, 0x7FFCu64, 0xFFFEu64, 0xFFFEu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64,
+                    0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0xFFFEu64, 0xFFFEu64, 0x7FFCu64, 0x3FF8u64, 0x0FE0u64,
+                ]
+                // Build a compact 64-block player grid for border chunks only.
+                let gc_min_x = min_pcx >> 2
+                let gc_max_x = max_pcx >> 2
+                let gc_min_z = min_pcz >> 2
+                let gc_max_z = max_pcz >> 2
+                let gw = gc_max_x - gc_min_x + 1
+                let gh = gc_max_z - gc_min_z + 1
+                let gcells = usize.wrap(gw * gh)
+                var counts = List<usize>()
+                counts.reserve(gcells)
+                for _ in 0..gcells { counts.push(0usize) }
+                for i in 0..pn {
+                    let (px, pz) = players[i]
+                    let pcx = i32.saturate(px.floor()) >> 4
+                    let pcz = i32.saturate(pz.floor()) >> 4
+                    let sx = u64.wrap(pcx - min_pcx)
+                    let sz = usize.wrap(pcz - min_pcz)
+                    for r in 0..17usize {
+                        sure[sz + r] |= sure_stamp[r] << sx
+                        maybe[sz + r] |= maybe_stamp[r] << sx
+                    }
+                    let slot = usize.wrap(((pcz >> 2) - gc_min_z) * gw + ((pcx >> 2) - gc_min_x))
+                    counts[slot] += 1usize
+                }
+                var offs = List<usize>()
+                offs.reserve(gcells + 1)
+                var run = 0usize
+                for ci in 0..gcells {
+                    offs.push(run)
+                    run += counts[ci]
+                    counts[ci] = offs[ci]
+                }
+                offs.push(run)
+                var gx = List<f64>()
+                var gz = List<f64>()
+                gx.reserve(pn)
+                gz.reserve(pn)
+                for _ in 0..pn {
+                    gx.push(0.0)
+                    gz.push(0.0)
+                }
+                for i in 0..pn {
+                    let (px, pz) = players[i]
+                    let pcx = i32.saturate(px.floor()) >> 4
+                    let pcz = i32.saturate(pz.floor()) >> 4
+                    let slot = usize.wrap(((pcz >> 2) - gc_min_z) * gw + ((pcx >> 2) - gc_min_x))
+                    let at = counts[slot]
+                    gx[at] = px
+                    gz[at] = pz
+                    counts[slot] = at + 1usize
+                }
+                for k in self.dm.spawn_candidates() {
+                    let pos = unpacked(k)
+                    let rx = pos.x - ox
+                    let rz = pos.z - oz
+                    if rx < 0 or rx >= 64 or rz < 0 or rz >= 64 {
+                        continue
+                    }
+                    let bit = 1u64 << u64.wrap(rx)
+                    if (sure[usize.wrap(rz)] & bit) != 0u64 {
+                        if self.sendable(pos) {
+                            out.push(pos)
+                        }
+                        continue
+                    }
+                    if (maybe[usize.wrap(rz)] & bit) == 0u64 {
+                        continue
+                    }
+                    if not self.sendable(pos) {
+                        continue
+                    }
+                    let mid_x = f64(pos.x * 16 + 8)
+                    let mid_z = f64(pos.z * 16 + 8)
+                    var cx0 = (pos.x * 16 + 8 - 128) >> 6
+                    var cx1 = (pos.x * 16 + 8 + 128) >> 6
+                    var cz0 = (pos.z * 16 + 8 - 128) >> 6
+                    var cz1 = (pos.z * 16 + 8 + 128) >> 6
+                    if cx0 < gc_min_x { cx0 = gc_min_x }
+                    if cx1 > gc_max_x { cx1 = gc_max_x }
+                    if cz0 < gc_min_z { cz0 = gc_min_z }
+                    if cz1 > gc_max_z { cz1 = gc_max_z }
+                    var hit = false
+                    var cz = cz0
+                    while cz <= cz1 and not hit {
+                        let row = (cz - gc_min_z) * gw
+                        var cx = cx0
+                        while cx <= cx1 {
+                            let slot = usize.wrap(row + (cx - gc_min_x))
+                            var gi = offs[slot]
+                            let gend = offs[slot + 1]
+                            while gi < gend {
+                                let dx = mid_x - gx[gi]
+                                let dx2 = dx * dx
+                                if dx2 < 16384.0 {
+                                    let dz = mid_z - gz[gi]
+                                    if dx2 + dz * dz < 16384.0 {
+                                        hit = true
+                                        break
+                                    }
+                                }
+                                gi += 1
+                            }
+                            if hit { break }
+                            cx += 1
+                        }
+                        cz += 1
+                    }
+                    if hit {
+                        out.push(pos)
+                    }
+                }
+                return out
+            }
         }
         var hint: usize = 0
         for k in self.dm.spawn_candidates() {
@@ -22759,6 +22908,14 @@ impl SpawnLevel for Level {
             return self.columns.flat_layer_states[usize.wrap(ly)]
         }
         return AIR_STATE
+    }
+
+    fn chunk_uniform_biome(self, chunk_x: i32, chunk_z: i32) -> i32 {
+        _ = chunk_x + chunk_z
+        if not self.columns.non_flat_biomes and self.columns.flat_single_biome >= 0 {
+            return self.columns.flat_single_biome
+        }
+        return -1
     }
 
     fn has_no_structure_refs(self, x: i32, z: i32) -> bool {

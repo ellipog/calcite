@@ -3301,7 +3301,7 @@ struct LevelEntities {
     // What each chunk's coming to be full added, waiting for its promotion to be tracked, in the
     // order they came, as `promotion_order` has them tracked (CAL-1387).
     unpromoted: LinkedMap<i64, List<(i32, bool)>> = LinkedMap<i64, List<(i32, bool)>>()
-    trackers: Map<i32, Tracker> = Map<i32, Tracker>()
+    trackers: OpenHashMap<i32, Tracker> = OpenHashMap<i32, Tracker>()
     visible: OpenHashSet<i64> = OpenHashSet<i64>()
     loads: OpenHashMap<i64, bool> = OpenHashMap<i64, bool>()
     to_unload: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -17476,7 +17476,6 @@ impl Network {
             var idle = false
             var kind: u8 = 0u8
             var has_viewers = false
-            var seen_by = List<i32>()
             var packed_dirty: List<u8>? = none
             var attrs_dirty = List<Snapshot>()
             out.clear()
@@ -17512,43 +17511,41 @@ impl Network {
                     }
                     if not idle {
                         kind = es.list.entity_kind(id)
-                        if kind == 11u8 {
-                            let (did, pk) = es.list.track_tnt_send(id, mut es.trackers[id], ticking, has_players, mut out)
-                            if did {
-                                handled = true
-                                packed_dirty = pk
-                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
-                                    has_viewers = true
-                                    seen_by = es.trackers[id].seen_by.copy()
+                        if let tr = mut es.trackers.find(id) {
+                            if kind == 11u8 {
+                                let (did, pk) = es.list.track_tnt_send(id, mut tr, ticking, has_players, mut out)
+                                if did {
+                                    handled = true
+                                    packed_dirty = pk
+                                    if has_players and not out.is_empty() and not tr.seen_by.is_empty() {
+                                        has_viewers = true
+                                    }
                                 }
-                            }
-                        } else if kind == 14u8 {
-                            let (did, pk) = es.list.track_cart_send(id, mut es.trackers[id], ticking, mut out)
-                            if did {
-                                handled = true
-                                packed_dirty = pk
-                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
-                                    has_viewers = true
-                                    seen_by = es.trackers[id].seen_by.copy()
+                            } else if kind == 14u8 {
+                                let (did, pk) = es.list.track_cart_send(id, mut tr, ticking, mut out)
+                                if did {
+                                    handled = true
+                                    packed_dirty = pk
+                                    if has_players and not out.is_empty() and not tr.seen_by.is_empty() {
+                                        has_viewers = true
+                                    }
                                 }
-                            }
-                        } else if kind == 3u8 or kind == 4u8 {
-                            let (did, pk, at) = es.list.track_living_send(id, mut es.trackers[id], lf_opt, ticking, mut out)
-                            if did {
-                                handled = true
-                                packed_dirty = pk
-                                attrs_dirty = at
-                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
-                                    has_viewers = true
-                                    seen_by = es.trackers[id].seen_by.copy()
+                            } else if kind == 3u8 or kind == 4u8 {
+                                let (did, pk, at) = es.list.track_living_send(id, mut tr, lf_opt, ticking, mut out)
+                                if did {
+                                    handled = true
+                                    packed_dirty = pk
+                                    attrs_dirty = at
+                                    if has_players and not out.is_empty() and not tr.seen_by.is_empty() {
+                                        has_viewers = true
+                                    }
                                 }
-                            }
-                        } else if kind == 1u8 {
-                            if es.list.track_item_send(id, mut es.trackers[id], ticking, mut out) {
-                                handled = true
-                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
-                                    has_viewers = true
-                                    seen_by = es.trackers[id].seen_by.copy()
+                            } else if kind == 1u8 {
+                                if es.list.track_item_send(id, mut tr, ticking, mut out) {
+                                    handled = true
+                                    if has_players and not out.is_empty() and not tr.seen_by.is_empty() {
+                                        has_viewers = true
+                                    }
                                 }
                             }
                         }
@@ -17560,22 +17557,26 @@ impl Network {
             }
             if handled {
                 if has_viewers {
-                    for s in out {
-                        match s {
-                            Sent.Dirty => {
-                                if let packed = packed_dirty.take() {
-                                    self.send_to_seen(seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                    if let es = es_opt {
+                        if let tr = es.trackers.find(id) {
+                            for s in out {
+                                match s {
+                                    Sent.Dirty => {
+                                        if let packed = packed_dirty.take() {
+                                            self.send_to_viewers(tr, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                                        }
+                                        if not attrs_dirty.is_empty() {
+                                            let changed = attrs_dirty.copy()
+                                            attrs_dirty.clear()
+                                            self.send_to_viewers(tr, encode_play(attributes_packet(id, changed)))
+                                        }
+                                    },
+                                    _ => {
+                                        let packet = self.sent_packet(id, s)
+                                        self.send_to_viewers(tr, packet)
+                                    },
                                 }
-                                if not attrs_dirty.is_empty() {
-                                    let changed = attrs_dirty.copy()
-                                    attrs_dirty.clear()
-                                    self.send_to_seen(seen_by, encode_play(attributes_packet(id, changed)))
-                                }
-                            },
-                            _ => {
-                                let packet = self.sent_packet(id, s)
-                                self.send_to_seen(seen_by, packet)
-                            },
+                            }
                         }
                     }
                 }
@@ -67563,12 +67564,13 @@ impl Network {
                 let threshold = fan.threshold
                 let pid = fan.pid
                 let fake_add = fan.fake_add
+                let can_fake = packet_can_fake(pid, fake_add)
                 let fast_len = self.entity_slot_fast.len()
                 let conns_len = self.connections.len()
                 var fallbacks = List<i32>()
                 for p in seen {
                     if p == me {
-                        if not con.gone and not con.closing and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not faked_packet(con, pid, fake_add) {
+                        if not con.gone and not con.closing and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and (not can_fake or not faked_packet(con, pid, fake_add)) {
                             con.last_sent = (State.Play, pid)
                             if con.out.push_preframed_wire(f, threshold) {
                                 self.list(mut con)
@@ -67591,7 +67593,7 @@ impl Network {
                                         if c.player.entity_id == p and in_world(c) {
                                             if c.gone or c.closing {
                                                 handled = true
-                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid, fake_add) {
+                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
                                                 c.last_sent = (State.Play, pid)
                                                 if c.out.push_preframed_wire(f, threshold) {
                                                     if not c.listed {
