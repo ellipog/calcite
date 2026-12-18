@@ -154,7 +154,7 @@ Memory mapping is not part of the contract. A host may use it where the platform
 
 ## 5. Gate G7.9
 
-G7.9 in [`docs/PLAN.md`](../PLAN.md) stays unchecked until P0 and the P1 section-delta path pass together on one build. P1 bounded I/O is tracked separately in [CAL-2448](https://acta.aaenz.no/aaen-studios/calcite#CAL-2448) and does not block this gate:
+G7.9 in [`docs/PLAN.md`](../PLAN.md) stays unchecked until P0 and the P1 section-delta path pass together on one build. P1 bounded I/O is tracked separately in CAL-2448 and does not block this gate:
 
 - Anvil parity with no storage provider, and identical results from native and WASM providers;
 - crash recovery through the rescue journal for chunk, entity, POI and player changes;
