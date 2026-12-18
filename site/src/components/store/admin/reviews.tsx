@@ -5,9 +5,9 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { decide, decisions, publish, REASON_MAX, revoke, takeDown, utc, type Named, type ReleaseDetails } from '@/lib/store/admin';
+import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, utc, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
 import { number, size } from '@/lib/store/format';
-import { directoryText, httpsUrl } from '@/lib/store/safe';
+import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { useStore } from '../context';
 import { Requirement, useAdmin } from './shell';
 
@@ -294,16 +294,61 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 	);
 }
 
+function MediaReview({ media, onDone }: { media: PendingMedia; onDone: () => Promise<void> }) {
+	const { d } = useStore();
+	const { token, run } = useAdmin();
+	const [reason, setReason] = useState('');
+	const a = d.admin;
+	const src = imageSrc(media.url);
+	const kind = d.studio[media.kind];
+	const submit = (e: FormEvent<HTMLFormElement>) => {
+		e.preventDefault();
+		const submitter = (e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+		const decision = submitter?.value === 'reject' ? 'reject' : 'approve';
+		void run(async () => {
+			await decideMedia(token, media, decision, decision === 'reject' ? reason.trim() : undefined);
+			await onDone();
+			return a.states[decision === 'reject' ? 'rejected' : 'approved'];
+		});
+	};
+	return (
+		<article className="submission">
+			<h3>{media.id} · {kind}</h3>
+			{src && (media.kind === 'trailer' ? (
+				<video className="review-media" src={src} controls preload="metadata" aria-label={kind} />
+			) : (
+				// eslint-disable-next-line @next/next/no-img-element
+				<img className="review-media" src={src} alt={media.alt || kind} />
+			))}
+			<form onSubmit={submit}>
+				<label>
+					{a.reason}
+					<textarea value={reason} maxLength={REASON_MAX} onChange={(e) => setReason(e.target.value)} />
+				</label>
+				<div className="form-actions">
+					<button className="action" value="approve">{a.approve}</button>
+					<button className="btn" value="reject" disabled={!reason.trim()}>{a.reject}</button>
+				</div>
+			</form>
+		</article>
+	);
+}
+
 export function Reviews() {
 	const { d } = useStore();
 	const { pending, reloadPending, version, fail } = useAdmin();
 	const [decided, setDecided] = useState<ReleaseDetails[] | null>(null);
+	const [media, setMedia] = useState<PendingMedia[] | null>(null);
 	const a = d.admin;
 
 	useEffect(() => {
 		let live = true;
 		decisions().then(
 			(x) => live && setDecided(x),
+			(e: unknown) => live && fail(e),
+		);
+		pendingMedia().then(
+			(x) => live && setMedia(x),
 			(e: unknown) => live && fail(e),
 		);
 		return () => {
@@ -315,6 +360,7 @@ export function Reviews() {
 		const [, x] = await Promise.all([reloadPending(), decisions()]);
 		setDecided(x);
 	};
+	const onMediaDone = async () => setMedia(await pendingMedia());
 
 	return (
 		<div className="admin-columns">
@@ -326,6 +372,10 @@ export function Reviews() {
 			<section>
 				<h2>{a.recent}</h2>
 				{decided && (decided.length ? decided.map((r) => <Release key={r.sha256} r={r} onDone={onDone} />) : <small>{a.noReleases}</small>)}
+			</section>
+			<section>
+				<h2>{a.mediaReview}</h2>
+				{media && (media.length ? media.map((m) => <MediaReview key={`${m.id}/${m.sha256}`} media={m} onDone={onMediaDone} />) : <small>{a.noMedia}</small>)}
 			</section>
 		</div>
 	);

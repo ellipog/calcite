@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_ZH: StoreDict = {
 	meta: { title: '插件商店', description: '适用于 Calcite 服务器的插件和模组移植。' },
 	tabs: { plugins: '插件', ports: '模组移植', label: '目录分区' },
-	creators: { title: '创作者', project: '1 个项目', projects: '{n} 个项目', downloads: '下载量', website: '网站', discord: 'Discord', x: 'X', unnamed: '创作者' },
+	creators: { empty: '暂无已发布作品的创作者', noProjects: '暂无已发布的插件', title: '创作者', project: '1 个项目', projects: '{n} 个项目', downloads: '下载量', website: '网站', discord: 'Discord', x: 'X', unnamed: '创作者' },
 	search: { label: '搜索', plugins: '搜索插件', ports: '搜索模组移植', one: '{n} 个结果', many: '{n} 个结果' },
 	featured: {
 		plugins: '精选插件',
@@ -20,6 +20,7 @@ export const STORE_ZH: StoreDict = {
 	},
 	browse: {
 		heading: '浏览',
+		loading: '加载中…',
 		results: '结果',
 		saved: '已收藏',
 		filters: '筛选',
@@ -79,6 +80,7 @@ export const STORE_ZH: StoreDict = {
 		console: '服务器控制台',
 		version: '插件版本',
 		install: '安装',
+		downloadBundle: '下载 .calcite',
 		updateAll: '更新所有插件',
 		copy: '复制',
 		copied: '已复制',
@@ -155,6 +157,8 @@ export const STORE_ZH: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: '待审核的媒体',
+		noMedia: '没有待审核的媒体',
 		title: '商店管理',
 		nav: '商店管理',
 		reviews: '审核',
@@ -301,6 +305,9 @@ export const STORE_ZH: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: '使用 GitHub 登录',
+		publishPlugin: '发布插件',
+		publishFirst: '发布你的第一个插件',
 		title: '创作者工作室',
 		nav: '创作者工作室',
 		projects: '项目',
@@ -334,6 +341,10 @@ export const STORE_ZH: StoreDict = {
 		gallery: '图库',
 		iconFile: '图标图片',
 		imageFile: '图片',
+		addImages: '选择、拖放或粘贴图片',
+		imagesOnly: '请使用 PNG 或 JPEG 图片。',
+		galleryRoom: '可添加图片：{n} 张',
+		uploadProgress: '正在上传第 {n} 张，共 {total} 张',
 		alt: '替代文本',
 		mediaUploaded: '已上传，等待审核',
 		mediaRemoved: '已删除',
@@ -429,6 +440,8 @@ export const STORE_ZH: StoreDict = {
 			revoke: '撤销',
 			confirmRevoke: '撤销密钥',
 			keyIssued: '已创建密钥',
+			revealKey: '显示',
+			hideKey: '隐藏',
 			keyRevoked: '已撤销密钥',
 			tools: '工具',
 			required: '必填参数',

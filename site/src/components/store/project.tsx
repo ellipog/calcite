@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import type { Project, ProjectRelease } from '@/lib/store/catalogue';
+import { bundleUrl, type Project, type ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
 import { loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
@@ -159,6 +159,7 @@ function Command({ cmd, arg }: { cmd: string; arg: string }) {
 
 function Install({ project, release, onVersion }: { project: Project; release: ProjectRelease; onVersion: (v: string) => void }) {
 	const { d } = useStore();
+	const download = bundleUrl(release);
 	return (
 		<section className="install">
 			<div className="release">
@@ -167,6 +168,7 @@ function Install({ project, release, onVersion }: { project: Project; release: P
 			</div>
 			<h3>{d.page.install}</h3>
 			<Command cmd={INSTALL_COMMAND.install} arg={`${project.id}@${release.version}`} />
+			{download && <a className="btn bundle-download" href={download} download><Icon name="download" /> {d.page.downloadBundle}</a>}
 			<details className="update-all">
 				<summary>
 					{d.page.updateAll} <Icon name="down" size={14} />
@@ -268,9 +270,10 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				>
 					<Icon name="back" /> {d.tabs[project.tab]}
 				</Link>
+				<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 			</div>
 			<div className="identity">
-				<Emblem listing={listing} />
+				<Emblem listing={listing} priority />
 				<div>
 					<h1 className={project.name.length > 32 ? 'long-name' : undefined}>{project.name}</h1>
 					<div className="byline">
@@ -291,10 +294,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 						<span>{fill(d.page.downloads, { n: count(intl, project.downloads) })}</span>
 					</div>
 				</div>
-				<div className="project-actions">
-					{!listing.gallery.length && trailer}
-					<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
-				</div>
+				{!listing.gallery.length && trailer}
 				<div className="project-summary">
 					<p>{directory.summary}</p>
 					<AllTags project={project} />
