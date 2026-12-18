@@ -19,7 +19,7 @@ import plugin.abi_v1.{
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
-    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
+    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
@@ -268,6 +268,7 @@ pub struct Call {
     pub replies: List<(List<u8>, bool)>
     kept: List<u8>?
     writes: Pending? = none
+    act_service: bool = false
     tasks: TaskBatch? = none
     messages: List<Message> = []
     // Each message's place in its outermost call's sends, which the services it called share
@@ -1234,7 +1235,7 @@ impl ServiceHost {
     /// Starts a call of plugin `plugin`'s service from the live call `parent`, in its scope,
     /// region and player session, handed `input` (CAL-1760): the call's token, or none for a
     /// parent that has ended.
-    pub fn begin_service(mut self, parent: CtxToken, plugin: String, input: List<u8>) -> CtxToken? {
+    pub fn begin_service(mut self, parent: CtxToken, plugin: String, input: List<u8>, act_service: bool = false) -> CtxToken? {
         let pi = usize(parent.slot())
         if pi >= self.calls.len() { return none }
         var root = parent.slot()
@@ -1252,8 +1253,19 @@ impl ServiceHost {
         if let c = mut self.calls[usize(token.slot())] {
             c.root = some(root)
             c.dirty = true
+            c.act_service = act_service
         }
         return some(token)
+    }
+
+    pub fn service_records(self, token: CtxToken) -> Pending {
+        return self.calls[usize(token.slot())]!.writes.copy() ?? Pending.new()
+    }
+
+    pub fn restore_service_records(mut self, token: CtxToken, records: own Pending) {
+        if let call = mut self.calls[usize(token.slot())] {
+            call.writes = some(records)
+        }
     }
 
     // Numbers the message the call `ctx` just staged, so it goes out in the order it was sent
@@ -1597,6 +1609,7 @@ impl ServiceHost {
     fn read_record(self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
         let ci = usize(ctx.slot())
+        if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
         if let writes = self.calls[ci]!.writes {
             if let bytes = writes.lookup(plugin, o, lifetime, name) {
                 out = bytes
@@ -1621,6 +1634,7 @@ impl ServiceHost {
 
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
+        if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
         if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
         let ci = usize(ctx.slot())
         var writes: Pending? = none
@@ -1633,6 +1647,11 @@ impl ServiceHost {
             c.dirty = true
         }
         return status
+    }
+
+    fn record_available(self, ctx: CtxToken, plugin: String, owner: Owner, lifetime: u32) -> bool {
+        return not self.calls[usize(ctx.slot())]!.act_service or lifetime == LIFETIME_SESSION or
+            (lifetime == LIFETIME_SAVED and self.region_of(ctx) != none and self.store.knows_file(owner.file(plugin)))
     }
 
     fn prepare_player_record(mut self, plugin: String, owner: Owner) -> bool {
@@ -2009,6 +2028,7 @@ impl HostV1 for ServiceHost {
             err(s) => return s,
         }
         let plugin = self.plugin_of(ctx)
+        if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
         if self.region_of(ctx) == none and (lifetime == LIFETIME_SAVED or lifetime == LIFETIME_SESSION) {
             if lifetime == LIFETIME_SAVED and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
             var before = List<u8>()

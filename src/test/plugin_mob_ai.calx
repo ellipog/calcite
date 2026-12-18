@@ -256,6 +256,78 @@ fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
 }
 "#
 
+const ACT_SERVICE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, LIFETIME_SESSION, STATUS_OK, STATUS_WRONG_PHASE, Vec3}
+import std.bytes.{u32_le, u64_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    if abi.service_export(ctx, String("read"), String("1.0.0"), mut h) < 0 { return -1 }
+    return abi.service_export(ctx, String("write"), String("1.0.0"), mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_SERVICE or abi.invocation_input(ctx, mut input) < 0 { return -1 }
+    var state = List<u8>()
+    if abi.data_read(ctx, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("count"), mut state) < 0 { return -2 }
+    let old = if state.len() == 10 { state[8] } else { 0u8 }
+    if input.len() == 9 { return abi.invocation_output(ctx, [old]) }
+    if input.len() != 17 { return -3 }
+    let entity = u64_le(input, 9)
+    let next = u8.wrap(u32(old) + 1)
+    if abi.data_write(ctx, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("count"), [10, 3, 0, 1, 110, 0, 0, 0, next, 0]) != STATUS_OK { return -4 }
+    if abi.entity_set_velocity(ctx, entity, Vec3 { x: 0.02 }.encode()) != STATUS_OK { return -5 }
+    var io = 0u64
+    if abi.async_file(ctx, 0, String("refused"), [], 0, mut io) != STATUS_WRONG_PHASE { return -6 }
+    if abi.block_set(ctx, 0, [], 0, 0) != STATUS_WRONG_PHASE { return -7 }
+    let function = u32_le(input, 0)
+    if function == 1 { return -8 }
+    if function == 2 { return -15 }
+    return abi.invocation_output(ctx, [next])
+}
+"#
+
+const ACT_CALLER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_DENIED, STATUS_OK}
+import std.bytes.{put_u64_le, u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() < 4 { return -1 }
+    let sense = u32_le(input, 0) == PROVIDER_MOB_AI_OP_SENSE
+    var write = 0u64
+    var read = 0u64
+    if abi.service_lookup(ctx, String("reader"), String("write"), String("1"), mut write) != STATUS_OK { return -2 }
+    if abi.service_lookup(ctx, String("reader"), String("read"), String("1"), mut read) != STATUS_OK { return -3 }
+    var out = List<u8>()
+    if sense {
+        if abi.service_call(ctx, write, 0, [], mut out) != STATUS_DENIED { return -4 }
+        if abi.service_call(ctx, read, 0, [], mut out) != 1 or out.len() != 1 { return -5 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "act record {out[0]}")
+    }
+    let entity = EntitySnapshot.read(input, 4).entity
+    var bytes = List<u8>()
+    put_u64_le(mut bytes, entity)
+    if abi.service_call(ctx, write, 0, bytes, mut out) != 1 or out.len() != 1 { return -6 }
+    let first = out[0]
+    let status = abi.service_call(ctx, write, @FUNCTION@, bytes, mut out)
+    if status != @STATUS@ or (status == 1 and out != [u8.wrap(u32(first) + 1)]) { return -7 }
+    return @RESULT@
+}
+"#
+
 // Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
 // state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
 // zombie to 9.5, 2.5 and fails.
@@ -939,6 +1011,20 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
     var reader = manifest("reader", false).replace("\"providers\"", "\"messaging\"")
     reader.push_str("query_services = [\"read\"]\n")
     write_text(join(queries, "reader.toml"), reader)!
+    for (folder, result, function, status, callee_folder) in [
+        ("act-service", "STATUS_OK", "0", "1", "act-service-callee"),
+        ("act-service-fail", "-8", "0", "1", "act-service-fail-callee"),
+        ("act-service-reject", "STATUS_OK", "1", "-8", "act-service-reject-callee"),
+        ("act-service-budget", "STATUS_OK", "2", "-15", "act-service-budget-callee"),
+    ] {
+        let at = join(plugins.copy(), folder)
+        build(dir.copy(), calx.copy(), folder, "herd", source(ACT_CALLER, [("@RESULT@", result), ("@FUNCTION@", function), ("@STATUS@", status)]), at.copy(), wasm: wasm)
+        build(dir.copy(), calx.copy(), callee_folder, "reader", String(ACT_SERVICE), at.copy(), wasm: wasm)
+        write_text(join(at.copy(), "herd.toml"), manifest("herd", false).replace("\"providers\"", "\"providers\", \"messaging\""))!
+        var callee = manifest("reader", false).replace("\"providers\"", "\"messaging\"")
+        callee.push_str("query_services = [\"read\"]\nact_services = [\"write\"]\n")
+        write_text(join(at, "reader.toml"), callee)!
+    }
     build(dir.copy(), calx.copy(), "idle", "idle", String(IDLE), join(plugins.copy(), "idle"), wasm: wasm)
     let rivals = join(plugins.copy(), "rivals")
     copy_dir_all(join(plugins.copy(), "calm"), rivals.copy())!
@@ -2574,6 +2660,37 @@ fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     same_lines(lines, logs_of(back.notices, "herd"), "mob query answers")
 }
 
+fn act_service_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    var committed = List<String>()
+    var rolled_back = List<String>()
+    for (folder, live_name, back_name) in [
+        ("act-service", "act-service-live", "act-service-back"),
+        ("act-service-fail", "act-service-fail-live", "act-service-fail-back"),
+        ("act-service-reject", "act-service-reject-live", "act-service-reject-back"),
+        ("act-service-budget", "act-service-budget-live", "act-service-budget-back"),
+    ] {
+        let at = join(plugins.copy(), folder)
+        let succeeds = folder == "act-service"
+        let live = recorded_scene(v, dir.copy(), at.copy(), live_name, 5000, herd_ns: 1, wasm: wasm)
+        let lines = logs_of(live.notices, "herd")
+        assert(lines.contains(String("act record 0")), "missing initial record: {lines}; {live.plugins}; {live.notices}")
+        assert(lines.contains(String("act record 2")) == succeeds, "{folder} did not commit or roll back its records: {lines}")
+        assert(live.plugins.contains("reader true ") and not live.plugins.contains("reader true 1 0;"), "the recording did not invoke its services: {live.plugins}")
+        let back = replayed_scene(v, dir.copy(), at, back_name, 5000, live.log, herd_ns: 1, wasm: wasm)
+        assert(back.plugins.contains("reader true 1 0;"), "replay invoked the service guest: {back.plugins}")
+        same_lines(lines, logs_of(back.notices, "herd"), "transactional service records")
+        same_lines(live.zombie, back.zombie, "transactional service mob orders")
+        if succeeds {
+            committed = live.zombie.copy()
+        } else if rolled_back.is_empty() {
+            rolled_back = live.zombie.copy()
+            assert(committed != rolled_back, "the service's order did not change the mob's movement")
+        } else {
+            same_lines(rolled_back, live.zombie, "rolled-back service mob orders")
+        }
+    }
+}
+
 // A level for `block_reads` whose blocks say where they are, with chunk 3, 0 not full, and each
 // heightmap's top 60 below 0 and its kind up.
 struct StubLevel {}
@@ -2945,6 +3062,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     handover(v, dir.copy(), plugins.copy(), wasm)
     limits(v, dir.copy(), plugins.copy(), wasm)
     query_replay(v, dir.copy(), plugins.copy(), wasm)
+    act_service_replay(v, dir.copy(), plugins.copy(), wasm)
     clocks(v, dir, plugins, wasm)
 }
 

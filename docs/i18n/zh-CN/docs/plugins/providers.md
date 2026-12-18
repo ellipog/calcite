@@ -134,7 +134,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 当不再有插件替换某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。只是某种类型的包装发生变化时，什么也不会放弃，因为它的 goal 仍在运行。插件给予的效果会保留，与 `/effect give` 相同。
 
-`sense` 和 `act` 可以调用[只读查询服务](services.md)。普通服务返回 `denied`。
+`sense` 可以调用[只读查询服务](services.md)。`act` 还可以调用列在 `act_services` 中的服务，记录和生物指令暂存到 `act` 成功为止。
 
 ### 包装 {#wraps}
 
