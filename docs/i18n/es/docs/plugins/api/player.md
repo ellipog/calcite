@@ -745,3 +745,21 @@ int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t
 | `book` | `bytes` | Un libro escrito como compuesto NBT sin nombre con written_book_content. Las páginas se envían tal como se proporcionan. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_selected_slot
+
+La ranura de la barra rápida que el jugador tiene seleccionada (de 0 a 8, igual que las ranuras de la barra rápida de `player_inventory`).
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: `u32`. El índice de la ranura seleccionada de la barra rápida, de 0 a 8.
