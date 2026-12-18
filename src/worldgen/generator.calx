@@ -44,7 +44,7 @@ import std.math.{PI, sin, cos}
 import std.palette.{Packed, PalettedContainer, Strategy}
 import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, SavedTick}
 import world.biome_palette.{BiomeContainer}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, OCEAN_FLOOR_WG, Section, TerrainEdits, WORLD_SURFACE_WG, hash_u16_section}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, hash_u16_section, hash_u32_section}
 import world.difficulty.{LocalDifficulty, Moon}
 import world.modes.{Difficulty}
 import world.living.{LivingFacts}
@@ -512,8 +512,7 @@ impl TerrainHook {
                 }
             }
             for cell in 0..4096 {
-                let state = u16.try_from(section.block(cell & 15, cell >> 8, (cell >> 4) & 15)) else return none
-                filled.states[i * 4096 + usize.wrap(cell)] = state
+                filled.set_state(i * 4096 + usize.wrap(cell), section.block(cell & 15, cell >> 8, (cell >> 4) & 15))
             }
         }
         for i in 0..upscaled.len() { upscaled[i] = chunk.section(i).biomes() }
@@ -1152,7 +1151,7 @@ fn apply_stage_chunk(f: mut Filled, table: BlockStates, chunk: Chunk, quarts: Li
             for q in 0..64 { edited.push(i32.wrap(noise.get(q >> 4, (q >> 2) & 3, q & 3))) }
         }
         for cell in 0..4096 {
-            f.states[i * 4096 + usize.wrap(cell)] = u16.wrap(section.block(cell & 15, cell >> 8, (cell >> 4) & 15))
+            f.set_state(i * 4096 + usize.wrap(cell), section.block(cell & 15, cell >> 8, (cell >> 4) & 15))
         }
     }
     if not edited.is_empty() and edited != quarts { f.provider_biomes = some(Shared(edited)) }
@@ -3069,6 +3068,9 @@ fn to_chunk_with_lut_pool(table: BlockStates, made: own RegionChunk, biomes: Lis
 }
 
 fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: List<BiomeContainer>, biomes: List<i32>, cache_disk: bool, lut: mut List<u8>) -> Chunk {
+    if f.is_wide() {
+        return to_chunk_wide(table, f, upscaled, biomes, cache_disk)
+    }
     // The sections above the last the chunk kept are only air.
     let count = usize.wrap(f.height) / 16
     let stored = f.states.len() / 4096
@@ -3445,6 +3447,45 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
         chunk.set_section_hashes(hashes_list)
     }
     chunk.prime_finals_flat(table, f.states, non_air)
+    return chunk
+}
+
+fn to_chunk_wide(table: BlockStates, f: Filled, upscaled: List<BiomeContainer>, biomes: List<i32>, cache_disk: bool) -> Chunk {
+    let count = usize.wrap(f.height) / 16
+    let stored = f.wide_states.len() / 4096
+    let strategy = table.block_strategy()
+    let bcount = table.biome_count()
+    var sections = List<Section?>()
+    var empty_biomes = List<u32>()
+    var packed = List<Shared<Packed>?>()
+    var hashes = List<(u64, u64)>()
+    var row: List<u32> = [AIR_STATE; 4096]
+    for s in 0..count {
+        let b = if s < upscaled.len() { upscaled[s].copy() } else { biome_container_from_quarts(biomes, s * 64, bcount) }
+        if s >= stored and b.bits() == 0 {
+            sections.push(none)
+            empty_biomes.push(b.get_at(0))
+        } else {
+            let states = if s < stored {
+                for i in 0..4096usize { row[i] = f.wide_states[s * 4096 + i] }
+                PalettedContainer.from_values(AIR_STATE, strategy, row)
+            } else {
+                PalettedContainer.new(AIR_STATE, strategy)
+            }
+            sections.push(some(Section.from(table, states, b)))
+            empty_biomes.push(0u32)
+        }
+        if cache_disk {
+            packed.push(none)
+            hashes.push(if s < stored { hash_u32_section(f.wide_states, s * 4096) } else { (0u64, 0u64) })
+        }
+    }
+    var chunk = Chunk.of_with_empty(f.min_y, sections, empty_biomes, table)
+    if cache_disk {
+        chunk.set_packed(packed)
+        chunk.set_section_hashes(hashes)
+    }
+    chunk.prime_heightmaps(table, [WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES])
     return chunk
 }
 

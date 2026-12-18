@@ -260,6 +260,7 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `rpc` | 10 | Un cliente del servidor de administración llamó a un método registrado con `rpc_register`. El objetivo es el identificador del método y la entrada es el texto JSON de `params` de la solicitud, vacío si no hay parámetros. El resultado se fija con `invocation_output` como texto JSON. Si no se fija, se devuelve `null`. Un estado negativo devuelve el error -32603 con el texto de salida, de hasta 1 KiB, como `data`. Al igual que un fallo de servicio, no se considera un fallo del plugin. Un pánico o un agotamiento del presupuesto devuelve el mismo error sin `data`. |
 | `callback` | 11 | Una función de retorno de un bloque o tipo de entidad personalizados, según `callbacks`. Se invoca en el plugin que registró el tipo. El objetivo es el identificador de la entrada del registro del tipo. La entrada es el bit `BlockCallback` o `EntityCallback` en un u32 en orden de bytes de menor a mayor, seguido de la disposición que indique la función. Se ejecuta en el hilo del tick, en la región del bloque o la entidad y dentro del presupuesto del tick. `use`, `break` e `interact` se ejecutan al actuar el jugador, el `tick` de una entidad al acabar su turno, y `neighbor`, `place`, `tick` y `random_tick` de un bloque al concluir el paso que los provocó, en el orden en que se produjeron. Puede leer los bloques de su región con `block_get`, `blocks_read` y `world_top_y`. La respuesta puede estar vacía. Para `use` e `interact` puede devolver un byte: 1 indica que el plugin se ocupó de la acción y no se ejecuta el código de la plantilla. Para `neighbor`, `tick`, `random_tick` y `place` puede devolver un u32 en orden de bytes de menor a mayor con un retraso de 1 a 72000 ticks, para programar un tick en esa posición si el bloque sigue en el mismo estado. Cualquier otra respuesta se considera un fallo. Una llamada fallida no hace nada más. |
 | `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto de Strings no confiables). Devuelve un estado, no un paquete. |
+| `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
 
 ### BlockCallback
 
@@ -281,10 +282,10 @@ Las funciones de retorno de un tipo de entidad personalizado, un bit por funció
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `tick` | 1 | Su tick, después del de la plantilla. La entrada es `EntityTickCall`. |
-| `physics` | 2 | Su movimiento y su física. La entrada es `EntityPhysicsCall`. Todavía no se invoca. |
-| `collide` | 4 | Su colisión con otras entidades. La entrada es `EntityCollideCall`. Todavía no se invoca. |
+| `physics` | 2 | Su movimiento y su física. La entrada es `EntityPhysicsCall`. Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. |
+| `collide` | 4 | Su colisión con otras entidades. La entrada es `EntityCollideCall`. Solo notifica solapamientos; no empuja. |
 | `interact` | 8 | La interacción de un jugador con la entidad, antes de la lógica de la plantilla. La entrada es `EntityInteractCall`. |
-| `hurt` | 16 | El daño que recibe. La entrada es `EntityHurtCall`. Todavía no se invoca. |
+| `hurt` | 16 | El daño que recibe. La entrada es `EntityHurtCall`. Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora. |
 
 ### GoalSelector
 
@@ -737,7 +738,7 @@ La función de retorno `interact` de una entidad personalizada, después de los 
 
 ### EntityPhysicsCall
 
-La función de retorno `physics` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 72 bytes, con alineación de 8.
+La función de retorno `physics` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. 72 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -754,7 +755,7 @@ La función de retorno `physics` de una entidad personalizada, después de los 4
 
 ### EntityCollideCall
 
-La función de retorno `collide` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 32 bytes, con alineación de 8.
+La función de retorno `collide` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Solo notifica solapamientos; no empuja. 32 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -765,7 +766,7 @@ La función de retorno `collide` de una entidad personalizada, después de los 4
 
 ### EntityHurtCall
 
-La función de retorno `hurt` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 40 bytes, con alineación de 8.
+La función de retorno `hurt` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora. 40 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
