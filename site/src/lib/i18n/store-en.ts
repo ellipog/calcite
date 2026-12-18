@@ -283,6 +283,10 @@ export interface StudioDict {
 	gallery: string;
 	iconFile: string;
 	imageFile: string;
+	addImages: string;
+	imagesOnly: string;
+	galleryRoom: string;
+	uploadProgress: string;
 	alt: string;
 	mediaUploaded: string;
 	mediaRemoved: string;
@@ -697,6 +701,10 @@ export const STORE_EN: StoreDict = {
 		gallery: 'Gallery',
 		iconFile: 'Icon image',
 		imageFile: 'Image',
+		addImages: 'Choose, drop, or paste images',
+		imagesOnly: 'Use PNG or JPEG images.',
+		galleryRoom: 'Gallery slots available: {n}',
+		uploadProgress: 'Uploading {n} of {total}',
 		alt: 'Alt text',
 		mediaUploaded: 'Uploaded for review',
 		mediaRemoved: 'Removed',
