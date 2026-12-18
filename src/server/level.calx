@@ -306,6 +306,7 @@ struct Columns {
     flat_tick_y_masks: List<u32> = List<u32>()
     flat_tick_mask: u64 = 0u64
     flat_tick_flags_ready: bool = false
+    flat_grass_noop_layer: i32 = -1
     flat_has_fluids: bool = true
     flat_uniform_heights: List<i32> = List<i32>()
     // Per-chunk bitmask: CF_FLAT (1), CF_FLAT_AROUND (2), CF_LIGHT_NON_FLAT (4), CF_LIGHT_MATCHES_FLAT (8), CF_LIVE (16), CF_FULL (32).
@@ -4913,6 +4914,7 @@ impl Level {
         self.columns.flat_tick_y_masks.clear()
         self.columns.flat_tick_mask = if flat.chunk.section_count() <= 64usize { flat.chunk.ticking_mask() } else { 0u64 }
         self.columns.flat_tick_flags_ready = false
+        self.columns.flat_grass_noop_layer = -1
         self.columns.flat_has_fluids = if y1 > y0 { chunk_fluid_sections(flat.chunk, y0, y1 - 1) } else { false }
         var heights = List<i32>()
         for kind in 0..HEIGHTMAP_KINDS {
@@ -8194,6 +8196,75 @@ impl Level {
         return self.has_drops() or self.has_events()
     }
 
+    fn init_flat_tick_flags(mut self, env: Shared<Env>, sec_count: usize) {
+        let n_layers = self.columns.flat_layer_states.len()
+        self.columns.flat_layer_flags.clear()
+        self.columns.flat_layer_flags.reserve(n_layers)
+        for li in 0..n_layers {
+            let st = self.columns.flat_layer_states[li]
+            self.columns.flat_layer_flags.push(if st == AIR_STATE { 0u32 } else { env.value.facts.table.flags(st) })
+        }
+        self.columns.flat_tick_y_masks.clear()
+        self.columns.flat_tick_y_masks.reserve(sec_count)
+        var si: usize = 0
+        while si < sec_count {
+            var ym = 0u32
+            let base = si * 16usize
+            var yl: usize = 0
+            while yl < 16usize and base + yl < n_layers {
+                if (self.columns.flat_layer_flags[base + yl] & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
+                    ym |= 1u32 << u32.wrap(yl)
+                }
+                yl += 1
+            }
+            self.columns.flat_tick_y_masks.push(ym)
+            si += 1
+        }
+        self.columns.flat_grass_noop_layer = -1
+        if let grass_b = env.value.facts.block_named(String("minecraft:grass_block")) {
+            if let dirt_b = env.value.facts.block_named(String("minecraft:dirt")) {
+                var grass_li: i32 = -1
+                var grass_count = 0
+                for li in 0..n_layers {
+                    let st = self.columns.flat_layer_states[li]
+                    if st != AIR_STATE and (self.columns.flat_layer_flags[li] & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
+                        if env.value.facts.block(st) == grass_b and (self.columns.flat_layer_flags[li] & FLUID_RANDOMLY_TICKING) == 0u32 {
+                            grass_li = i32.wrap(li)
+                            grass_count += 1
+                        }
+                    }
+                }
+                if grass_count == 1 and grass_li >= 0 and usize.wrap(grass_li + 1) < n_layers and self.columns.flat_layer_states[usize.wrap(grass_li + 1)] == AIR_STATE {
+                    var any_spread_target = false
+                    var ty = grass_li - 3
+                    while ty <= grass_li + 1 {
+                        if ty >= 0 and usize.wrap(ty) < n_layers {
+                            let tst = self.columns.flat_layer_states[usize.wrap(ty)]
+                            if tst != AIR_STATE and env.value.facts.block(tst) == dirt_b {
+                                let above_li = ty + 1
+                                if above_li < 0 or usize.wrap(above_li) >= n_layers {
+                                    any_spread_target = true
+                                    break
+                                }
+                                let ast = self.columns.flat_layer_states[usize.wrap(above_li)]
+                                let ab = if ast == AIR_STATE { u32.MAX } else { env.value.facts.block(ast) }
+                                if ab != dirt_b and ab != grass_b {
+                                    any_spread_target = true
+                                    break
+                                }
+                            }
+                        }
+                        ty += 1
+                    }
+                    if not any_spread_target {
+                        self.columns.flat_grass_noop_layer = grass_li
+                    }
+                }
+            }
+        }
+        self.columns.flat_tick_flags_ready = true
+    }
+
     fn scan_flat_random_ticks(mut self, ticks: RandomTicks?, env: Shared<Env>?, sec_count: usize, cur_sec: usize, cur_roll: i32, speed: i32, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
         var hit_sec: usize = 0
         var hit_roll = -1
@@ -8205,30 +8276,7 @@ impl Level {
         if let shared = env {
             if ticks != none {
                 if not self.columns.flat_tick_flags_ready {
-                    let n_layers = self.columns.flat_layer_states.len()
-                    self.columns.flat_layer_flags.clear()
-                    self.columns.flat_layer_flags.reserve(n_layers)
-                    for li in 0..n_layers {
-                        let st = self.columns.flat_layer_states[li]
-                        self.columns.flat_layer_flags.push(if st == AIR_STATE { 0u32 } else { shared.value.facts.table.flags(st) })
-                    }
-                    self.columns.flat_tick_y_masks.clear()
-                    self.columns.flat_tick_y_masks.reserve(sec_count)
-                    var si: usize = 0
-                    while si < sec_count {
-                        var ym = 0u32
-                        let base = si * 16usize
-                        var yl: usize = 0
-                        while yl < 16usize and base + yl < n_layers {
-                            if (self.columns.flat_layer_flags[base + yl] & (RANDOMLY_TICKING | FLUID_RANDOMLY_TICKING)) != 0u32 {
-                                ym |= 1u32 << u32.wrap(yl)
-                            }
-                            yl += 1
-                        }
-                        self.columns.flat_tick_y_masks.push(ym)
-                        si += 1
-                    }
-                    self.columns.flat_tick_flags_ready = true
+                    self.init_flat_tick_flags(shared, sec_count)
                 }
                 var rem = if cur_sec < 64usize { self.columns.flat_tick_mask & (~0u64 << u64(cur_sec)) } else { 0u64 }
                 if cur_roll > 0 and cur_sec < sec_count and cur_sec < 64usize {
@@ -8299,11 +8347,20 @@ impl Level {
     ///   the caller must flush before resuming at `(next_sec, next_roll)`.
     /// - `needs_flush == false`: chunk random ticks are finished.
     /// Fast combined precipitation + random-tick roll for untouched flat chunks when untaped.
-    /// Returns `true` iff all `speed` precip rolls and all `speed` random-tick rolls missed with
-    /// zero side effects (advancing `random_slot[0]` and `block_random` identically to Vanilla).
-    pub fn try_fast_flat_chunk_tick(mut self, k: i64, speed: i32, block_random: mut BlockRandom) -> bool {
-        if speed <= 0 or not self.columns.flat_uniform_blocks or not self.columns.flat_tick_flags_ready or self.sections <= 0 or usize.wrap(self.sections) > 64usize or self.random_slot.is_empty() {
+    /// Returns `true` iff all `speed` precip rolls missed and all `speed` random-tick rolls either
+    /// missed or were proven interior grass no-ops (advancing `random_slot[0]`, `block_random`, and
+    /// `asked_chunks` identically to Vanilla).
+    pub fn try_fast_flat_chunk_tick(mut self, pos: ChunkPos, k: i64, speed: i32, env: Shared<Env>?, has_ticks: bool, block_random: mut BlockRandom) -> bool {
+        if speed <= 0 or not self.columns.flat_uniform_blocks or self.sections <= 0 or usize.wrap(self.sections) > 64usize or self.random_slot.is_empty() {
             return false
+        }
+        let sec_count = usize.wrap(self.sections)
+        if not self.columns.flat_tick_flags_ready {
+            if let shared = env {
+                self.init_flat_tick_flags(shared, sec_count)
+            } else {
+                return false
+            }
         }
         let cf = self.columns.cf_get(k)
         if (cf & (CF_FLAT | CF_FULL | CF_LIVE)) != (CF_FLAT | CF_FULL) {
@@ -8327,8 +8384,10 @@ impl Level {
             }
             pr += 1
         }
+        let grass_li = self.columns.flat_grass_noop_layer
+        let grass_fast_ready = has_ticks and grass_li >= 0 and self.terrain == none and self.flat_light_uniform and self.place.darken <= 6 and usize.wrap(grass_li + 1) < self.flat_sky_layers.len() and self.flat_sky_layers[usize.wrap(grass_li + 1)] >= 15u8 and ((cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or ((cf & CF_LIGHT_NON_FLAT) == 0u8 and (cf & CF_FLAT_AROUND) != 0u8))
+        var touched_read = false
         var cur = block_random.value
-        let sec_count = usize.wrap(self.sections)
         var rem = self.columns.flat_tick_mask
         while rem != 0u64 {
             let si = usize.wrap(rem.trailing_zeros())
@@ -8338,21 +8397,47 @@ impl Level {
             rem &= rem - 1u64
             let ym = self.columns.flat_tick_y_masks[si]
             var r = 0
-            if ym == 0u32 {
+            if ym == 0u32 or not has_ticks {
                 while r < speed {
                     cur = cur * 3 + 1013904223
                     r += 1
                 }
             } else {
+                let sec_base = i32.wrap(si) * 16
                 while r < speed {
                     cur = cur * 3 + 1013904223
                     let y_local = ((cur >> 2) >> 16) & 15
                     if (ym & (1u32 << u32.wrap(y_local))) != 0u32 {
-                        return false
+                        let lx = (cur >> 2) & 15
+                        let lz = ((cur >> 2) >> 8) & 15
+                        if grass_fast_ready and sec_base + y_local == grass_li and lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 {
+                            touched_read = true
+                            var g = 0
+                            while g < 4 {
+                                loop {
+                                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                    if u32.wrap(seed >> 17) < 2147483646u32 { break }
+                                }
+                                loop {
+                                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                    if u32.wrap(seed >> 17) < 2147483645u32 { break }
+                                }
+                                loop {
+                                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                    if u32.wrap(seed >> 17) < 2147483646u32 { break }
+                                }
+                                g += 1
+                            }
+                        } else {
+                            return false
+                        }
                     }
                     r += 1
                 }
             }
+        }
+        if touched_read {
+            self.ask_chunk(pos)
         }
         self.random_slot[0].set_raw_seed_untaped(seed)
         block_random.value = cur
@@ -23299,6 +23384,33 @@ impl SpawnLevel for Level {
             return self.columns.flat_layer_states[usize.wrap(ly)]
         }
         return AIR_STATE
+    }
+
+    fn chunk_flat_spawn_info(self, chunk_x: i32, chunk_z: i32, y: i32) -> (bool, u32, i32, i32) {
+        if self.terrain != none or not self.columns.flat_uniform_blocks or not self.flat_light_uniform {
+            return (false, 0u32, 0, 0)
+        }
+        let flat_idx = y - self.min_section * 16
+        if flat_idx < 0 or usize.wrap(flat_idx) >= self.flat_sky_layers.len() {
+            return (false, 0u32, 0, 0)
+        }
+        let k = pack_chunk(chunk_x, chunk_z)
+        let cf = self.columns.cf_get(k)
+        if (cf & (CF_FLAT | CF_LIVE)) != CF_FLAT {
+            return (false, 0u32, 0, 0)
+        }
+        if (cf & CF_LIGHT_MATCHES_FLAT) == 0u8 and not ((cf & CF_LIGHT_NON_FLAT) == 0u8 and (cf & CF_FLAT_AROUND) != 0u8) {
+            return (false, 0u32, 0, 0)
+        }
+        let ly = y - 1 - self.columns.flat_min_y
+        let below = if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() { self.columns.flat_layer_states[usize.wrap(ly)] } else { AIR_STATE }
+        let sky = if self.has_sky { i32(self.flat_sky_layers[usize.wrap(flat_idx)]) } else { 0 }
+        let blk = i32(self.flat_block_layers[usize.wrap(flat_idx)])
+        return (true, below, sky, blk)
+    }
+
+    fn ask_full_read(self, chunk_x: i32, chunk_z: i32) {
+        self.ask_chunk(ChunkPos { x: chunk_x, z: chunk_z })
     }
 
     fn has_no_structure_refs(self, x: i32, z: i32) -> bool {
