@@ -132,7 +132,18 @@ fn run_weight(stem: String) -> u64 {
 // Mode-aware runtime weight overrides (in ms) calibrated from CI and local measurements.
 // Kept separate from `run_weight` so new entries added there continue to merge cleanly
 // and remain honored before prefix fallbacks.
-fn mode_run_weight(stem: String, release: bool) -> u64 {
+fn mode_run_weight(stem: String, release: bool, stack_depth: bool = false) -> u64 {
+    if stack_depth and not release {
+        // Relative costs in the instrumented suite; ordinary debug timings underweight these.
+        let hooked: u64 = match stem {
+            "cal_1795" => 135000,
+            "plugin_service_calls" => 130000,
+            "plugin_goals" => 110000,
+            "plugin_block_break" => 75000,
+            _ => 0,
+        }
+        if hooked > 0 { return hooked }
+    }
     let fixed: u64 = match stem {
         // Split heavy suites: item_save_depth, plugin_homes, plugin_terrain_*, and refs_saved_*.
         "item_save_depth" => if release { 40000 } else { 35000 },
@@ -254,10 +265,10 @@ fn mode_run_weight(stem: String, release: bool) -> u64 {
     return 100
 }
 
-fn test_weight(stem: String, modes: List<bool>) -> u64 {
+fn test_weight(stem: String, modes: List<bool>, stack_depth: bool = false) -> u64 {
     var total: u64 = 0
     for release in modes {
-        total += mode_run_weight(stem.copy(), release)
+        total += mode_run_weight(stem.copy(), release, stack_depth)
     }
     return total
 }
@@ -514,7 +525,7 @@ impl Tally {
 }
 
 /// Discovers all test files in src/test/, sorted by stem.
-fn discover_tests(modes: List<bool>) -> List<TestFile> {
+fn discover_tests(modes: List<bool>, stack_depth: bool = false) -> List<TestFile> {
     let files = match glob(under("src/test/*.calx")) {
         ok(f) => f,
         err(e) => die("run: listing the tests: {e}"),
@@ -529,7 +540,7 @@ fn discover_tests(modes: List<bool>) -> List<TestFile> {
         let rel = "src/test/{file}"
         let text = read(rel.copy())
         let is_pub = has_public_main(text)
-        out.push(TestFile { stem: stem.copy(), rel: rel, weight: test_weight(stem, modes), is_pub: is_pub })
+        out.push(TestFile { stem: stem.copy(), rel: rel, weight: test_weight(stem, modes, stack_depth), is_pub: is_pub })
     }
     out.sort_by(|a, b| a.stem.cmp(b.stem))
     return out
@@ -732,6 +743,8 @@ struct Args {
     mode: String = "both"
     /// Always use the unified suite binary even for a few named tests.
     suite: bool = false
+    /// Use runtime weights measured with stack instrumentation.
+    stack_depth: bool = false
     /// Use an already-built unified suite binary instead of building it (requires a single --mode).
     prebuilt_suite: String?
     /// Build unified CI binary including server, swarm, and rig adapter roles.
@@ -854,7 +867,7 @@ fn split_bin(t: TestFile, groups: Map<String, String>, server_bin: String, unit_
 
 /// Turns tests (heaviest first) into worker tasks: heavy suite tests alone, light ones batched up
 /// to `batch_limit` with others on the same suite binary, and `calx run` tests (bin "") alone.
-fn build_tasks(tests: List<TestFile>, bins: List<String>, release: bool) -> List<RunTask> {
+fn build_tasks(tests: List<TestFile>, bins: List<String>, release: bool, stack_depth: bool = false) -> List<RunTask> {
     let batch_limit: usize = 10
     var tasks: List<RunTask> = []
     var order: List<String> = []
@@ -865,7 +878,7 @@ fn build_tasks(tests: List<TestFile>, bins: List<String>, release: bool) -> List
         let item = RunItem { label: t.rel.copy(), stem: t.stem.copy(), rel: t.rel.copy() }
         if bin.is_empty() {
             tasks.push(RunTask { items: [item], release: release, suite_bin: String() })
-        } else if mode_run_weight(t.stem.copy(), release) >= 5000 {
+        } else if mode_run_weight(t.stem.copy(), release, stack_depth) >= 5000 {
             tasks.push(RunTask { items: [item], release: release, suite_bin: bin })
         } else {
             if not batches.contains(bin) {
@@ -1017,6 +1030,28 @@ fn ci_shards_cover_each_test_once() {
     remove_dir_all(dir)!
 }
 
+@test
+fn stack_depth_distributes_the_slowest_instrumented_tests() {
+    let slow: List<String> = ["cal_1795", "plugin_service_calls", "plugin_goals", "plugin_block_break"]
+    let tests = discover_tests([false], true)
+    var seen = Set<String>()
+    for k in 1..4 {
+        let args = Args.parse_from(["--mode", "debug", "--stack-depth", "--shard", "{k}/3"])!
+        let (_, _, _, mine) = select_shard(args, tests, true)
+        let heavy = mine.filter(|t| slow.contains(t.stem))
+        assert(heavy.len() > 0 and heavy.len() <= 2, "{heavy.len()} slow stack tests on shard {k}")
+        let bins = heavy.map(|_| String("suite"))
+        let tasks = build_tasks(heavy, bins, false, true)
+        for task in tasks {
+            assert(task.items.len() == 1)
+            let stem = task.items[0].stem.copy()
+            assert(not seen.contains(stem), "{stem} in multiple stack shards")
+            seen.insert(stem)
+        }
+    }
+    assert(seen.len() == slow.len())
+}
+
 pub fn main() {
     let args = Args.parse()
     let modes = parse_modes(args.mode)
@@ -1046,7 +1081,7 @@ pub fn main() {
     let at_once = (args.jobs ?? usize(unsafe { processors() }).min(16)).max(1)
     var tally = Tally { passes: 0, fails: 0 }
     let start = unsafe { Instant.now() }
-    let all_tests = discover_tests(modes)
+    let all_tests = discover_tests(modes, args.stack_depth)
     let (k, n, filtered, mine) = select_shard(args, all_tests, modes.any(|r| not r))
     let groups = if split or not ci_group.is_empty() { classify_all_test_groups() } else { Map<String, String>() }
 
@@ -1159,8 +1194,8 @@ pub fn main() {
 
         var mode_mine = mine.copy()
         mode_mine.sort_by(|a, b| {
-            let wa = mode_run_weight(a.stem.copy(), release)
-            let wb = mode_run_weight(b.stem.copy(), release)
+            let wa = mode_run_weight(a.stem.copy(), release, args.stack_depth)
+            let wb = mode_run_weight(b.stem.copy(), release, args.stack_depth)
             if wa != wb { wb.cmp(wa) } else { a.stem.cmp(b.stem) }
         })
         var run_tests: List<TestFile> = []
@@ -1183,7 +1218,7 @@ pub fn main() {
                 run_bins.push(String())
             }
         }
-        let tasks = build_tasks(run_tests, run_bins, release)
+        let tasks = build_tasks(run_tests, run_bins, release, args.stack_depth)
 
         if not tasks.is_empty() {
             let queue = Receiver<RunTask>()
