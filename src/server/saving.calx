@@ -36,19 +36,28 @@ import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached}
 import server.entity_io.{EntityGate}
+import server.player_save.{PlayerSaveSnap, build_player_tag}
 import storage.chunk.{SaveCache}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.world.{gzipped, join, replace_file, save_level_bytes_checked, save_level_in_checked}
+import world.advancements.{Advancements, PlayerAdvancements, TimeOffsets}
 import world.pos.{ChunkPos}
+import world.stats.{PlayerStats}
 
 /// Something to save.
 pub enum Save {
     /// A player's data, `players/data/<uuid>.dat`: their UUID, their name as the lines name them,
     /// and the compound.
     Player(Uuid, String, Tag)
+    /// A player's snapshot serialized to NBT on the saver worker thread.
+    PlayerSnap(Uuid, String, Box<PlayerSaveSnap>)
+    /// A player's statistics snapshot serialized to JSON on the saver worker thread.
+    StatsSnap(Uuid, ProgressFiles, String, Box<PlayerStats>)
+    /// A player's advancements snapshot serialized to JSON on the saver worker thread.
+    AdvancementsSnap(Uuid, ProgressFiles, String, Box<PlayerAdvancements>, Shared<Advancements>)
     /// The world's `level.dat`: its `Data`.
     Level(Tag)
     /// The world's saved data of the type `id`, in its `data` folder: its `data`.
@@ -665,6 +674,18 @@ impl Saver {
                 let key = inside(self.world, join(self.players.folder, "{id.to_string()}.dat")) else return none
                 return some((key, tick, gzipped(data)))
             },
+            Save.PlayerSnap(id, _, snap) => {
+                let key = inside(self.world, join(self.players.folder, "{id.to_string()}.dat")) else return none
+                return some((key, tick, gzipped(build_player_tag(snap.value))))
+            },
+            Save.StatsSnap(_, files, file, stats) => {
+                let key = inside(self.world, file) else return none
+                return some((key, tick, files.text(stats.value.to_json()).to_bytes()))
+            },
+            Save.AdvancementsSnap(_, files, file, adv, tree) => {
+                let key = inside(self.world, file) else return none
+                return some((key, tick, files.text(adv.value.to_json(tree.value, TimeOffsets.Local)).to_bytes()))
+            },
             Save.Level(data) => {
                 var root = JavaHashMap<String, Tag>()
                 root.insert(String("Data"), data.copy())
@@ -762,6 +783,30 @@ fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, 
             }
             return players.save_checked(id, name, data, mut lines)
         },
+        Save.PlayerSnap(id, name, snap) => {
+            if let bytes = pre_encoded {
+                return players.save_bytes_checked(id, name, bytes, mut lines)
+            }
+            return players.save_checked(id, name, build_player_tag(snap.value), mut lines)
+        },
+        Save.StatsSnap(_, files, path, stats) => {
+            let before = lines.len()
+            if let bytes = pre_encoded {
+                files.save_bytes(path, bytes, mut lines)
+            } else {
+                files.save(path, stats.value.to_json(), mut lines)
+            }
+            return lines.len() == before
+        },
+        Save.AdvancementsSnap(_, files, path, adv, tree) => {
+            let before = lines.len()
+            if let bytes = pre_encoded {
+                files.save_bytes(path, bytes, mut lines)
+            } else {
+                files.save(path, adv.value.to_json(tree.value, TimeOffsets.Local), mut lines)
+            }
+            return lines.len() == before
+        },
         Save.Level(data) => {
             if let bytes = pre_encoded {
                 return save_level_bytes_checked(world, bytes, mut lines)
@@ -856,6 +901,9 @@ fn write_plugin_file(world: String, loc: Locale, key: String, bytes: own List<u8
 fn file_key(save: Save) -> String {
     return match save {
         Save.Player(id, _, _) => "player {id.to_string()}",
+        Save.PlayerSnap(id, _, _) => "player {id.to_string()}",
+        Save.StatsSnap(_, _, path, _) => "progress {path}",
+        Save.AdvancementsSnap(_, _, path, _, _) => "progress {path}",
         Save.Level(_) => String("level"),
         Save.Data(id, _) => "data {id.to_string()}",
         Save.DimensionData(dim, id, _) => "dimension {dim.to_string()} {id.to_string()}",
@@ -997,7 +1045,10 @@ fn inside(world: String, file: String) -> String? {
 fn save_player_id(save: Save) -> Uuid? {
     return match save {
         Save.Player(id, _, _) => some(id),
+        Save.PlayerSnap(id, _, _) => some(id),
         Save.Progress(id, _, _, _) => some(id),
+        Save.StatsSnap(id, _, _, _) => some(id),
+        Save.AdvancementsSnap(id, _, _, _, _) => some(id),
         _ => none,
     }
 }
@@ -1005,6 +1056,24 @@ fn save_player_id(save: Save) -> Uuid? {
 fn save_legacy_progress_path(save: Save) -> String? {
     return match save {
         Save.Progress(id, _, path, _) => {
+            let norm = path.replace("\\", "/")
+            let file = "{id.to_string()}.json"
+            if norm == file or norm.ends_with("/{file}") {
+                none
+            } else {
+                some(norm)
+            }
+        },
+        Save.StatsSnap(id, _, path, _) => {
+            let norm = path.replace("\\", "/")
+            let file = "{id.to_string()}.json"
+            if norm == file or norm.ends_with("/{file}") {
+                none
+            } else {
+                some(norm)
+            }
+        },
+        Save.AdvancementsSnap(id, _, path, _, _) => {
             let norm = path.replace("\\", "/")
             let file = "{id.to_string()}.json"
             if norm == file or norm.ends_with("/{file}") {

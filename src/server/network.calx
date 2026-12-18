@@ -203,6 +203,7 @@ import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
+import server.player_save.{PlayerSaveSnap}
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
@@ -11435,6 +11436,117 @@ impl Network {
         return player_tag(con.player, id, dimension, ridden, self.saved_root_vehicle(con), book, self.saved_pearls(con))
     }
 
+    fn player_save_snap(self, con: Connection, id: Uuid) -> PlayerSaveSnap {
+        let d = con.player.dim
+        let dimension = self.world.dims[d].id.to_string()
+        var ridden: (f64, f64)? = none
+        if let v = con.player.vehicle {
+            if d < self.entities.len() {
+                if let cx_eb = self.entities[d] {
+                    let es = cx_eb.value else panic("empty es")
+                    if let (vx, _, vz) = es.list.place(v) {
+                        ridden = some((vx, vz))
+                    }
+                }
+            }
+        }
+        let (px, pz) = ridden ?? (con.player.x, con.player.z)
+        var pending = con.player.pending_returns.copy()
+        if let items = self.packet_items {
+            if items.has_custom_components() {
+                for stack in menu_drops(con.player) {
+                    if not self.can_drop(stack) {
+                        pending.push(bundle_unmarked(stack).0)
+                    }
+                }
+            }
+        }
+        let empty_inv = con.player.inventory.items_mask == 0u64 and con.player.inventory.equip_mask == 0u32
+        let has_recipes = self.world.recipes != none
+        let empty_book = con.player.recipe_book.is_empty_book()
+        return PlayerSaveSnap {
+            id: id,
+            dimension: dimension,
+            px: px,
+            py: con.player.y,
+            pz: pz,
+            vx: con.player.vx,
+            vy: con.player.vy,
+            vz: con.player.vz,
+            y_rot: con.player.y_rot,
+            x_rot: con.player.x_rot,
+            fall: con.player.fall,
+            fire: con.player.fire,
+            on_ground: con.player.on_ground,
+            invulnerable: con.player.invulnerable,
+            portal_cooldown: con.player.portal_cooldown,
+            invulnerable_time: con.player.invulnerable_time,
+            hurt_time: con.player.hurt_time,
+            death_time: con.player.death_time,
+            impulse_grace: con.player.impulse_grace,
+            impulse_at: con.player.impulse_at,
+            selected: con.player.selected,
+            sleep_counter: con.player.sleep_counter,
+            sleeping: con.player.sleeping,
+            hurt_by_player: con.player.hurt_by_player,
+            hurt_by_player_memory: con.player.hurt_by_player_memory,
+            hurt_by_mob_uuid: con.player.hurt_by_mob_uuid,
+            hurt_by_mob_age: con.player.own_ticks - con.player.hurt_by_mob_stamp,
+            silent: con.player.entity_data.flag(SILENT),
+            no_gravity: con.player.entity_data.flag(NO_GRAVITY),
+            fall_flying: i32(con.player.entity_data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0,
+            air: con.player.entity_data.number(AIR_SUPPLY),
+            ticks_frozen: con.player.entity_data.number(TICKS_FROZEN),
+            health: con.player.entity_data.float(HEALTH),
+            absorption: con.player.entity_data.float(ABSORPTION),
+            score: con.player.entity_data.number(SCORE),
+            status: con.player.status,
+            effects: if con.player.effects.list.is_empty() { none } else { some(con.player.effects.copy()) },
+            inventory: if empty_inv { none } else { some(con.player.inventory.copy()) },
+            ender: if con.player.ender.is_empty() { none } else { some(con.player.ender.copy()) },
+            attributes: con.player.attributes.copy(),
+            abilities: con.player.abilities,
+            last_death: con.player.last_death.copy(),
+            warden_tracker: con.player.warden_tracker,
+            mode: con.player.mode.id(),
+            previous_mode: match con.player.previous_mode { some(pm) => some(pm.id()), none => none },
+            seen_credits: con.player.seen_credits,
+            entered_nether: con.player.entered_nether,
+            blast_at: con.player.blast_at,
+            root_vehicle: self.saved_root_vehicle(con),
+            recipe_book: if has_recipes and not empty_book { some(con.player.recipe_book.copy()) } else { none },
+            recipes: if has_recipes and not empty_book { self.world.recipes.copy() } else { none },
+            has_recipes: has_recipes,
+            respawn_tag: match con.player.respawn { some(r) => some(r.tag()), none => none },
+            extra_fall_particles: con.player.extra_fall_particles,
+            raid_omen_at: con.player.raid_omen_at,
+            pearls: self.saved_pearls(con),
+            post_effects: con.player.post_effects.copy(),
+            shoulder_left: con.player.shoulder_left.copy(),
+            shoulder_right: con.player.shoulder_right.copy(),
+            kept_data: con.player.data.copy(),
+            pending_returns: pending,
+        }
+    }
+
+    fn push_deferred_player_saves(self, con: Connection, stats: PlayerStats, progress: bool, out: mut List<Save>) {
+        let p = con.profile else return
+        let snap = self.player_save_snap(con, p.id)
+        out.push(Save.PlayerSnap(p.id, p.name.copy(), Box(snap)))
+        if not progress {
+            return
+        }
+        if let files = self.stats_files {
+            let path = if stats.file.is_empty() { files.file(p.id.to_string()) } else { stats.file.copy() }
+            out.push(Save.StatsSnap(p.id, files.copy(), path, Box(stats.copy())))
+        }
+        if let a = self.world.advancements {
+            if let files = self.progress_files {
+                out.push(Save.AdvancementsSnap(p.id, files.copy(), files.file(p.id.to_string()), Box(con.player.advancements.copy()), a.copy()))
+            }
+        }
+    }
+
     // What `save_player_as` saves of `con`'s player, in order: their data, then, with
     // `progress`, their statistics and their advancements.
     fn player_saves(self, con: Connection, stats: PlayerStats, progress: bool) -> Deque<Save> {
@@ -11925,13 +12037,15 @@ impl Network {
             if not self.playing(i) {
                 continue
             }
+            if let cx_cb_sh = mut self.connections[i] {
+                if let con_sh = mut cx_cb_sh.value {
+                    con_sh.player.attributes.share_instances()
+                }
+            }
             if let cx_cb_11888 = self.connections[i] {
                 let con = cx_cb_11888.value else panic("empty conn")
                 let progress = all_progress or journal_progress_due(con.accepted, prev_slot, cur_slot, progress_shares)
-                var more = self.player_saves(con, con.player.stats, progress)
-                while let s = more.pop_first() {
-                    saves.push(s)
-                }
+                self.push_deferred_player_saves(con, con.player.stats, progress, mut saves)
             }
         }
         self.journal_level_saves(mut saves)
