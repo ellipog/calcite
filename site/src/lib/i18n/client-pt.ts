@@ -195,6 +195,12 @@ export const CLIENT_PT: ClientDict = {
 	downloads: {
 		thisMachine: 'este computador',
 		minecraft: 'Minecraft',
+		lastUpdated: 'Última atualização: {date}',
+		updateDateUnknown: 'Data de atualização desconhecida',
+		maintenanceOnly: 'Apenas correções',
+		noLongerSupported: 'Sem suporte',
+		maintenanceVersionNote: 'Esta versão só recebe correções. As versões mais recentes são mais rápidas.',
+		unsupportedVersionNote: 'Esta versão não recebe mais atualizações. As versões mais recentes são mais rápidas.',
 		system: 'Sistema',
 		architecture: 'Arquitetura',
 		appleSilicon: 'Apple Silicon',

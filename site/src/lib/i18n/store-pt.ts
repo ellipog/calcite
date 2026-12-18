@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_PT: StoreDict = {
 	meta: { title: 'Loja de plugins', description: 'Plugins e ports de mods para servidores Calcite.' },
 	tabs: { plugins: 'Plugins', ports: 'Ports de mods', label: 'Seções do diretório' },
-	creators: { title: 'Criadores', project: '1 projeto', projects: '{n} projetos', downloads: 'Downloads', website: 'Site', discord: 'Discord', x: 'X', unnamed: 'Criador' },
+	creators: { empty: 'Ainda não há criadores com projetos publicados', noProjects: 'Ainda não há plugins publicados', title: 'Criadores', project: '1 projeto', projects: '{n} projetos', downloads: 'Downloads', website: 'Site', discord: 'Discord', x: 'X', unnamed: 'Criador' },
 	search: { label: 'Pesquisar', plugins: 'Pesquisar plugins', ports: 'Pesquisar ports de mods', one: '{n} resultado', many: '{n} resultados' },
 	featured: {
 		plugins: 'Plugins em destaque',
@@ -20,6 +20,7 @@ export const STORE_PT: StoreDict = {
 	},
 	browse: {
 		heading: 'Explorar',
+		loading: 'Carregando…',
 		results: 'Resultados',
 		saved: 'Salvos',
 		filters: 'Filtros',
@@ -43,6 +44,7 @@ export const STORE_PT: StoreDict = {
 	card: { downloads: 'Downloads', save: 'Salvar', saved: 'Salvo', unsave: 'Remover dos salvos', saveNamed: 'Salvar {name}', more: '+{n} mais', less: 'Menos' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { unofficial: 'Não oficial', confirmed: 'Oficial confirmado' },
+	byline: 'Plugins e ports de mods de {name}.',
 	badges: {
 		'WASM Sandboxed': 'WASM em sandbox',
 		'Safe Native Calx': 'Calx nativo seguro',
@@ -84,6 +86,7 @@ export const STORE_PT: StoreDict = {
 		console: 'Console do servidor',
 		version: 'Versão do plugin',
 		install: 'Instalar',
+		downloadBundle: 'Baixar .calcite',
 		updateAll: 'Atualizar todos os plugins',
 		copy: 'copiar',
 		copied: 'copiado',
@@ -97,9 +100,9 @@ export const STORE_PT: StoreDict = {
 			'Trusted Native': 'Código nativo que usa Calx inseguro ou bibliotecas C. Pode fazer tudo o que o processo do servidor pode.',
 			'Verified CI Build': 'O diretório verificou o commit de origem e o fluxo de build.',
 		},
-		trustNative: 'Para carregar código nativo, adicione {id} a {setting} somente se confiar neste binário.',
+		trustNative: 'O código nativo roda sem isolamento. Adicione {id} a {setting} somente se confiar neste binário, por exemplo, quando require-trusted-plugins estiver habilitado.',
 		capabilities: 'Capacidades',
-		grant: '(no WASM exige permissão)',
+		grant: '(exige permissão para plugins fora da lista de confiança)',
 	},
 	capabilities: {
 		events: 'Reage a eventos do jogo',
@@ -160,6 +163,8 @@ export const STORE_PT: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: 'Mídia aguardando revisão',
+		noMedia: 'Nenhuma mídia pendente',
 		title: 'Administração da loja',
 		nav: 'Administração da loja',
 		reviews: 'Revisões',
@@ -306,6 +311,9 @@ export const STORE_PT: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'Entrar com GitHub',
+		publishPlugin: 'Publicar um plugin',
+		publishFirst: 'Publique seu primeiro plugin',
 		title: 'Estúdio de criadores',
 		nav: 'Estúdio de criadores',
 		projects: 'Projetos',
@@ -339,6 +347,10 @@ export const STORE_PT: StoreDict = {
 		gallery: 'Galeria',
 		iconFile: 'Imagem do ícone',
 		imageFile: 'Imagem',
+		addImages: 'Selecione, arraste ou cole imagens',
+		imagesOnly: 'Use imagens PNG ou JPEG.',
+		galleryRoom: 'Espaços disponíveis: {n}',
+		uploadProgress: 'Enviando {n} de {total}',
 		alt: 'Texto alternativo',
 		mediaUploaded: 'Enviado para análise',
 		mediaRemoved: 'Removido',
@@ -434,6 +446,8 @@ export const STORE_PT: StoreDict = {
 			revoke: 'Revogar',
 			confirmRevoke: 'Revogar chave',
 			keyIssued: 'Chave criada',
+			revealKey: 'Mostrar',
+			hideKey: 'Ocultar',
 			keyRevoked: 'Chave revogada',
 			tools: 'Ferramentas',
 			required: 'Argumentos obrigatórios',

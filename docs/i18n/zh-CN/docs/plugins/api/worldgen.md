@@ -134,7 +134,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 ## worldgen_density
 
-对指定方块采样原版或数据包的密度函数，供基于原版噪声的生成器使用。
+使用正在生成的维度中由种子初始化的采样器，在指定方块处对原版或数据包的密度函数采样。此操作不会推进阶段的随机数流。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

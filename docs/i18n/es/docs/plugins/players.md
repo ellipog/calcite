@@ -90,6 +90,10 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 
 Aún no están en el host: `player_kick`. Devuelve `unsupported`.
 
+## Bloqueos de jugadores {#player-bans}
+
+En comandos globales y callbacks programados, `moderation` permite usar `player_ban_create` para bloquear a un jugador por UUID. Tras vencer un bloqueo temporal, el primer intento de conexión pasa a las demás comprobaciones de acceso. Usa `player_ban_read` para consultar el bloqueo activo y `player_ban_pardon` con su identificador de entrada para retirarlo solo si sigue siendo el mismo.
+
 ## Equipos, prefijos y niveles de operador {#teams-prefixes-and-operator-levels}
 
 Funcionan en una región o en la instancia global, con cualquier jugador conectado.

@@ -90,6 +90,10 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 
 Ainda não estão no host: `player_kick`. Ela retorna `unsupported`.
 
+## Banimentos de jogadores {#player-bans}
+
+Em comandos globais e callbacks agendados, `moderation` permite usar `player_ban_create` para banir um jogador pelo UUID. Depois que um banimento temporário expira, a primeira tentativa de conexão segue para as demais verificações de acesso. Use `player_ban_read` para consultar o banimento ativo e passe o token da entrada a `player_ban_pardon` para removê-lo apenas se ainda for o mesmo banimento.
+
 ## Times, prefixos e níveis de operador {#teams-prefixes-and-operator-levels}
 
 Estas funcionam em uma região ou na instância global, com qualquer jogador online.

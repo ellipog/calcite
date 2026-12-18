@@ -134,7 +134,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_density
 
-Muestrea una función de densidad de vanilla o de un paquete de datos en un bloque, para generadores que se basan en el ruido de vanilla.
+Muestrea una función de densidad de vanilla o de un paquete de datos en un bloque con el muestreador inicializado con la semilla de la dimensión que se está generando. No avanza la secuencia aleatoria de la etapa.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

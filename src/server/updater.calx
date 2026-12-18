@@ -9,18 +9,19 @@
 /// extracting or swapping the binary.
 module server.updater
 
-import plugin.bundle.{Artifact, Kind, discover, wasm_bytes}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
+import plugin.bundle.{Artifact, Kind, discover, target as plugin_target, wasm_bytes}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
-import plugin.directory_index.{Directory, Index, VerifiedFile, official_directory}
-import plugin.directory_review.{submission}
+import plugin.directory_index.{Directory, Index, Release, VerifiedFile, official_directory}
+import plugin.directory_review.{ReleaseVersion, submission}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
 import plugin.directory_store.{ReleasePin}
 import plugin.loader.{PluginHost, Settings, made_manifest}
-import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
+import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget, api_of, id_problem}
 import plugin.wasm.{wasmtime_version as pinned_wasmtime_version}
 import plugin.wasm_capi.{compile_probe}
 import plugin.wasm_sidecar.{library_name}
-import protocol.ids.{game_version}
+import protocol.ids.{PROTOCOL_VERSION, game_version}
 import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_legacy_target, is_release_build, short_commit}
 import server.i18n.{
     Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
@@ -30,6 +31,8 @@ import server.i18n.{
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_withdrawn,
+    updater_plugin_incompatible, updater_plugin_install_usage, updater_plugin_official_required, updater_plugin_search_empty, updater_plugin_search_results,
+    updater_plugin_unknown, updater_plugin_version_unknown, updater_plugin_installed,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
     updater_plugins_install_failed, updater_plugins_installed, updater_plugins_recovery,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
@@ -1519,6 +1522,8 @@ pub fn decode_pending_update(line: String) -> StagedUpdate? {
 pub enum UpdateMsg {
     CheckUpdate
     CheckUpgrade
+    SearchPlugins(String, u64)
+    InstallPlugin(String, u64)
     ApplyUpdate { tag: String, include_plugins: bool, force: bool }
     ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
     Rollback
@@ -1530,6 +1535,7 @@ pub enum UpdateMsg {
 /// Events sent back from the background `Updater` worker to the server main loop.
 pub enum UpdateEvent {
     Log(Level, String)
+    PluginLog(Level, String, u64)
     ReadyHotRestart { tag: String, commit: String, auto: bool }
     ReadyColdPluginUpdate { tag: String, commit: String, with_binary: bool }
     ReadyColdUpgrade { target_version: String, tag: String, reason: String }
@@ -1594,6 +1600,7 @@ struct UpdaterWorker {
     release: Sender<bool>
     staged_tag: String = String()
     staged_commit: String = String()
+    plugin_client: u64 = 0
 }
 
 @handle
@@ -1611,10 +1618,29 @@ impl PluginDownloads {
     }
 }
 
+fn plugin_compatible(release: Release, minecraft: String) -> bool {
+    let api = (release.entry.get(String("api_version")) ?? Json.Null).as_str() ?? String()
+    let (major, minor) = match api_of(api) { ok(v) => v, err(_) => return false }
+    if major != ABI_MAJOR or minor > ABI_MINOR { return false }
+    let targets = release.entry.get(String("targets")) ?? Json.Null
+    if targets.get(plugin_target()) == none and targets.get(String("plugin.wasm")) == none { return false }
+    let Json.Array(rows) = release.entry.get(String("compatibility")) ?? Json.Null else return false
+    for row in rows {
+        if (row.get(String("mc_version")) ?? Json.Null).as_str() == some(minecraft.copy()) and row.get(String("protocol")) == some(Json.Int(i64(PROTOCOL_VERSION))) {
+            return true
+        }
+    }
+    return false
+}
+
 impl UpdaterWorker {
     fn log(self, level: Level, msg: String) {
         var o = self.out.copy()
-        o.send(UpdateEvent.Log(level, msg.copy()))
+        if self.plugin_client == 0 {
+            o.send(UpdateEvent.Log(level, msg.copy()))
+        } else {
+            o.send(UpdateEvent.PluginLog(level, msg.copy(), self.plugin_client))
+        }
     }
 
     // Says what an update did with the Wasmtime library: put the release's in, or, for a release
@@ -1741,12 +1767,96 @@ impl UpdaterWorker {
         return downloads
     }
 
-    fn apply_plugins(self, blobs: PluginDownloads, with_binary: bool) -> bool {
+    fn command_index(self) -> (Index, Source) ! String {
+        let loc = self.setup.locale
+        let directory = match self.plugin_directory() {
+            ok(d) => d,
+            err(p) => fail updater_plugins_setting_stopped(loc, p.words(loc)),
+        }
+        if directory.id != official_directory().id {
+            fail updater_plugin_official_required(loc)
+        }
+        let index = match self.plugin_index(directory.copy()) {
+            ok(i) => i,
+            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
+        let source = match Source.new(self.setup.plugin_source.copy()) {
+            ok(s) => s,
+            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
+        return (index, source)
+    }
+
+    fn search_plugins(self, query: String) ! String {
+        let (index, _) = try self.command_index()
+        let needle = query.trim().to_lower_root()
+        var latest = LinkedMap<String, Release>()
+        for release in index.releases() {
+            let order = if let prior = latest.find(release.id) { prior.order } else { 0 }
+            if release.order > order {
+                latest.insert(release.id.copy(), release.copy())
+            }
+        }
+        var matches = List<String>()
+        for (_, release) in latest {
+            let name = (release.entry.get(String("name")) ?? Json.Null).as_str() ?? release.id.copy()
+            if release.id.contains(needle.copy()) or name.to_lower_root().contains(needle.copy()) {
+                matches.push("{release.id}@{release.version}: {name}")
+                if matches.len() == 10 { break }
+            }
+        }
+        let loc = self.setup.locale
+        self.log(Level.Info, if matches.is_empty() { updater_plugin_search_empty(loc) } else { updater_plugin_search_results(loc, matches.join(", ")) })
+    }
+
+    fn requested_plugin(self, wanted: String) -> PluginDownloads ! String {
+        let loc = self.setup.locale
+        let parts = wanted.trim().split("@")
+        if parts.is_empty() { fail updater_plugin_install_usage(loc) }
+        let id = parts[0].copy()
+        if parts.len() > 2 or id_problem(id.copy()) != none {
+            fail updater_plugin_install_usage(loc)
+        }
+        let version = if parts.len() == 2 {
+            let parsed = ReleaseVersion.parse(parts[1].copy()) else fail updater_plugin_install_usage(loc)
+            some(parsed.text())
+        } else { none }
+        let (index, source) = try self.command_index()
+        var known = false
+        var version_known = false
+        var best: Release? = none
+        for release in index.releases() {
+            if release.id != id { continue }
+            known = true
+            if version != none and version != some(release.version.copy()) { continue }
+            version_known = true
+            if plugin_compatible(release.copy(), self.setup.current_version.copy()) and release.order > (best?.order ?? 0) {
+                best = some(release.copy())
+            }
+        }
+        if not known { fail updater_plugin_unknown(loc, id) }
+        if not version_known { fail updater_plugin_version_unknown(loc, wanted) }
+        let release = best else fail updater_plugin_incompatible(loc, wanted, self.setup.current_version.copy())
+        var downloads = PluginDownloads {}
+        downloads.dir = match temp_dir() {
+            ok(dir) => dir,
+            err(e) => fail updater_plugins_install_failed(loc, "{e}"),
+        }
+        let part = path.join(downloads.dir.copy(), "{release.sha256}.part")
+        match stage_plugin_release(source, index, release, part) {
+            ok(blob) => downloads.files.push(blob),
+            err(p) => fail updater_plugins_install_failed(loc, p.words(loc)),
+        }
+        return downloads
+    }
+
+    fn apply_plugins(self, blobs: PluginDownloads, with_binary: bool, new_only: bool = false) -> bool {
         let loc = self.setup.locale
         let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
-        match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary) {
+        match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
             ok(installed) => {
-                self.log(Level.Info, updater_plugins_installed(loc, installed.ids.join(", "), installed.snapshot))
+                let ids = installed.ids.join(", ")
+                self.log(Level.Info, if new_only { updater_plugin_installed(loc, ids, installed.snapshot) } else { updater_plugins_installed(loc, ids, installed.snapshot) })
                 return true
             },
             err(e) => {
@@ -1759,9 +1869,9 @@ impl UpdaterWorker {
         }
     }
 
-    fn apply_plugins_only(mut self, blobs: PluginDownloads) {
+    fn apply_plugins_only(mut self, blobs: PluginDownloads, new_only: bool = false) {
         let with_binary = not self.staged_tag.is_empty()
-        if self.apply_plugins(blobs, with_binary) {
+        if self.apply_plugins(blobs, with_binary, new_only: new_only) {
             let tag = if with_binary { self.staged_tag.copy() } else if self.setup.current_tag.is_empty() { String("plugins") } else { self.setup.current_tag.copy() }
             let commit = if with_binary { self.staged_commit.copy() } else { self.setup.current_commit.copy() }
             self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: tag, commit: commit, with_binary: with_binary })
@@ -2147,6 +2257,14 @@ impl UpdaterWorker {
             return
         }
         match msg {
+            UpdateMsg.InstallPlugin(wanted, client) => {
+                self.plugin_client = client
+                match self.requested_plugin(wanted) {
+                    ok(blobs) => self.apply_plugins_only(blobs, new_only: true),
+                    err(e) => self.log(Level.Error, e),
+                }
+                self.plugin_client = 0
+            },
             UpdateMsg.ApplyUpdate { tag, include_plugins, force } => self.handle_apply_update(tag, include_plugins, force, auto),
             UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => self.handle_apply_upgrade(target_version, backup, include_plugins, force),
             UpdateMsg.Rollback => self.handle_rollback(),
@@ -2198,6 +2316,11 @@ impl Task for UpdaterWorker {
                 UpdateMsg.SetLocale(loc) => me.setup.locale = loc,
                 UpdateMsg.CheckUpdate => me.handle_check_update(false),
                 UpdateMsg.CheckUpgrade => me.handle_check_upgrade(),
+                UpdateMsg.SearchPlugins(query, client) => {
+                    me.plugin_client = client
+                    if let err(e) = me.search_plugins(query) { me.log(Level.Error, e) }
+                    me.plugin_client = 0
+                },
                 UpdateMsg.RememberStaged { tag, commit } => {
                     me.staged_tag = tag
                     me.staged_commit = commit

@@ -9,6 +9,7 @@ import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { useStore } from './context';
 import { Icon } from './icons';
+import { StoreImage } from './store-image';
 
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
 
@@ -49,7 +50,7 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 			}}
 		>
 			{/* eslint-disable-next-line @next/next/no-img-element */}
-			<img alt={shot.alt} src={shot.url} />
+			<img alt={shot.alt} src={shot.url} width={shot.width} height={shot.height} />
 			<footer>
 				<button type="button" className="btn" onClick={() => setI(wrap(i - 1))}>
 					{d.gallery.prev}
@@ -96,8 +97,7 @@ export function Gallery({ project, children }: { project: Project; children?: Re
 			<div className="frames" ref={track} onScroll={onScroll}>
 				{shots.map((s, i) => (
 					<button key={s.url} type="button" aria-label={fill(d.gallery.enlarge, { n: i + 1 })} onClick={() => setZoom(i)}>
-						{/* eslint-disable-next-line @next/next/no-img-element */}
-						<img loading={i ? 'lazy' : undefined} src={s.url} alt={s.alt} />
+						<StoreImage image={s} alt={s.alt} sizes="(max-width: 960px) 100vw, 60vw" priority={i === 0} />
 					</button>
 				))}
 			</div>
@@ -113,8 +113,7 @@ export function Gallery({ project, children }: { project: Project; children?: Re
 						<div ref={strip}>
 							{shots.map((s, i) => (
 								<button key={s.url} type="button" data-frame aria-label={fill(d.gallery.shot, { n: i + 1 })} aria-pressed={i === current} onClick={() => show(i)}>
-									{/* eslint-disable-next-line @next/next/no-img-element */}
-									<img loading="lazy" src={s.url} alt="" />
+									<StoreImage image={s} alt="" sizes="120px" />
 								</button>
 							))}
 						</div>
