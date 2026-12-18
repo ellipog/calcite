@@ -94,6 +94,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | `global` | 2 | `GlobalCtx` | A fase global em uma única thread: carregamento e descarregamento, temporizadores `@every`, mensagens à instância global e comandos do console. Só alcança regiões por mensagens. |
 | `worldgen` | 3 | `WorldgenCtx` | Uma thread de chunks: uma etapa de geração ou chamada de armazenamento. Não mantém estado e deriva a semente da do mundo, do plugin, do chunk e da etapa, então as chamadas podem rodar em qualquer ordem e em paralelo. |
 | `net` | 4 | `NetCtx` | Processamento de rede de uma conexão: consultas de estado, login, configuração, pacotes brutos e payloads personalizados, antes ou fora do tick da região. |
+| `storage` | 5 | `StorageCtx` | Thread de armazenamento de uma instância de provedor vinculada. Seu identificador de armazenamento não é válido em outras chamadas. |
 
 ## Tokens de contexto {#context-tokens}
 
@@ -184,7 +185,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |

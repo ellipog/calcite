@@ -190,6 +190,25 @@ pub interface StorageInstance {
     fn flush(mut self) -> String?
     /// Ends it.
     fn close(mut self)
+    fn close_checked(mut self) -> String? {
+        self.close()
+        return none
+    }
+    fn instance_fault(self) -> String? { return none }
+    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        return RevisionRead.Failed(false, String("the store does not expose provider revisions"))
+    }
+    fn write_revision(mut self, mutation: JournalWrite) -> String? {
+        if mutation.provider != none { return some(String("the store does not take provider revisions")) }
+        if let nbt = mutation.nbt {
+            let each = self.save(mutation.kind, [(mutation.pos, nbt.copy())])
+            return if each.len() == 1 { each[0].copy() } else { some(String("no answer")) }
+        }
+        return self.delete(mutation.kind, mutation.pos)
+    }
+    fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
+        return RevisionWrite.Failed(String("the store cannot verify a journal base for a corrupt record"))
+    }
 }
 
 // The trait object erases Send. StoreOwners boxes only Send instances for the thread; the
@@ -229,6 +248,83 @@ pub struct JournalWrite {
     pub pos: ChunkPos
     pub nbt: List<u8>?
     pub revision: JournalRevision
+    pub provider: ProviderRevision? = none
+}
+
+pub struct ProviderRevision {
+    pub base: [u8; 16]?
+    pub next: [u8; 16]
+}
+
+pub enum RevisionRead {
+    Absent
+    Found([u8; 16], List<u8>?)
+    Corrupt(String)
+    Failed(bool, String)
+}
+
+pub enum RevisionWrite {
+    Accepted
+    Conflict
+    Failed(String)
+}
+
+impl RevisionWrite {
+    pub fn problem(self) -> String? {
+        return match self {
+            Accepted => none,
+            Conflict => some(String("provider revision conflict")),
+            Failed(why) => some(why.copy()),
+        }
+    }
+}
+
+pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
+    let revision = write.provider else fail "missing provider revision"
+    match read {
+        RevisionRead.Absent => if revision.base == none { return true },
+        RevisionRead.Found(current, nbt) => {
+            if current == revision.next {
+                if nbt != write.nbt { fail "provider revision has different contents" }
+                return false
+            }
+            if revision.base == some(current) { return true }
+        },
+        RevisionRead.Corrupt(why) => fail unreadable_revision(why),
+        RevisionRead.Failed(_, why) => fail why.copy(),
+    }
+    fail "the stored revision is not in the journal chain"
+}
+
+pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! String {
+    if chain.is_empty() { return 0 }
+    if chain[0].provider == none { fail "missing provider revision" }
+    for i in 1..chain.len() {
+        let prev = chain[i - 1].provider else fail "missing provider revision"
+        let next = chain[i].provider else fail "missing provider revision"
+        if next.base != some(prev.next) { fail "discontinuous provider revision chain" }
+    }
+    if let RevisionRead.Found(current, nbt) = read {
+        for i in 0..chain.len() {
+            let revision = chain[i].provider else fail "missing provider revision"
+            if revision.next == current {
+                if nbt != chain[i].nbt { fail "provider revision has different contents" }
+                return i + 1
+            }
+        }
+    }
+    if let RevisionRead.Corrupt(why) = read {
+        for write in chain {
+            if write.provider!.base != none { return 0 }
+        }
+        fail unreadable_revision(why)
+    }
+    _ = try revision_step(read, chain[0])
+    return 0
+}
+
+fn unreadable_revision(why: String) -> String {
+    return "no journal base revision could be verified for the corrupt provider record: {why}"
 }
 
 pub interface InstanceFactory {
@@ -237,6 +333,12 @@ pub interface InstanceFactory {
 
 pub interface JournalReplay {
     fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String
+
+    fn takes_mutations(self) -> bool { return false }
+
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        fail "the store requires a synced journal revision"
+    }
 }
 
 struct Repair {
@@ -245,6 +347,7 @@ struct Repair {
     health: Receiver<Health>
     bound: u64
     accepted: Map<(u8, i64), JournalRevision> = Map<(u8, i64), JournalRevision>()
+    pending: String? = none
 }
 
 unsafe impl Send for Repair {}
@@ -334,32 +437,93 @@ impl Repair {
         open = refused == none
         if let why = refused { return some(why) }
         var replayed = List<usize>()
+        var chains = Map<(u8, i64), List<JournalWrite>>()
+        for write in snapshot {
+            if write.provider == none { continue }
+            let key = (write.kind.bit(), write.pos.pack())
+            var chain: List<JournalWrite> = chains.remove(key) ?? []
+            chain.push(write.copy())
+            chains.insert(key, chain)
+        }
+        var skip = Map<(u8, i64), usize>()
+        var corrupt = Map<(u8, i64), String>()
+        for write in snapshot {
+            if write.provider == none { continue }
+            let key = (write.kind.bit(), write.pos.pack())
+            if skip.contains(key) { continue }
+            if let why = self.expired(began) { return some(why) }
+            let current = instance.inner.load_revision(write.kind, write.pos)
+            if let RevisionRead.Corrupt(why) = current { corrupt.insert(key, why.copy()) }
+            match revision_start(current, chains[key]) {
+                ok(at) => skip.insert(key, at),
+                err(why) => return some("{write.kind.folder()} at {write.pos.x},{write.pos.z}: {why}"),
+            }
+        }
         for i in 0..snapshot.len() {
             if let why = self.expired(began) { return some(why) }
             let write = snapshot[i].copy()
             if let why = validate_journal(id, write.kind, write) { return some(why) }
             let key = (write.kind.bit(), write.pos.pack())
-            if let latest = self.accepted.find(key) {
-                if write.revision.precedes(latest) { continue }
+            let must_write = if write.provider != none {
+                if let why = corrupt.remove(key) {
+                    let length = chains[key].len()
+                    var accepted = false
+                    for offset in 0..length {
+                        let at = length - 1 - offset
+                        let candidate = chains[key][at].copy()
+                        if candidate.provider!.base == none { continue }
+                        if let error = self.expired(began) { return some(error) }
+                        if let error = validate_journal(id, write.kind, candidate) { return some(error) }
+                        match instance.inner.write_revision_checked(candidate) {
+                            RevisionWrite.Accepted => {
+                                skip.insert(key, at + 1)
+                                accepted = true
+                                break
+                            },
+                            RevisionWrite.Conflict => {},
+                            RevisionWrite.Failed(error) => return some("{write.kind.folder()} at {write.pos.x},{write.pos.z}: {unreadable_revision(why)} ({error})"),
+                        }
+                    }
+                    if not accepted { return some("{write.kind.folder()} at {write.pos.x},{write.pos.z}: {unreadable_revision(why)}") }
+                }
+                let above = skip[key]
+                if above > 0 { skip.insert(key, above - 1) }
+                above == 0
+            } else {
+                if let latest = self.accepted.find(key) {
+                    if write.revision.precedes(latest) { continue }
+                }
+                not record_matches(instance.inner.load(write.kind, write.pos), write.nbt)
             }
-            let already = record_matches(instance.inner.load(write.kind, write.pos), write.nbt)
             if let why = self.expired(began) { return some(why) }
-            if not already {
+            if must_write {
                 if let why = apply_journal(mut instance, write) { return some(why) }
             }
-            replayed.push(i)
+            if write.provider == none or write.provider == chains[key][chains[key].len() - 1].provider {
+                replayed.push(i)
+            }
         }
         if let why = self.expired(began) { return some(why) }
         if let why = instance.inner.flush() { return some(why) }
         for i in replayed {
             if let why = self.expired(began) { return some(why) }
             let write = snapshot[i].copy()
-            if not record_matches(instance.inner.load(write.kind, write.pos), write.nbt) {
+            let holds = if write.provider != none {
+                match revision_step(instance.inner.load_revision(write.kind, write.pos), write) {
+                    ok(false) => true,
+                    _ => false,
+                }
+            } else {
+                record_matches(instance.inner.load(write.kind, write.pos), write.nbt)
+            }
+            if not holds {
                 return some(String("a journal record did not read back from the replacement store"))
             }
             self.accepted.insert((write.kind.bit(), write.pos.pack()), write.revision.copy())
         }
-        return self.expired(began)
+        let why = self.expired(began)
+        if why == none { self.pending = none }
+        return why
     }
 
     fn expired(self, began: Instant) -> String? {
@@ -371,6 +535,7 @@ impl Repair {
 
     fn write(mut self, id: StoreId, kind: RecordKind, instance: mut InstanceBox, write: JournalWrite) -> String? {
         if let why = validate_journal(id, kind, write) { return some(why) }
+        if write.provider != none { return apply_journal(mut instance, write) }
         let key = (kind.bit(), write.pos.pack())
         if let latest = self.accepted.find(key) {
             if write.revision.precedes(latest) { return some(String("the journal revision has been superseded")) }
@@ -380,6 +545,30 @@ impl Repair {
         if why == none {
             self.accepted.insert(key, write.revision.copy())
         }
+        return why
+    }
+
+    fn mutate(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, instance: mut InstanceBox, epoch: u64) -> String? {
+        if let why = self.pending { return some(why.copy()) }
+        let base: [u8; 16]? = match instance.inner.load_revision(kind, pos) {
+            RevisionRead.Absent => none,
+            RevisionRead.Found(revision, _) => some(revision),
+            RevisionRead.Corrupt(why) => return some(why.copy()),
+            RevisionRead.Failed(_, why) => return some(why.copy()),
+        }
+        if let why = instance.inner.instance_fault() { return some(why) }
+        if let why = self.ready(epoch) { return some(why) }
+        let bytes = random_bytes(16)
+        var next = [0u8; 16]
+        for i in 0..16usize { next[i] = bytes[i] }
+        let revision = ProviderRevision { base: base, next: next }
+        let write = match self.journal.sync_mutation(id, kind, pos, nbt, revision) {
+            ok(w) => w,
+            err(why) => return some(why),
+        }
+        if let why = self.ready(epoch) { return some(why) }
+        let why = self.write(id, kind, mut instance, write)
+        self.pending = why.copy()
         return why
     }
 }
@@ -405,11 +594,7 @@ fn record_matches(read: InstanceRead, nbt: List<u8>?) -> bool {
 }
 
 fn apply_journal(instance: mut InstanceBox, write: JournalWrite) -> String? {
-    if let nbt = write.nbt {
-        let each = instance.inner.save(write.kind, [(write.pos, nbt.copy())])
-        return if each.len() == 1 { each[0].copy() } else { some(String("no answer")) }
-    }
-    return instance.inner.delete(write.kind, write.pos)
+    return instance.inner.write_revision(write)
 }
 
 // A call to an instance, from a kind's store.
@@ -419,6 +604,9 @@ enum Call {
     Save(List<(ChunkPos, List<u8>)>)
     Delete(ChunkPos)
     Journaled(JournalWrite)
+    RepairRevision(JournalWrite)
+    Mutate(ChunkPos, List<u8>?)
+    Revision(ChunkPos)
     Presence(ChunkPos)
     Regions
     Flush
@@ -435,9 +623,12 @@ impl Call {
         return String(match self {
             Call.Open => "open",
             Call.Load(_) => "load",
+            Call.Revision(_) => "load",
             Call.Save(_) => "save",
             Call.Delete(_) => "delete",
             Call.Journaled(write) => if write.nbt == none { "delete" } else { "save" },
+            Call.RepairRevision(write) => if write.nbt == none { "delete" } else { "save" },
+            Call.Mutate(_, nbt) => if nbt == none { "delete" } else { "save" },
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
             Call.Flush => "flush",
@@ -449,6 +640,8 @@ impl Call {
 // What an instance answers.
 enum Answer {
     Read(InstanceRead)
+    Revision(RevisionRead)
+    RevisionWritten(RevisionWrite)
     Saved(List<String?>)
     Done(String?)
     Bits(List<u64>)
@@ -545,7 +738,8 @@ impl Task for StoreService {
                         reply_faulted(mut reply, mut gate, mut faults, mut faulted)
                         continue
                     }
-                    instance.inner.close()
+                    let closing = instance.inner.close_checked()
+                    if why == none { why = closing }
                     open = false
                     // A close given up on doesn't let go of the dimension either.
                     if heard(mut faults, mut faulted) {
@@ -595,6 +789,7 @@ impl Task for StoreService {
             let answered = match req.call {
                 Call.Open => Answer.Done(none),
                 Call.Load(pos) => Answer.Read(instance.inner.load(kind, pos)),
+                Call.Revision(pos) => Answer.Revision(instance.inner.load_revision(kind, pos)),
                 Call.Save(records) => {
                     // Asked whether it batches, a call too, before it's handed them.
                     if (instance.inner.batches() or records.len() <= 1) and not heard(mut faults, mut faulted) {
@@ -617,14 +812,46 @@ impl Task for StoreService {
                 Call.Journaled(write) => {
                     if let live = mut repair {
                         Answer.Done(live.write(self.id, kind, mut instance, write))
+                    } else if write.provider != none {
+                        let why = validate_journal(self.id, kind, write)
+                        Answer.Done(if why != none { why } else { apply_journal(mut instance, write) })
                     } else {
                         Answer.Done(some(String("the store does not take journal revisions")))
+                    }
+                },
+                Call.RepairRevision(write) => {
+                    let result = if let why = validate_journal(self.id, kind, write) {
+                        RevisionWrite.Failed(why)
+                    } else if write.provider == none or write.provider!.base == none {
+                        RevisionWrite.Failed(String("corrupt record repair requires a known journal base"))
+                    } else {
+                        instance.inner.write_revision_checked(write)
+                    }
+                    Answer.RevisionWritten(result)
+                },
+                Call.Mutate(pos, nbt) => {
+                    if (held & kind.bit()) == 0 {
+                        Answer.Done(some(String("the store is closed")))
+                    } else if let live = mut repair {
+                        Answer.Done(live.mutate(self.id, kind, pos, nbt, mut instance, req.epoch))
+                    } else {
+                        Answer.Done(some(String("the store requires a recoverable worker")))
                     }
                 },
                 Call.Presence(region) => Answer.Bits(instance.inner.presence(kind, region)),
                 Call.Regions => Answer.Regions(instance.inner.regions(kind)),
                 Call.Flush => Answer.Done(instance.inner.flush()),
                 Call.Drain | Call.Release => Answer.Done(none),
+            }
+            if let why = instance.inner.instance_fault() {
+                if let live = mut repair {
+                    var (status, back) = take_health(mut live.health)
+                    if status.fault == none { status.fault = some((unsafe { Instant.now() }, why.copy())) }
+                    back.send(status)
+                    if gate.next() != none { reply.send(Answer.Faulted(why)) }
+                    live.after_timeout(self.id, mut instance, mut open)
+                    continue
+                }
             }
             if answer_gate(mut gate, mut faults, mut faulted, repair != none) {
                 reply.send(answered)
@@ -680,6 +907,7 @@ fn heard(faults: mut Receiver<String>, faulted: mut String?) -> bool {
 fn unopened(call: Call, why: own String) -> Answer {
     return match call {
         Call.Load(_) => Answer.Read(InstanceRead.Corrupt(why)),
+        Call.Revision(_) => Answer.Revision(RevisionRead.Failed(true, why)),
         Call.Save(records) => {
             var each = List<String?>()
             for _ in records {
@@ -709,6 +937,7 @@ struct InstanceLink {
     // How long a call may take, in nanoseconds: `CALL_BOUND_NS`, unless a test set it.
     bound_ns: u64
     health: Receiver<Health>? = none
+    takes_mutations: bool = false
     // Why the instance is faulted, once it is.
     faulted: String? = none
     // The line of the call it gave up on, till it's logged.
@@ -1037,7 +1266,7 @@ impl RecordStore {
             return out
         }
         if let Backend.Instance(link) = self.backend {
-            if link.health != none {
+            if link.health != none and not link.takes_mutations {
                 for (pos, _) in records {
                     out.failed.push((pos, String("the store requires a synced journal revision")))
                 }
@@ -1088,6 +1317,31 @@ impl RecordStore {
             return why
         }
         return some(String("the store does not take journal revisions"))
+    }
+
+    pub fn repair_revision(mut self, write: own JournalWrite, lines: mut List<Entry>) -> RevisionWrite {
+        if let why = self.after_close() { return RevisionWrite.Failed(why) }
+        if let Backend.Instance(link) = mut self.backend {
+            let answer = link.ask(self.kind, Call.RepairRevision(write))
+            link.tell_in(mut lines)
+            if let Answer.RevisionWritten(result) = answer { return result }
+            return RevisionWrite.Failed(done_of(answer) ?? String("the store did not answer"))
+        }
+        return RevisionWrite.Failed(String("the store does not take journal revisions"))
+    }
+
+    pub fn read_revision(mut self, pos: ChunkPos, lines: mut List<Entry>) -> RevisionRead {
+        if let why = self.after_close() { return RevisionRead.Failed(false, why) }
+        if let Backend.Instance(link) = mut self.backend {
+            let read = link.ask(self.kind, Call.Revision(pos))
+            link.tell_in(mut lines)
+            return match read {
+                some(Answer.Revision(got)) => got,
+                some(Answer.Faulted(why)) => RevisionRead.Failed(true, why),
+                _ => RevisionRead.Failed(false, String("the store did not return a provider revision")),
+            }
+        }
+        return RevisionRead.Failed(false, String("the store does not expose provider revisions"))
     }
 
     /// Forces what's written to the disk, as `RegionStorage.sync_all` does, or has the instance
@@ -1297,7 +1551,8 @@ fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(Chunk
         match bytes {
             none => {
                 save_batch(mut link, kind, mut batch, mut keys, mut out)
-                if let why = done_of(link.ask(kind, Call.Delete(pos))) {
+                let call = if link.health == none { Call.Delete(pos) } else { Call.Mutate(pos, none) }
+                if let why = done_of(link.ask(kind, call)) {
                     out.failed.push((pos, why))
                 }
             },
@@ -1317,6 +1572,12 @@ fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(Chunk
                     let line = store_line(StoreEvent.EmptySave(pos.x, pos.z), kind, id)
                     out.failed.push((pos, line.words(Locale.En)))
                     lines.push(store_error(line))
+                    continue
+                }
+                if link.health != none {
+                    if let why = done_of(link.ask(kind, Call.Mutate(pos, some(nbt)))) {
+                        out.failed.push((pos, why))
+                    }
                     continue
                 }
                 if keys.contains(pos.pack()) {
@@ -1395,6 +1656,75 @@ pub struct DimensionStores {
     poi: RecordStore?
 }
 
+pub struct ProviderCheckpoint {
+    id: StoreId
+    to: Sender<Request>
+    health: Receiver<Health>
+    bound: u64
+    pub shared_journal: bool = false
+}
+
+impl ProviderCheckpoint {
+    fn unpack_checkpoint(pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entry>) -> List<u8>? ! String {
+        return if let b = bytes {
+            match unpack(pos, Stored { sectors: b.copy(), length: i64.wrap(b.len()), external: External.None }, mut lines) {
+                ok(some(n)) => {
+                    if n.is_empty() { fail String("the journal record is empty") }
+                    some(n)
+                },
+                ok(none) => fail String("its bytes aren't a chunk's"),
+                err(e) => fail "{e.exception}: {e.message}",
+            }
+        } else { none }
+    }
+
+    pub fn prepare(mut self, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, order: own JournalRevision, lines: mut List<Entry>) -> JournalWrite ! String {
+        let nbt = try ProviderCheckpoint.unpack_checkpoint(pos, bytes, mut lines)
+        if nbt == none and kind == RecordKind.Chunk { fail String("a chunk record may not be deleted") }
+        var untold: StoreLine? = none
+        let read = ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, Call.Revision(pos))
+        if let line = untold { lines.push(store_error(line)) }
+        let base: [u8; 16]? = match read {
+            some(Answer.Revision(RevisionRead.Absent)) => none,
+            some(Answer.Revision(RevisionRead.Found(revision, _))) => some(revision),
+            some(Answer.Revision(RevisionRead.Corrupt(why))) => fail why.copy(),
+            some(Answer.Revision(RevisionRead.Failed(_, why))) => fail why.copy(),
+            some(Answer.Faulted(why)) => fail why.copy(),
+            _ => fail String("the store did not return a provider revision"),
+        }
+        let bytes_next = random_bytes(16)
+        var next = [0u8; 16]
+        for i in 0..16usize { next[i] = bytes_next[i] }
+        return JournalWrite { id: self.id.copy(), kind: kind, pos: pos, nbt: nbt, revision: order, provider: some(ProviderRevision { base: base, next: next }) }
+    }
+
+    pub fn dispatch(mut self, write: own JournalWrite, lines: mut List<Entry>) -> String? {
+        var untold: StoreLine? = none
+        let kind = write.kind
+        let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, Call.Journaled(write)))
+        if let line = untold { lines.push(store_error(line)) }
+        return why
+    }
+
+    pub fn sync(mut self, lines: mut List<Entry>) -> String? {
+        var untold: StoreLine? = none
+        let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, RecordKind.Chunk, self.bound, Call.Flush))
+        if let line = untold { lines.push(store_error(line)) }
+        return why
+    }
+
+    pub fn write(mut self, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entry>) -> String? {
+        let nbt = match ProviderCheckpoint.unpack_checkpoint(pos, bytes, mut lines) {
+            ok(given) => given,
+            err(why) => return some(why.copy()),
+        }
+        var untold: StoreLine? = none
+        let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, Call.Mutate(pos, nbt)))
+        if let line = untold { lines.push(store_error(line)) }
+        return why
+    }
+}
+
 impl DimensionStores {
     pub fn empty() -> DimensionStores {
         return DimensionStores { chunk: none, entities: none, poi: none }
@@ -1403,6 +1733,22 @@ impl DimensionStores {
     pub fn open_provider(mut self, lines: mut List<Entry>) -> String? {
         let store = mut self.chunk else return some(String("missing chunk store"))
         return store.open_provider(mut lines)
+    }
+
+    pub fn checkpoint(self) -> ProviderCheckpoint? {
+        return self.provider_checkpoint(false)
+    }
+
+    pub fn shared_checkpoint(self) -> ProviderCheckpoint? {
+        return self.provider_checkpoint(true)
+    }
+
+    fn provider_checkpoint(self, shared: bool) -> ProviderCheckpoint? {
+        let chunk = self.chunk else return none
+        let Backend.Instance(link) = chunk.backend else return none
+        if not shared and not link.takes_mutations { return none }
+        let health = link.health else return none
+        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns, shared_journal: shared })
     }
 
     /// The store of `kind`, the first time it's asked for.
@@ -1604,19 +1950,20 @@ impl StoreOwners {
         let chunk_health = if let live = repair { some(live.health.share()) } else { none }
         let entity_health = if let live = repair { some(live.health.share()) } else { none }
         let poi_health = if let live = repair { some(live.health.share()) } else { none }
+        let takes_mutations = if let live = repair { live.journal.takes_mutations() } else { false }
         _ = unsafe { Thread.spawn(StoreService { id: id.copy(), owner: owner, instance: instance, asks: asks, released: self.to_released.copy(), faults: service_faults, repair: repair }) }
         // The service tells of each kind's release itself, after it's let go of the instance.
         var stores = DimensionStores { chunk: none, entities: none, poi: none }
-        stores.put(RecordKind.Chunk, self.instance_store(id, RecordKind.Chunk, to.copy(), chunk_faults, [to_service.copy(), to_entities.copy(), to_poi.copy()], token.share(), chunk_health))
-        stores.put(RecordKind.Entities, self.instance_store(id, RecordKind.Entities, to.copy(), entity_faults, [to_service.copy(), to_chunk.copy(), to_poi.copy()], token.share(), entity_health))
-        stores.put(RecordKind.Poi, self.instance_store(id, RecordKind.Poi, to.copy(), poi_faults, [to_service.copy(), to_chunk.copy(), to_entities.copy()], token.share(), poi_health))
+        stores.put(RecordKind.Chunk, self.instance_store(id, RecordKind.Chunk, to.copy(), chunk_faults, [to_service.copy(), to_entities.copy(), to_poi.copy()], token.share(), chunk_health, takes_mutations))
+        stores.put(RecordKind.Entities, self.instance_store(id, RecordKind.Entities, to.copy(), entity_faults, [to_service.copy(), to_chunk.copy(), to_poi.copy()], token.share(), entity_health, takes_mutations))
+        stores.put(RecordKind.Poi, self.instance_store(id, RecordKind.Poi, to.copy(), poi_faults, [to_service.copy(), to_chunk.copy(), to_entities.copy()], token.share(), poi_health, takes_mutations))
         return stores
     }
 
     // `id`'s store of `kind` kept by the instance `to` asks: it hears of faults on `faults`, tells
     // those of `tell` of its own, and shares the kinds' `token`.
-    fn instance_store(self, id: StoreId, kind: RecordKind, to: own Sender<Request>, faults: own Receiver<String>, tell: own List<Sender<String>>, token: own Receiver<bool>, health: own Receiver<Health>?) -> RecordStore {
-        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, health: health }
+    fn instance_store(self, id: StoreId, kind: RecordKind, to: own Sender<Request>, faults: own Receiver<String>, tell: own List<Sender<String>>, token: own Receiver<bool>, health: own Receiver<Health>?, takes_mutations: bool) -> RecordStore {
+        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, health: health, takes_mutations: takes_mutations }
         return RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(link) }
     }
 
