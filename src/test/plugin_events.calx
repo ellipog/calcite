@@ -5,7 +5,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, EVENT_WEATHER_CHANGE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{CPU_MARK, ClockTape}
@@ -66,8 +66,21 @@ pub struct Mixed {
     quit_unset: QuitUnset
     quit_watch: QuitWatch
     joined: Joined
+    weather: Weather
     started: Started
     stopping: Stopping
+}
+
+@on("weather_change")
+pub fn weather(ctx: GlobalCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let world: u64 = e.get("world") ?? 0u64
+    let raining: bool = e.get("raining") ?? false
+    let thundering: bool = e.get("thundering") ?? false
+    if world == 0 { fail AbiError { code: -1 } }
+    if thundering { try Event.cancel(ctx, true) }
+    else if raining { try e.set(ctx, "thundering", true) }
+    try ctx.log(LOG_LEVEL_INFO, "weather {raining} {thundering}")
 }
 
 @on("server_started")
@@ -3502,6 +3515,68 @@ fn gates(prebuilt: String?, publish: String?) {
     println("net events ok")
 }
 
+fn weather_host(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir, "reports"), trusted: ["alpha", "zeta"], replays: replays, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    let host = PluginHost.start(settings, [])
+    assert(host.listens(EVENT_WEATHER_CHANGE), "weather fixture did not load")
+    return host
+}
+
+fn weather_flags(server: Network) -> (bool, bool) {
+    let (_, _, _, _, raining, thundering) = server.world_settings_for_test(0)
+    return (raining, thundering)
+}
+
+fn weather_events(dir: String) {
+    let net = Net.new()!
+    let vanilla = load_vanilla_data()
+    var server = open_server_on(vanilla, Link.record(net), join(dir.copy(), "weather-world"), true)
+    server.install_plugins(weather_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let start = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "weather test preparation timed out")
+        rig.tick()
+    }
+    _ = logged(mut rig)
+    rig.console("gamerule advance_weather true")
+    rig.console("weather clear 1t")
+    _ = logged(mut rig)
+    rig.console("weather clear 1t")
+    assert(logged(mut rig) == "", "timer-only edit fired weather_change")
+    rig.console("weather thunder 1t")
+    assert(weather_flags(rig.server) == (false, false), "cancelled thunder committed")
+    assert(logged(mut rig) == "weather true true", "wrong cancelled weather proposal")
+    rig.console("weather rain 1t")
+    assert(weather_flags(rig.server) == (true, true), "weather edit was not applied")
+    assert(logged(mut rig) == "weather true false", "wrong edited weather proposal")
+    rig.tick()
+    let flags = weather_flags(rig.server)
+    let notices = logged(mut rig)
+    assert(flags == (false, false) and notices == "weather false false", "natural transition: {flags}, {notices}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "weather.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn weather_replayed(dir: String) {
+    set_workers(case_workers())
+    let log = read(join(dir.copy(), "weather.log"))!
+    var replay = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "weather-replay"), true, false)
+    replay.install_plugins(weather_host(dir, true))
+    let report = replay.replay_all()
+    assert(report.same(), report.to_string())
+    assert(weather_flags(replay) == (false, false), "replayed weather diverged")
+    if let d = mut replay.driver.value {
+        let (missing, left) = d.host.clocks_unmatched()
+        assert(missing == 0 and left == 0, "weather replay: {missing} missing and {left} extra clock decisions")
+        d.host.shutdown()
+    }
+}
+
 fn packet_event_child() -> bool {
     if let dir = variable("CALCITE_INPUT_EVENTS_DIR") {
         input_events_child(dir)
@@ -3557,6 +3632,14 @@ pub fn run_packet_events() {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_WEATHER_EVENT_DIR") {
+        weather_events(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WEATHER_REPLAY_DIR") {
+        weather_replayed(dir)
+        return
+    }
     if let dir = variable("CALCITE_EVENT_CHURN_DIR") {
         reconnect_churn(dir)
         return
@@ -3651,6 +3734,8 @@ pub fn main() {
         }
         run_child("plugin_events", "CALCITE_EVENT_LIFECYCLE_DIR", dir.copy(), true)
         run_child("plugin_events", "CALCITE_EVENT_CHURN_DIR", dir.copy(), true)
+        run_child("plugin_events", "CALCITE_WEATHER_EVENT_DIR", dir.copy(), true)
+        run_child_on("plugin_events", "CALCITE_WEATHER_REPLAY_DIR", dir.copy(), 4, true)
         remove_dir_all(dir)!
         println(if wasm { "WASM events ok" } else { "native events ok" })
     }
