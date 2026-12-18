@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 198u
+#define CALCITE_V1_FN_COUNT 199u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -432,6 +432,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_MOVE 50u
 #define CALCITE_V1_EVENT_TAB_COMPLETE 51u
 #define CALCITE_V1_EVENT_VIRTUAL_INTERACT 52u
+#define CALCITE_V1_EVENT_PLAYER_DEATH 53u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1287,6 +1288,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_difficulty)(void* host, uint64_t ctx, uint64_t world, int32_t difficulty);
     int32_t (*world_set_time)(void* host, uint64_t ctx, uint64_t world, int32_t ticks);
     int32_t (*world_set_weather)(void* host, uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+    int32_t (*player_selected_slot)(void* host, uint64_t ctx, uint64_t player, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2060,6 +2062,10 @@ CALCITE_V1_IMPORT("world_set_difficulty") int32_t calcite_v1_world_set_difficult
 CALCITE_V1_IMPORT("world_set_time") int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
 /* Sets the selected world's weather. Applied at the tick barrier. (ID 197) */
 CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+/* The hotbar slot the player currently has selected (0 to 8, matching the hotbar slots of
+ * `player_inventory`). (ID 198)
+ */
+CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

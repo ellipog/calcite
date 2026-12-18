@@ -21,9 +21,9 @@ pub const ABI_VERSION: u32 = 0x10001
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 198
+pub const FN_COUNT: u32 = 199
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 53
+pub const EVENT_COUNT: u32 = 54
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 15
 
@@ -861,6 +861,10 @@ pub const EVENT_TAB_COMPLETE: u32 = 51
 /// plugin receives this event, on the client budget. There is no vanilla entity action. The hand,
 /// hit and secondary fields are client-supplied.
 pub const EVENT_VIRTUAL_INTERACT: u32 = 52
+/// The `player_death` event. A player died, after Curse of Vanishing items are gone and before
+/// anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0.
+/// Separate loot tables aren't in `drops`.
+pub const EVENT_PLAYER_DEATH: u32 = 53
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -1490,6 +1494,8 @@ pub const FN_WORLD_SET_DIFFICULTY: u32 = 195
 pub const FN_WORLD_SET_TIME: u32 = 196
 /// The `world_set_weather` function's ID.
 pub const FN_WORLD_SET_WEATHER: u32 = 197
+/// The `player_selected_slot` function's ID.
+pub const FN_PLAYER_SELECTED_SLOT: u32 = 198
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -4630,6 +4636,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         195 => some(FnInfo { id: 195, name: "world_set_difficulty", group: "world", scopes: 2, load_only: false, feature: 0, capability: 2, since_minor: 1, protocol: false, arity: 2, wire: "u64 u64 i32" }),
         196 => some(FnInfo { id: 196, name: "world_set_time", group: "world", scopes: 2, load_only: false, feature: 0, capability: 2, since_minor: 1, protocol: false, arity: 2, wire: "u64 u64 i32" }),
         197 => some(FnInfo { id: 197, name: "world_set_weather", group: "world", scopes: 2, load_only: false, feature: 0, capability: 2, since_minor: 1, protocol: false, arity: 3, wire: "u64 u64 i32 i32" }),
+        198 => some(FnInfo { id: 198, name: "player_selected_slot", group: "player", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 1, protocol: false, arity: 2, wire: "u64 u64 out_u32" }),
         _ => none,
     }
 }
@@ -4835,6 +4842,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "world_set_difficulty" => some(195),
         "world_set_time" => some(196),
         "world_set_weather" => some(197),
+        "player_selected_slot" => some(198),
         _ => none,
     }
 }
@@ -4911,6 +4919,7 @@ pub fn event_info(id: u32) -> EventInfo? {
         50 => some(EventInfo { id: 50, name: "player_move", scopes: 1, cancellable: true, feature: 0, since_minor: 0 }),
         51 => some(EventInfo { id: 51, name: "tab_complete", scopes: 1, cancellable: false, feature: 0, since_minor: 0 }),
         52 => some(EventInfo { id: 52, name: "virtual_interact", scopes: 1, cancellable: false, feature: 0, since_minor: 0 }),
+        53 => some(EventInfo { id: 53, name: "player_death", scopes: 1, cancellable: false, feature: 0, since_minor: 0 }),
         _ => none,
     }
 }
@@ -5235,6 +5244,13 @@ pub fn event_field(id: u32, name: String) -> EventFieldInfo? {
             "hand" => some(EventFieldInfo { ty: "enum:Hand", mutable: false, optional: true }),
             "hit" => some(EventFieldInfo { ty: "vec3", mutable: false, optional: true }),
             "secondary" => some(EventFieldInfo { ty: "bool", mutable: false, optional: true }),
+            _ => none,
+        },
+        53 => match name {
+            "player" => some(EventFieldInfo { ty: "handle:player", mutable: false, optional: false }),
+            "pos" => some(EventFieldInfo { ty: "block_pos", mutable: false, optional: false }),
+            "drops" => some(EventFieldInfo { ty: "list:item", mutable: true, optional: false }),
+            "xp" => some(EventFieldInfo { ty: "i32", mutable: true, optional: false }),
             _ => none,
         },
         _ => none,
@@ -6592,6 +6608,12 @@ pub interface HostV1 {
     fn world_set_weather(mut self, ctx: CtxToken, world: AbiHandle, weather: i32, ticks: i32) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// The hotbar slot the player currently has selected (0 to 8, matching the hotbar slots of
+    /// `player_inventory`).
+    fn player_selected_slot(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -6864,6 +6886,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         195 => call_world_set_difficulty(mut host, ctx, args),
         196 => call_world_set_time(mut host, ctx, args),
         197 => call_world_set_weather(mut host, ctx, args),
+        198 => call_player_selected_slot(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -9451,4 +9474,23 @@ fn call_world_set_weather(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) 
     let weather = i32.wrap(args[1])
     let ticks = i32.wrap(args[2])
     return host.world_set_weather(ctx, world, weather, ticks)
+}
+
+fn call_player_selected_slot(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let player = AbiHandle { raw: args[0] }
+    if not player.is(HANDLE_PLAYER) {
+        return STATUS_BAD_HANDLE
+    }
+    if not mem.fits(args[1], 4) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: u32 = 0
+    let status = host.player_selected_slot(ctx, player, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[1], le_u32(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
 }
