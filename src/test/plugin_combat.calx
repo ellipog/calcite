@@ -29,6 +29,8 @@ import plugin.abi_v1.{PROVIDER_SPAWNING}
 import plugin.block_rules.{RULE_OPS}
 import plugin.combat.{COMBAT_NAMED, COMBAT_RUNS, SOURCE_BYPASSES_ARMOR, SOURCE_BYPASSES_COOLDOWN, SOURCE_BYPASSES_EFFECTS, SOURCE_BYPASSES_ENCHANTMENTS, SOURCE_BYPASSES_RESISTANCE}
 import plugin.combat.{answer_in_range, cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, vanilla_answer}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD}
+import plugin.combat.{shield_input}
 import plugin.host.{CLAIM_OPS, mob_handle, named_claim_ops}
 import plugin.abi_v1.{PROVIDER_FLUID_RULES, PROVIDER_PATHFINDING}
 import plugin.loader.{Notice}
@@ -81,13 +83,13 @@ fn u32_bytes(v: u32) -> List<u8> {
 
 // The server's op IDs, outcomes and push kinds are the ABI's, the ops a worker's turn can reach
 // are the three a hurt or a push asks; the ops a `combat` claim
-// can be limited to are the four the ABI names, only routed op-specific claims name ops, and
+// can be limited to are the five the ABI names, only routed op-specific claims name ops, and
 // the layouts and inputs are the sizes the ABI says.
 fn ids() {
     assert(COMBAT_DAMAGE == PROVIDER_COMBAT_OP_DAMAGE and COMBAT_COOLDOWN == PROVIDER_COMBAT_OP_INVULNERABILITY and COMBAT_KNOCKBACK == PROVIDER_COMBAT_OP_KNOCKBACK, "op IDs")
-    assert(COMBAT_NAMED == 15 and named_claim_ops(PROVIDER_COMBAT) == some(15u32) and CLAIM_OPS.len() == 6, "the ops a claim can be limited to")
+    assert(COMBAT_NAMED == 31 and named_claim_ops(PROVIDER_COMBAT) == some(31u32) and CLAIM_OPS.len() == 6, "the ops a claim can be limited to")
     assert(named_claim_ops(PROVIDER_FLUID_RULES) == some(3u32), "fluid rule op mask")
-    assert(named_claim_ops(PROVIDER_SPAWNING) == some(31u32), "spawning names natural, special, spawner block, trial spawner, and caps")
+    assert(named_claim_ops(PROVIDER_SPAWNING) == some(63u32), "spawning names ops 0 through 5")
     assert(named_claim_ops(PROVIDER_TRADES) == some(1u32), "trade offer op mask")
     assert(named_claim_ops(PROVIDER_PATHFINDING) == some(3u32), "pathfinding op mask")
     for kind in 0..PROVIDER_COUNT {
@@ -96,7 +98,7 @@ fn ids() {
     assert(HIT_IGNORE == HIT_COOLDOWN_IGNORE and HIT_EXCESS == HIT_COOLDOWN_EXCESS and HIT_FULL == HIT_COOLDOWN_FULL, "outcomes")
     assert(KNOCK_HURT == KNOCKBACK_KIND_HURT and KNOCK_ATTACK == KNOCKBACK_KIND_ATTACK and KNOCK_SWEEP == KNOCKBACK_KIND_SWEEP, "push kinds")
     assert(KNOCK_SHIELD == KNOCKBACK_KIND_SHIELD and KNOCK_PROJECTILE == KNOCKBACK_KIND_PROJECTILE and KNOCK_EXPLOSION == KNOCKBACK_KIND_EXPLOSION, "push kinds")
-    assert(WORKER_COMBAT_OPS == 13 and COMBAT_RUNS == 15, "the worker ops {WORKER_COMBAT_OPS} and the ops run {COMBAT_RUNS}")
+    assert(WORKER_COMBAT_OPS == 13 and COMBAT_RUNS == 31, "the worker ops {WORKER_COMBAT_OPS} and the ops run {COMBAT_RUNS}")
     assert(DAMAGE_SOURCE_SIZE == 56 and DAMAGE_IN_SIZE == 28 and COOLDOWN_IN_SIZE == 12 and COOLDOWN_OUT_SIZE == 8, "layout sizes")
     assert(KNOCKBACK_IN_SIZE == 48 and VEC3_SIZE == 24, "push layout sizes")
     let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
@@ -873,7 +875,7 @@ fn play_knocks(rig: mut Rig, f: mut Fight) {
 
 // The fight, or the knock fight with `knocking`, with the plugins in `plugins`, if any, on `threads`
 // workers, recorded with `record`.
-fn fight(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, record: bool = false, knocking: bool = false) -> Fight {
+fn fight(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, record: bool = false, knocking: bool = false, wasm: bool = false) -> Fight {
     let original = unsafe { workers() }
     set_workers(threads)
     let net = Net.new()!
@@ -882,7 +884,7 @@ fn fight(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, r
     let port = server.listen("127.0.0.1", 0)!
     var f = Fight {}
     if let folder = plugins {
-        var host = mob_host(dir.copy(), folder, String(name), 5000, 1000, record, false)
+        var host = mob_host(dir.copy(), folder, String(name), 5000, 1000, record, false, wasm: wasm)
         f.notices = host.take_notices()
         refused(f.notices, name)
         host.bind_registries(v.registries.copy())
@@ -1244,6 +1246,13 @@ fn knocks(v: Vanilla, dir: String, plugins: String) {
     let plain = fight(v, dir.copy(), none, "knock-plain", 1, false, true)
     let watched = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "knock-watch", 1, false, true)
     same_fight(plain, watched, "the watcher of pushes")
+    assert(watched.logs.any(|line| line.contains("cwatch handed shield on")), "the watcher received the player's shield call")
+    let wasm = join(plugins.copy(), "combat-shield-wasm")
+    if is_dir(wasm.copy()) {
+        let watched_wasm = fight(v, dir.copy(), some(wasm), "knock-shield-wasm", 1, false, true, wasm: true)
+        same_fight(plain, watched_wasm, "the Wasmtime shield watcher")
+        assert(watched_wasm.logs.any(|line| line.contains("cwatch handed shield on")), "the Wasmtime watcher received the shield call")
+    }
     let kinds = pushed(watched)
     let expected: List<(str, str)> = [
         ("A zombie", "0"), ("A Mate", "0"), ("B zombie", "0 1"), ("B Mate", "0 1"), ("C zombie", "0"), ("C swept", "0 2"), ("C Mate", "0 2"),
@@ -1456,10 +1465,27 @@ fn strength_fight(v: Vanilla, dir: String, folder: String, wasm: bool) {
     stopped(mut rig)
 }
 
+fn shield_answers() {
+    let op = PROVIDER_COMBAT_OP_SHIELD
+    let input = shield_input(1, 5.0f32, 0.0, List<JavaHashMap<String, Tag>>(), 2.5f32, 5.0f32)!
+    let vanilla = vanilla_answer(op, input)!
+    var want = List<u8>()
+    put_f32_le(mut want, 2.5f32)
+    put_f32_le(mut want, 5.0f32)
+    assert(vanilla == want and answer_in_range(op, input, vanilla), "vanilla shield answer")
+    for (blocked, seconds, accepted) in [(0.0f32, 0.0f32, true), (5.0f32, 60.0f32, true), (5.1f32, 0.0f32, false), (-1.0f32, 0.0f32, false), (2.0f32, 60.1f32, false), (2.0f32, -1.0f32, false)] {
+        var out = List<u8>()
+        put_f32_le(mut out, blocked)
+        put_f32_le(mut out, seconds)
+        assert(answer_in_range(op, input, out) == accepted, "shield answer: {blocked}, {seconds}")
+    }
+}
+
 fn exercise(root: String) {
     ids()
     vanilla_answers()
     answers()
+    shield_answers()
     asks()
     chains()
     let v = load_vanilla_data()

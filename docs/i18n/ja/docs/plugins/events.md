@@ -161,6 +161,10 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## イベント {#events}
 
+`"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。
+
+`"falling_block_land"` は着地時の設置またはアイテムのドロップを通知します。ハンドラーの実行中に落下ブロックを参照できます。`"resource_pack_status"` はパックの UUID とクライアントが報告した状態を通知します。設定中はネットワークスコープの接続、プレイ中はリージョンスコープのプレイヤーを渡します。両方を扱うには `u64` トークンを受け取り、存在するフィールドで分岐します。
+
 各フィールドは NBT タグです。`player` などのハンドルは long、位置は要素数 3 の int 配列です。星印の付いたフィールドは変更できます。すべてのフィールドは[イベントリファレンス](../../../../../docs/plugins/api/events.md)（英語）にあります。
 
 ### 接続 {#connections}
@@ -267,6 +271,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | はい | `world`, `raining`*, `thundering`* |
 
+`"block_physics"` は、反応するブロックのリージョンで、隣接ブロックの変更ハンドラーより先に tick 予算で実行されます。`source` は通知が中継された場合も通知元の座標です。キャンセルするとこの反応だけが省かれ、通知元の変更や別個の形状更新には影響しません。
+
 `"redstone_change"` は、通常と実験的な評価器のどちらでも、レッドストーンダストの信号強度が変わる前に、そのダストのリージョンでティック予算を使って実行されます。変更後の `new_power` は 0～15 に収められ、下流のダストにも反映されます。他のレッドストーン部品ではこのイベントは発火しません。
 
 `"weather_change"` はグローバルインスタンスで実行されます。
@@ -288,6 +294,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"redstone_change"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"block_physics"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"falling_block_land"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_slot_change"`、`"player_swing"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"redstone_change"`、`"resource_pack_status"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` はそのハンドラー内だけで有効な読み取り専用スナップショットです。`inventory_size` と `inventory_get` で読み取れます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期されます。生成済みのアイテムはそのまま残ります。

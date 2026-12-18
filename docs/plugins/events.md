@@ -161,6 +161,10 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 ## Events
 
+`"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running.
+
+`"falling_block_land"` reports placement or an item drop at landing. Read the falling entity during the handler. `"resource_pack_status"` reports the pack UUID and the client-reported action. In configuration it supplies a connection in net scope; in play it supplies a player in region scope. A plugin that handles both can use a raw `u64` context token and branch on the field present.
+
 Each field is an NBT tag: a handle such as `player` is a long, a position an int array of 3. Fields marked with a star can be changed. Every field is in the [event reference](api/events.md).
 
 ### Connections
@@ -267,6 +271,8 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | yes | `world`, `raining`*, `thundering`* |
 
+`"block_physics"` runs on the tick budget in the reacting block’s region, before its neighbor-change handler. `source` is the position that started the notification, even when it was relayed. Cancellation skips that reaction, not the source change or separate shape updates.
+
 `"redstone_change"` runs on the tick budget in the dust's region, before either wire evaluator writes a power change. Edits to `new_power` are clamped to 0–15 and affect downstream dust. Other redstone components do not fire this event.
 
 `"weather_change"` runs in the global instance.
@@ -288,6 +294,6 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
 
 The `"container_open"` event fires after any loot table is unpacked, before the menu opens. Its `inventory` is a read-only snapshot valid only during that handler. Use `inventory_size` and `inventory_get` to read it. Cancelling prevents the menu from opening and resyncs the player's inventory without undoing loot generation.

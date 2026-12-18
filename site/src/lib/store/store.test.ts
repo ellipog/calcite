@@ -159,6 +159,14 @@ test('each ID is one project, with ports under Mod Ports', async () => {
 	assert.equal(ferry.releases[0].published, ymd(newest.published[newest.entry.approval.version]));
 });
 
+test('project names escape hidden characters without changing the signed entry', () => {
+	const name = '§aSample\u202E';
+	const release = { ...NEWEST[0], entry: { ...NEWEST[0].entry, name }, translations: { ja: { name: '茶\u001B' } } };
+	assert.equal(projectOf([release]).name, '\\u{A7}aSample\\u{202E}');
+	assert.equal(projectOf([release], 'ja').name, '茶\\u{1B}');
+	assert.equal(release.entry.name, name);
+});
+
 test('the visitor locale selects each field independently before display and search', async () => {
 	const release = { ...NEWEST[0], description: '# Default', translations: { ja: { name: '茶畑', summary: '急須' }, es: { description: '# Español' } } };
 	const get: Get = async (path) => path === '/listings' ? { listings: [release] } : { releases: [release] };

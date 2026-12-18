@@ -1,0 +1,285 @@
+/// Checks from the anti-xray audit (D2490), on a server with a client, of fault A, a hidden
+/// block's own change sent to everyone as it is, and of what its fix must keep: a change is still
+/// sent as it is to a player it's shown to, or who has it in the open. In a sealed block of stone
+/// the player stands in a closed room no daylight reaches, with a trial spawner they see; a sealed
+/// pocket beside it holds a copper block out of their sight, and a copper block is walled in
+/// above. Each case is reported; the run fails if any fails.
+///
+/// - `shown_change`, with ray tracing: the trial spawner, shown the player, changes state, and the
+///   player is sent the new state and its block entity.
+/// - `exposed_change`, without ray tracing: the trial spawner, in the open, changes state, and the
+///   player is sent the new state and its block entity, as before.
+/// - `dark_change` (fails till A), with ray tracing: the copper block in the sealed pocket,
+///   hidden, weathers, and the player isn't sent it as it is.
+/// - `covered_change` (fails till A), with ray tracing and without: the walled-in copper block
+///   weathers, and the player isn't sent it as it is.
+/// - `uncover_restated`, with ray tracing: a walled-in copper block beside the room weathers and
+///   the stone between it and the room is broken in the same tick: the player, who sees it through
+///   the hole, ends up with it as it is, though it's withheld for them and its change goes out as
+///   the ground in the one flush.
+/// - `spectator_change` (expected to fail after A), with ray tracing and the player a spectator,
+///   who's sent what's hidden near them as near mode sends it, with no watch: the trial spawner and
+///   the copper block in the sealed pocket change, and the player ends up with them as they are.
+/// - `spectator_covered` (expected to fail after 1d69ee3c; a spectator's, so minor), with ray
+///   tracing and the player a spectator: the walled-in copper block, which near mode never sent
+///   them as it is, weathers, and they aren't sent it as it is.
+module test.anti_xray_audit_net
+
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundSectionBlocksUpdate}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, one_player, stopped}
+import world.anti_xray.{Settings}
+import world.blocks.{default_offsets, first_states}
+
+// The block's index among the built-in blocks.
+fn index(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("anti_xray_audit_net: no block {name}")
+}
+
+// The default state of the block `name`.
+fn state(name: str) -> i32 {
+    let i = index(name)
+    return i32.wrap(first_states()[i] + default_offsets()[i])
+}
+
+// Whether `st` is a state of the block `name`.
+fn of(name: str, st: i32) -> bool {
+    let i = index(name)
+    let first = i32.wrap(first_states()[i])
+    let next = if i + 1 < first_states().len() { i32.wrap(first_states()[i + 1]) } else { 2147483647 }
+    return st >= first and st < next
+}
+
+// Each block the client was sent by a block or section update since `from`, in order: its place
+// and state.
+fn updates(rig: Rig, at: usize, from: usize) -> List<(i32, i32, i32, i32)> {
+    var out = List<(i32, i32, i32, i32)>()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in from..raw.len() {
+        let (id, body) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body)
+        if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            out.push((u.pos.x, u.pos.y, u.pos.z, u.state))
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42)
+            let sy = i32.wrap((u.section << 44) >> 44)
+            let sz = i32.wrap((u.section << 22) >> 42)
+            for k in 0..u.blocks.len() {
+                let b = u.blocks[k]
+                let place = i32.wrap(b & 4095)
+                out.push((sx * 16 + ((place >> 8) & 15), sy * 16 + (place & 15), sz * 16 + ((place >> 4) & 15), i32.wrap(b >> 12)))
+            }
+        }
+    }
+    return out
+}
+
+// Whether the client was sent a block entity's data at x, y, z since `from`.
+fn entity_sent(rig: Rig, at: usize, from: usize, x: i32, y: i32, z: i32) -> bool {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in from..raw.len() {
+        let (id, body) = raw[i].copy()
+        if names[usize.wrap(id)] != "block_entity_data" {
+            continue
+        }
+        var r = Reader.new(body)
+        let u = ClientboundBlockEntityData.read(mut r)!
+        if u.pos.x == x and u.pos.y == y and u.pos.z == z {
+            return true
+        }
+    }
+    return false
+}
+
+// The states the client was sent at x, y, z since `from`, in order.
+fn sent_at(rig: Rig, at: usize, from: usize, ox: i32, oy: i32, oz: i32) -> List<i32> {
+    var out = List<i32>()
+    for (x, y, z, st) in updates(rig, at, from) {
+        if x == ox and y == oy and z == oz {
+            out.push(st)
+        }
+    }
+    return out
+}
+
+fn seen(rig: Rig, at: usize) -> usize {
+    if let raw = rig.clients[at].play_bytes {
+        return raw.len()
+    }
+    return 0
+}
+
+// The player teleported to x, y, z, accepting it and the chunks sent them.
+fn go(rig: mut Rig, at: usize, x: f64, y: f64, z: f64) {
+    rig.console("tp Bot {x} {y} {z}")
+    rig.accept_pending(at)
+    rig.send(at, chunks_received())
+    rig.tick()
+}
+
+fn ticks(rig: mut Rig, at: usize, n: i32) {
+    for _ in 0..n {
+        rig.send(at, chunks_received())
+        rig.tick()
+    }
+}
+
+// The trial spawner in the player's room, the copper block in the sealed pocket, and the one
+// walled in.
+const SPAWNER: (i32, i32, i32) = (5, 30, 5)
+const POCKET: (i32, i32, i32) = (12, 30, 12)
+const WALLED: (i32, i32, i32) = (8, 40, 12)
+
+// A server with anti-xray, ray tracing on where `ray`, the stone block built and the player in
+// the room, in creative, or as a spectator where `spectator`, sent the block's chunk again as a
+// packet hides it.
+fn built(folder: str, ray: bool, spectator: bool = false) -> (Rig, usize) {
+    var v = load_vanilla_data()
+    v.world.settings.anti_xray = Settings.parse_rays(true, String(""), ray)
+    let rsa = RsaKey.generate(1024)
+    let (made, a) = one_player(v, rsa, String(folder), String("Bot"), true)
+    var rig = made
+    rig.clients[a].play_bytes = some(List<(i32, List<u8>)>())
+    rig.console(if spectator { String("gamemode spectator Bot") } else { String("gamemode creative Bot") })
+    rig.console(String("fill 0 10 0 15 100 15 minecraft:stone"))
+    rig.console(String("fill 2 30 2 6 33 6 minecraft:air"))
+    rig.console(String("setblock 5 30 5 minecraft:trial_spawner"))
+    rig.console(String("fill 11 30 11 13 31 13 minecraft:air"))
+    rig.console(String("setblock 12 30 12 minecraft:copper_block"))
+    rig.console(String("setblock 8 40 12 minecraft:copper_block"))
+    ticks(mut rig, a, 5)
+    // Away, so the chunk's forgotten, and into the room, so it's sent again as a packet hides it.
+    go(mut rig, a, 400.5, 80.0, 400.5)
+    ticks(mut rig, a, 10)
+    go(mut rig, a, 3.5, 30.0, 3.5)
+    ticks(mut rig, a, 60)
+    return (rig, a)
+}
+
+// The trial spawner and both copper blocks changed, as a trial spawner's state changes when
+// players come or go and copper weathers; the ticks after.
+fn changed(rig: mut Rig, a: usize) {
+    rig.console(String("setblock 5 30 5 minecraft:trial_spawner[trial_spawner_state=cooldown]"))
+    rig.console(String("setblock 12 30 12 minecraft:exposed_copper"))
+    rig.console(String("setblock 8 40 12 minecraft:exposed_copper"))
+    ticks(mut rig, a, 10)
+}
+
+// Whether the client was sent the trial spawner in a state but its first since `from`, with its
+// block entity, else why not.
+fn spawner_sent(rig: Rig, a: usize, from: usize, what: str) -> String? {
+    let (x, y, z) = SPAWNER
+    let got = sent_at(rig, a, from, x, y, z)
+    let new = got.len() > 0 and of("trial_spawner", got[got.len() - 1]) and got[got.len() - 1] != state("trial_spawner")
+    if not new {
+        let last = if got.is_empty() { -1 } else { got[got.len() - 1] }
+        return some("{what}, its state changed, wasn't sent its new state: it was sent {got.len()} states, the last {last}")
+    }
+    if not entity_sent(rig, a, from, x, y, z) {
+        return some("{what}, its state changed, was sent its new state without its block entity")
+    }
+    return none
+}
+
+// Whether the client wasn't sent the copper block at `at` as it weathered since `from`, else why.
+fn copper_kept(rig: Rig, a: usize, from: usize, at: (i32, i32, i32), what: str) -> String? {
+    let (x, y, z) = at
+    for st in sent_at(rig, a, from, x, y, z) {
+        if st == state("exposed_copper") {
+            return some("{what}, weathered, was sent the player as it is")
+        }
+    }
+    return none
+}
+
+// Whether the client ended up with the copper block at `at` as it weathered, sent since `from`,
+// else why not.
+fn copper_shown(rig: Rig, a: usize, from: usize, at: (i32, i32, i32), what: str) -> String? {
+    let (x, y, z) = at
+    let got = sent_at(rig, a, from, x, y, z)
+    if got.is_empty() {
+        return some("{what} was sent nothing since it weathered")
+    }
+    let last = got[got.len() - 1]
+    if last != state("exposed_copper") {
+        return some("{what} was left with {last}, not as it is, {state("exposed_copper")}; it was sent {got.len()} states since it weathered")
+    }
+    return none
+}
+
+fn report(name: str, mode: str, why: String?, failed: mut List<String>) {
+    match why {
+        some(w) => {
+            println("FAIL {name} {mode}: {w}")
+            failed.push("{name} {mode}")
+        },
+        none => println("ok {name} {mode}"),
+    }
+}
+
+pub fn main() {
+    var failed = List<String>()
+    // With ray tracing.
+    let (made, a) = built("anti_xray_audit_net_ray", true)
+    var rig = made
+    let (sx, sy, sz) = SPAWNER
+    let before = sent_at(rig, a, 0, sx, sy, sz)
+    if before.is_empty() or not of("trial_spawner", before[before.len() - 1]) {
+        println("note: with ray tracing the trial spawner was never shown the player by an update; it may have come with the chunk")
+    }
+    let from = seen(rig, a)
+    changed(mut rig, a)
+    report("shown_change", "with ray tracing", spawner_sent(rig, a, from, "the trial spawner shown the player"), mut failed)
+    report("dark_change", "with ray tracing", copper_kept(rig, a, from, POCKET, "the copper block in the sealed pocket"), mut failed)
+    report("covered_change", "with ray tracing", copper_kept(rig, a, from, WALLED, "the walled-in copper block"), mut failed)
+    // A walled-in copper block beside the room's east wall weathers, and the wall between broken,
+    // in the one tick.
+    rig.console(String("setblock 8 31 4 minecraft:copper_block"))
+    ticks(mut rig, a, 10)
+    let from_hole2 = seen(rig, a)
+    rig.console(String("setblock 8 31 4 minecraft:exposed_copper"))
+    rig.console(String("setblock 7 31 4 minecraft:air"))
+    ticks(mut rig, a, 40)
+    report("uncover_restated", "with ray tracing", copper_shown(rig, a, from_hole2, (8, 31, 4), "the copper block that weathered as the wall before it was broken"), mut failed)
+    stopped(mut rig)
+    // Without it.
+    let (made2, b) = built("anti_xray_audit_net_normal", false)
+    var rig2 = made2
+    let from2 = seen(rig2, b)
+    changed(mut rig2, b)
+    report("exposed_change", "without ray tracing", spawner_sent(rig2, b, from2, "the trial spawner in the open"), mut failed)
+    report("covered_change", "without ray tracing", copper_kept(rig2, b, from2, WALLED, "the walled-in copper block"), mut failed)
+    stopped(mut rig2)
+    // With ray tracing, the player a spectator.
+    let (made3, c) = built("anti_xray_audit_net_spectator", true, true)
+    var rig3 = made3
+    let early = sent_at(rig3, c, 0, sx, sy, sz)
+    if early.is_empty() or not of("trial_spawner", early[early.len() - 1]) {
+        println("note: the spectator was never sent the trial spawner as it is by an update; it may have come with the chunk")
+    }
+    let from3 = seen(rig3, c)
+    changed(mut rig3, c)
+    report("spectator_change", "with ray tracing", spawner_sent(rig3, c, from3, "the trial spawner near the spectator"), mut failed)
+    report("spectator_change", "with ray tracing (copper)", copper_shown(rig3, c, from3, POCKET, "the copper block in the sealed pocket near the spectator"), mut failed)
+    report("spectator_covered", "with ray tracing", copper_kept(rig3, c, from3, WALLED, "the walled-in copper block near the spectator, which near mode never sends as it is"), mut failed)
+    stopped(mut rig3)
+    if not failed.is_empty() {
+        panic("{failed.len()} anti-xray audit checks on a server failed")
+    }
+    println("ok")
+}

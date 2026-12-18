@@ -22,7 +22,6 @@ import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
 import server.access.{Access}
-import server.crash.{file_time}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
@@ -30,11 +29,11 @@ import server.network.{Network}
 import server.rpc.{read_text as read_request, run_request}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, is_dir, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, is_dir, list, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import std.time.{Instant, ThreadClock, Timestamp}
+import std.time.{Instant, ThreadClock}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 
 // Counters are session records {n: count}, whose int's four bytes, big-endian, are 5 to 8.
@@ -1308,10 +1307,14 @@ fn routes(dir: String, name: str) {
     let log = join(dir.copy(), "routes{kind}.log")
     let seen = join(dir.copy(), "routes{kind}.txt")
     let budgets: List<(str, i32)> = if kind == "-tight" { [("desk", 10), ("sleeper", 1000)] } else if kind == "-wasm" { [("desk", 1000), ("bank", 5)] } else { [("desk", 1000), ("hop1", 5), ("sleeper", 1000)] }
-    let set_clock = kind == "-tight"
+    let set_clock = kind != "-wasm"
     var host = budgeted(dir.copy(), name, budgets, if kind == "-wasm" { 1000000000000u64 } else { 0u64 }, set_clock)
-    if set_clock { takes(mut host, "desk", 0, 2000000) }
-    if set_clock and replay { takes(mut host, "sleeper", 0, 200000000) }
+    if kind == "-tight" {
+        takes(mut host, "desk", 0, 2000000)
+        if replay { takes(mut host, "sleeper", 0, 200000000) }
+    } else if set_clock and name.ends_with("-slow") {
+        assert(host.set_call_stall("sleeper", 60000000), "routes: no set clock")
+    }
     var link = if replay { Link.replay(read(log.copy())!)! } else { Link.record(Net.new()!) }
     // The clock's decisions of the desk's own calls go in the same log, beside the routes, as a
     // server's recording keeps them, and each replays as the other has it (CAL-1737).
@@ -1410,10 +1413,8 @@ fn fuel_reserve(dir: String) {
 }
 
 // A service past its cap is at fault, and the report on its fault is its own time, not its
-// caller's: the desk on three milliseconds, whose sleeper sleeps far past the backstop of the cap
-// its two leave it, is not at fault however long the report takes (CAL-1760). Every name the
-// report could take in the next six seconds is taken but past thousands of tries, which writing it
-// makes one by one, so it takes longer than the desk's whole budget.
+// the caller's: the desk on three milliseconds, whose sleeper runs past its backstop,
+// still answers while only the sleeper records a fault and writes a report (CAL-1760).
 fn report_time(dir: String) {
     let plugins = join(dir.copy(), "report")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
@@ -1421,21 +1422,13 @@ fn report_time(dir: String) {
     var settings = settings_for(dir.copy(), plugins)
     settings.fault_limit = 100
     let reports = join(dir.copy(), "report-faults")
-    make_dir_all(reports.copy())!
-    let now = unsafe { Timestamp.now() }
-    for s in 0i64..6 {
-        let at = Timestamp { unix_ms: now.unix_ms + s * 1000 }
-        let base = "plugin-{file_time(at.date_time(unsafe { at.local_offset() }))}-sleeper"
-        write_text(join(reports.copy(), "{base}.txt"), String())!
-        for n in 2..8000 { write_text(join(reports.copy(), "{base}-{n}.txt"), String())! }
-    }
-    settings.reports = reports
+    settings.reports = reports.copy()
     var host = started(settings)
+    host.use_set_clock()
+    takes(mut host, "desk", 100000, 100000)
+    assert(host.set_call_stall("sleeper", 60000000), "report: no set clock")
     var lines = List<String>()
-    let begun = unsafe { Instant.now() }
     let faulted = task(mut host, 24, [], mut lines)
-    let ms = f64.nearest(unsafe { Instant.now() }.nanos_since(begun)) / 1000000.0
-    println("report: the call took {ms:.1} ms")
     var wrong = List<String>()
     if lines != [String("past [15]")] { wrong.push("answered: {lines}") }
     if faulted != [String("sleeper OverBudget")] { wrong.push("faulted: {faulted}") }
@@ -1447,7 +1440,10 @@ fn report_time(dir: String) {
     let asked = host.plugins[host.find("desk")!].stats.value.handlers[SLOT_TASK]
     println("report: the sleeper's row {slept.self_ns} ns, the desk's {asked.self_ns} ns")
     if slept.calls != 1 or slept.budget_hits != 1 or asked.self_ns * 4 > slept.self_ns { wrong.push("rows: sleeper {slept.calls} calls, {slept.budget_hits} over budget, {slept.self_ns} ns; desk {asked.self_ns} ns") }
-    assert(wrong.is_empty(), "report: {wrong}, {ms:.1} ms")
+    assert(wrong.is_empty(), "report: {wrong}")
+    host.flush_reports()
+    let files = list(reports.copy())!
+    assert(files.len() == 1 and files[0].ends_with("-sleeper.txt"), "report: {files}")
     host.shutdown()
 }
 
@@ -1898,7 +1894,7 @@ fn run_part(dir: String, name: String, wasm: bool) {
 fn native_part(dir: String, p: str) {
     var child = Command.new(current_exe()).arg("plugin_service_calls").env("CALCITE_SERVICE_NATIVE_DIR", dir).env("CALCITE_SERVICE_PART", String(p))
     // On the set clock the sleeper's sleep would only slow the test.
-    if p.ends_with("-fast") or p == "deadlines" or p == "held" { child = child.env("CALCITE_SLEEPER_FAST", String("1")) }
+    if p.starts_with("routes-") or p == "report" or p == "deadlines" or p == "held" { child = child.env("CALCITE_SLEEPER_FAST", String("1")) }
     let done = child.output()!
     assert(done.status.success(), "{p}: {done.text()}{done.error_text()}")
     print(done.text())

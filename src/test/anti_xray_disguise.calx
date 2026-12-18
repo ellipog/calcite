@@ -1,0 +1,279 @@
+/// Checks that what line of sight hides a block again as, `Level.sight_disguise`, is what the
+/// chunk's packet sends it as (D2490): for every block of a chunk the packet sends as another,
+/// on a scene of every way it does (walled in granite and in sand, beside a dark pocket, in a
+/// tunnel the sky's light comes in dimmed, beside andesite and granite, a ladder), the disguise
+/// is the block the decoded packet holds there, and for each block the packet sends as it is,
+/// there's none.
+module test.anti_xray_disguise
+
+import protocol.play.{ClientboundLevelChunkWithLight}
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
+import std.palette.{BitStorage}
+import storage.chunk.{ChunkFormat}
+import world.anti_xray.{defaults}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_world() -> FlatWorld {
+    return FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = flat_world()
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+// The block facts, from the built-in block and fluid registries (5 and 2).
+fn facts() -> Facts {
+    var blocks = Registry.new(full("block"), false)
+    for e in builtin_entries(5) {
+        blocks.add(full(e), none)
+    }
+    var fluids = Registry.new(full("fluid"), false)
+    for e in builtin_entries(2) {
+        fluids.add(full(e), none)
+    }
+    fluids.tags.push(Tag { name: full("water"), values: [1] })
+    fluids.tags.push(Tag { name: full("lava"), values: [2] })
+    return match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level, its spawn's chunks full and given the facts, hiding the Overworld's blocks.
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.set_dimension(0, String("minecraft:overworld"))
+    // With `hide-ores-raycast`, whose watches hide blocks again; without it nothing open is
+    // hidden, so there's nothing to hide again (D2490).
+    var config = defaults(String("minecraft:overworld"), [])
+    config.ray = true
+    level.set_anti_xray(some(config))
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), String("a spawn chunk wasn't asked for"))
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), String("the spawn isn't full"))
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), "the block at {x}, {y}, {z} wasn't set")
+}
+
+// A box of `state` from `x0`, `y0`, `z0` to `x1`, `y1`, `z1`, each included.
+fn fill(level: mut Level, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: u32) {
+    for y in y0..y1 + 1 {
+        for z in z0..z1 + 1 {
+            for x in x0..x1 + 1 {
+                set(mut level, x, y, z, state)
+            }
+        }
+    }
+}
+
+// What the chunk at `pos` is sent as: its blocks, by section from the bottom and index in it,
+// and where its block entities are, each as x, y, z.
+struct Sent {
+    sections: List<List<u32>>
+    entities: List<(i32, i32, i32)>
+}
+
+impl Sent {
+    fn block(self, x: i32, y: i32, z: i32) -> u32 {
+        let up = y + 64
+        return self.sections[usize.wrap(up >> 4)][usize.wrap(((up & 15) << 8) | ((z & 15) << 4) | (x & 15))]
+    }
+}
+
+fn bytes_of(p: ChunkPacket) -> List<u8> {
+    return match p {
+        ChunkPacket.Plain(b) => b.copy(),
+        ChunkPacket.Shared { packet, .. } => packet.copy(),
+        ChunkPacket.Compressed { .. } => panic("a packet was given compressed"),
+        _ => panic("a packet was given deferred"),
+    }
+}
+
+fn sent(level: mut Level, pos: ChunkPos, keep: bool, registry: u32) -> Sent {
+    // Its light brought up to date first, as the sky's light decides what's hidden.
+    level.pump()
+    var r = Reader.new(bytes_of(level.packet(pos, flat_world(), keep)))
+    _ = r.varint()!
+    let p = ClientboundLevelChunkWithLight.read(mut r)!
+    var sections = List<List<u32>>()
+    var s = Reader.new(p.chunk.sections.copy())
+    while s.left() != 0 {
+        _ = s.i16()!
+        _ = s.i16()!
+        sections.push(read_container(mut s, 4096usize, 8, registry)!)
+        _ = read_container(mut s, BIOME_ENTRIES, BIOME_MAX_BITS, 1u32 << 20)!
+    }
+    var entities = List<(i32, i32, i32)>()
+    for be in p.chunk.block_entities {
+        let xz = i32(be.packed_xz)
+        entities.push((pos.x * 16 + (xz >> 4), i32(be.y), pos.z * 16 + (xz & 15)))
+    }
+    return Sent { sections: sections, entities: entities }
+}
+
+// A paletted container of `size` entries, as a chunk packet sends it.
+fn read_container(r: mut Reader, size: usize, most_local: i32, registry: u32) -> List<u32> ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        return [v; size]
+    }
+    var palette = List<u32>()
+    let local = i32(bits) <= most_local
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(st) => st,
+        err(_) => fail DecodeError { message: "a container doesn't read" },
+    }
+    var values = storage.values()
+    if local {
+        for i in 0..values.len() {
+            values[i] = palette[usize(values[i])]
+        }
+    }
+    for v in values {
+        if v >= registry {
+            fail DecodeError { message: "a state {v} past the registry" }
+        }
+    }
+    return values
+}
+
+// Every way the packet hides a block: walled in granite, in sand, and beside andesite and
+// granite at once; beside a dark pocket of air, as stone or as air; at the end of a tunnel the
+// sky's light comes in dimmed; and open to the sky's full light, sent as it is.
+fn scene(f: Facts, level: mut Level) {
+    fill(mut level, 0, -61, 0, 14, -52, 14, named(f, "stone"))
+    fill(mut level, 1, -60, 1, 7, -56, 7, named(f, "granite"))
+    fill(mut level, 8, -60, 8, 13, -56, 13, named(f, "sand"))
+    fill(mut level, 1, -60, 9, 3, -58, 11, named(f, "andesite"))
+    set(mut level, 4, -58, 4, named(f, "diamond_ore"))
+    set(mut level, 2, -58, 2, named(f, "chest"))
+    set(mut level, 10, -58, 10, named(f, "chest"))
+    set(mut level, 3, -59, 10, named(f, "iron_ore"))
+    set(mut level, 4, -59, 10, named(f, "copper_ore"))
+    set(mut level, 6, -58, 2, AIR_STATE)
+    set(mut level, 5, -58, 2, named(f, "diamond_ore"))
+    set(mut level, 6, -58, 3, named(f, "chest"))
+    set(mut level, 6, -59, 2, named(f, "ladder"))
+    // A shaft down from the sky at 12, 3, a tunnel along z from its foot, and a chest under the
+    // shaft and at the tunnel's end.
+    fill(mut level, 12, -58, 3, 12, -52, 3, AIR_STATE)
+    fill(mut level, 12, -58, 4, 12, -58, 7, AIR_STATE)
+    set(mut level, 12, -59, 3, named(f, "chest"))
+    set(mut level, 12, -58, 8, named(f, "chest"))
+    set(mut level, 12, -59, 6, named(f, "gold_ore"))
+    // On top, in the sky's light.
+    set(mut level, 4, -51, 4, named(f, "diamond_ore"))
+}
+
+fn matches_packet() {
+    let f = facts()
+    let registry = f.table.len()
+    var level = flat_level(f)
+    scene(f, mut level)
+    let pos = ChunkPos { x: 0, z: 0 }
+    let p = sent(mut level, pos, false, registry)
+    var hidden = 0
+    var open = 0
+    for y in -64..-40 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let real = level.read_block(x, y, z) ?? AIR_STATE
+                let sent_as = p.block(x, y, z)
+                let fake = level.sight_disguise(x, y, z)
+                if sent_as != real {
+                    hidden += 1
+                    let got = fake ?? real
+                    check(got == sent_as, "the block {real} at {x}, {y}, {z} is sent as {sent_as}, but line of sight hides it again as {got}")
+                } else if let g = fake {
+                    open += 1
+                    check(g == real, "the block {real} at {x}, {y}, {z} is sent as it is, but line of sight hides it again as {g}")
+                }
+            }
+        }
+    }
+    check(hidden >= 8, "too few blocks hidden to check: {hidden}")
+    println("ok matches_packet ({hidden} hidden, {open} hidden as themselves)")
+}
+
+pub fn main() {
+    matches_packet()
+    println("ok")
+}
