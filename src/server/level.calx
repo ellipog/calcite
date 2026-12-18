@@ -308,8 +308,12 @@ struct Columns {
     flat_tick_flags_ready: bool = false
     flat_has_fluids: bool = true
     flat_uniform_heights: List<i32> = List<i32>()
-    // Per-chunk bitmask: CF_FLAT (1), CF_FLAT_AROUND (2), CF_LIGHT_NON_FLAT (4), CF_LIGHT_MATCHES_FLAT (8).
+    // Per-chunk bitmask: CF_FLAT (1), CF_FLAT_AROUND (2), CF_LIGHT_NON_FLAT (4), CF_LIGHT_MATCHES_FLAT (8), CF_LIVE (16), CF_FULL (32).
     chunk_flags: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
+    // Direct-mapped 256x256 byte grid for cx, cz in [-128..128) eliminating hash lookups on hot chunk queries.
+    grid_flags: List<u8> = List<u8>()
+    // Direct-mapped 128x128 live_chunks index grid for cx, cz in [-64..64) (-1 = not live).
+    grid_live_idx: List<i32> = List<i32>()
     non_flat_biomes: bool = false
     has_saved_or_loading: bool = false
     read_ok: bool = false
@@ -633,8 +637,34 @@ const CF_FLAT_AROUND: u8 = 2u8
 const CF_LIGHT_NON_FLAT: u8 = 4u8
 const CF_LIGHT_MATCHES_FLAT: u8 = 8u8
 const CF_LIVE: u8 = 16u8
+const CF_FULL: u8 = 32u8
+const CF_TICKING: u8 = 64u8
+const CF_SETTLED_SAVED: u8 = 128u8
+const CF_NO_GRID: usize = 65536
 
-fn cf_set(m: mut OpenHashMap<i64, u8>, k: i64, bit: u8) {
+fn cf_grid_slot(k: i64) -> usize {
+    let gx = i32.wrap(k) + 128
+    let gz = i32.wrap(k >> 32) + 128
+    if gx >= 0 and gx < 256 and gz >= 0 and gz < 256 {
+        return usize.wrap((gz << 8) | gx)
+    }
+    return CF_NO_GRID
+}
+
+fn cf_set(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, bit: u8) {
+    let gs = cf_grid_slot(k)
+    if gs < CF_NO_GRID {
+        if grid.is_empty() {
+            grid = [0u8; 65536]
+        }
+        let cur = grid[gs]
+        let next = cur | bit
+        if next != cur {
+            grid[gs] = next
+            m.insert(k, next)
+        }
+        return
+    }
     let cur = m.get(k) ?? 0u8
     let next = cur | bit
     if next != cur {
@@ -642,7 +672,24 @@ fn cf_set(m: mut OpenHashMap<i64, u8>, k: i64, bit: u8) {
     }
 }
 
-fn cf_clear(m: mut OpenHashMap<i64, u8>, k: i64, bit: u8) {
+fn cf_clear(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, bit: u8) {
+    let gs = cf_grid_slot(k)
+    if gs < CF_NO_GRID {
+        if grid.is_empty() {
+            return
+        }
+        let cur = grid[gs]
+        let next = cur & ~bit
+        if next != cur {
+            grid[gs] = next
+            if next == 0u8 {
+                _ = m.remove(k)
+            } else {
+                m.insert(k, next)
+            }
+        }
+        return
+    }
     if let cur = m.get(k) {
         let next = cur & ~bit
         if next != cur {
@@ -655,7 +702,21 @@ fn cf_clear(m: mut OpenHashMap<i64, u8>, k: i64, bit: u8) {
     }
 }
 
-fn cf_set_light(m: mut OpenHashMap<i64, u8>, k: i64, matches_flat: bool) {
+fn cf_set_light(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, matches_flat: bool) {
+    let gs = cf_grid_slot(k)
+    if gs < CF_NO_GRID {
+        if grid.is_empty() {
+            grid = [0u8; 65536]
+        }
+        let cur = grid[gs]
+        let base = cur & ~(CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
+        let next = base | (if matches_flat { CF_LIGHT_MATCHES_FLAT } else { CF_LIGHT_NON_FLAT })
+        if next != cur {
+            grid[gs] = next
+            m.insert(k, next)
+        }
+        return
+    }
     let cur = m.get(k) ?? 0u8
     let base = cur & ~(CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
     let next = base | (if matches_flat { CF_LIGHT_MATCHES_FLAT } else { CF_LIGHT_NON_FLAT })
@@ -786,8 +847,16 @@ fn compact_matches_flat(data: CompactLight, sections: i32, sky_layers: List<u8>,
 }
 
 impl Columns {
+    fn cf_get(self, k: i64) -> u8 {
+        let gs = cf_grid_slot(k)
+        if gs < CF_NO_GRID {
+            return if gs < self.grid_flags.len() { self.grid_flags[gs] } else { 0u8 }
+        }
+        return self.chunk_flags.get(k) ?? 0u8
+    }
+
     fn is_flat_template_k(self, k: i64) -> bool {
-        return ((self.chunk_flags.get(k) ?? 0u8) & (CF_FLAT | CF_LIVE)) == CF_FLAT
+        return (self.cf_get(k) & (CF_FLAT | CF_LIVE)) == CF_FLAT
     }
 
     fn update_flat_around(mut self, k: i64) {
@@ -796,7 +865,7 @@ impl Columns {
         if not self.is_flat_template_k(k) {
             for x in cx - 1..cx + 2 {
                 for z in cz - 1..cz + 2 {
-                    cf_clear(mut self.chunk_flags, ChunkPos { x: x, z: z }.pack(), CF_FLAT_AROUND)
+                    cf_clear(mut self.chunk_flags, mut self.grid_flags, ChunkPos { x: x, z: z }.pack(), CF_FLAT_AROUND)
                 }
             }
             return
@@ -806,16 +875,50 @@ impl Columns {
                 let np = ChunkPos { x: x, z: z }
                 let nk = np.pack()
                 if flat_columns(self, np) {
-                    cf_set(mut self.chunk_flags, nk, CF_FLAT_AROUND)
+                    cf_set(mut self.chunk_flags, mut self.grid_flags, nk, CF_FLAT_AROUND)
                 } else {
-                    cf_clear(mut self.chunk_flags, nk, CF_FLAT_AROUND)
+                    cf_clear(mut self.chunk_flags, mut self.grid_flags, nk, CF_FLAT_AROUND)
                 }
             }
         }
     }
 
+    fn live_grid_slot(k: i64) -> usize {
+        let cx = i32.wrap(k)
+        let cz = i32.wrap(k >> 32)
+        if cx >= -64 and cx < 64 and cz >= -64 and cz < 64 {
+            return usize.wrap(((cz + 64) << 7) | (cx + 64))
+        }
+        return 16384usize
+    }
+
+    fn live_idx_get(self, k: i64) -> usize? {
+        let gs = Columns.live_grid_slot(k)
+        if gs < 16384usize {
+            if gs < self.grid_live_idx.len() {
+                let v = self.grid_live_idx[gs]
+                return if v >= 0 { some(usize.wrap(v)) } else { none }
+            }
+            return none
+        }
+        return self.live_idx.get(k)
+    }
+
+    fn live_grid_set(mut self, k: i64, val: i32) {
+        let gs = Columns.live_grid_slot(k)
+        if gs < 16384usize {
+            if self.grid_live_idx.is_empty() {
+                if val < 0 {
+                    return
+                }
+                self.grid_live_idx = [-1; 16384]
+            }
+            self.grid_live_idx[gs] = val
+        }
+    }
+
     fn has_live(self, k: i64) -> bool {
-        return self.live_idx.contains(k)
+        return (self.cf_get(k) & CF_LIVE) != 0u8
     }
 
     fn put_live(mut self, k: i64, c: own Chunk) {
@@ -834,19 +937,23 @@ impl Columns {
         self.live_chunks.push(put)
         self.live_keys.push(k)
         self.live_idx.insert(k, idx)
-        cf_set(mut self.chunk_flags, k, CF_LIVE)
+        self.live_grid_set(k, i32.wrap(idx))
+        cf_set(mut self.chunk_flags, mut self.grid_flags, k, CF_LIVE)
         self.update_flat_around(k)
     }
 
     fn remove_live(mut self, k: i64) -> Chunk? {
         _ = self.shared_live.remove(k)
         let idx = self.live_idx.remove(k) else return none
-        cf_clear(mut self.chunk_flags, k, CF_LIVE)
+        self.live_grid_set(k, -1)
+        cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_LIVE)
         self.invalidate_rtick()
         let gone = self.live_chunks.swap_remove(idx)
         _ = self.live_keys.swap_remove(idx)
         if idx < self.live_keys.len() {
-            self.live_idx.insert(self.live_keys[idx], idx)
+            let moved_k = self.live_keys[idx]
+            self.live_idx.insert(moved_k, idx)
+            self.live_grid_set(moved_k, i32.wrap(idx))
         }
         self.update_flat_around(k)
         return some(gone)
@@ -1202,9 +1309,9 @@ impl Columns {
                 }
                 saved.flat_template = is_flat
                 if is_flat {
-                    cf_set(mut self.chunk_flags, k, CF_FLAT)
+                    cf_set(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
                 } else {
-                    cf_clear(mut self.chunk_flags, k, CF_FLAT)
+                    cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
                 }
                 if is_flat {
                     if exact_flat {
@@ -1256,12 +1363,12 @@ impl Columns {
             },
             Body.Loading => {
                 self.has_saved_or_loading = true
-                cf_clear(mut self.chunk_flags, k, CF_FLAT)
+                cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Loading)
             },
             Body.Flat => {
-                cf_set(mut self.chunk_flags, k, CF_FLAT)
+                cf_set(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Flat)
             },
@@ -1274,7 +1381,7 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
-        cf_clear(mut self.chunk_flags, k, CF_FLAT)
+        cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
         self.update_flat_around(k)
         _ = self.flush_hoppers()
         self.invalidate_rtick()
@@ -2564,6 +2671,7 @@ pub struct Level {
     // Each held chunk's inhabited time, where it isn't 0: as it was saved, and a tick more each
     // tick mobs may spawn in it, `incrementInhabitedTime` (CAL-145).
     inhabited: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    grid_inhabited: List<i64> = List<i64>()
     spawn_grid_counts: List<usize> = List<usize>()
     spawn_grid_offs: List<usize> = List<usize>()
     spawn_grid_gx: List<f64> = List<f64>()
@@ -2654,6 +2762,9 @@ pub struct Level {
     // Block-ticking chunks whose light is kept incrementally while random ticks or startup keep
     // them watched, synced only when `block_ticking_cache` or `kept_ticking_on` changes (CAL-898).
     kept_ticking_light: OpenHashSet<i64> = OpenHashSet<i64>()
+    kept_ticking_stamp: List<u32> = List<u32>()
+    kept_ticking_stamp_gen: u32 = 0u32
+    kept_ticking_far: OpenHashSet<i64> = OpenHashSet<i64>()
     kept_ticking_on: bool = false
     kept_ticking_gen: u64 = 0
     // Cached `block_ticking_chunks` list, in exact `DistanceManager.entity_ticking_chunks` order,
@@ -3463,6 +3574,7 @@ impl Level {
             let column = self.columns.slots.find(k) else continue
             v.columns.invalidate_rtick_at(k)
             v.full_chunks.insert(k)
+            cf_set(mut v.columns.chunk_flags, mut v.columns.grid_flags, k, CF_FULL)
             if let ticks = self.block_ticks.membership(k) { v.block_ticks.add_container(k, ticks) }
             v.inhabited.insert(k, self.inhabited_time(unpacked(k)))
             v.columns.put(k, column.copy())
@@ -4539,18 +4651,18 @@ impl Level {
                 mf = self.flat_light_uniform and compact_matches_flat(ld.value, self.sections, self.flat_sky_layers, self.flat_block_layers)
             }
             if found_l {
-                cf_set_light(mut self.columns.chunk_flags, k, mf)
+                cf_set_light(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, mf)
             }
         }
     }
 
     fn note_light_flag(mut self, k: i64, ld: CompactLight) {
         let mf = self.flat_light_uniform and compact_matches_flat(ld, self.sections, self.flat_sky_layers, self.flat_block_layers)
-        cf_set_light(mut self.columns.chunk_flags, k, mf)
+        cf_set_light(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, mf)
     }
 
     fn clear_light_flag(mut self, k: i64) {
-        cf_clear(mut self.columns.chunk_flags, k, CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
     }
 
     /// Gives the level the light of a flat chunk among flat ones, which theirs is, for natural
@@ -4628,10 +4740,26 @@ impl Level {
         if ticking_changed {
             if keep_ticking {
                 let cached = self.block_ticking_cache.copy()
-                var now = OpenHashSet<i64>()
+                if self.kept_ticking_stamp.is_empty() {
+                    self.kept_ticking_stamp = [0u32; 16384]
+                }
+                self.kept_ticking_stamp_gen = self.kept_ticking_stamp_gen.wrapping_add(1u32)
+                if self.kept_ticking_stamp_gen == 0u32 {
+                    for i in 0usize..16384usize {
+                        self.kept_ticking_stamp[i] = 0u32
+                    }
+                    self.kept_ticking_stamp_gen = 1u32
+                }
+                let sgen = self.kept_ticking_stamp_gen
+                self.kept_ticking_far.clear()
                 for pos in cached.value {
                     let k = pos.pack()
-                    now.insert(k)
+                    let gs = Level.inhabited_grid_slot(k)
+                    if gs < 16384usize {
+                        self.kept_ticking_stamp[gs] = sgen
+                    } else {
+                        self.kept_ticking_far.insert(k)
+                    }
                     if not self.kept_ticking_light.contains(k) {
                         self.kept_ticking_light.insert(k)
                         if self.lighting and not self.watching.contains(k) and not self.flat_around(pos) {
@@ -4639,8 +4767,15 @@ impl Level {
                         }
                     }
                 }
+                let has_far = not self.kept_ticking_far.is_empty()
                 for k in self.kept_ticking_light {
-                    if not now.contains(k) {
+                    let gs = Level.inhabited_grid_slot(k)
+                    let still = if gs < 16384usize {
+                        self.kept_ticking_stamp[gs] == sgen
+                    } else {
+                        has_far and self.kept_ticking_far.contains(k)
+                    }
+                    if not still {
                         gone_ticking.push(k)
                     }
                 }
@@ -4709,10 +4844,9 @@ impl Level {
             if self.columns.rtick_flat_light and self.columns.rtick_key == k {
                 return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
             }
-            if let cf = self.columns.chunk_flags.get(k) {
-                if (cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or ((cf & CF_LIGHT_NON_FLAT) == 0u8 and (cf & CF_FLAT_AROUND) != 0u8) {
-                    return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
-                }
+            let cf = self.columns.cf_get(k)
+            if (cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or ((cf & CF_LIGHT_NON_FLAT) == 0u8 and (cf & CF_FLAT_AROUND) != 0u8) {
+                return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
             }
         }
         if let t = self.terrain {
@@ -4729,7 +4863,7 @@ impl Level {
         if let ld = self.light_data.find(k) {
             return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
         }
-        if ((self.columns.chunk_flags.get(k) ?? 0u8) & CF_FLAT_AROUND) != 0u8 {
+        if (self.columns.cf_get(k) & CF_FLAT_AROUND) != 0u8 {
             if self.flat_light_uniform {
                 if flat_idx >= 0 and usize.wrap(flat_idx) < self.flat_sky_layers.len() {
                     return i32(if sky { self.flat_sky_layers[usize.wrap(flat_idx)] } else { self.flat_block_layers[usize.wrap(flat_idx)] })
@@ -6331,7 +6465,7 @@ impl Level {
             return true
         }
         if self.opened {
-            return self.full_chunks.contains(k)
+            return (self.columns.cf_get(k) & CF_FULL) != 0u8
         }
         return self.columns.slots.contains(k) and self.dm.chunk_level(k, false) <= FULL
     }
@@ -6380,11 +6514,13 @@ impl Level {
             self.full_level.insert(k)
             if self.loaded_chunks.contains(k) {
                 self.full_chunks.insert(k)
+                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
             }
         } else {
             self.columns.invalidate_rtick_at(k)
             self.full_level.remove(k)
             self.full_chunks.remove(k)
+            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
         }
         if let was = self.unconfirmed.find(k) {
             let before = was
@@ -6487,7 +6623,7 @@ impl Level {
         if self.entity_confirmed.contains(k) {
             return self.entity_listed.contains(k)
         }
-        return self.ticking.contains(k)
+        return (self.columns.cf_get(k) & CF_TICKING) != 0u8
     }
 
     /// The chunks that came to be full since this was last asked, `FullChange.Came`, and those
@@ -6931,7 +7067,7 @@ impl Level {
 
     /// Whether the chunk at `pos` ticks: its ticking chunk's in, `getTickingChunk` (D447).
     pub fn sendable(self, pos: ChunkPos) -> bool {
-        return self.ticking.contains(pos.pack())
+        return (self.columns.cf_get(pos.pack()) & CF_TICKING) != 0u8
     }
 
     /// Whether the chunk at `pos` is ready to send, `getChunkToSend`: it ticks, and light's
@@ -7785,7 +7921,7 @@ impl Level {
         if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
             return true
         }
-        let cf = self.columns.chunk_flags.get(k) ?? 0u8
+        let cf = self.columns.cf_get(k)
         if (cf & CF_LIVE) != 0u8 {
             if let idx = self.columns.live_idx.get(k) {
                 let min_y = self.columns.live_chunks[idx].min_y()
@@ -7993,8 +8129,14 @@ impl Level {
             var biome = -1
             let lx = x & 15
             let lz = z & 15
-            if not self.columns.live_chunks.is_empty() {
-                if let idx = self.columns.live_idx.get(k) {
+            let cf = self.columns.cf_get(k)
+            if (cf & (CF_FLAT | CF_LIVE)) == CF_FLAT and self.columns.flat_single_biome >= 0 and usize.wrap(MOTION_BLOCKING) < self.columns.flat_uniform_heights.len() and self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)] != i32.MIN {
+                top = self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)]
+                biome = self.columns.flat_single_biome
+                found = true
+            }
+            if not found and (cf & CF_LIVE) != 0u8 {
+                if let idx = self.columns.live_idx_get(k) {
                     top = self.columns.live_chunks[idx].height(MOTION_BLOCKING, lx, lz)
                     biome = i32.wrap(self.columns.live_chunks[idx].biome_at(lx, top, lz))
                     found = true
@@ -8156,6 +8298,67 @@ impl Level {
     /// - `needs_flush == true`: an active tick produced drops, events, or a portal spawn that
     ///   the caller must flush before resuming at `(next_sec, next_roll)`.
     /// - `needs_flush == false`: chunk random ticks are finished.
+    /// Fast combined precipitation + random-tick roll for untouched flat chunks when untaped.
+    /// Returns `true` iff all `speed` precip rolls and all `speed` random-tick rolls missed with
+    /// zero side effects (advancing `random_slot[0]` and `block_random` identically to Vanilla).
+    pub fn try_fast_flat_chunk_tick(mut self, k: i64, speed: i32, block_random: mut BlockRandom) -> bool {
+        if speed <= 0 or not self.columns.flat_uniform_blocks or not self.columns.flat_tick_flags_ready or self.sections <= 0 or usize.wrap(self.sections) > 64usize or self.random_slot.is_empty() {
+            return false
+        }
+        let cf = self.columns.cf_get(k)
+        if (cf & (CF_FLAT | CF_FULL | CF_LIVE)) != (CF_FLAT | CF_FULL) {
+            return false
+        }
+        let raw = self.random_slot[0].raw_seed_if_untaped() else return false
+        var seed = raw
+        var pr = 0
+        while pr < speed {
+            var n = 0
+            loop {
+                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                let sample = i32.wrap(seed >> 17)
+                n = sample % 48
+                if sample - n + 47 >= 0 {
+                    break
+                }
+            }
+            if n == 0 {
+                return false
+            }
+            pr += 1
+        }
+        var cur = block_random.value
+        let sec_count = usize.wrap(self.sections)
+        var rem = self.columns.flat_tick_mask
+        while rem != 0u64 {
+            let si = usize.wrap(rem.trailing_zeros())
+            if si >= sec_count {
+                break
+            }
+            rem &= rem - 1u64
+            let ym = self.columns.flat_tick_y_masks[si]
+            var r = 0
+            if ym == 0u32 {
+                while r < speed {
+                    cur = cur * 3 + 1013904223
+                    r += 1
+                }
+            } else {
+                while r < speed {
+                    cur = cur * 3 + 1013904223
+                    let y_local = ((cur >> 2) >> 16) & 15
+                    if (ym & (1u32 << u32.wrap(y_local))) != 0u32 {
+                        return false
+                    }
+                    r += 1
+                }
+            }
+        }
+        self.random_slot[0].set_raw_seed_untaped(seed)
+        block_random.value = cur
+        return true
+    }
+
     pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, known_full: bool = false) -> (usize, i32, bool, bool) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
@@ -8276,7 +8479,7 @@ impl Level {
                     }
                 }
             }
-            if not found and (not self.columns.has_saved_or_loading or (self.columns.flat_uniform_blocks and ((self.columns.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8)) {
+            if not found and (not self.columns.has_saved_or_loading or (self.columns.flat_uniform_blocks and (self.columns.cf_get(k) & CF_FLAT) != 0u8)) {
                 if self.columns.flat_uniform_blocks and usize.wrap(self.sections) <= 64usize {
                     sec_count = usize.wrap(self.sections)
                     min_y = self.columns.flat_min_y
@@ -8429,7 +8632,7 @@ impl Level {
                     self.columns.rtick_single_biome = self.columns.flat_single_biome
                     self.columns.rtick_cx = pos.x
                     self.columns.rtick_cz = pos.z
-                    let cf = self.columns.chunk_flags.get(k) ?? 0u8
+                    let cf = self.columns.cf_get(k)
                     let flat_around = (cf & CF_FLAT_AROUND) != 0u8
                     self.columns.rtick_flat_around = flat_around
                     self.columns.rtick_flat_light = self.flat_light_uniform and ((cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or (flat_around and (cf & CF_LIGHT_NON_FLAT) == 0u8))
@@ -11164,6 +11367,7 @@ impl Level {
             self.columns.live_chunks = List<Chunk>()
             self.columns.live_keys = List<i64>()
             self.columns.live_idx = OpenHashMap<i64, usize>()
+            self.columns.grid_live_idx = List<i32>()
         }
         if self.columns.shared_live.is_empty() {
             self.columns.shared_live = OpenHashMap<i64, Shared<Chunk>>()
@@ -19312,6 +19516,7 @@ impl Level {
             if was_full or not self.ticking.is_empty() {
                 if self.ticking.contains(k) {
                     self.ticking.remove(k)
+                    cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_TICKING)
                     self.block_ticking_dirty = true
                 }
             }
@@ -19733,6 +19938,7 @@ impl Level {
         self.columns.invalidate_rtick_at(k)
         self.full_level.remove(k)
         self.full_chunks.remove(k)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
         self.been_full.remove(k)
         _ = self.full_places.remove(k)
         _ = self.waited.remove(k)
@@ -19822,7 +20028,7 @@ impl Level {
         self.sync_loaded(k)
         self.spawn_next.remove(k)
         self.spawn_watch.remove(k)
-        _ = self.inhabited.remove(k)
+        self.inhabited_remove_k(k)
         _ = self.settled.remove(k)
         self.settled_saved.remove(k)
         // Its block entities read again as it loads again (CAL-430).
@@ -19913,7 +20119,7 @@ impl Level {
                 if whole {
                     let kept = rest else return none
                     let r = if old { self.with_blending(k, kept) } else { kept }
-                    let inhabited = self.inhabited.get(k) ?? 0
+                    let inhabited = self.inhabited_get_k(k)
                     let due = self.spawn_due.contains(k)
                     if let t = ticks {
                         let (block, fluid) = t
@@ -20442,8 +20648,12 @@ impl Level {
     // subsequent `InhabitedTime` or scheduled-tick mutations (CAL-1791), without re-entering
     // eager-save or settled-save churn.
     fn mark_post_settled_dirty(mut self, k: i64) {
+        if (self.columns.cf_get(k) & CF_SETTLED_SAVED) == 0u8 {
+            return
+        }
         if self.settled_saved.contains(k) {
             self.settled_saved.remove(k)
+            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_SETTLED_SAVED)
             self.unsaved.insert(k)
             self.preflushed.remove(k)
         }
@@ -20536,6 +20746,7 @@ impl Level {
             self.unsaved.remove(k)
             self.touched_tick = -1
             self.settled_saved.insert(k)
+            cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_SETTLED_SAVED)
             self.save_lit(k, whole, false)
             self.drop_packed_at(k)
             saved += 1
@@ -20878,14 +21089,70 @@ impl Level {
         if self.old_chunk(k) {
             r = self.with_blending(k, r)
         }
-        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited.get(k) ?? 0, spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only })
+        return some(Whole { chunk: c, rest: r, last_update: self.game_time, inhabited: self.inhabited_get_k(k), spawn_due: self.spawn_due.contains(k), upgrade: upgrade_left, part_way: part_way, init_only: init_only })
+    }
+
+    fn inhabited_grid_slot(k: i64) -> usize {
+        let gx = i32.wrap(k) + 64
+        let gz = i32.wrap(k >> 32) + 64
+        if gx >= 0 and gx < 128 and gz >= 0 and gz < 128 {
+            return usize.wrap((gz << 7) | gx)
+        }
+        return 16384usize
+    }
+
+    fn inhabited_get_k(self, k: i64) -> i64 {
+        let gs = Level.inhabited_grid_slot(k)
+        if gs < 16384usize {
+            return if gs < self.grid_inhabited.len() { self.grid_inhabited[gs] } else { 0 }
+        }
+        return self.inhabited.get(k) ?? 0
+    }
+
+    fn inhabited_set_k(mut self, k: i64, v: i64) {
+        let gs = Level.inhabited_grid_slot(k)
+        if gs < 16384usize {
+            if v == 0 {
+                if gs < self.grid_inhabited.len() {
+                    self.grid_inhabited[gs] = 0
+                }
+                return
+            }
+            if self.grid_inhabited.is_empty() {
+                self.grid_inhabited = [0i64; 16384]
+            }
+            self.grid_inhabited[gs] = v
+            return
+        }
+        if v != 0 {
+            self.inhabited.insert(k, v)
+        } else {
+            _ = self.inhabited.remove(k)
+        }
+    }
+
+    fn inhabited_remove_k(mut self, k: i64) {
+        let gs = Level.inhabited_grid_slot(k)
+        if gs < 16384usize {
+            if gs < self.grid_inhabited.len() {
+                self.grid_inhabited[gs] = 0
+            }
+            return
+        }
+        _ = self.inhabited.remove(k)
     }
 
     /// The chunk at `pos` had a tick where mobs may spawn in it, `incrementInhabitedTime`, which
     /// its save keeps (CAL-145).
     pub fn inhabit(mut self, pos: ChunkPos) {
         let k = pos.pack()
-        if let cur = mut self.inhabited.find(k) {
+        let gs = Level.inhabited_grid_slot(k)
+        if gs < 16384usize {
+            if self.grid_inhabited.is_empty() {
+                self.grid_inhabited = [0i64; 16384]
+            }
+            self.grid_inhabited[gs] += 1
+        } else if let cur = mut self.inhabited.find(k) {
             cur += 1
         } else {
             self.inhabited.insert(k, 1)
@@ -20897,7 +21164,7 @@ impl Level {
 
     /// How many ticks the chunk at `pos` has been where mobs may spawn, `getInhabitedTime`.
     pub fn inhabited_time(self, pos: ChunkPos) -> i64 {
-        return self.inhabited.get(pos.pack()) ?? 0
+        return self.inhabited_get_k(pos.pack())
     }
 
     /// Whether the explosion block cache is currently active on this level.
@@ -21567,11 +21834,7 @@ impl Level {
                 if (saved.fresh or saved.lit_only or saved.upgraded_biomes) and saved.whole {
                     self.marked_unsaved(k)
                 }
-                if saved.inhabited != 0 {
-                    self.inhabited.insert(k, saved.inhabited)
-                } else {
-                    _ = self.inhabited.remove(k)
-                }
+                self.inhabited_set_k(k, saved.inhabited)
                 if not self.lighting {
                     self.columns.put(k, Body.Saved(saved))
                     self.ensure_start_workers(k)
@@ -21617,6 +21880,7 @@ impl Level {
         self.lit.remove(k)
         self.loaded_chunks.remove(k)
         self.full_chunks.remove(k)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
         self.relighting.remove(k)
         _ = self.came_at.remove(k)
         _ = self.watching.remove(k)
@@ -22556,6 +22820,7 @@ impl Level {
             self.loaded_chunks.insert(k)
             if self.full_level.contains(k) {
                 self.full_chunks.insert(k)
+                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
             }
             if newly {
                 if let trace = mut self.rig_loads {
@@ -22568,6 +22833,7 @@ impl Level {
             self.columns.invalidate_rtick_at(k)
             self.loaded_chunks.remove(k)
             self.full_chunks.remove(k)
+            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
         }
     }
 
@@ -22719,6 +22985,7 @@ impl Level {
             } else {
                 self.drop_to_tick(k)
                 self.ticking.insert(k)
+                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_TICKING)
                 self.block_ticks.wake_stalled(k)
                 self.fluid_ticks.wake_stalled(k)
                 self.block_ticking_dirty = true
@@ -22936,7 +23203,20 @@ impl Level {
         }
         let nearby = self.dm.spawn_nearby_chunks()
         let reads = self.region_reads else panic("missing region read owners")
-        return Shared(SpawnInputs { nearby: nearby, inhabited: self.inhabited.copy(), order: order, ticking: self.entity_listed.copy(), referenced: referenced, owners: reads.owners.copy(), dim: reads.dim })
+        var inh_all = self.inhabited.copy()
+        if not self.grid_inhabited.is_empty() {
+            for gz in 0..128 {
+                let row = gz << 7
+                let cz = gz - 64
+                for gx in 0..128 {
+                    let v = self.grid_inhabited[usize.wrap(row | gx)]
+                    if v != 0 {
+                        inh_all.insert(ChunkPos { x: gx - 64, z: cz }.pack(), v)
+                    }
+                }
+            }
+        }
+        return Shared(SpawnInputs { nearby: nearby, inhabited: inh_all, order: order, ticking: self.entity_listed.copy(), referenced: referenced, owners: reads.owners.copy(), dim: reads.dim })
     }
 
     pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
@@ -22994,6 +23274,33 @@ impl SpawnLevel for Level {
         return -1
     }
 
+    fn chunk_flat_surface(self, chunk_x: i32, chunk_z: i32) -> i32? {
+        if not self.columns.flat_uniform_blocks {
+            return none
+        }
+        let wi = usize.wrap(WORLD_SURFACE)
+        if wi >= self.columns.flat_uniform_heights.len() {
+            return none
+        }
+        let h = self.columns.flat_uniform_heights[wi]
+        if h == i32.MIN {
+            return none
+        }
+        let k = pack_chunk(chunk_x, chunk_z)
+        if (self.columns.rtick_kind == RTICK_FLAT and self.columns.rtick_key == k) or self.columns.is_flat_template_k(k) {
+            return some(h)
+        }
+        return none
+    }
+
+    fn chunk_flat_layer_state(self, y: i32) -> u32 {
+        let ly = y - self.columns.flat_min_y
+        if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+            return self.columns.flat_layer_states[usize.wrap(ly)]
+        }
+        return AIR_STATE
+    }
+
     fn has_no_structure_refs(self, x: i32, z: i32) -> bool {
         if self.columns.rests.index.is_empty() {
             return true
@@ -23006,6 +23313,9 @@ impl SpawnLevel for Level {
             return self.columns.rtick_no_refs
         }
         return not self.columns.rests.index.contains(k)
+    }
+    fn has_no_structure_overrides_anywhere(self) -> bool {
+        return self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any)
     }
 
     fn ask_noise_biome(self, qx: i32, qz: i32) {
@@ -28938,7 +29248,11 @@ impl CollisionBlocks for Level {
         }
         if cx0 == cx1 and cz0 == cz1 {
             let k = ChunkPos { x: cx0, z: cz0 }.pack()
-            if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
+            if self.opened {
+                if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
+                    return false
+                }
+            } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
                 return false
             }
             return self.peek_block_chunk(x0, z0)
@@ -28946,7 +29260,11 @@ impl CollisionBlocks for Level {
         for cz in cz0..=cz1 {
             for cx in cx0..=cx1 {
                 let k = ChunkPos { x: cx, z: cz }.pack()
-                if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
+                if self.opened {
+                    if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
+                        return false
+                    }
+                } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
                     return false
                 }
             }
@@ -29266,6 +29584,25 @@ impl Level {
                 return some(AIR_STATE)
             }
         }
+        if self.terrain == none and self.post_center == none and self.region == none {
+            let cf = self.columns.cf_get(k)
+            if (cf & CF_FULL) == 0u8 {
+                return none
+            }
+            if self.columns.flat_uniform_blocks and (cf & (CF_FLAT | CF_LIVE)) == CF_FLAT {
+                let ly = y - self.columns.flat_min_y
+                if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+                    return some(self.columns.flat_layer_states[usize.wrap(ly)])
+                }
+                return some(AIR_STATE)
+            }
+            if (cf & CF_LIVE) != 0u8 {
+                if let idx = self.columns.live_idx_get(k) {
+                    return some(self.columns.live_chunks[idx].block(x & 15, y, z & 15))
+                }
+            }
+            return self.columns.state(k, x, y, z)
+        }
         if self.post_center != some(k) and not self.full_k(k) and not self.in_region(ChunkPos { x: cx, z: cz }) {
             return none
         }
@@ -29508,10 +29845,13 @@ impl Columns {
         if not is_wg and self.rtick_kind != RTICK_NONE and self.rtick_key == k {
             return self.cached_height_at(kind, x, z)
         }
-        if let idx = self.live_idx.get(k) {
-            return some(self.live_chunks[idx].height(kind, x & 15, z & 15))
+        let cf = self.cf_get(k)
+        if (cf & CF_LIVE) != 0u8 {
+            if let idx = self.live_idx.get(k) {
+                return some(self.live_chunks[idx].height(kind, x & 15, z & 15))
+            }
         }
-        if not is_wg and ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8 and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+        if not is_wg and (cf & CF_FLAT) != 0u8 and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
             let h = self.flat_uniform_heights[usize.wrap(kind)]
             if h != i32.MIN {
                 return some(h)
@@ -29544,12 +29884,13 @@ impl Columns {
     }
 
     fn fluids(self, k: i64, y0: i32, y1: i32) -> bool {
-        if not self.live_chunks.is_empty() {
+        let cf = self.cf_get(k)
+        if (cf & CF_LIVE) != 0u8 {
             if let idx = self.live_idx.get(k) {
                 return chunk_fluid_sections(self.live_chunks[idx], y0, y1)
             }
         }
-        if not self.flat_has_fluids and ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8 {
+        if not self.flat_has_fluids and (cf & CF_FLAT) != 0u8 {
             return false
         }
         let slot = self.slots.find(k) else return false
@@ -29585,12 +29926,13 @@ impl Columns {
         if self.read_ok and self.read_key == k {
             return some(self.live_chunks[self.read_idx].block(x & 15, y, z & 15))
         }
-        if not self.live_chunks.is_empty() {
-            if let idx = self.live_idx.get(k) {
+        let cf = self.cf_get(k)
+        if (cf & CF_LIVE) != 0u8 {
+            if let idx = self.live_idx_get(k) {
                 return some(self.live_chunks[idx].block(x & 15, y, z & 15))
             }
         }
-        if self.flat_uniform_blocks and ((self.chunk_flags.get(k) ?? 0u8) & CF_FLAT) != 0u8 {
+        if self.flat_uniform_blocks and (cf & CF_FLAT) != 0u8 {
             let ly = y - self.flat_min_y
             if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
                 return some(self.flat_layer_states[usize.wrap(ly)])
@@ -32956,5 +33298,581 @@ impl Level {
             return false
         }
         return m.clip_collider_state_hits(f, self, bstate, x, y, z, mover, from, to)
+    }
+
+    /// Zero-allocation read-only handle to this `Level` for parallel worker lanes while `peeking`
+    /// and `reads_aside` are active.
+    pub fn ro_view(self) -> RoLevel {
+        return RoLevel { addr: unsafe { u64(addr_of(self).addr()) } }
+    }
+}
+
+/// Zero-allocation read-only view of a live `Level` for parallel isolated mob lanes.
+/// Uses a stack `[u64; 1]` cell so block/light queries perform zero heap allocations and never
+/// mutate `asked_chunks` or `region_read_caches`.
+pub struct RoLevel {
+    addr: u64
+}
+
+impl MobLight for RoLevel {
+    fn plugin_goal(self, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.plugin_goal(mob, goal, phase)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.magic_light(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.monsters_burn(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.sees_sky(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn bright_outside(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.bright_outside()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn dark_outside(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.dark_outside()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn raining(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = MobLight.raining(lv.value)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn bees_stay_in_hive(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = MobLight.bees_stay_in_hive(lv.value, x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn thundering(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.thundering()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.zombifies(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn snow_golem_melts(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.snow_golem_melts(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn rabbits_at(self, x: i32, y: i32, z: i32) -> i32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.rabbits_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn cat_gift_chance(self, x: i32, y: i32, z: i32) -> f32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.cat_gift_chance(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.villager_activities_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn hive_bees(self, x: i32, y: i32, z: i32) -> i32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.hive_bees(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn chest_openers(self, x: i32, y: i32, z: i32) -> i32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.chest_openers(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn chests_near(self, cx: i32, cz: i32, r: i32) -> List<(i32, i32, i32)> {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.chests_near(cx, cz, r)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn chest_at(self, x: i32, y: i32, z: i32, picked: u32?) -> ChestAt? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.chest_at(x, y, z, picked)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+}
+
+impl Warding for RoLevel {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.protection(worn, params, mut random, mut theirs)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.immune(worn, params, mut random)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn armor_effects<R: RandomSource>(self, weapon: Tag, params: LootParams, random: mut R) -> (List<(Tag, i32)>, List<String>) {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.armor_effects(weapon, params, mut random)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn hurt_wear<R: RandomSource>(self, stack: Tag, amount: i32, types: DamageTypes, kind: i32, random: mut R) -> (i32, List<String>)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.hurt_wear(stack, amount, types, kind, mut random)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn wolf_wear<R: RandomSource>(self, stack: Tag, amount: i32, random: mut R) -> (i32, bool, List<String>)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.wolf_wear(stack, amount, mut random)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn breaks_off(self, stack: Tag, change: i32, slot: usize) -> List<(u32, Identifier)> {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.breaks_off(stack, change, slot)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn teleport_floor(self) -> i32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.teleport_floor()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn post_chunks_now(self, event: String, x: f64, z: f64) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.post_chunks_now(event, x, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn catalyst_near(self, x: f64, y: f64, z: f64) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.catalyst_near(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn teleport_spot(self, onto: BlockSet, avoids: BlockSet, border: (f64, f64, f64, f64), x: f64, y: f64, z: f64, width: f32, height: f32, others: List<Aabb>) -> (f64, f64, f64)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.teleport_spot(onto, avoids, border, x, y, z, width, height, others)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn fall_location_at(self, x: i32, y: i32, z: i32) -> u8 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.fall_location_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn wake_from(self, x: i32, y: i32, z: i32, yaw: f32, width: f32, height: f32, border: (f64, f64, f64, f64)) -> Wake? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.wake_from(x, y, z, yaw, width, height, border)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn combat_asks(self, kind: u32, op: u32) -> bool {
+        _ = kind
+        _ = op
+        return false
+    }
+    fn combat_damage(self, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.combat_damage(victim, d, types, r)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn combat_cooldown(self, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.combat_cooldown(victim, d, types, damage, last_hurt, cooldown)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.combat_knockback(victim, d, types, k)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+}
+
+impl Rain for RoLevel {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.rains_on(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.precipitates_on(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn in_clouds(self, x: f64, y: f64, z: f64, top: f64) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.in_clouds(x, y, z, top)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+}
+
+impl NavLevel for RoLevel {
+    fn level_time(self) -> i64 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.level_time()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn top_y(self) -> i32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.top_y()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn sea_level(self) -> i32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.sea_level()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn capture_paths(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.capture_paths()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn border_edges(self) -> (f64, f64, f64, f64)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.border_edges()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn sent_first(self) -> u64 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.sent_first()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn sent_total(self) -> u64 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.sent_total()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn sent_at(self, i: u64) -> SentBlock {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.sent_at(i)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn sky_seen(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.sky_seen(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn column_height(self, kind: i32, x: i32, z: i32) -> i32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.column_height(kind, x, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn compost_layers_by(self, f: Facts, compost: Tag, state: u32, x: i32, y: i32, z: i32, who: LootEntity, random: mut TapedRandom, missing: mut List<String>) -> i32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.compost_layers_by(f, compost, state, x, y, z, who, mut random, mut missing)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn entity_value<R: RandomSource, V: RandomSource>(self, stack: Tag, component: str, params: LootParams, start: f32, random: mut R, theirs: mut V) -> (f32, List<String>)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.entity_value(stack, component, params, start, mut random, mut theirs)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+}
+
+impl Gateways for RoLevel {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.powered_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.gateway_open(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.gateway_exit(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn gateways_allowed(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.gateways_allowed()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn intersections_asked(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.intersections_asked()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn end_leads_within(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.end_leads_within()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.end_exit_within()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+}
+
+impl CollisionBlocks for RoLevel {
+    fn claims_travel(self, kind: u32) -> bool {
+        _ = kind
+        return false
+    }
+    fn travel_motion(self, subject: LivingView, wanted: (f64, f64, f64)) -> (f64, f64, f64)? {
+        _ = subject
+        _ = wanted
+        return none
+    }
+    fn has_moving(self) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.has_moving()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn swept_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.swept_air(x0, y0, z0, x1, y1, z1)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn swept_flat_box(self, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.swept_flat_box(x0, z0, x1, z1)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn flat_layer_state(self, y: i32) -> u32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.flat_layer_state(y)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn read_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.read_air(x0, y0, z0, x1, y1, z1)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn read_plain(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, plain: List<bool>) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.read_plain(x0, y0, z0, x1, y1, z1, plain)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn collision_border(self) -> (f64, f64, f64, f64)? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.collision_border()
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.moving_shape(x, y, z, noclip)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn moving_whole(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = CollisionBlocks.moving_whole(lv.value, x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn shulker_open(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.shulker_open(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.shulker_progress(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn lid_box_at(self, x: i32, y: i32, z: i32) -> Aabb? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.lid_box_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.collision_state(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn cart_pull_noop(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.cart_pull_noop(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn swept_state(self, x: i32, y: i32, z: i32) -> u32? {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.swept_state(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn swept_edge(self, x: i32, y: i32, z: i32) {
+        _ = x + y + z
+    }
+    fn loaded_at(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.loaded_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn now_at(self, x: i32, y: i32, z: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.now_at(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn peek_loaded(self, cx: i32, cz: i32, y: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.peek_loaded(cx, cz, y)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn fluid_sections(self, cx: i32, cz: i32, y0: i32, y1: i32) -> bool {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.fluid_sections(cx, cz, y0, y1)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn open_region(self, x0: i32, z0: i32, x1: i32, z1: i32) {
+        _ = x0 + z0 + x1 + z1
+    }
+    fn close_region(self) {}
+    fn checks_paths_ahead(self) -> bool {
+        return false
+    }
+    fn read_stamp(self) -> ReadStamp? {
+        return none
     }
 }

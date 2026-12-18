@@ -2699,8 +2699,11 @@ impl Mob {
     }
 
     pub fn has_brain(self) -> bool {
+        if not self.live_ai.is_empty() {
+            return self.live_ai[0].brain != none
+        }
         self.require_live_ai("has_brain")
-        return self.live_ai[0].brain != none
+        return false
     }
 
     pub fn brain_alive(self) -> bool {
@@ -9691,6 +9694,86 @@ impl Mob {
     /// a zombie villager's cure is done, which its level makes before `tick_using` goes on, as
     /// vanilla's explosion and conversions come before `super.tick()`, the effects its new self
     /// takes not yet ticked (CAL-182, CAL-280).
+    /// Exact Vanilla fast path for a plain `SLIME` ticking on flat ground with no nearby
+    /// player, iron golem, boat, border, or active status/target. Falls back to `false` on
+    /// landing ticks, step-sound ticks, or any non-plain state without mutating `self`.
+    pub fn try_fast_flat_slime_tick(mut self, lf: LivingFacts, surf_y: i32, min_y: i32, sounds: mut List<EntitySound>) -> bool {
+        if self.species != SLIME or self.no_ai() or self.leash != none {
+            return false
+        }
+        if self.dodge_due or self.teleport_due or self.split_due or self.grown_from != none or self.target != none or self.last_hurt_mob != none or self.ai_orders != none or self.ai_after != none or self.thought or self.asks_plugins or not self.ghosts.is_empty() or not self.prey.is_empty() or self.steering != none or self.controlled or self.in_boat or self.carries_mob or self.look.looking() or self.in_love != 0 or self.forced_age_timer != 0 or self.age != 0 or self.age_lock_particles != 0 {
+            return false
+        }
+        if self.live_ai.len() != 1usize or not self.live_ai[0].navigation.tick_idle_ok() or self.live_ai[0].held_brain != none {
+            return false
+        }
+        if not self.live_ai[0].goals.slime_goals_plain() or not self.live_ai[0].targets.slime_targets_plain() {
+            return false
+        }
+        for s in self.located_worn {
+            if s != none {
+                return false
+            }
+        }
+        if not self.living.fast_slime_ready(lf, surf_y) {
+            return false
+        }
+        // 1. tick_start + base_tick_to_air + base_tick_rest + base_tick_end
+        self.floor_y = min_y
+        self.living.fast_slime_base()
+        let bx = i32.saturate(self.living.body.x.floor())
+        let by = i32.saturate(self.living.body.y.floor())
+        let bz = i32.saturate(self.living.body.z.floor())
+        self.last_block = some((bx, by, bz))
+        let drawn = self.living.body.random.next_int_below(1000)
+        let due = drawn < self.ambient_sound_time
+        self.ambient_sound_time += 1
+        if due {
+            self.ambient_sound_time = -self.ambient_interval
+        }
+        // 2. ai_start_as(false, true) + no_action_time + sensing.clear + goals_step
+        _ = self.living.ai_start_as(false, true)
+        self.no_action_time += 1
+        self.live_ai[0].sensing.clear()
+        let ticks = self.living.body.tick_count
+        let full = not ((ticks + self.living.body.id) % 2 != 0 and ticks > 1)
+        if full {
+            _ = self.living.body.random.next_int_below(5)
+            _ = self.living.body.random.next_int_below(5)
+            let (dir_set, chosen_dir, jump_wanted) = self.live_ai[0].goals.slime_step_full(self.living.body.on_ground, mut self.living.body.random)
+            if dir_set {
+                self.moves.set_direction(chosen_dir, false)
+            }
+            if jump_wanted {
+                self.moves.set_wanted_movement(1.0)
+            }
+        }
+        // 3. think_after: navigation.tick_idle + moves.cube_tick_fast + look.tick + jump
+        self.live_ai[0].navigation.tick_idle()
+        let size = self.slime_size()
+        let move_speed = self.living.cached_movement_speed_val(lf)
+        let (jumps, jump_sound) = self.moves.cube_tick_fast(mut self.living, move_speed, size)
+        if jumps {
+            self.jump = true
+        }
+        if jump_sound {
+            let sound = if size <= 1 { "entity.slime.jump_small" } else { "entity.slime.jump" }
+            let pitch = self.cube_pitch()
+            self.living.play(mut sounds, String(sound), self.sound_volume, pitch)
+        }
+        self.living.body.x_rot = 0.0f32
+        self.living.y_head_rot = rotate_towards(self.living.y_head_rot, self.living.y_body_rot, 10.0f32)
+        self.living.jumping = self.jump
+        self.jump = false
+        // 4. ai_rest + travel_in_air + inside/fall + body_turn + tick_end + cube_landing
+        self.living.fast_slime_travel(surf_y, sounds)
+        self.body_turn.tick(mut self.living, MAX_HEAD_Y_ROT, false)
+        self.fall_fly_ticks = 0
+        self.living.tick_end()
+        self.was_on_ground = self.living.body.on_ground
+        return true
+    }
+
     pub fn tick_start<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, sounds: mut List<EntitySound>) -> bool {
         // Where a move before its tick put it, by a piston, say, counts among no sounds of this
         // one (CAL-490).
@@ -14871,11 +14954,13 @@ impl Mob {
             runs = brain.take_runs()
         }
         var active_mask = if let o = old { o.active_mask } else { brain.active_mask }
+        let has_acts = if let o = old { o.run_acts.len() == runs.len() } else { brain.run_acts.len() == runs.len() }
         for i in from..runs.len() {
-            if runs[i].deed.running {
-                continue
+            let act = if has_acts {
+                if let o = old { o.run_acts[i] } else { brain.run_acts[i] }
+            } else {
+                runs[i].activity
             }
-            let act = runs[i].activity
             let on = if act >= 0 and act < 64 {
                 (active_mask & (1u64 << u64.wrap(act))) != 0u64
             } else if let o = old {
@@ -14883,7 +14968,7 @@ impl Mob {
             } else {
                 brain.is_active(act)
             }
-            if on {
+            if on and not runs[i].deed.running {
                 // Its target as the behaviors before left it, `getTargetFromBrain` (CAL-1136).
                 self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
                 _ = self.try_start(mut brain, mut runs[i].deed, now, mut random, lf, f, m, mut blocks, items, min_y, mut sounds, mut rows, mut wake_ctx)
@@ -25821,63 +25906,58 @@ impl Mob {
         }
     }
 
-    // The goal at `i` given back, of its target goals where `t`.
-    fn put_goal(mut self, t: bool, i: usize, g: own Goal) {
+    // The goal box at `i` given back, of its target goals where `t`.
+    fn put_goal_box(mut self, t: bool, i: usize, b: own Box<Goal>) {
         if t {
-            self.live_ai[0].targets.put(i, g)
+            self.live_ai[0].targets.put_box(i, b)
         } else {
-            self.live_ai[0].goals.put(i, g)
+            self.live_ai[0].goals.put_box(i, b)
         }
     }
 
     // The goal at `i`, of its target goals where `t`, asked `call`, its state lent out to its
     // kind's workings and given back: whether it can be used or go on, for those.
     fn goal<B: CollisionBlocks + MobLight + NavLevel>(mut self, t: bool, i: usize, call: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) -> bool {
-        let taken = if t { self.live_ai[0].targets.take(i) } else { self.live_ai[0].goals.take(i) }
-        let held = taken else return false
+        let taken = if t { self.live_ai[0].targets.take_box(i) } else { self.live_ai[0].goals.take_box(i) }
+        var bx = taken else return false
+        let plugin_p: PluginGoal? = match bx.value {
+            Goal.Plugin(p) => some(p),
+            _ => none,
+        }
+        if let p = plugin_p {
+            // Given back first, so its selector is whole while its plugin is asked (CAL-1853).
+            self.put_goal_box(t, i, bx)
+            let flags = if t { self.live_ai[0].targets.flags(i) } else { self.live_ai[0].goals.flags(i) }
+            return self.plugin_goal(p, flags, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+        }
         var answer = false
-        match held {
-            Goal.Plugin(p) => {
-                // Given back first, so its selector is whole while its plugin is asked (CAL-1853).
-                self.put_goal(t, i, Goal.Plugin(p))
-                let flags = if t { self.live_ai[0].targets.flags(i) } else { self.live_ai[0].goals.flags(i) }
-                answer = self.plugin_goal(p, flags, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-            },
-            Goal.Float(n) => {
+        var remove_after = false
+        match mut bx.value {
+            Goal.Plugin(_) => {},
+            Goal.Float(_) => {
                 answer = self.float_goal(call, f)
-                self.put_goal(t, i, Goal.Float(n))
             },
-            Goal.SkeletonTrap(n) => {
+            Goal.SkeletonTrap(_) => {
                 answer = self.skeleton_trap_goal(call, players, sounds)
                 // Its tick sprang the trap, `setTrap(false)`, which took it out, `removeGoal`, as
                 // its selector's tick goes on (CAL-505).
-                if self.skeleton_trap {
-                    self.put_goal(t, i, Goal.SkeletonTrap(n))
-                } else if t {
-                    self.live_ai[0].targets.remove_at(i)
-                } else {
-                    self.live_ai[0].goals.remove_at(i)
+                if not self.skeleton_trap {
+                    remove_after = true
                 }
             },
             Goal.UseItem(n) => {
                 answer = self.use_item_goal(n, call, blocks, mut sounds)
-                self.put_goal(t, i, Goal.UseItem(n))
             },
             Goal.TradeWithPlayer => {
                 answer = self.trade_with_player_goal(call, players)
-                self.put_goal(t, i, Goal.TradeWithPlayer)
             },
-            Goal.WanderTo(n) => {
+            Goal.WanderTo(_) => {
                 answer = self.wander_to_goal(call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.WanderTo(n))
             },
-            Goal.LookAround(g) => {
-                var s = g
+            Goal.LookAround(s) => {
                 answer = self.look_around_goal(mut s, call)
-                self.put_goal(t, i, Goal.LookAround(s))
             },
-            Goal.LookAtPlayer(g) => {
-                var s = g
+            Goal.LookAtPlayer(s) => {
                 // A panda's, `PandaLookAtPlayerGoal` (CAL-201): whom it was set to look at taken
                 // up; used as often as it's likely, drawn, finding the nearest player only where
                 // it has none to look at, and only while it's free to act.
@@ -25918,92 +25998,61 @@ impl Mob {
                     // `FoxLookAtPlayerGoal` (CAL-201): not while faceplanted or interested.
                     answer = answer and not self.fox_flag(FOX_FACEPLANTED) and not self.fox_flag(FOX_INTERESTED)
                 }
-                self.put_goal(t, i, Goal.LookAtPlayer(s))
             },
-            Goal.GuardianAttack(n) => {
-                var s = n
+            Goal.GuardianAttack(s) => {
                 answer = self.guardian_attack_goal(mut s, call, f, m, blocks, players, sounds.len())
-                self.put_goal(t, i, Goal.GuardianAttack(s))
             },
             Goal.GhastFloat(n) => {
                 answer = self.ghast_float_goal(call, n, f, blocks, min_y)
-                self.put_goal(t, i, Goal.GhastFloat(n))
             },
-            Goal.GhastLook(n) => {
+            Goal.GhastLook(_) => {
                 // `GhastLookGoal`: always used, every tick facing where it goes or its target.
                 answer = true
                 if call == GOAL_TICK {
                     self.ghast_face(players)
                 }
-                self.put_goal(t, i, Goal.GhastLook(n))
             },
-            Goal.GhastShoot(n) => {
-                var charge = n
+            Goal.GhastShoot(charge) => {
                 answer = self.ghast_shoot_goal(mut charge, call, f, m, blocks, players, sounds.len())
-                self.put_goal(t, i, Goal.GhastShoot(charge))
             },
-            Goal.WitherWait(n) => {
+            Goal.WitherWait(_) => {
                 // `WitherDoNothingGoal.canUse`, which it goes on with as long (CAL-401).
                 answer = (call == GOAL_CAN_USE or call == GOAL_CONTINUE) and self.wither_invulnerable() > 0
-                self.put_goal(t, i, Goal.WitherWait(n))
             },
-            Goal.ShulkerAttack(n) => {
-                var time = n
+            Goal.ShulkerAttack(time) => {
                 answer = self.shulker_attack_goal(mut time, call, players, mut sounds)
-                self.put_goal(t, i, Goal.ShulkerAttack(time))
             },
-            Goal.ShulkerPeek(n) => {
-                var time = n
+            Goal.ShulkerPeek(time) => {
                 answer = self.shulker_peek_goal(mut time, call, f, m, blocks, players, mut sounds)
-                self.put_goal(t, i, Goal.ShulkerPeek(time))
             },
-            Goal.Towards(g) => {
-                var s = g
+            Goal.Towards(s) => {
                 answer = self.towards_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.Towards(s))
             },
-            Goal.Flower(g) => {
-                var s = g
+            Goal.Flower(s) => {
                 answer = self.flower_goal(mut s, call, lf, f, m, blocks, players, sounds.len())
-                self.put_goal(t, i, Goal.Flower(s))
             },
-            Goal.Defend(g) => {
-                var s = g
+            Goal.Defend(s) => {
                 answer = self.defend_goal(mut s.value, call, lf, f, m, blocks, players)
-                self.put_goal(t, i, Goal.Defend(s))
             },
-            Goal.Restrict(g) => {
-                var s = g
+            Goal.Restrict(s) => {
                 answer = self.restrict_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.Restrict(s))
             },
-            Goal.Stroll(g) => {
-                var s = g
+            Goal.Stroll(s) => {
                 answer = self.stroll_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, sounds.len())
-                self.put_goal(t, i, Goal.Stroll(s))
             },
-            Goal.EatBlock(g) => {
-                var s = g
+            Goal.EatBlock(s) => {
                 answer = self.eat_goal(mut s, call, lf, f, blocks, sounds.len())
-                self.put_goal(t, i, Goal.EatBlock(s))
             },
-            Goal.Stand(g) => {
-                var s = g
+            Goal.Stand(s) => {
                 answer = self.stand_goal(mut s, call, mut sounds)
-                self.put_goal(t, i, Goal.Stand(s))
             },
-            Goal.RunAround(g) => {
-                var s = g
+            Goal.RunAround(s) => {
                 answer = self.run_around_goal(mut s, call, lf, f, m, blocks, mut cache, min_y, mut sounds)
-                self.put_goal(t, i, Goal.RunAround(s))
             },
-            Goal.Tempt(g) => {
-                var s = g
+            Goal.Tempt(s) => {
                 answer = self.tempt_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.Tempt(s))
             },
-            Goal.FollowParent(g) => {
-                var s = g
+            Goal.FollowParent(s) => {
                 // A fox's, `FoxFollowParentGoal` (CAL-201): not while it defends, its states cleared
                 // as it starts.
                 if self.fox_flag(FOX_DEFENDING) and (call == GOAL_CAN_USE or call == GOAL_CONTINUE) {
@@ -26014,55 +26063,38 @@ impl Mob {
                     }
                     answer = self.follow_parent_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
                 }
-                self.put_goal(t, i, Goal.FollowParent(s))
             },
-            Goal.Breed(g) => {
-                var s = g
+            Goal.Breed(s) => {
                 if s.panda and call == GOAL_CAN_USE {
                     answer = self.panda_breeds(mut s, lf, f, m, blocks, mut cache, players, min_y, sounds.len())
                 } else {
                     answer = self.breed_goal(mut s, call, lf, f, m, blocks, mut cache, min_y, sounds.len())
                 }
-                self.put_goal(t, i, Goal.Breed(s))
             },
-            Goal.Panic(g) => {
-                var s = g
+            Goal.Panic(s) => {
                 answer = self.panic_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.Panic(s))
             },
-            Goal.Avoid(g) => {
-                var s = g
+            Goal.Avoid(s) => {
                 answer = self.avoid_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.Avoid(s))
             },
             Goal.Sit => {
                 answer = self.sit_goal(call, players)
-                self.put_goal(t, i, Goal.Sit)
             },
-            Goal.FollowOwner(g) => {
-                var s = g
+            Goal.FollowOwner(s) => {
                 let steers = self.own_navigation()
                 answer = self.follow_owner_goal(mut s.value, call, lf, f, m, blocks, mut cache, players, min_y)
                 self.steer(steers)
-                self.put_goal(t, i, Goal.FollowOwner(s))
             },
-            Goal.Beg(g) => {
-                var s = g
+            Goal.Beg(s) => {
                 answer = self.beg_goal(mut s, call, f, m, blocks, players)
-                self.put_goal(t, i, Goal.Beg(s))
             },
-            Goal.OcelotAttack(g) => {
-                var s = g
+            Goal.OcelotAttack(s) => {
                 answer = self.ocelot_attack_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, sounds.len())
-                self.put_goal(t, i, Goal.OcelotAttack(s))
             },
-            Goal.Flock(g) => {
-                var s = g
+            Goal.Flock(s) => {
                 answer = self.flock_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.Flock(s))
             },
-            Goal.Nearest(g) => {
-                var s = g
+            Goal.Nearest(s) => {
                 // A bee's, `BeeBecomeAngryTargetGoal` (CAL-177): only while it's angry and hasn't
                 // stung, and going on only with a target, its target let go else.
                 let bee_can = s.bee and self.angry() and not self.bee_flag(BEE_STUNG)
@@ -26079,25 +26111,19 @@ impl Mob {
                 } else {
                     answer = self.nearest_goal(mut s, call, lf, f, m, blocks, players)
                 }
-                self.put_goal(t, i, Goal.Nearest(s))
             },
-            Goal.HurtBy(g) => {
-                var s = g
+            Goal.HurtBy(s) => {
                 // A bee's, `BeeHurtByOtherGoal`, going on only while it's angry (CAL-177).
                 if s.bee and call == GOAL_CONTINUE and not self.angry() {
                     answer = false
                 } else {
                     answer = self.hurt_by_goal(mut s, call, lf, f, m, blocks, players)
                 }
-                self.put_goal(t, i, Goal.HurtBy(s))
             },
-            Goal.OwnerHurt(g) => {
-                var s = g
+            Goal.OwnerHurt(s) => {
                 answer = self.owner_hurt_goal(mut s, call, lf, f, m, blocks, players)
-                self.put_goal(t, i, Goal.OwnerHurt(s))
             },
-            Goal.Melee(g) => {
-                var s = g
+            Goal.Melee(s) => {
                 answer = self.melee_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
                 if s.bee and (call == GOAL_CAN_USE or call == GOAL_CONTINUE) {
                     // A bee's, `BeeAttackGoal`, only while it's angry and hasn't stung (CAL-177).
@@ -26107,86 +26133,58 @@ impl Mob {
                     // A spider's, `SpiderAttackGoal.canUse`, only while nothing rides it (CAL-489).
                     answer = answer and self.living.body.passengers.is_empty()
                 }
-                self.put_goal(t, i, Goal.Melee(s))
             },
-            Goal.CatRelax(g) => {
-                var s = g
+            Goal.CatRelax(s) => {
                 answer = self.cat_relax_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, sounds.len())
-                self.put_goal(t, i, Goal.CatRelax(s))
             },
-            Goal.Caravan(g) => {
-                var c = g
+            Goal.Caravan(c) => {
                 answer = self.caravan_goal(mut c, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.Caravan(c))
             },
             Goal.Panda(k) => {
                 answer = self.panda_goal(k, call, lf, f, m, blocks, mut cache, min_y, sounds.len())
-                self.put_goal(t, i, Goal.Panda(k))
             },
-            Goal.FollowMob(g) => {
-                var s = g
+            Goal.FollowMob(s) => {
                 let steers = self.own_navigation()
                 answer = self.follow_mob_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
                 self.steer(steers)
-                self.put_goal(t, i, Goal.FollowMob(s))
             },
-            Goal.Shoulder(sat) => {
-                var s = sat
+            Goal.Shoulder(s) => {
                 answer = self.shoulder_goal(mut s, call, players, sounds.len())
-                self.put_goal(t, i, Goal.Shoulder(s))
             },
-            Goal.Turtle(g) => {
-                var s = g
+            Goal.Turtle(s) => {
                 answer = self.turtle_goal(mut s, call, lf, f, m, blocks, mut cache, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Turtle(s))
             },
             Goal.Fox(k) => {
                 answer = self.fox_goal(k, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Fox(k))
             },
-            Goal.RaidGarden(g) => {
-                var s = g
+            Goal.RaidGarden(s) => {
                 answer = self.raid_garden_goal(mut s, call, lf, f, m, blocks, mut cache, min_y, sounds.len())
-                self.put_goal(t, i, Goal.RaidGarden(s))
             },
-            Goal.CatBlock(g) => {
-                var s = g
+            Goal.CatBlock(s) => {
                 answer = self.cat_block_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.CatBlock(s))
             },
-            Goal.RemoveBlock(g) => {
-                var s = g
+            Goal.RemoveBlock(s) => {
                 answer = self.remove_block_goal(mut s, call, lf, f, m, blocks, mut cache, min_y, mut sounds)
-                self.put_goal(t, i, Goal.RemoveBlock(s))
             },
-            Goal.SpearUse(g) => {
-                var s = g
+            Goal.SpearUse(s) => {
                 answer = self.spear_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, sounds.len())
-                self.put_goal(t, i, Goal.SpearUse(s))
             },
             Goal.Leap(up) => {
                 answer = self.leap_goal(call, up, players)
-                self.put_goal(t, i, Goal.Leap(up))
             },
-            Goal.Freeze(kept) => {
-                var froze = kept
+            Goal.Freeze(froze) => {
                 answer = self.freeze_goal(mut froze, call, f, m, blocks, players)
-                self.put_goal(t, i, Goal.Freeze(froze))
             },
-            Goal.EnderLook(g) => {
-                var s = g
+            Goal.EnderLook(s) => {
                 answer = self.ender_look_goal(mut s, call, lf, f, m, blocks, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.EnderLook(s))
             },
-            Goal.TakeBlock(n) => {
+            Goal.TakeBlock(_) => {
                 answer = self.block_goal(call, true, lf, f, m, blocks, sounds.len())
-                self.put_goal(t, i, Goal.TakeBlock(n))
             },
-            Goal.LeaveBlock(n) => {
+            Goal.LeaveBlock(_) => {
                 answer = self.block_goal(call, false, lf, f, m, blocks, sounds.len())
-                self.put_goal(t, i, Goal.LeaveBlock(n))
             },
-            Goal.CubeFloat(n) => {
+            Goal.CubeFloat(_) => {
                 if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
                     // `CubeMobFloatGoal`: in water or lava, `isInLiquid`.
                     answer = self.living.body.in_water or self.living.body.in_lava()
@@ -26196,98 +26194,70 @@ impl Mob {
                     }
                     self.moves.set_wanted_movement(1.2)
                 }
-                self.put_goal(t, i, Goal.CubeFloat(n))
             },
-            Goal.CubeDirection((chosen, next)) => {
-                var way = chosen
-                var due = next
+            Goal.CubeDirection(pair) => {
                 if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
                     // `CubeMobRandomDirectionGoal`: with no target, on the ground, in a liquid
                     // or levitating.
                     let up = self.living.body.on_ground or self.living.body.in_water or self.living.body.in_lava() or self.living.has_effect(LEVITATION)
                     answer = self.without_target(players) and up
                 } else if call == GOAL_TICK {
-                    due -= 1
-                    if due <= 0 {
-                        due = reduced_tick_delay(40 + self.living.body.random.next_int_below(60))
-                        way = f32.nearest(f64(self.living.body.random.next_int_below(360)))
+                    pair.1 -= 1
+                    if pair.1 <= 0 {
+                        pair.1 = reduced_tick_delay(40 + self.living.body.random.next_int_below(60))
+                        pair.0 = f32.nearest(f64(self.living.body.random.next_int_below(360)))
                     }
-                    self.moves.set_direction(way, false)
+                    self.moves.set_direction(pair.0, false)
                 }
-                self.put_goal(t, i, Goal.CubeDirection((way, due)))
             },
-            Goal.CubeSearch(item) => {
-                var at = item
+            Goal.CubeSearch(at) => {
                 answer = self.cube_search_goal(mut at, call)
-                self.put_goal(t, i, Goal.CubeSearch(at))
             },
-            Goal.Banner(g) => {
-                var b = g
+            Goal.Banner(b) => {
                 answer = self.banner_goal(mut b, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.Banner(b))
             },
-            Goal.CubeJumping(n) => {
+            Goal.CubeJumping(_) => {
                 if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
                     // `CubeMobKeepOnJumpingGoal`: unless it rides something (D710).
                     answer = self.living.body.vehicle == none
                 } else if call == GOAL_TICK {
                     self.moves.set_wanted_movement(1.0)
                 }
-                self.put_goal(t, i, Goal.CubeJumping(n))
             },
-            Goal.SquidMove(n) => {
+            Goal.SquidMove(_) => {
                 answer = self.squid_move_goal(call)
-                self.put_goal(t, i, Goal.SquidMove(n))
             },
             Goal.Dolphin(kind) => {
                 answer = self.dolphin_goal(kind, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Dolphin(kind))
             },
-            Goal.SquidFlee(ticks) => {
-                var n = ticks
+            Goal.SquidFlee(n) => {
                 answer = self.squid_flee_goal(mut n, call, f, blocks, players)
-                self.put_goal(t, i, Goal.SquidFlee(n))
             },
-            Goal.Puff(n) => {
+            Goal.Puff(_) => {
                 answer = self.puff_goal(call, players)
-                self.put_goal(t, i, Goal.Puff(n))
             },
-            Goal.CubeAttack(tired) => {
-                var left = tired
+            Goal.CubeAttack(left) => {
                 answer = self.cube_attack_goal(mut left, call, players)
-                self.put_goal(t, i, Goal.CubeAttack(left))
             },
-            Goal.Ranged(g) => {
-                var r = g
+            Goal.Ranged(r) => {
                 answer = self.ranged_goal(mut r, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Ranged(r))
             },
-            Goal.Swell(kept) => {
-                var swelling = kept
+            Goal.Swell(swelling) => {
                 answer = self.swell_goal(mut swelling, call, f, m, blocks, players)
-                self.put_goal(t, i, Goal.Swell(swelling))
             },
-            Goal.Bow(g) => {
-                var s = g
+            Goal.Bow(s) => {
                 answer = self.bow_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Bow(s))
             },
-            Goal.Crossbow(g) => {
-                var s = g
+            Goal.Crossbow(s) => {
                 answer = self.crossbow_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Crossbow(s))
             },
-            Goal.RestrictSun(n) => {
+            Goal.RestrictSun(_) => {
                 answer = self.restrict_sun_goal(call, blocks)
-                self.put_goal(t, i, Goal.RestrictSun(n))
             },
-            Goal.FleeSun(g) => {
-                var s = g
+            Goal.FleeSun(s) => {
                 answer = self.flee_sun_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.FleeSun(s))
             },
-            Goal.ResetAnger(stamp) => {
-                var last = stamp
+            Goal.ResetAnger(last) => {
                 answer = self.reset_anger_goal(mut last, call, players)
                 if call == GOAL_START and (self.species == ZOMBIFIED_PIGLIN or self.species == WOLF or self.species == BEE) {
                     // `ResetUniversalAngerTargetGoal(this, true)`'s alerting, which its level does
@@ -26296,87 +26266,58 @@ impl Mob {
                     self.reset_others = true
                     self.reset_at = (self.living.body.x, self.living.body.y, self.living.body.z)
                 }
-                self.put_goal(t, i, Goal.ResetAnger(last))
             },
-            Goal.ThroughVillage(g) => {
-                var s = g
+            Goal.ThroughVillage(s) => {
                 answer = self.through_village_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.ThroughVillage(s))
             },
-            Goal.RaidVillage(g) => {
-                var s = g
+            Goal.RaidVillage(s) => {
                 answer = self.raid_village_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.RaidVillage(s))
             },
-            Goal.Door(g) => {
-                var s = g
+            Goal.Door(s) => {
                 answer = self.door_goal(mut s, call, f, blocks, sounds.len())
-                self.put_goal(t, i, Goal.Door(s))
             },
             Goal.Celebrate => {
                 // Put back as it's taken, so it's there for its next call (CAL-1161).
                 answer = self.celebrate_goal(call, players, mut sounds)
-                self.put_goal(t, i, Goal.Celebrate)
             },
-            Goal.ToRaid(g) => {
-                var s = g
+            Goal.ToRaid(s) => {
                 answer = self.to_raid_goal(mut s, call, lf, f, m, blocks, mut cache, players, min_y, sounds.len())
-                self.put_goal(t, i, Goal.ToRaid(s))
             },
             Goal.HoldGround => {
                 answer = self.hold_ground_goal(call, players, mut sounds)
-                self.put_goal(t, i, Goal.HoldGround)
             },
-            Goal.Patrol(g) => {
-                var until = g
+            Goal.Patrol(until) => {
                 answer = self.patrol_goal(mut until, call, lf, f, m, blocks, mut cache, players, min_y)
-                self.put_goal(t, i, Goal.Patrol(until))
             },
             Goal.WakeFriends => {
                 answer = self.wake_friends_goal(call, lf, f, blocks, sounds.len())
-                self.put_goal(t, i, Goal.WakeFriends)
             },
-            Goal.ToWater(g) => {
-                var s = g
+            Goal.ToWater(s) => {
                 answer = self.to_water_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.ToWater(s))
             },
-            Goal.Beach(g) => {
-                var s = g
+            Goal.Beach(s) => {
                 answer = self.beach_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.Beach(s))
             },
-            Goal.ToLava(g) => {
-                var s = g
+            Goal.ToLava(s) => {
                 answer = self.to_lava_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.ToLava(s))
             },
-            Goal.SwimUp(g) => {
-                var s = g
+            Goal.SwimUp(s) => {
                 answer = self.swim_up_goal(mut s, call, lf, f, m, blocks, mut cache, min_y)
-                self.put_goal(t, i, Goal.SwimUp(s))
             },
             Goal.Bee(kind) => {
                 answer = self.bee_goal(kind, call, lf, f, m, blocks, mut cache, min_y, players, mut sounds)
-                self.put_goal(t, i, Goal.Bee(kind))
             },
             Goal.Phantom(kind) => {
                 answer = self.phantom_goal(kind, call, f, m, blocks, players, min_y, mut sounds)
-                self.put_goal(t, i, Goal.Phantom(kind))
             },
             Goal.Vex(kind) => {
                 answer = self.vex_goal(kind, call, lf, f, m, blocks, players, mut sounds)
-                self.put_goal(t, i, Goal.Vex(kind))
             },
-            Goal.Spell(g) => {
-                var s = g
+            Goal.Spell(s) => {
                 answer = self.spell_goal(mut s, call, lf, f, m, blocks, players, mut sounds)
-                self.put_goal(t, i, Goal.Spell(s))
             },
-            Goal.BlazeAttack(g) => {
-                var b = g
+            Goal.BlazeAttack(b) => {
                 answer = self.blaze_goal(mut b, call, lf, f, m, blocks, players, sounds)
-                self.put_goal(t, i, Goal.BlazeAttack(b))
             },
             Goal.Later(k) => {
                 if k == LATER_POWDER_SNOW {
@@ -26395,8 +26336,16 @@ impl Mob {
                         self.jump = true
                     }
                 }
-                self.put_goal(t, i, Goal.Later(k))
             },
+        }
+        if remove_after {
+            if t {
+                self.live_ai[0].targets.remove_at(i)
+            } else {
+                self.live_ai[0].goals.remove_at(i)
+            }
+        } else {
+            self.put_goal_box(t, i, bx)
         }
         return answer
     }

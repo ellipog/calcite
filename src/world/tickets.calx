@@ -197,6 +197,30 @@ pub interface TicketListener {
     fn skip_unchanged_level(self) -> bool {
         return false
     }
+    /// Whether changing `chunk`'s own loading ticket source from `old_level` to `new_level` is
+    /// guaranteed to leave the loading tracker untouched (true when settled and both levels are
+    /// strictly above the chunk's current propagated level).
+    fn loading_is_noop(self, chunk: i64, old_level: i32, new_level: i32) -> bool {
+        _ = chunk
+        _ = old_level
+        _ = new_level
+        return false
+    }
+    /// As `loading_is_noop`, for the simulation tracker.
+    fn simulation_is_noop(self, chunk: i64, old_level: i32, new_level: i32) -> bool {
+        _ = chunk
+        _ = old_level
+        _ = new_level
+        return false
+    }
+    /// True if `chunk`'s current loading level is strictly less than both `removed_reach_level`
+    /// and `shadow_level`.
+    fn loading_still_covered(self, chunk: i64, removed_reach_level: i32, shadow_level: i32) -> bool {
+        _ = chunk
+        _ = removed_reach_level
+        _ = shadow_level
+        return false
+    }
 }
 
 /// A listener that hears nothing, as vanilla's storage is before a chunk map's trackers listen
@@ -233,15 +257,15 @@ struct TicketSlot {
     t1: Ticket = Ticket { kind: TicketType.Unknown, level: 0, ticks_left: 0 }
     t2: Ticket = Ticket { kind: TicketType.Unknown, level: 0, ticks_left: 0 }
     extra: Box<List<Ticket>>? = none
-    len: u32 = 0
-    timed: u32 = 0
+    len: u16 = 0
+    timed: u16 = 0
     in_timed: bool = false
-    last_purge_gen: u64 = 0
+    last_purge_gen: u32 = 0
 }
 
 impl TicketSlot {
     fn single(t: Ticket, timed: u32) -> TicketSlot {
-        return TicketSlot { t0: t, len: 1u32, timed: timed, in_timed: timed > 0u32 }
+        return TicketSlot { t0: t, len: 1u16, timed: u16.wrap(timed), in_timed: timed > 0u32 }
     }
 
     fn count(self) -> usize {
@@ -312,7 +336,7 @@ impl TicketSlot {
             v.push(t)
             self.extra = some(Box(v))
         }
-        self.len += 1u32
+        self.len += 1u16
     }
 
     fn remove_at(mut self, i: usize) -> Ticket {
@@ -329,7 +353,7 @@ impl TicketSlot {
     }
 
     fn truncate(mut self, new_len: usize) {
-        self.len = u32.wrap(new_len)
+        self.len = u16.wrap(new_len)
         if new_len <= 3usize {
             if let ex = mut self.extra {
                 ex.value.clear()
@@ -358,7 +382,7 @@ pub struct TicketStorage {
     deactivated: OpenHashMap<i64, List<Ticket>>
     forced: OpenHashSet<i64>
     timed_list: List<i64> = List<i64>()
-    purge_gen: u64 = 0
+    purge_gen: u32 = 0
     // Chunks kept ticking by non-player simulating tickets (`Forced`, `Portal`, `EnderPearl`,
     // `Dragon` at `level <= TICKING_LEVEL`), mapped to their max ticking radius
     // (`TICKING_LEVEL - level`), maintained incrementally so `server.layout` skips player views.
@@ -368,6 +392,12 @@ pub struct TicketStorage {
     // How many tickets in use have a timeout, the only ones a purge can run down. With none, a
     // purge does nothing, so it doesn't go through every chunk's tickets each tick.
     timed: usize = 0
+    // Fast-path lists for 1-tick `Unknown` tickets whose chunk is already loaded & simulated
+    // at least 2 levels deeper (`cur <= level - 2`). `shadow_u1` holds ticks_left == 1 and
+    // `shadow_u0` holds ticks_left == 0; materialized on demand whenever any nearby ticket is
+    // removed or inspected.
+    shadow_u1: List<(i64, i32)> = List<(i64, i32)>()
+    shadow_u0: List<(i64, i32)> = List<(i64, i32)>()
     scratch_touched: List<usize> = List<usize>()
     scratch_keys: List<i64> = List<i64>()
     scratch_lost: List<i32> = List<i32>()
@@ -385,7 +415,7 @@ impl TicketStorage {
 
     /// Whether any chunk has a ticket in use.
     pub fn has_tickets(self) -> bool {
-        return not self.tickets.is_empty()
+        return not self.tickets.is_empty() or not self.shadow_u1.is_empty() or not self.shadow_u0.is_empty()
     }
 
     /// Whether a ticket in use keeps the dimension ticking with no players in it.
@@ -408,15 +438,53 @@ impl TicketStorage {
         for (k, _) in self.tickets {
             out.push(k)
         }
+        for (k, _) in self.shadow_u0 {
+            if not self.tickets.contains(k) and not out.contains(k) {
+                out.push(k)
+            }
+        }
+        for (k, _) in self.shadow_u1 {
+            if not self.tickets.contains(k) and not out.contains(k) {
+                out.push(k)
+            }
+        }
         return out
     }
 
     /// The tickets in use at `chunk`, in the order they were added.
     pub fn tickets_at(self, chunk: i64) -> List<Ticket> {
-        if let slot = self.tickets.find(chunk) {
-            return slot.to_list()
+        var out = if let slot = self.tickets.find(chunk) { slot.to_list() } else { List<Ticket>() }
+        for (k, lv) in self.shadow_u0 {
+            if k == chunk {
+                var matched = false
+                for i in 0..out.len() {
+                    if out[i].kind == TicketType.Unknown and out[i].level == lv {
+                        out[i].ticks_left = 0
+                        matched = true
+                        break
+                    }
+                }
+                if not matched {
+                    out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
+                }
+            }
         }
-        return List<Ticket>()
+        for (k, lv) in self.shadow_u1 {
+            if k == chunk {
+                var matched = false
+                for i in 0..out.len() {
+                    if out[i].kind == TicketType.Unknown and out[i].level == lv {
+                        out[i].ticks_left = 1
+                        matched = true
+                        break
+                    }
+                }
+                if not matched {
+                    out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
+                }
+            }
+        }
+        return out
     }
 
     /// The chunks with tickets deactivated, in their table's order.
@@ -469,28 +537,51 @@ impl TicketStorage {
     /// The level of the lowest ticket at `chunk` that ticks it, if `simulation`, or that loads
     /// it, or `NO_TICKET` if none does, `getTicketLevelAt`.
     pub fn level_at(self, chunk: i64, simulation: bool) -> i32 {
-        if let slot = self.tickets.find(chunk) {
-            return lowest_slot(slot, simulation)
+        var best = if let slot = self.tickets.find(chunk) { lowest_slot(slot, simulation) } else { NO_TICKET }
+        for (k, lv) in self.shadow_u0 {
+            if k == chunk and lv < best {
+                best = lv
+            }
         }
-        return NO_TICKET
+        for (k, lv) in self.shadow_u1 {
+            if k == chunk and lv < best {
+                best = lv
+            }
+        }
+        return best
     }
 
     /// The lowest ticket at `chunk` that ticks it, if `simulation`, or that loads it, as the
     /// chunk debug shows it, `getTicketDebugString`: `no_ticket` if there's none.
     pub fn debug_string(self, chunk: i64, simulation: bool) -> String {
+        var best_lv = NO_TICKET
+        var best_t: Ticket? = none
         if let slot = self.tickets.find(chunk) {
             if let i = lowest_slot_at(slot, simulation) {
-                return slot.get(i).described()
+                let t = slot.get(i)
+                best_lv = t.level
+                best_t = some(t)
             }
+        }
+        for (k, lv) in self.shadow_u0 {
+            if k == chunk and lv < best_lv {
+                best_lv = lv
+                best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
+            }
+        }
+        for (k, lv) in self.shadow_u1 {
+            if k == chunk and lv < best_lv {
+                best_lv = lv
+                best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
+            }
+        }
+        if let t = best_t {
+            return t.described()
         }
         return String("no_ticket")
     }
 
-    /// Adds `ticket` at `chunk`, as `addTicket` does: if the chunk has one of the same type and
-    /// level, that one gets all its ticks back and `false` is given. Otherwise the listener's
-    /// told if it lowers the chunk's lowest ticket, the simulation tracker first, and it's
-    /// `true`.
-    pub fn add<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
+    fn add_direct<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
         var has_simulation = false
         var has_loading = false
         var old_simulation = NO_TICKET
@@ -502,7 +593,7 @@ impl TicketStorage {
             for i in 0..n {
                 let t = slot.get(i)
                 if t.kind == ticket.kind and t.level == ticket.level {
-                    slot.set_ticks_left(i, t.kind.timeout())
+                    slot.set_ticks_left(i, ticket.ticks_left)
                     self.dirty = true
                     return false
                 }
@@ -517,7 +608,7 @@ impl TicketStorage {
             }
             slot.push(ticket)
             if has_to {
-                slot.timed += 1u32
+                slot.timed += 1u16
                 if not slot.in_timed {
                     slot.in_timed = true
                     push_timed = true
@@ -553,6 +644,91 @@ impl TicketStorage {
         return true
     }
 
+    fn flush_shadow_all<L: TicketListener>(mut self, listener: mut L) {
+        if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
+            return
+        }
+        let u0 = self.shadow_u0.copy()
+        self.shadow_u0.clear()
+        for (k, lv) in u0 {
+            _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 }, mut listener)
+        }
+        let u1 = self.shadow_u1.copy()
+        self.shadow_u1.clear()
+        for (k, lv) in u1 {
+            _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 }, mut listener)
+        }
+    }
+
+    fn flush_shadow_near<L: TicketListener>(mut self, chunk: i64, removed_level: i32, radius: i32, listener: mut L) {
+        if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
+            return
+        }
+        let rx = i32.wrap(chunk)
+        let rz = i32.wrap(chunk >> 32)
+        if not self.shadow_u0.is_empty() {
+            var hit0 = List<(i64, i32)>()
+            var w0: usize = 0
+            for i in 0..self.shadow_u0.len() {
+                let entry = self.shadow_u0[i]
+                let kx = i32.wrap(entry.0)
+                let kz = i32.wrap(entry.0 >> 32)
+                let dist = (kx - rx).abs().max((kz - rz).abs())
+                if dist <= radius and not listener.loading_still_covered(entry.0, removed_level + dist, entry.1) {
+                    hit0.push(entry)
+                } else {
+                    if w0 != i {
+                        self.shadow_u0[w0] = entry
+                    }
+                    w0 += 1
+                }
+            }
+            while self.shadow_u0.len() > w0 {
+                _ = self.shadow_u0.pop()
+            }
+            for (k, lv) in hit0 {
+                _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 }, mut listener)
+            }
+        }
+        if not self.shadow_u1.is_empty() {
+            var hit1 = List<(i64, i32)>()
+            var w1: usize = 0
+            for i in 0..self.shadow_u1.len() {
+                let entry = self.shadow_u1[i]
+                let kx = i32.wrap(entry.0)
+                let kz = i32.wrap(entry.0 >> 32)
+                let dist = (kx - rx).abs().max((kz - rz).abs())
+                if dist <= radius and not listener.loading_still_covered(entry.0, removed_level + dist, entry.1) {
+                    hit1.push(entry)
+                } else {
+                    if w1 != i {
+                        self.shadow_u1[w1] = entry
+                    }
+                    w1 += 1
+                }
+            }
+            while self.shadow_u1.len() > w1 {
+                _ = self.shadow_u1.pop()
+            }
+            for (k, lv) in hit1 {
+                _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 }, mut listener)
+            }
+        }
+    }
+
+    /// Adds `ticket` at `chunk`, as `addTicket` does: if the chunk has one of the same type and
+    /// level, that one gets all its ticks back and `false` is given. Otherwise the listener's
+    /// told if it lowers the chunk's lowest ticket, the simulation tracker first, and it's
+    /// `true`.
+    pub fn add<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
+        if ticket.kind == TicketType.Unknown and ticket.ticks_left == 1 and listener.skip_unchanged_level() and listener.loading_is_noop(chunk, NO_TICKET, ticket.level) {
+            self.shadow_u1.push((chunk, ticket.level))
+            self.dirty = true
+            return true
+        }
+        return self.add_direct(chunk, ticket, mut listener)
+    }
+
     /// Adds a ticket of `kind` at `pos` that reaches `radius` chunks around it, as
     /// `addTicketWithRadius` does.
     pub fn add_with_radius<L: TicketListener>(mut self, kind: TicketType, pos: ChunkPos, radius: i32, listener: mut L) {
@@ -564,6 +740,10 @@ impl TicketStorage {
     /// the simulation tracker first, whether it changed or not. `false` if there's no such
     /// ticket.
     pub fn remove<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
+        if ticket.kind.loads() and (not self.shadow_u0.is_empty() or not self.shadow_u1.is_empty()) {
+            let reach = (NO_TICKET - ticket.level).max(0)
+            self.flush_shadow_near(chunk, ticket.level, reach, mut listener)
+        }
         var found = false
         var empty_after = false
         var has_simulation = false
@@ -592,7 +772,7 @@ impl TicketStorage {
                 found = true
                 if slot.remove_at(i).kind.has_timeout() {
                     self.timed -= 1
-                    slot.timed -= 1u32
+                    slot.timed -= 1u16
                 }
                 if n == 1usize {
                     empty_after = true
@@ -640,6 +820,7 @@ impl TicketStorage {
     /// Moves every ticket of `kind` to `level`, as `replaceTicketLevelOfType` does: each taken
     /// out and a new one added, in the table's order.
     pub fn replace_level_of_type<L: TicketListener>(mut self, level: i32, kind: TicketType, listener: mut L) {
+        self.flush_shadow_all(mut listener)
         var chunks = List<i64>()
         var found = List<Ticket>()
         for (k, slot) in self.tickets {
@@ -663,8 +844,18 @@ impl TicketStorage {
     /// and it's taken out once it's run out. Each chunk that lost a ticket is told of, in the
     /// order vanilla's loop gets to it.
     pub fn purge_stale<H: Holders, L: TicketListener>(mut self, holders: H, listener: mut L) {
+        var notified = false
         if self.timed > 0 {
-            self.remove_if(true, holders, mut listener)
+            notified = self.remove_if(true, holders, mut listener)
+        }
+        if not self.shadow_u0.is_empty() or not self.shadow_u1.is_empty() {
+            self.shadow_u0.clear()
+            while let x = self.shadow_u1.pop() {
+                self.shadow_u0.push(x)
+            }
+            if notified {
+                self.flush_shadow_all(mut listener)
+            }
         }
         self.dirty = true
     }
@@ -672,12 +863,14 @@ impl TicketStorage {
     /// Deactivates every ticket in use but those of `unknown` type, as the dimension closes, as
     /// `deactivateTicketsOnClosing` does, so they're saved and come back as it opens again.
     pub fn deactivate_on_closing<L: TicketListener>(mut self, listener: mut L) {
-        self.remove_if(false, AllReady {}, mut listener)
+        self.flush_shadow_all(mut listener)
+        _ = self.remove_if(false, AllReady {}, mut listener)
     }
 
     /// Adds each deactivated ticket back, in its table's order, as the server's ready to load
     /// them, as `activateAllDeactivatedTickets` does.
     pub fn activate_all_deactivated<L: TicketListener>(mut self, listener: mut L) {
+        self.flush_shadow_all(mut listener)
         var chunks = List<i64>()
         var found = List<Ticket>()
         for (k, list) in self.deactivated {
@@ -736,12 +929,12 @@ impl TicketStorage {
     // whenever it's got to, so it's all worked out first, the chunks with none left taken out,
     // then the rest of each chunk's tickets changed and its trackers told, in the order vanilla
     // gets to them.
-    fn remove_if<H: Holders, L: TicketListener>(mut self, purging: bool, holders: H, listener: mut L) {
+    fn remove_if<H: Holders, L: TicketListener>(mut self, purging: bool, holders: H, listener: mut L) -> bool {
         let skip_unchanged = listener.skip_unchanged_level()
         var pending_filter = OpenHashSet<i64>()
         var use_pending_filter = false
         if purging {
-            self.purge_gen += 1
+            self.purge_gen = self.purge_gen.wrapping_add(1u32)
             let pgen = self.purge_gen
             var notifying = List<i64>()
             var any_emptying = false
@@ -754,10 +947,11 @@ impl TicketStorage {
                 let k = self.timed_list[li]
                 var keep_in_list = false
                 var lost_npt = false
+                var remove_noop_k = false
                 if let slot = mut self.tickets.find(k) {
                     if slot.last_purge_gen == pgen {
                         // Duplicate entry in `timed_list`; drop it cleanly.
-                    } else if slot.timed == 0u32 {
+                    } else if slot.timed == 0u16 {
                         slot.in_timed = false
                         slot.last_purge_gen = pgen
                     } else {
@@ -813,7 +1007,22 @@ impl TicketStorage {
                                 }
                             }
                             keep_in_list = true
-                        } else if left and (kinds & (LOADING | SIMULATION) == 0 or (skip_unchanged and ((kinds & LOADING) == 0 or new_loading == old_loading) and ((kinds & SIMULATION) == 0 or new_sim == old_sim))) {
+                        } else if kinds & (LOADING | SIMULATION) == 0 or (skip_unchanged and ((kinds & LOADING) == 0 or new_loading == old_loading or listener.loading_is_noop(k, old_loading, new_loading)) and ((kinds & SIMULATION) == 0 or new_sim == old_sim or listener.simulation_is_noop(k, old_sim, new_sim))) {
+                            if not left {
+                                for ti in 0..n {
+                                    let u = slot.get(ti)
+                                    if u.kind.has_timeout() {
+                                        timed_out_fast += 1
+                                    }
+                                    if u.kind == TicketType.Forced {
+                                        forced_gone_fast = true
+                                    }
+                                    if is_non_player_ticking(u) {
+                                        lost_npt = true
+                                    }
+                                }
+                                remove_noop_k = true
+                            } else {
                             var w: usize = 0
                             var kept_timed = 0u32
                             for ti in 0..n {
@@ -844,11 +1053,12 @@ impl TicketStorage {
                                 }
                             }
                             slot.truncate(w)
-                            slot.timed = kept_timed
+                            slot.timed = u16.wrap(kept_timed)
                             if kept_timed > 0u32 {
                                 keep_in_list = true
                             } else {
                                 slot.in_timed = false
+                            }
                             }
                         } else {
                             if not left {
@@ -858,6 +1068,9 @@ impl TicketStorage {
                             keep_in_list = true
                         }
                     }
+                }
+                if remove_noop_k {
+                    _ = self.tickets.remove(k)
                 }
                 if lost_npt {
                     refresh_npt_fast.push(k)
@@ -880,9 +1093,9 @@ impl TicketStorage {
                 self.update_forced_chunks()
             }
             if notifying.is_empty() {
-                return
+                return false
             }
-            if not any_emptying and (notifying.len() == 1usize or skip_unchanged) {
+            if (not any_emptying and (notifying.len() == 1usize or skip_unchanged)) or notifying.len() == 1usize {
                 var timed_out_n: usize = 0
                 var forced_n = false
                 for k in notifying {
@@ -894,6 +1107,7 @@ impl TicketStorage {
                     var loading = NO_TICKET
                     var simulation = NO_TICKET
                     var kept_timed_n = 0u32
+                    var emptied_k = false
                     if let slot = mut self.tickets.find(k) {
                         let n = slot.count()
                         var w: usize = 0
@@ -939,11 +1153,20 @@ impl TicketStorage {
                                 w += 1usize
                             }
                         }
-                        slot.truncate(w)
-                        slot.timed = kept_timed_n
-                        if kept_timed_n == 0u32 {
-                            slot.in_timed = false
+                        if w == 0usize {
+                            emptied_k = true
+                        } else {
+                            slot.truncate(w)
+                            slot.timed = u16.wrap(kept_timed_n)
+                            if kept_timed_n == 0u32 {
+                                slot.in_timed = false
+                            }
                         }
+                    }
+                    if emptied_k {
+                        _ = self.tickets.remove(k)
+                        loading = NO_TICKET
+                        simulation = NO_TICKET
                     }
                     if lost_kinds & LOST_NON_PLAYER_TICKING != 0 {
                         self.refresh_non_player_ticking(k)
@@ -962,7 +1185,7 @@ impl TicketStorage {
                 if forced_n {
                     self.update_forced_chunks()
                 }
-                return
+                return true
             }
             use_pending_filter = true
             for nk in notifying {
@@ -980,7 +1203,7 @@ impl TicketStorage {
         var timed_out: usize = 0
         var at: usize = 0
         for (k, slot) in self.tickets {
-            if purging and (slot.timed == 0u32 or (use_pending_filter and not pending_filter.contains(k))) {
+            if purging and (slot.timed == 0u16 or (use_pending_filter and not pending_filter.contains(k))) {
                 at += 1
                 continue
             }
@@ -1026,7 +1249,7 @@ impl TicketStorage {
             at += 1
         }
         if self.scratch_touched.is_empty() {
-            return
+            return false
         }
         self.timed -= timed_out
         // The tickets of the chunks with none left, which deactivating keeps, before they go.
@@ -1124,7 +1347,7 @@ impl TicketStorage {
                         }
                     }
                     slot.truncate(w)
-                    slot.timed = kept_timed
+                    slot.timed = u16.wrap(kept_timed)
                     if kept_timed == 0u32 {
                         slot.in_timed = false
                     }
@@ -1159,7 +1382,7 @@ impl TicketStorage {
                         }
                     }
                     slot.truncate(w)
-                    slot.timed = kept_timed
+                    slot.timed = u16.wrap(kept_timed)
                     if kept_timed == 0u32 {
                         slot.in_timed = false
                     }
@@ -1188,6 +1411,7 @@ impl TicketStorage {
         if forced_gone {
             self.update_forced_chunks()
         }
+        return true
     }
 
     // Adds the tickets deactivated at `chunk` to those deactivated, as `removeTicketIf` adds
