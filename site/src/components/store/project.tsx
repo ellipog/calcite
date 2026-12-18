@@ -181,7 +181,6 @@ function Install({ project, release, onVersion }: { project: Project; release: P
 function Trust({ project, entry }: { project: Project; entry: Entry }) {
 	const { d } = useStore();
 	const builds = loadedBadges(entry);
-	const wasm = runsOn(entry, 'WASM Sandboxed').length > 0;
 	const [before, after] = d.page.trustNative.split('{id}');
 	const [middle, end] = after.split('{setting}');
 	return (
@@ -227,7 +226,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 					{entry.capabilities.map((c) => (
 						<li key={c}>
 							{d.capabilities[c]}
-							{GRANTED.has(c) && wasm ? ` ${d.page.grant}` : ''}
+							{GRANTED.has(c) ? ` ${d.page.grant}` : ''}
 						</li>
 					))}
 				</ul>
