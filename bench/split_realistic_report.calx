@@ -1,0 +1,123 @@
+module bench.split_realistic_report
+
+import std.env.{args}
+import std.fs.{glob, read_text, write_text}
+import std.json
+import std.json.{Json}
+
+const MODES: [(str, str); 5] = [("whole", "WHOLE"), ("split-1", "Split 1"), ("split-2", "Split 2"), ("split-4", "Split 4"), ("split-8-shared", "Split 8 (shared CPUs)")]
+const METRICS: [str; 4] = ["Mean", "p50", "p95", "p99"]
+
+struct Range {
+    min: f64
+    median: f64
+    max: f64
+}
+
+fn spread(samples: own List<f64>) -> Range {
+    var values = samples
+    values.sort_by(|a, b| a.total_cmp(b))
+    let n = values.len()
+    return Range { min: values[0], median: (values[(n - 1) / 2] + values[n / 2]) / 2.0, max: values[n - 1] }
+}
+
+fn report(csv: String, spec: String) {
+    let lines = read_text(csv)!!.trim().lines()
+    var panels: List<List<String>> = [[], [], [], []]
+    println("| Mode | Mean | p50 | p95 | p99 |")
+    println("| --- | ---: | ---: | ---: | ---: |")
+    for (mode, label) in MODES {
+        var columns: List<List<f64>> = [[], [], [], []]
+        var rounds = Set<usize>()
+        for line in lines[1..] {
+            let cells = line.split(",")
+            assert(cells.len() == 6, line)
+            if cells[1] != mode { continue }
+            let round = usize.parse(cells[0])!
+            assert(not rounds.contains(round), "duplicate round {round} for {mode}")
+            rounds.insert(round)
+            for i in 0..columns.len() { columns[i].push(f64.parse(cells[i + 2])!) }
+        }
+        assert(rounds.len() >= 5 and rounds.len() * MODES.len() == lines.len() - 1, "incomplete rounds for {mode}")
+        for i in 1..=rounds.len() { assert(rounds.contains(i), "missing round {i} for {mode}") }
+        var row = "| {label} |"
+        for i in 0..columns.len() {
+            let r = spread(columns[i].copy())
+            row.push_str(" {r.median:.2} ({r.min:.2}–{r.max:.2}) |")
+            panels[i].push("\{\"name\":\"{label}\",\"min\":{r.min},\"median\":{r.median},\"max\":{r.max},\"strong\":{mode == "whole"}\}")
+        }
+        println(row)
+    }
+    var body = List<String>()
+    for (i, label) in METRICS.enumerate() {
+        body.push("\{\"type\":\"range\",\"title\":\"{label}\",\"unit\":\"ms/tick\",\"nameWidth\":235,\"min\":0,\"decimals\":2,\"legend\":\{\"band\":\"Min to max\",\"median\":\"Median\"\},\"rows\":[{panels[i].join(",")}]\}")
+    }
+    let chart = json.parse("\{\"title\":\"Tick time by region layout and worker pool\",\"subtitle\":\"100 bots, eight locations, five or more rotating rounds\",\"panels\":[{body.join(",")}]\}")!
+    write_text(spec, json.pretty(chart, 2))!
+}
+
+fn field(object: Json, name: str) -> Json {
+    return object.get(String(name)) ?? panic("missing {name}")
+}
+
+fn number(object: Json, name: str) -> f64 {
+    if let Json.Int(n) = field(object, name) { return f64.nearest(n) }
+    panic("expected integer {name}")
+}
+
+fn string(object: Json, key: str) -> String {
+    if let Json.Str(value) = field(object, key) { return value }
+    panic("expected string {key}")
+}
+
+fn array(object: Json, key: str) -> List<Json> {
+    if let Json.Array(items) = field(object, key) { return items }
+    panic("expected array {key}")
+}
+
+fn profile(dir: String) -> (Map<String, f64>, Map<String, f64>) {
+    let files = glob("{dir}/debug/profiling/*.calcite-profile.json")!
+    assert(files.len() == 1, "{dir}: expected one profile")
+    let data = json.parse(read_text(files[0])!!) !
+    let ticks = number(data, "tick_count")
+    assert(ticks > 0.0, "{dir}: empty profile")
+    println("{dir}: {ticks} profile ticks")
+    let divisor = ticks * 1000000.0
+    var phases = Map<String, f64>()
+    for row in array(data, "phases") {
+        phases.insert(string(row, "id"), number(row, "total_ns") / divisor)
+    }
+    var chunks = Map<String, f64>()
+    for dim in array(field(data, "tree"), "children") {
+        for phase in array(dim, "children") {
+            if string(phase, "name") != "chunks" { continue }
+            for row in array(phase, "children") {
+                let key = string(row, "name")
+                let sum = (chunks.get(key) ?? 0.0) + number(row, "total_ns") / divisor
+                chunks.insert(key, sum)
+            }
+        }
+    }
+    return (phases, chunks)
+}
+
+fn phase_table(whole: Map<String, f64>, split: Map<String, f64>) {
+    var rows = List<(String, f64)>()
+    for (key, ms) in split { rows.push((key.copy(), ms)) }
+    rows.sort_by(|a, b| b.1.total_cmp(a.1))
+    println("| Phase | WHOLE | Split 4 |")
+    println("| --- | ---: | ---: |")
+    for (key, ms) in rows {
+        println("| {key} | {whole.get(key) ?? 0.0:.3} | {ms:.3} |")
+    }
+}
+
+pub fn main() {
+    let argv = args()
+    assert(argv.len() == 3, "usage: split_realistic_report TIMINGS_CSV CHART_JSON PROFILE_DIR")
+    report(argv[0], argv[1])
+    let (whole, wc) = profile("{argv[2]}/whole")
+    let (split, sc) = profile("{argv[2]}/split-4")
+    phase_table(whole, split)
+    phase_table(wc, sc)
+}

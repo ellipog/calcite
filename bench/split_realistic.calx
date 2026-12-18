@@ -1,0 +1,276 @@
+module bench.split_realistic
+
+import std.env.{args}
+import std.fs.{absolute, append_text, copy_dir_all, exists, glob, make_dir_all, metadata, read_text, write_text}
+import std.io.{flush}
+import std.json
+import std.json.{Json}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant}
+
+const BOTS: usize = 100
+const VIEW: usize = 10
+const PORT: usize = 25687
+const SEED: i64 = 84756
+const WARMUP: f64 = 20.0
+const SAMPLE_TICKS: i64 = 200
+const MODES: [(str, usize); 5] = [("whole", 4), ("split-1", 1), ("split-2", 2), ("split-4", 4), ("split-8-shared", 8)]
+
+fn center(owner: usize) -> usize {
+    return 512 + owner * 1024
+}
+
+fn log_until(server: Child, file: String, needle: str, count: usize = 1) -> String {
+    let began = unsafe { Instant.now() }
+    var seen = 0usize
+    while unsafe { Instant.now() }.secs_since(began) < 300.0 {
+        if let line = server.read_line(250) {
+            append_text(file.copy(), "{line}\n")!
+            if line.contains(needle) {
+                seen += 1
+                if seen == count { return line }
+            }
+        } else if server.try_wait() != none {
+            break
+        }
+    }
+    server.kill()
+    panic("{file}: expected {count} occurrences of {needle}, got {seen}")
+}
+
+fn send(server: Child, text: String) {
+    server.write_text("{text}\n")!
+}
+
+fn command(server: Child, file: String, text: String, reply: str) {
+    send(server, text)
+    _ = log_until(server, file, reply)
+}
+
+fn pause(server: Child, file: String, seconds: f64) {
+    let began = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(began) < seconds {
+        if let line = server.read_line(200) {
+            append_text(file.copy(), "{line}\n")!
+        }
+        assert(server.try_wait() == none, "{file}: server ended early")
+    }
+}
+
+fn stop(server: own Child, file: String, split: bool) {
+    send(server, "stop")
+    if split {
+        let stats = log_until(server, file.copy(), "live regions: ticks=")
+        assert(stats.contains("peak-actors=8,") and not stats.contains("entity-turns=0,"), stats)
+        println(stats)
+    }
+    while let line = server.read_line(1000) {
+        append_text(file.copy(), "{line}\n")!
+    }
+    assert(server.wait().status.success(), "{file}: server failed")
+}
+
+fn properties(dir: String, recording: bool, fixture: bool = false) {
+    write_text("{dir}/eula.txt", "eula=true\n")!
+    let seed = if fixture { "level-random-seed={SEED}\n" } else { String() }
+    write_text("{dir}/calcite.properties", "heartbeat=false\nhot-restart=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\nchunk-workers=3\nrecord-inputs={recording}\n{seed}")!
+    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={PORT}\nonline-mode=false\nspawn-protection=0\nlevel-type=minecraft:normal\nlevel-seed={SEED}\nview-distance={VIEW}\nsimulation-distance={VIEW}\nmax-players={BOTS}\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=-1\n")!
+}
+
+fn start(binary: String, dir: String, pool: usize, split: bool, recording: bool) -> Child {
+    let cpus = if pool == 8 { "0-7" } else { "0-3" }
+    var cmd = Command.new("/usr/bin/taskset").args(["-c", String(cpus), binary.copy(), "--nogui"]).env("CALCITE_BENCH_POOL", "{pool}")
+    if split { cmd = cmd.args(["--live-region-actors"]) }
+    if recording { cmd = cmd.env("CALCITE_LOCKSTEP_PACKETS", "recorded.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}") }
+    return cmd.dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
+}
+
+fn prepare(dir: String, binary: String) {
+    assert(not exists(dir.copy()), "fixture already exists: {dir}")
+    make_dir_all(dir.copy())!
+    properties(dir.copy(), false, fixture: true)
+    let file = "{dir}/console.txt"
+    let server = start(binary, dir, 4, false, false)
+    _ = log_until(server, file.copy(), "Done (")
+    for owner in 0usize..8 {
+        let x = center(owner)
+        send(server, "pregen center {x} 128\npregen radius 256\npregen start")
+        _ = log_until(server, file.copy(), "Pregenerating 1024 chunks")
+        _ = log_until(server, file.copy(), "done: 1024 chunks")
+        send(server, "forceload add {x - 32} 96 {x + 32} 160")
+        _ = log_until(server, file.copy(), "force loaded")
+        pause(server, file.copy(), 2.0)
+        command(server, file.copy(), "fill {x - 31} 127 97 {x + 31} 127 159 stone", "Successfully filled")
+        command(server, file.copy(), "fill {x - 18} 128 109 {x + 18} 128 109 oak_fence", "Successfully filled")
+        for lane in 0..3 {
+            let z = 101 + lane * 2
+            command(server, file.copy(), "setblock {x} 128 {z} observer[facing=east]", "Changed the block")
+            command(server, file.copy(), "setblock {x + 1} 128 {z} observer[facing=west]", "Changed the block")
+            command(server, file.copy(), "setblock {x - 1} 128 {z} redstone_lamp", "Changed the block")
+        }
+        for mob in 0usize..8 {
+            let kind = if mob % 2 == 0 { "sheep" } else { "pig" }
+            command(server, file.copy(), "summon {kind} {x - 15 + 4 * mob} 128 105 \{PersistenceRequired:1b\}", "Summoned new")
+        }
+        send(server, "forceload remove all")
+    }
+    command(server, file.copy(), "setworldspawn 512 128 128", "Set the world spawn")
+    command(server, file.copy(), "weather rain 6000", "Set the weather to rain")
+    stop(server, file, false)
+}
+
+fn metric(line: String, name: str) -> f64 {
+    let words = line.split_whitespace()
+    for (i, word) in words.enumerate() {
+        if word == name { return f64.parse(words[i + 1])! }
+    }
+    panic("missing {name}: {line}")
+}
+
+fn game_tick(server: Child, file: String) -> i64 {
+    send(server, "time query gametime")
+    let prefix = "The game time is "
+    let line = log_until(server, file, prefix)
+    let offset = line.find(prefix)! + prefix.len()
+    return i64.parse(line[offset..].split_whitespace()[0])!
+}
+
+fn sample(server: Child, file: String) {
+    let first = game_tick(server, file.copy())
+    let started = unsafe { Instant.now() }
+    loop {
+        pause(server, file.copy(), 4.0)
+        let current = game_tick(server, file.copy())
+        if current - first >= SAMPLE_TICKS {
+            append_text(file, "sample: {current - first} ticks since warmup\n")!
+            return
+        }
+        assert(unsafe { Instant.now() }.secs_since(started) < 180.0, "could not collect {SAMPLE_TICKS} ticks")
+    }
+}
+
+fn validate_swarm(report: String) {
+    let lines = report.trim().lines()
+    let json_line = lines[lines.len() - 1].copy()
+    let data = json.parse(json_line)!
+    assert(data.get("joined") == some(Json.Int(i64.wrap(BOTS))) and data.get("closed") == some(Json.Int(0)), report)
+}
+
+fn leg(dir: String, fixture: String, binary: String, swarm: String, pool: usize, split: bool, profile: bool, record: bool) -> String {
+    make_dir_all(dir.copy())!
+    copy_dir_all("{fixture}/world", "{dir}/world")!
+    if exists("{fixture}/cache") { copy_dir_all("{fixture}/cache", "{dir}/cache")! }
+    properties(dir.copy(), record)
+    let file = "{dir}/console.txt"
+    let server = start(binary, dir.copy(), pool, split, record)
+    _ = log_until(server, file.copy(), "Done (")
+    let cpu = if pool == 8 { "0-7" } else { "4-7" }
+    let swarm_log = "{dir}/swarm.txt"
+    var bots = Command.new("/usr/bin/taskset").args(["-c", String(cpu), swarm.copy(), "{PORT}", "{BOTS}", "40", "600", "{VIEW}", "--walk-at-once", "--roam=16", "--use-item", "--stop-file={dir}/swarm.stop"]).dir(dir.copy()).stdout(Stdio.File(swarm_log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()!
+    _ = log_until(server, file.copy(), "logged in with entity id", BOTS)
+    for i in 0..BOTS {
+        send(server, "tp bot{i} {center(i % 8)}.5 128 128.5")
+    }
+    _ = log_until(server, file.copy(), "Teleported bot", BOTS)
+    pause(server, file.copy(), WARMUP)
+    if profile {
+        command(server, file.copy(), "profile start --local", "Profiler started")
+    }
+    sample(server, file.copy())
+    let mspt = if record { String() } else {
+        send(server, "mspt")
+        log_until(server, file.copy(), "10s avg ")
+    }
+    if profile {
+        command(server, file.copy(), "profile stop --local", ".calcite-profile.json")
+    }
+    write_text("{dir}/swarm.stop", "")!
+    assert(bots.wait().status.success(), "{swarm_log}: swarm failed")
+    validate_swarm(read_text(swarm_log)!!)
+    stop(server, file, split)
+    return mspt
+}
+
+fn timing(out: String, fixture: String, binary: String, swarm: String, rounds: usize) {
+    assert(rounds >= 5, "at least five rounds are required")
+    make_dir_all(out.copy())!
+    let csv = "{out}/timings.csv"
+    write_text(csv.copy(), "round,mode,mean,p50,p95,p99\n")!
+    for round in 0..rounds {
+        for i in 0..MODES.len() {
+            let (mode, pool) = MODES[(round + i) % MODES.len()]
+            let dir = "{out}/round-{round + 1}-{mode}"
+            println("round={round + 1} mode={mode}")
+            flush()
+            let line = leg(dir, fixture, binary, swarm, pool, mode != "whole", false, false)
+            let row = "{round + 1},{mode},{metric(line, "avg")},{metric(line, "p50")},{metric(line, "p95")},{metric(line, "p99")}"
+            println(row)
+            append_text(csv.copy(), "{row}\n")!
+        }
+    }
+}
+
+fn check_topology(file: String, output: String, pool: usize, split: bool) {
+    let prefix = "lockstep topology: pool={pool}, peak-logical-owners="
+    let expected = if split { "8, peak-world-actors=8" } else { ", peak-world-actors=1" }
+    for line in output.lines() {
+        if line.starts_with(prefix) and line.ends_with(expected) {
+            println(line)
+            return
+        }
+    }
+    panic("{file}: unexpected lockstep topology at pool {pool}")
+}
+
+fn replay(dir: String, binary: String, pool: usize, split: bool) {
+    let logs = glob("{dir}/recordings/*.inputs")!
+    assert(logs.len() == 1, "{dir}: expected one recording")
+    let name = path.file_name(logs[0])!
+    var cmd = Command.new(binary).args(["--replay", "recordings/{name}"]).dir(dir.copy()).env("CALCITE_LOCKSTEP_PACKETS", "replayed.packets").env("CALCITE_LOCKSTEP_POOL", "{pool}")
+    if split { cmd = cmd.args(["--live-region-actors"]) }
+    let got = cmd.output()!
+    let output = "{got.text()}{got.error_text()}"
+    write_text("{dir}/replay.txt", output.copy())!
+    assert(got.status.success() and output.contains("0 different"), "{dir}/replay.txt: replay failed")
+    check_topology("{dir}/console.txt", read_text("{dir}/console.txt")!!, 4, split)
+    check_topology("{dir}/replay.txt", output, pool, split)
+    let bytes = metadata("{dir}/recorded.packets")!.size
+    assert(bytes > 0, "{dir}: empty packet stream")
+    let cmp = Command.new("/usr/bin/cmp").args(["{dir}/recorded.packets", "{dir}/replayed.packets"]).output()!
+    assert(cmp.status.success(), "{dir}: {cmp.text()}{cmp.error_text()}")
+    println("{dir}: {bytes} byte-identical raw packet bytes")
+}
+
+pub fn main() {
+    let argv = args()
+    assert(argv.len() >= 3, "usage: split_realistic prepare FIXTURE SERVER | run OUT FIXTURE BENCH_SERVER SWARM [ROUNDS] | profile OUT FIXTURE BENCH_SERVER SWARM | parity OUT FIXTURE BENCH_SERVER SWARM SERVER")
+    let out = absolute(argv[1])!
+    assert(not exists(out.copy()), "{out} already exists")
+    if argv[0] == "prepare" {
+        assert(argv.len() == 3, "prepare FIXTURE SERVER")
+        prepare(out, absolute(argv[2])!)
+        return
+    }
+    assert(argv.len() >= 5, "OUT FIXTURE BENCH_SERVER SWARM required")
+    let fixture = absolute(argv[2])!
+    let binary = absolute(argv[3])!
+    let swarm = absolute(argv[4])!
+    if argv[0] == "run" {
+        timing(out, fixture, binary, swarm, if argv.len() == 6 { usize.parse(argv[5])! } else { 5 })
+    } else if argv[0] == "profile" {
+        for (mode, split) in [("whole", false), ("split-4", true)] {
+            _ = leg("{out}/{mode}", fixture, binary, swarm, 4, split, true, false)
+        }
+    } else if argv[0] == "parity" {
+        assert(argv.len() == 6, "parity requires the unwrapped server as its last argument")
+        let normal = absolute(argv[5])!
+        for (mode, split) in [("whole", false), ("split", true)] {
+            let dir = "{out}/{mode}"
+            _ = leg(dir.copy(), fixture, binary, swarm, 4, split, false, true)
+            replay(dir, if split { binary.copy() } else { normal.copy() }, if split { 1 } else { 4 }, split)
+        }
+    } else {
+        panic("unknown mode: {argv[0]}")
+    }
+}
