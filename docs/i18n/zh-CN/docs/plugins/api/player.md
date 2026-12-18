@@ -745,3 +745,21 @@ int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t
 | `book` | `bytes` | 包含 written_book_content 的无名 NBT 复合标签，表示成书物品。书页按传入内容发送。 |
 
 成功时返回 0。
+
+## player_selected_slot
+
+玩家当前选中的快捷栏槽位（0 到 8，与 `player_inventory` 的快捷栏槽位一致）。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 198 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于当前区域的玩家。 |
+
+结果： `u32`. 当前选中的快捷栏槽位索引，0 到 8。
