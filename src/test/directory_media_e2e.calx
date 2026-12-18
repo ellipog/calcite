@@ -13,7 +13,7 @@ module test.directory_media_e2e
 
 import directory.settings.{MediaSettings}
 import std.bytes.{hex}
-import std.fs.{exists, remove_dir_all, temp_dir}
+import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -146,6 +146,24 @@ fn image_headers(resp: http.Response, ty: str, d: String, cache: str, what: str)
     check(header(hs, "ETag") == some("\"{d}\""), "{what}: its ETag")
 }
 
+fn uncached_image(port: u16, url: String, sha: String) {
+    let whole = at_media("GET", port, url.copy(), [])
+    let size = whole.body.len()
+    let tag = "\"{sha}\""
+    check(whole.status == 200 and size > 10 and digest(whole.body.copy()) == sha, "the uncached gallery image")
+    let partial = at_media("GET", port, url.copy(), [h("Range", "bytes=-10"), h("If-Range", tag.copy())])
+    check(partial.status == 206 and partial.body == whole.body[size - 10..].copy(), "the uncached suffix: HTTP {partial.status}")
+    check(header(partial.headers.copy(), "Content-Range") == some("bytes {size - 10}-{size - 1}/{size}"), "the suffix range")
+    let conditional = at_media("GET", port, url.copy(), [h("Range", "bytes=0-9"), h("If-None-Match", "\"other\", W/{tag}")])
+    check(conditional.status == 304 and conditional.body.is_empty() and header(conditional.headers.copy(), "ETag") == some(tag), "the weak tag takes precedence over the range")
+    let head = at_media("HEAD", port, url.copy(), [h("Range", "bytes=0-9")])
+    check(head.status == 206 and head.body.is_empty() and header(head.headers.copy(), "Content-Length") == some(String("10")), "the range on HEAD")
+    let past = at_media("GET", port, url.copy(), [h("Range", "bytes={size}-")])
+    check(past.status == 416 and past.body.is_empty() and header(past.headers.copy(), "Content-Range") == some("bytes */{size}"), "the unsatisfiable range")
+    let fallback = at_media("GET", port, url.copy(), [h("Range", "bytes=0-9"), h("If-Range", "\"other\"")])
+    check(fallback.status == 200 and fallback.body == whole.body, "a nonmatching If-Range gets the whole image")
+}
+
 // The whole way, with storage where `tables` says and public images under `media_dir`.
 fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sender<bool>)?) {
     let gh = FakeGitHub.start("kid-1")
@@ -226,6 +244,15 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     }
     let got = at_media("GET", mport, public_url.copy(), [])
     check(got.status == 200 and digest(got.body.copy()) == icon_sha, "public: HTTP {got.status}")
+    if let pair = mut remote {
+        var reads = 0
+        for request in requests(mut pair.0) {
+            if request.starts_with("GET /dav/media/{icon_sha}.png ") {
+                reads += 1
+            }
+        }
+        check(reads == 1, "the waiting requests and the next GET used one WebDAV read, got {reads}")
+    }
     image_headers(got.copy(), "image/png", icon_sha.copy(), "public, max-age=31536000, immutable", "the public icon")
     check(header(got.headers.copy(), "Cross-Origin-Resource-Policy") == some(String("cross-origin")), "for any site to show")
     let size = got.body.len()
@@ -245,7 +272,12 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     changed(port, admin.copy(), "POST", "/api/v1/admin/media/{photo_sha}", String(#"{"id":"sample","decision":"approve"}"#), "the photo approved")
     let gallery = items(listing(port).get(String("gallery")))
     check(gallery.len() == 1 and str_at(gallery[0].copy(), "/url") == "{MEDIA}media/{photo_sha}.jpg" and str_at(gallery[0].copy(), "/alt") == "The world map", "the gallery: {gallery.len()}")
-    check(at_media("GET", mport, "{MEDIA}media/{photo_sha}.jpg", []).status == 200, "the photo public")
+    let photo_url = "{MEDIA}media/{photo_sha}.jpg"
+    if remote != none {
+        make_dir_all("{dir}/cache/media/{photo_sha}.jpg/occupied")!
+        uncached_image(mport, photo_url.copy(), photo_sha.copy())
+    }
+    check(at_media("GET", mport, photo_url, []).status == 200, "the photo public")
 
     // A trailer: WebM only, kept with its metadata voided, previewed, then public once approved
     // with ranges for seeking, and gone everywhere once taken down.
@@ -300,7 +332,14 @@ fn served(dir: String, tables: String, media_dir: String, remote: mut (Fake, Sen
     // Taken down: gone from the media host, storage and the listing, and blocked.
     refused(send("POST", port, "/api/v1/admin/media/{icon_sha}/takedown", admin.copy(), String(#"{"reason":""}"#).to_bytes()), 400, "bad_request", "a takedown with no reason")
     refused(send("POST", port, "/api/v1/admin/media/{icon_sha}/takedown", mine.copy(), String(#"{"reason":"mine"}"#).to_bytes()), 403, "admins_only", "a takedown by a publisher")
+    let cached_icon = "{dir}/cache/media/{icon_sha}.png"
+    if remote != none {
+        check(exists(cached_icon.copy()), "the public icon is cached before takedown")
+    }
     changed(port, admin.copy(), "POST", "/api/v1/admin/media/{icon_sha}/takedown", String(#"{"reason":"not theirs to post"}"#), "taken down")
+    if remote != none {
+        check(not exists(cached_icon), "takedown removes the cached icon")
+    }
     check(at_media("GET", mport, public_url.copy(), []).status == 404 and not exists("{media_dir}/{icon_sha}.png"), "gone")
     check(listing(port).get(String("icon")) == some(Json.Null), "the listing has no icon")
     refused(post_image(port, mine.copy(), "kind=icon", icon_in.copy()), 403, "blocked", "the icon uploaded again")

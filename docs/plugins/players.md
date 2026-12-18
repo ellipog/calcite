@@ -70,6 +70,7 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_abilities(player)` | An `Abilities`: `flags` (1 invulnerable, 2 flying, 4 may fly, 8 creative: breaks blocks at once and uses up no items), `fly_speed` and `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | The player's `Entity`, for `entity_snapshot`. Respawning, changing worlds or leaving makes it stale. | `unsupported` before the player's entity exists. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | The player's inventory, for this call. See [Inventories](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | The player's selected hotbar slot index, `0` through `8` (matching the hotbar slots of `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | A `Merchant` for the trading menu the player has open: the merchant's `entity`, a villager's trading `xp` and `level`, and `flags` (1 a villager, not a wandering trader; 2 it has a job site). A wandering trader's `xp` and `level` are 0. | `not_found` when no trading menu is open. `out_of_region`, `stale_handle`. |
 
 ## Changing a player
@@ -106,5 +107,13 @@ Use `player_prefix(player)` to read the effective plugin prefix from the player 
 | `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
 
 `session_op` is never granted on request, even to a trusted plugin. The operator grants it in `plugins/capabilities.toml`.
+
+## Titles, food and books
+
+With ABI 1.1, `player_send_title` sends the timings in ticks, then the subtitle and title. Pass NBT text components, or empty bytes to leave a line unchanged. `player_clear_title` clears both lines and can reset the timings to their client defaults.
+
+`player_food` returns the food level (0 to 20) and saturation (0 up to the food level), including changes staged by the current call. `player_set_food` requires `world_write`, synchronizes the client, and leaves exhaustion alone.
+
+With `virtual`, `player_open_book` opens a written book passed as an NBT item stack without changing the player's inventory. The client does not report page turns or closing the book. Use a [dialog](virtual-objects.md) if you need to confirm an action.
 
 Reference: [player](api/player.md).
