@@ -70,6 +70,6 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它目前还不会自己移动。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。
 
-只有当客户端连接的[重映射](raw-packets.md#registry-remapping)为该类型给出 ID 时，客户端才会收到这个实体，而原版客户端的连接不会这样做。它在消息中的名字（比如 `/summon` 的消息）没有提示框，因为不认识该类型的客户端无法读取它。
+通过[重映射](raw-packets.md#registry-remapping)认识自定义类型的客户端会收到该类型。其他客户端在 `add_entity` 中收到原版 `template`，省略时则不会收到该实体。没有 `modded_clients` 时，`width`、`height` 和 `eye_height` 必须与模板一致，否则注册返回 `bad_argument`。模板范围内的 `data` 槽必须使用同索引的序列化器；超出模板的槽不会发送给原版客户端。存档保留自定义类型的 ID。
 
 参考文档（英文）：[entity](../../../../../docs/plugins/api/entity.md)。

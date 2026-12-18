@@ -7,13 +7,15 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { INTL_LOCALE, LOCALES, type Locale } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { STUDIO, studioPath } from '@/lib/store/config';
-import { CATEGORIES, SUMMARY_MAX, TAGS_MAX } from '@/lib/store/listing';
+import { CATEGORIES, DESCRIPTION_MAX, SUMMARY_MAX, TAGS_MAX, TRANSLATED_NAME_MAX, translationsOf } from '@/lib/store/listing';
 import {
 	canUndo,
 	currentOf,
 	DESCRIPTION_FILE,
+	TRANSLATIONS_FILE,
 	directoryToml,
 	draftProblems,
 	editsOf,
@@ -59,6 +61,7 @@ export function TableOut({ draft }: { draft: Draft }) {
 	const { d } = useStore();
 	const s = d.studio;
 	const toml = directoryToml(draft);
+	const translations = translationsOf(draft.translations);
 	return (
 		<section className="table-out">
 			<div className="section-head">
@@ -70,6 +73,13 @@ export function TableOut({ draft }: { draft: Draft }) {
 				<div className="form-actions">
 					<a className="btn" download="description.md" href={`data:text/markdown;charset=utf-8,${encodeURIComponent(draft.description)}`}>
 						{fill(s.downloadFile, { file: DESCRIPTION_FILE })} <Icon name="download" />
+					</a>
+				</div>
+			)}
+			{Object.keys(translations).length > 0 && (
+				<div className="form-actions">
+					<a className="btn" download="translations.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(translations))}`}>
+						{fill(s.downloadFile, { file: TRANSLATIONS_FILE })} <Icon name="download" />
 					</a>
 				</div>
 			)}
@@ -142,12 +152,20 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	const [leaving, setLeaving] = useState<string | null>(null);
 	useLeaveGuard(dirty, setLeaving);
 	const [wrong, setWrong] = useState<Set<DraftField>>(new Set());
+	const [language, setLanguage] = useState<Locale>(locale);
 	const change = (field: string, next: (x: DraftEdit) => DraftEdit) => setEdits((e) => withEdit(e, field, next(currentOf(e))));
 	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => change(key, (x) => ({ ...x, draft: { ...x.draft, [key]: value } }));
 	const setTags = (tags: string) => change('tags', (x) => ({ ...x, tags }));
 	const setAuthors = (authors: string) => change('authors', (x) => ({ ...x, authors }));
 	const setCommands = (commands: string) => change('commands', (x) => ({ ...x, commands }));
 	const invalid = (field: DraftField) => (wrong.has(field) ? true : undefined);
+	const setTranslation = (field: 'name' | 'summary' | 'description', value: string) => {
+		change(`translations.${language}.${field}`, (x) => ({
+			...x,
+			draft: { ...x.draft, translations: { ...x.draft.translations, [language]: { ...x.draft.translations[language], [field]: value } } },
+		}));
+	};
+	const languages = new Intl.DisplayNames([INTL_LOCALE[locale]], { type: 'language' });
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
@@ -259,6 +277,24 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					{s.description} <Requirement required={false} />
 					<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
 				</label>
+				<details>
+					<summary>{s.translations}</summary>
+					<select className="field" aria-label={s.translations} value={language} onChange={(e) => setLanguage(e.target.value as Locale)}>
+						{LOCALES.map((code) => <option key={code} value={code}>{languages.of(code)}</option>)}
+					</select>
+					<label>
+						{f.name} <Requirement required={false} />
+						<input value={draft.translations[language]?.name ?? ''} maxLength={TRANSLATED_NAME_MAX} onChange={(e) => setTranslation('name', e.target.value)} />
+					</label>
+					<label>
+						{f.summary} <Requirement required={false} />
+						<textarea rows={2} value={draft.translations[language]?.summary ?? ''} maxLength={SUMMARY_MAX} onChange={(e) => setTranslation('summary', e.target.value)} />
+					</label>
+					<label>
+						{s.description} <Requirement required={false} />
+						<textarea className="long" value={draft.translations[language]?.description ?? ''} maxLength={DESCRIPTION_MAX} onChange={(e) => setTranslation('description', e.target.value)} />
+					</label>
+				</details>
 				<div className="form-actions">
 					<button className="action">
 						{fixedId ? s.saveDraft : s.createDraft} <Icon name="arrow" />

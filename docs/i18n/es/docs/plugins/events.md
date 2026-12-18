@@ -202,6 +202,8 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 
 Un jugador que un reinicio en caliente trajo consigo recibe `"hot_restart_adopt"` en lugar de `"player_join"`, nunca los dos. `how` dice si se quedó jugando, si pasó otra vez por la configuración o si se fue con una transferencia y volvió. A nadie se le avisa de que entró, así que no hay mensaje.
 
+Cada manejador de `"player_join"`, `"player_quit"`, `"player_transfer"` y `"hot_restart_adopt"` recibe un presupuesto de tick completo. El tiempo se carga solo a ese jugador y el manejador no se omite si se agota la parte del jugador. Si un manejador supera su propio límite, aún puede provocar un fallo del plugin.
+
 `"player_transfer"` se dispara antes de que `/transfer` o una llamada `player_transfer` de un plugin envíe a un jugador a otro servidor. Cancelarlo deja al jugador aquí, y `/transfer` no lo cuenta. Un manejador puede cambiar `host` y `port`; un host vacío, o un puerto fuera de 1 a 65535, mantiene el anterior. Las transferencias propias de un reinicio en caliente no lo disparan.
 
 `"player_move"` se dispara por cada paquete de movimiento que cambia dónde está el jugador o hacia dónde mira, una vez que el servidor aceptó el movimiento, y antes de `"player_move_block"`, que no se dispara si se cancela. `to_yaw` y `to_pitch` son como los guarda el servidor, la guiñada de -180 a 180 y el cabeceo de -90 a 90. Los movimientos montado o durmiendo, o mientras el servidor espera la respuesta a un teletransporte, no lo disparan.
@@ -234,6 +236,8 @@ Estas interacciones usan el presupuesto del cliente. Al cancelar una interacció
 
 Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos que provoca ejecutan algo que el servidor no puede deshacer, como un comando de un plugin o un cambio en otro jugador: para entonces el bloque ya no está y la recompensa se ha ejecutado, así que `Event.cancel` devuelve `denied`. Tampoco se puede cancelar uno cuya rotura actualiza un bloque que un plugin reclama con `"block_rules"`, porque el servidor no puede preguntar a ese plugin antes de la rotura. Sus `drops` y `xp` aún se pueden cambiar, salvo un tipo del que ya ha aparecido algo, como el contenido de un cofre o la XP de un horno.
 
+`"block_place"` se emite después de las comprobaciones de interacción y colocación, antes de escribir el bloque o consumir el objeto. `pos` es el destino y `against` es el bloque que el jugador pulsó o al que apuntó sobre el agua. Cancelar evita que la colocación cambie el mundo o el objeto en la mano. Un `state` de reemplazo válido sustituye al del objeto; los estados no válidos y las ediciones de colocaciones de varios bloques, como camas y puertas, conservan el estado original.
+
 ### Entidades {#entities}
 
 | Evento | Cancelable | Campos |
@@ -262,6 +266,8 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"weather_change"` se ejecuta en la instancia global.
 
+El evento `"piston_move"` se ejecuta en la región del pistón antes de que se extienda o se retraiga. `blocks` enumera las posiciones originales de los bloques que el pistón empujaría o arrastraría, no las de los que rompería. Cancelarlo impide el movimiento.
+
 ### Servidor {#server}
 
 | Evento | Cancelable | Campos |
@@ -277,6 +283,6 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
 
 El evento `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. Su `inventory` es una instantánea de solo lectura válida durante ese manejador. Se lee con `inventory_size` e `inventory_get`. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.

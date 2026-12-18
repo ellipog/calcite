@@ -42,12 +42,14 @@ The host looks worlds up, reads blocks and heightmaps in region calls, and sets 
 | `world_play_sound(world, sound, at, volume, pitch)` | Plays a sound event to the players in range. Volume and pitch are 1 for normal. | |
 | `world_particles(world, particle, at, spread, count, speed)` | Shows particles to the players in range, as `/particle` does. | |
 | `world_create(name, settings)` | Queues an Anvil world in the plugin's namespace. Poll the returned handle with `world_name`: `pending`, the ready world's name, or `io_error`. `settings` is an NBT compound: string `dimension_type`, string `generator` (noise settings ID), long `seed`, and optional string `storage` (`anvil`). Global instance only. | `conflict` for a name already loaded or pending. |
-| `world_open_state(world)` | Returns `pending`, `ready` or `failed`. The world is published at the first tick boundary after a successful open; it is not visible by name before then. | `stale_handle` |
+| `world_open_state(world)` | Returns `pending`, `ready` or `failed`. The world is published at the first tick boundary after a successful open; it is not visible by name before then. The handle can stay pending past the next tick while the open is still being prepared. | `stale_handle` |
 | `world_unload(world, save)` | Queues unload of a world the plugin created. Pass `true` for `save`. Poll the same call after `pending`. Success requires a durable flush. | `conflict` while the world is busy or occupied. No player is moved; teleport them out and retry. |
 
 Both calls need the `dynamic_worlds` feature and capability. An untrusted plugin needs a grant in `plugins/capabilities.toml`; a trusted plugin gets the capability on request. Input logs record open and unload results. Replay uses those results without opening or flushing the world's stores. With `rescue-journal=true` (the default), both calls return `unsupported` because recovery does not cover dynamic-world stores. Read the reason with `last_error`; the server also logs it on the plugin's first refused call.
 
 `storage_claim(target, format)` registers a named storage offer at load time with a nonzero format version. `anvil` and `memory` are reserved. Negotiated provider selection is still disabled; a claim does not open a store.
+
+In a pinned provider callback, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, and `storage_file_sync` use the opaque handle from the open request. They are available only on the storage worker with that instance's live handle. Names are relative to the store directory and follow the plugin file sandbox rules.
 
 ## Blocks
 

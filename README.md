@@ -8,7 +8,7 @@
   <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
 </p>
 
-A Minecraft Java Edition 26.4 server written from scratch in [Calx](https://calxlang.com).
+A Minecraft Java Edition 26.4.1 server written from scratch in [Calx](https://calxlang.com).
 
 ## Current status
 

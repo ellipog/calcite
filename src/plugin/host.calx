@@ -17,7 +17,7 @@ import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
@@ -27,8 +27,8 @@ import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, P
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
 import plugin.block_rules.{RULE_NAMED, encode_power, power_call, vanilla_rule_answer}
-import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
-import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, SPECIAL_TARGETS, spawn_choices, vanilla_spawning}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS}
+import plugin.spawning.{SPAWNING_OPS, spawning_answer_ok, spawning_routes, vanilla_spawning}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
 import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
@@ -40,14 +40,17 @@ import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.abi_v1.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
+import plugin.abi_v1.{SCOPE_STORAGE}
+import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost, field_fits, valid_console_line}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
+import protocol.wire.{Reader as WireReader}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import world.chunk.{Chunk}
@@ -494,6 +497,8 @@ pub enum PlayerChange {
     Level(u64, i32?)
     Abilities(u64, Abilities)
     Heal(u64, f32)
+    // Experience points, as `/xp add <player> <points> points` gives them.
+    Experience(u64, i32)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -504,6 +509,8 @@ pub enum PlayerChange {
     // Sent to another server's host and port, as `/transfer` sends them (D2336).
     Transfer(u64, String, i32)
     Fx(u64?, u64, Vec3, PacketFx)
+    // New offers for the villager whose trading menu the player has open.
+    MerchantReset(u64)
 }
 
 pub enum PacketFx {
@@ -545,6 +552,14 @@ pub struct InventoryChange {
     pub player: u64
     pub slot: u32
     pub stack: Tag?
+}
+
+pub struct VirtualInventoryOpen {
+    pub handle: AbiHandle
+    pub player: u64
+    pub menu: String
+    pub title: Component
+    pub slots: List<Tag?>
 }
 
 // The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
@@ -662,6 +677,7 @@ pub struct Effects {
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
+    pub virtual_inventories: List<VirtualInventoryOpen> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
@@ -849,6 +865,8 @@ pub struct OnlinePlayer {
     // Their entity ID in the world, for a `mob_ai` mob's target, -1 where the directory has no
     // snapshot of them (CAL-1799).
     pub entity_id: i32 = -1
+    // The merchant whose trading menu they have open, where the directory has their snapshot.
+    pub merchant: Merchant? = none
 }
 
 impl OnlinePlayer {
@@ -1214,6 +1232,7 @@ impl Bindings {
 pub struct CoreState {
     id: String = String()
     bindings: Bindings? = none
+    storage: (u64, StorageFiles)? = none
     native_deadline: NativeDeadline = NativeDeadline()
     stage_random: Random? = none
     // Host-owned until collect_effects takes the box, including on failure.
@@ -1251,6 +1270,7 @@ pub struct NativeDeadline {
 }
 
 extern "C" fn calcite_deadline_interrupted(interrupt: u64) -> i32
+extern "C" fn calcite_storage_thread() -> u64
 extern "C" fn cx_fuel_out()
 
 pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
@@ -1618,6 +1638,7 @@ fn absorb(into: mut Effects, from: Routed) {
         into.service_players.push((at, slot, change.copy()))
     }
     into.inventory.extend(from.effects.inventory)
+    into.virtual_inventories.extend(from.effects.virtual_inventories)
     into.posts.extend(from.effects.posts)
     into.blocks.extend(from.effects.blocks)
     if from.effects.invalidate { into.invalidate = true }
@@ -1726,6 +1747,19 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    fn storage_files(self, ctx: CtxToken, handle: u64) -> StorageFiles ! i32 {
+        if ctx.scope() != SCOPE_STORAGE { fail STATUS_WRONG_PHASE }
+        let state = unsafe { state_at(self.state) }
+        let grant = state.value.storage.copy()
+        let live = state.value.live == ctx.raw and ctx.raw != 0
+        unsafe { _ = state.into_ptr() }
+        if not live { fail STATUS_STALE_CONTEXT }
+        let (thread, files) = grant else fail STATUS_STALE_HANDLE
+        if thread != unsafe { calcite_storage_thread() } { fail STATUS_WRONG_PHASE }
+        if files.handle == 0 or files.handle != handle { fail STATUS_STALE_HANDLE }
+        return files
+    }
+
     fn world_open_status(self, world: AbiHandle) -> i32 {
         var host = self
         var state = 0u32
@@ -1743,6 +1777,26 @@ impl CoreHost {
         let enabled = if let b = s.value.bindings { b.anvil_worlds } else { false }
         unsafe { _ = s.into_ptr() }
         return enabled
+    }
+
+    fn dynamic_world_refused(mut self, ctx: CtxToken) -> bool {
+        var s = unsafe { state_at(self.state) }
+        let reason = if let b = s.value.bindings { b.dynamic_worlds_refusal.copy() } else { none }
+        let log = not s.value.journal_refusal_logged
+        if let text = reason {
+            s.value.error.clear()
+            s.value.error.extend(text.to_bytes())
+            s.value.explained_refusal = true
+        }
+        unsafe { _ = s.into_ptr() }
+        if let text = reason {
+            if log and self.log(ctx, LOG_LEVEL_WARN, text) == STATUS_OK {
+                var state = unsafe { state_at(self.state) }
+                state.value.journal_refusal_logged = true
+                unsafe { _ = state.into_ptr() }
+            }
+        }
+        return reason != none
     }
 
     // Whether `connection`, a connection handle, is an online player's, as a region or the global
@@ -1965,6 +2019,23 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let (handle, slots) = snapshot else return none
         return if inventory == handle { some(slots) } else { none }
+    }
+
+    fn virtual_inventory(self, inventory: AbiHandle) -> List<Tag?>? {
+        var s = unsafe { state_at(self.state) }
+        var found: List<Tag?>? = none
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for open in e.value.virtual_inventories {
+                if open.handle == inventory {
+                    found = some(open.slots.copy())
+                    break
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return found
     }
 
     // How many block states there are, and the worlds' names where the call knows them, as a
@@ -2364,7 +2435,7 @@ impl CoreHost {
         // A `combat` layer's answer out of range comes back as a failed call, as one that faulted
         // does, never as an answer the layer that handed the op on could take (D2374).
         if taken == STATUS_OK and ((call.provider == PROVIDER_COMBAT and not answer_in_range(call.op, input, out)) or
-            (call.provider == PROVIDER_SPAWNING and out != vanilla_spawning() and spawn_choices(out) == none)) {
+            (call.provider == PROVIDER_SPAWNING and not spawning_answer_ok(call.op, out))) {
             out = []
             return STATUS_SERVICE_FAILED
         }
@@ -2703,6 +2774,21 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Abilities(p.info.player, abilities), 0)
     }
 
+    fn player_merchant(mut self, ctx: CtxToken, player: AbiHandle, out: mut Merchant) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        let m = p.merchant else return STATUS_NOT_FOUND
+        out = m
+        return STATUS_OK
+    }
+
+    // Applied as the call's player changes are, where the menu is still open then.
+    fn player_merchant_reset(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        let m = p.merchant else return STATUS_NOT_FOUND
+        if m.flags & 1 == 0 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.MerchantReset(p.info.player), 0, some(player))
+    }
+
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value { out.push(p.record()) }
@@ -2809,6 +2895,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
+        if let slots = self.virtual_inventory(inventory) { return i32.wrap(slots.len()) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
@@ -2817,6 +2904,9 @@ impl HostV1 for CoreHost {
         let stack = if let slots = self.inventory_snapshot(inventory) {
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
             slots.value[usize(slot)].copy()
+        } else if let slots = self.virtual_inventory(inventory) {
+            if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
+            slots[usize(slot)].copy()
         } else {
             let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
             var s = unsafe { state_at(self.state) }
@@ -2837,6 +2927,21 @@ impl HostV1 for CoreHost {
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
         if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
+        if let slots = self.virtual_inventory(inventory) {
+            if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
+            let (read, stack) = read_stack(item, self.item_codecs())
+            if read != STATUS_OK { return read }
+            var s = unsafe { state_at(self.state) }
+            if not s.value.reserve(item.len()) { return exhausted(s) }
+            var e = s.value.changes()
+            for open in mut e.value.virtual_inventories {
+                if open.handle == inventory {
+                    open.slots[usize(slot)] = stack
+                    break
+                }
+            }
+            return leave(s, e, STATUS_OK)
+        }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
@@ -2849,6 +2954,41 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(item.len()) { return exhausted(s) }
         var e = s.value.changes()
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn inventory_open_virtual(mut self, ctx: CtxToken, player: AbiHandle, menu: AbiHandle, title: List<u8>, out: mut AbiHandle) -> i32 {
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let name = self.entry_name(menu, REGISTRY_MENU) else return STATUS_BAD_HANDLE
+        let size = match name {
+            "minecraft:generic_9x1" => 9,
+            "minecraft:generic_9x2" => 18,
+            "minecraft:generic_9x3" => 27,
+            "minecraft:generic_9x4" => 36,
+            "minecraft:generic_9x5" => 45,
+            "minecraft:generic_9x6" => 54,
+            "minecraft:anvil" => 3,
+            "minecraft:hopper" => 5,
+            _ => return STATUS_UNSUPPORTED,
+        }
+        let (wire, bytes) = match checked_wire(title, self.item_codecs()) { ok(v) => v, err(e) => return e }
+        var reader = WireReader.new(wire)
+        let ok(component) = Component.read(mut reader) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if let event = s.value.event() {
+            if event.event == EVENT_CONTAINER_OPEN {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        out = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
+        var slots = List<Tag?>()
+        for _ in 0..size { slots.push(none) }
+        var e = s.value.changes()
+        e.value.virtual_inventories.push(VirtualInventoryOpen { handle: out, player: player.raw, menu: name, title: component, slots: slots })
         return leave(s, e, STATUS_OK)
     }
 
@@ -2986,6 +3126,11 @@ impl HostV1 for CoreHost {
         if not amount.is_finite() or amount < 0.0f32 { return STATUS_BAD_ARGUMENT }
         if let err(e) = self.local_player(player, true) { return e }
         return self.queue_player(PlayerChange.Heal(player.raw, amount), 0, some(player))
+    }
+
+    fn player_give_experience(mut self, ctx: CtxToken, player: AbiHandle, points: i32) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.Experience(player.raw, points), 0, some(player))
     }
 
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
@@ -3257,8 +3402,9 @@ impl HostV1 for CoreHost {
         var spawn_ops = 0u32
         if spawning {
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
-            for name in NATURAL_TARGETS { if key == name { spawn_ops = 1u32 << PROVIDER_SPAWNING_OP_NATURAL } }
-            for name in SPECIAL_TARGETS { if key == name { spawn_ops = 1u32 << PROVIDER_SPAWNING_OP_SPECIAL } }
+            for (name, op) in spawning_routes() {
+                if key == name and op != PROVIDER_SPAWNING_OP_CAPS { spawn_ops |= 1u32 << op }
+            }
             if spawn_ops == 0 { return STATUS_UNSUPPORTED }
         } else if fluids {
             if key != "minecraft:water" and key != "minecraft:lava" { return STATUS_UNSUPPORTED }
@@ -3868,10 +4014,16 @@ impl HostV1 for CoreHost {
             let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
             let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
             let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
-            if let storage = fields.find(String("storage")) {
-                let Tag.Str(kind) = storage else return STATUS_BAD_ARGUMENT
-                if kind != "anvil" and kind != "minecraft:anvil" { return STATUS_UNSUPPORTED }
+            var anvil = true
+            if let given = fields.find(String("storage")) {
+                let Tag.Str(kind) = given else return STATUS_BAD_ARGUMENT
+                if kind != "anvil" and kind != "minecraft:anvil" {
+                    let ok(target) = Identifier.parse(kind) else return STATUS_UNSUPPORTED
+                    if target.to_string() != kind { return STATUS_BAD_ARGUMENT }
+                    anvil = false
+                }
             }
+            if anvil and self.dynamic_world_refused(ctx) { return STATUS_UNSUPPORTED }
         }
         if not same_ns or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
         let ok(Tag.Compound(_)) = component_tag(settings) else return STATUS_BAD_LAYOUT
@@ -4388,6 +4540,24 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    // The other way: a net call's own connection, in play, to its player, whose handle has the
+    // connection's slot and generation.
+    fn connection_player(mut self, ctx: CtxToken, connection: AbiHandle, out: mut AbiHandle) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var live = 0u64
+        if let b = s.value.bindings {
+            status = b.net.check(connection)
+            if status == STATUS_OK and b.net.state != PROTOCOL_STATE_PLAY { status = STATUS_WRONG_PHASE }
+            live = b.net.connection
+        }
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        let c = AbiHandle { raw: live }
+        out = AbiHandle.make(HANDLE_PLAYER, c.index(), c.generation())
+        return STATUS_OK
+    }
+
     // From a net call, to its own connection in its state, sent once the call returns with its
     // custom payloads. From a region or the global instance, to an online player's connection in
     // play, which the network sends as the next tick starts, or drops if the connection has gone
@@ -4621,6 +4791,23 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.data_write(token, owner, key, lifetime, name, nbt)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn player_data_read(mut self, ctx: CtxToken, uuid: Uuid, name: String, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.player_data_read(token, uuid, name, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn player_data_write(mut self, ctx: CtxToken, uuid: Uuid, name: String, nbt: List<u8>) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.player_data_write(token, uuid, name, nbt)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -4984,22 +5171,7 @@ impl HostV1 for CoreHost {
 
     fn feature_refused(mut self, ctx: CtxToken, id: u32) {
         if id != FN_WORLD_CREATE and id != FN_WORLD_UNLOAD { return }
-        var s = unsafe { state_at(self.state) }
-        let reason = if let b = s.value.bindings { b.dynamic_worlds_refusal.copy() } else { none }
-        let log = not s.value.journal_refusal_logged
-        if let text = reason {
-            s.value.error.clear()
-            s.value.error.extend(text.to_bytes())
-            s.value.explained_refusal = true
-        }
-        unsafe { _ = s.into_ptr() }
-        if let text = reason {
-            if log and self.log(ctx, LOG_LEVEL_WARN, text) == STATUS_OK {
-                var state = unsafe { state_at(self.state) }
-                state.value.journal_refusal_logged = true
-                unsafe { _ = state.into_ptr() }
-            }
-        }
+        _ = self.dynamic_world_refused(ctx)
     }
 
     fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
@@ -5112,6 +5284,41 @@ impl HostV1 for CoreHost {
         }
         return STATUS_OK
     }
+
+    fn storage_file_read(mut self, ctx: CtxToken, store: u64, name: String, out: mut List<u8>) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(files) => files.read(name, mut out),
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_replace(mut self, ctx: CtxToken, store: u64, name: String, data: List<u8>) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(files) => files.replace(name, data),
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_rename(mut self, ctx: CtxToken, store: u64, from: String, to: String) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(files) => files.rename(from, to),
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_remove(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(files) => files.remove(name),
+            err(status) => status,
+        }
+    }
+
+    fn storage_file_sync(mut self, ctx: CtxToken, store: u64, name: String) -> i32 {
+        return match self.storage_files(ctx, store) {
+            ok(files) => files.sync(name),
+            err(status) => status,
+        }
+    }
 }
 
 /// A native plugin's host and memory, which its table's `host` pointer points at, made before
@@ -5195,6 +5402,18 @@ pub struct HostBox {
 }
 
 impl HostBox {
+    pub fn state_addr(self) -> u64 {
+        return self.ctx.value.state
+    }
+
+    pub fn hold_storage(mut self, files: own StorageFiles) {
+        self.state.value.storage = some((unsafe { calcite_storage_thread() }, files))
+    }
+
+    pub fn release_storage(mut self) {
+        self.state.value.storage = none
+    }
+
     pub fn attach(mut self, bindings: Bindings) -> u64 {
         self.state.value.bindings = some(bindings.copy())
         return self.ctx.value.state

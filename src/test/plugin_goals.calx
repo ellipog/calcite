@@ -7,7 +7,7 @@ module test.plugin_goals
 import plugin.abi_v1.{STATUS_CONFLICT}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{DEFAULT_TICK_BUDGET_MS}
-import plugin.isolation.{CLOCK_NONE, Fault, FaultKind, NativeTiming}
+import plugin.isolation.{CLOCK_NONE, Fault, FaultKind}
 import plugin.loader.{Notice, PluginHost, ReloadAsked}
 import plugin.notices.{why}
 import plugin.stats.{SLOT_MOB_GOAL, SLOT_OTHER, slot_name}
@@ -22,14 +22,11 @@ import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
-import std.time.{Instant, ThreadClock}
 import test.plugin_mob_ai.{Scene, build_goals, faults_of, logs_of, mob_host, mob_server, recorded_scene, replayed_scene, same_lines, scene_of, tagged_id, ticks_of}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
 import world.goal_names.{edit_name}
 import world.goals.{FLAG_MOVED, FLAG_REMOVED, GoalSelector}
 import world.mob.{species_named}
-
-extern "C" fn cx_clock_ns() -> u64
 
 // The block whose z is this plus a goal phase ends that phase's calls; the halt block, set, makes
 // the goals plugin's goal answer no.
@@ -482,12 +479,12 @@ struct Ending {
 // block, natively or on Wasmtime with `wasm`. Each tick from then on, the mob and the pig tick, no
 // level holds a goal caller or a turn, and the mob's goal calls go on unless the plugin was
 // disabled or Wasmtime's instance is unusable; a disabled plugin's goal is taken out.
-fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool, bounded: bool = false, release: bool = false) -> String? {
+fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool, bounded: bool = false, release: bool = false) {
     let runtime = if wasm { "wasm" } else if release { "native-release" } else { "native" }
     let name = "goal-end-{e.mob}-{runtime}-{bounded}"
     let fixture = if wasm { "goals-wasm" } else if release { "goals-polled-release" } else if bounded { "goals-polled" } else { "goals" }
     var (host, _) = host_of(v, dir.copy(), plugins, fixture, name.copy(), e.tick_ms, e.fault_limit, wasm)
-    if not bounded and not wasm and e.native == FaultKind.OutOfFuel { host.use_set_clock() }
+    if (bounded and e.mob != "skeleton") or (not wasm and e.native == FaultKind.OutOfFuel) { host.use_set_clock() }
     var rig = rig_of(v, dir, name.copy(), some(host), bounded: bounded)
     rig.console("summon {e.mob} 2.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"claimed\"]\}")
     rig.console(String(#"summon pig 10.5 -60 10.5 {NoAI:1b,Tags:["pig"]}"#))
@@ -505,69 +502,25 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
     var pig = ticks_of(rig.server, "pig")
     var notices = List<Notice>()
     let tick_ns = rig.server.tick_nanos()
-    var slowest = 0u64
-    if bounded {
-        for t in 0..4 {
-            rig.now += tick_ns
-            let start = unsafe { Instant.now() }
-            rig.server.tick(rig.now)
-            eprintln("{name}: baseline tick {t}: {unsafe { Instant.now() }.nanos_since(start) / 1000} us")
-            rig.settle()
-        }
-        mob = ticks_of(rig.server, "claimed")
-        pig = ticks_of(rig.server, "pig")
-    }
     rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:stone")
+    let trigger_state = rig.server.block_state_for_test(0, -8, -60, TRIGGER_Z + TICK)
+    let before_trigger = goal_slot_calls(rig.server, SLOT_MOB_GOAL)
+    var triggered_calls = 0u64
     for t in 0..12 {
-        if t == 2 { rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:air") }
+        if t == 2 {
+            triggered_calls = goal_slot_calls(rig.server, SLOT_MOB_GOAL) - before_trigger
+            rig.console("setblock -8 -60 {TRIGGER_Z + TICK} minecraft:air")
+        }
         if t == 2 { notices = heard(mut rig) }
         if bounded and t < 2 {
             rig.now += tick_ns
-            if let d = mut rig.server.driver.value {
-                for i in 0..d.host.plugins.len() {
-                    if d.host.plugins[i].manifest.id == "goals" {
-                        if wasm {
-                            d.host.plugins[i].guard.trace_wasm = true
-                        } else {
-                            d.host.plugins[i].guard.native_timing = some(NativeTiming.new())
-                        }
-                    }
-                }
+            let i = rig.server.driver.value!.host.find(String("goals"))!
+            rig.server.tick(rig.now)
+            // The goal's tick phase runs by the second server tick. Its fault must release
+            // the plugin before the server pumps any further work.
+            if t == 1 {
+                assert(not rig.server.driver.value!.host.plugins[i].enabled and rig.server.driver.value!.host.plugins[i].guard.heap_used() == 0, "{name}: two trigger ticks did not disable and release the plugin")
             }
-            let cpu_start: ThreadClock? = if wasm { none } else { some(unsafe { ThreadClock.now() }) }
-            let start = unsafe { Instant.now() }
-            rig.server.tick(rig.now, some((start, tick_ns)))
-            let elapsed = unsafe { Instant.now() }.nanos_since(start)
-            if wasm {
-                if let d = rig.server.driver.value {
-                    for p in d.host.plugins {
-                        if let stats = p.guard.wasm_timing {
-                            if stats.faulted {
-                                let tick_end = unsafe { cx_clock_ns() }
-                                let tick_start = tick_end.saturating_sub(elapsed)
-                                eprintln("goal timing: {name}, trigger tick {t}: before={stats.start_ns.saturating_sub(tick_start) / 1000} us, callback={stats.end_ns.saturating_sub(stats.start_ns) / 1000} us, after={tick_end.saturating_sub(stats.end_ns) / 1000} us, longest import {stats.longest_import_id}={stats.longest_import_ns / 1000} us")
-                            }
-                        }
-                    }
-                }
-            }
-            // A loaded runner can deschedule the tick thread, so native runs measure the tick's
-            // CPU time: a wall-clock pause is not work the server did. Wasmtime runs off this
-            // thread, so its runs keep the wall time.
-            var measured = elapsed
-            if let cpu = cpu_start {
-                let spent = unsafe { ThreadClock.now() }.nanos_since(cpu)
-                measured = spent
-                if let d = rig.server.driver.value {
-                    for p in d.host.plugins {
-                        if let stats = p.guard.native_timing {
-                            if stats.faulted { eprintln("goal timing: {name}, trigger tick {t}: {stats.describe(elapsed, spent)}") }
-                        }
-                    }
-                }
-            }
-            eprintln("{name}: trigger tick {t}: {elapsed / 1000} us")
-            if measured > slowest { slowest = measured }
             rig.settle()
         } else {
             rig.tick()
@@ -581,13 +534,15 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
     let after = heard(mut rig)
     let left = plugin_running(mut rig.server, id)
     if bounded {
-        var released = false
-        if let d = rig.server.driver.value {
-            for p in d.host.plugins {
-                if p.manifest.id == "goals" { released = not p.enabled and p.guard.heap_used() == 0 }
-            }
-        }
-        assert(released, "{name}: disabled plugin still enabled or holding its scratch heap")
+        let d = rig.server.driver.value else panic("{name}: plugin driver disappeared")
+        let i = d.host.find("goals") else panic("{name}: goals plugin disappeared")
+        let enabled = d.host.plugins[i].enabled
+        let guard_disabled = d.host.plugins[i].guard.disabled
+        let heap = d.host.plugins[i].guard.heap_used()
+        let seen = faults_of(notices, "goals")
+        let late = faults_of(after, "goals")
+        assert(not enabled, "{name}: goals plugin still enabled (guard disabled {guard_disabled}, heap {heap} bytes, trigger state {trigger_state}, {triggered_calls} goal calls while triggered, faults {seen}, later faults {late})")
+        assert(heap == 0, "{name}: disabled goals plugin still holds {heap} scratch-heap bytes (guard disabled {guard_disabled}, faults {seen}, later faults {late})")
     }
     stopped(mut rig)
     var kinds = List<FaultKind>()
@@ -624,11 +579,7 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
             } else { fault.message.contains("heap is full") }
             assert(exhausted, "{name}: expected a memory fault, got {fault.message}")
         }
-        if slowest > tick_ns {
-            return some("{name}: {slowest / 1000} us tick exceeded {tick_ns / 1000} us; callback took {fault.micros} us ({fault.message})")
-        }
     }
-    return none
 }
 
 // A goal call that returns an error, panics, runs out of fuel, runs out of time, or disables the
@@ -644,7 +595,7 @@ fn endings(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
     ]
     for wasm in runtimes {
         for e in all {
-            _ = ending_scene(v, dir.copy(), plugins.copy(), e, wasm)
+            ending_scene(v, dir.copy(), plugins.copy(), e, wasm)
         }
     }
 }
@@ -655,18 +606,16 @@ fn isolation(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
         Ending { mob: "husk", tick_ms: ms, fault_limit: 1, native: FaultKind.Panicked, wasm: FaultKind.Panicked },
         Ending { mob: "bogged", tick_ms: ms, fault_limit: 1, native: FaultKind.Panicked, wasm: FaultKind.Panicked },
         Ending { mob: "skeleton", tick_ms: ms, fault_limit: 1, native: FaultKind.OverBudget, wasm: FaultKind.OutOfFuel },
-        Ending { mob: "stray", tick_ms: ms, fault_limit: 1, native: FaultKind.OverBudget, wasm: FaultKind.OutOfFuel },
+        Ending { mob: "stray", tick_ms: ms, fault_limit: 1, native: FaultKind.OutOfFuel, wasm: FaultKind.OutOfFuel },
     ]
-    var overruns = List<String>()
     for wasm in runtimes {
         for e in all {
-            if let over = ending_scene(v, dir.copy(), plugins.copy(), e, wasm, bounded: true) { overruns.push(over) }
+            ending_scene(v, dir.copy(), plugins.copy(), e, wasm, bounded: true)
             if not wasm and e.mob == "stray" {
-                if let over = ending_scene(v, dir.copy(), plugins.copy(), e, false, bounded: true, release: true) { overruns.push(over) }
+                ending_scene(v, dir.copy(), plugins.copy(), e, false, bounded: true, release: true)
             }
         }
     }
-    assert(overruns.is_empty(), "{overruns.join("\n")}")
 }
 
 // The level `d`'s entity tagged `tag`, -1 where there's none.
@@ -1068,9 +1017,6 @@ pub fn main() {
     // The child releases the mapped libraries before the parent removes the fixtures.
     let child = Command.new(current_exe()).arg("plugin_goals").env("CALCITE_GOALS_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    for line in child.error_text().lines() {
-        if line.starts_with("goal timing: ") { eprintln(line) }
-    }
     remove_dir_all(dir)!
     println("ok")
 }

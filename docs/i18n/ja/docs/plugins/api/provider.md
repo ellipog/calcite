@@ -36,7 +36,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net | なし | `providers` | プロトコルバージョンに非依存 |
+| 100 | 1.0 | region, global, worldgen, net, storage | なし | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net | なし | `providers` | プロトコルバージョンに非依存 |
+| 101 | 1.0 | region, global, worldgen, net, storage | なし | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -223,3 +223,100 @@ int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t
 | `format` | `u32` | 固定情報に記録される、ゼロ以外のストレージ形式バージョン。 |
 
 結果: [`handle:provider`](README.md#handles). ストレージインスタンスを開くときに使う申請。
+
+## storage_file_read
+
+現在のストア内の通常ファイルを読み取ります。ファイルがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 180 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_read(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。 |
+
+結果: `bytes`. ファイルの内容。
+
+## storage_file_replace
+
+現在のストア内の通常ファイルをアトミックに置き換えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 181 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_replace(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。 |
+| `data` | `bytes` | 置き換え後の内容。 |
+
+成功時は 0 を返します。
+
+## storage_file_rename
+
+現在のストア内で通常ファイルをアトミックに移動します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 182 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_rename(uint64_t ctx, uint64_t store, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `from` | `str` | 移動元の名前。 |
+| `to` | `str` | 移動先の名前。 |
+
+成功時は 0 を返します。
+
+## storage_file_remove
+
+現在のストア内の通常ファイルを削除します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 183 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_remove(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。 |
+
+成功時は 0 を返します。
+
+## storage_file_sync
+
+ストアのファイルまたはディレクトリを永続化します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 184 | 1.0 | storage | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `store` | `u64` | オープン時に取得した有効なストアハンドル。 |
+| `name` | `str` | 相対ファイル名。空の場合はストアのディレクトリを同期します。 |
+
+成功時は 0 を返します。

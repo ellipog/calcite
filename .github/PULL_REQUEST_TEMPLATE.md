@@ -17,6 +17,7 @@
 ## Checklist
 
 - [ ] Plain-English summary at the top
+- [ ] Related changes are grouped in one PR with a single theme
 - [ ] Performance chart rendered with `cd site && bun run chart` and embedded in `## Performance` (or N/A for non-performance changes)
 - [ ] Added or updated tests covering the change (or N/A for docs-only changes)
 - [ ] Ran the relevant tests and checks to verify nothing broke
