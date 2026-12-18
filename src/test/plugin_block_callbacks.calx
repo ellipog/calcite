@@ -38,7 +38,7 @@ import server.link.{Link}
 import server.network.{Network}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, read, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
@@ -56,10 +56,10 @@ const ID: str = "ticker"
 const SEEDS: i64 = 7919
 
 const TICKER: str = #"
-import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, EntityInteractCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, NetCtx, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, World}
-import calcite.attrs.{block, entity, plugin}
+import calcite.{BLOCK_CALLBACK_TICK, BLOCK_TICK_CALL_SIZE, BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockPos, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROVIDER_COMBAT_OP_DAMAGE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.attrs.{block, entity, override, plugin}
 import calcite.kit.{Part, matches_target}
-import std.bytes.{put_u32_le, u32_le}
+import std.bytes.{put_f32_le, put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
 @plugin(id: "ticker", name: "Ticker", version: "1.0.0")
@@ -70,6 +70,9 @@ pub struct Ticker {
     namesake: Namesake
     wisp: Wisp
     counter: Counter
+    mover: Mover
+    point: Point
+    adjust_hurt: AdjustHurt
 }
 
 pub struct Counter {}
@@ -211,6 +214,40 @@ fn wisp_tick(ctx: RegionCtx, call: EntityTickCall) ! AbiError {
 
 fn wisp_interact(ctx: RegionCtx, call: EntityInteractCall) -> bool ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "interact {call.entity} hand {call.hand} flags {call.flags}")
+    return true
+}
+
+@entity("ticker:mover", on_physics: "move_test", on_collide: "overlap_test", on_hurt: "hurt_test")
+pub struct Mover {
+    pub width: f32 = 0.5f32
+    pub height: f32 = 0.5f32
+    pub summonable: bool = true
+}
+
+@entity("ticker:point", on_physics: "move_test")
+pub struct Point {
+    pub summonable: bool = true
+}
+
+fn move_test(_ctx: RegionCtx, call: EntityPhysicsCall) -> Vec3? ! AbiError {
+    if call.z >= 9.0 and call.x >= 12.0 { return none }
+    return some(Vec3 { x: 1.0 })
+}
+
+fn overlap_test(ctx: RegionCtx, call: EntityCollideCall) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "overlap {call.entity} {call.other} {call.other_kind}")
+}
+
+@override("combat", ops: 1)
+fn adjust_hurt(_ctx: RegionCtx, op: u32, _in: List<u8>) -> List<u8> {
+    assert(op == PROVIDER_COMBAT_OP_DAMAGE)
+    var out = List<u8>()
+    put_f32_le(mut out, 3.0f32)
+    return out
+}
+
+fn hurt_test(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "hurt {call.entity} {call.damage_type} {call.attacker} {call.amount}")
     return true
 }
 "#
@@ -673,6 +710,13 @@ fn lamp_scene(rig: mut Rig) {
     rig.tick_n(5)
     rig.console(String("summon ticker:wisp 5.5 -60 5.5"))
     rig.console(String("summon ticker:wisp 1033.5 -60 1033.5"))
+    rig.console("fill 13 -60 8 13 -59 9 minecraft:stone")
+    rig.console("summon ticker:wisp 11.5 -60 8.5")
+    rig.console("summon ticker:mover 10.5 -60 8.5")
+    rig.console("summon ticker:point 10.5 -60 9.5")
+    rig.tick_n(1)
+    rig.console("damage @e[type=ticker:mover,limit=1] 7 minecraft:generic by @e[type=ticker:wisp,sort=nearest,limit=1]")
+    rig.console("damage @e[type=ticker:mover,limit=1] 1 minecraft:generic")
     rig.tick_n(60)
 }
 
@@ -681,15 +725,23 @@ fn recorded(v: Vanilla, dir: String, host: own PluginHost, world: String) -> (Li
     let folder = join(dir.copy(), "world-recorded")
     copy_dir_all(world, folder.copy())!
     let net = Net.new()!
-    var server = open_server_on(v, Link.record(net), folder, false)
+    var link = Link.record(net)
+    link.dump_packets(join(dir.copy(), "callback-record.packets"))!
+    var server = open_server_on(v, link, folder, false)
     server.seed_entities_from(SEEDS)
     server.install_plugins(host)
-    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
     lamp_scene(mut rig)
     let got = said(mut rig)
     check(got.faults.is_empty(), "recorded: {got.shown()}")
+    for (kind, x) in [("ticker:mover", 12.75), ("ticker:point", 12.5), ("ticker:wisp", 11.5)] {
+        check(rig.server.entity_turns(0).any(|p| p.0.kind == kind and p.0.x == x), "{kind} did not end at x {x}")
+    }
     _ = rig.server.take_logs()
     let log = rig.server.take_log()
+    rig.server.finish_lockstep_dump()!
     stopped(mut rig)
     return (got.lines, log)
 }
@@ -699,14 +751,20 @@ fn recorded(v: Vanilla, dir: String, host: own PluginHost, world: String) -> (Li
 fn replayed(v: Vanilla, dir: String, host: own PluginHost, log: own List<u8>, threads: usize) -> (List<String>, List<u32?>) {
     let original = unsafe { workers() }
     set_workers(threads)
-    var server = open_server_on(v, Link.replay(log)!, join(dir.copy(), "world-replayed-{threads}"), true, false)
+    let path = join(dir.copy(), "callback-replay-{threads}.packets")
+    var link = Link.replay(log)!
+    link.dump_packets(path.copy())!
+    var server = open_server_on(v, link, join(dir.copy(), "world-replayed-{threads}"), true, false)
     server.seed_entities_from(SEEDS)
     server.install_plugins(host)
     let report = server.replay_all()
     check(report.same(), "on {threads} workers the replay differs: {report.to_string()}")
+    server.finish_lockstep_dump()!
+    let raw = read(path)!
+    check(not raw.is_empty() and raw == read(join(dir.copy(), "callback-record.packets"))!, "raw packets differ on {threads} workers")
     var regions = List<u32?>()
     for id in wisps(server) {
-        regions.push(server.entity_region(0, id))
+        if server.entity_turns(0).any(|p| p.0.id == id and p.0.x != 11.5) { regions.push(server.entity_region(0, id)) }
     }
     let got = said_by(mut server)
     check(got.faults.is_empty(), "replayed on {threads} workers: {got.shown()}")
@@ -760,6 +818,10 @@ fn exercise(dir: String, runtime: String) {
         if line.starts_with("wisp ") { ticks += 1 }
     }
     check(randoms.len() >= 3 and ticks >= 4, "recorded: random ticks at x {randoms}, {ticks} wisp ticks: {lines}")
+    let overlaps = lines.filter(|line| line.starts_with("overlap "))
+    let hurts = lines.filter(|line| line.starts_with("hurt "))
+    check(overlaps.len() == 1 and not overlaps[0].ends_with(" 0"), "expected one typed overlap: {overlaps}")
+    check(hurts.len() == 1 and hurts[0].ends_with(" 3.0") and hurts[0].split_whitespace()[3] != "0", "expected one hit resolved by the combat chain, with an attacker: {hurts}")
     for threads in [1usize, 4] {
         var replayer = host_for(dir.copy(), "replayed-{threads}", wasm, 5000, true, true)
         replayer.bind_registries(v.registries.copy())
@@ -783,7 +845,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\", \"world_write\"", runtime == "wasm"), String("building ticker needs calx"))
+            check(build_plugin(dir.copy(), ID, String(TICKER), "\"registries\", \"modded_clients\", \"world_write\", \"providers\"", runtime == "wasm"), String("building ticker needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

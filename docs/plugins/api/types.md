@@ -281,10 +281,10 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 | Value | Number | Means |
 | --- | --- | --- |
 | `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
-| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Not called yet. |
+| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. |
+| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Reports overlaps only, without pushes. |
 | `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
-| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Not called yet. |
+| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. |
 
 ### GoalSelector
 
@@ -737,7 +737,7 @@ A custom entity's `interact` callback, after the 4-byte callback bit. 56 bytes, 
 
 ### EntityPhysicsCall
 
-A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. 72 bytes, aligned to 8.
+A custom entity's `physics` callback, after the 4-byte callback bit. Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. 72 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -754,7 +754,7 @@ A custom entity's `physics` callback, after the 4-byte callback bit. Not called 
 
 ### EntityCollideCall
 
-A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. 32 bytes, aligned to 8.
+A custom entity's `collide` callback, after the 4-byte callback bit. Reports overlaps only, without pushes. 32 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -765,7 +765,7 @@ A custom entity's `collide` callback, after the 4-byte callback bit. Not called 
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. 40 bytes, aligned to 8.
+A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 40 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

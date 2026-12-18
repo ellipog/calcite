@@ -818,7 +818,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, x) == 32, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, y) == 40, "CalciteV1EntityInteractCall.y is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, z) == 48, "CalciteV1EntityInteractCall.z is at 48");
 
-/* A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `physics` callback, after the 4-byte callback bit. Runs after `tick`; answer
+ * with a `Vec3` for collision-aware movement or nothing to stay still.
+ */
 typedef struct CalciteV1EntityPhysicsCall {
     uint64_t entity;
     uint64_t world;
@@ -843,7 +845,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vz) == 56, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, flags) == 64, "CalciteV1EntityPhysicsCall.flags is at 64");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, reserved) == 68, "CalciteV1EntityPhysicsCall.reserved is at 68");
 
-/* A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `collide` callback, after the 4-byte callback bit. Reports overlaps only,
+ * without pushes.
+ */
 typedef struct CalciteV1EntityCollideCall {
     uint64_t entity;
     uint64_t world;
@@ -856,7 +860,9 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, world) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other) == 16, "CalciteV1EntityCollideCall.other is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other_kind) == 24, "CalciteV1EntityCollideCall.other_kind is at 24");
 
-/* A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. */
+/* A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1
+ * accepts the hit, and 0 or no answer ignores it.
+ */
 typedef struct CalciteV1EntityHurtCall {
     uint64_t entity;
     uint64_t world;

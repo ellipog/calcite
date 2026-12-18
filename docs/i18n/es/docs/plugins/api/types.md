@@ -281,10 +281,10 @@ Las funciones de retorno de un tipo de entidad personalizado, un bit por funció
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `tick` | 1 | Su tick, después del de la plantilla. La entrada es `EntityTickCall`. |
-| `physics` | 2 | Su movimiento y su física. La entrada es `EntityPhysicsCall`. Todavía no se invoca. |
-| `collide` | 4 | Su colisión con otras entidades. La entrada es `EntityCollideCall`. Todavía no se invoca. |
+| `physics` | 2 | Su movimiento y su física. La entrada es `EntityPhysicsCall`. Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. |
+| `collide` | 4 | Su colisión con otras entidades. La entrada es `EntityCollideCall`. Solo notifica solapamientos; no empuja. |
 | `interact` | 8 | La interacción de un jugador con la entidad, antes de la lógica de la plantilla. La entrada es `EntityInteractCall`. |
-| `hurt` | 16 | El daño que recibe. La entrada es `EntityHurtCall`. Todavía no se invoca. |
+| `hurt` | 16 | El daño que recibe. La entrada es `EntityHurtCall`. Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora. |
 
 ### GoalSelector
 
@@ -737,7 +737,7 @@ La función de retorno `interact` de una entidad personalizada, después de los 
 
 ### EntityPhysicsCall
 
-La función de retorno `physics` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 72 bytes, con alineación de 8.
+La función de retorno `physics` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Se ejecuta después de `tick`; devuelve un `Vec3` para mover la entidad con colisiones o nada para dejarla en su sitio. 72 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -754,7 +754,7 @@ La función de retorno `physics` de una entidad personalizada, después de los 4
 
 ### EntityCollideCall
 
-La función de retorno `collide` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 32 bytes, con alineación de 8.
+La función de retorno `collide` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Solo notifica solapamientos; no empuja. 32 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -765,7 +765,7 @@ La función de retorno `collide` de una entidad personalizada, después de los 4
 
 ### EntityHurtCall
 
-La función de retorno `hurt` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Todavía no se invoca. 40 bytes, con alineación de 8.
+La función de retorno `hurt` de una entidad personalizada, después de los 4 bytes que codifican el bit de la función. Se ejecuta después de la cadena de combate; 1 acepta el golpe y 0 o ninguna respuesta lo ignora. 40 bytes, con alineación de 8.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
