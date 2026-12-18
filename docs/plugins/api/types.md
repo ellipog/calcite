@@ -260,6 +260,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
 | `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` as its turn ends, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read the blocks of its region with `block_get`, `blocks_read` and `world_top_y`. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
 | `dialog` | 12 | The player's first valid answer to a virtual dialog, sent only to its owner on the client budget. The target is the virtual object handle. Input is an NBT compound with player (a Long player handle), button (an Int, zero-based) and fields (a compound of untrusted Strings). Its return value is a status, not a packet. |
+| `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 
 ### BlockCallback
 
@@ -281,10 +282,10 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 | Value | Number | Means |
 | --- | --- | --- |
 | `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
-| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Not called yet. |
+| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. |
+| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Reports overlaps only, without pushes. |
 | `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
-| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Not called yet. |
+| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. |
 
 ### GoalSelector
 
@@ -737,7 +738,7 @@ A custom entity's `interact` callback, after the 4-byte callback bit. 56 bytes, 
 
 ### EntityPhysicsCall
 
-A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. 72 bytes, aligned to 8.
+A custom entity's `physics` callback, after the 4-byte callback bit. Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. 72 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -754,7 +755,7 @@ A custom entity's `physics` callback, after the 4-byte callback bit. Not called 
 
 ### EntityCollideCall
 
-A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. 32 bytes, aligned to 8.
+A custom entity's `collide` callback, after the 4-byte callback bit. Reports overlaps only, without pushes. 32 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -765,7 +766,7 @@ A custom entity's `collide` callback, after the 4-byte callback bit. Not called 
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. 40 bytes, aligned to 8.
+A custom entity's `hurt` callback, after the 4-byte callback bit. Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it. 40 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

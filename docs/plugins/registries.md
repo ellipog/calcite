@@ -121,7 +121,7 @@ The host calls the plugin that registered a custom block or entity type for each
 | Entity `tick` | After its own tick, as its turn ends. | Nothing. |
 | Entity `interact` | Before the default, as a player uses it. | 1 when the plugin handled it, so the default doesn't run, or nothing. |
 
-`physics`, `collide` and `hurt` are accepted but not called yet.
+`physics`: Runs after `tick`; answer with a `Vec3` for collision-aware movement or nothing to stay still. `collide`: Reports overlaps only, without pushes. `hurt`: Runs after the combat chain; 1 accepts the hit, and 0 or no answer ignores it.
 
 A delay is a little-endian `u32` of 1 to 72000 ticks after which the block ticks again, if it's still the same state then. Any other answer fails the call, and a call that fails changes nothing.
 

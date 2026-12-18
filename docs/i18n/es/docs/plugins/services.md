@@ -205,6 +205,8 @@ Un servicio se ejecuta dentro de la llamada de quien lo llama, en su ámbito, y 
 
 Deshacer una llamada alcanza lo que pidió al host, no al plugin del servicio en sí: su memoria, las líneas que registró, lo que sacó de su flujo aleatorio y sus métricas se quedan. Un servicio que guarda estado en memoria lo deriva de sus datos guardados en lugar de contar llamadas, así una llamada deshecha lo deja correcto.
 
+Enumera los nombres exportados en `service_undo = ["bank"]` en `plugin.toml` para recibir `CALL_KIND_SERVICE_UNDO` una vez por llamada deshecha. Al terminar la llamada más externa, el host envía la notificación en el mismo ámbito y con el handle y la entrada originales. La notificación no puede llamar a otros servicios.
+
 Un servicio que falla o da un fallo grave deshace su propio trabajo y lo que llamó, y quien lo llamó recibe el estado y sigue. Un fallo grave cuenta para el servicio que lo tuvo, nunca para quien lo llamó, y suficientes de ellos desactivan el plugin del servicio como desactivarían cualquier plugin. Un servicio WebAssembly que provoca un trap queda roto: cada llamada posterior recibe `service_failed` y cuenta otro fallo grave, hasta que suficientes de ellos desactivan su plugin y las llamadas reciben `stale_handle`.
 
 Un cambio que un servicio hace a un jugador, como un prefijo, es del plugin del servicio, no de quien lo llama: ese plugin puede deshacerlo, y desaparece cuando ese plugin se desactiva.
@@ -213,7 +215,7 @@ Un plugin no puede llamar a sus propios servicios, ni a un plugin que ya se est�
 
 Una [recarga en vivo](reloading.md#services) del plugin del servicio mantiene el handle cuando su nueva versión vuelve a exportar el servicio en una versión que cumple cada requisito con el que quienes lo llaman lo buscaron, así que quienes lo llaman siguen llamando a la nueva versión. Si no, el handle queda obsoleto.
 
-Las llamadas de un proveedor `"mob_ai"` no pueden llamar a servicios: `service_call` desde una devuelve `denied`. En la llamada de un servicio, las órdenes de mob `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity` devuelven `wrong_phase`.
+En `plugin.toml`, enumera los nombres exportados en `query_services = ["lookup"]` para permitir llamadas desde `sense` y `act` de `mob_ai`. Los demás servicios devuelven `denied`. Las consultas pueden leer y responder; las mutaciones del host, los sorteos aleatorios, las llamadas anidadas y las órdenes al mob devuelven `wrong_phase`. WASM usa una instancia desechable con los registros de la carga, no la memoria activa. El código nativo de confianza no debe cambiar el estado persistente fuera de la ABI. La reproducción devuelve el estado y los bytes registrados, incluidos rechazos por presupuesto y retrasos, sin ejecutar el servicio.
 
 ## Tiempo {#time}
 
@@ -281,7 +283,7 @@ Con qué falla `service_call`:
 | Estado | Cuándo |
 | --- | --- |
 | `stale_handle` | El plugin del servicio se desactivó o se descargó después de la búsqueda, o una recarga en vivo puso una versión suya que no exporta el servicio en una versión que acepten todas las búsquedas de él. |
-| `denied` | El servicio es de quien llama, su plugin ya se está ejecutando en esta cadena de llamadas o funciona en un runtime distinto de nativo o WebAssembly, la cadena tiene 4 llamadas de profundidad, o quien llama es un proveedor `"mob_ai"`. |
+| `denied` | El servicio es de quien llama, su plugin ya se está ejecutando en esta cadena de llamadas o funciona en un runtime distinto de nativo o WebAssembly, la cadena tiene 4 llamadas de profundidad, o una llamada de `"mob_ai"` no puede acceder a ese servicio. |
 | `service_failed` | El servicio entró en pánico, provocó un trap o respondió con más de 1 MiB, o se agotó su propio presupuesto: a quien llama le quedaba más, y el servicio se detuvo en su presupuesto o terminó más de 2 ms después de él (18 ms para un servicio WebAssembly en Windows). No se mantiene nada de lo que hizo. Cada uno de estos casos cuenta un fallo grave para el servicio, salvo una respuesta de más de 1 MiB, que no cuenta ninguno. |
 | `budget_exceeded` | A quien llama no le quedaba nada más allá de su reserva de 1 ms de tiempo o de combustible cuando empezó la llamada, una llamada anterior dentro de la misma llamada más externa agotó el presupuesto de enrutamiento, el servicio se detuvo en el tope que fijó el tiempo o el combustible de quien llama o terminó después de él, un servicio con su propio presupuesto terminó hasta 2 ms después de él, o lo que cambió el servicio llevaría los cambios en cola de quien llama más allá de su límite. No se mantiene nada de lo que hizo el servicio. El servicio solo tiene la culpa cuando terminó más de 2 ms después de su tope (18 ms para un servicio WebAssembly en Windows). |
 | `bad_argument` | `input` supera 1 MiB. |
