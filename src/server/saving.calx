@@ -121,9 +121,10 @@ enum Ask {
     RetireProvider(String)
     Prune(u64, Sender<bool>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
-    Gate(ChunkGate)
+    Gate(ChunkGate, String?)
     // A level's entity IO thread, told after each atomic batch how far the journal is on the disk.
-    EntityGate(EntityGate)
+    EntityGate(EntityGate, String?)
+    RetireGates(String)
     // What's handed over from here to `Release` is one group, `Saving.hold`: the saver waits for
     // all of it before it writes (CAL-909). Neither is counted among the saves handed over.
     Hold
@@ -153,9 +154,11 @@ struct Saver {
     // The levels' chunk IO threads, which write no chunk ahead of the journal, and the game time
     // they were last told its batches are on the disk up to (CAL-1040).
     gates: List<ChunkGate> = List<ChunkGate>()
+    gate_worlds: List<String?> = []
     told: u64 = 0
     // The levels' entity IO threads, gated behind atomic rescue-journal batch sequence (CAL-1761).
     entity_gates: List<EntityGate> = List<EntityGate>()
+    entity_gate_worlds: List<String?> = []
     told_entity: u64 = 0
     // The server's locale, for the lines the saver writes itself, as the journal's setup gives it.
     locale: Locale = Locale.En
@@ -330,8 +333,10 @@ impl Saver {
                     // a journal opened again, after a hot restart that failed, gates their chunks
                     // anew, as the clean before it let every one go (CAL-1054).
                     self.gates = List<ChunkGate>()
+                    self.gate_worlds = []
                     self.told = 0
                     self.entity_gates = List<EntityGate>()
+                    self.entity_gate_worlds = []
                     self.told_entity = 0
                     var opened = Journal.open(setup, self.world.copy(), mut lines)
                     opened.since_base(self.bases)
@@ -398,16 +403,38 @@ impl Saver {
                         idx += 1
                     }
                 },
-                Ask.Gate(g) => {
+                Ask.Gate(g, world) => {
                     self.gates.push(g)
+                    self.gate_worlds.push(world)
                     if held.is_empty() {
                         self.reply([])
                     } else {
                         held.push_last((Ask.Hold, false, none))
                     }
                 },
-                Ask.EntityGate(g) => {
+                Ask.EntityGate(g, world) => {
                     self.entity_gates.push(g)
+                    self.entity_gate_worlds.push(world)
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false, none))
+                    }
+                },
+                Ask.RetireGates(world) => {
+                    for i in (0..self.gate_worlds.len()).rev() {
+                        if self.gate_worlds[i] == some(world.copy()) {
+                            _ = self.gates.remove(i)
+                            _ = self.gate_worlds.remove(i)
+                        }
+                    }
+                    for i in (0..self.entity_gate_worlds.len()).rev() {
+                        if self.entity_gate_worlds[i] == some(world.copy()) {
+                            _ = self.entity_gates.remove(i)
+                            _ = self.entity_gate_worlds.remove(i)
+                        }
+                    }
+                    _ = self.contexts.remove("{world}/region")
                     if held.is_empty() {
                         self.reply([])
                     } else {
@@ -893,7 +920,7 @@ impl Saver {
                 return some((spatial_key(folder, pos), tick, bytes))
             },
             Save.Plugin(key, bytes, _) => return some((key.copy(), tick, bytes.copy())),
-            Save.Poi(_, _, _) => return none,
+            Save.Poi(folder, pos, tag) => return some((spatial_key(folder, pos), tick, encode_tag(tag, Compression.Deflate))),
         }
     }
 }
@@ -1356,6 +1383,7 @@ impl Saving {
 
     pub fn open_journal_with(mut self, setup: own JournalSetup, live: own LiveJournal?) {
         self.to.send(Ask.Open(setup, live))
+        self.gate_count = 0
         self.issued += 1
         self.pending += 1
         self.journaling = true
@@ -1407,11 +1435,11 @@ impl Saving {
 
     /// A level's chunk IO thread, to be told after each batch how far the journal is on the disk, so
     /// it writes no chunk ahead of it (CAL-1040).
-    pub fn gate(mut self, g: own ChunkGate) {
+    pub fn gate(mut self, g: own ChunkGate, world: own String? = none) {
         if not self.journaling {
             return
         }
-        self.to.send(Ask.Gate(g))
+        self.to.send(Ask.Gate(g, world))
         self.gate_count += 1
         self.issued += 1
         self.pending += 1
@@ -1437,11 +1465,18 @@ impl Saving {
 
     /// A level's entity IO thread, to be told after each atomic batch how far the journal is on
     /// disk, so entity unloads cannot overtake an in-progress staging recovery point (CAL-1761).
-    pub fn entity_gate(mut self, g: own EntityGate) {
+    pub fn entity_gate(mut self, g: own EntityGate, world: own String? = none) {
         if not self.journaling {
             return
         }
-        self.to.send(Ask.EntityGate(g))
+        self.to.send(Ask.EntityGate(g, world))
+        self.issued += 1
+        self.pending += 1
+    }
+
+    pub fn retire_gates(mut self, world: own String, chunk: bool) {
+        self.to.send(Ask.RetireGates(world))
+        if chunk { self.gate_count -= 1 }
         self.issued += 1
         self.pending += 1
     }
