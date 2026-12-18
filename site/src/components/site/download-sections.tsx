@@ -162,18 +162,16 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 
 export function DownloadSections({
 	lines,
-	maintained,
 	defaults,
 	setupTitle,
 }: {
 	lines: VersionLine[];
-	maintained: string[] | null;
 	defaults: string;
 	setupTitle: string;
 }) {
 	const { dict } = useLocale();
 	const d = dict.downloads;
-	const versions = downloadVersionOptions(lines, maintained);
+	const versions = downloadVersionOptions(lines);
 	const defaultLine = lines.find((line) => line.tag === versions[0]?.tag);
 	const [releaseTag, setReleaseTag] = useState<string>(defaultLine?.tag ?? DEFAULT_RELEASE_LINE.tag);
 	const [selectedTarget, setSelectedTarget] = useState<TargetId>('windows-x64');

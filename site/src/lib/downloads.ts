@@ -159,12 +159,15 @@ export interface VersionLine {
 	builds: ReleaseBuild[];
 }
 
-export function downloadVersionOptions(lines: VersionLine[], maintained: string[] | null) {
-	const latest = lines.find((line) => line.latest) ?? lines[0];
-	const older = lines.filter((line) => line !== latest).sort((a, b) => compareVersionsDesc(a.version, b.version));
-	return (latest ? [latest, ...older] : older).map((line) => {
+const DOWNLOAD_VERSION_SUPPORT: Readonly<Record<string, 'maintenance' | 'unsupported' | undefined>> = {
+	'26.4': 'maintenance',
+	'26.3': 'unsupported',
+};
+
+export function downloadVersionOptions(lines: VersionLine[]) {
+	return [...lines].sort((a, b) => compareVersionsDesc(a.version, b.version)).map((line, i) => {
 		const build = line.builds[0];
-		const support = line === latest ? 'current' : maintained === null ? 'unknown' : maintained.includes(line.version) ? 'maintenance' : 'unsupported';
+		const support = i === 0 ? 'current' : DOWNLOAD_VERSION_SUPPORT[line.version] ?? 'unsupported';
 		return { tag: line.tag, version: line.version, updatedAt: build?.nightly?.built || build?.publishedAt || '', support } as const;
 	});
 }
