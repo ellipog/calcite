@@ -273,7 +273,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 				<SaveButton project={project} saved={saved.has(project.id)} onToggle={() => toggleSaved(project.id)} text />
 			</div>
 			<div className="identity">
-				<Emblem listing={listing} />
+				<Emblem listing={listing} priority />
 				<div>
 					<h1 className={project.name.length > 32 ? 'long-name' : undefined}>{project.name}</h1>
 					<div className="byline">

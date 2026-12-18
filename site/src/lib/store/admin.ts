@@ -147,14 +147,20 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 	return value as T;
 }
 
-/** The signed-in session, or null when signed out (any answer but 200). */
-export async function session(): Promise<Session | null> {
+async function readSession(): Promise<Session | null> {
 	try {
 		return await api<Session>('GET', '/session');
 	} catch (e) {
 		if (e instanceof ApiError) return null;
 		throw e;
 	}
+}
+
+let sessionRequest: Promise<Session | null> | undefined;
+
+/** The signed-in session, or null when signed out (any answer but 200). */
+export function session(): Promise<Session | null> {
+	return (sessionRequest ??= readSession().finally(() => { sessionRequest = undefined; }));
 }
 
 /** Every pending release, following the pages to the end. */

@@ -6,6 +6,7 @@
 import { useEffect, useRef } from 'react';
 import { avatarPattern } from '@/lib/store/creators';
 import { objectPosition, type BannerArt, type Image, type Listing } from '@/lib/store/listing';
+import { StoreImage } from './store-image';
 
 // Each plate's sky top, horizon, light, then its far, middle and near ground.
 const PRESETS: Record<BannerArt, string[]> = {
@@ -140,22 +141,20 @@ export function Backdrop({ name, className = 'scene' }: { name: BannerArt; class
 	return <canvas ref={ref} aria-hidden="true" className={className} width={PLATE_WIDTH} height={PLATE_HEIGHT} />;
 }
 
-export function Emblem({ listing }: { listing: Listing }) {
+export function Emblem({ listing, priority = false }: { listing: Listing; priority?: boolean }) {
 	if (!listing.icon) return <span aria-hidden="true" className="emblem blank" />;
-	// eslint-disable-next-line @next/next/no-img-element
-	return <img className="emblem" alt="" src={listing.icon.url} />;
+	return <StoreImage className="emblem" alt="" image={listing.icon} sizes="115px" priority={priority} />;
 }
 
 /** A listing's banner: its first screenshot, or else its built-in plate, with its emblem over it.
  *  `scene` shows another picture in its place. */
-export function Banner({ listing, scene }: { listing: Listing; scene?: Image }) {
+export function Banner({ listing, scene, featured = false }: { listing: Listing; scene?: Image; featured?: boolean }) {
 	const builtIn = !listing.gallery.length;
 	const picture = scene ?? listing.gallery[0];
 	return (
 		<span className={builtIn ? 'banner built-in' : 'banner'}>
 			{picture ? (
-				// eslint-disable-next-line @next/next/no-img-element
-				<img className="scene" alt="" src={picture.url} style={{ objectPosition: objectPosition(picture.focus) }} />
+				<StoreImage className="scene" alt="" image={picture} priority={featured} sizes={featured ? '(max-width: 760px) 100vw, 58vw' : '(max-width: 760px) 50vw, 33vw'} style={{ objectPosition: objectPosition(picture.focus) }} />
 			) : (
 				<Backdrop name={listing.banner} />
 			)}

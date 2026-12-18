@@ -6,12 +6,14 @@ import { StoreProvider } from '@/components/store/context';
 import { CreatorList, CreatorPage } from '@/components/store/creators';
 import { StoreAccountActions } from '@/components/store/header';
 import { SaveButton } from '@/components/store/parts';
+import { StoreImage } from '@/components/store/store-image';
 import { Rich } from '@/components/store/rich';
 import { projectMetadata } from '@/components/store/routes';
 import { Shop } from '@/components/store/shop';
 import { IssuedKey } from '@/components/store/studio/publishing';
 import { StudioNav } from '@/components/store/studio/shell';
 import { STORE_EN } from '@/lib/i18n/store-en';
+import { session } from '@/lib/store/admin';
 import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
 import { bundleUrl, catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
 import { avatarOf, creatorsOf, displayName, githubAvatar, publisherOf } from '@/lib/store/creators';
@@ -27,6 +29,32 @@ const entry = (id: string, version: string, targets: Entry['targets']): Entry =>
 	...INDEX.releases[0].entry,
 	approval: { decision: 'manually_approved', id, version, sha256: `${id}@${version}`.padEnd(64, '0'), size: 1 },
 	targets,
+});
+
+test('session reads share in-flight work but do not cache the result', async () => {
+	const real = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = (async () => {
+		calls++;
+		return Response.json({}, { status: 401 });
+	}) as typeof fetch;
+	try {
+		assert.deepEqual(await Promise.all([session(), session()]), [null, null]);
+		assert.equal(calls, 1);
+		assert.equal(await session(), null);
+		assert.equal(calls, 2);
+	} finally {
+		globalThis.fetch = real;
+	}
+});
+
+test('Store images size original off-host assets and only eagerly load priority images', () => {
+	const image = { url: `${MEDIA_HOST}media/still.png`, alt: '', width: 1600, height: 900 };
+	const render = (priority: boolean) => renderToStaticMarkup(createElement(StoreImage, { image, alt: 'Still', sizes: '120px', priority }));
+	assert.match(render(false), /loading="lazy"[^>]*width="1600"[^>]*height="900"/);
+	assert.match(render(false), /src="https:\/\/media\.example\.invalid\/media\/still\.png"/);
+	assert.match(render(true), /<img [^>]*loading="eager"/);
+	assert.match(render(true), /<img [^>]*fetchPriority="high"/i);
 });
 
 test('the project save control labels both states and exposes its pressed state', () => {

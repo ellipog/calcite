@@ -15,6 +15,7 @@ import { Avatar } from './avatar';
 import { BrowseNav } from './browse-nav';
 import { Card } from './card';
 import { useStore } from './context';
+import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { useSaved } from './prefs';
 
@@ -41,7 +42,7 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 			{creators.length > 0 && <ul className="people">
 				{creators.map((c) => (
 					<li key={`${c.account.provider}/${c.account.account_id}`}>
-						<Link href={href(creatorPath(c.account))}>
+						<DetailLink href={href(creatorPath(c.account))}>
 							<Avatar account={c.account} />
 							<div>
 								<h2>{displayName(d, c.publisher)}</h2>
@@ -50,7 +51,7 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 								</small>
 							</div>
 							<Icon name="arrow" size={20} />
-						</Link>
+						</DetailLink>
 					</li>
 				))}
 			</ul>}
