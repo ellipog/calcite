@@ -89,6 +89,7 @@ export interface StoreDict {
 		trustNative: string;
 		capabilities: string;
 		grant: string;
+		ownerGrant: string;
 	};
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
@@ -464,6 +465,7 @@ export const STORE_EN: StoreDict = {
 		trustNative: 'Native code runs without a sandbox. Add {id} to {setting} only if you trust this binary, for example when require-trusted-plugins is enabled.',
 		capabilities: 'Capabilities',
 		grant: '(grant required for unlisted plugins)',
+		ownerGrant: '(server owner must grant this)',
 	},
 	capabilities: {
 		events: 'Reacts to game events',
@@ -484,6 +486,8 @@ export const STORE_EN: StoreDict = {
 		raw_packets: 'Reads, changes and drops the packets players send and are sent',
 		auth: 'Handles player logins',
 		modded_clients: 'Talks to modded clients',
+		session_op: 'Grants operator access for a session',
+		management_rpc: 'Handles server management requests',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

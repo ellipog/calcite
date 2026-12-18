@@ -13,8 +13,8 @@ module server.crash
 
 import protocol.ids.{game_version}
 import std.env.{arch, os}
-import std.fs.{absolute, make_dir_all, write}
-import std.time.{DateTime}
+import std.fs.{absolute, create_new, FsError, make_dir_all, separator, write}
+import std.time.{DateTime, Timestamp}
 import java.uuid.{Uuid}
 import server.suppressed.{Suppressed}
 import std.panic.{Context, Panic, push_context, push_context_values}
@@ -25,6 +25,61 @@ import world.pos.{BlockPos}
 pub enum ReportKind {
     Crash
     ChunkIoError
+}
+
+pub struct ContainedReport {
+    pub title: String
+    pub panic: Panic
+    pub categories: List<Category>
+    pub processors: u32
+    pub at: Timestamp
+    pub folder: String
+    pub target: ContainedTarget
+}
+
+pub enum ContainedTarget {
+    Site(String)
+    Chunk(String)
+}
+
+impl ContainedReport {
+    pub fn write(self) -> (bool, String) {
+        let time = self.at.date_time(unsafe { self.at.local_offset() })
+        let (base, kind) = match self.target {
+            ContainedTarget.Site(site) => ("contained-{file_time(time)}-{site}", ReportKind.Crash),
+            ContainedTarget.Chunk(level) => (chunk_file(level, time).trim_suffix(".txt"), ReportKind.ChunkIoError),
+        }
+        let failure = match self.target {
+            ContainedTarget.Site(site) => "Contained a panic at {site}: {self.panic.message}; its report couldn't be written",
+            ContainedTarget.Chunk(_) => String("Failed to store chunk IO exception"),
+        }
+        if let err(_) = make_dir_all(self.folder) { return (false, failure) }
+        var report = CrashReport.new(self.title.copy(), "calx.Panic: {self.panic.message}\n{self.panic.trace.trim_end()}", self.processors)
+        for cat in self.categories { report.add_category(cat.title.copy(), cat.details.copy()) }
+        var n = 1
+        loop {
+            let name = if n == 1 { "{base}.txt" } else { "{base}-{n}.txt" }
+            let path = "{self.folder}/{name}"
+            let file = match create_new(path, 0o600) {
+                ok(f) => f,
+                err(FsError.Exists) => { n += 1; continue },
+                err(_) => return (false, failure),
+            }
+            let wrote = match file.write_parts([(0u64, report.friendly(kind, time, u64.wrap(self.at.unix_ms) * 1000000).to_bytes())], false) {
+                ok => true,
+                err(_) => false,
+            }
+            let closed = match file.close() { ok => true, err(_) => false }
+            if not wrote or not closed { return (false, failure) }
+            match self.target {
+                ContainedTarget.Site(site) => {
+                    let shown = match absolute(path) { ok(full) => full, err(_) => path.copy() }
+                    return (true, "Contained a panic at {site}: {self.panic.message}; its report is at {shown}")
+                },
+                ContainedTarget.Chunk(_) => return (true, "Saved details to {self.folder}{separator()}{name}"),
+            }
+        }
+    }
 }
 
 const CRASH_COMMENTS: [str; 34] = [
