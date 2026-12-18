@@ -44,6 +44,7 @@ export const STORE_JA: StoreDict = {
 	card: { downloads: 'ダウンロード数', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
 	clients: { vanilla: 'バニラクライアント' },
 	port: { unofficial: '非公式', confirmed: '公式と確認済み' },
+	byline: '{name} のプラグインと Mod 移植。',
 	badges: { 'WASM Sandboxed': 'WASM サンドボックス', 'Safe Native Calx': '安全なネイティブ Calx', 'Trusted Native': '信頼済みネイティブ', 'Verified CI Build': '検証済み CI ビルド' },
 	page: {
 		source: 'ソース',
@@ -94,9 +95,9 @@ export const STORE_JA: StoreDict = {
 			'Trusted Native': 'unsafe な Calx や C ライブラリを使うネイティブコードです。サーバーのプロセスができることは何でもできます。',
 			'Verified CI Build': 'ディレクトリがソースのコミットとビルドのワークフローを検証しました。',
 		},
-		trustNative: 'ネイティブコードを読み込むには、このバイナリを信頼できる場合だけ {id} を {setting} に追加します。',
+		trustNative: 'ネイティブコードはサンドボックスなしで実行されます。require-trusted-plugins を有効にした場合など、バイナリを信頼できるときだけ {id} を {setting} に追加してください。',
 		capabilities: '機能',
-		grant: '（WASM では許可が必要）',
+		grant: '（信頼リストにないプラグインには許可が必要）',
 	},
 	capabilities: {
 		events: 'ゲームのイベントに反応する',

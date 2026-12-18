@@ -90,6 +90,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 まだホストにないもの：`player_kick`。これは `unsupported` を返します。
 
+## プレイヤーの BAN {#player-bans}
+
+グローバルコマンドやスケジュール済みコールバックでは、`moderation` 権限で `player_ban_create` を使って UUID でプレイヤーを BAN できます。一時 BAN の期限が切れた後は、最初のログインから残りのアクセスチェックへ進みます。`player_ban_read` で有効な BAN を読み取り、そのエントリートークンを `player_ban_pardon` に渡すと、同じ BAN がまだ有効な場合に限り解除できます。
+
 ## チーム、プレフィックス、OP レベル {#teams-prefixes-and-operator-levels}
 
 これらはリージョンまたはグローバルインスタンスで、オンラインのどのプレイヤーに対しても使えます。

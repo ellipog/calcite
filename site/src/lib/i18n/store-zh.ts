@@ -44,6 +44,7 @@ export const STORE_ZH: StoreDict = {
 	card: { downloads: '下载次数', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
 	clients: { vanilla: '原版客户端' },
 	port: { unofficial: '非官方', confirmed: '已确认为官方' },
+	byline: '{name} 发布的插件和模组移植。',
 	badges: { 'WASM Sandboxed': 'WASM 沙盒', 'Safe Native Calx': '安全原生 Calx', 'Trusted Native': '受信任原生', 'Verified CI Build': '已验证 CI 构建' },
 	page: {
 		source: '源代码',
@@ -94,9 +95,9 @@ export const STORE_ZH: StoreDict = {
 			'Trusted Native': '使用不安全 Calx 或 C 库的原生代码。服务器进程能做的事它都能做。',
 			'Verified CI Build': '目录已验证源代码提交和构建工作流。',
 		},
-		trustNative: '要加载原生代码，只有在信任此二进制文件时才将 {id} 加入 {setting}。',
+		trustNative: '原生代码不在沙箱中运行。仅在信任此二进制文件时才将 {id} 加入 {setting}，例如启用了 require-trusted-plugins 时。',
 		capabilities: '能力',
-		grant: '（WASM 需要授权）',
+		grant: '（未列入信任列表的插件需要授权）',
 	},
 	capabilities: {
 		events: '响应游戏事件',
