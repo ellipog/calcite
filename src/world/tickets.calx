@@ -396,8 +396,9 @@ pub struct TicketStorage {
     // at least 2 levels deeper (`cur <= level - 2`). `shadow_u1` holds ticks_left == 1 and
     // `shadow_u0` holds ticks_left == 0; materialized on demand whenever any nearby ticket is
     // removed or inspected.
-    shadow_u1: List<(i64, i32)> = List<(i64, i32)>()
-    shadow_u0: List<(i64, i32)> = List<(i64, i32)>()
+    shadow_u1: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    shadow_u0: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    shadow_min_lv: i32 = NO_TICKET
     scratch_touched: List<usize> = List<usize>()
     scratch_keys: List<i64> = List<i64>()
     scratch_lost: List<i32> = List<i32>()
@@ -405,6 +406,8 @@ pub struct TicketStorage {
     scratch_marks: List<bool> = List<bool>()
     scratch_slot: List<u32> = List<u32>()
     scratch_order: List<usize> = List<usize>()
+    scratch_notified_load: List<(i64, i32)> = List<(i64, i32)>()
+    scratch_flush_all_shadow: bool = false
 }
 
 impl TicketStorage {
@@ -439,12 +442,12 @@ impl TicketStorage {
             out.push(k)
         }
         for (k, _) in self.shadow_u0 {
-            if not self.tickets.contains(k) and not out.contains(k) {
+            if not self.tickets.contains(k) {
                 out.push(k)
             }
         }
         for (k, _) in self.shadow_u1 {
-            if not self.tickets.contains(k) and not out.contains(k) {
+            if not self.tickets.contains(k) and not self.shadow_u0.contains(k) {
                 out.push(k)
             }
         }
@@ -454,34 +457,30 @@ impl TicketStorage {
     /// The tickets in use at `chunk`, in the order they were added.
     pub fn tickets_at(self, chunk: i64) -> List<Ticket> {
         var out = if let slot = self.tickets.find(chunk) { slot.to_list() } else { List<Ticket>() }
-        for (k, lv) in self.shadow_u0 {
-            if k == chunk {
-                var matched = false
-                for i in 0..out.len() {
-                    if out[i].kind == TicketType.Unknown and out[i].level == lv {
-                        out[i].ticks_left = 0
-                        matched = true
-                        break
-                    }
-                }
-                if not matched {
-                    out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
+        if let lv = self.shadow_u0.get(chunk) {
+            var matched = false
+            for i in 0..out.len() {
+                if out[i].kind == TicketType.Unknown and out[i].level == lv {
+                    out[i].ticks_left = 0
+                    matched = true
+                    break
                 }
             }
+            if not matched {
+                out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
+            }
         }
-        for (k, lv) in self.shadow_u1 {
-            if k == chunk {
-                var matched = false
-                for i in 0..out.len() {
-                    if out[i].kind == TicketType.Unknown and out[i].level == lv {
-                        out[i].ticks_left = 1
-                        matched = true
-                        break
-                    }
+        if let lv = self.shadow_u1.get(chunk) {
+            var matched = false
+            for i in 0..out.len() {
+                if out[i].kind == TicketType.Unknown and out[i].level == lv {
+                    out[i].ticks_left = 1
+                    matched = true
+                    break
                 }
-                if not matched {
-                    out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
-                }
+            }
+            if not matched {
+                out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
             }
         }
         return out
@@ -538,14 +537,16 @@ impl TicketStorage {
     /// it, or `NO_TICKET` if none does, `getTicketLevelAt`.
     pub fn level_at(self, chunk: i64, simulation: bool) -> i32 {
         var best = if let slot = self.tickets.find(chunk) { lowest_slot(slot, simulation) } else { NO_TICKET }
-        for (k, lv) in self.shadow_u0 {
-            if k == chunk and lv < best {
-                best = lv
+        if not simulation and best > self.shadow_min_lv {
+            if let lv = self.shadow_u0.get(chunk) {
+                if lv < best {
+                    best = lv
+                }
             }
-        }
-        for (k, lv) in self.shadow_u1 {
-            if k == chunk and lv < best {
-                best = lv
+            if let lv = self.shadow_u1.get(chunk) {
+                if lv < best {
+                    best = lv
+                }
             }
         }
         return best
@@ -563,16 +564,18 @@ impl TicketStorage {
                 best_t = some(t)
             }
         }
-        for (k, lv) in self.shadow_u0 {
-            if k == chunk and lv < best_lv {
-                best_lv = lv
-                best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
+        if not simulation {
+            if let lv = self.shadow_u0.get(chunk) {
+                if lv < best_lv {
+                    best_lv = lv
+                    best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
+                }
             }
-        }
-        for (k, lv) in self.shadow_u1 {
-            if k == chunk and lv < best_lv {
-                best_lv = lv
-                best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
+            if let lv = self.shadow_u1.get(chunk) {
+                if lv < best_lv {
+                    best_lv = lv
+                    best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
+                }
             }
         }
         if let t = best_t {
@@ -648,13 +651,20 @@ impl TicketStorage {
         if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
             return
         }
-        let u0 = self.shadow_u0.copy()
+        var u0 = List<(i64, i32)>()
+        for (k, lv) in self.shadow_u0 {
+            u0.push((k, lv))
+        }
         self.shadow_u0.clear()
+        var u1 = List<(i64, i32)>()
+        for (k, lv) in self.shadow_u1 {
+            u1.push((k, lv))
+        }
+        self.shadow_u1.clear()
+        self.shadow_min_lv = NO_TICKET
         for (k, lv) in u0 {
             _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 }, mut listener)
         }
-        let u1 = self.shadow_u1.copy()
-        self.shadow_u1.clear()
         for (k, lv) in u1 {
             _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 }, mut listener)
         }
@@ -668,51 +678,36 @@ impl TicketStorage {
         let rz = i32.wrap(chunk >> 32)
         if not self.shadow_u0.is_empty() {
             var hit0 = List<(i64, i32)>()
-            var w0: usize = 0
-            for i in 0..self.shadow_u0.len() {
-                let entry = self.shadow_u0[i]
-                let kx = i32.wrap(entry.0)
-                let kz = i32.wrap(entry.0 >> 32)
+            for (k, lv) in self.shadow_u0 {
+                let kx = i32.wrap(k)
+                let kz = i32.wrap(k >> 32)
                 let dist = (kx - rx).abs().max((kz - rz).abs())
-                if dist <= radius and not listener.loading_still_covered(entry.0, removed_level + dist, entry.1) {
-                    hit0.push(entry)
-                } else {
-                    if w0 != i {
-                        self.shadow_u0[w0] = entry
-                    }
-                    w0 += 1
+                if dist <= radius and not listener.loading_still_covered(k, removed_level + dist, lv) {
+                    hit0.push((k, lv))
                 }
             }
-            while self.shadow_u0.len() > w0 {
-                _ = self.shadow_u0.pop()
-            }
             for (k, lv) in hit0 {
+                _ = self.shadow_u0.remove(k)
                 _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 }, mut listener)
             }
         }
         if not self.shadow_u1.is_empty() {
             var hit1 = List<(i64, i32)>()
-            var w1: usize = 0
-            for i in 0..self.shadow_u1.len() {
-                let entry = self.shadow_u1[i]
-                let kx = i32.wrap(entry.0)
-                let kz = i32.wrap(entry.0 >> 32)
+            for (k, lv) in self.shadow_u1 {
+                let kx = i32.wrap(k)
+                let kz = i32.wrap(k >> 32)
                 let dist = (kx - rx).abs().max((kz - rz).abs())
-                if dist <= radius and not listener.loading_still_covered(entry.0, removed_level + dist, entry.1) {
-                    hit1.push(entry)
-                } else {
-                    if w1 != i {
-                        self.shadow_u1[w1] = entry
-                    }
-                    w1 += 1
+                if dist <= radius and not listener.loading_still_covered(k, removed_level + dist, lv) {
+                    hit1.push((k, lv))
                 }
             }
-            while self.shadow_u1.len() > w1 {
-                _ = self.shadow_u1.pop()
-            }
             for (k, lv) in hit1 {
+                _ = self.shadow_u1.remove(k)
                 _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 }, mut listener)
             }
+        }
+        if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
+            self.shadow_min_lv = NO_TICKET
         }
     }
 
@@ -722,7 +717,23 @@ impl TicketStorage {
     /// `true`.
     pub fn add<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
         if ticket.kind == TicketType.Unknown and ticket.ticks_left == 1 and listener.skip_unchanged_level() and listener.loading_is_noop(chunk, NO_TICKET, ticket.level) {
-            self.shadow_u1.push((chunk, ticket.level))
+            if let existing = self.shadow_u1.get(chunk) {
+                if existing == ticket.level {
+                    self.dirty = true
+                    return false
+                }
+                if ticket.level < existing {
+                    self.shadow_u1.insert(chunk, ticket.level)
+                    if ticket.level < self.shadow_min_lv {
+                        self.shadow_min_lv = ticket.level
+                    }
+                }
+            } else {
+                self.shadow_u1.insert(chunk, ticket.level)
+                if ticket.level < self.shadow_min_lv {
+                    self.shadow_min_lv = ticket.level
+                }
+            }
             self.dirty = true
             return true
         }
@@ -850,11 +861,25 @@ impl TicketStorage {
         }
         if not self.shadow_u0.is_empty() or not self.shadow_u1.is_empty() {
             self.shadow_u0.clear()
-            while let x = self.shadow_u1.pop() {
-                self.shadow_u0.push(x)
+            var next_min = NO_TICKET
+            for (k, lv) in self.shadow_u1 {
+                self.shadow_u0.insert(k, lv)
+                if lv < next_min {
+                    next_min = lv
+                }
             }
-            if notified {
-                self.flush_shadow_all(mut listener)
+            self.shadow_u1.clear()
+            self.shadow_min_lv = next_min
+            if notified and not self.shadow_u0.is_empty() {
+                if self.scratch_flush_all_shadow {
+                    self.flush_shadow_all(mut listener)
+                } else if not self.scratch_notified_load.is_empty() {
+                    let nl = self.scratch_notified_load.copy()
+                    for (nk, old_lv) in nl {
+                        let reach = (NO_TICKET - old_lv).max(0)
+                        self.flush_shadow_near(nk, old_lv, reach, mut listener)
+                    }
+                }
             }
         }
         self.dirty = true
@@ -930,6 +955,8 @@ impl TicketStorage {
     // then the rest of each chunk's tickets changed and its trackers told, in the order vanilla
     // gets to them.
     fn remove_if<H: Holders, L: TicketListener>(mut self, purging: bool, holders: H, listener: mut L) -> bool {
+        self.scratch_notified_load.clear()
+        self.scratch_flush_all_shadow = false
         let skip_unchanged = listener.skip_unchanged_level()
         var pending_filter = OpenHashSet<i64>()
         var use_pending_filter = false
@@ -937,7 +964,6 @@ impl TicketStorage {
             self.purge_gen = self.purge_gen.wrapping_add(1u32)
             let pgen = self.purge_gen
             var notifying = List<i64>()
-            var any_emptying = false
             var timed_out_fast: usize = 0
             var forced_gone_fast = false
             var refresh_npt_fast = List<i64>()
@@ -1061,9 +1087,6 @@ impl TicketStorage {
                             }
                             }
                         } else {
-                            if not left {
-                                any_emptying = true
-                            }
                             notifying.push(k)
                             keep_in_list = true
                         }
@@ -1095,7 +1118,7 @@ impl TicketStorage {
             if notifying.is_empty() {
                 return false
             }
-            if (not any_emptying and (notifying.len() == 1usize or skip_unchanged)) or notifying.len() == 1usize {
+            if skip_unchanged or notifying.len() == 1usize {
                 var timed_out_n: usize = 0
                 var forced_n = false
                 for k in notifying {
@@ -1174,6 +1197,9 @@ impl TicketStorage {
                     if lost_kinds & (LOADING | SIMULATION) != 0 {
                         if lost_kinds & LOADING != 0 and (not skip_unchanged or loading != old_loading) {
                             listener.loading(k, loading, false)
+                            if loading > old_loading {
+                                self.scratch_notified_load.push((k, old_loading))
+                            }
                         }
                         if lost_kinds & SIMULATION != 0 and (not skip_unchanged or simulation != old_simulation) {
                             listener.simulation(k, simulation, false)
@@ -1187,6 +1213,7 @@ impl TicketStorage {
                 }
                 return true
             }
+            self.scratch_flush_all_shadow = true
             use_pending_filter = true
             for nk in notifying {
                 pending_filter.insert(nk)
