@@ -27,6 +27,7 @@ import registry.load.{load_registries}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import rig.nbt.{load_language}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done as ChunkDone, Whole}
 import server.i18n.{Locale}
 import server.configuration.{Configuration}
 import server.link.{Link}
@@ -38,8 +39,8 @@ import server.regions.{Owners}
 import server.log.{Entry}
 import server.play.{Dimension, World}
 import server.properties.{ServerProperties}
-import server.saving.{Save, Saving}
-import std.bytes.{u64_le}
+import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, Save, Saving}
+import std.bytes.{hex, u64_le}
 import std.env.{variable}
 import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, rename, temp_dir, write as write_bytes, write_text}
 import std.path.{join}
@@ -47,18 +48,21 @@ import std.process.{Command, Stdio, current_exe, which}
 import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
-import storage.chunk.{ChunkData}
-import storage.pin.{pin_first, pin_read}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest}
 import storage.players.{PlayerFiles}
-import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, recover_through, shared_provider_record, spatial_key}
+import storage.pin.{pin_first, pin_read}
+import storage.section_delta.{SectionState, read_section_state}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, read_section_journal, recover_through, shared_provider_record, shared_section_record, spatial_key}
 import storage.world.{gzipped}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
+import test.support.rescue_handles.{check_rescue_handles_closed}
 import test.login.{auth_provider}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
+import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.pos.{ChunkPos}
 
 fn plugin_source() -> String {
@@ -72,6 +76,7 @@ import calcite.{LOG_LEVEL_INFO, STATUS_PENDING, WORLD_OPEN_STATE_FAILED, WORLD_O
 import calcite.{STATUS_WRONG_SCOPE}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
 import std.nbt.{Tag}
+import storage.section_delta.{SectionResult, SectionState, decode_section_entry, read_section_state, wire_section_revision}
 
 extern "C" {
     fn fixture_open_handle() -> u64
@@ -106,6 +111,69 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         put_u64_le(mut handle_bytes, handle)
         if abi.storage_file_replace(ctx, handle, "handle", handle_bytes) != 0 { return -92 }
         unsafe { fixture_set_open_handle(handle) }
+        if u32_le(input, input.len() - 12) == 10 { put_u32_le(mut out, 1) }
+    } else if op == 8 {
+        let handle = unsafe { fixture_open_handle() }
+        var bytes = List<u8>()
+        let result = abi.storage_file_read(ctx, handle, "section", mut bytes)
+        if result == STATUS_NOT_FOUND { out = [1] }
+        else if result > 0 { out.extend(bytes) }
+        else { return -97 }
+    } else if op == 9 {
+        let handle = unsafe { fixture_open_handle() }
+        let at: usize = if input[25] == 0 { 26 } else { 42 }
+        if input.len() < at + 21 or input[at + 16] > 1 or usize(u32_le(input, at + 17)) != input.len() - at - 21 { return -97 }
+        let snapshot = input[at + 16] == 1
+        if not snapshot and abi.storage_file_remove(ctx, handle, "conflict-once") == 0 {
+            return abi.invocation_output(ctx, [4])
+        }
+        let encoded = input[at + 21..].copy()
+        var copied = u64(encoded.len())
+        let entry = match decode_section_entry(encoded, snapshot) {
+            ok(e) => e,
+            err(_) => return -97,
+        }
+        let next = wire_section_revision(entry.revision)
+        let base = wire_section_revision(entry.base)
+        for i in 0usize..16 {
+            if input[at + i] != next[i] or (at == 42 and input[26 + i] != base[i]) { return -97 }
+        }
+        if at == 26 and entry.base != 0 { return -97 }
+        var bytes = List<u8>()
+        let read = abi.storage_file_read(ctx, handle, "section", mut bytes)
+        var state = SectionState()
+        if read >= 20 {
+            state = match read_section_state(bytes[20..].copy()) {
+                ok(s) => s,
+                err(_) => return -97,
+            }
+        } else if read != STATUS_NOT_FOUND { return -97 }
+        match state.apply(entry) {
+            ok(SectionResult.Applied) => {
+                let saved = match state.encode_snapshot() {
+                    ok(s) => s,
+                    err(_) => return -97,
+                }
+                var record = List<u8>()
+                record.extend(next)
+                put_u32_le(mut record, u32.wrap(saved.len()))
+                record.extend(saved)
+                copied += u64(saved.len())
+                if abi.storage_file_replace(ctx, handle, "section", record) != 0 { return -98 }
+                if not snapshot {
+                    var counts = List<u8>()
+                    put_u64_le(mut counts, u64(input.len() - at - 21))
+                    put_u64_le(mut counts, copied)
+                    put_u64_le(mut counts, u64(record.len()))
+                    if abi.storage_file_replace(ctx, handle, "section-io", counts) != 0 { return -99 }
+                }
+            },
+            ok(SectionResult.AlreadyApplied) if entry.matches(state) => {},
+            ok(_) => return abi.invocation_output(ctx, [4]),
+            err(_) => return -97,
+        }
+        if not snapshot and abi.storage_file_replace(ctx, handle, "section-delta", input.copy()) != 0 { return -99 }
+        out.extend(next)
     } else if op == 2 {
         let key = u64_le(input, 9)
         if key == 1 { return abi.invocation_output(ctx, [2, 3, 0, 0, 0, 98, 97, 100]) }
@@ -195,6 +263,7 @@ fn on_load(ctx: u64) -> i32 {
             return -17
         }
         if abi.storage_claim(ctx, "testmod:close-fails", 8, mut claim) != 0 { return -78 }
+        if abi.storage_claim(ctx, "testmod:sections", 10, mut claim) != 0 { return -79 }
         var recovered = List<u8>()
         let read = abi.data_read(ctx, 0, 0, 0, "Startup", mut recovered)
         if read > 0 {
@@ -309,7 +378,7 @@ fn said(command: str) -> List<u8> {
     return out
 }
 
-fn dynamic_world(ctx: u64, restarting: bool, refused: bool = false) -> i32 {
+fn dynamic_world(ctx: u64, restarting: bool, storage: str, refused: bool = false) -> i32 {
     let name = String("testmod:provider")
     let phase = recall(ctx, String("provider-phase")) ?? 0
     var handle = recall(ctx, String("provider-world")) ?? 0u64
@@ -318,7 +387,7 @@ fn dynamic_world(ctx: u64, restarting: bool, refused: bool = false) -> i32 {
         fields.insert("dimension_type", Tag.String(String("minecraft:overworld")))
         fields.insert("generator", Tag.String(String("minecraft:overworld")))
         fields.insert("seed", Tag.Long(42))
-        fields.insert("storage", Tag.String(String("testmod:store")))
+        fields.insert("storage", Tag.String(String(storage)))
         if abi.world_create(ctx, name, to_bytes(Tag.Compound(fields)), mut handle) != 0 { return -110 }
         remember(ctx, String("provider-world"), handle)!
     } else if phase == 1 or phase == 4 {
@@ -572,9 +641,11 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == 0 and target == u64(EVENT_TICK_START) {
         if (ctx >> 56) & 0xf != u64(SCOPE_GLOBAL) { return -11 }
         var mode = List<u8>()
-        if abi.data_read(ctx, 0, 0, 0, "DynamicRefused", mut mode) > 0 { return dynamic_world(ctx, true, true) }
-        if abi.data_read(ctx, 0, 0, 0, "DynamicReopen", mut mode) > 0 { return dynamic_world(ctx, true) }
-        if abi.data_read(ctx, 0, 0, 0, "DynamicStorage", mut mode) > 0 { return dynamic_world(ctx, false) }
+        if abi.data_read(ctx, 0, 0, 0, "DynamicRefused", mut mode) > 0 { return dynamic_world(ctx, true, "testmod:store", true) }
+        if abi.data_read(ctx, 0, 0, 0, "DynamicReopen", mut mode) > 0 { return dynamic_world(ctx, true, "testmod:store") }
+        if abi.data_read(ctx, 0, 0, 0, "DynamicStorage", mut mode) > 0 { return dynamic_world(ctx, false, "testmod:store") }
+        if abi.data_read(ctx, 0, 0, 0, "DynamicSectionReopen", mut mode) > 0 { return dynamic_world(ctx, true, "testmod:sections") }
+        if abi.data_read(ctx, 0, 0, 0, "DynamicSections", mut mode) > 0 { return dynamic_world(ctx, false, "testmod:sections") }
         let global = GlobalCtx { token: ctx }
         var handle = 0u64
         if abi.world_by_name(ctx, "testmod:template", mut handle) == 0 {
@@ -710,6 +781,8 @@ unsigned long long fixture_open_handle(void) { return handle; }
 void fixture_set_open_handle(unsigned long long value) { handle = value; }
 "#))!
     write_text(join(src.copy(), "{id}.calx"), plugin_source())!
+    make_dir_all(join(src.copy(), "storage"))!
+    copy("src/storage/section_delta.calx", join(src.copy(), "storage/section_delta.calx"))!
     let ext = if wasm { "wasm" } else { native_ext() }
     let dest = join(dir.copy(), "plugins/{id}.{ext}")
     var args: List<String> = [String("build")]
@@ -1056,6 +1129,50 @@ fn dynamic_startup(dir: String, wasm: bool) {
     check(read("{world}/storage/testmod/record")! == expected and read("{startup}/world/{player_key}")! == player_bytes, "restart did not recover both records from the shared frame")
 }
 
+fn dynamic_sections_startup(dir: String) {
+    let binary = variable("CALCITE_BOOT_SERVER") else return
+    let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
+    let startup = join(dir.copy(), "production-dynamic-sections")
+    make_dir_all("{startup}/cache")!
+    copy(vanilla, "{startup}/cache/vanilla-26.4.data")!
+    copy_dir_all("{dir}/plugins", "{startup}/plugins")!
+    write_text("{startup}/plugins/capabilities.toml", "[plugins.testmod]\ngrant = [\"session_op\", \"providers\", \"dynamic_worlds\", \"persistence\"]\n")!
+    make_dir_all("{startup}/plugins-data/testmod")!
+    write_text("{startup}/eula.txt", "eula=true\n")!
+    write_text("{startup}/server.properties", "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
+    write_text("{startup}/calcite.properties", "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    let world = "{startup}/world/dimensions/testmod/provider"
+    let pin = "{world}/storage/pin.txt"
+    let store = "{world}/storage/testmod"
+    let server = absolute(binary)!
+    run_dynamic_startup(server, startup, "DynamicSections", "provider world reopened")
+    let pinned = read(pin)!
+    let opened = read("{store}/handle")!
+    let identity = pin_read(world)!!.world.to_string()
+    var before = SectionState()
+    before.metadata.insert("clock", [1u8])
+    var after = before.copy()
+    after.metadata.insert("clock", [2u8])
+    let snapshot = SectionState().change(before, 1, true)!
+    before.revision = 1
+    let delta = before.change(after, 2, false)!
+    let key = spatial_key("dimensions/testmod/provider/region", ChunkPos { x: 9, z: 0 })
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{startup}/rescue/world", level: String("world"), max_bytes: 1048576, id: String("0113"), started_ms: 1, prefix: String("journal") }
+    var journal = Journal.open(setup, "{startup}/world", mut lines)
+    var orders = List<JournalRevision>()
+    journal.add_shared(1, [], [shared_section_record(key.copy(), 1, identity.copy(), snapshot)!], mut lines, mut orders)
+    journal.add_shared(2, [], [shared_section_record(key, 2, identity, delta)!], mut lines, mut orders)
+    check(journal.active() and orders.len() == 2, "dynamic section fixture did not sync both frames")
+    journal.close()
+    run_dynamic_startup(server, startup, "DynamicSectionReopen", "provider world reopened")
+    check(read(pin)! == pinned and read("{store}/handle")! != opened, "dynamic section restart did not reopen the original pin")
+    let saved = read("{store}/section")!
+    let recovered = read_section_state(saved[20..].copy())!
+    after.revision = 2
+    check(recovered == after, "dynamic section restart lost the shared delta")
+}
+
 fn dynamic_mode(startup: String, mode: String, mismatch: bool = false) {
     var data = LinkedMap<String, DataTag>()
     data.insert(String("CalcitePluginData"), DataTag.Int(PLUGIN_DATA_FORMAT))
@@ -1156,6 +1273,14 @@ fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bo
     check(read("{provider}/testmod/record")! == expected and read("{world}/{player_key}")! == player_bytes, "restored provider did not recover the pending batch")
 }
 
+fn await_saver_exit(saving: own Saving, exited: mut Receiver<bool>) {
+    {
+        var finishing = saving
+        finishing.wait()
+    }
+    check(unsafe { exited.wait_for(5000000000) } == some(true), "wire section saver did not exit")
+}
+
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: bool) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
     var host = PluginHost.before_packs(config.copy())
@@ -1174,6 +1299,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: 
     shared_provider_gate(dir.copy(), mut host, true)
     shared_provider_gate(dir.copy(), mut host, false)
     dynamic_startup(dir.copy(), wasm)
+    dynamic_sections_startup(dir.copy())
     let factory = host.storage_factory("testmod:store", 7, "{dir}/wire-store")!
     let world = WorldId.mint()
     let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
@@ -1221,6 +1347,116 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: 
     check(entities.open_provider(mut lines) == none, "wire open before refused close")
     check(entities.close() == none and poi.close() == none, "wire close of shared store kinds")
     check(chunk.close() == some(String("nope")), "wire close did not propagate the failure")
+    let section_folder = "{dir}/wire-sections"
+    make_dir_all(section_folder.copy())!
+    let section_pin = pin_first(section_folder.copy(), "testmod", 10)!
+    let section_factory = host.pinned_storage_factory(section_pin.provider, section_pin.format)!
+    let section_id = StoreId { world: section_pin.world.to_string(), dimension: id.dimension.copy() }
+    let section_rescue = "{dir}/wire-section-rescue"
+    let section_setup = JournalSetup { folder: section_rescue.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0113"), started_ms: 1, prefix: String("entities-provider-sections") }
+    let section_level = gzipped(parse_compound("\{Data:\{version:19133,Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
+    write_bytes("{section_folder}/level.dat", section_level)!
+    let source = LiveJournal.new("world", section_id.world)
+    let section_journal = LiveProviderJournal.open(section_setup, section_folder, id.dimension, source.copy(), mut lines)!
+    let section_dimension_factory = section_factory.in_dimension(section_folder, id.dimension)!
+    let root = section_dimension_factory.root.copy()
+    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, section_journal)!
+    check(section_stores.open_provider(mut lines) == none, "wire section open")
+    var section_checkpoint = section_stores.checkpoint()!
+    let saver_checkpoint = section_stores.checkpoint()!
+    var section_store = section_stores.take(RecordKind.Chunk)!
+    check(section_store.takes_sections() and section_store.read_revision(pos, mut lines) == RevisionRead.Absent, "wire section negotiation and absent read")
+    let section_pos = ChunkPos { x: 9, z: 0 }
+    let format = ChunkFormat.new(regs.value)!
+    let table = BlockStates.new([], [], format.biomes.len())
+    let context = ChunkContext { format: format, table: table, min_section: -4, sections: 24, sky_light: true, forbid_whole_nbt_save: true }
+    let net = Net.new()!
+    let region = "dimensions/minecraft/overworld/region"
+    var saver_exit = Receiver<bool>()
+    var saving = Saving.start_with_idle_trim(PlayerFiles { folder: "{section_folder}/players/data" }, section_folder.copy(), net.waker()!, true, SAVER_IDLE_NANOS, none, SAVER_FLUSH_TRIM_INTERVAL_NANOS, some(saver_exit.sender()))
+    saving.open_journal(JournalSetup { folder: section_rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0113"), started_ms: 1, prefix: String("journal") })
+    saving.provider(id.dimension.copy(), saver_checkpoint)
+    saving.context(String(region), context.copy())
+    var jobs = ChunkJobs.with_store(section_store, context.copy(), none, net.waker()!, 1)
+    jobs.close_permanently_on_stop()
+    saving.gate(jobs.gate())
+    var terrain = Chunk.new(context.table, -64, 24, context.format.plains)
+    let rest = PackedRest.of(ChunkRest.empty(24))
+    var before_delta = List<u8>()
+    let prefix = "entities-sections-{hex(id.dimension.to_bytes())}"
+    var before_journal = 0usize
+    var before_io = source.section_io(id.dimension)
+    for tick in 1u64..3 {
+        if tick == 2 {
+            let stone = context.format.states.decode(Tag.Str("minecraft:stone"))!
+            check(terrain.set_block(context.table, 0, 0, 0, stone) == some(AIR_STATE), "section fixture block was not changed")
+        }
+        let whole = Whole { chunk: Shared(terrain.copy()), rest: rest.copy(), light_on: false }
+        jobs.save_chunk(section_pos, whole.copy(), none)
+        var flushed = jobs.flush_probe_at(tick)!
+        check(flushed.next() == none, "wire section writer passed its save gate early")
+        check(source.section_io(id.dimension) == before_io and not is_file("{root}/section-delta"), "section bytes escaped before the checkpoint")
+        saving.snapshot(tick, [Save.Chunk(String(region), section_pos, some(whole))], batch_seq: tick)
+        saving.wait()
+        check(saving.take_journal_durable() == tick and unsafe { flushed.wait_for(5000000000) } == some(true), "section gate did not durably release the wire write")
+        if tick == 1 {
+            before_delta = read("{root}/section")!
+            before_journal = read(journal_files(section_rescue, prefix)[0].1.copy())!.len()
+            before_io = source.section_io(id.dimension)
+        }
+    }
+    let writes = source.snapshot(section_id)!
+    check(writes.len() == 2, "wire gate did not journal exactly two revisions")
+    let delta = writes[1].sections.copy()!
+    check(writes[1].nbt == none and not delta.snapshot and delta.sections.len() == 1, "wire gate did not send one changed section")
+    let journal_bytes = read(journal_files(section_rescue, prefix)[0].1.copy())!
+    let parsed = read_section_journal(journal_bytes)
+    let entry = parsed.batches[1].records[0].copy()
+    let encoded = u64(delta.encoded_size())
+    let frame_size = u64(journal_bytes.len() - before_journal)
+    let journal_io = source.section_io(id.dimension)
+    check(entry.payload == delta.encode()! and frame_size == 43 + u64(entry.key.len()) + encoded, "wire gate format-3 byte count")
+    check(journal_io.encoded - before_io.encoded == encoded and journal_io.copied - before_io.copied == 2 * encoded + 2 * frame_size - 8 and journal_io.written - before_io.written == frame_size, "wire gate journal encoded/copied/written byte counts")
+    let sent = read("{root}/section-delta")!
+    check(sent.len() == 63 + delta.encoded_size() and sent[63..] == delta.encode()!, "wire delta byte count")
+    let saved = read("{root}/section")!
+    let provider_io = read("{root}/section-io")!
+    check(u64_le(provider_io, 0) == encoded and u64_le(provider_io, 8) == encoded + u64(saved.len() - 20) and u64_le(provider_io, 16) == u64(saved.len()), "wire gate provider encoded/copied/written byte counts")
+    var changed = read_section_state(saved[20..].copy())!
+    check(changed.revision == 2 and delta.matches(changed), "wire delta readback")
+    changed.metadata.insert("clock", [1u8])
+    check(section_checkpoint.write_sections(section_pos, changed.copy(), mut lines) == none, "wire metadata-only write")
+    write_bytes("{root}/conflict-once", [])!
+    _ = changed.metadata.remove("clock")
+    check(section_checkpoint.write_sections(section_pos, changed.copy(), mut lines) == none, "wire conflict snapshot retry")
+    let section_chain = source.snapshot(section_id)!
+    check(section_chain.len() == 4 and section_chain[2].sections!.sections.is_empty() and section_chain[3].sections!.snapshot, "wire journal did not keep metadata-only edit and fenced snapshot retry")
+    let final_sections = read("{root}/section")!
+    jobs.close()
+    for _ in 0..5000 {
+        for event in jobs.take_done() {
+            if let ChunkDone.Closed(close_lines, flushed) = event {
+                check(flushed, "wire section chunk store did not close: {close_lines}")
+            }
+        }
+        if jobs.closing() == 0 { break }
+        unsafe { sleep(1000000) }
+    }
+    check(jobs.closing() == 0, "wire section chunk store did not finish closing")
+    check(section_stores.drain_rest().is_empty(), "wire section provider close")
+    for kind in [RecordKind.Entities, RecordKind.Poi] {
+        var remaining = section_stores.take(kind)!
+        check(remaining.close() == none, "wire section provider didn't release {kind}")
+    }
+    await_saver_exit(saving, mut saver_exit)
+    check_rescue_handles_closed(section_rescue)
+    write_bytes("{root}/section", before_delta)!
+    var section_recovery = PinnedRecovery.new(section_factory, section_folder, section_pin.world.copy())
+    match recover_through(section_rescue, section_folder, "world", section_pin.world.to_string(), "2026-12-16_05-00-01", none, Locale.En, mut section_recovery, mut lines) {
+        Recovery.Done(_) => {},
+        result => panic("wire section journal did not replay: {result}, {lines}"),
+    }
+    check(read("{root}/section")! == final_sections, "wire restart lost an unapplied section revision")
     let folder = "{dir}/startup-world"
     make_dir_all(folder.copy())!
     let pin = pin_first(folder.copy(), "testmod", 7)!
