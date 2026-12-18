@@ -192,6 +192,11 @@ pub interface TicketListener {
     fn loading(mut self, chunk: i64, level: i32, only_decreased: bool)
     /// As `loading`, for the chunk's lowest simulation ticket.
     fn simulation(mut self, chunk: i64, level: i32, only_decreased: bool)
+    /// Whether this listener is a pure graph tracker where notifying a chunk whose lowest level
+    /// did not change is a no-op (true for `Trackers` when settled; false for recording test mocks).
+    fn skip_unchanged_level(self) -> bool {
+        return false
+    }
 }
 
 /// A listener that hears nothing, as vanilla's storage is before a chunk map's trackers listen
@@ -731,7 +736,8 @@ impl TicketStorage {
         // Fast path when purging: inspect only chunks known to hold timed tickets first. If no
         // ticket expires (pure countdown), or at most one chunk notifies listeners and no chunk
         // empties, update only `timed_keys` with zero full-table scan and identical semantics.
-        if purging and self.timed_keys.len() * 2usize < self.tickets.len() {
+        let skip_unchanged = listener.skip_unchanged_level()
+        if purging and not self.timed_keys.is_empty() {
             var any_expiring = false
             var any_emptying = false
             var notify_chunks = 0usize
@@ -739,20 +745,42 @@ impl TicketStorage {
                 let slot = self.tickets.find(k) else continue
                 var left = false
                 var kinds: i32 = 0
+                var old_loading = NO_TICKET
+                var old_sim = NO_TICKET
+                var new_loading = NO_TICKET
+                var new_sim = NO_TICKET
                 let n = slot.count()
                 for ti in 0..n {
                     let t = slot.get(ti)
+                    if skip_unchanged {
+                        if t.kind.loads() and t.level < old_loading {
+                            old_loading = t.level
+                        }
+                        if t.kind.simulates() and t.level < old_sim {
+                            old_sim = t.level
+                        }
+                    }
                     if runs_down(t, k, holders) and t.ticks_left - 1 < 0 {
                         any_expiring = true
                         kinds = kinds | t.kind.flags()
                     } else {
                         left = true
+                        if skip_unchanged {
+                            if t.kind.loads() and t.level < new_loading {
+                                new_loading = t.level
+                            }
+                            if t.kind.simulates() and t.level < new_sim {
+                                new_sim = t.level
+                            }
+                        }
                     }
                 }
                 if kinds & (LOADING | SIMULATION) != 0 {
-                    notify_chunks += 1
                     if not left {
                         any_emptying = true
+                        notify_chunks += 1
+                    } else if not skip_unchanged or ((kinds & LOADING) != 0 and new_loading != old_loading) or ((kinds & SIMULATION) != 0 and new_sim != old_sim) {
+                        notify_chunks += 1
                     }
                 }
             }
@@ -778,6 +806,8 @@ impl TicketStorage {
                     var lost_kinds: i32 = 0
                     var has_loading = false
                     var has_simulation = false
+                    var old_loading = NO_TICKET
+                    var old_simulation = NO_TICKET
                     var loading = NO_TICKET
                     var simulation = NO_TICKET
                     if let slot = mut self.tickets.find(k) {
@@ -801,6 +831,14 @@ impl TicketStorage {
                             var kept_timed = 0u32
                             for ti in 0..n {
                                 var u = slot.get(ti)
+                                if skip_unchanged {
+                                    if u.kind.loads() and u.level < old_loading {
+                                        old_loading = u.level
+                                    }
+                                    if u.kind.simulates() and u.level < old_simulation {
+                                        old_simulation = u.level
+                                    }
+                                }
                                 var out = false
                                 if runs_down(u, k, holders) {
                                     u.ticks_left -= 1
@@ -845,10 +883,10 @@ impl TicketStorage {
                         refresh_npt.push(k)
                     }
                     if lost_kinds & (LOADING | SIMULATION) != 0 {
-                        if lost_kinds & LOADING != 0 {
+                        if lost_kinds & LOADING != 0 and (not skip_unchanged or loading != old_loading) {
                             listener.loading(k, loading, false)
                         }
-                        if lost_kinds & SIMULATION != 0 {
+                        if lost_kinds & SIMULATION != 0 and (not skip_unchanged or simulation != old_simulation) {
                             listener.simulation(k, simulation, false)
                         }
                         self.dirty = true
@@ -994,6 +1032,43 @@ impl TicketStorage {
                         }
                     }
                 }
+            } else if purging {
+                var kept_timed = 0u32
+                if let slot = mut self.tickets.find(k) {
+                    let n = slot.count()
+                    var w: usize = 0
+                    for ti in 0..n {
+                        var u = slot.get(ti)
+                        var out = false
+                        if runs_down(u, k, holders) {
+                            u.ticks_left -= 1
+                            out = u.timed_out()
+                        }
+                        if not out {
+                            if u.kind.has_timeout() {
+                                kept_timed += 1u32
+                            }
+                            if u.kind.loads() and (not has_loading or u.level < loading) {
+                                loading = u.level
+                                has_loading = true
+                            }
+                            if u.kind.simulates() and (not has_simulation or u.level < simulation) {
+                                simulation = u.level
+                                has_simulation = true
+                            }
+                            slot.set(w, u)
+                            w += 1usize
+                        }
+                    }
+                    slot.truncate(w)
+                    slot.timed = kept_timed
+                }
+                if kept_timed == 0u32 {
+                    self.timed_keys.remove(k)
+                }
+                if lost_j & LOST_NON_PLAYER_TICKING != 0 {
+                    self.refresh_non_player_ticking(k)
+                }
             } else {
                 var kept_timed = 0u32
                 var removed = List<Ticket>()
@@ -1001,20 +1076,9 @@ impl TicketStorage {
                     let n = slot.count()
                     var w: usize = 0
                     for ti in 0..n {
-                        var u = slot.get(ti)
-                        var out = false
-                        if purging {
-                            if runs_down(u, k, holders) {
-                                u.ticks_left -= 1
-                                out = u.timed_out()
-                            }
-                        } else {
-                            out = u.kind != TicketType.Unknown
-                        }
-                        if out {
-                            if not purging {
-                                removed.push(u)
-                            }
+                        let u = slot.get(ti)
+                        if u.kind != TicketType.Unknown {
+                            removed.push(u)
                         } else {
                             if u.kind.has_timeout() {
                                 kept_timed += 1u32
