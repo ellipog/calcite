@@ -12093,7 +12093,7 @@ impl Network {
             return
         }
         var wanted = List<i64>()
-        var seen = Set<i64>()
+        var seen = OpenHashSet<i64>()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -12130,22 +12130,28 @@ impl Network {
         }
         es.journal_reloaded.clear()
         es.list.append_chunk_keys_in_slots(from_slot, to_slot, shares, journal_entity_share, mut seen, mut wanted)
-        var emitted = Set<i64>()
+        var emitted = OpenHashSet<i64>()
         for k in wanted {
             if not es.loads.contains(k) or not es.loads[k] {
+                continue
+            }
+            let has_np = es.list.has_non_players_in_chunk(k)
+            if not has_np and es.empty.contains(k) and not es.journal_unloaded.contains(k) {
                 continue
             }
             emitted.insert(k)
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
             var tags = List<Tag>()
-            for id in es.list.in_chunk(pos) {
-                if id < 0 {
-                    if es.kept.contains(id) {
-                        tags.push(es.kept[id].copy())
-                    }
-                } else if es.list.saved_by_itself(id) {
-                    if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) and not es.list.one_player_rides(id) {
-                        tags.push(es.list.saved(id))
+            if has_np {
+                for id in es.list.in_chunk(pos) {
+                    if id < 0 {
+                        if es.kept.contains(id) {
+                            tags.push(es.kept[id].copy())
+                        }
+                    } else if es.list.saved_by_itself(id) {
+                        if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) and not es.list.one_player_rides(id) {
+                            tags.push(es.list.saved(id))
+                        }
                     }
                 }
             }
@@ -17446,30 +17452,73 @@ impl Network {
                 continue
             }
             let place = es_moved.list.track_place(id)
-            var settled = false
-            for (_, slot) in moved_slots {
-                var unchanged = false
-                if let (ex, ez, _) = place {
-                    if let tr_ref = es_moved.trackers.find(id) {
+            var changed_slots = List<usize>()
+            var any_unchanged = false
+            var fast_checked = false
+            if let (ex, ez, _) = place {
+                if let tr_ref = es_moved.trackers.find(id) {
+                    fast_checked = true
+                    let ec = ChunkPos.containing(ex, ez)
+                    let ec_open = self.levels[d].accessible(ec) and (self.opening.is_empty() or self.coming_full == some((d, ec.pack())) or not self.chunk_opening(d, ec.pack()))
+                    let base_reach = if self.group_ranges.is_empty() { tr_ref.reach() } else { tr_ref.reach().max(self.group_range(tr_ref.id)) }
+                    let scaled_reach = self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100
+                    let use_slots = tr_ref.seen_slots.len() == tr_ref.seen_by.len()
+                    for (_, slot) in moved_slots {
                         if let cx_cb_17387 = self.connections[slot] {
                             let c_ref = cx_cb_17387.value else panic("empty conn")
-                            if not in_world(c_ref) or (self.in_sight(tr_ref, ex, ez, c_ref) == tr_ref.seen_set.contains(c_ref.player.entity_id)) {
-                                unchanged = true
+                            if not in_world(c_ref) {
+                                any_unchanged = true
+                                continue
                             }
+                            var sight = false
+                            if ec_open and c_ref.player.dim == d {
+                                let dx = c_ref.player.x - ex
+                                let dz = c_ref.player.z - ez
+                                let range = f64(min(scaled_reach, c_ref.player.view * 16))
+                                if dx * dx + dz * dz <= range * range {
+                                    sight = self.chunk_tracked(c_ref, ec)
+                                }
+                            } else if ec_open and c_ref.player.dim != d {
+                                sight = self.in_sight(tr_ref, ex, ez, c_ref)
+                            }
+                            let seen_now = if use_slots { tr_ref.sees_slot(slot) } else { tr_ref.seen_set.contains(c_ref.player.entity_id) }
+                            if sight == seen_now {
+                                any_unchanged = true
+                            } else {
+                                changed_slots.push(slot)
+                            }
+                        } else {
+                            changed_slots.push(slot)
                         }
                     }
                 }
-                if unchanged {
-                    if not settled {
-                        if let (_, _, needs) = place {
-                            if needs {
-                                es_moved.list.settle(id)
-                            }
+            }
+            if fast_checked {
+                if any_unchanged {
+                    if let (_, _, needs) = place {
+                        if needs {
+                            es_moved.list.settle(id)
                         }
-                        settled = true
                     }
-                    continue
                 }
+                for slot in changed_slots {
+                    any_tracker_mut = true
+                    var con_box = self.connections[slot].take() else continue
+                    if let con = mut con_box.value {
+                        if let kept = es_moved.trackers.remove(id) {
+                            var tr = kept
+                            if tr.riders != 0 or es_moved.list.has_passengers(id) {
+                                tr.riders = riders_range(es_moved, id)
+                            }
+                            self.update_tracked_entity(d, mut es_moved, id, mut tr, mut con)
+                            es_moved.trackers.insert(id, tr)
+                        }
+                    }
+                    self.connections[slot] = some(con_box)
+                }
+                continue
+            }
+            for (_, slot) in moved_slots {
                 any_tracker_mut = true
                 var con_box = self.connections[slot].take() else continue
                 if let con = mut con_box.value {
@@ -21837,30 +21886,50 @@ impl Network {
             self.world.mobs[d].retime(layers)
         }
         var state = SpawnState.new(chunks, players)
-        var es = self.take_entities(d)
-        if let split = mut es.regions {
-            split.value.admit(d, self.regions.entity_owners, mut es.list)
-            split.value.start_counts(d)
-            split.value.decided.clear()
-            split.value.allowed.clear()
-            if let charges = split.value.spawn_charges {
-                state.use_barrier_charges(charges.copy())
+        var has_regions = false
+        var counted = List<(i32, i32, f64, f64, f64, i32)>()
+        if d < self.entities.len() {
+            if let es_ref = self.entities[d] {
+                if es_ref.regions == none {
+                    counted = self.counted_mobs(es_ref)
+                } else {
+                    has_regions = true
+                }
+            } else {
+                has_regions = true
             }
+        } else {
+            has_regions = true
         }
-        let counted = self.counted_mobs(es)
-        self.put_entities(d, es)
+        if has_regions {
+            var es = self.take_entities(d)
+            if let split = mut es.regions {
+                split.value.admit(d, self.regions.entity_owners, mut es.list)
+                split.value.start_counts(d)
+                split.value.decided.clear()
+                split.value.allowed.clear()
+                if let charges = split.value.spawn_charges {
+                    state.use_barrier_charges(charges.copy())
+                }
+            }
+            counted = self.counted_mobs(es)
+            self.put_entities(d, es)
+        }
         for (category, type_id, x, y, z, id) in counted {
             let pos = ChunkPos { x: i32.saturate(x.floor()) >> 4, z: i32.saturate(z.floor()) >> 4 }
             if not self.levels[d].full(pos) {
                 continue
             }
-            if let held = mut self.entities[d] {
-                if let regions = mut held.regions {
-                    regions.value.count(id, self.regions.entity_owners.of(d, pos.x, pos.z), category)
+            if has_regions {
+                if let held = mut self.entities[d] {
+                    if let regions = mut held.regions {
+                        regions.value.count(id, self.regions.entity_owners.of(d, pos.x, pos.z), category)
+                    }
                 }
             }
-            state.count(mut self.levels[d], self.world.mobs[d], category, type_id, x, y, z)
+            state.count_batched(mut self.levels[d], self.world.mobs[d], category, type_id, x, y, z)
         }
+        state.finish_count()
         return state
     }
 
@@ -65327,9 +65396,11 @@ impl Network {
                 let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
                 let riding = rides_in(es.list, con)
                 for (_, slot) in self_sorted {
-                    var viewer = self.take_conn(slot) else continue
-                    self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
-                    self.put_conn(slot, viewer)
+                    var viewer_box = self.connections[slot].take() else continue
+                    if let viewer = mut viewer_box.value {
+                        self.player_seen_riding(mut tr, con, mut viewer, riding.copy())
+                    }
+                    self.connections[slot] = some(viewer_box)
                 }
                 if synced_vg {
                     tr.see_snap_vis_gen = tr.see_vis_gen
@@ -65339,9 +65410,11 @@ impl Network {
                 let slot = self.slot_of_entity(id) else continue
                 var tr = es.trackers.remove(id) else continue
                 let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
-                if let target = self.take_conn(slot) {
-                    self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
-                    self.put_conn(slot, target)
+                if let target_box = self.connections[slot].take() {
+                    if let target = target_box.value {
+                        self.player_seen_riding(mut tr, target, mut con, rides_in(es.list, target))
+                    }
+                    self.connections[slot] = some(target_box)
                 }
                 if synced_vg {
                     tr.see_snap_vis_gen = tr.see_vis_gen
@@ -77619,10 +77692,35 @@ impl Network {
         tr.bar = mb.living.body.bar
         tr.no_steps = mb.species == SHULKER
         if accessible {
-            for slot in self.level_slots(d) {
-                var con = self.take_conn(slot) else continue
-                self.living_seen(mut tr, mb.living, mut con)
-                self.put_conn(slot, con)
+            let ex = mb.living.body.x
+            let ez = mb.living.body.z
+            let ec = ChunkPos.containing(ex, ez)
+            let ec_open = self.levels[d].accessible(ec) and (self.opening.is_empty() or self.coming_full == some((d, ec.pack())) or not self.chunk_opening(d, ec.pack()))
+            if ec_open {
+                let base_reach = if self.group_ranges.is_empty() { tr.reach() } else { tr.reach().max(self.group_range(tr.id)) }
+                let scaled_reach = self.world.settings.entity_broadcast_range_percentage * (base_reach * 16) / 100
+                for slot in self.level_slots(d) {
+                    var will_see = false
+                    if let cx_cb_add = self.connections[slot] {
+                        let c_ref = cx_cb_add.value else panic("empty conn")
+                        if in_world(c_ref) {
+                            let dx = c_ref.player.x - ex
+                            let dz = c_ref.player.z - ez
+                            let range = f64(min(scaled_reach, c_ref.player.view * 16))
+                            if dx * dx + dz * dz <= range * range and self.chunk_tracked(c_ref, ec) {
+                                will_see = true
+                            }
+                        }
+                    }
+                    if not will_see {
+                        continue
+                    }
+                    var con_box = self.connections[slot].take() else continue
+                    if let con = mut con_box.value {
+                        self.living_seen(mut tr, mb.living, mut con)
+                    }
+                    self.connections[slot] = some(con_box)
+                }
             }
         }
         // What rode it as it was added is sent once, as it's added (CAL-1296).
@@ -110258,10 +110356,16 @@ impl Network {
     }
 
     fn looted_in_level(mut self, d: usize, slot: usize, asks: Asks) -> (i32, LootEntity)? {
-        let con = self.take_conn(slot) else return none
-        let id = con.player.entity_id
-        let seen = if in_world(con) and con.player.dim == d { self.looted(con) } else { none }
-        self.put_conn(slot, con)
+        let con_box = self.connections[slot].take() else return none
+        var id = 0
+        var seen: LootEntity? = none
+        if let con = con_box.value {
+            id = con.player.entity_id
+            if in_world(con) and con.player.dim == d {
+                seen = self.looted(con)
+            }
+        }
+        self.connections[slot] = some(con_box)
         let e = seen else return none
         return some((id, self.player_asked(slot, e, asks)))
     }
@@ -137693,9 +137797,11 @@ impl Network {
         // their slots and sent nothing since (CAL-734).
         if not self.rider_pending.is_empty() {
             for slot in 0..self.connections.len() {
-                var con = self.take_conn(slot) else continue
-                self.send_rider_pending(mut con)
-                self.put_conn(slot, con)
+                var con_box = self.connections[slot].take() else continue
+                if let con = mut con_box.value {
+                    self.send_rider_pending(mut con)
+                }
+                self.connections[slot] = some(con_box)
             }
         }
         var i: usize = 0
@@ -137735,9 +137841,11 @@ impl Network {
         self.apply_virtual_ops()
         if not self.rider_pending.is_empty() {
             for slot in 0..self.connections.len() {
-                var con = self.take_conn(slot) else continue
-                self.send_rider_pending(mut con)
-                self.put_conn(slot, con)
+                var con_box = self.connections[slot].take() else continue
+                if let con = mut con_box.value {
+                    self.send_rider_pending(mut con)
+                }
+                self.connections[slot] = some(con_box)
             }
         }
         var kept = List<Conn>()

@@ -85,7 +85,7 @@ import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, 
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, AXOLOTL, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
-import world.mob.{WakeBedWriter, WakeCtx}
+import world.mob.{WakeBedWriter, WakeCtx, despawn_distance}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
@@ -1280,6 +1280,12 @@ pub struct Entities {
     near_players_x: List<f64> = List<f64>()
     near_players_y: List<f64> = List<f64>()
     near_players_z: List<f64> = List<f64>()
+    near_min_x: f64 = 0.0
+    near_max_x: f64 = 0.0
+    near_min_y: f64 = 0.0
+    near_max_y: f64 = 0.0
+    near_min_z: f64 = 0.0
+    near_max_z: f64 = 0.0
     player_idx_ready: bool = false
     player_idx_by_id: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     player_push_boxes: List<Aabb?> = List<Aabb?>()
@@ -7438,14 +7444,14 @@ impl Entities {
     /// Appends the packed keys of chunks with entities or kept ones in them whose
     /// `share_of(k, shares)` fell due in `[from_slot, to_slot)` of `shares` shares and aren't
     /// yet in `seen`, into `wanted`.
-    pub fn append_chunk_keys_in_slots(self, from_slot: u64, to_slot: u64, shares: u64, share_of: fn(i64, u64) -> u64, seen: mut Set<i64>, wanted: mut List<i64>) {
+    pub fn append_chunk_keys_in_slots(self, from_slot: u64, to_slot: u64, shares: u64, share_of: fn(i64, u64) -> u64, seen: mut OpenHashSet<i64>, wanted: mut List<i64>) {
         if to_slot <= from_slot {
             return
         }
         let all = shares <= 1 or to_slot - from_slot >= shares
         let start = if all { 0u64 } else { from_slot % shares }
         let end = if all { 0u64 } else { to_slot % shares }
-        for (k, _) in self.chunk_sections {
+        for (k, _) in self.non_player_chunk_sections {
             if seen.contains(k) {
                 continue
             }
@@ -7465,18 +7471,20 @@ impl Entities {
         return self.chunk_sections.contains(k)
     }
 
+    pub fn has_non_players_in_chunk(self, k: i64) -> bool {
+        return self.non_player_chunk_sections.contains(k)
+    }
+
     /// The entities in the chunk at `pos`, and the kept ones, in the order
     /// `getExistingSectionsInChunk` gives them: its sections by `SectionPos.asLong`, and in each
     /// in the order they came into it.
     pub fn in_chunk(self, pos: ChunkPos) -> List<i32> {
         let k = pos.pack()
-        if not self.chunk_sections.contains(k) {
-            return List<i32>()
-        }
+        let secs = self.non_player_chunk_sections.find(k) else return List<i32>()
         var out = List<i32>()
-        for key in self.chunk_sections[k] {
-            for id in self.sections[key] {
-                if not self.players_in.contains(id) {
+        for key in secs {
+            if let ids = self.non_player_sections.find(key) {
+                for id in ids {
                     out.push(id)
                 }
             }
@@ -14817,7 +14825,7 @@ impl Entities {
                             can_skip = true
                         } else if clisted and not cticks {
                             if let Entity.Mob(m_ref) = e_ref.value {
-                                if m_ref.check_despawn_noop(self.peaceful, self.nearest_to_mob_cached(m_ref, players)) {
+                                if m_ref.check_despawn_noop(self.peaceful, self.nearest_for_despawn_cached(m_ref, players)) {
                                     can_skip = true
                                 }
                             }
@@ -15094,7 +15102,7 @@ impl Entities {
                         let holds = mob_view.living.equipment.len() > 1 and (mob_view.living.equipment[0] != none or mob_view.living.equipment[1] != none)
                         let needs_tp_boxes = self.any_boats and (mob_view.species == ENDERMAN or mob_view.species == CAT or mob_view.species == FOX or holds)
                         if not taping and mob_view.living.body.others.is_empty() and mob_view.living.teleport_boxes.is_empty() and not needs_tp_boxes and mob_view.owner_found == none and self.owner_found_for(mob_view, players) == none {
-                            if mob_view.check_despawn_readonly(self.peaceful, nearest_to(mob_view, players)) == 0 {
+                            if mob_view.check_despawn_readonly(self.peaceful, self.nearest_for_despawn_cached(mob_view, players)) == 0 {
                                 skip_tick = true
                             }
                         }
@@ -21041,6 +21049,7 @@ impl Entities {
         self.near_players_x.clear()
         self.near_players_y.clear()
         self.near_players_z.clear()
+        var first = true
         for p in players {
             if p.spectator {
                 continue
@@ -21048,6 +21057,22 @@ impl Entities {
             let px = p.x
             let py = p.y
             let pz = p.z
+            if first {
+                self.near_min_x = px
+                self.near_max_x = px
+                self.near_min_y = py
+                self.near_max_y = py
+                self.near_min_z = pz
+                self.near_max_z = pz
+                first = false
+            } else {
+                if px < self.near_min_x { self.near_min_x = px }
+                if px > self.near_max_x { self.near_max_x = px }
+                if py < self.near_min_y { self.near_min_y = py }
+                if py > self.near_max_y { self.near_max_y = py }
+                if pz < self.near_min_z { self.near_min_z = pz }
+                if pz > self.near_max_z { self.near_max_z = pz }
+            }
             var pos = self.near_players_x.len()
             self.near_players_x.push(px)
             self.near_players_y.push(py)
@@ -21065,11 +21090,44 @@ impl Entities {
         self.near_players_ready = true
     }
 
-    fn nearest_to_mob(mut self, a: Mob, players: List<Follower>) -> f64? {
+    fn nearest_for_despawn(mut self, a: Mob, players: List<Follower>) -> f64? {
         if players.len() <= 12 {
             return nearest_to(a, players)
         }
         self.ensure_near_players_cache(players)
+        return self.nearest_for_despawn_cached(a, players)
+    }
+
+    fn nearest_for_despawn_cached(self, a: Mob, players: List<Follower>) -> f64? {
+        if players.len() <= 12 or not self.near_players_ready {
+            return nearest_to(a, players)
+        }
+        if self.near_players_x.is_empty() {
+            return none
+        }
+        let ax = a.living.body.x
+        let ay = a.living.body.y
+        let az = a.living.body.z
+        let dx_lo = if ax < self.near_min_x { self.near_min_x - ax } else if ax > self.near_max_x { ax - self.near_max_x } else { 0.0 }
+        let dy_lo = if ay < self.near_min_y { self.near_min_y - ay } else if ay > self.near_max_y { ay - self.near_max_y } else { 0.0 }
+        let dz_lo = if az < self.near_min_z { self.near_min_z - az } else if az > self.near_max_z { az - self.near_max_z } else { 0.0 }
+        let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
+        let far = despawn_distance(a.category)
+        let far2 = f64(far * far)
+        let raider_cut = if far2 < 16384.0 { 16384.0 } else { far2 }
+        if lb > raider_cut and lb > 1024.0 {
+            return some(lb)
+        }
+        let dx_hi = (ax - self.near_min_x).abs().max((ax - self.near_max_x).abs())
+        let dy_hi = (ay - self.near_min_y).abs().max((ay - self.near_max_y).abs())
+        let dz_hi = (az - self.near_min_z).abs().max((az - self.near_max_z).abs())
+        let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
+        if ub < 1024.0 {
+            return some(ub)
+        }
+        if lb > 1024.0 and ub <= far2 and (ub <= 16384.0 or lb > 16384.0) {
+            return some(lb)
+        }
         return self.nearest_to_mob_cached(a, players)
     }
 
@@ -21145,7 +21203,7 @@ impl Entities {
                     self.level_random = some(r)
                 }
             }
-            let nearest = self.nearest_to_mob(a, players)
+            let nearest = self.nearest_for_despawn(a, players)
             if a.check_despawn(self.peaceful, nearest) {
                 a.living.body.removed = true
                 if not ticks {

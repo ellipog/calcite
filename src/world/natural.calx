@@ -708,6 +708,8 @@ pub struct SpawnState {
     under_cap_mask: u32
     player_under_mask: List<u32>
     cap_gen: u32 = 0u32
+    all_counts: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    all_dirty: bool = false
     // The spawn potential, `PotentialCalculator` (CAL-482): each charge at its block, in the order
     // they came; and the place, type and charge `can_spawn` last checked.
     charges: List<(i32, i32, i32, f64)> = List<(i32, i32, i32, f64)>()
@@ -996,6 +998,73 @@ impl SpawnState {
         self.add_mob(mut level, category, x, z)
     }
 
+    pub fn count_batched<L: SpawnLevel>(mut self, level: mut L, mobs: Mobs, category: i32, type_id: i32, x: f64, y: f64, z: f64) {
+        if category == MISC {
+            return
+        }
+        let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        if let cost = cost_here(mut level, mobs, bx, by, bz, type_id) {
+            self.add_charge(level, bx, by, bz, cost.charge)
+        }
+        let c = usize.wrap(category)
+        let cx = bx >> 4
+        let cz = bz >> 4
+        if c < 8usize and self.chunk_near_all_players(cx, cz) and level.players_near(cx, cz) {
+            self.counts[c] += 1
+            self.all_counts[c] += 1
+            self.all_dirty = true
+            return
+        }
+        self.add_mob(mut level, category, x, z)
+    }
+
+    pub fn finish_count(mut self) {
+        if not self.all_dirty {
+            return
+        }
+        let stride = self.cat_count
+        var any_cap = false
+        for c in 0..8usize {
+            let add = self.all_counts[c]
+            if add == 0 {
+                continue
+            }
+            self.all_counts[c] = 0
+            let cap = max_per_chunk(i32.wrap(c))
+            let bit = 1u32 << u32.wrap(c)
+            for (p, _, _) in self.active_players {
+                self.local_has[p] = true
+                let slot = p * stride + c
+                let prev = self.local[slot]
+                let next = prev + add
+                self.local[slot] = next
+                if cap > 0 and prev < cap and next >= cap {
+                    self.player_under_mask[p] = self.player_under_mask[p] & ~bit
+                    self.under_cap[c] -= 1
+                    any_cap = true
+                    if self.under_cap[c] == 0usize {
+                        self.under_cap_mask = self.under_cap_mask & ~bit
+                    }
+                }
+            }
+        }
+        if any_cap {
+            self.cap_gen += 1
+        }
+        self.all_dirty = false
+    }
+
+    fn chunk_near_all_players(self, chunk_x: i32, chunk_z: i32) -> bool {
+        if not self.grid_active or self.active_players.is_empty() {
+            return false
+        }
+        let mid_x = f64(chunk_x * 16 + 8)
+        let mid_z = f64(chunk_z * 16 + 8)
+        let fdx = (mid_x - self.grid_min_x).abs().max((mid_x - self.grid_max_x).abs())
+        let fdz = (mid_z - self.grid_min_z).abs().max((mid_z - self.grid_max_z).abs())
+        return fdx * fdx + fdz * fdz < 16384.0
+    }
+
     /// `canSpawn`, natural spawning's extra test of a mob of the type `type_id` at the block x, y,
     /// z, with `mobs` the level's spawn settings: where its spawn cost there has one, whether the
     /// potential's change by its charge there is within its budget; the place, type and charge
@@ -1235,6 +1304,9 @@ impl SpawnState {
 
     fn compute_chunk_local_mask(self, chunk_x: i32, chunk_z: i32) -> (usize, u32, bool) {
         let target = self.under_cap_mask
+        if self.chunk_near_all_players(chunk_x, chunk_z) {
+            return (self.active_players[0].0, target, true)
+        }
         var mask = 0u32
         var first_p = 0usize
         var found = false
