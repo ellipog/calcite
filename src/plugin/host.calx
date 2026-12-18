@@ -15,6 +15,7 @@ import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import world.implicit_components.{op_only}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
@@ -35,6 +36,8 @@ import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
 import plugin.abi_v1.{PROVIDER_PHYSICS}
 import plugin.physics.{move_answer, vanilla_move}
+import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH}
+import plugin.pathfinding.{PATH_OPS, path_answer_valid, vanilla_path}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
@@ -57,6 +60,7 @@ import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORL
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
+import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
@@ -71,6 +75,7 @@ import std.thread.{sleep}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
+import world.item.{ItemStack, SentStack}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
@@ -222,6 +227,7 @@ pub struct Registration {
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
     pub combat: Map<String, Claim> = Map<String, Claim>()
     pub physics: Map<String, Claim> = Map<String, Claim>()
+    pub pathfinding: Map<String, Claim> = Map<String, Claim>()
     /// Its `block_rules` claims, by block ID, vanilla or custom, resolved once every plugin's
     /// registries are in (CAL-2203).
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
@@ -258,6 +264,7 @@ impl Registration {
         if kind == PROVIDER_SPAWNING { return limit_in(mut self.spawning, handle, ops) }
         if kind == PROVIDER_FLUID_RULES { return limit_in(mut self.fluid_rules, handle, ops) }
         if kind == PROVIDER_TRADES { return limit_in(mut self.trades, handle, ops) }
+        if kind == PROVIDER_PATHFINDING { return limit_in(mut self.pathfinding, handle, ops) }
         return false
     }
 }
@@ -363,6 +370,7 @@ pub struct MobCall {
     /// `MOB_CALLED_VANILLA`, this call has called.
     pub used: u8 = 0
     pub trade_fallback: Shared<(List<u8>, ItemCodecs)>? = none
+    pub path_fallback: Shared<List<u8>>? = none
     pub wires: bool = true
 }
 
@@ -415,6 +423,8 @@ pub struct BlockWrite {
     pub state: u32
     pub flags: i32
     pub loot: (String, i64)? = none
+    pub nbt: (String, Tag)? = none
+    pub biomes: List<u32>? = none
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -435,6 +445,18 @@ pub interface LentWorlds {
     /// How many block states there are in world `dim`, vanilla's and any custom blocks'.
     fn states(self, dim: usize) -> u32
     fn loot_container(self, dim: usize, state: u32) -> bool
+    fn block_entity(self, dim: usize, pos: BlockPos) -> Tag? {
+        return none
+    }
+    fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
+        return none
+    }
+    fn biome_count(self, dim: usize) -> u32 {
+        return 0
+    }
+    fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
+        return none
+    }
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -461,6 +483,7 @@ pub struct EventEntity {
     pub snapshot: EntitySnapshot
     pub region: u32
     pub world: u64
+    pub owned: bool = false
 }
 
 pub struct EventCall {
@@ -498,7 +521,7 @@ pub enum PlayerChange {
     Food(u64, FoodStatus)
     Title(u64, List<u8>, List<u8>, i32, i32, i32)
     ClearTitle(u64, bool)
-    OpenBook(u64, Tag)
+    OpenBook(u64, SentStack)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -628,6 +651,22 @@ pub struct SpawnOrder {
     pub parts: List<(i32, i64)>
 }
 
+pub enum EntityAction {
+    Spawn(SpawnOrder)
+    Modify(MobOrder)
+    Remove
+    Teleport(Location)
+}
+
+pub struct EntityOrder {
+    pub world: u64
+    pub region: u32
+    pub owners: Shared<Owners>
+    pub target: u64
+    pub player: u64 = 0
+    pub action: EntityAction
+}
+
 pub enum AuthDecision {
     Accept(GameProfile)
     Refuse(Component)
@@ -726,7 +765,7 @@ pub struct Effects {
     /// The orders a `mob_ai` `act` gave its mob, in call order (CAL-1568).
     pub orders: List<MobOrder> = List<MobOrder>()
     /// The entities the call spawned, in call order (CAL-1592).
-    pub spawns: List<SpawnOrder> = List<SpawnOrder>()
+    pub entity_orders: List<EntityOrder> = List<EntityOrder>()
     /// The IDs and seeds lent to the call as its last spawn left them, none where it spawned
     /// nothing (CAL-1592).
     pub draws: EntityDraws? = none
@@ -1095,6 +1134,7 @@ pub struct Bindings {
     pub service_ctx: u64 = 0
     /// The `mob_ai` call this is, if it's one.
     pub mob: MobCall? = none
+    pub region_entities: Shared<List<EventEntity>>? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
     /// The entity IDs and seeds the call's world lent it, in a call that may spawn entities
@@ -1107,6 +1147,7 @@ pub struct Bindings {
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
+    pub load_clocks: u64 = 0
     /// On a test's host, how long each `server_tick` call sleeps before it answers, 0 for none: the
     /// host's thread held up inside a plugin's call, which the call's wall time counts and its CPU
     /// time doesn't (CAL-1967).
@@ -1283,6 +1324,8 @@ pub struct CoreState {
     // serials (which start at one in every host). Only current grants resolve.
     next_inventory: u64 = 0
     inventory_grants: List<(AbiHandle, u64)> = []
+    scratch: Map<u64, List<u8>> = Map<u64, List<u8>>()
+    scratch_left: usize = 0
     input: List<u8> = List<u8>()
     out: List<u8> = List<u8>()
     targets: List<u8> = List<u8>()
@@ -1358,6 +1401,7 @@ impl CoreState {
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        self.scratch_left = EFFECT_BYTES
         self.effect_left = EFFECT_BYTES
         if not self.input.is_empty() { self.input.clear() }
         if not input.is_empty() { self.input.extend(input) }
@@ -1386,6 +1430,7 @@ impl CoreState {
         if self.stage_random != none { self.stage_random = none }
         self.live = 0
         if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if not self.scratch.is_empty() { self.scratch.clear() }
         if self.kept_set {
             self.kept.clear()
             self.kept_set = false
@@ -1399,6 +1444,11 @@ impl CoreState {
         }
         self.effect_left -= EFFECT_OVERHEAD + bytes
         return true
+    }
+
+    fn scratch_handle(mut self) -> AbiHandle {
+        self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        return AbiHandle.make(HANDLE_SCRATCH, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32) | 0x800000u32)
     }
 
     // `bytes` more for an effect whose overhead the call already reserved, as each block it sets
@@ -1712,6 +1762,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
     if spawning_claim(provider) { return some(PROVIDER_SPAWNING) }
     if physics_claim(provider) { return some(PROVIDER_PHYSICS) }
+    if path_claim(provider) { return some(PROVIDER_PATHFINDING) }
     if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
     if trade_claim(provider) { return some(PROVIDER_TRADES) }
     return none
@@ -1721,7 +1772,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 5] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS)]
+pub const CLAIM_OPS: [(u32, u32); 6] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK), (PROVIDER_SPAWNING, SPAWNING_OPS), (PROVIDER_TRADES, TRADE_OPS), (PROVIDER_PATHFINDING, PATH_OPS)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -1755,6 +1806,12 @@ fn physics_claim(provider: AbiHandle) -> bool {
 }
 
 const TRADE_CLAIMS: u32 = 0xfffffe
+const PATH_CLAIMS: u32 = 0xc00000
+
+fn path_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= PATH_CLAIMS and generation < PATH_CLAIMS + 0x100000
+}
 
 fn trade_claim(provider: AbiHandle) -> bool {
     let generation = provider.generation()
@@ -2213,20 +2270,96 @@ impl CoreHost {
         return got
     }
 
+    fn region_entities(self) -> (Shared<List<EventEntity>>, u32, u64) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        var found: (Shared<List<EventEntity>>, u32, u64)? = none
+        if let b = s.value.bindings {
+            if b.subject != none or b.serving or b.mob != none {
+                status = STATUS_WRONG_PHASE
+            } else if (CtxToken { raw: s.value.live }).scope() == SCOPE_REGION {
+                if let entities = b.region_entities { found = some((entities.copy(), b.region, b.region_world)) }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let view = found else fail status
+        return view
+    }
+
+    fn region_entity(self, entity: AbiHandle, attacker: bool = false) -> (u64, u32, u64) ! i32 {
+        let (entities, region, world) = try self.region_entities()
+        if region == 0 or world == 0 { fail STATUS_OUT_OF_REGION }
+        if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
+        if entity.generation() == MOB_HANDLE_GENERATION {
+            if let target = entities.value.find(|v| v.snapshot.entity == entity.raw) {
+                if target.region != region or target.world != world { fail STATUS_OUT_OF_REGION }
+                if attacker and target.owned { fail STATUS_BAD_ARGUMENT }
+                return (world, region, 0)
+            }
+            // A spawn staged by this invocation can be acted on after its spawn applies.
+            var s = unsafe { state_at(self.state) }
+            var staged = false
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                for order in e.value.entity_orders {
+                    if order.world != world or order.region != region or order.target != entity.raw { continue }
+                    if let EntityAction.Spawn(_) = order.action { staged = true }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+            unsafe { _ = s.into_ptr() }
+            if staged and not attacker { return (world, region, 0) }
+        } else if let players = self.directory() {
+            for p in players.value {
+                if p.snapshot.entity != entity.raw { continue }
+                if p.removed or p.departing { fail STATUS_STALE_HANDLE }
+                if p.region != region or p.info.world != world { fail STATUS_OUT_OF_REGION }
+                if attacker { fail STATUS_BAD_ARGUMENT }
+                return (world, region, p.info.player)
+            }
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
+        let (world, region, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        if not valid { return STATUS_BAD_ARGUMENT }
+        if player != 0 {
+            if let EntityAction.Remove = action { return STATUS_DENIED }
+        }
+        var s = unsafe { state_at(self.state) }
+        let owners = s.value.bindings!.owners.copy() else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(MOB_ORDER_BYTES + extra) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, action: action })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn order_entity_effect(self, entity: AbiHandle, order: own MobOrder, valid: bool, extra: usize = 0) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return self.order(entity, order, valid, STATUS_UNSUPPORTED, extra) }
+        return self.queue_entity(entity, EntityAction.Modify(order), valid, extra)
+    }
+
     fn event_entity(self, entity: AbiHandle) -> (i32, EntitySnapshot)? {
         let s = unsafe { state_at(self.state) }
         var found: (i32, EntitySnapshot)? = none
         if let b = s.value.bindings {
             if let e = b.event {
                 if let target = e.entity {
-                    let status = if entity.raw != target.snapshot.entity {
-                        STATUS_STALE_HANDLE
-                    } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
-                        b.region != target.region or b.region_world == 0 or b.region_world != target.world or
-                        (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
-                        STATUS_OUT_OF_REGION
-                    } else { STATUS_OK }
-                    found = some((status, target.snapshot))
+                    if entity.raw == target.snapshot.entity or b.region_entities == none {
+                        let status = if entity.raw != target.snapshot.entity {
+                            STATUS_STALE_HANDLE
+                        } else if (CtxToken { raw: s.value.live }).scope() != SCOPE_REGION or
+                            b.region != target.region or b.region_world == 0 or b.region_world != target.world or
+                            (b.region == 0 and e.event != EVENT_ENTITY_DEATH) {
+                            STATUS_OUT_OF_REGION
+                        } else { STATUS_OK }
+                        found = some((status, target.snapshot))
+                    }
                 }
             }
         }
@@ -2316,19 +2449,25 @@ impl CoreHost {
     // `write_status` refuses, or that takes the call past `MAX_BLOCK_WRITES` or its effect bytes,
     // keeps nothing. The call's blocks cost `BLOCK_WRITE_BYTES` each and one `EFFECT_OVERHEAD`
     // for them all, so `MAX_BLOCK_WRITES` set one at a time fit as they do in boxes.
-    fn keep_writes(self, world: AbiHandle, box: BlockBox, states: List<u32>, flags: u32) -> i32 {
+    fn keep_writes(self, world: AbiHandle, box: BlockBox, states: List<u32>, flags: u32, biomes: List<u32> = []) -> i32 {
         var s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
-        if let b = s.value.bindings { status = write_status(b, world, box, states) }
+        if let b = s.value.bindings {
+            status = write_status(b, world, box, states)
+            if status == STATUS_OK and not biomes.is_empty() {
+                let count = b.levels!.biome_count(world_slot(b.worlds!.value, world)!)
+                if biomes.any(|id| id >= count) { status = STATUS_BAD_ARGUMENT }
+            }
+        }
         if status != STATUS_OK {
             unsafe { _ = s.into_ptr() }
             return status
         }
         var e = s.value.changes()
-        if e.value.blocks.len() + states.len() > MAX_BLOCK_WRITES {
+        if e.value.blocks.len() + states.len() + (if biomes.is_empty() { 0 } else { 1 }) > MAX_BLOCK_WRITES {
             return leave(s, e, STATUS_BUDGET_EXCEEDED)
         }
-        let bytes = states.len() * BLOCK_WRITE_BYTES
+        let bytes = states.len() * BLOCK_WRITE_BYTES + (if biomes.is_empty() { 0 } else { BLOCK_WRITE_BYTES + 256 })
         let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
         if not reserved {
             return leave(s, e, STATUS_BUDGET_EXCEEDED)
@@ -2341,6 +2480,9 @@ impl CoreHost {
                     i += 1
                 }
             }
+        }
+        if not biomes.is_empty() {
+            e.value.blocks.push(BlockWrite { world: world.raw, x: box.min_x, y: box.min_y, z: box.min_z, state: 0, flags: i32.wrap(flags), biomes: some(biomes.copy()) })
         }
         return leave(s, e, STATUS_OK)
     }
@@ -2427,12 +2569,13 @@ impl CoreHost {
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
         let same_input = if trade_claim(provider) { input == s.value.input } else { false }
+        let same_path_input = path_claim(provider) and input == s.value.input
         if let b = mut s.value.bindings {
             let elsewhere = b.serving or b.subject != none
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES or m.provider == PROVIDER_SPAWNING or m.provider == PROVIDER_PHYSICS or m.provider == PROVIDER_TRADES or m.provider == PROVIDER_PATHFINDING { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
                 status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else if m.provider == PROVIDER_SPAWNING and not same_spawn_input { STATUS_BAD_LAYOUT } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
@@ -2444,7 +2587,18 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let call = running else return status
         out = []
-        if call.provider == PROVIDER_PHYSICS {
+        if call.provider == PROVIDER_PATHFINDING {
+            if not same_path_input { return STATUS_BAD_LAYOUT }
+            if vanilla or not call.layered() {
+                if call.op == PROVIDER_PATHFINDING_OP_FIND_PATH {
+                    out = vanilla_path()
+                    return STATUS_OK
+                }
+                let answer = call.path_fallback else return STATUS_BAD_LAYOUT
+                out = answer.value.copy()
+                return STATUS_OK
+            }
+        } else if call.provider == PROVIDER_PHYSICS {
             let answer = vanilla_move(input) else return STATUS_BAD_LAYOUT
             if vanilla or not call.layered() {
                 out = answer
@@ -2508,6 +2662,10 @@ impl CoreHost {
             return STATUS_SERVICE_FAILED
         }
         if taken == STATUS_OK and call.provider == PROVIDER_PHYSICS and move_answer(out, vanilla_move(input)!) == none {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_PATHFINDING and not path_answer_valid(call.op, out) {
             out = []
             return STATUS_SERVICE_FAILED
         }
@@ -2810,6 +2968,65 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>)
         return STATUS_OK
     }
     return STATUS_UNSUPPORTED
+}
+
+fn block_entity_data(b: Bindings, world: AbiHandle, pos: BlockPos) -> Tag ! i32 {
+    let box = BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }
+    let status = write_status(b, world, box, [])
+    if status != STATUS_OK { fail status }
+    let dim = world_slot(b.worlds!.value, world)!
+    let found = b.levels!.block_entity(dim, pos) else fail STATUS_NOT_FOUND
+    return found
+}
+
+fn chunk_box(cx: i32, sy: i32, cz: i32) -> BlockBox? {
+    let low = (-2147483647 - 1) >> 4
+    let high = 2147483647 >> 4
+    if cx < low or cx > high or sy < low or sy > high or cz < low or cz > high { return none }
+    return some(BlockBox { min_x: cx * 16, min_y: sy * 16, min_z: cz * 16, max_x: cx * 16 + 15, max_y: sy * 16 + 15, max_z: cz * 16 + 15 })
+}
+
+fn level_section(b: Bindings, world: AbiHandle, box: BlockBox) -> ChunkSection ! i32 {
+    let status = write_status(b, world, box, [])
+    if status != STATUS_OK { fail status }
+    let dim = world_slot(b.worlds!.value, world)!
+    let section = b.levels!.section(dim, box.min_x >> 4, box.min_y >> 4, box.min_z >> 4) else fail STATUS_NOT_FOUND
+    return section
+}
+
+fn full_chunk(b: Bindings, world: AbiHandle, box: BlockBox) -> String ! i32 {
+    let status = block_status(b, world, box)
+    if status != STATUS_OK { fail status }
+    if b.mob != none { fail STATUS_WRONG_PHASE }
+    let levels = b.levels else fail STATUS_UNSUPPORTED
+    let dim = world_slot(b.worlds!.value, world)!
+    if not levels.full(dim, box.min_x >> 4, box.min_z >> 4) { fail STATUS_NOT_FOUND }
+    return b.worlds!.value[dim].1.copy()
+}
+
+fn loaded_chunk_nbt(b: Bindings, world: String, x: i32, z: i32) -> List<u8> ! i32 {
+    if b.mob != none or b.subject != none { fail STATUS_WRONG_PHASE }
+    let worlds = b.worlds else fail STATUS_WRONG_PHASE
+    let levels = b.levels else fail STATUS_UNSUPPORTED
+    for dim in 0..worlds.value.len() {
+        let (raw, name) = worlds.value[dim]
+        if raw == 0 or name != world { continue }
+        let box = chunk_box(x, 0, z) else fail STATUS_STALE_HANDLE
+        let status = block_status(b, AbiHandle { raw: raw }, box)
+        if status != STATUS_OK { fail status }
+        let bytes = levels.chunk_nbt(dim, x, z) else fail STATUS_NOT_FOUND
+        return bytes
+    }
+    fail STATUS_NOT_FOUND
+}
+
+fn scratch_slice(data: List<u8>, offset: u64, len: u32, out: mut List<u8>) {
+    out.clear()
+    let size = u64(data.len())
+    if offset < size {
+        let end = (offset + u64(len)).min(size)
+        out = data[usize.wrap(offset)..usize.wrap(end)].copy()
+    }
 }
 
 // Whether the blocks a service's call set would take the blocks the call `st` keeps past
@@ -3242,7 +3459,11 @@ impl HostV1 for CoreHost {
         var bytes = List<u8>()
         if let err(_) = given.write_any(mut bytes) { return STATUS_BAD_ARGUMENT }
         if bytes.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
-        return self.queue_player(PlayerChange.OpenBook(player.raw, given.copy()), book.len().max(bytes.len()), some(player))
+        let registries = codecs.value.item_registries()
+        let encoded = ItemStack.from_saved(given).sent(Streams.new(), registries.value)
+        let size = encoded.encoded_size() else return STATUS_BAD_ARGUMENT
+        if size > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.OpenBook(player.raw, encoded), book.len().max(bytes.len()).max(size), some(player))
     }
 
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
@@ -3320,16 +3541,22 @@ impl HostV1 for CoreHost {
     // plugin's host, not the current invocation or the shared bindings.
     fn scratch_read(mut self, ctx: CtxToken, buffer: AbiHandle, offset: u64, len: u32, out: mut List<u8>) -> i32 {
         _ = ctx
-        if buffer.raw != AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw { return STATUS_BAD_HANDLE }
         let s = unsafe { state_at(self.state) }
-        let size = u64(s.value.targets.len())
-        out.clear()
-        if offset < size {
-            let end = (offset + u64(len)).min(size)
-            out = s.value.targets[usize.wrap(offset)..usize.wrap(end)].copy()
-        }
+        let target = buffer.raw == AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw
+        var status = STATUS_OK
+        if target { scratch_slice(s.value.targets, offset, len, mut out) }
+        else if let data = s.value.scratch.find(buffer.raw) { scratch_slice(data, offset, len, mut out) }
+        else { status = if buffer.generation() & 0x800000u32 != 0 { STATUS_STALE_HANDLE } else { STATUS_BAD_HANDLE } }
         unsafe { _ = s.into_ptr() }
-        return STATUS_OK
+        return status
+    }
+
+    fn scratch_free(mut self, ctx: CtxToken, buffer: AbiHandle) -> i32 {
+        if buffer.raw == AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        let removed = s.value.scratch.remove(buffer.raw) != none
+        unsafe { _ = s.into_ptr() }
+        return if removed { STATUS_OK } else { STATUS_STALE_HANDLE }
     }
 
     fn worldgen_stage(mut self, ctx: CtxToken, out: mut StageInfo) -> i32 {
@@ -3502,12 +3729,13 @@ impl HostV1 for CoreHost {
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let physics = provider == PROVIDER_PHYSICS and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        let paths = provider == PROVIDER_PATHFINDING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let trades = provider == PROVIDER_TRADES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let spawning = provider == PROVIDER_SPAWNING and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let auth = provider == PROVIDER_AUTH and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not auth { return STATUS_UNSUPPORTED }
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids and not spawning and not physics and not trades and not paths and not auth { return STATUS_UNSUPPORTED }
         if auth and self.granted & (1u64 << CAP_AUTH) == 0 { return STATUS_DENIED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         var spawn_ops = 0u32
@@ -3530,7 +3758,7 @@ impl HostV1 for CoreHost {
             if key == "*" { return STATUS_UNSUPPORTED }
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
-        } else if physics {
+        } else if physics or paths {
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
             if species_named(key) == none or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) { return STATUS_UNSUPPORTED }
         } else if combat {
@@ -3555,7 +3783,7 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids or spawning or physics or trades or paths) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
         if spawning {
             if e.value.load!.spawning.contains(key) { return leave(s, e, STATUS_CONFLICT) }
@@ -3567,6 +3795,12 @@ impl HostV1 for CoreHost {
             if e.value.load!.physics.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, PHYSICS_CLAIMS + u32.wrap(e.value.load!.physics.len()))
             if let reg = mut e.value.load { reg.physics.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
+        if paths {
+            if e.value.load!.pathfinding.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, PATH_CLAIMS + u32.wrap(e.value.load!.pathfinding.len()))
+            if let reg = mut e.value.load { reg.pathfinding.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
             return leave(s, e, STATUS_OK)
         }
         if fluids {
@@ -3766,14 +4000,20 @@ impl HostV1 for CoreHost {
                 if status == STATUS_OK { out = snapshot }
                 return status
             }
-            let (call, region, _) = self.mob_call() else return STATUS_UNSUPPORTED
-            if call.acting and entity.raw == call.entity {
-                out = call.live
+            if let (call, region, _) = self.mob_call() {
+                if call.acting and entity.raw == call.entity {
+                    out = call.live
+                    return STATUS_OK
+                }
+                let v = call.view(entity.raw) else return STATUS_STALE_HANDLE
+                if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
+                out = v.snapshot
                 return STATUS_OK
             }
-            let v = call.view(entity.raw) else return STATUS_STALE_HANDLE
-            if region == 0 or v.region != region { return STATUS_OUT_OF_REGION }
-            out = v.snapshot
+            let (entities, region, world) = match self.region_entities() { ok(v) => v, err(e) => return e }
+            let target = entities.value.find(|v| v.snapshot.entity == entity.raw) else return STATUS_STALE_HANDLE
+            if region == 0 or target.region != region or target.world != world { return STATUS_OUT_OF_REGION }
+            out = target.snapshot
             return STATUS_OK
         }
         let online = self.directory() else return STATUS_UNSUPPORTED
@@ -3829,15 +4069,42 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         var e = s.value.changes()
-        e.value.spawns.push(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts })
+        let region = s.value.bindings!.region
+        let owners = s.value.bindings!.owners.copy()!
+        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id),
+            action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
         e.value.draws = some(left)
         out = AbiHandle { raw: mob_handle(id) }
         return leave(s, e, STATUS_OK)
     }
 
-    // Only `mob_ai` calls read a box, its players first and then its mobs (CAL-1568).
+    fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
+        return self.queue_entity(entity, EntityAction.Remove, true)
+    }
+
+    fn entity_teleport(mut self, ctx: CtxToken, entity: AbiHandle, to: Location) -> i32 {
+        let world = AbiHandle { raw: to.world }
+        if not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        if world_slot(worlds.value, world) == none { return STATUS_STALE_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let event = s.value.event()
+        unsafe { _ = s.into_ptr() }
+        if let e = event {
+            if e.event == EVENT_PLAYER_TELEPORT { return STATUS_DENIED }
+        }
+        let valid = in_world(Vec3 { x: to.x, y: to.y, z: to.z }) and to.yaw.is_finite() and to.pitch.is_finite()
+        return self.queue_entity(entity, EntityAction.Teleport(to), valid)
+    }
+
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
-        let (call, region, region_world) = self.mob_call() else return STATUS_UNSUPPORTED
+        let provider = self.mob_call()
+        var normal: Shared<List<EventEntity>>? = none
+        let (region, region_world) = if let (_, r, w) = provider { (r, w) } else {
+            let (entities, r, w) = match self.region_entities() { ok(v) => v, err(e) => return e }
+            normal = some(entities)
+            (r, w)
+        }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         if region == 0 or world.raw != region_world { return STATUS_OUT_OF_REGION }
@@ -3861,8 +4128,14 @@ impl HostV1 for CoreHost {
                 if in_box(box, p.snapshot.x, p.snapshot.y, p.snapshot.z) { out.push(p.snapshot) }
             }
         }
-        for v in call.mobs.value {
-            if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
+        if let (call, _, _) = provider {
+            for v in call.mobs.value {
+                if v.region == region and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
+            }
+        } else if let entities = normal {
+            for v in entities.value {
+                if v.region == region and v.world == region_world and in_box(box, v.snapshot.x, v.snapshot.y, v.snapshot.z) { out.push(v.snapshot) }
+            }
         }
         return STATUS_OK
     }
@@ -3919,6 +4192,45 @@ impl HostV1 for CoreHost {
         return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
     }
 
+    fn block_entity_nbt_read(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let status = match block_entity_data(b, world, pos) {
+            err(status) => status,
+            ok(tag) => if let err(_) = tag.write_any(mut out) { STATUS_INTERNAL }
+            else if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED }
+            else { STATUS_OK },
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn block_entity_nbt_merge(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, nbt: List<u8>) -> i32 {
+        if nbt.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let patch = match generation_nbt(nbt) {
+            ok(fields) => fields,
+            err(status) => return status,
+        }
+        var s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let data = match block_entity_data(b, world, pos) {
+            ok(tag) => tag,
+            err(status) => { unsafe { _ = s.into_ptr() }; return status },
+        }
+        var e = s.value.changes()
+        let Tag.Compound(fields) = data else return leave(s, e, STATUS_INTERNAL)
+        let Tag.Str(kind) = fields.find("id") else return leave(s, e, STATUS_NOT_FOUND)
+        if op_only(kind) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+            return leave(s, e, STATUS_DENIED)
+        }
+        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let bytes = BLOCK_WRITE_BYTES + nbt.len()
+        let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
+        if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.blocks.push(BlockWrite { world: world.raw, x: pos.x, y: pos.y, z: pos.z, state: 0, flags: 0, nbt: some((kind.copy(), Tag.Compound(patch))) })
+        return leave(s, e, STATUS_OK)
+    }
+
     fn container_set_loot_table(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, table: String, seed: i64) -> i32 {
         let ok(id) = Identifier.parse(table) else return STATUS_BAD_ARGUMENT
         if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
@@ -3941,7 +4253,7 @@ impl HostV1 for CoreHost {
         var i = e.value.blocks.len()
         while i > 0 {
             i -= 1
-            if e.value.blocks[i].loot == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
+            if e.value.blocks[i].loot == none and e.value.blocks[i].nbt == none and e.value.blocks[i].biomes == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
                 state = some(e.value.blocks[i].state)
                 break
             }
@@ -3970,6 +4282,70 @@ impl HostV1 for CoreHost {
             at += 4
         }
         return self.keep_writes(world, box, each, flags)
+    }
+
+    fn chunk_section_read(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, section_y: i32, chunk_z: i32, out: mut ChunkSection) -> i32 {
+        let box = chunk_box(chunk_x, section_y, chunk_z) else return STATUS_BAD_ARGUMENT
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let status = match level_section(b, world, box) {
+            ok(section) => { out = section; STATUS_OK },
+            err(status) => status,
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn chunk_section_write(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, section_y: i32, chunk_z: i32, section: ChunkSection, flags: u32) -> i32 {
+        let box = chunk_box(chunk_x, section_y, chunk_z) else return STATUS_BAD_ARGUMENT
+        if section.states.len() != 4096 or section.biomes.len() != 64 or section.reserved != 0 { return STATUS_BAD_LAYOUT }
+        return self.keep_writes(world, box, section.states, flags, section.biomes)
+    }
+
+    fn chunk_at(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32, out: mut AbiHandle) -> i32 {
+        let box = chunk_box(chunk_x, 0, chunk_z) else return STATUS_BAD_ARGUMENT
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else return STATUS_UNSUPPORTED
+        let name = match full_chunk(b, world, box) {
+            ok(name) => name,
+            err(status) => return status,
+        }
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let handle = h.value.remember_chunk(name, chunk_x, chunk_z)
+        unsafe { _ = h.into_ptr() }
+        let found = handle else return STATUS_BUDGET_EXCEEDED
+        out = found
+        return STATUS_OK
+    }
+
+    fn chunk_nbt_read(mut self, ctx: CtxToken, chunk: AbiHandle, out: mut AbiHandle) -> i32 {
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let location = h.value.chunk_location(chunk)
+        unsafe { _ = h.into_ptr() }
+        let (world, x, z) = location else return STATUS_STALE_HANDLE
+        var s = unsafe { state_at(self.state) }
+        if s.value.scratch_left == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_BUDGET_EXCEEDED
+        }
+        let b = s.value.bindings.copy() else { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED }
+        let bytes = match loaded_chunk_nbt(b, world, x, z) {
+            ok(bytes) => bytes,
+            err(status) => { unsafe { _ = s.into_ptr() }; return status },
+        }
+        if bytes.len() > s.value.scratch_left {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_BUDGET_EXCEEDED
+        }
+        s.value.scratch_left -= bytes.len()
+        out = s.value.scratch_handle()
+        s.value.scratch.insert(out.raw, bytes)
+        unsafe { _ = s.into_ptr() }
+        return STATUS_OK
     }
 
     // A world's chunks keep four of vanilla's heightmaps; the two a chunk has while it generates
@@ -4003,7 +4379,7 @@ impl HostV1 for CoreHost {
     fn entity_set_velocity(mut self, ctx: CtxToken, entity: AbiHandle, velocity: Vec3) -> i32 {
         let valid = velocity.x.is_finite() and velocity.y.is_finite() and velocity.z.is_finite() and
             velocity.x.abs() <= MAX_MOB_SPEED and velocity.y.abs() <= MAX_MOB_SPEED and velocity.z.abs() <= MAX_MOB_SPEED
-        return self.order(entity, MobOrder.Velocity(velocity.x, velocity.y, velocity.z), valid, STATUS_UNSUPPORTED)
+        return self.order_entity_effect(entity, MobOrder.Velocity(velocity.x, velocity.y, velocity.z), valid)
     }
 
     fn mob_navigate(mut self, ctx: CtxToken, entity: AbiHandle, to: Vec3, speed: f64) -> i32 {
@@ -4043,19 +4419,25 @@ impl HostV1 for CoreHost {
         if self.goal_op() { return STATUS_WRONG_PHASE }
         var by: i32? = none
         if not attacker.is_null() {
-            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
+            let (mob, _) = self.mob_phase()
+            if mob {
+                by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
+            } else {
+                if let err(e) = self.region_entity(attacker, true) { return e }
+                by = some(i32.wrap(attacker.index()))
+            }
         }
         let name = self.entry_name(source, REGISTRY_DAMAGE_TYPE)
         let valid = name != none and amount.is_finite() and amount >= 0.0f32
         let named = name ?? String()
         let extra = named.len()
-        return self.order(entity, MobOrder.Hurt(named, amount, by), valid, STATUS_UNSUPPORTED, extra)
+        return self.order_entity_effect(entity, MobOrder.Hurt(named, amount, by), valid, extra)
     }
 
     fn entity_heal(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32) -> i32 {
         if self.goal_op() { return STATUS_WRONG_PHASE }
         let valid = amount.is_finite() and amount >= 0.0f32
-        return self.order(entity, MobOrder.Heal(amount), valid, STATUS_UNSUPPORTED)
+        return self.order_entity_effect(entity, MobOrder.Heal(amount), valid)
     }
 
     fn entity_add_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle, duration: i32, amplifier: i32, flags: u32) -> i32 {
@@ -4064,7 +4446,7 @@ impl HostV1 for CoreHost {
         let valid = name != none and (duration == -1 or duration >= 1) and amplifier >= 0 and amplifier <= 255 and flags < 8
         let named = name ?? String()
         let extra = named.len()
-        return self.order(entity, MobOrder.Effect(named, duration, amplifier, flags), valid, STATUS_UNSUPPORTED, extra)
+        return self.order_entity_effect(entity, MobOrder.Effect(named, duration, amplifier, flags), valid, extra)
     }
 
     fn entity_remove_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle) -> i32 {
@@ -4073,7 +4455,7 @@ impl HostV1 for CoreHost {
         let valid = name != none
         let named = name ?? String()
         let extra = named.len()
-        return self.order(entity, MobOrder.RemoveEffect(named), valid, STATUS_UNSUPPORTED, extra)
+        return self.order_entity_effect(entity, MobOrder.RemoveEffect(named), valid, extra)
     }
 
     fn world_play_sound(mut self, ctx: CtxToken, world: AbiHandle, sound: AbiHandle, at: Vec3, volume: f32, pitch: f32) -> i32 {

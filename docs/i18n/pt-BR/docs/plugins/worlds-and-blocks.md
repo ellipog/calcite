@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define blocos nas chamadas de região que não são de um provedor de [IA de mobs](providers.md#mob-ai), de [combate](providers.md#combat) ou de [regras de blocos](providers.md#block-rules). Uma [verificação de permissão](providers.md#permission-checks) não faz nenhuma das duas coisas, e ali essas chamadas retornam `wrong_phase`. Todas as outras chamadas de bloco, chunk, som e partícula retornam `unsupported`.
+O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define blocos nas chamadas de região que não são de um provedor de [IA de mobs](providers.md#mob-ai), de [combate](providers.md#combat) ou de [regras de blocos](providers.md#block-rules). Uma [verificação de permissão](providers.md#permission-checks) não faz nenhuma das duas coisas, e ali essas chamadas retornam `wrong_phase`.
 
 ## Mundos {#worlds}
 
@@ -65,8 +65,8 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_set(world, pos, state, flags)` | Define o estado de bloco em uma posição, como o `setBlock` do vanilla faz com `flags`, depois que a chamada dá certo. Veja [Quando os blocos são definidos](#when-blocks-are-set). | `bad_argument` para uma posição acima ou abaixo do mundo, um estado que não existe ou uma flag desconhecida. `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `budget_exceeded` ao passar de 32.768 blocos em uma chamada, contando os dos serviços dela. `stale_handle` para um mundo que não está carregado. `wrong_phase` em uma chamada `mob_ai`, `combat` ou `block_rules` ou na chamada de um provedor de permissões. |
 | `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. No máximo 4.096 blocos, como um cubo de 16 por 16 por 16. Cada bloco como `block_get` o lê. | `bad_argument` para mais de 4.096 blocos ou um lado invertido. `out_of_region` para outro mundo ou uma caixa que alcança um chunk fora da região que chama. `not_found`, sem ler nada, onde um chunk da caixa não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
 | `blocks_write(world, box, states, flags)` | Define todos os estados em uma caixa, na mesma ordem, cada um como `block_set` o define. No máximo 4.096 blocos. | `bad_argument` para mais de 4.096 blocos, um lado invertido ou estados que não têm 4 bytes por bloco. Qualquer recusa que `block_set` daria a um dos blocos recusa a caixa inteira, e nada é definido. |
-| `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `unsupported`. |
-| `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `unsupported`. |
+| `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `out_of_region`, `not_found`. |
+| `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`, `not_found`. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
 ## Quando os blocos são definidos {#when-blocks-are-set}
@@ -81,13 +81,13 @@ Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `unsupported`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `unsupported`. |
-| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `unsupported`. |
-| `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `unsupported`. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `out_of_region`, `not_found`. |
+| `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `out_of_region`, `not_found`. |
 
 `player_play_sound` e `player_particles` enviam só ao jogador escolhido, sem verificar a distância no servidor. As duas funções de partículas só aceitam tipos sem opções.
 
-Ainda não estão no host: `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
+As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador do chunk pode ser guardado entre chamadas. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).
