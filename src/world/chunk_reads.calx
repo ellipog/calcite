@@ -62,9 +62,13 @@ const THERE_AT: usize = 8
 const COUNT_AT: usize = 12
 const ASIDE_AT: usize = 13
 const ROUND_AT: usize = 14
+const BIG_AT: usize = 15
 const WAIT_K_AT: usize = 16
 const WAIT_L_AT: usize = 20
-const PENDING_AT: usize = 24
+const SMALL_INDEX_SLOTS: usize = 2048
+const SMALL_MAX: usize = 1024
+const SMALL_INDEX_AT: usize = 24
+const PENDING_AT: usize = SMALL_INDEX_AT + SMALL_INDEX_SLOTS
 /// The tickets that can wait at once, each a chunk and level of its own: more chunks than any
 /// level reads in a tick. One past them is lost, which none's been (CAL-1058).
 pub const PENDING_MAX: usize = 8192
@@ -164,7 +168,7 @@ impl ChunkReads {
     /// Lookup slots for a region. Its tickets are recorded in the level's ordered queue.
     pub fn slots_only() -> ChunkReads {
         var buf = List<i64>()
-        for _ in 0..PENDING_AT {
+        for _ in 0..SMALL_INDEX_AT {
             buf.push(0)
         }
         let out = unsafe { ChunkReads { p: buf.as_mut_ptr(), buf: buf } }
@@ -355,7 +359,7 @@ impl ChunkReads {
     // other of its round, finds it, or the free slot it goes in, half of them at least being
     // free. Whether it waits.
     pub fn wait(self, k: i64, level: i32) -> bool {
-        if self.buf.len() == PENDING_AT {
+        if self.buf.len() == SMALL_INDEX_AT {
             return false
         }
         let lv = i64(level)
@@ -375,6 +379,54 @@ impl ChunkReads {
             }
             let n = usize.wrap(p.add(COUNT_AT).read())
             let round = p.add(ROUND_AT).read()
+            if p.add(BIG_AT).read() == 0 {
+                var h = small_index_of(k, level)
+                loop {
+                    let v = p.add(SMALL_INDEX_AT + h).read()
+                    if (v >> 32) != round or (v & 0xFFFFFFFF) == 0 {
+                        break
+                    }
+                    let at = PENDING_AT + 2 * (usize.wrap(v & 0xFFFFFFFF) - 1)
+                    if p.add(at).read() == k and p.add(at + 1).read() == lv {
+                        p.add(WAIT_K_AT + 3).write(p.add(WAIT_K_AT + 2).read())
+                        p.add(WAIT_K_AT + 2).write(p.add(WAIT_K_AT + 1).read())
+                        p.add(WAIT_K_AT + 1).write(p.add(WAIT_K_AT).read())
+                        p.add(WAIT_K_AT).write(k)
+                        p.add(WAIT_L_AT + 3).write(p.add(WAIT_L_AT + 2).read())
+                        p.add(WAIT_L_AT + 2).write(p.add(WAIT_L_AT + 1).read())
+                        p.add(WAIT_L_AT + 1).write(p.add(WAIT_L_AT).read())
+                        p.add(WAIT_L_AT).write(lv)
+                        return true
+                    }
+                    h = (h + 1) & (SMALL_INDEX_SLOTS - 1)
+                }
+                if n < SMALL_MAX {
+                    let at = PENDING_AT + 2 * n
+                    p.add(at).write(k)
+                    p.add(at + 1).write(lv)
+                    p.add(COUNT_AT).write(i64.wrap(n + 1))
+                    p.add(SMALL_INDEX_AT + h).write((round << 32) | i64.wrap(n + 1))
+                    p.add(WAIT_K_AT + 3).write(p.add(WAIT_K_AT + 2).read())
+                    p.add(WAIT_K_AT + 2).write(p.add(WAIT_K_AT + 1).read())
+                    p.add(WAIT_K_AT + 1).write(p.add(WAIT_K_AT).read())
+                    p.add(WAIT_K_AT).write(k)
+                    p.add(WAIT_L_AT + 3).write(p.add(WAIT_L_AT + 2).read())
+                    p.add(WAIT_L_AT + 2).write(p.add(WAIT_L_AT + 1).read())
+                    p.add(WAIT_L_AT + 1).write(p.add(WAIT_L_AT).read())
+                    p.add(WAIT_L_AT).write(lv)
+                    return true
+                }
+                // Spill the L1-resident small index into the full 16384-slot index.
+                p.add(BIG_AT).write(1)
+                for i in 0..n {
+                    let iat = PENDING_AT + 2 * i
+                    var bh = index_of(p.add(iat).read(), i32.wrap(p.add(iat + 1).read()))
+                    while (p.add(INDEX_AT + bh).read() >> 32) == round {
+                        bh = (bh + 1) & (INDEX_SLOTS - 1)
+                    }
+                    p.add(INDEX_AT + bh).write((round << 32) | i64.wrap(i + 1))
+                }
+            }
             var h = index_of(k, level)
             loop {
                 let v = p.add(INDEX_AT + h).read()
@@ -423,8 +475,12 @@ impl ChunkReads {
                 self.p.add(WAIT_K_AT + i).write(NO_CHUNK)
                 self.p.add(WAIT_L_AT + i).write(EMPTY)
             }
+            self.p.add(BIG_AT).write(0)
             let round = self.p.add(ROUND_AT).read()
             if round >= ROUNDS {
+                for i in 0..SMALL_INDEX_SLOTS {
+                    self.p.add(SMALL_INDEX_AT + i).write(0)
+                }
                 for i in 0..INDEX_SLOTS {
                     self.p.add(INDEX_AT + i).write(0)
                 }
@@ -457,13 +513,25 @@ impl ChunkReads {
         unsafe {
             self.p.add(COUNT_AT).write(i64.wrap(n))
             let round = self.p.add(ROUND_AT).read()
-            for i in 0..n {
-                let at = PENDING_AT + 2 * i
-                var h = index_of(self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read()))
-                while (self.p.add(INDEX_AT + h).read() >> 32) == round {
-                    h = (h + 1) & (INDEX_SLOTS - 1)
+            if n <= SMALL_MAX {
+                for i in 0..n {
+                    let at = PENDING_AT + 2 * i
+                    var h = small_index_of(self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read()))
+                    while (self.p.add(SMALL_INDEX_AT + h).read() >> 32) == round {
+                        h = (h + 1) & (SMALL_INDEX_SLOTS - 1)
+                    }
+                    self.p.add(SMALL_INDEX_AT + h).write((round << 32) | i64.wrap(i + 1))
                 }
-                self.p.add(INDEX_AT + h).write((round << 32) | i64.wrap(i + 1))
+            } else {
+                self.p.add(BIG_AT).write(1)
+                for i in 0..n {
+                    let at = PENDING_AT + 2 * i
+                    var h = index_of(self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read()))
+                    while (self.p.add(INDEX_AT + h).read() >> 32) == round {
+                        h = (h + 1) & (INDEX_SLOTS - 1)
+                    }
+                    self.p.add(INDEX_AT + h).write((round << 32) | i64.wrap(i + 1))
+                }
             }
         }
     }
@@ -479,7 +547,7 @@ impl ChunkReads {
 
     /// None wait any more, once the level's added them: the index's next round.
     pub fn taken(self) {
-        if self.buf.len() == PENDING_AT {
+        if self.buf.len() == SMALL_INDEX_AT {
             return
         }
         unsafe {
@@ -499,6 +567,11 @@ impl ChunkReads {
 }
 
 // The index slot a ticket's probe starts at: its chunk and level mixed, by Fibonacci hashing.
+fn small_index_of(k: i64, level: i32) -> usize {
+    let x = (u64.wrap(k) ^ (u64.wrap(i64(level)) << 56)).wrapping_mul(0x9E3779B97F4A7C15u64)
+    return usize.wrap(x >> 53) & (SMALL_INDEX_SLOTS - 1)
+}
+
 fn index_of(k: i64, level: i32) -> usize {
     let x = (u64.wrap(k) ^ (u64.wrap(i64(level)) << 56)).wrapping_mul(0x9E3779B97F4A7C15u64)
     return usize.wrap(x >> 50) & (INDEX_SLOTS - 1)
