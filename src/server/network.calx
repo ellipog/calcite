@@ -207,10 +207,10 @@ import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
-import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
-import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_INTERACT, ENTITY_TICK, EntityAsk}
+import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
@@ -28151,7 +28151,7 @@ impl Network {
     // lent to read (CAL-2160, D2371): what it answered, or none where the call failed, was
     // skipped or its plugin is off. What the call brings about is queued in the level at
     // `generation` + 1.
-    fn call_back(mut self, d: usize, caller: (u32, u64, u32), bit: u32, rest: List<u8>, cx: i32, cz: i32, generation: u32) -> List<u8>? {
+    fn call_back(mut self, d: usize, caller: (u32, u64, u32), bit: u32, rest: List<u8>, cx: i32, cz: i32, generation: u32, allow_draws: bool = true) -> List<u8>? {
         if self.driver.value == none { return none }
         let frame = self.callback_frame()
         let (plugin, handle, _) = caller
@@ -28162,7 +28162,7 @@ impl Network {
         let outer = self.levels[d].queue.generation
         self.levels[d].queue.generation = generation + 1
         let entities = self.region_entities_view(frame.owners.copy(), frame.worlds.value[d].0)
-        let draws = self.lend_draws()
+        let draws: EntityDraws? = if allow_draws { some(self.lend_draws()) } else { none }
         var drawn: EntityDraws? = none
         var answer: List<u8>? = none
         if let dr = mut self.driver.value {
@@ -28171,7 +28171,7 @@ impl Network {
             dr.host.bindings.profiles = some(frame.profiles.copy())
             dr.host.bindings.online = some(frame.directory.copy())
             dr.host.bindings.region_entities = some(entities)
-            dr.host.bindings.draws = some(draws)
+            dr.host.bindings.draws = draws
             dr.host.bindings.region_world = frame.worlds.value[d].0
             dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
             dr.host.bindings.blocks = some(lent)
@@ -28304,12 +28304,69 @@ impl Network {
     fn entity_callbacks(mut self, d: usize, asks: List<EntityAsk>) {
         for ask in asks {
             let caller = self.callback_caller(REGISTRY_ENTITY_TYPE, u32.wrap(ask.kind)) else continue
-            if caller.2 & ENTITY_TICK == 0 { continue }
             let world = self.plugin_world_handle(d)
-            let rest = EntityTickCall { entity: mob_handle(ask.id), world: world, x: ask.x, y: ask.y, z: ask.z, ticks: ask.ticks }.encode()
-            _ = self.call_back(d, caller, ENTITY_TICK, rest, i32.saturate(ask.x.floor()) >> 4, i32.saturate(ask.z.floor()) >> 4, 0)
+            let entity = mob_handle(ask.id)
+            if caller.2 & ENTITY_TICK != 0 {
+                let rest = EntityTickCall { entity: entity, world: world, x: ask.x, y: ask.y, z: ask.z, ticks: ask.ticks }.encode()
+                _ = self.call_back(d, caller, ENTITY_TICK, rest, i32.saturate(ask.x.floor()) >> 4, i32.saturate(ask.z.floor()) >> 4, 0)
+            }
+            if caller.2 & ENTITY_PHYSICS != 0 { self.custom_physics(d, ask.id, caller, entity, world) }
+            if caller.2 & ENTITY_COLLIDE != 0 { self.custom_overlaps(d, ask.id, caller, entity, world) }
         }
         self.drain_queue(d)
+    }
+
+    fn custom_physics(mut self, d: usize, id: i32, caller: (u32, u64, u32), entity: u64, world: u64) {
+        let (b, _, _, _, _) = self.entities[d]!.list.interaction_entity(id) else return
+        let rest = EntityPhysicsCall { entity: entity, world: world, x: b.x, y: b.y, z: b.z, vx: b.vx, vy: b.vy, vz: b.vz, flags: if b.on_ground { 1 } else { 0 } }.encode()
+        let out = self.call_back(d, caller, ENTITY_PHYSICS, rest, mth_floor(b.x) >> 4, mth_floor(b.z) >> 4, 0, false) else return
+        let (vx, vy, vz) = move_answer(out, []) else return
+        let shared = self.levels[d].shared_env() else return
+        if self.item_facts == none { return }
+        let m = self.movement.take() else return
+        let t = self.item_facts.take()!
+        if let es = mut self.entities[d] {
+            if let taken = es.list.lend_custom(id) {
+                var c = taken
+                c.body.no_physics = false
+                let moved = c.body.collide_move(shared.value.facts, m, t, self.levels[d], vx, vy, vz)
+                c.body.no_physics = true
+                if let hit = moved {
+                    c.body.vx = if hit.x_hit { 0.0 } else { vx }
+                    c.body.vy = if hit.vertically { 0.0 } else { vy }
+                    c.body.vz = if hit.z_hit { 0.0 } else { vz }
+                }
+                es.list.give_back_custom(c)
+            }
+        }
+        self.movement = some(m)
+        self.item_facts = some(t)
+    }
+
+    fn custom_overlaps(mut self, d: usize, id: i32, caller: (u32, u64, u32), entity: u64, world: u64) {
+        let (b, _, _, _, _) = self.entities[d]!.list.interaction_entity(id) else return
+        let area = b.bounding_box()
+        let frame = self.callback_frame()
+        var ids = self.entities[d]!.list.in_box_order(area, true)
+        ids.sort()
+        var last = id
+        for other in ids {
+            if other == id or other == last { continue }
+            last = other
+            var target: EntitySnapshot? = none
+            if let slot = self.player_slot(d, other) {
+                let (box, _, _) = self.player_box(slot) else continue
+                if not box.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) { continue }
+                for p in frame.directory.value {
+                    if p.entity_id == other and not p.removed { target = some(p.snapshot); break }
+                }
+            } else if let seen = self.interaction_snapshot(d, other, frame.owners.copy()) {
+                target = some(seen.snapshot)
+            }
+            let it = target.take() else continue
+            let rest = EntityCollideCall { entity: entity, world: world, other: it.entity, other_kind: it.kind }.encode()
+            _ = self.call_back(d, caller, ENTITY_COLLIDE, rest, mth_floor(b.x) >> 4, mth_floor(b.z) >> 4, 0, false)
+        }
     }
 
     // Counts `combat` calls from 0 again where the game time has moved on since the last, so a
@@ -28679,8 +28736,12 @@ impl Network {
     // The combat frame of the level `d` and the chain the `combat` op `op` calls there for a hit on
     // a player, as `combat_chain`, none where it calls none (CAL-2186).
     fn player_chain(self, d: usize, op: u32) -> (CombatFrame, List<(usize, u64)>)? {
-        if self.combat_frames.is_empty() { return none }
         let kind = self.combat_player else return none
+        return self.combat_chain_for(d, kind, op)
+    }
+
+    fn combat_chain_for(self, d: usize, kind: u32, op: u32) -> (CombatFrame, List<(usize, u64)>)? {
+        if self.combat_frames.is_empty() { return none }
         if d >= self.levels.len() or not self.levels[d].combat_claims.asks(kind, op) { return none }
         var found: CombatFrame? = none
         if let frame = self.combat_frames.find(d) {
@@ -28721,13 +28782,16 @@ impl Network {
     // What the `combat` op `op` of the chain `chain` answers of a hit on the player `con`, whose
     // entity handle is `entity`, with `input` (CAL-2186), as `combat_call`.
     fn player_combat_call(mut self, con: Connection, frame: CombatFrame, chain: List<(usize, u64)>, op: u32, entity: u64, input: List<u8>) -> List<u8>? {
-        let d = con.player.dim
+        return self.combat_for(con.player.dim, con.player.x, con.player.z, frame, chain, op, entity, input)
+    }
+
+    fn combat_for(mut self, d: usize, x: f64, z: f64, frame: CombatFrame, chain: List<(usize, u64)>, op: u32, entity: u64, input: List<u8>) -> List<u8>? {
         self.combat_clock()
         let at = CombatAt { lent: LentLevel.of(self.levels, d), d: d, seed: u64.wrap(self.world.seed), time: self.world.game_time, n: self.combat_calls }
         self.combat_calls += 1
         var answer: List<u8>? = none
         if let dr = mut self.driver.value {
-            answer = combat_call(mut dr, frame, at, chain, op, entity, con.player.x, con.player.z, input)
+            answer = combat_call(mut dr, frame, at, chain, op, entity, x, z, input)
         }
         return answer
     }
@@ -93319,6 +93383,7 @@ impl Network {
             return true
         }
         if not es.list.is_mob(id) {
+            if self.driver.value != none and es.list.custom_takes_hurt(id) { return self.attack_unhurt(mut con, d, es, id, false) }
             let stand = es.list.is_stand(id)
             let body = if es.list.is_orb(id) {
                 es.list.orb(id).body.copy()
@@ -93786,6 +93851,7 @@ impl Network {
             return true
         }
         let placed = all.list.placed(id)
+        let custom = all.list.custom_takes_hurt(id)
         self.put_entities(d, all)
         let strength = strength_scale(con)
         let held = weapon_item(con)
@@ -93846,7 +93912,19 @@ impl Network {
                 }
                 self.put_entities(d, entities)
             }
-            self.player_sound(d, con, "entity.player.attack.nodamage")
+            var hurt = false
+            if custom {
+                let who = player_id(con)
+                let attacker = con.player.entity_id
+                let damage = Damage { kind: attack_kind, cause: attacker, direct: attacker, at: some((con.player.x, con.player.y, con.player.z)), player: some((who.most, who.least)), creative: con.player.abilities.instabuild }
+                let lent = self.lend_player(con)
+                let targets = self.take_entities(d)
+                let (back, did) = self.hurt_custom(targets, d, id, damage, base + magic)
+                self.put_entities(d, back)
+                self.take_lent(mut con, lent)
+                hurt = did
+            }
+            self.player_sound(d, con, if hurt { "entity.player.attack.weak" } else { "entity.player.attack.nodamage" })
             self.send_level_events_with(d, mut con)
         }
         // `postPiercingAttack`, the end of `Player.attack` (CAL-493).
@@ -116234,6 +116312,7 @@ impl Network {
     // An arrow, a thrown item and a falling block have their motion sent, `Projectile.hurtServer`
     // and `FallingBlockEntity.hurtServer`, but none of them takes it, nor does anything else.
     fn damage_unliving(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32, breaker: usize?) -> (LevelEntities, bool) {
+        if es.list.custom_takes_hurt(id) { return self.hurt_custom(es, d, id, source, amount) }
         var all = es
         if all.list.is_item(id) {
             if source.mob_cause() and not self.world.mob_griefing {
@@ -116326,6 +116405,58 @@ impl Network {
             all.list.projectile_hurt(id)
         }
         return (all, false)
+    }
+
+    fn hurt_custom(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32) -> (LevelEntities, bool) {
+        var all = es
+        let types = self.damage_types() else return (all, false)
+        if source.kind < 0 { return (all, false) }
+        let taken = all.list.lend_custom(id) else return (all, false)
+        let b = taken.body.copy()
+        let last = taken.last_hurt
+        let cooldown = if let time = b.extras.find("invulnerable_time") { time.number_int() ?? 0 } else { 0 }
+        let kind = u32.wrap(taken.kind)
+        all.list.give_back_custom(taken)
+        if b.invulnerable and not source.creative and not types.is(source.kind, BYPASSES_INVULNERABILITY) { return (all, false) }
+        let caller = self.callback_caller(REGISTRY_ENTITY_TYPE, kind) else return (all, false)
+        if caller.2 & ENTITY_HURT == 0 { return (all, false) }
+        self.put_entities(d, all)
+        let live = self.interaction_snapshot(d, id, none) else return (self.take_entities(d), false)
+        let entity = live.snapshot.entity
+        let hit = if amount.is_finite() { amount.max(0.0f32) } else { f32.MAX }
+        var cooled = cooldown_rule(hit, last, cooldown, types.is(source.kind, BYPASSES_COOLDOWN))
+        if let (frame, chain) = self.combat_chain_for(d, kind, COMBAT_COOLDOWN) {
+            let input = cooldown_input(live.snapshot, hit_source(frame, source, types), hit, last, cooldown)
+            if let out = self.combat_for(d, b.x, b.z, frame, chain, COMBAT_COOLDOWN, entity, input) {
+                cooled = cooldown_answer(out, hit, last) ?? cooled
+            }
+        }
+        if cooled.0 == HIT_IGNORE { return (self.take_entities(d), false) }
+        var dealt = if cooled.0 == HIT_FULL { hit } else { hit - last }
+        if let (frame, chain) = self.combat_chain_for(d, kind, COMBAT_DAMAGE) {
+            let input = damage_input(live.snapshot, hit_source(frame, source, types), Reductions.of(dealt, types, source.kind))
+            if let out = self.combat_for(d, b.x, b.z, frame, chain, COMBAT_DAMAGE, entity, input) {
+                dealt = damage_answer(out) ?? dealt
+            }
+        }
+        let attacker = if source.cause < 0 { 0u64 } else { self.entity_interact_handle(source.cause) ?? 0 }
+        let rest = EntityHurtCall { entity: entity, world: live.world, damage_type: entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(source.kind)).raw, attacker: attacker, amount: dealt }.encode()
+        let generation = self.levels[d].queue.generation
+        let answer = self.call_back(d, caller, ENTITY_HURT, rest, mth_floor(b.x) >> 4, mth_floor(b.z) >> 4, generation, false)
+        var back = self.take_entities(d)
+        let hurt = if let bytes = answer { answered_handled(bytes) } else { false }
+        if hurt {
+            if let before = back.list.lend_custom(id) {
+                var c = before
+                c.last_hurt = hit
+                if cooled.0 == HIT_FULL {
+                    if cooled.1 > 0 { c.body.extras.insert(String("invulnerable_time"), Tag.Int(cooled.1)) }
+                    else { _ = c.body.extras.remove("invulnerable_time") }
+                }
+                back.list.give_back_custom(c)
+            }
+        }
+        return (back, hurt)
     }
 
     // `hurtServer` of what a projectile hit that `is_unliving_target` names, `id` of the level
