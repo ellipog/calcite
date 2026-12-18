@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 1u
 #define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 190u
+#define CALCITE_V1_FN_COUNT 198u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -859,6 +859,21 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, attacker) == 24, "Cal
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, amount) == 32, "CalciteV1EntityHurtCall.amount is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, reserved) == 36, "CalciteV1EntityHurtCall.reserved is at 36");
 
+/* A loaded world's real border. */
+typedef struct CalciteV1WorldBorderState {
+    double center_x;
+    double center_z;
+    double diameter;
+    double target;
+    int64_t remaining_ticks;
+} CalciteV1WorldBorderState;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1WorldBorderState) == 40, "CalciteV1WorldBorderState is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldBorderState, center_x) == 0, "CalciteV1WorldBorderState.center_x is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldBorderState, center_z) == 8, "CalciteV1WorldBorderState.center_z is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldBorderState, diameter) == 16, "CalciteV1WorldBorderState.diameter is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldBorderState, target) == 24, "CalciteV1WorldBorderState.target is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldBorderState, remaining_ticks) == 32, "CalciteV1WorldBorderState.remaining_ticks is at 32");
+
 /* What a hit's damage came from, as `combat` ops get it. */
 typedef struct CalciteV1DamageSource {
     uint64_t damage_type;
@@ -1264,6 +1279,14 @@ typedef struct CalciteHostV1 {
     int32_t (*player_food)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_food)(void* host, uint64_t ctx, uint64_t player, int32_t food, float saturation);
     int32_t (*player_open_book)(void* host, uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+    int32_t (*world_border)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_set_border_size)(void* host, uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+    int32_t (*world_set_border_center)(void* host, uint64_t ctx, uint64_t world, double x, double z);
+    int32_t (*world_set_pvp)(void* host, uint64_t ctx, uint64_t world, uint32_t enabled);
+    int32_t (*world_set_spawning)(void* host, uint64_t ctx, uint64_t world, uint32_t enabled);
+    int32_t (*world_set_difficulty)(void* host, uint64_t ctx, uint64_t world, int32_t difficulty);
+    int32_t (*world_set_time)(void* host, uint64_t ctx, uint64_t world, int32_t ticks);
+    int32_t (*world_set_weather)(void* host, uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2015,6 +2038,28 @@ CALCITE_V1_IMPORT("player_set_food") int32_t calcite_v1_player_set_food(uint64_t
  * The client sends no page-turn or close event. (ID 189)
  */
 CALCITE_V1_IMPORT("player_open_book") int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
+/* Reads the real border of a loaded world, including accepted changes queued in this call. (ID
+ * 190)
+ */
+CALCITE_V1_IMPORT("world_border") int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Queues a change to the real border diameter, applied at the tick barrier after a successful
+ * call. (ID 191)
+ */
+CALCITE_V1_IMPORT("world_set_border_size") int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+/* Queues a change to the real border center, applied at the tick barrier after a successful call.
+ * (ID 192)
+ */
+CALCITE_V1_IMPORT("world_set_border_center") int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
+/* Queues the selected world's player-versus-player combat toggle at the tick barrier. (ID 193) */
+CALCITE_V1_IMPORT("world_set_pvp") int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
+/* Queues the selected world's spawn_mobs rule override at the tick barrier. (ID 194) */
+CALCITE_V1_IMPORT("world_set_spawning") int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
+/* Sets the selected world's difficulty. Applied at the tick barrier. (ID 195) */
+CALCITE_V1_IMPORT("world_set_difficulty") int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
+/* Sets the selected world's default clock. Applied at the tick barrier. (ID 196) */
+CALCITE_V1_IMPORT("world_set_time") int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
+/* Sets the selected world's weather. Applied at the tick barrier. (ID 197) */
+CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

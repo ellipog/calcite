@@ -761,6 +761,18 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
 
+### WorldBorderState
+
+A loaded world's real border. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Center X in blocks. |
+| `center_z` | `f64` | 8 | Center Z in blocks. |
+| `diameter` | `f64` | 16 | Current diameter in blocks. |
+| `target` | `f64` | 24 | Target diameter in blocks. |
+| `remaining_ticks` | `i64` | 32 | Ticks remaining in the current transition, or zero. |
+
 ### DamageSource
 
 What a hit's damage came from, as `combat` ops get it. 56 bytes, aligned to 8.

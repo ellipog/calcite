@@ -22,6 +22,7 @@ import plugin.abi_v1.{Abilities, EntitySnapshot, FoodStatus, HANDLE_PLAYER, Merc
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
+import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{PROVIDER_TRADES}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
@@ -706,7 +707,35 @@ pub fn auth_decision(accept: bool, bytes: List<u8>) -> AuthDecision ! i32 {
     return AuthDecision.Accept(GameProfile { id: ProfileId.from_ints(id), name: name.copy(), properties: properties })
 }
 
+pub enum WorldChange {
+    Size(f64, i32)
+    Center(f64, f64)
+    Pvp(bool)
+    Spawning(bool)
+    Difficulty(i32)
+    Time(i32)
+    Weather(i32, i32)
+}
+
+impl WorldChange {
+    fn project(self, border: mut WorldBorderState) {
+        match self {
+            WorldChange.Size(diameter, ticks) => {
+                border.target = diameter
+                border.remaining_ticks = if diameter == border.diameter { 0 } else { i64(ticks) }
+                if ticks == 0 { border.diameter = diameter }
+            },
+            WorldChange.Center(x, z) => {
+                border.center_x = x
+                border.center_z = z
+            },
+            _ => {},
+        }
+    }
+}
+
 pub struct Effects {
+    pub world_changes: List<(u64, WorldChange)> = []
     pub world_opens: List<OpenRequest> = []
     pub world_unloads: List<(u64, bool)> = []
     pub sections: SectionEdits = SectionEdits()
@@ -1021,6 +1050,10 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub world_borders: Shared<Map<u64, WorldBorderState>>? = none
+    pub world_clocks: Shared<Map<u64, bool>>? = none
+    pub world_weather: Shared<Map<u64, bool>>? = none
+    pub world_borders_read_only: bool = false
     pub dynamic_worlds_refusal: String? = none
     pub world_opens: Shared<WorldOpens>? = none
     pub world_unloads: Shared<Map<u64, i32>>? = none
@@ -1891,6 +1924,55 @@ impl CoreHost {
             e.value.actions.replace(data)
         }
         return leave(s, e, status)
+    }
+
+    fn border_view(self, world: AbiHandle, write: bool) -> WorldBorderState ! i32 {
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var view: WorldBorderState? = none
+        if let b = s.value.bindings {
+            if b.subject == none and not b.serving and not (write and b.world_borders_read_only) {
+                if let borders = b.world_borders {
+                    status = STATUS_BAD_HANDLE
+                    if world.is(HANDLE_WORLD) {
+                        status = STATUS_STALE_HANDLE
+                        view = borders.value.get(world.raw)
+                    }
+                }
+            }
+        }
+        if not write and s.value.effects != 0 {
+            if let border = mut view {
+                let e = s.value.changes()
+                for (raw, change) in e.value.world_changes {
+                    if raw == world.raw { change.project(mut border) }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let border = view else fail status
+        return border
+    }
+
+    fn keep_world_change(self, world: AbiHandle, change: WorldChange) -> i32 {
+        if let err(status) = self.border_view(world, true) { return status }
+        var s = unsafe { state_at(self.state) }
+        let supported = if let b = s.value.bindings {
+            match change {
+                WorldChange.Time(_) => if let clocks = b.world_clocks { clocks.value.get(world.raw) ?? false } else { false },
+                WorldChange.Weather(_, _) => if let weather = b.world_weather { weather.value.get(world.raw) ?? false } else { false },
+                _ => true,
+            }
+        } else { false }
+        if not supported {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_UNSUPPORTED
+        }
+        if not s.value.reserve(48) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.world_changes.push((world.raw, change))
+        return leave(s, e, STATUS_OK)
     }
 
     fn worlds(self) -> Shared<List<(u64, String)>>? {
@@ -4390,6 +4472,47 @@ impl HostV1 for CoreHost {
 
     fn player_particles(mut self, ctx: CtxToken, player: AbiHandle, particle: AbiHandle, at: Vec3, spread: Vec3, count: i32, speed: f32) -> i32 {
         return self.queue_particles(some(player), AbiHandle { raw: 0 }, particle, at, spread, count, speed)
+    }
+
+    fn world_border(mut self, ctx: CtxToken, world: AbiHandle, out: mut WorldBorderState) -> i32 {
+        match self.border_view(world, false) {
+            ok(border) => out = border,
+            err(status) => return status,
+        }
+        return STATUS_OK
+    }
+
+    fn world_set_border_size(mut self, ctx: CtxToken, world: AbiHandle, diameter: f64, ticks: i32) -> i32 {
+        if not diameter.is_finite() or diameter < 1.0 or diameter > 59999968.0 or ticks < 0 { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Size(diameter, ticks))
+    }
+
+    fn world_set_border_center(mut self, ctx: CtxToken, world: AbiHandle, x: f64, z: f64) -> i32 {
+        if not x.is_finite() or not z.is_finite() or x.abs() > 29999984.0 or z.abs() > 29999984.0 { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Center(x, z))
+    }
+
+    fn world_set_pvp(mut self, ctx: CtxToken, world: AbiHandle, enabled: bool) -> i32 {
+        return self.keep_world_change(world, WorldChange.Pvp(enabled))
+    }
+
+    fn world_set_spawning(mut self, ctx: CtxToken, world: AbiHandle, enabled: bool) -> i32 {
+        return self.keep_world_change(world, WorldChange.Spawning(enabled))
+    }
+
+    fn world_set_difficulty(mut self, ctx: CtxToken, world: AbiHandle, difficulty: i32) -> i32 {
+        if difficulty < 0 or difficulty > 3 { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Difficulty(difficulty))
+    }
+
+    fn world_set_time(mut self, ctx: CtxToken, world: AbiHandle, ticks: i32) -> i32 {
+        if ticks < 0 { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Time(ticks))
+    }
+
+    fn world_set_weather(mut self, ctx: CtxToken, world: AbiHandle, weather: i32, ticks: i32) -> i32 {
+        if weather < 0 or weather > 2 or ticks <= 0 { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Weather(weather, ticks))
     }
 
     fn world_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
