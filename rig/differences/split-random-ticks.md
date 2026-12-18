@@ -12,9 +12,16 @@ random streams. Later chunks see terrain effects from earlier chunks.
 
 **Calcite:** WHOLE keeps that behavior. With `--live-region-actors` and multiple
 owners in a dimension, eligible chunks use streams seeded by world, dimension,
-tick, and owner. Owners preserve chunk order within their turn and publish
-staged edits in owner order. The coordinator then ticks the halo, unsupported,
-and failed chunks. Plugins and RNG tapes keep the serial path.
+tick, and owner. An unsupported state does not exclude a chunk. At the first
+unsupported hit, the worker records the position, state, and consumed
+block-position draw, then stops that owner's turn. After the successful worker
+prefixes publish in owner order, the coordinator replays the recorded position
+through the ordinary random-tick step against live terrain. It then finishes
+that owner's chunk and remaining chunks with the same streams. Later hits can
+observe a replayed hit's edits, including changes to which sections tick, so
+the worker does not run them speculatively. These continuations run in owner
+and hit order. Chunks without an owned halo and failed trials still run on the
+coordinator after the continuations. Plugins and RNG tapes keep the serial path.
 
 **Why:** [D2486](../../docs/decisions.md) uses lent state as allowed by D52.
 Different draws and publication order can change terrain and later events,

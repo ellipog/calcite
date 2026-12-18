@@ -175,7 +175,7 @@ import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, c
 import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
@@ -226,7 +226,7 @@ import std.env.{args as program_args, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
-import std.time.{Instant, Timestamp}
+import std.time.{Instant, ThreadClock, Timestamp}
 import std.panic.{pop_context, push_context_values}
 import storage.entities.{logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
@@ -3251,6 +3251,42 @@ struct ActiveLocated {
     entry: LocatedEntry
 }
 
+struct WaveTiming {
+    start: u64
+    end: u64
+    cpu: u64
+}
+
+struct WaveAudit {
+    waves: usize = 0
+    turns: usize = 0
+    dispatch: u64 = 0
+    start: u64 = 0
+    latest_start: u64 = 0
+    wall: u64 = 0
+    cpu: u64 = 0
+    join: u64 = 0
+}
+
+impl WaveAudit {
+    fn note(mut self, wave: List<WaveTiming>, dispatch: u64) {
+        self.waves += 1
+        self.turns += wave.len()
+        self.dispatch += dispatch
+        var latest_start = 0u64
+        var last = 0u64
+        for timing in wave {
+            self.start += timing.start
+            self.cpu += timing.cpu
+            self.wall += timing.end - timing.start
+            latest_start = latest_start.max(timing.start)
+            last = last.max(timing.end)
+        }
+        self.latest_start += latest_start
+        self.join += dispatch - last
+    }
+}
+
 struct MobTurn {
     at: usize = 0
     list: Box<Entities> = Box(Entities())
@@ -3258,6 +3294,7 @@ struct MobTurn {
     players: List<Follower> = List<Follower>()
     sample: (i32, i32, i32)? = none
     elapsed: u64 = 0
+    audit: WaveTiming? = none
 }
 
 impl MobTurn {
@@ -3285,24 +3322,91 @@ struct WeatherTurn {
     loan: TerrainLoan? = none
     view_ready: bool = false
     failed: bool = false
+    deferred: (usize, DeferredWeatherHit)? = none
 }
 
 impl WeatherTurn {
     fn run(mut self, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, value: i32) {
         self.failed = false
+        self.deferred = none
         if self.chunks.is_empty() { return }
         if let level = mut self.level {
             var random = BlockRandom { value: value }
-            for pos in self.chunks {
-                if not level.value.trial_chunk_weather(pos, speed, precipitation, ticks, env, climate, mut random) {
+            for (i, pos) in self.chunks.enumerate() {
+                var deferred: DeferredWeatherHit? = none
+                if not level.value.trial_chunk_weather(pos, speed, precipitation, ticks, env, climate, mut random, mut deferred) {
                     self.failed = true
                     return
+                }
+                if let hit = deferred {
+                    self.deferred = some((i, hit))
+                    break
                 }
             }
             self.loan = some(level.value.take_terrain_trial())
             self.view_ready = not self.loan!.has_writes()
         }
     }
+}
+
+const MIN_WEATHER_DISPATCH_CHUNKS: usize = 8
+
+enum WeatherRoute {
+    NoOwner
+    Halo
+    Slot(usize)
+}
+
+struct WeatherAdmission {
+    owner_revision: u64
+    route: WeatherRoute
+    revisions: [u64; 9]? = none
+    ready: bool = false
+}
+
+impl WeatherAdmission {
+    fn resolve_route(d: usize, pos: ChunkPos, owners: Owners, slots: OpenHashMap<u32, usize>) -> WeatherRoute {
+        let owner = owners.of(d, pos.x, pos.z)
+        let slot = slots.get(owner) else return WeatherRoute.NoOwner
+        if not owners.owns_chunk_box(d, owner, pos.x - 1, pos.z - 1, pos.x + 1, pos.z + 1) {
+            return WeatherRoute.Halo
+        }
+        return WeatherRoute.Slot(slot)
+    }
+
+    fn check_ready(mut self, level: Level, pos: ChunkPos) {
+        var revisions = [0u64; 9]
+        var i = 0usize
+        for dx in -1..2 {
+            for dz in -1..2 {
+                revisions[i] = level.weather_chunk_revision(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack())
+                i += 1
+            }
+        }
+        if self.revisions == some(revisions) { return }
+        self.revisions = some(revisions)
+        self.ready = true
+        for dx in -1..2 {
+            for dz in -1..2 {
+                if not level.weather_chunk_ready(ChunkPos { x: pos.x + dx, z: pos.z + dz }) { self.ready = false }
+            }
+        }
+    }
+}
+
+@test
+fn weather_admission_owner_slot() {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var slots = OpenHashMap<u32, usize>()
+    slots.insert(1, 0)
+    assert(match WeatherAdmission.resolve_route(0, pos, Owners.whole(1), slots) {
+        WeatherRoute.Slot(0) => true,
+        _ => false,
+    })
+    assert(match WeatherAdmission.resolve_route(0, pos, Owners.whole(2), slots) {
+        WeatherRoute.NoOwner => true,
+        _ => false,
+    })
 }
 
 struct WeatherPlan {
@@ -3312,9 +3416,11 @@ struct WeatherPlan {
     owners: Shared<Owners>? = none
     turns: List<WeatherTurn> = []
     dispatch: List<usize?> = []
+    admission: OpenHashMap<i64, WeatherAdmission> = OpenHashMap<i64, WeatherAdmission>()
     fallback: usize = 0
     halo: usize = 0
     missing: usize = 0
+    no_owner: usize = 0
 }
 
 impl WeatherPlan {
@@ -3342,6 +3448,7 @@ struct SpawnTurn {
     random: TapedRandom
     errors: List<String> = []
     attempted: usize = 0
+    audit: WaveTiming? = none
 }
 
 impl SpawnTurn {
@@ -6500,6 +6607,8 @@ pub struct Network {
     live_actors: LiveActors? = none
     weather_plans: List<WeatherPlan?> = []
     weather_loan_audit: bool = false
+    spawn_wave_audit: WaveAudit = WaveAudit {}
+    mob_wave_audit: WaveAudit = WaveAudit {}
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -14019,6 +14128,16 @@ impl Network {
     pub fn tick_took(mut self, took: u64) {
         if self.weather_loan_audit and self.levels_ready and self.tallied {
             println("audit-weather-tick tick={self.ticks} wall={took}")
+            let spawn = self.spawn_wave_audit
+            let mob = self.mob_wave_audit
+            if spawn.waves > 0 {
+                println("audit-wave tick={self.ticks} kind=spawn waves={spawn.waves} turns={spawn.turns} dispatch={spawn.dispatch} ready={spawn.start} latest={spawn.latest_start} cpu={spawn.cpu} wall={spawn.wall} join={spawn.join}")
+            }
+            if mob.waves > 0 {
+                println("audit-wave tick={self.ticks} kind=mob waves={mob.waves} turns={mob.turns} dispatch={mob.dispatch} ready={mob.start} latest={mob.latest_start} cpu={mob.cpu} wall={mob.wall} join={mob.join}")
+            }
+            self.spawn_wave_audit = WaveAudit {}
+            self.mob_wave_audit = WaveAudit {}
         }
         self.perf_took(took)
         self.last_tick_took = took
@@ -20815,7 +20934,7 @@ impl Network {
             var block_random = self.world.dims[d].block_random
             let shared_env = self.levels[d].shared_env()
             let shared_climate = self.levels[d].shared_climate()
-            if self.live_actors != none and not taping and self.regions.entity_owners.regions_in(d).len() > 1 and not self.has_plugins() and self.levels[d].can_try_regional_weather() {
+            if ticking.value.len() >= MIN_WEATHER_DISPATCH_CHUNKS and self.live_actors != none and not taping and self.regions.entity_owners.regions_in(d).len() > 1 and not self.has_plugins() and self.levels[d].can_try_regional_weather() {
                 self.tick_regional_weather(d, ticking.copy(), speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
             } else {
                 for pos in ticking.value {
@@ -21553,25 +21672,44 @@ impl Network {
         self.put_entities(d, es)
         let natural = self.world.natural.take()!
         let mobs = self.world.mobs[d].copy()
-        loop {
+        let audit = self.weather_loan_audit and self.profiler.active
+        var completed = List<SpawnTurn>()
+        while not turns.is_empty() {
+            let ready = if audit { some(unsafe { Instant.now() }) } else { none }
             parallel for turn in mut turns {
+                let start = if audit { some(unsafe { Instant.now() }) } else { none }
+                let cpu = if audit { some(unsafe { ThreadClock.now() }) } else { none }
                 turn.run(natural, mobs, place)
+                if let at = start {
+                    let end = unsafe { Instant.now() }
+                    turn.audit = some(WaveTiming { start: at.nanos_since(ready!), end: end.nanos_since(ready!), cpu: unsafe { ThreadClock.now() }.nanos_since(cpu!) })
+                }
             }
-            var waiting = false
-            for turn in mut turns {
+            if let at = ready {
+                let elapsed = unsafe { Instant.now() }.nanos_since(at)
+                var each = List<WaveTiming>()
+                for turn in turns { each.push(turn.audit!) }
+                self.spawn_wave_audit.note(each, elapsed)
+            }
+            var waiting = List<SpawnTurn>()
+            turns.reverse()
+            while let pending = turns.pop() {
+                var turn = pending
                 self.levels[d].accept_mob_reads(turn.blocks.value)
                 if let ask = turn.ask.take() {
                     let answer = ask.resolve(mobs, mut self.levels[d])
                     if let chunk = mut turn.chunk {
                         chunk.resume(answer)
                     }
-                    waiting = true
+                    waiting.push(turn)
+                } else {
+                    completed.push(turn)
                 }
             }
-            if not waiting {
-                break
-            }
+            turns = waiting
         }
+        turns = completed
+        turns.sort_by(|a, b| a.slot.cmp(b.slot))
         self.world.natural = some(natural)
         self.living_facts = facts.value.living.copy()
         self.mob_facts = facts.value.mobs.copy()
@@ -22032,11 +22170,16 @@ impl Network {
     // (D338).
     fn tick_regional_weather(mut self, d: usize, ticking: Shared<List<ChunkPos>>, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
         let audit_start = unsafe { Instant.now() }
+        self.levels[d].track_weather_chunks()
         let owner_revision = self.regions.entity_owners_revision()
         let revisions = self.levels[d].weather_revisions()
         while self.weather_plans.len() <= d { self.weather_plans.push(none) }
         var plan = self.weather_plans[d].take() ?? WeatherPlan {}
-        if plan.owners == none or plan.owner_revision != owner_revision {
+        if plan.revisions == none or plan.revisions!.3 != revisions.3 {
+            plan.admission.clear()
+        }
+        let ownership_changed = plan.owners == none or plan.owner_revision != owner_revision
+        if ownership_changed {
             let owners = Shared(self.regions.entity_owners.copy())
             plan.turns.clear()
             for owner in owners.value.regions_in(d) {
@@ -22044,11 +22187,10 @@ impl Network {
             }
             plan.owners = some(owners)
             plan.owner_revision = owner_revision
-            plan.revisions = none
         }
         let owners = plan.owners.copy()!
         let admission_start = unsafe { Instant.now() }
-        let reused = plan.matches(owner_revision, revisions, ticking.value)
+        let reused = not ownership_changed and plan.matches(owner_revision, revisions, ticking.value)
         if not reused {
             var slots = OpenHashMap<u32, usize>()
             for i in 0..plan.turns.len() {
@@ -22061,43 +22203,54 @@ impl Network {
             plan.fallback = 0
             plan.halo = 0
             plan.missing = 0
-            var flat_supported: bool? = none
+            plan.no_owner = 0
+            if plan.admission.len() > ticking.value.len() * 2 { plan.admission.clear() }
             for pos in ticking.value {
                 plan.dispatch.push(none)
-                let owner = owners.value.of(d, pos.x, pos.z)
-                let slot = slots.get(owner) else {
-                    plan.fallback += 1
-                    continue
+                let k = pos.pack()
+                var entry = if let old = plan.admission.get(k) {
+                    old
+                } else {
+                    WeatherAdmission { owner_revision: owner_revision, route: WeatherAdmission.resolve_route(d, pos, owners.value, slots) }
                 }
-                if not owners.value.owns_chunk_box(d, owner, pos.x - 1, pos.z - 1, pos.x + 1, pos.z + 1) {
-                    plan.halo += 1
-                    plan.fallback += 1
-                    continue
+                if entry.owner_revision != owner_revision {
+                    entry.route = WeatherAdmission.resolve_route(d, pos, owners.value, slots)
+                    entry.owner_revision = owner_revision
                 }
-                var ready = true
-                for dx in -1..2 {
-                    for dz in -1..2 {
-                        if not self.levels[d].weather_chunk_ready(ChunkPos { x: pos.x + dx, z: pos.z + dz }) {
-                            ready = false
-                        }
-                    }
+                let slot = match entry.route {
+                    WeatherRoute.NoOwner => {
+                        plan.no_owner += 1
+                        plan.fallback += 1
+                        plan.admission.insert(k, entry)
+                        continue
+                    },
+                    WeatherRoute.Halo => {
+                        plan.halo += 1
+                        plan.fallback += 1
+                        plan.admission.insert(k, entry)
+                        continue
+                    },
+                    WeatherRoute.Slot(index) => index,
                 }
-                if not ready {
+                entry.check_ready(self.levels[d], pos)
+                if not entry.ready {
+                    plan.admission.insert(k, entry)
                     plan.missing += 1
                     plan.fallback += 1
                     continue
                 }
-                if let shared = env {
-                    if not self.levels[d].weather_chunk_supported(pos, shared.value.facts, mut flat_supported) {
-                        plan.fallback += 1
-                        continue
-                    }
-                }
+                plan.admission.insert(k, entry)
                 plan.turns[slot].chunks.push(pos)
                 plan.dispatch[plan.dispatch.len() - 1] = some(slot)
-                for dx in -1..2 {
-                    for dz in -1..2 {
-                        plan.turns[slot].keys.insert(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack())
+            }
+            if ticking.value.len() - plan.fallback >= MIN_WEATHER_DISPATCH_CHUNKS {
+                for turn in mut plan.turns {
+                    for pos in turn.chunks {
+                        for dx in -1..2 {
+                            for dz in -1..2 {
+                                turn.keys.insert(ChunkPos { x: pos.x + dx, z: pos.z + dz }.pack())
+                            }
+                        }
                     }
                 }
             }
@@ -22105,6 +22258,16 @@ impl Network {
             plan.ticking = some(ticking.copy())
         }
         let admission_end = unsafe { Instant.now() }
+        if self.weather_loan_audit {
+            println("audit-weather-rejections tick={self.ticks} dim={d} no_owner={plan.no_owner} halo={plan.halo} missing={plan.missing} admitted={ticking.value.len() - plan.fallback}")
+        }
+        if ticking.value.len() - plan.fallback < MIN_WEATHER_DISPATCH_CHUNKS {
+            for pos in ticking.value {
+                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random)
+            }
+            self.weather_plans[d] = some(plan)
+            return
+        }
         var alloc = admission_start.nanos_since(audit_start)
         var views = 0u64
         var new_levels = 0
@@ -22159,6 +22322,30 @@ impl Network {
             _ = self.end_block_navigation(d, navigation)
             self.flush_level_work(d)
         }
+        let audit_resume = unsafe { Instant.now() }
+        var deferred_owners = 0usize
+        var deferred_chunks = 0usize
+        for turn in mut plan.turns {
+            if let (i, hit) = turn.deferred {
+                deferred_owners += 1
+                deferred_chunks += turn.chunks.len() - i
+                let base = self.levels[d].lend_random()
+                let worker = mut turn.level else panic("deferred weather hit without a worker")
+                self.levels[d].give_back_random(worker.value.lend_random())
+                var random = BlockRandom { value: hit.draw }
+                if self.levels[d].full(hit.pos.chunk()) {
+                    let navigation = self.begin_block_navigation(d)
+                    self.levels[d].random_tick(ticks!, hit.pos.x, hit.pos.y, hit.pos.z)
+                    _ = self.end_block_navigation(d, navigation)
+                    self.flush_random_tick_work(d)
+                }
+                self.resume_chunk_random(d, turn.chunks[i], speed, ticks, env, mut random, hit.next_section, hit.next_roll)
+                for pos in turn.chunks[i + 1..] {
+                    self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut random)
+                }
+                self.levels[d].give_back_random(base)
+            }
+        }
         let audit_retry = unsafe { Instant.now() }
         var audit_fallback = plan.fallback
         for turn in plan.turns {
@@ -22174,6 +22361,7 @@ impl Network {
         }
         let audit_end = unsafe { Instant.now() }
         if self.weather_loan_audit {
+            println("audit-weather-deferred tick={self.ticks} dim={d} owners={deferred_owners} chunks={deferred_chunks} resume={audit_retry.nanos_since(audit_resume)}")
             println("audit-weather tick={self.ticks} dim={d} setup={audit_dispatch.nanos_since(audit_start)} admission={admission_end.nanos_since(admission_start)} alloc={alloc} views={views} dispatch={audit_join.nanos_since(audit_dispatch)} post={audit_retry.nanos_since(audit_join)} serial={audit_end.nanos_since(audit_retry)} chunks={ticking.value.len()} retry={audit_fallback} halo={plan.halo} missing={plan.missing} turns={plan.turns.len()} reused={if reused { 1 } else { 0 }} new_levels={new_levels} new_loans={new_loans}")
         }
         self.weather_plans[d] = some(plan)
@@ -22197,11 +22385,17 @@ impl Network {
                 }
             }
         }
-        var cur_sec: usize = 0
-        var cur_roll = 0
+        self.resume_chunk_random(d, pos, speed, ticks, shared_env, mut block_random, 0, 0)
+    }
+
+    fn resume_chunk_random(mut self, d: usize, pos: ChunkPos, speed: i32, ticks: RandomTicks?, shared_env: Shared<Env>?, block_random: mut BlockRandom, start_sec: usize, start_roll: i32) {
+        let k = pos.pack()
+        var cur_sec = start_sec
+        var cur_roll = start_roll
+        var deferred: DeferredWeatherHit? = none
         loop {
             let navigation = self.begin_block_navigation(d)
-            let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
+            let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll, mut deferred)
             _ = self.end_block_navigation(d, navigation)
             if tall_fallback {
                 var index: usize = 0
@@ -22212,7 +22406,7 @@ impl Network {
                         continue
                     }
                     for _ in 0..speed {
-                        let (x, y, z) = block_random.next_pos(min_x, bottom, min_z, 15)
+                        let (x, y, z) = block_random.next_pos(pos.x * 16, bottom, pos.z * 16, 15)
                         if let t = ticks {
                             let nav_fallback = self.begin_block_navigation(d)
                             self.levels[d].random_tick(t, x, y, z)
@@ -42294,8 +42488,24 @@ impl Network {
         if let turn = mut global {
             turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
+        let audit = self.weather_loan_audit and self.profiler.active
+        let wave_ready = if audit { some(unsafe { Instant.now() }) } else { none }
         parallel for turn in mut turns {
+            let start = if audit { some(unsafe { Instant.now() }) } else { none }
+            let cpu = if audit { some(unsafe { ThreadClock.now() }) } else { none }
             turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+            if let at = start {
+                let end = unsafe { Instant.now() }
+                turn.audit = some(WaveTiming { start: at.nanos_since(wave_ready!), end: end.nanos_since(wave_ready!), cpu: unsafe { ThreadClock.now() }.nanos_since(cpu!) })
+            }
+        }
+        if let at = wave_ready {
+            if not turns.is_empty() {
+                let elapsed = unsafe { Instant.now() }.nanos_since(at)
+                var each = List<WaveTiming>()
+                for turn in turns { each.push(turn.audit!) }
+                self.mob_wave_audit.note(each, elapsed)
+            }
         }
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
@@ -99646,6 +99856,10 @@ impl Network {
     }
 
     fn run_scheduled(mut self, now: u64) {
+        let audit = self.weather_loan_audit and self.profiler.active
+        let opened = if audit { some(unsafe { Instant.now() }) } else { none }
+        var packet_count = [0usize; 5]
+        var packet_work = [0u64; 5]
         self.clear_waypoint_defaults()
         while let s = self.scheduled.pop_first() {
             let id = s.conn.id()
@@ -99663,6 +99877,20 @@ impl Network {
             if self.connections[slot]!.registry_configuring {
                 if let Inbound.Play(_) = s.packet { continue }
             }
+            let packet_start = if audit { some(unsafe { Instant.now() }) } else { none }
+            let packet_type = if audit {
+                match s.packet {
+                    Inbound.Play(PlayIn.MovePlayerPos(_)) => 0usize,
+                    Inbound.Play(PlayIn.MovePlayerPosRot(_)) => 0,
+                    Inbound.Play(PlayIn.MovePlayerRot(_)) => 0,
+                    Inbound.Play(PlayIn.MovePlayerStatusOnly(_)) => 0,
+                    Inbound.Play(PlayIn.ClientTickEnd(_)) => 1,
+                    Inbound.Play(PlayIn.Chat(_)) => 2,
+                    Inbound.Play(PlayIn.UseItem(_)) => 3,
+                    Inbound.Play(PlayIn.UseItemOn(_)) => 3,
+                    _ => 4,
+                }
+            } else { 0 }
             if not self.has_pending_cleanup() {
                 if let Inbound.Play(p) = s.packet {
                     var handled = false
@@ -99674,6 +99902,10 @@ impl Network {
                     if handled {
                         if self.world.settings.rig_gate {
                             self.flush()
+                        }
+                        if let at = packet_start {
+                            packet_count[packet_type] += 1
+                            packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
                         }
                         continue
                     }
@@ -99797,10 +100029,18 @@ impl Network {
             if not is_play or not open or self.world.settings.rig_gate {
                 self.flush()
             }
+            if let at = packet_start {
+                packet_count[packet_type] += 1
+                packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
+            }
         }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         self.flush()
+        if let at = opened {
+            let elapsed = unsafe { Instant.now() }.nanos_since(at)
+            println("audit-packets tick={self.ticks} total={elapsed} move_n={packet_count[0]} move={packet_work[0]} tick_end_n={packet_count[1]} tick_end={packet_work[1]} chat_n={packet_count[2]} chat={packet_work[2]} use_n={packet_count[3]} use={packet_work[3]} other_n={packet_count[4]} other={packet_work[4]}")
+        }
     }
 
     // A task of the server's begun, a command a player sent or RCON's, each of which vanilla runs
