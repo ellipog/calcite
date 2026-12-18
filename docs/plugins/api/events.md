@@ -745,3 +745,18 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used, omitted for an attack. Optional. |
 | `hit` | `vec3` | no | The hit position relative to the entity, omitted for an attack. Optional. |
 | `secondary` | `bool` | no | Whether the player held sneak, omitted for an attack. Optional. |
+
+## player_death
+
+A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | Where they died. |
+| `drops` | `list:item` | yes | The inventory and equipment stacks they drop, in slot order. |
+| `xp` | `i32` | yes | The experience they drop. |

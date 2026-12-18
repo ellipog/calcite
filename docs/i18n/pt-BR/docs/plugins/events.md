@@ -195,6 +195,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`* |
+| `"player_death"` | não | `player`, `pos`, `drops`*, `xp`* |
 | `"player_chat"` | sim | `player`, `message`, `filter_mask`* |
 | `"command_preprocess"` | sim | `player`, `command`* |
 | `"player_interact_block"` | sim | `player`, `pos`, `face`, `hand`, `item` |
@@ -217,6 +218,8 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 `"command_preprocess"` também roda na instância global para comandos do console.
 
 `"player_respawn"` dispara antes que o servidor envie o pacote de renascimento, inclusive após os créditos do End. Um handler pode mudar `world` e `at` para esse renascimento sem mudar o ponto salvo. `"player_change_world"` dispara após o jogador entrar em outro mundo, inclusive ao renascer.
+
+`"player_death"` dispara quando um jogador morre, depois que os itens com Maldição do Desaparecimento somem e antes que qualquer coisa caia. `drops` são as pilhas do inventário e do equipamento que vão cair, na ordem dos slots, e `xp` é a experiência que vai ser solta; com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Substituir `drops` muda o que cai no chão: uma lista vazia não derruba nada, o que um plugin de túmulos pode usar depois de guardar os itens. Itens de outras tabelas de saque não estão em `drops`.
 
 ### Blocos, itens e inventários {#blocks-items-and-inventories}
 
@@ -287,6 +290,6 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O campo `inventory` é uma cópia somente para leitura, válida apenas durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Cancelar impede a abertura do menu e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

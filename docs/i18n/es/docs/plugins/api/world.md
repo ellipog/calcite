@@ -166,3 +166,157 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 | `world` | [`handle:world`](README.md#handles) | Identificador devuelto por `world_create`. |
 
 Resultado: [`enum:WorldOpenState`](types.md#worldopenstate). Resultado en la última barrera de tick.
+
+## world_border
+
+Lee el borde real de un mundo cargado, incluidos los cambios encolados en esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 190 | 1.1 | global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: [`layout:WorldBorderState`](types.md#worldborderstate). El estado del borde.
+
+## world_set_border_size
+
+Encola un cambio del diámetro del borde real para aplicarlo en la barrera del tick tras una llamada exitosa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 191 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `diameter` | `f64` | Diámetro objetivo en bloques, de 1 a 59999968. |
+| `ticks` | `i32` | Duración en ticks, o cero para un cambio inmediato. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_border_center
+
+Encola un cambio del centro del borde real para aplicarlo en la barrera del tick tras una llamada exitosa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 192 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `x` | `f64` | Centro X en bloques, entre -29999984 y 29999984. |
+| `z` | `f64` | Centro Z en bloques, entre -29999984 y 29999984. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_pvp
+
+Encola el ajuste de combate entre jugadores del mundo seleccionado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 193 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `enabled` | `bool` | Si está activado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_spawning
+
+Encola el ajuste de aparición de criaturas del mundo seleccionado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 194 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `enabled` | `bool` | Si está activado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_difficulty
+
+Establece la dificultad del mundo seleccionado. Se aplica en la barrera del tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 195 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `difficulty` | `i32` | 0 pacífico, 1 fácil, 2 normal o 3 difícil. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_time
+
+Establece el reloj predeterminado del mundo seleccionado. Se aplica en la barrera del tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 196 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `ticks` | `i32` | Ticks transcurridos no negativos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_weather
+
+Establece el clima del mundo seleccionado. Se aplica en la barrera del tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 197 | 1.1 | global | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `weather` | `i32` | 0 despejado, 1 lluvia o 2 tormenta. |
+| `ticks` | `i32` | Duración positiva en ticks. |
+
+Devuelve 0 si la operación se completa correctamente.

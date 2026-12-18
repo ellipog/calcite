@@ -166,3 +166,157 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 | `world` | [`handle:world`](README.md#handles) | `world_create` 返回的句柄。 |
 
 结果： [`enum:WorldOpenState`](types.md#worldopenstate). 最近一次 tick 屏障处的结果。
+
+## world_border
+
+读取已加载世界的真实边界，包括本次调用中已入队的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 190 | 1.1 | global | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： [`layout:WorldBorderState`](types.md#worldborderstate). 边界状态。
+
+## world_set_border_size
+
+将真实边界的直径更改加入队列，在调用成功后于刻屏障处应用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 191 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `diameter` | `f64` | 目标直径，单位为方块，范围为 1 至 59999968。 |
+| `ticks` | `i32` | 持续刻数，零表示立即更改。 |
+
+成功时返回 0。
+
+## world_set_border_center
+
+将真实边界的中心更改加入队列，在调用成功后于刻屏障处应用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 192 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `x` | `f64` | 中心 X 坐标，范围为 -29999984 至 29999984。 |
+| `z` | `f64` | 中心 Z 坐标，范围为 -29999984 至 29999984。 |
+
+成功时返回 0。
+
+## world_set_pvp
+
+将指定世界的玩家间战斗设置加入队列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 193 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `enabled` | `bool` | 是否启用。 |
+
+成功时返回 0。
+
+## world_set_spawning
+
+将指定世界的生物生成设置加入队列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 194 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `enabled` | `bool` | 是否启用。 |
+
+成功时返回 0。
+
+## world_set_difficulty
+
+设置指定世界的难度。 在刻屏障应用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 195 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `difficulty` | `i32` | 0 和平、1 简单、2 普通、3 困难。 |
+
+成功时返回 0。
+
+## world_set_time
+
+设置指定世界的默认时钟。 在刻屏障应用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 196 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `ticks` | `i32` | 非负的已过时钟刻数。 |
+
+成功时返回 0。
+
+## world_set_weather
+
+设置指定世界的天气。 在刻屏障应用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 197 | 1.1 | global | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `weather` | `i32` | 0 晴天、1 下雨、2 雷暴。 |
+| `ticks` | `i32` | 以刻为单位的正数时长。 |
+
+成功时返回 0。
