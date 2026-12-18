@@ -2559,6 +2559,7 @@ pub struct PluginHost {
     // replaying (CAL-1737), in a box of its own so the address `bindings.clocks` hands each call
     // stays put; none otherwise.
     clocks: Box<ClockTape>? = none
+    load_clocks: Box<ClockTape>? = none
     // The last tick's time, as `tick_time` was given it.
     tick_ns: u64 = 0
     // Live reloads (CAL-1734).
@@ -2700,6 +2701,7 @@ impl PluginHost {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
         }
+        host.setup_load_clocks(tape.records_load_clocks(), tape.take_load_clocks())
         if host.settings.dynamic_worlds_blocked_by_journal {
             host.bindings.dynamic_worlds_refusal = some(dynamic_worlds_need_journal_support(host.settings.locale))
         }
@@ -3762,6 +3764,27 @@ impl PluginHost {
 
     // --- What the clock decides of calls (CAL-1737) -------------------------------------------
 
+    fn setup_load_clocks(mut self, record: bool, replay: own List<u8>?) {
+        var tape = ClockTape.new()
+        if let bytes = replay {
+            tape.replay(bytes)
+        } else if record {
+            tape.record(false)
+        } else {
+            return
+        }
+        unsafe {
+            let p = Box(tape).into_ptr()
+            self.bindings.load_clocks = u64(p.addr())
+            self.load_clocks = some(p.to_box())
+        }
+    }
+
+    pub fn take_load_clocks(mut self) -> List<u8> {
+        let t = mut self.load_clocks else return []
+        return t.value.take()
+    }
+
     fn clock_tape(mut self) {
         if self.clocks != none { return }
         unsafe {
@@ -3813,17 +3836,27 @@ impl PluginHost {
     }
 
     pub fn clocks_damaged(self) -> bool {
-        let t = self.clocks else return false
-        return t.value.damaged()
+        if let t = self.load_clocks { if t.value.damaged() { return true } }
+        if let t = self.clocks { return t.value.damaged() }
+        return false
     }
 
     pub fn clocks_summary(self) -> (bool, u64, usize) {
-        let t = self.clocks else return (true, 0, 0)
-        return t.value.summary()
+        let (intact, missing, left) = if let t = self.clocks { t.value.summary() } else { (true, 0u64, 0usize) }
+        if let t = self.load_clocks {
+            let (load_intact, load_missing, load_left) = t.value.summary()
+            return (intact and load_intact, missing + load_missing, left + load_left)
+        }
+        return (intact, missing, left)
     }
 
     /// Takes over `from`'s tape, recording or replaying, as a host replacing it does.
     pub fn adopt_clocks(mut self, from: mut PluginHost) {
+        if self.load_clocks == none {
+            self.load_clocks = from.load_clocks.take()
+            self.bindings.load_clocks = from.bindings.load_clocks
+            from.bindings.load_clocks = 0
+        }
         self.clocks = from.clocks.take()
         self.bindings.clocks = from.bindings.clocks
         from.bindings.clocks = 0
@@ -6268,10 +6301,16 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
 /// stats with its self time: its wall time less that of the plugin calls nested in it, which the
 /// cell at `bindings.nest` gathers. Nothing here allocates (CAL-1733, D2317).
 fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, slot: usize, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool = true) -> Outcome {
+    let force = p.guard.forced_clock()
+    let taped = if budget == Budget.Load { call_begin(bindings.load_clocks, mut p.guard, force) } else { none }
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
     let out = invoke_backend(mut p, mut runtimes, bindings, handler, entry, scope, load, budget, kind, subject, input, statuses_fault)
+    if taped != none {
+        call_end(bindings.load_clocks, taped, p.guard)
+        p.guard.force_clock(none)
+    }
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
