@@ -192,8 +192,8 @@ The kinds of packet-only objects.
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
 | `hologram` | 2 | Lines of text floating at a position. |
 | `boss_bar` | 3 | A boss bar. |
-| `scoreboard` | 4 | A sidebar, list or below-name objective, or a team, shown without changing the world's scoreboard. |
-| `tab_list` | 5 | A synthetic entry or header and footer in the player's tab list. |
+| `scoreboard` | 4 | A sidebar with configurable scores, a list or below-name objective, or a team with viewer-side rules, without changing the world's scoreboard. |
+| `tab_list` | 5 | A synthetic entry, header and footer, or a set of players hidden from this viewer's tab list. |
 | `dialog` | 6 | A dialog screen. |
 | `camera` | 7 | A camera position the player sees from. |
 | `world_border` | 8 | A world border shown to the player alone. |
@@ -317,6 +317,18 @@ Why a player moved.
 | `teleport` | 1 | A teleport. |
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
+
+### TeleportCause
+
+Why a player is being teleported outside respawn.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A server command. |
+| `plugin` | 1 | A plugin's player teleport call. |
+| `portal` | 2 | Travel through a portal. |
+| `ender_pearl` | 3 | An ender pearl landing. |
+| `chorus_fruit` | 4 | Eating chorus fruit. |
 
 ### Adoption
 
@@ -749,6 +761,18 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
 
+### WorldBorderState
+
+A loaded world's real border. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Center X in blocks. |
+| `center_z` | `f64` | 8 | Center Z in blocks. |
+| `diameter` | `f64` | 16 | Current diameter in blocks. |
+| `target` | `f64` | 24 | Target diameter in blocks. |
+| `remaining_ticks` | `i64` | 32 | Ticks remaining in the current transition, or zero. |
+
 ### DamageSource
 
 What a hit's damage came from, as `combat` ops get it. 56 bytes, aligned to 8.
@@ -811,6 +835,20 @@ What `combat`'s `knockback` op works from: vanilla's inputs to its push, with th
 | `kind` | `u32` | 40 | The `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 vanilla drew the way from the victim's random, as it does where the way it was given has `x * x + z * z` under 1.0E-5 and resistance leaves a push. |
 
+### BlockPowerCall
+
+A block's `redstone_power` input, after the 4-byte op ID. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `face` | `u32` | 24 | Vanilla's Direction index, from the reader toward the block: down, up, north, south, west, east. |
+| `direct` | `u32` | 28 | 0 for weak power (`getSignal`), 1 for direct power (`getDirectSignal`). |
+
 ### BlockRuleAnswer
 
 What the `block_rules` ops `neighbor_changed` and `random_tick` answer. 8 bytes, aligned to 4.
@@ -867,3 +905,24 @@ The decision for a scheduled fluid tick. 20 bytes, aligned to 4.
 | `slope` | `i32` | 8 | Maximum slope search distance, 1 through 4. |
 | `delay` | `i32` | 12 | Base delay, 1 through 1200 ticks. Vanilla's lava multiplier still applies. |
 | `converts` | `u32` | 16 | 0 or 1: whether two neighboring sources can make a source. |
+
+### Merchant
+
+The merchant whose trading menu a player has open, as it was when the call was made. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The merchant's entity handle. |
+| `xp` | `i32` | 8 | A villager's trading experience, 0 for a wandering trader. |
+| `level` | `i32` | 12 | A villager's level, 1 to 5, 0 for a wandering trader. |
+| `flags` | `u32` | 16 | Bits: 1 a villager, not a wandering trader; 2 it has a job site. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### FoodStatus
+
+A player's food level and saturation. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Food level from 0 through 20. |
+| `saturation` | `f32` | 4 | Saturation from 0 through the food level. |

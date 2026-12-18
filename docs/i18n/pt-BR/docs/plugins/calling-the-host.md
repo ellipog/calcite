@@ -62,7 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks desde a criação do mundo, o tempo de jogo do vanilla. | `unsupported` nas threads de trabalho de worldgen. |
 | `server_now_millis` | Milissegundos desde a época Unix, lidos uma vez no início do tick e gravados, para que todas as chamadas no tick vejam o mesmo horário. Não disponível em worldgen. | |
 | `server_players` | Um `PlayerInfo` para cada jogador online no início do tick, em uma ordem fixa. Não disponível em worldgen. | `wrong_phase` onde o host não tem diretório de jogadores, como durante o carregamento. |
-| `server_broadcast` | Envia uma mensagem do sistema para todos os jogadores online, ou para todos os que têm uma permissão. Só nos escopos region e global. | |
+| `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |
 | `server_game_version` | A versão do Minecraft, como `26.4`. | |
 | `random_u64` | 64 bits do fluxo do próprio plugin nesta região, na instância global ou neste estágio de chunk. Não disponível no escopo net. | |
@@ -82,6 +82,6 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
 | `text_plain` | O texto simples de um componente. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
-Ainda não estão no host: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
+Ainda não estão no host: `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

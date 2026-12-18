@@ -20,6 +20,7 @@ import nbt.tag.{Tag, json_number_tag}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, DoubleRange, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, LongRange, Many, MapOf, Need, Read, Refs, Then, after, given, same}
 import registry.registries.{Registries}
+import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import world.states.{StateCodec}
 
@@ -378,6 +379,30 @@ pub fn read_compound_tag(c: Codecs, value: Json, _r: Registries) -> Read {
         return Read.bad("Not a compound tag: {tag.to_snbt()}")
     }
     return Read.ok(tag)
+}
+
+/// `ResolvableProfile.CODEC` of saved `t`, written back as NbtOps writes it, or what reads in
+/// part; none where nothing reads, as `TagValueInput.read` takes the field.
+pub fn saved_profile(t: Tag) -> Tag? {
+    var c = Codecs.new()
+    c.nbt = true
+    c.frozen = true
+    let at = profile(mut c)
+    var refs = Refs.new()
+    let got = c.read(at, t.to_typed_json(), Registries { synced: [], builtin: [] }, mut refs)
+    return got.value
+}
+
+/// `ComponentSerialization.CODEC` of saved `t`, written back as `Component.to_nbt` writes it, or
+/// what reads in part; none where nothing reads, as `TagValueInput.read` takes the field.
+pub fn saved_text(t: Tag) -> Tag? {
+    var c = Codecs.new()
+    c.nbt = true
+    c.frozen = true
+    let at = text(mut c)
+    var refs = Refs.new()
+    let got = c.read(at, t.to_typed_json(), Registries { synced: [], builtin: [] }, mut refs)
+    return got.value
 }
 
 // `ParsedTemplate.CODEC`: a command with `$(name)` where an input's value goes, written as it
@@ -876,7 +901,7 @@ fn make_block_state_provider(c: mut Codecs) -> Codec {
         ("minecraft:simple", c.add(Codec.Record(simple_fields))),
         ("minecraft:weighted", c.add(Codec.Record(weighted_fields))),
     ]
-    let by = by_name(mut c, "minecraft:block_state_provider_type")
+    let by = by_name(mut c, "minecraft:worldgen/block_state_provider_type")
     let typed = c.add(Codec.Dispatch(Kinds { key: "type", by: by, kinds: kinds }))
     let full = full_block_state(mut c)
     let either = c.add(Codec.Xor(full, typed))
@@ -1695,6 +1720,45 @@ pub fn by_name(c: mut Codecs, registry: String) -> usize {
     return c.shared("by_name {registry}", Codec.Holder(HolderCodec { registry: registry.copy(), inline: none, kind: HolderKind.ByName }))
 }
 
+/// The built-in registry `name`, such as `mob_effect` or `potion`, with its entries and no tags;
+/// none where Calcite doesn't know it.
+pub fn builtin_registry(name: String) -> Registry? {
+    let names = builtin_names()
+    for i in 0..names.len() {
+        if names[i] == name {
+            var r = Registry.new(Identifier { namespace: String("minecraft"), path: name.copy() }, false)
+            for e in builtin_entries(i) {
+                r.add(Identifier { namespace: String("minecraft"), path: e.copy() }, none)
+            }
+            return some(r)
+        }
+    }
+    return none
+}
+
+/// A mooshroom's `stew_effects`, `SuspiciousStewEffects.CODEC` of `t`, as NbtOps writes it: each
+/// entry's effect name as the registry names it, its duration left out where it's 160, and what
+/// doesn't read left out, or none where nothing does.
+pub fn saved_stew_effects(t: Tag) -> Tag? {
+    var c = Codecs.new()
+    c.nbt = true
+    c.frozen = true
+    let effect = by_name(mut c, String("minecraft:mob_effect"))
+    let fields: List<Field> = [
+        req(String("id"), effect),
+        Field { name: String("duration"), of: i32_codec(mut c), need: Need.Lenient(Tag.Int(160)) },
+    ]
+    let entry = c.add(Codec.Record(fields))
+    let at = c.add(Codec.ListOf(Many { of: entry }))
+    var refs = Refs.new()
+    var builtin = List<Registry>()
+    if let effects = builtin_registry(String("mob_effect")) {
+        builtin.push(effects)
+    }
+    let got = c.read(at, t.to_typed_json(), Registries { synced: [], builtin: builtin }, mut refs)
+    return got.value
+}
+
 // A record whose fields go in this one's.
 pub fn inline(of: usize) -> Field {
     return Field { name: String(), of: of, need: Need.Inline }
@@ -1783,6 +1847,27 @@ pub fn component_of(c: Codecs, value: Json, r: Registries) -> Component ! String
     }
     let raw = got.value.take() else fail String("the text codec read nothing")
     return try Component.from_raw(raw)
+}
+
+/// The text component `value` is, as `ComponentSerialization.CODEC` reads it, with what remains
+/// where parts fail as vanilla's `resultOrPartial` keeps it: the component (if any) and the
+/// message of what failed first.
+pub fn component_partial_of(c: Codecs, value: Json, r: Registries) -> (Component?, String?) {
+    let at = c.find(String("text raw")) else return (none, some(String("there's no text codec")))
+    var refs = Refs.new()
+    var got = c.read(at, value, r, mut refs)
+    let problem = got.error.take()
+    let raw = got.value.take() else return (none, problem)
+    return match Component.from_raw(raw) {
+        ok(component) => (some(component), problem),
+        err(e) => {
+            if let p = problem {
+                (none, some("{p}; {e}"))
+            } else {
+                (none, some(e))
+            }
+        },
+    }
 }
 
 // `ComponentSerialization`'s contents, `createLegacyComponentMatcher` of each kind of contents'

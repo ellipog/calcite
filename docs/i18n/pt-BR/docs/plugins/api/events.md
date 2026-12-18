@@ -126,6 +126,7 @@ Um jogador está prestes a se teletransportar.
 | `from` | `vec3` | não | A posição atual do jogador. |
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
 
 ## player_change_world
 
@@ -168,6 +169,7 @@ Um jogador enviou uma mensagem de chat assinada. É possível cancelá-la ou ocu
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `str` | não | A mensagem. |
 | `filter_mask` | `nbt` | sim | A máscara de filtro do jogo vanilla: `type` e, se a máscara for parcial, `mask` como array de inteiros longos. Opcional. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sim | Identificadores de jogadores que não devem receber a mensagem. Uma lista ausente ou vazia não exclui ninguém. Substituir a lista substitui as exclusões anteriores. O remetente pode ser excluído. Identificadores duplicados, expirados ou que não sejam de jogadores não têm efeito. Opcional. |
 
 ## command_preprocess
 
@@ -298,6 +300,7 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `slot` | `i32` | não | O slot, ou -999 se o clique foi fora da janela. |
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
 
 ## container_open
 
@@ -742,3 +745,18 @@ Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin propriet�
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. Omitida em ataques. Opcional. |
 | `hit` | `vec3` | não | A posição do acerto relativa à entidade. Omitida em ataques. Opcional. |
 | `secondary` | `bool` | não | Se o jogador manteve pressionado o controle de agachar. Omitido em ataques. Opcional. |
+
+## player_death
+
+Um jogador morreu, depois que os itens com Maldição do Desaparecimento sumiram e antes que algo caísse. Com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Outras tabelas de saque não estão em `drops`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | Onde morreu. |
+| `drops` | `list:item` | sim | As pilhas do inventário e do equipamento que ele derruba, na ordem dos slots. |
+| `xp` | `i32` | sim | A experiência que ele solta. |

@@ -229,11 +229,11 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 ## auth_complete
 
-認証プロバイダーの呼び出し中に判定します。コールバックが成功したときのみ適用されます。判定せずに戻るとログインは拒否されます。
+オフラインログインを判定します。プロバイダーの呼び出しでは接続ハンドルを使います。後のグローバルコールバックでは、その呼び出しで受け取ったログイントークンを使います。コールバックが成功したときにのみ判定が適用されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net | `auth` | `providers` | プロトコルバージョンに非依存 |
+| 134 | 1.0 | net, global | `auth` | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -241,7 +241,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | ログイン中の接続、または現在の接続ハンドル。 |
+| `connection` | [`handle:connection`](README.md#handles) | net スコープでは現在の接続、global スコープでは保留したログインのトークン。 |
 | `accept` | `bool` | ログインを許可するか。 |
 | `profile` | `bytes` | 名前なし NBT コンパウンド: `uuid` (整数 4 個の配列)、`name` (文字列)、`properties` (文字列 `name`、`value` と任意の `signature` を持つコンパウンドのリスト)、または拒否理由のテキストコンポーネントを入れた `reason`。 |
 

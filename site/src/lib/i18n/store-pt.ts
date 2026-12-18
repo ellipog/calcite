@@ -386,6 +386,7 @@ export const STORE_PT: StoreDict = {
 		tagsPlaceholder: 'Até {n}, separadas por vírgulas',
 		authors: 'Autores originais',
 		description: 'Descrição',
+		translations: 'Traduções',
 		createDraft: 'Criar rascunho',
 		saveDraft: 'Salvar rascunho',
 		draftSaved: 'Rascunho salvo',

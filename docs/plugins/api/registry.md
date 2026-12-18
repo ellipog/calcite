@@ -25,7 +25,7 @@ int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint
 | --- | --- | --- |
 | `registry` | [`enum:Registry`](types.md#registry) | The registry. |
 | `name` | `str` | The entry's ID, in the plugin's namespace. |
-| `definition` | `bytes` | The entry, as an NBT compound in the shape the registry's data pack format or the reference docs give. |
+| `definition` | `bytes` | The entry, as an NBT compound in the shape the registry's data pack format or the reference docs give. A block or entity can set `display` to an item model ID from its plugin's served resource pack; an entity also needs a `template`. |
 
 Result: [`handle:registry_entry`](README.md#handles). The entry.
 

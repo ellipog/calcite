@@ -95,7 +95,7 @@ Both calls work only in the global instance while the plugin loads.
 | `REGISTRY_ITEM` | `max_stack`, 1 to 99 (default 64); `components`, the data components every stack has unless it says otherwise; `block`, the block it places; `base`, the vanilla item vanilla clients are shown in its place; `creative`, whether a creative player can make it (default true). |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, the blocks it can be at; `ticks`; `sync`, whether changes are sent to the chunk's players. |
-| `REGISTRY_ENTITY_TYPE` | `width` and `height`, each finite and 0 or more (0 by 0 as vanilla's `marker` is), and `eye_height`; `category`; `tracking_range` in chunks and `update_interval` in ticks; `fire_immune`, `summonable`; `data`, its own synced data slots. |
+| `REGISTRY_ENTITY_TYPE` | `template`, the vanilla type shown to clients without the custom type; `width` and `height`, each finite and 0 or more (0 by 0 as vanilla's `marker` is), and `eye_height`; `category`; `tracking_range` in chunks and `update_interval` in ticks; `fire_immune`, `summonable`; `data`, its own synced data slots. |
 | `REGISTRY_FLUID` | `block`, `bucket`, `tick_rate`, `spread` (1 to 8), `source_conversion`. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
@@ -164,7 +164,7 @@ A block's `on_neighbor`, `on_tick`, `on_random_tick` and `on_place` functions re
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.
 
-The other registries aren't sent. A client knows their entries from its own mods, and the server sends a custom entity by its numeric ID, so a client without a mod that adds the same entries can't show it. Blocks and items with a `base` are the exceptions, below, and so are command trees: they name a custom argument type's `fallback` in its place. A modded client whose mods number entries differently is sent its own IDs through a remap for its connection, which [Raw packets and modded clients](raw-packets.md) covers.
+The other registries aren't sent in configuration. Blocks, items with a `base`, and entities with a `template` have vanilla views. Command trees name a custom argument type's `fallback` in its place. A modded client can use its own IDs through a connection's [remap](raw-packets.md#registry-remapping).
 
 ### Blocks on vanilla clients
 
@@ -175,6 +175,8 @@ A property with the same name as one of the template's gives each state the beha
 A vanilla client predicts some of what a block does: its collision and outline shapes, its light and opacity, its fluid, whether it's replaceable, its hardness, and what using it does. The server refuses a block whose state differs from its shown state in any of these unless the plugin has `modded_clients`, since a vanilla client would collide with, light, mine or use it otherwise than the server does. A block with a `use` callback can't be shown as a block whose use the client predicts, such as a chest or a door. A block that keeps its template's use needs every property of the template, with the template's values in the same order. A block shown as one whose shape a client moves by where it stands or what's on it, such as a flower, bamboo, scaffolding or powder snow, is refused too, since the server doesn't move a custom block's shape. Sounds, redstone signals, blast resistance and random ticks aren't predicted and can differ. A `shown` that isn't a vanilla block state is refused with or without `modded_clients`.
 
 Block tags and statistics a vanilla client is sent leave custom blocks out. A connection with its own remap of blocks, and every connection while a plugin remaps blocks for the server, is sent the remapped IDs instead. A world saves custom blocks by ID, and a server without the plugin reads them as air.
+
+Set `display` on a block or entity definition to an item model ID such as `lamps:lamp`. With `@block` use `display: "lamps:lamp"`; with `@entity` use a `display` field and a `template`. Include `assets/lamps/items/lamp.json` in that plugin's resource pack. Only vanilla viewers that successfully load the served pack see the extra item display, centered on the block or following the entity. The template still determines collision and hitboxes. The display is not saved and cannot be interacted with.
 
 ### Items on vanilla clients
 

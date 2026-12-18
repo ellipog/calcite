@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-ハンドラーは発火した側のスコープで実行され、コンテキストが合うものだけが実行されます：`RegionCtx` はリージョン、`GlobalCtx` はグローバルフェーズ、`u64` はどちらでも実行されます。各ハンドラーはサービス呼び出しと同じように、発火した側の呼び出しの残り時間で実行され、呼び出すサービスと合わせて最大 4 段の呼び出しまでです。失敗したハンドラーは何も変更せず、次のハンドラーが実行されます。時間切れで止められたハンドラーも何も変更せず、サービス呼び出しの `budget_exceeded` の後と同じように、その発火では後のハンドラーは実行されません。そのハンドラーの次の呼び出しはこれまでどおり実行されます。プラグインは自分のイベントを受け取りません。ホストが発火時に確かめるのはフィールドの名前で、型ではありません。そのため、フィールドを別の型として読むハンドラーは `e.get` から none を受け取ります。どのハンドラーもフィールドを設定しなければ、発火した側は送ったバイト列をそのまま受け取ります。
+ハンドラーは発火した側のスコープで実行され、コンテキストが合うものだけが実行されます：`RegionCtx` はリージョン、`GlobalCtx` はグローバルフェーズ、`u64` はどちらでも実行されます。各ハンドラーはサービス呼び出しと同じように、発火した側の呼び出しの残り時間で実行され、呼び出すサービスと合わせて最大 4 段の呼び出しまでです。失敗したハンドラーは何も変更せず、次のハンドラーが実行されます。時間切れで止められたハンドラーも何も変更せず、サービス呼び出しがルーティングの予算を使い切ったときと同じように、その発火では後のハンドラーは実行されません。そのハンドラーの次の呼び出しはこれまでどおり実行されます。プラグインは自分のイベントを受け取りません。ホストは発火時に購読者の有無にかかわらずフィールド名と既知の NBT 型を確認し、フィールドの変更時にも既知の型を確認します。リストの要素を含め、型が一致しなければ `bad_argument` を返します。カスタム型の名前は NBT の構造を表しません。どのハンドラーもフィールドを設定しなければ、発火した側は送ったバイト列をそのまま受け取ります。
 
 ライブリロードはイベントの ID と購読者を保ちます。新しいバージョンはフィールドを追加できますが、フィールドを削除したり、型や変更可能かどうかを変えたりするバージョンはリロードされません。
 
@@ -192,15 +192,18 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_move"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | はい | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | いいえ | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
 | `"player_respawn"` | いいえ | `player`, `world`*, `at`* |
+| `"player_death"` | いいえ | `player`, `pos`, `drops`*, `xp`* |
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`* |
 | `"command_preprocess"` | はい | `player`, `command`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
 
 ホットリスタートで引き継がれたプレイヤーには、`"player_join"` の代わりに `"hot_restart_adopt"` が発火し、両方が発火することはありません。`how` は、プレイしたまま引き継がれたのか、もう一度コンフィギュレーションを通ったのか、トランスファーで一度離れて戻ってきたのかを示します。参加したことは誰にも知らされないので、メッセージはありません。
+
+`"player_join"`、`"player_quit"`、`"player_transfer"`、`"hot_restart_adopt"` の各ハンドラーには、ティックの予算が丸ごと割り当てられます。消費時間はそのプレイヤーの分にだけ計上され、プレイヤーの割り当てを使い切ってもハンドラーは省略されません。ハンドラーが自身の上限を超えた場合は、プラグインの障害として扱われます。
 
 `"player_transfer"` は、`/transfer` やプラグインの `player_transfer` 呼び出しがプレイヤーを別のサーバーに送る前に発火します。キャンセルするとプレイヤーはここに残り、`/transfer` はその人を数えません。ハンドラーは `host` と `port` を変更できます。空のホスト名や、1 から 65535 の範囲外のポートを設定すると、元の値のままになります。ホットリスタート自身のトランスファーでは発火しません。
 
@@ -215,6 +218,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 `"command_preprocess"` は、コンソールコマンドに対してグローバルインスタンスでも実行されます。
 
 `"player_respawn"` は、エンドのクレジット後も含め、サーバーがリスポーンパケットを送る前に発火します。ハンドラーは保存されたスポーン地点を変えずに、今回のリスポーンの `world` と `at` を変更できます。`"player_change_world"` は、リスポーン時も含め、プレイヤーが別のワールドに入った後に発火します。
+
+`"player_death"` は、プレイヤーが死亡したときに、消滅の呪いのアイテムが消えた後、何もドロップする前に発火します。`drops` はこれから落ちるインベントリと装備のスタックをスロット順に並べたもので、`xp` はこれからドロップする経験値です。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。`drops` を置き換えると地面に落ちるものが変わり、空のリストにすると何も落ちません。墓のプラグインはアイテムを保存したあとにこれを使えます。別のルートテーブルから出るアイテムは `drops` に含まれません。
 
 ### ブロック、アイテム、インベントリ {#blocks-items-and-inventories}
 
@@ -233,6 +238,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 これらの操作はクライアントの予算で実行されます。ブロックやエンティティの操作をキャンセルすると通常の処理を行いません。`"player_interact_entity"` はモブやプレイヤー以外の対象にもハンドルを渡しますが、このコールバック内の `entity_snapshot` ではそれらを読み取れません。`"inventory_click"` をキャンセルするとクリックを反映せず、メニューとカーソルのアイテムを再送します。インベントリはメニューのスロット順の読み取り専用スナップショットで、ハンドラ内でのみ有効です。
 
 `"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。ブロックの破壊が、プラグインが `"block_rules"` で取得したブロックを更新する場合も、サーバーは破壊の前にそのプラグインに問い合わせられないため、キャンセルできません。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。
+
+`"block_place"` は操作と設置の判定後、ブロックを書き込んだりアイテムを消費したりする前に発生します。`pos` は設置先、`against` はクリックしたブロック、または水上で狙ったブロックです。キャンセルすると、設置によるワールドや手持ちのアイテムの変更はありません。有効な `state` はアイテムの状態を置き換えます。無効な状態や、ベッドやドアのような複数ブロックの設置に対する変更は無視されます。
 
 ### エンティティ {#entities}
 
@@ -260,7 +267,11 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | はい | `world`, `raining`*, `thundering`* |
 
+`"redstone_change"` は、通常と実験的な評価器のどちらでも、レッドストーンダストの信号強度が変わる前に、そのダストのリージョンでティック予算を使って実行されます。変更後の `new_power` は 0～15 に収められ、下流のダストにも反映されます。他のレッドストーン部品ではこのイベントは発火しません。
+
 `"weather_change"` はグローバルインスタンスで実行されます。
+
+`"piston_move"` イベントは、ピストンが伸びたり縮んだりする前にそのピストンのリージョンで実行されます。`blocks` には、ピストンが押したり引いたりするブロックの移動前の座標が入り、壊すブロックは含まれません。キャンセルすると動作を中止します。
 
 ### サーバー {#server}
 
@@ -277,6 +288,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"redstone_change"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` はそのハンドラー内だけで有効な読み取り専用スナップショットです。`inventory_size` と `inventory_get` で読み取れます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期されます。生成済みのアイテムはそのまま残ります。

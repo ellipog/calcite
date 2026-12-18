@@ -46,3 +46,22 @@ int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t
 | `node` | `str` | El nodo de permiso. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## permission_register_namespace
+
+Fija el valor predeterminado de los nodos descendientes válidos, incluso los que se usan por primera vez tras la carga. Los nodos explícitos tienen prioridad, seguidos del espacio de nombres más específico. La decisión de conceder o denegar de un proveedor de permisos prevalece. El espacio de nombres se elimina al descargar el complemento.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | global, solo durante la carga | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* prefix_ptr, size_t prefix_len, uint32_t granted_to);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `prefix` | `str` | El ID del complemento o un nodo bajo ese ID, separado por puntos, como `homes.warps` para `homes.warps.spawn`. No incluye el propio prefijo, un punto final ni un comodín. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quién tiene los permisos descendientes de forma predeterminada. |
+
+Devuelve 0 si la operación se completa correctamente.

@@ -2,13 +2,16 @@ module test.plugin_command_permissions
 
 import command.dispatcher.{entity_types}
 import java.uuid.{Uuid as PlayerId}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
+import plugin.abi_v1.{
+    AbiHandle, CALL_KIND_TASK, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, Location, PERMISSION_DEFAULT_EVERYONE,
+    PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_4, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, Uuid,
+}
 import plugin.bundle.{native_ext}
 import plugin.host.{PermissionSubject}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, ops_chat}
-import plugin.permissions.{Answer}
+import plugin.permissions.{Answer, Permissions, RegionCache}
 import plugin.service_host.{Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
@@ -24,21 +27,91 @@ import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, remove_dir_all, 
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.play.{permission_adoption, permission_commands}
+import test.play.{permission_adoption, permission_commands, typed_border_commands}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
     return String(#"
-import calcite.{AbiError, Player, RegionCtx}
-import calcite.attrs.{on, override, plugin}
-import calcite.kit.{Event}
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
+import calcite.attrs.{command, on, override, plugin}
+import calcite.kit.{Event, Text, to_bytes}
 import std.bytes
+import std.nbt.{Tag}
 
 @plugin(id: "policy")
 pub struct Policy {
     check: Check
     refresh: Refresh
+    announce: Announce
+    console: Console
+    shrink_border: ShrinkBorder
+    reject: Reject
+    preprocess: Preprocess
+    teleporting: Teleporting
+}
+
+@on("command_preprocess")
+pub fn preprocess(token: u64, event: Event) ! AbiError {
+    let Tag.String(line) = event.fields.find(String("command")) else return
+    if event.player("player") == none {
+        let ctx = GlobalCtx { token: token }
+        if line == "say hook-console-original" {
+            try ctx.event_set_field("command", to_bytes(Tag.String("say hook-console-rewritten")))
+        } else if line == "say hook-console-cancel" {
+            try Event.cancel(ctx, true)
+        }
+    } else {
+        let ctx = RegionCtx { token: token }
+        if line == "say hook-player-original" {
+            try ctx.event_set_field("command", to_bytes(Tag.String("say hook-player-rewritten")))
+        } else if line == "say hook-player-cancel" {
+            try Event.cancel(ctx, true)
+        }
+    }
+}
+
+@on("player_teleport")
+pub fn teleporting(ctx: RegionCtx, event: Event) ! AbiError {
+    let to: Vec3? = event.get("to")
+    let from: Vec3? = event.get("from")
+    let cause: i32? = event.get("cause")
+    if cause != some(i32.wrap(TELEPORT_CAUSE_COMMAND)) or from == none { return }
+    if let at = to {
+        if at.x == 5.0 {
+            try Event.cancel(ctx, true)
+        } else if at.x == 6.0 {
+            try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(7.0), Tag.Double(at.y), Tag.Double(at.z)])))
+        }
+    }
+}
+
+@command("announce")
+pub fn announce(ctx: GlobalCtx) ! Text {
+    try ctx.server_broadcast(try Text.plain(String("plugin-broadcast-all")).component(ctx), String())
+    try ctx.server_broadcast(try Text.plain(String("plugin-broadcast-filtered")).component(ctx), "minecraft.command.stop")
+}
+
+@command("console")
+pub fn console(ctx: GlobalCtx) ! Text {
+    if let err(e) = ctx.command_run_console("say plugin-console-first") { fail Text.plain("console: {e.code}") }
+    if let err(e) = ctx.command_run_console("say plugin-console-second") { fail Text.plain("console: {e.code}") }
+}
+
+@command("reject")
+pub fn reject(ctx: GlobalCtx) ! Text {
+    match ctx.command_run_console("say invalid\nstop") {
+        err(e) => if e.code != STATUS_BAD_ARGUMENT { fail Text.plain("invalid status: {e.code}") },
+        ok => fail Text.plain(String("multiline command accepted")),
+    }
+}
+
+@command("shrink_border")
+pub fn shrink_border(ctx: GlobalCtx) ! Text {
+    if let err(e) = ctx.command_run_console("execute in minecraft:the_nether run worldborder set 40 2s") {
+        fail Text.plain("border: {e.code}")
+    }
 }
 
 @on("player_join")
@@ -50,11 +123,134 @@ pub fn refresh(ctx: RegionCtx, _e: Event) ! AbiError {
 @override("permissions", replace: true, priority: 10)
 pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
     if op != 0 or bytes.u64_le(input, 0) == 0 { return [2] }
+    if input[8..] == String("ranks.warps.denied").to_bytes() {
+        return [0]
+    }
+    if input[8..] == String("ranks.warps.staff.granted").to_bytes() {
+        return [1]
+    }
+    if input[8..] == String("ranks.warps.spawn").to_bytes() {
+        return [2]
+    }
     if input[8..] == String("ranks.blocked").to_bytes() {
         if let ok(_) = ctx.permission_check(Player { raw: bytes.u64_le(input, 0) }, "ranks.blocked") { return [1] }
         return [0]
     }
     return if input[8..] == String("minecraft.command.give").to_bytes() { [1u8] } else { [0u8] }
+}
+"#)
+}
+
+const ARENA_BORDER: str = #"
+import calcite.{GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_MISSING_CAPABILITY, STATUS_UNSUPPORTED}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "arena_border")
+pub struct ArenaBorder {
+    shrink: Shrink
+    probe: Probe
+    discard: Discard
+}
+
+@command("shrink")
+pub fn shrink(ctx: GlobalCtx) -> Text {
+    let world = ctx.world_by_name("minecraft:the_nether")!
+    let overworld = ctx.world_by_name("minecraft:overworld")!
+    let err(no_console) = ctx.command_run_console("say forbidden") else panic("console granted")
+    assert(no_console.code == STATUS_MISSING_CAPABILITY)
+    let err(invalid) = ctx.world_set_border_size(world, 0.0, 40) else panic("invalid diameter accepted")
+    assert(invalid.code == STATUS_BAD_ARGUMENT)
+    let err(no_weather) = ctx.world_set_weather(world, 1, 1200) else panic("weather accepted in the Nether")
+    assert(no_weather.code == STATUS_UNSUPPORTED)
+    let err(bad_difficulty) = ctx.world_set_difficulty(world, 4) else panic("invalid difficulty accepted")
+    assert(bad_difficulty.code == STATUS_BAD_ARGUMENT)
+    ctx.world_set_pvp(world, false)!
+    ctx.world_set_spawning(world, false)!
+    ctx.world_set_difficulty(world, 3)!
+    ctx.world_set_time(overworld, 6000)!
+    ctx.world_set_weather(overworld, 2, 1200)!
+    ctx.world_set_border_center(world, 8.0, -4.0)!
+    ctx.world_set_border_size(world, 40.0, 40)!
+    let queued = ctx.world_border(world)!
+    assert(queued.diameter == 100.0 and queued.target == 40.0 and queued.remaining_ticks == 40)
+    assert(queued.center_x == 8.0 and queued.center_z == -4.0)
+    return Text.plain("queued")
+}
+
+@command("probe")
+pub fn probe(ctx: GlobalCtx) -> Text {
+    let b = ctx.world_border(ctx.world_by_name("minecraft:the_nether")!)!
+    return Text.plain("{i32.saturate(b.center_x)} {i32.saturate(b.center_z)} {i32.saturate(b.diameter)} {i32.saturate(b.target)} {b.remaining_ticks}")
+}
+
+@command("discard")
+pub fn discard(ctx: GlobalCtx) -> Text {
+    let world = ctx.world_by_name("minecraft:the_nether")!
+    ctx.world_set_border_size(world, 10.0, 0)!
+    ctx.world_set_difficulty(world, 0)!
+    panic("discard border")
+}
+"#
+
+fn typed_border(dir: String, wasm: bool) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), trusted: ["arena_border"] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    let host = PluginHost.start(settings, [])
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("arena_border")] and host.plugins[0].runtime == runtime)
+    typed_border_commands(host, join(dir, "world"))
+    println("ok typed border ({runtime})")
+}
+
+fn typed_border_fixtures(prebuilt: String?, publish: String?) {
+    let folder = if let root = prebuilt { some(join(root, "typed-border")) } else { none }
+    for runtime in fixture_runtimes(folder.copy(), "CALCITE_BUILD_PERMISSION_FIXTURES", ["arena_border"]) {
+        let wasm = runtime == "wasm"
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = folder {
+            copy_dir_all(join(root.copy(), String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "arena_border", String(ARENA_BORDER), #""commands", "world_write""#, wasm))
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), "typed-border/{runtime}"))!
+        } else {
+            // Native libraries stay mapped until process exit on Windows.
+            var child = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_TYPED_BORDER_DIR", dir.copy())
+            if wasm { child = child.env("CALCITE_TYPED_BORDER_WASM", "1") }
+            let result = child.output()!
+            assert(result.status.success(), "{result.text()}{result.error_text()}")
+            print(result.text())
+        }
+        remove_dir_all(dir)!
+    }
+}
+
+fn events_only() -> String {
+    return String(#"
+import calcite.{GlobalCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "events_only")
+pub struct EventsOnly {
+    preprocess: Preprocess
+}
+
+@on("command_preprocess")
+pub fn preprocess(ctx: GlobalCtx, event: Event) {
+    let Tag.String(line) = event.fields.find(String("command")) else return
+    if line == "say hook-events-original" {
+        if let err(e) = ctx.event_set_field("command", to_bytes(Tag.String("say hook-events-rewritten"))) {
+            assert(e.code == STATUS_MISSING_CAPABILITY)
+        }
+    } else if line == "say hook-events-cancel" {
+        Event.cancel(ctx, true)!
+    }
 }
 "#)
 }
@@ -71,6 +267,9 @@ import std.bytes
 fn on_load(ctx: u64) -> i32 {
     var claim: u64 = 0
     if abi.permission_register(ctx, "ranks.blocked", 0) != 0 { return -3 }
+    if abi.permission_register_namespace(ctx, "ranks.warps", 0) != 0 { return -8 }
+    if abi.permission_register_namespace(ctx, "ranks.warps.staff", 5) != 0 { return -9 }
+    if abi.permission_register_namespace(ctx, "minecraft.command", 0) != STATUS_BAD_ARGUMENT { return -10 }
     if abi.channel_register(ctx, "ranks:refresh", 1u32 << PROTOCOL_STATE_PLAY) != 0 { return -1 }
     if abi.provider_claim(ctx, PROVIDER_PERMISSIONS, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, mut claim) != STATUS_BAD_ARGUMENT { return -2 }
     return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
@@ -80,6 +279,12 @@ fn on_load(ctx: u64) -> i32 {
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
     if kind == CALL_KIND_TASK {
+        if input_len != 0 {
+            if abi.permission_check(ctx, target, "ranks.warps.spawn") != 1 { return -11 }
+            if abi.permission_check(ctx, target, "ranks.warps.denied") != 0 { return -12 }
+            if abi.permission_check(ctx, target, "ranks.warps.staff.granted") != 1 { return -13 }
+            return 0
+        }
         if abi.permission_check(ctx, target, "minecraft.command.give") != 1 { return -6 }
         if abi.permission_check(ctx, target, "ranks.blocked") != 0 { return -7 }
         return 0
@@ -240,8 +445,10 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(scratch.copy(), "{id}.calx"), code.copy())!
-    let deps = if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
-    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\", \"events\"]\n{deps}")!
+    let deps = if id == "events_only" { "[dependencies]\npolicy = \"*\"\nranks = \"*\"\n" } else if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
+    let command_caps = if id == "policy" { ", \"commands\", \"console\"" } else { "" }
+    let caps = if id == "events_only" { String(#""events""#) } else { "\"providers\", \"modded_clients\", \"events\"{command_caps}" }
+    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{deps}")!
     var args: List<String> = [String("build")]
     if wasm {
         args.push(String("--target"))
@@ -255,7 +462,7 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
 }
 
 fn exercise(scratch: String, wasm: bool, pinned: bool) {
-    var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy"] }
+    var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy", "events_only"] }
     settings.budgets.tick_ms = 5000
     if wasm {
         var notes = List<String>()
@@ -271,7 +478,7 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
     }
     var host = PluginHost.start(settings, [])
     if host.bindings.permissions == none { panic("provider failed to load: {host.take_notices()}") }
-    let order: List<String> = if wasm { ["ranks", "policy"] } else { ["policy", "ranks"] }
+    let order: List<String> = if wasm { ["ranks", "policy", "events_only"] } else { ["policy", "ranks", "events_only"] }
     assert(host.load_order == order, "claims must coexist: {host.take_notices()}")
     let winner = if pinned { String("ranks") } else { String("policy") }
     let other = if pinned { String("policy") } else { String("ranks") }
@@ -294,6 +501,8 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
             assert(result.status == some(0) and result.fault == none, "provider overrides both defaults: {result.status}")
         }
         assert(host.plugins[owner].guard.calls == before + 2, "one provider vote per node, no recursion")
+        let dynamic = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [1])
+        assert(dynamic.status == some(0) and dynamic.fault == none, "dynamic fallback and provider overrides: {dynamic.status}")
         let version = host.bindings.permission_version
         _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [10, 0])
         assert(host.bindings.permission_version > version, "the selected provider invalidated its answers")
@@ -313,13 +522,49 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
     }
 }
 
+fn dynamic_defaults() {
+    var permissions = Permissions.new()
+    var cache = RegionCache.new()
+    let node = String("homes.warps.spawn")
+    assert(not permissions.decide(mut cache, 1, 0, node, Answer.Default))
+    assert(permissions.register_namespace("other", "homes.warps", PERMISSION_DEFAULT_EVERYONE) == STATUS_BAD_ARGUMENT)
+    assert(permissions.register_namespace("homes", "homes.warps.*", PERMISSION_DEFAULT_EVERYONE) == STATUS_BAD_ARGUMENT)
+    assert(permissions.register_namespace("homes", "homes.warps", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    assert(permissions.cached(mut cache, 1, node) == none)
+    assert(permissions.decide(mut cache, 1, 0, node, Answer.Default))
+    assert(permissions.default_of("homes.warps") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("homes.warpsextra.spawn") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("minecraft.command.give") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.register_namespace("homes", "homes.warps.staff", PERMISSION_DEFAULT_NOBODY) == STATUS_OK)
+    assert(permissions.default_of("homes.warps.staff.vault") == PERMISSION_DEFAULT_NOBODY)
+    assert(permissions.register("homes", node, PERMISSION_DEFAULT_NOBODY) == STATUS_OK)
+    assert(permissions.default_of(node) == PERMISSION_DEFAULT_NOBODY)
+    let saved = permissions.copy()
+    permissions.unregister("homes")
+    assert(permissions.default_of(node) == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("homes.warps.staff.vault") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.register_namespace("homes", "homes.kits", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    assert(permissions.register_namespace("shops", "shops", PERMISSION_DEFAULT_EVERYONE) == STATUS_OK)
+    permissions.restore_plugin("homes", saved)
+    assert(permissions.default_of(node) == PERMISSION_DEFAULT_NOBODY)
+    assert(permissions.default_of("homes.warps.mine") == PERMISSION_DEFAULT_EVERYONE)
+    assert(permissions.default_of("homes.kits.starter") == PERMISSION_DEFAULT_OP_LEVEL_4)
+    assert(permissions.default_of("shops.use") == PERMISSION_DEFAULT_EVERYONE)
+}
+
 pub fn main() {
+    dynamic_defaults()
+    if let dir = variable("CALCITE_TYPED_BORDER_DIR") {
+        typed_border(dir, variable("CALCITE_TYPED_BORDER_WASM") != none)
+        return
+    }
     if let dir = variable("CALCITE_PERMISSION_NATIVE_DIR") {
         exercise(dir, false, variable("CALCITE_PERMISSION_PINNED") != none)
         return
     }
     let prebuilt = variable("CALCITE_PERMISSION_FIXTURES")
     let publish = variable("CALCITE_BUILD_PERMISSION_FIXTURES")
+    typed_border_fixtures(prebuilt.copy(), publish.copy())
     for wasm in [false, true] {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {
@@ -333,7 +578,8 @@ pub fn main() {
             make_dir_all(plugins.copy())!
             build(join(scratch.copy(), "ranks"), plugins, wasm, "ranks", provider(wasm))
             build(join(scratch.copy(), "policy"), plugins, wasm, "policy", sdk_provider())
-            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\"]\n"))!
+            build(join(scratch.copy(), "events_only"), plugins, wasm, "events_only", events_only())
+            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\", \"console\"]\n"))!
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind.copy()))!

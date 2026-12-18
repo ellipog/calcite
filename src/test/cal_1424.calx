@@ -19,9 +19,10 @@
 module test.cal_1424
 
 import auth.profile.{GameProfile}
+import chat.component.{Component}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
-import protocol.common.{ModEntry, ModListPayload, ModProperty, ServerboundCustomPayload}
+import protocol.common.{ClientboundDisconnect, ModEntry, ModListPayload, ModProperty, ServerboundCustomPayload}
 import protocol.configuration.{ConfigurationIn}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{PlayIn, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundContainerSlotStateChanged, ServerboundSignUpdate, ServerboundUseItemOn}
@@ -32,10 +33,11 @@ import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
 import std.fs.{is_dir, remove_dir_all}
+import std.net.{Net}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.world.{WorldFolder}
-import test.support.hostile.{Vanilla, answer, click_slot, load_vanilla_data, one_player, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, new_server, one_player, packet, stopped}
 import world.anvil.{Anvil}
 import world.entities.{Entities}
 import world.inventory.{Inventory}
@@ -386,6 +388,14 @@ fn test_loopback_items(v: Vanilla, rsa: RsaKey) {
     let seed_before = answer(mut rig, String("data get entity 00000001-0000-0002-0000-000300000004"))
     check(seed_before.contains("DeathLootTableSeed: 42L"), "non-zero DeathLootTableSeed must be saved: {seed_before}")
     check(seed_before.contains("DeathLootTable: \"minecraft:empty\""), "DeathLootTable must be present before death: {seed_before}")
+    _ = rig.server.take_logs()
+    rig.console(String(#"summon minecraft:pig 4.5 -60 1.5 {NoAI:1b,DeathLootTable:":empty",Tags:["pig_colon"]}"#))
+    rig.console(String(#"summon minecraft:pig 6.5 -60 1.5 {NoAI:1b,DeathLootTable:":BAD",Tags:["pig_bad"]}"#))
+    let colon_nbt = answer(mut rig, String("data get entity @e[tag=pig_colon,limit=1]"))
+    check(colon_nbt.contains("DeathLootTable: \"minecraft:empty\""), "empty namespace must save as minecraft: {colon_nbt}")
+    let bad_nbt = answer(mut rig, String("data get entity @e[tag=pig_bad,limit=1]"))
+    check(bad_nbt.contains("pig_bad") and not bad_nbt.contains("DeathLootTable"), "invalid loot table must not be saved: {bad_nbt}")
+    check(has_log(rig.server.take_logs(), "Not a valid resource location: :BAD Non [a-z0-9/._-] character in path of location: minecraft:BAD"), String("invalid loot table must report the codec error"))
     // Kill pig_seed and inspect by UUID during its 20-tick death animation (after 1 tick).
     rig.console(String("kill 00000001-0000-0002-0000-000300000004"))
     rig.tick()
@@ -540,6 +550,88 @@ fn test_player_join_team(v: Vanilla, rsa: RsaKey) {
     println("ok 6_player_join_team")
 }
 
+fn send_mod_list(rig: mut Rig, client: usize, state: State, entries: List<ModEntry>) {
+    var out = Writer.new()
+    ModListPayload { entries: entries.copy() }.write(mut out)
+    rig.send(client, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:mod_list")!, payload: out.into_bytes() }, state))
+}
+
+fn mod_entries(start: i32, end: i32, property_start: i32) -> List<ModEntry> {
+    var entries: List<ModEntry> = []
+    for n in start..end {
+        var properties: List<ModProperty> = []
+        for p in 0..32 {
+            let index = 10000 + property_start + (n - start) * 32 + p
+            let value = if index == 75535 { "{"x".repeat(108)}{"😀".repeat(4)}" } else { "x".repeat(116) }
+            properties.push(ModProperty { key: Identifier.parse("p:{index}")!, value: value })
+        }
+        entries.push(ModEntry { id: Identifier.parse("m:{n}")!, properties: properties })
+    }
+    return entries
+}
+
+fn test_mod_list_quota(v: Vanilla, rsa: RsaKey) {
+    let net = Net.new()!
+    let dir = String("build/test-worlds/cal-1424-mod-quota")
+    let server = new_server(v, net, rsa, dir.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let client = rig.configure(String("Quota"))
+    for batch in 0..32 {
+        let at = batch * 32
+        send_mod_list(mut rig, client, State.Configuration, mod_entries(10000 + at, 10032 + at, at * 32))
+    }
+    check(not rig.clients[client].closed, "configuration accepts half of the quota")
+    rig.finish_join(client)
+    for batch in 32..64 {
+        let at = batch * 32
+        send_mod_list(mut rig, client, State.Play, mod_entries(10000 + at, 10032 + at, at * 32))
+    }
+    check(not rig.clients[client].closed, "65536 * 128 UTF-16 units, including surrogate pairs, fit exactly")
+    rig.clients[client].play_bytes = some([])
+    let property = ModProperty { key: Identifier.parse("p:k")!, value: String() }
+    send_mod_list(mut rig, client, State.Play, [ModEntry { id: Identifier.parse("m:a")!, properties: [property] }])
+    check(rig.clients[client].closed, "configuration charges carry into play")
+    let mut_packets = rig.clients[client].play_bytes!.copy()
+    var disconnected = false
+    for (id, payload) in mut_packets {
+        if id == ClientboundDisconnect.id(State.Play) {
+            var r = Reader.new(payload.copy())
+            let why = ClientboundDisconnect.read(mut r)!
+            disconnected = why.reason.to_json() == Component.translatable("disconnect.packetError", []).to_json()
+        }
+    }
+    check(disconnected, "quota overflow sends disconnect.packetError")
+    var logged = false
+    for log in rig.server.take_logs() {
+        if log.message.contains("java.lang.IllegalStateException: Max property storage quota reached") { logged = true }
+    }
+    check(logged, "quota overflow logs Vanilla's exception")
+    let duplicate = rig.configure(String("Duplicate"))
+    rig.finish_join(duplicate)
+    let mod_id = Identifier.parse("m:a")!
+    let key = Identifier.parse("p:k")!
+    send_mod_list(mut rig, duplicate, State.Play, [ModEntry { id: mod_id.copy(), properties: [ModProperty { key: key.copy(), value: String("old\rvalue") }] }])
+    check(not rig.clients[duplicate].closed, "the first property is accepted")
+    send_mod_list(mut rig, duplicate, State.Play, [ModEntry { id: mod_id, properties: [ModProperty { key: key, value: String("new\nvalue\u{1b}") }] }])
+    check(rig.clients[duplicate].closed, "a duplicate property disconnects the client")
+    var duplicate_logged = false
+    for log in rig.server.take_logs() {
+        if log.message.contains("Duplicate mod property:") {
+            let lines = log.message.split("\n")
+            check(lines.len() == 2, "only the packet error header and a single exception line are logged")
+            check(lines[1] == #"java.lang.IllegalStateException: Duplicate mod property: m:a/p:k, old: old\u{D}value, new: new\u{A}value\u{1B}"#, "the duplicate exception must escape controls")
+            duplicate_logged = true
+        }
+    }
+    check(duplicate_logged, "the duplicate property is logged")
+    stopped(mut rig)
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+    println("ok mod_list cumulative UTF-16 quota and disconnect")
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     let items = ItemCodecs.new(v.registries.copy())
@@ -549,6 +641,7 @@ pub fn main() {
     test_stopwatches_validation()
     test_serverbound_custom_payload()
     let rsa = RsaKey.generate(1024)
+    test_mod_list_quota(v, rsa)
     test_loopback_items(v, rsa)
     test_player_join_team(v, rsa)
     println("ok")

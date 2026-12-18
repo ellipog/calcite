@@ -62,7 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | ワールド作成からのティック数（バニラのゲーム内時間）。 | ワールド生成ワーカーでは `unsupported`。 |
 | `server_now_millis` | Unix エポックからのミリ秒。ティックの開始時に 1 回読み取って記録するため、そのティック内のすべての呼び出し元が同じ時刻を得ます。ワールド生成では使えません。 | |
 | `server_players` | ティック開始時点でオンラインの各プレイヤーの `PlayerInfo`。順序は固定です。ワールド生成では使えません。 | 読み込み中など、ホストにプレイヤーディレクトリがない場合は `wrong_phase`。 |
-| `server_broadcast` | オンラインの全プレイヤー、またはあるパーミッションを持つ全プレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | |
+| `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4` などの Minecraft バージョン。 | |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
@@ -82,6 +82,6 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
 | `text_plain` | コンポーネントのプレーンテキスト。 | バイト列がテキストコンポーネントでなければ `bad_argument`。ワールド生成ワーカーでは `unsupported`。 |
 
-まだホストにないもの：`scratch_free`、`server_broadcast`、`server_protocol`、`server_game_version`、`id_in_tag`。これらは `unsupported` を返します。
+まだホストにないもの：`server_protocol`、`server_game_version`、`id_in_tag`。これらは `unsupported` を返します。
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

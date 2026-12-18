@@ -15,7 +15,7 @@ import plugin.loader.{PluginHost}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
-import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.configuration.{ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
@@ -23,6 +23,7 @@ import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, Client
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries}
 import registry.load.{load_registries}
 import registry.registries.{Registries}
 import registry.streams.{Streams}
@@ -69,6 +70,71 @@ pub struct Vanilla {
 
 const RIG_SEED: i64 = 20261207
 
+pub struct VanillaBoot {
+    pub registries: Shared<Registries>
+    data: Shared<Data>
+    lang: Shared<Language>
+    resources: Resources
+    chat_types: List<Decoration>
+    advancements: Shared<Advancements>
+    recipes: Shared<Recipes>
+    configuration: Configuration
+}
+
+impl VanillaBoot {
+    pub fn load() -> VanillaBoot {
+        var logs = List<Entry>()
+        let zip = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+        let data = Shared(Data.of_zip(zip.copy()))
+        let resources = vanilla_only(zip)
+        let lang = load_language()!
+        let registries = Shared(load_registries(resources, some(lang.copy()), mut logs) ?? panic("the registries didn't load"))
+        let chat_types = load_chat_types(resources, registries.value)!
+        let advancements = Shared(Advancements.of(registries.value, mut logs))
+        let recipes = Shared(Recipes.of(registries.value, Streams.new(), mut logs))
+        let packs: List<KnownPack?> = [some(core())]
+        let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), registries.value, packs)
+        return VanillaBoot {
+            registries: registries,
+            data: data,
+            lang: Shared(lang),
+            resources: resources,
+            chat_types: chat_types,
+            advancements: advancements,
+            recipes: recipes,
+            configuration: configuration,
+        }
+    }
+
+    pub fn world(self) -> Vanilla {
+        return self.world_with(self.registries, none)
+    }
+
+    pub fn world_with(self, registries: Shared<Registries>, custom: Shared<PluginRegistries>?) -> Vanilla {
+        let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
+        var world = World.load_with_plugins(rig_properties(), RIG_SEED, registries.copy(), self.chat_types.copy(), gen.dimensions, some(self.data.copy()), self.lang.copy(), custom)!
+        world.set_data(self.data.copy())
+        world.advancements = some(self.advancements.copy())
+        world.recipes = some(self.recipes.copy())
+        return Vanilla {
+            registries: registries.copy(),
+            lang: self.lang.copy(),
+            resources: self.resources.copy(),
+            chat_types: self.chat_types.copy(),
+            advancements: self.advancements.copy(),
+            recipes: self.recipes.copy(),
+            configuration: self.configuration.copy(),
+            world: world,
+        }
+    }
+
+    pub fn for_host(self, host: own PluginHost) -> (Vanilla, PluginHost) {
+        var bound = host
+        bound.bind_registries(self.registries.copy())
+        return (self.world_with(self.registries, some(bound.bindings.custom.copy())), bound)
+    }
+}
+
 // The rig's server properties: a flat world with no spawn protection, so a player who isn't an
 // operator uses the scene's blocks too, and a small view and simulation distance (5x5 = 25
 // chunks, blocks -32..47), which covers every scene and regression test without generating 441
@@ -83,54 +149,15 @@ fn rig_properties() -> ServerProperties {
 }
 
 pub fn load_vanilla_data() -> Vanilla {
-    let (v, _) = vanilla_data(none)
-    return v
+    let boot = VanillaBoot.load()
+    return boot.world()
 }
 
 /// `load_vanilla_data` with `host`, loaded before the packs, bound to its registries, and its
 /// world knowing the custom blocks and entity types the host's plugins registered, as the server
 /// binds its plugins before it loads the world (CAL-2160).
 pub fn load_vanilla_data_for(host: own PluginHost) -> (Vanilla, PluginHost) {
-    let (v, bound) = vanilla_data(some(host))
-    return (v, bound ?? panic("no host"))
-}
-
-fn vanilla_data(host: own PluginHost?) -> (Vanilla, PluginHost?) {
-    var logs = List<Entry>()
-    let zip = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
-    let data = Shared(Data.of_zip(zip.copy()))
-    let resources = vanilla_only(zip)
-    let lang = load_language()!
-    let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("the registries didn't load")
-    let shared_reg = Shared(registries)
-    let shared_lang = Shared(lang)
-    let chat_types = load_chat_types(resources, shared_reg.value)!
-    let advancements = Shared(Advancements.of(shared_reg.value, mut logs))
-    let recipes = Shared(Recipes.of(shared_reg.value, Streams.new(), mut logs))
-    let packs: List<KnownPack?> = [some(core())]
-    let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared_reg.value, packs)
-    let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
-    var bound = host
-    var custom: Shared<PluginRegistries>? = none
-    if let h = mut bound {
-        h.bind_registries(shared_reg.copy())
-        custom = some(h.bindings.custom.copy())
-    }
-    var world = World.load_with_plugins(rig_properties(), RIG_SEED, shared_reg.copy(), chat_types.copy(), gen.dimensions, some(data.copy()), shared_lang.copy(), custom)!
-    world.set_data(data)
-    world.advancements = some(advancements.copy())
-    world.recipes = some(recipes.copy())
-    let v = Vanilla {
-        registries: shared_reg,
-        lang: shared_lang,
-        resources: resources,
-        chat_types: chat_types,
-        advancements: advancements,
-        recipes: recipes,
-        configuration: configuration,
-        world: world,
-    }
-    return (v, bound)
+    return VanillaBoot.load().for_host(host)
 }
 
 /// Vanilla's data with modified registries (loot tables, enchantments, or entity tags), reusing
@@ -161,7 +188,7 @@ pub fn with_registries(v: Vanilla, registries: own Registries) -> Vanilla {
 /// Vanilla's data with its world loaded with the plugins' `custom` blocks, as a server that loads
 /// plugins first loads it, so its levels hold their states.
 pub fn with_plugin_blocks(v: Vanilla, custom: Shared<PluginRegistries>) -> Vanilla {
-    let data = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.jar"))!))
+    let data = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
     let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
     var world = World.load_with_plugins(rig_properties(), RIG_SEED, v.registries.copy(), v.chat_types.copy(), gen.dimensions, some(data.copy()), v.lang.copy(), some(custom.copy()))!
     world.set_data(data)
@@ -273,7 +300,7 @@ pub fn entity_tagged(v: Vanilla, tag: str, kind: str) -> Vanilla {
 }
 
 fn core() -> KnownPack {
-    return KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }
 }
 
 /// A server as `calcite.calx` makes one for a new flat world: the world loaded from vanilla's
@@ -348,6 +375,9 @@ pub struct Client {
     // done.
     pub got: usize = 0
     pub finished: bool = false
+    pub login_finishes: usize = 0
+    pub configuration_packets: List<String>? = none
+    pub configuration_entries: List<String>? = none
     // The packets it's been sent that show how deep the fuzz got, `DEEP`, each by its name.
     pub events: List<String> = List<String>()
     // Whether it's been teleported and hasn't yet said so, and where to.
@@ -463,6 +493,18 @@ impl Peer for Client {
                 // Before play, only what tells it the login or configuration's done.
                 let before = packet_names(self.state, Bound.Clientbound)
                 if id < before.len() {
+                    if before[id] == "login_finished" and self.state == State.Login {
+                        self.login_finishes += 1
+                    }
+                    if self.state == State.Configuration {
+                        if let names = mut self.configuration_packets { names.push(before[id].copy()) }
+                        if before[id] == "registry_data" {
+                            if let entries = mut self.configuration_entries {
+                                let registry = ClientboundRegistryData.read(mut r)!
+                                for entry in registry.entries { entries.push(entry.id.to_string()) }
+                            }
+                        }
+                    }
                     if before[id] == "login_finished" or before[id] == "finish_configuration" {
                         self.finished = true
                     } else if self.state == State.Login and before[id] == "setup_compression" {
@@ -610,9 +652,9 @@ impl Rig {
     }
 
     /// Waits for worker results and the frames they put on every live connection.
-    pub fn settle(mut self) {
+    pub fn settle(mut self, deadline: (Instant, f64)? = none) {
         loop {
-            loopback.settle(self.net, mut self.server, self.now, mut self.clients)
+            loopback.settle(self.net, mut self.server, self.now, mut self.clients, deadline)
             if not self.read_clients() {
                 break
             }
@@ -643,10 +685,10 @@ impl Rig {
         self.settle()
     }
 
-    pub fn tick(mut self) {
+    pub fn tick(mut self, deadline: (Instant, f64)? = none) {
         self.now += 50000000
         self.server.tick(self.now)
-        self.settle()
+        self.settle(deadline)
     }
 
     /// Advances one simulation tick without an idle poll sleep unless async chunk/send work is in
@@ -706,15 +748,15 @@ impl Rig {
         let at = self.clients.len() - 1
         let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
         self.clients[at].server_conn = some(peer)
-        let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+        let intention = ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
         self.send(at, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
         return at
     }
 
-    /// Hold the last acknowledgement so another connection can join or leave first.
-    pub fn configure(mut self, name: String) -> usize {
+    /// Starts Configuration without waiting for the server's first packet.
+    pub fn begin_configuration(mut self, name: String) -> usize {
         let at = self.hello(name)
         self.until_finished(at)
         // Compression the server set up starts both ways once the login's acknowledged.
@@ -727,6 +769,12 @@ impl Rig {
         self.settle()
         self.clients[at].state = State.Configuration
         self.clients[at].finished = false
+        return at
+    }
+
+    /// Hold the last acknowledgement so another connection can join or leave first.
+    pub fn configure(mut self, name: String) -> usize {
+        let at = self.begin_configuration(name)
         self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
         self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
         self.until_finished(at)
@@ -736,13 +784,19 @@ impl Rig {
     /// A client in play that the server sent back to configuration: acknowledged, configured and
     /// in play again.
     pub fn reconfigure(mut self, at: usize) {
-        self.clients[at].finished = false
-        self.send(at, packet(ServerboundConfigurationAcknowledged {}, State.Play))
-        self.clients[at].state = State.Configuration
-        self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
-        self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+        self.begin_reconfigure(at)
         self.until_finished(at)
         self.finish_join(at)
+    }
+
+    pub fn begin_reconfigure(mut self, at: usize) {
+        self.clients[at].finished = false
+        let net = self.net
+        self.clients[at].send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+        self.clients[at].state = State.Configuration
+        self.settle()
+        self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+        self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
     }
 
     pub fn finish_join(mut self, at: usize) {
@@ -1696,9 +1750,9 @@ fn fields(name: String, h: mut Hostile) -> Writer {
     } else if name == "set_game_rule" {
         let n = h.below(4)
         w.varint(n)
-        let rules = ["minecraft:keep_inventory", "minecraft:random_tick_speed", "minecraft:max_entity_cramming", "minecraft:spawn_radius", "minecraft:nope", "minecraft:players_sleeping_percentage", "minecraft:max_command_sequence_length"]
+        let rules = builtin_entries(66)
         for _ in 0..n {
-            put_text(mut w, String(rules[usize.wrap(h.below(i32.wrap(rules.len())))]))
+            w.varint(h.below(i32.wrap(rules.len())))
             // Numbers kept small: an operator may set `random_tick_speed` to any int, which grinds
             // vanilla to a halt as much, every section ticking that many blocks a tick.
             put_text(mut w, match h.below(6) { 0 => String("true"), 1 => "{h.below(100)}", 2 => String("1e9"), 3 => String(""), 4 => String("-5"), _ => h.text(20) })

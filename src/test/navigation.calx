@@ -7,6 +7,7 @@
 module test.navigation
 
 import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry, Tag as RegistryTag}
@@ -14,7 +15,7 @@ import resources.identifier.{Identifier}
 import world.attributes.{Wearing}
 import world.body.{BodyFacts, EntitySound}
 import world.chunk.{AIR_STATE, BlockStates}
-import world.collision.{CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
 import world.experience_orb.{Follower}
 import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
 import world.inside.{Rain, GatewayExit, Gateways}
@@ -23,7 +24,7 @@ import world.loot.{LootParams}
 import world.mob.{CHICKEN, Mob, MobLight, PIG, SLIME, ZOMBIE}
 import world.entities.{Entities}
 import world.movement.{MovementStates}
-import world.navigation.{NavLevel, SentBlock}
+import world.navigation.{NavFacts, NavLevel, Navigation, SentBlock, Walker}
 import world.paths.{PathTypeCache}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
@@ -88,10 +89,42 @@ struct World {
     stone: u32
     time: i64 = 0
     sent: List<SentBlock> = List<SentBlock>()
+    paths: u32 = 0
+    expect_no_search: bool = false
+    delegate_path: bool = false
+}
+
+struct TestPaths {
+    mask: u32
+    delegate: bool
+}
+
+impl PathCalls for TestPaths {
+    fn ops(self, kind: u32) -> u32 {
+        return if kind == 7 { self.mask } else { 0u32 }
+    }
+
+    fn find(self, subject: PathSubject, goal: (i32, i32, i32)) -> List<(i32, i32, i32)>? {
+        _ = goal
+        assert(subject.id == 42)
+        if self.delegate { return none }
+        return some([(0, 1, 0), (2, 1, 0)])
+    }
+
+    fn price(self, subject: PathSubject, node: (i32, i32, i32), vanilla: f32) -> f32? {
+        assert(self.mask & 1 == 0, "find_path fallback must not price nodes")
+        assert(subject.id == 42)
+        return some(if node.0 == 2 { -1.0f32 } else { vanilla })
+    }
 }
 
 impl CollisionBlocks for World {
+    fn path_calls(self) -> dyn PathCalls? {
+        return if self.paths == 0 { none } else { some(TestPaths { mask: self.paths, delegate: self.delegate_path }) }
+    }
+
     fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        assert(not self.expect_no_search, "a replacement must not read blocks for a search")
         if x < -64 or x >= 64 or z < -64 or z >= 64 {
             return none
         }
@@ -290,6 +323,7 @@ pub fn main() {
     let lf = LivingFacts.new(f)
     let s = Setup { f: f, m: m, t: t, lf: lf, kinds: kinds.copy() }
     let stone = default_of(s.f, "minecraft:stone")
+    routed_paths(s, stone)
 
     // On flat stone: walked there, never up.
     let flat = walked(s, List<(i32, i32, i32, u32)>(), 120, "flat")
@@ -358,6 +392,38 @@ pub fn main() {
     println("ok")
 }
 
+fn routed_paths(s: Setup, stone: u32) {
+    var nav = Navigation.new(16.0)
+    var cache = PathTypeCache()
+    var random = LegacyRandom.new(0)
+    let nf = NavFacts { min_y: -64, top_y: 320, time: 0, floatable: 0 }
+    let w = Walker {
+        path_mob: some((42, 7)), x: 0.5, y: 1.0, z: 0.5, bounds: Aabb.of(0.2, 1.0, 0.2, 0.8, 2.95, 0.8),
+        width: 0.6, height: 1.95, eyes: 1.74, on_ground: true, in_liquid: false, floating: false,
+        fall: 0.0, step: 0.6, speed: 0.0, follow_range: 16.0, movement_speed: 0.23,
+    }
+    let replaced = World { set: [], stone: stone, paths: 3, expect_no_search: true }
+    let routed = nav.create_path_within(s.lf, s.f, nf, s.m, replaced, mut cache, mut random, w, 5, 1, 0, 0, 16.0f32)!
+    assert(routed.nodes.len() == 2 and routed.nodes[1].x == 2)
+    assert(cache.take_scratch().gen == 0, "a replacement must not run a search")
+    let delegated = World { set: [], stone: stone, paths: 3, delegate_path: true }
+    var delegated_cache = PathTypeCache()
+    let handed = nav.create_path_within(s.lf, s.f, nf, s.m, delegated, mut delegated_cache, mut random, w, 5, 1, 0, 0, 16.0f32)!
+    assert(handed.reached and handed.nodes.len() > 2)
+    assert(delegated_cache.take_scratch().gen == 1, "the delegated search must run exactly once")
+    let priced = World { set: [], stone: stone, paths: 2 }
+    let blocked = nav.create_path(s.lf, s.f, nf, s.m, priced, mut cache, mut random, w, 5, 1, 0, 0)!
+    assert(not blocked.reached)
+    for n in blocked.nodes { assert(n.x != 2, "priced search traversed a blocked node") }
+    let both = World { set: [], stone: stone, paths: 3 }
+    let multiple = nav.create_path_to_any(s.lf, s.f, nf, s.m, both, mut cache, mut random, w, [(5, 1, 0), (6, 1, 0)], 0)!
+    assert(multiple.reached and multiple.nodes.len() > 2)
+    var other = w
+    other.path_mob = some((42, 8))
+    let unclaimed = nav.create_path(s.lf, s.f, nf, s.m, both, mut cache, mut random, other, 5, 1, 0, 0)!
+    assert(unclaimed.reached and unclaimed.nodes.len() > 2)
+}
+
 // A mob of the kind `species`, its type named `name`, its ID `id`, on the ground at x, 1, z.
 fn grounded(s: Setup, species: i32, name: str, id: i32, x: f64, z: f64) -> Mob {
     var kind: u32 = 0
@@ -388,8 +454,22 @@ fn jockey_told_twice(s: Setup) {
     store.add_mob(grounded(s, ZOMBIE, "zombie", 9, 0.5, 0.5))
     store.add_mob(pig)
     check(store.start_riding(9, 8, true), "the zombie didn't get on the chicken")
-    w.sent = [SentBlock { x: 4, y: 1, z: 2, old: AIR_STATE, now: stone }]
+    let water = default_of(s.f, "minecraft:water")
+    var types = store.path_types.take()!
+    let dry = types.get_or_compute(s.lf.paths, w, 4, 1, 2)
+    store.path_types = some(types)
+    w.set.push((4, 1, 2, water))
+    w.sent = [SentBlock { x: 4, y: 1, z: 2, old: AIR_STATE, now: water }]
+    check(not store.renavigate_changed(s.lf, s.f, s.m, w, -64), "water changed the path's collision shape")
+    check(store.nav_sent_seen() == 1, "the water update was not consumed")
+    var updated = store.path_types.take()!
+    check(updated.get_or_compute(s.lf.paths, w, 4, 1, 2) != dry, "water left the cached air path type")
+    store.path_types = some(updated)
+    w.set.clear()
+    w.sent.push(SentBlock { x: 4, y: 1, z: 2, old: water, now: AIR_STATE })
+    w.sent.push(SentBlock { x: 4, y: 1, z: 2, old: AIR_STATE, now: stone })
     store.renavigate(s.lf, s.f, s.m, w, -64)
+    check(store.nav_sent_seen() == 3, "the mixed batch was not fully consumed")
     let told = store.mob(8)
     check(told.navigating() and told.live_navigation().waits(), "a chicken a zombie steers, told twice, doesn't wait")
     let alone = store.mob(10)

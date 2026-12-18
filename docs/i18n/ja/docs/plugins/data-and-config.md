@@ -105,6 +105,8 @@ greeting = "Welcome back"
 | `data_write(owner, key, lifetime, name, nbt)` | レコードを保存します。 | `data_read` と同じものに加え、空か 256 バイトを超える名前、1 MiB を超えるレコード、不明な保持期間は `bad_argument`。`nbt` が 1 つの NBT コンパウンドでない場合、もう一度書き出すとキーか文字列が 65535 バイトを、またはレコードが 1 MiB を超える場合、または保存されるレコードの入れ子が深すぎて保存できない場合は `bad_layout`。所有者の保存ファイルがあるのに読み取れない場合は `io_error`。 |
 | `data_remove(owner, key, lifetime, name)` | レコードを削除します。 | `data_read` と同じものに加え、不明な保持期間は `bad_argument`。`io_error` は `data_write` と同じ。グローバルインスタンスからは、レコードがなければ `not_found`。リージョンでは、存在しないレコードの削除は成功します。 |
 
+`persistence` を持つグローバルコンテキストでは、`player_data_read(uuid, name)` と `player_data_write(uuid, name, nbt)` で、プレイヤーがオフラインでも UUID を指定して自分のプラグインの保存済みレコードにアクセスできます。レコードがなければ読み取りは空のバイト列を返します。一度も参加したことがないプレイヤーに書き込んでも、プロフィールやセッションは作成されません。
+
 ## 設定 {#config}
 
 `@config` は、フィールドがプラグインの設定になる構造体に付けます。各フィールドには既定値を付けます。フィールドの `///` コメントはキーの上に書き込まれます。フィールドには `bool`、整数、`f32`、`f64`、`String`、`List<String>`、`List<i64>` が使えます。`@derived` を付けたフィールドはファイルに含まれず、ほかのフィールドを読み取った後に構造体自身の `derive(mut self)` が設定します。

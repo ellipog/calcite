@@ -29,12 +29,12 @@ import world.loot.{LootEntity, LootParams}
 import random.source.{RandomSource}
 import world.body.{clamp_pitch}
 import world.clip.{clip_collider, clip_collider_fluids}
-import world.collision.{Aabb, CollisionBlocks}
+import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
 import world.entity_facts.{PATH_DAMAGING_IN_NEIGHBOR, PATH_FIRE_IN_NEIGHBOR, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER}
 import world.living.{Living, LivingFacts}
 import world.movement.{MovementStates, Mover}
 import world.path_ahead.{PathAhead, PathAsk, take_ahead}
-import world.path_finder.{Node, Path, Seeker, default_maluses, find_path, target_order}
+import world.path_finder.{Node, Path, PricedNodes, Seeker, default_maluses, find_path, find_priced_path, target_order}
 import world.paths.{PathTypeCache, state_at}
 import worldgen.facts.{Facts}
 
@@ -169,6 +169,7 @@ impl SentLog {
 /// high it steps, `maxUpStep`; its speed, `getSpeed`; and its follow range, which a path goes no
 /// farther than.
 pub struct Walker {
+    pub path_mob: (i32, u32)? = none
     pub x: f64
     pub y: f64
     pub z: f64
@@ -350,11 +351,6 @@ impl Navigation {
     /// follow range, `createPathFinder`.
     pub fn new(follow_base: f64) -> Navigation {
         return Navigation { maluses: default_maluses(), max_visited: floor(follow_base * 16.0) }
-    }
-
-    /// Empty placeholder for frozen mob snapshots where navigation is unreachable.
-    pub fn empty_frozen() -> Navigation {
-        return Navigation { maluses: List<f32>(), max_visited: 0 }
     }
 
     /// Its malus for each path type as its mob's decisions read it, `getPathfindingMalus`: its
@@ -672,7 +668,13 @@ impl Navigation {
         blocks.open_region(bx - radius, bz - radius, bx + radius, bz + radius)
         // The search found ahead of its turn where it's this one, reading the same (CAL-2038).
         var found: Path? = none
-        if self.ahead.is_empty() {
+        let calls = if targets.len() == 1 and w.path_mob != none { blocks.path_calls() } else { none }
+        let ops = if let c = calls { c.ops(w.path_mob!.1) } else { 0u32 }
+        if ops != 0 {
+            let (id, kind) = w.path_mob!
+            let subject = PathSubject { id: id, kind: kind, x: w.x, z: w.z }
+            found = self.find_claimed(lf, f, nf, m, blocks, mut cache, mut random, w, targets[0], reach, length, calls!, subject, ops)
+        } else if self.ahead.is_empty() {
             let seeker = self.seeker_of(nf, w)
             found = find_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, targets, length, reach, self.max_visited, self.multiplier)
         } else {
@@ -699,6 +701,27 @@ impl Navigation {
         self.reach = reach
         self.reset_stuck_timeout()
         return some(q)
+    }
+
+    fn find_claimed<B: CollisionBlocks, R: RandomSource>(self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, goal: (i32, i32, i32), reach: i32, length: f32, calls: dyn PathCalls, subject: PathSubject, ops: u32) -> Path? {
+        let seeker = self.seeker_of(nf, w)
+        if ops & 1 == 0 {
+            return find_priced_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, [goal], length, reach, self.max_visited, self.multiplier, PricedNodes { calls: calls.copy(), subject: subject })
+        }
+        let picked = calls.find(subject, goal)
+        if picked == none or picked!.any(|n| n.1 < nf.min_y or n.1 >= nf.top_y) {
+            return find_path(lf.paths, m, f, blocks, mut cache, mut random, seeker, nf.min_y, [goal], length, reach, self.max_visited, self.multiplier)
+        }
+        let answer = picked!
+        if answer.is_empty() { return none }
+        let (x, y, z) = answer[answer.len() - 1]
+        let (gx, gy, gz) = goal
+        let dist = (i64(x) - i64(gx)).abs() + (i64(y) - i64(gy)).abs() + (i64(z) - i64(gz)).abs()
+        var nodes = List<Node>()
+        for (nx, ny, nz) in answer {
+            nodes.push(Node { x: nx, y: ny, z: nz })
+        }
+        return some(Path { nodes: nodes, target: goal, dist_to_target: f32.nearest(dist), reached: dist <= i64(reach) })
     }
 
     /// The maluses its searches take, and the path types plugins pin among them, a bit each

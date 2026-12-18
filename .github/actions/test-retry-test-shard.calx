@@ -1,0 +1,143 @@
+import std.fs.{exists, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command, Output}
+
+fn fixture(first: String, second: String, second_code: i32) -> (Output, String, bool) {
+    return shard_fixture(first, second, second_code, "pull_request", "main", "2")
+}
+
+fn shard_fixture(first: String, second: String, second_code: i32, event: String, branch: String, attempt: String) -> (Output, String, bool) {
+    let dir = temp_dir()!
+    let script = "{dir}/fixture.sh"
+    let summary = "{dir}/summary"
+    write_text(summary.copy(), "")!
+    write_text(script.copy(), ##"
+set -eu
+if [ -f "$RUNNER_TEMP/attempted" ]; then
+    touch "$RUNNER_TEMP/retried"
+    printf '%s\n' "$SECOND"
+    exit "$SECOND_CODE"
+fi
+touch "$RUNNER_TEMP/attempted"
+printf '%s\n' "$FIRST"
+case "$FIRST" in *FAIL*) exit 1;; esac
+"##)!
+    var command = Command.new("bash").args([".github/actions/retry-test-shard.sh", "bash", script])
+    command = command.env("RUNNER_TEMP", dir.copy()).env("GITHUB_STEP_SUMMARY", summary.copy())
+    command = command.env("GITHUB_SERVER_URL", "https://github.com").env("GITHUB_REPOSITORY", "example/calcite")
+    command = command.env("GITHUB_RUN_ID", "123").env("GITHUB_RUN_ATTEMPT", attempt)
+    command = command.env("GITHUB_EVENT_NAME", event).env("RIG_DEEP_TARGET_BRANCH", branch)
+    let out = command.env("FIRST", first).env("SECOND", second).env("SECOND_CODE", "{second_code}").output()!
+    let reported = read_text(summary)!!
+    let retried = exists("{dir}/retried")
+    remove_dir_all(dir)!
+    return (out, reported, retried)
+}
+
+fn picked_by_nightly(out: Output) -> bool {
+    let workflow = read_text(".github/workflows/nightly.yml")!!
+    let start = "cand_gate_ok=$(jq -r '"
+    let after = workflow.find(start)! + start.len()
+    let program = workflow[after..].split("' <<<")[0].copy()
+    let conclusion = if out.status.success() { "success" } else { "failure" }
+    let jobs = "\{\"jobs\":[\{\"id\":1,\"name\":\"Rig gate\",\"conclusion\":\"{conclusion}\"\}]\}"
+    let picked = Command.new("jq").arg("-r").arg(program).input(jobs.to_bytes()).read()!
+    return picked == "1"
+}
+
+@test
+fn passing_shard_runs_once() {
+    let (out, summary, retried) = fixture("ok   src/test/stable.calx (release)", "", 99)
+    assert(out.status.success() and not retried)
+    assert(summary.is_empty())
+    assert(picked_by_nightly(out))
+}
+
+@test
+fn success_on_retry_reports_each_flake() {
+    let (out, summary, retried) = fixture("FAIL src/test/once.calx (release): status 1\nFAIL src/server/level.calx [1.2s]: exit status 1, ran 0 of 1", "ok   src/test/once.calx (release)\nok   src/server/level.calx: ran 1 [0.3s]", 0)
+    assert(out.status.success() and retried)
+    assert(summary == "### Flakes on shard retry\n- `src/test/once.calx` ([run](https://github.com/example/calcite/actions/runs/123/attempts/2))\n- `src/server/level.calx` ([run](https://github.com/example/calcite/actions/runs/123/attempts/2))\n")
+    assert(picked_by_nightly(out))
+}
+
+@test
+fn second_failure_stays_red_and_is_not_a_flake() {
+    let (out, summary, retried) = fixture("FAIL src/test/once.calx (debug)\nFAIL src/test/twice.calx (debug)", "ok   src/test/once.calx (debug)\nFAIL src/test/twice.calx (debug)", 42)
+    assert(out.status.code == some(42) and retried)
+    assert(summary.contains("src/test/once.calx") and not summary.contains("src/test/twice.calx"))
+    assert(not picked_by_nightly(out))
+}
+
+fn main_retry(conclusion: String, attempt: String, failed_jobs: String) -> (String, String) {
+    let workflow = read_text(".github/workflows/rig-deep-retry.yml")!!
+    let run_marker = "run: |\n"
+    let run_start = workflow.find(run_marker)! + run_marker.len()
+    let dir = temp_dir()!
+    let script = "{dir}/completion.sh"
+    let trace_file = "{dir}/calls"
+    let summary = "{dir}/summary"
+    let mock = ##"
+gh() {
+    case "$*" in
+        'api repos/example/calcite/actions/runs/123')
+            printf '{"status":"completed","run_attempt":%s,"conclusion":"%s","display_title":"rig-deep %040d (main) rig:100"}\n' "$ATTEMPT" "$CONCLUSION" 0
+            ;;
+        'api --method POST repos/example/calcite/actions/runs/123/rerun-failed-jobs')
+            echo failed-jobs >> "$TRACE_FILE"
+            [ "$FAILED_JOBS" = 'accepted' ]
+            ;;
+        'api --method POST repos/example/calcite/actions/runs/123/rerun')
+            echo whole-run >> "$TRACE_FILE"
+            ;;
+        'api --paginate repos/example/calcite/issues?state=open&labels=ci-red-main&per_page=100 --jq '*)
+            [[ "$*" == *'[ci-red-main] Rig-deep automatic retries'* ]]
+            echo 99
+            ;;
+        'issue comment 99 --repo example/calcite --body '*)
+            printf 'issue 99: %s\n' "$7" >> "$TRACE_FILE"
+            ;;
+        *) echo "unexpected gh call: $*" >&2; return 1;;
+    esac
+}
+"##
+    write_text(script.copy(), "{mock}\n{workflow[run_start..]}")!
+    write_text(trace_file.copy(), "")!
+    write_text(summary.copy(), "")!
+    var command = Command.new("bash").arg(script).env("TRACE_FILE", trace_file.copy()).env("GITHUB_STEP_SUMMARY", summary.copy())
+    command = command.env("RUN_ID", "123").env("GITHUB_REPOSITORY", "example/calcite").env("GITHUB_SERVER_URL", "https://github.com")
+    let out = command.env("CONCLUSION", conclusion).env("ATTEMPT", attempt).env("FAILED_JOBS", failed_jobs).output()!
+    let trace = read_text(trace_file)!!
+    let reported = read_text(summary)!!
+    remove_dir_all(dir)!
+    assert(out.status.success(), "{out.text()} {out.error_text()}")
+    return (trace, reported)
+}
+
+@test
+fn main_deep_failure_passes_on_the_only_job_retry() {
+    let (first, shard_summary, retried) = shard_fixture("FAIL src/test/once.calx (debug)", "ok   src/test/once.calx (debug)", 0, "workflow_run", "main", "1")
+    assert(first.status.code == some(1) and not retried and shard_summary.is_empty())
+    let (trace, summary) = main_retry("failure", "1", "accepted")
+    assert(trace == "failed-jobs\nissue 99: {summary}")
+    assert(summary.contains("/runs/123/attempts/1") and summary.contains("`failure`"))
+    let (second, _, ran_again) = shard_fixture("ok   src/test/once.calx (debug)", "", 99, "workflow_run", "main", "2")
+    assert(second.status.success() and not ran_again)
+}
+
+@test
+fn main_deep_second_failure_stays_red() {
+    let (second, shard_summary, retried) = shard_fixture("FAIL src/test/twice.calx (debug)", "ok   src/test/twice.calx (debug)", 0, "workflow_run", "main", "2")
+    assert(second.status.code == some(1) and not retried and shard_summary.is_empty())
+    let (trace, summary) = main_retry("failure", "2", "accepted")
+    assert(trace.is_empty() and summary.is_empty())
+}
+
+@test
+fn main_deep_interruption_uses_the_same_retry_record() {
+    let (cancelled, cancel_note) = main_retry("cancelled", "1", "accepted")
+    assert(cancelled == "failed-jobs\nissue 99: {cancel_note}")
+    assert(cancel_note.contains("`cancelled`"))
+    let (timed_out, timeout_note) = main_retry("timed_out", "1", "rejected")
+    assert(timed_out == "failed-jobs\nwhole-run\nissue 99: {timeout_note}")
+    assert(timeout_note.contains("`timed_out`") and timeout_note.contains("whole run"))
+}

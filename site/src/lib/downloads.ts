@@ -17,7 +17,7 @@ export interface ReleaseLine {
 }
 
 export const RELEASE_LINES: readonly ReleaseLine[] = [
-	{ version: '26.4', tag: 'nightly', latest: true, kind: 'nightly' },
+	{ version: '26.4.1', tag: 'nightly', latest: true, kind: 'nightly' },
 	{ version: '26.3', tag: 'nightly-26.3', kind: 'maintenance' },
 ] as const;
 
@@ -90,6 +90,7 @@ export interface Nightly {
 	tag?: string;
 	plugin_api?: string;
 	protocol?: number;
+	wasmtime_version?: string;
 	kind?: 'nightly' | 'maintenance' | 'custom';
 	minecraft?: string;
 	branch?: string;
@@ -141,6 +142,13 @@ export function buildProtocol(build: ReleaseBuild): number | undefined {
 	const meta = build.nightly;
 	if (meta?.tag !== build.tag || typeof meta.protocol !== 'number') return;
 	if (Number.isInteger(meta.protocol) && meta.protocol >= 1 && meta.protocol <= 2147483647) return meta.protocol;
+}
+
+export function buildWasmtimeVersion(build: ReleaseBuild): string | undefined {
+	const meta = build.nightly;
+	if (meta?.tag !== build.tag || typeof meta.wasmtime_version !== 'string') return;
+	const match = /^([1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/.exec(meta.wasmtime_version);
+	if (match && match[0] === meta.wasmtime_version && match.slice(1).every((n) => Number(n) <= 65535)) return meta.wasmtime_version;
 }
 
 export interface VersionLine {
@@ -301,7 +309,7 @@ export function requirements(target: BuildTarget, n: Nightly | null): string {
 
 export function startCommand(target: BuildTarget, archive = target.file, folder = 'calcite'): string {
 	if (target.os === 'windows') {
-		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\n.\\calcite.exe`;
+		return `Expand-Archive ${archive} -DestinationPath .\ncd ${folder}\nif (Test-Path .\\start.cmd) { .\\start.cmd } else { .\\calcite.exe }`;
 	}
 	if (target.os === 'macos') {
 		return `tar -xzf ${archive}\nxattr -dr com.apple.quarantine ${folder}\ncd ${folder}\n./calcite`;

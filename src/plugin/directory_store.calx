@@ -13,7 +13,7 @@
 /// verified. A call that signs takes the online key and refuses at or past its `not_after`.
 module plugin.directory_store
 
-import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, read_checked, temp_suffix, write_whole}
+import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, media_key, read_checked, temp_suffix, write_whole}
 import directory.media.{Intake, MediaKind}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
@@ -30,6 +30,7 @@ import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEAS
 import plugin.escape.{clipped, escaped}
 import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_taken_down, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
+import std.fs
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
 import std.json.{Json}
@@ -42,9 +43,10 @@ import std.sqlite.{Database, SqliteError, Value}
 /// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
 /// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
 /// withdrawn (CAL-2284), format 9 the page views and saves (CAL-2310), format 10 where each
-/// gallery image is cropped as the banner (CAL-2325), and format 11 listing trailers (CAL-2108). A
-/// format 2 to 10 catalog is brought to it, a format at a time, when the store opens it.
-pub const CATALOG_FORMAT: i64 = 11
+/// gallery image is cropped as the banner (CAL-2325), format 11 listing trailers (CAL-2108),
+/// and format 12 the order in which key lists and hand-overs were stored (CAL-2012). A format
+/// 2 to 11 catalog is brought to it, a format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 12
 
 /// The furthest a gallery image's banner crop goes, from its left or top edge at 0 to its right
 /// or bottom at this.
@@ -87,7 +89,7 @@ pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 const UNIQUE_FAILED: i32 = 2067
 
 // The reviews columns `details_at` reads, in its order.
-const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down,creator_submission"
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down,creator_submission,page"
 
 /// The plugin ID is supplied separately. A pin names a release version, which only its parser
 /// makes, so a pin never holds `1.2`, `1+ci` or `1.2.0+ci.7`; an exact pin names the SHA-256
@@ -272,6 +274,7 @@ pub struct ReviewDetails {
     /// What its publisher sent with it, as `UploadDraft` gives it: `{"listing", "notes"}` from
     /// MCP, the draft's listing at its revision, `notes` and `tag` when they aren't empty, or none.
     pub submission: Json?
+    pub translations: Json? = none
 }
 
 // Whom an upload is staged for, or why it isn't, in the uploader's language.
@@ -330,7 +333,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 10 {
+    if format >= 2 and format <= 11 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -357,7 +360,10 @@ fn prepare(db: Database) ! StoreError {
         if format < 10 {
             try add_focus(db)
         }
-        try add_trailers(db)
+        if format < 11 {
+            try add_trailers(db)
+        }
+        try add_handover_provenance(db)
         return
     }
     if format != 0 {
@@ -466,6 +472,21 @@ fn prepare(db: Database) ! StoreError {
     try add_visits(db)
     try add_focus(db)
     try add_trailers(db)
+    try add_handover_provenance(db)
+}
+
+fn add_handover_provenance(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE key_lists ADD COLUMN stored_order INTEGER;
+        ALTER TABLE key_lists ADD COLUMN observed_at INTEGER;
+        ALTER TABLE handovers ADD COLUMN stored_order INTEGER;
+        ALTER TABLE handovers ADD COLUMN stored_digest TEXT;
+        CREATE UNIQUE INDEX key_list_order ON key_lists(stored_order);
+        CREATE UNIQUE INDEX handover_order ON handovers(stored_order);
+        PRAGMA user_version = 12;
+        COMMIT;
+        "#)
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
@@ -910,7 +931,12 @@ impl DirectoryStore {
                 fail e
             },
         }
-        return DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
+        let store = DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
+        if let err(e) = store.sweep_staged_media() {
+            if let err(_) = store.close() {}
+            fail e
+        }
+        return store
     }
 
     pub fn close(own self) ! StoreError {
@@ -1641,6 +1667,9 @@ impl DirectoryStore {
         if text.len() > INDEX_TEXT_MAX {
             fail StoreError.Signing("the index would be over {INDEX_TEXT_MAX} bytes")
         }
+        if let keys = signer.key_list() {
+            _ = try self.remember_key_list(keys, now)
+        }
         _ = try self.db.execute("INSERT INTO index_state(one,sequence,issued) VALUES(1,?,?) ON CONFLICT(one) DO UPDATE SET sequence=excluded.sequence,issued=excluded.issued",
             [Value.Int(sequence), Value.Int(issued)])
         return (text, reset)
@@ -1774,6 +1803,41 @@ impl DirectoryStore {
         return true
     }
 
+    fn remember_key_list(self, keys: own String, now: i64) -> String ! StoreError {
+        let sha = hex(sha256(keys.to_bytes()))
+        _ = try self.db.execute(#"
+            INSERT INTO key_lists(sha256,text,stored_order,observed_at)
+            VALUES(?,?,max(coalesce((SELECT max(stored_order) FROM key_lists),0),
+                coalesce((SELECT max(stored_order) FROM handovers),0))+1,?)
+            ON CONFLICT(sha256) DO NOTHING
+            "#, [Value.Text(sha.copy()), Value.Text(keys), Value.Int(now)])
+        return sha
+    }
+
+    fn held_key_lists(self, directory: String, roots: KeySet) -> List<HeldKeyList> ! StoreError {
+        var held: List<HeldKeyList> = []
+        for row in try self.db.query("SELECT sha256,text,stored_order,observed_at FROM key_lists") {
+            let sha = row[0].as_text() else fail StoreError.InvalidRecord
+            let text = row[1].as_text() else fail StoreError.InvalidRecord
+            if text.len() > KEYS_TEXT_MAX or hex(sha256(text.to_bytes())) != sha {
+                continue
+            }
+            let doc = match parse_strict(text) {
+                ok(d) => d,
+                err(_) => continue,
+            }
+            let Json.Int(sequence) = doc.get(String("sequence")) ?? Json.Null else continue
+            let Json.Int(issued) = doc.get(String("issued")) ?? Json.Null else continue
+            let Json.Array(keys) = doc.get(String("keys")) ?? Json.Null else continue
+            if sequence < 1 or sequence > SAFE_INTEGER or keys.is_empty() { continue }
+            if let err(_) = check_signature(doc, roots.copy(), Context { doc: DocType.Keys, directory: directory.copy() }, row[3].as_int() ?? issued) {
+                continue
+            }
+            held.push(HeldKeyList { sequence: sequence, keys: keys, order: row[2].as_int() })
+        }
+        return held
+    }
+
     // In a transaction: signs and appends the ID's next hand-over from `from`, its owner, to
     // `to`, moves the ID, and drops its CI repositories, its old owner's pending listing images,
     // and any offer. The old owner's pending reviews of the ID can't be approved after it.
@@ -1804,13 +1868,16 @@ impl DirectoryStore {
         }
         var list = Value.Null
         if let keys = signer.key_list() {
-            let sha = hex(sha256(keys.to_bytes()))
-            _ = try self.db.execute("INSERT INTO key_lists(sha256,text) VALUES(?,?) ON CONFLICT(sha256) DO NOTHING", [Value.Text(sha.copy()), Value.Text(keys)])
-            list = Value.Text(sha)
+            list = Value.Text(try self.remember_key_list(keys, now))
         }
-        _ = try self.db.execute("INSERT INTO handovers(id,sequence,document,key_id,public,at,key_list) VALUES(?,?,?,?,?,?,?)",
+        let digest = hex(sha256(text.to_bytes()))
+        _ = try self.db.execute(#"
+            INSERT INTO handovers(id,sequence,document,key_id,public,at,key_list,stored_digest,stored_order)
+            VALUES(?,?,?,?,?,?,?,?,max(coalesce((SELECT max(stored_order) FROM key_lists),0),
+                coalesce((SELECT max(stored_order) FROM handovers),0))+1)
+            "#,
             [Value.Text(id.copy()), Value.Int(count + 1), Value.Text(text), Value.Text(signer.key_id()), Value.Text(hex(signer.public())),
-                Value.Int(now), list])
+                Value.Int(now), list, Value.Text(digest)])
         var values = owner_values(to)
         values.push(Value.Int(count + 1))
         values.push(Value.Text(id.copy()))
@@ -1830,6 +1897,8 @@ impl DirectoryStore {
     /// - it lists the key ID kept with the record, with the public key kept with it, not a root's,
     ///   and that key's `not_after` hasn't passed;
     /// - the record is a hand-over for `directory` signed by that key.
+    /// - if a newer root-signed list dropped the public key, the catalog held these exact
+    ///   record bytes before it held that list.
     ///
     /// They must follow on from each other from the ID's first owner at sequence 1 and end at the
     /// owner the catalog holds. A record kept with no key list is never trusted, and the
@@ -1846,11 +1915,12 @@ impl DirectoryStore {
             ok(k) => k,
             err(_) => return none,
         }
+        let lists = try self.held_key_lists(directory.copy(), trusted_roots.copy())
         var out: List<Handover> = []
         var next: i64 = 1
         var after: i64 = 0
         let rows = try self.db.query(#"
-            SELECT h.sequence,h.document,h.key_id,h.public,h.key_list,k.text FROM handovers h
+            SELECT h.sequence,h.document,h.key_id,h.public,h.key_list,k.text,h.stored_order,h.stored_digest FROM handovers h
             LEFT JOIN key_lists k ON k.sha256 = h.key_list WHERE h.id=? ORDER BY h.sequence
             "#, [Value.Text(id.copy())])
         for row in rows {
@@ -1862,12 +1932,21 @@ impl DirectoryStore {
             if hex(sha256(list.to_bytes())) != list_sha {
                 return none
             }
-            let doc = match parse_strict(text) {
+            let doc = match parse_strict(text.copy()) {
                 ok(d) => d,
                 err(_) => return none,
             }
             let Json.Int(when) = doc.get(String("at")) ?? Json.Null else return none
-            let key = listed_key(list, trusted_roots.copy(), roots.copy(), directory.copy(), when, key_id, public) else return none
+            let (key, signing_list) = listed_key(list, trusted_roots.copy(), roots.copy(), directory.copy(), when, key_id, public) else return none
+            for held in lists {
+                if held.sequence > signing_list and not held.has_public(hex(key.public.copy())) {
+                    let before = row[6].as_int() else return none
+                    let drop = held.order else return none
+                    if before >= drop or row[7].as_text() != some(hex(sha256(text.to_bytes()))) {
+                        return none
+                    }
+                }
+            }
             let signers = match KeySet.of([key]) {
                 ok(k) => k,
                 err(_) => return none,
@@ -2238,6 +2317,7 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
     let staged_at = row[11].as_int() else fail StoreError.InvalidRecord
     let published_at = if row[17].as_int() == some(1) { row[18].as_int() } else { none }
     let sent = if let raw = row[24].as_text() { some(try json_record(raw)) } else { none }
+    let translations = if let raw = row[25].as_text() { (try json_record(raw)).get(String("translations")) } else { none }
     return ReviewDetails {
         review: review,
         size: size,
@@ -2257,6 +2337,7 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
         revoked_reason: row[22].as_text(),
         taken_down: row[23].as_int() == some(1),
         submission: sent,
+        translations: translations,
     }
 }
 
@@ -2369,7 +2450,7 @@ fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {
 // `directory` by a key in `roots`, unexpired at `at`; the list itself hasn't expired at `at`; it
 // names `key_id` with the public key `public`, in lowercase hex, which isn't a root's; and that
 // key's `not_after` hasn't passed at `at`. None otherwise.
-fn listed_key(text: String, roots: KeySet, root_keys: List<TrustedKey>, directory: String, at: i64, key_id: String, public: String) -> TrustedKey? {
+fn listed_key(text: String, roots: KeySet, root_keys: List<TrustedKey>, directory: String, at: i64, key_id: String, public: String) -> (TrustedKey, i64)? {
     if text.len() > KEYS_TEXT_MAX {
         return none
     }
@@ -2391,6 +2472,10 @@ fn listed_key(text: String, roots: KeySet, root_keys: List<TrustedKey>, director
         }
     }
     let Json.Array(items) = doc.get(String("keys")) ?? Json.Null else return none
+    let sequence = match doc.get(String("sequence")) ?? Json.Null {
+        Json.Int(n) => n,
+        _ => 0,
+    }
     for item in items {
         if (item.get(String("key_id")) ?? Json.Null).as_str() != some(key_id.copy()) {
             continue
@@ -2402,9 +2487,26 @@ fn listed_key(text: String, roots: KeySet, root_keys: List<TrustedKey>, director
         if at > end {
             return none
         }
-        return some(TrustedKey { key_id: key_id.copy(), public: bytes, not_after: some(end) })
+        return some((TrustedKey { key_id: key_id.copy(), public: bytes, not_after: some(end) }, sequence))
     }
     return none
+}
+
+struct HeldKeyList {
+    sequence: i64
+    keys: List<Json>
+    order: i64?
+}
+
+impl HeldKeyList {
+    fn has_public(self, public: String) -> bool {
+        for key in self.keys {
+            if (key.get(String("public")) ?? Json.Null).as_str() == some(public.copy()) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 fn identify(digest: String, bytes: own List<u8>) -> Review? {
@@ -2446,11 +2548,25 @@ pub enum MediaStaged {
     NotOwner
     /// It was taken down before.
     Blocked
+    /// The ID already has these bytes staged or approved as another kind.
+    OtherKind
     /// The plugin ID's gallery has this many images already.
     Full(usize)
 }
 
 const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason,focus"
+
+fn media_temp(name: String) -> bool {
+    let dot = name.find(".") else return false
+    let end = name[dot + 1..].find(".") else return false
+    let key_end = dot + 1 + end
+    if media_key(name[..key_end].copy()) == none { return false }
+    let rest = name[key_end + 1..].copy()
+    let suffix = rest.find(".") else return false
+    if lower_hex(rest[..suffix].copy(), 8) == none { return false }
+    let ext = rest[suffix + 1..].copy()
+    return ext == "part" or ext == "take" or ext == "take.part"
+}
 
 fn media_row(row: List<Value>) -> MediaRow ! StoreError {
     let id = row[0].as_text() else fail StoreError.InvalidRecord
@@ -2491,6 +2607,21 @@ impl DirectoryStore {
         return "{self.root}/staging/media/{digest}.{ty.ext()}"
     }
 
+    fn sweep_staged_media(self) ! StoreError {
+        let dir = "{self.root}/staging/media"
+        for name in try fs.list(dir.copy()) {
+            let path = "{dir}/{name}"
+            if try kind(path.copy()) != some(Kind.File) { continue }
+            if let (digest, ty) = media_key(name.copy()) {
+                if try self.db.query_one("SELECT 1 FROM listing_media WHERE sha256=? AND type=? AND state='pending'",
+                    [Value.Text(digest), Value.Text(String(ty.ext()))]) != none { continue }
+            } else if not media_temp(name) {
+                continue
+            }
+            try remove_file(path)
+        }
+    }
+
     fn blocked(self, digest: String) -> bool ! StoreError {
         return try self.db.query_one("SELECT 1 FROM media_blocklist WHERE sha256=?", [Value.Text(digest.copy())]) != none
     }
@@ -2502,7 +2633,8 @@ impl DirectoryStore {
 
     /// Stages the image `intake`, uploaded by `uploader` as the plugin ID `id`'s `what` with
     /// `alt`, for review at `now`, with `token` for its preview address. An image of the ID that's
-    /// pending or approved already is accepted as it is, and one rejected before is staged again.
+    /// pending or approved already is accepted as it is if the kind matches, and one rejected
+    /// before is staged again.
     /// A new icon or trailer takes the place of one still pending; the approved one stays until the
     /// new one is approved.
     ///
@@ -2518,6 +2650,7 @@ impl DirectoryStore {
         }
         if let row = try self.media_at(id.copy(), intake.sha256.copy()) {
             if row.state == "pending" or row.state == "approved" {
+                if row.kind != what { return MediaStaged.OtherKind }
                 if row.state == "pending" and row.uploader != uploader {
                     // The new owner takes over a pending image the old owner staged of the same bytes.
                     _ = try self.db.execute("UPDATE listing_media SET provider=?,account=?,token=?,alt=?,staged_at=? WHERE id=? AND sha256=? AND state='pending'", [

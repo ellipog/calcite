@@ -62,7 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
-| `server_broadcast` | Sends a system message to every online player, or to every one with a permission. Only in the region and global scopes. | |
+| `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4`. | |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
@@ -82,6 +82,6 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
 | `text_plain` | A component's plain text. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
 
-Not in the host yet: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`. They return `unsupported`.
+Not in the host yet: `server_protocol`, `server_game_version`, `id_in_tag`. They return `unsupported`.
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

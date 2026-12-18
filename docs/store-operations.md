@@ -11,6 +11,7 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
    ~~~
 
    The first run installs the dependencies and creates /var/lib/calcite-store/.env from the example. Edit it as root. Set distinct website, download and media hostnames. For public TLS, point their DNS records at Caddy, use ports 80/443 and set STORE_TLS=public and STORE_BIND=0.0.0.0. If using Cloudflare, arrange strict origin TLS and route the Store API, MCP and callback to this stack. Keep any CDN from caching directory API, OAuth and preview responses. The site still trusts the Cloudflare client IP for /api/profiles; if that endpoint is exposed to the internet, restrict origin access to Cloudflare and strip untrusted client IP headers.
+   Put the media host on a separate registrable domain from the directory so the browser treats it as a different site. A sibling subdomain is still the same site for SameSite cookies.
 2. For staging, keep STORE_BUILD=internal and STORE_PRIVATE=1. Create a throwaway root and online key:
 
    ~~~sh
@@ -28,11 +29,27 @@ Use Ubuntu 24.04 LTS x86-64, 4 vCPU, 8 GiB RAM and at least 100 GB SSD. Keep tim
 
    A nonzero exit means unhealthy. It probes Next and the signed index through Caddy and checks the three TLS certificates, backup age and free space. Schedule it from your monitor and alert on failure. Logs: journalctl -u calcite-store -u calcite-store-backup and docker logs for the individual containers. For internal TLS, the deploy exports caddy-root.crt for your staging browser. Do not trust that CA on production clients.
 
+## Shared host with an existing Caddy
+
+Use a root-owned operator checkout at `/srv/calcite/store-src`. Run `sudo sh /srv/calcite/store-src/deploy/store/bootstrap.sh --shared-host` for both initialization and deployment. It uses `/srv/calcite/store-state`, requires an active `calcite.slice` and Docker with the systemd cgroup driver, and does not install packages, change the firewall, or start Docker. Install any missing prerequisites first. Only trusted administrators may have write access to these paths or their parent directories.
+
+Keep `STORE_MODE=shared` and `STORE_PRIVATE=1` in the new state. Choose three free loopback ports in 8200–8299 (defaults: site 8200, directory 8201, media 8202). For the shared public gateway use `STORE_TLS=public`, port 443, and DNS-only A records for the three distinct hostnames. Use the shared checkout and state paths in the key, health, backup and restore commands. With internal TLS in a local test, copy the host Caddy CA to the state's `caddy-root.crt` for health checks.
+
+The operator's `render` command writes `caddy/calcite-store.caddy` and `caddy/allowed-domains` under the state directory. After configuring staging credentials, have the gateway operator add the domain tokens to its TLS ask handler's `@allowed` matcher and install the snippet in its Caddy source and at `/etc/caddy/sites/calcite-store.caddy`. Restrict the snippet to root and the Caddy service. Validate the full host configuration and reload host Caddy. Keep the gateway's server timeouts in its global configuration. Repeat validation and reload for routing, port or staging-auth changes. The Store never edits or reloads the host gateway.
+
+### Main site and Store on one hostname
+
+For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Leave `STORE_PRIVATE=1` until launch approval. The legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
+
+Use a **DNS-only** apex A record pointed at the shared VPS and no apex AAAA unless the VPS serves IPv6. On this layout Caddy overwrites the client IP header used for profile upload rate limiting with the direct peer's IP and still caps those uploads at 4 MiB. Do not enable a proxy without changing the trusted client IP configuration. Leave the download, media and unrelated DNS records unchanged.
+
+Render into a separate checkout/state pair first: rendering also writes the directory's public URL. Add the new apex to the staged TLS allowlist and validate the complete candidate before activation. Probe both names on a private listener using host resolution overrides. At cutover, coordinate the Caddy configuration, apex DNS, directory public URL and GitHub callback `https://calcitemc.com/auth/callback/directory`. Directory sessions remain host-only; old sessions do not carry over. Update the health probe's `monitor.netrc` hostname and verify sign-in and the signed index before retiring the old host's Store routes.
+
 ## Update and rollback
 
-Check out the reviewed revision in /opt/calcite-store and run the bootstrap again. It builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
+Check out the reviewed revision in the operator checkout and run the bootstrap again with the same mode. It builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
 
-For a site-only rollback, use the previous revision without changing directory data. For a directory rollback, verify schema compatibility first. An older executable may refuse a newer catalog; do not force the version marker. If recovery requires a pre-upgrade snapshot, restore to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
+For a site-only rollback, use the previous revision without changing directory data. Catalog migrations are one-way. For example, a binary that reads format 2 refuses a catalog after the listing media migration to format 3. There is no downgrade command; do not edit SQLite's `user_version` to bypass the check. To roll back across a catalog format change, restore the pre-upgrade backup to fresh state with the matching revision, not on top of the live directory. Clients that saw a higher signed index sequence will refuse a stale one: before reopening a recovered official directory, reconcile the high-water mark with the offline signing operator. Never erase client rollback state.
 
 ## Backup and restore
 
@@ -54,6 +71,6 @@ Rotate the online key before its expiry. Sign a new key list using --previous wi
 
 ## Takedowns and launch
 
-- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Revisit the 8 MiB media upload limit when CAL-2108 lands; test range playback through the proxy then.
+- After a takedown, purge the affected public media URLs in any CDN. Do not cache previews or shared bundle downloads. Caddy allows up to 50 MiB for trailer uploads and 8 MiB for image uploads; the directory also enforces each media kind's limit. Verify trailer range playback through the media hostname.
 - Verify the real production OAuth callback, TLS, publisher workflow audience and reviewed ref/SHA, off-host restore and signed downloads. Follow the [official root key procedure](store-official-root.md) and pin the real official root in the Calcite client before advertising its default download origin.
 - Set `STORE_BUILD=public` to include the Store, Studio and Admin without the internal brand and component pages. Verify that build and move the official directory to its own clean data and keys. Keep `STORE_PRIVATE=1` until launch is approved, then set `STORE_PRIVATE=0` and run health and the publish/download check again.

@@ -41,8 +41,10 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World, block_states}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
-import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.fs.{is_dir, make_dir_all, read as read_file, remove_dir_all, temp_dir}
 import std.net.{Event, Net}
+import std.random.{Random}
+import std.time.{Instant}
 import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, PackedRest}
 import storage.entities.{EntityChunk, Placed}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
@@ -212,18 +214,18 @@ struct Vanilla {
 
 fn load_vanilla_data() -> Vanilla {
     var logs = List<Entry>()
-    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.jar"))!)
+    let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
     let lang = load_language()!
     let registries = load_registries(resources, some(lang.copy()), mut logs) ?? panic("registries didn't load")
     return Vanilla { registries: registries, lang: lang, resources: resources }
 }
 
 fn core_pack() -> KnownPack {
-    return KnownPack { namespace: "minecraft", id: "core", version: "26.4" }
+    return KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }
 }
 
 fn test_scheduler_renewal_eviction(v: Vanilla) {
-    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.jar"))!)
+    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
     let b = v.registries.find_builtin(String("block")) ?? panic("no block registry")
     let f = v.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
     let bi = v.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
@@ -506,7 +508,7 @@ fn test_light_idle_release() {
     println("ok light_idle_release")
 }
 
-fn make_flat_server(v: Vanilla, folder: String, open_io: bool) -> (Net, Network) {
+fn make_flat_server(v: Vanilla, folder: String, open_io: bool, deterministic: bool = false) -> (Net, Network) {
     var logs = List<Entry>()
     var props = ServerProperties.defaults()
     props.level_type = String("minecraft:flat")
@@ -540,7 +542,7 @@ fn make_flat_server(v: Vanilla, folder: String, open_io: bool) -> (Net, Network)
             entities.push("{dim}/entities")
             pois.push("{dim}/poi")
         }
-        server.open_world(regions)
+        server.open_world(regions, deterministic)
         server.open_entities(entities)
         server.open_pois(pois)
     }
@@ -570,6 +572,10 @@ fn settle_server(net: Net, server: mut Network, now: u64) {
 
 fn stop_server(net: Net, server: mut Network, now: u64) {
     server.halt()
+    settle_shutdown(net, mut server, now)
+}
+
+fn settle_shutdown(net: Net, server: mut Network, now: u64) {
     var waits = 0
     while (server.saves_away() > 0 or server.closing() > 0) and waits < 2000 {
         var events = List<Event>()
@@ -690,6 +696,81 @@ fn test_flush_unloaded_generated_roundtrip(v: Vanilla) {
     println("ok flush_unloaded_generated_roundtrip")
 }
 
+fn save_generated_for_takeover(v: Vanilla, folder: String, mode: str) -> (List<u8>?, List<String>) {
+    let (net, fresh) = make_flat_server(v, folder.copy(), true, true)
+    var server = fresh
+    let pos = ChunkPos { x: 20, z: -15 }
+    let cow = parse(#"{id:"minecraft:cow",Pos:[324.5d,64.0d,-236.5d],UUID:[I;1,2,3,4],Health:10.0f}"#)!
+    let sheep = parse(#"{id:"minecraft:sheep",Pos:[326.5d,64.0d,-234.5d],UUID:[I;5,6,7,8],Health:8.0f}"#)!
+    server.stash_generated_entities(0, pos, [cow, sheep])
+    check(server.generated_entities_count(0) == 1, "{mode}: generated mobs must still be queued")
+    _ = server.take_logs()
+    if mode == "freeze" {
+        server.freeze_for_restart(0)
+        let start = unsafe { Instant.now() }
+        while not server.restart_settled() {
+            check(unsafe { Instant.now() }.secs_since(start) < 30.0, String("freeze: the restart saves did not settle"))
+            settle_server(net, mut server, 0)
+        }
+        check(not server.restart_failed(), String("freeze: the parent could not save its stores"))
+        check(server.seal_world().is_empty(), String("freeze: the parent did not seal its stores"))
+    } else if mode == "transfer" {
+        let target = Net.new()!
+        let port = target.listen("127.0.0.1", 0)!
+        server.set_restart_transfer_address("127.0.0.1:{port}")
+        server.set_restart_secret_path("{folder}/restart.secret")
+        server.restart_by_transfer(String("test"))
+        _ = target.stop_listening(port)
+        target.free()
+        settle_shutdown(net, mut server, 0)
+    } else {
+        stop_server(net, mut server, 0)
+    }
+    var lines = List<String>()
+    var transferred = false
+    for e in server.take_logs() {
+        if e.message.starts_with("Restart by transfer (test): sent 0 back to ") {
+            transferred = true
+        } else if e.message != "Stopping server" {
+            lines.push(e.message.copy())
+        }
+    }
+    check(mode != "transfer" or transferred, String("transfer: restart fell back to stop"))
+    let entities = "{folder}/dim0/entities"
+    let bytes: List<u8>? = match read_file("{entities}/r.0.-1.mca") {
+        ok(b) => some(b),
+        err(_) => none,
+    }
+    if bytes != none {
+        let chunk = read_entity_chunk_via_io(entities, pos)
+        check(chunk.entities.len() == 2, "{mode}: expected two generated mobs at takeover")
+        check(chunk.entities[0].tag["id"] == Tag.Str(String("minecraft:cow")), "{mode}: expected cow first")
+        check(chunk.entities[1].tag["id"] == Tag.Str(String("minecraft:sheep")), "{mode}: expected sheep second")
+    }
+    if mode == "freeze" {
+        server.unseal_world()
+        stop_server(net, mut server, 0)
+    }
+    check(server.saves_away() == 0 and server.closing() == 0, "{mode}: shutdown did not settle")
+    return (bytes, lines)
+}
+
+fn test_generated_takeover(v: Vanilla) {
+    var rng = Random.system()
+    let dir = "{temp_dir()!}/calcite-cal-2256-{rng.next_u64():016x}"
+    let (bytes, lines) = save_generated_for_takeover(v, "{dir}/stop", "stop")
+    let (frozen, freeze_logs) = save_generated_for_takeover(v, "{dir}/freeze", "freeze")
+    let (transferred, transfer_logs) = save_generated_for_takeover(v, "{dir}/transfer", "transfer")
+    remove_dir_all(dir)!
+    check(bytes != none, String("stop: generated mobs are missing"))
+    check(frozen != none and transferred != none, "generated mobs missing at takeover: freeze={frozen == none}, transfer={transferred == none}")
+    for (mode, saved, logs) in [("freeze", frozen, freeze_logs), ("transfer", transferred, transfer_logs)] {
+        check(saved == bytes, "{mode}: generated entity region differs from stop")
+        check(logs == lines, "{mode}: save log order differs from stop: {logs}; expected {lines}")
+    }
+    println("ok generated_takeover")
+}
+
 pub fn main() {
     test_piece_changed()
     test_poi_unload_and_reload()
@@ -697,6 +778,7 @@ pub fn main() {
     test_light_idle_release()
     let v = load_vanilla_data()
     test_flush_unloaded_generated_roundtrip(v)
+    test_generated_takeover(v)
     test_scheduler_renewal_eviction(v)
     println("ok")
 }

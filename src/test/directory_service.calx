@@ -7,7 +7,7 @@ module test.directory_service
 // and inspections, which refuse rather than queue; and when the service asks for the next index.
 
 import directory.limits.{Inspections, Limits, Over, Usage}
-import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, cookie, set_cookie}
+import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, account_of, parse_settings, read_credentials, read_secret, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SIGN_RETRY_SECONDS, SignTimer}
 import directory.remote_blobs.{Credentials}
@@ -160,6 +160,7 @@ fn settings() {
     for path in ["/keys.json", "/index.json", "/blobs/x.calcite", "/api/v1/session", "/api/v2/x", ""] {
         refused(bad(settings_text("plugins.example.org/auth/callback", "plugins.example.org{path}")), "redirect_url: its path", "a callback at another route")
     }
+    refused(bad(settings_text("/auth/callback", "/auth/call%62ack")), "redirect_url: its path must not contain percent escapes", "an escaped callback path")
     refused(bad(settings_text("\"github:42\"", "\"github:042\"")), "github:042", "a leading zero")
     refused(bad(settings_text("\"github:42\"", "\"gitlab:42\"")), "gitlab:42", "another provider")
     refused(bad(settings_text("\"github:42\"", "\"github:4x\"")), "github:4x", "not a number")
@@ -393,6 +394,23 @@ fn sessions() {
     check(db.take_sign_in(String("state-6"), NOW + 2 * SIGN_IN_SECONDS + 10)! == none, "a sign-in ten minutes old")
     check(db.take_sign_in(String("state-6"), NOW)! == none, "an expired sign-in is dropped when it's tried")
 
+    db.begin_sign_in(String("before-step"), String("old"), NOW + 100, 2)!
+    db.begin_sign_in(String("after-step"), String("new"), NOW, 2)!
+    db.begin_sign_in(String("next"), String("latest"), NOW + 1, 2)!
+    check(db.take_sign_in(String("before-step"), NOW + 2)! == none, "a clock step back does not keep the oldest sign-in")
+    check(db.take_sign_in(String("after-step"), NOW + 2)! == some(String("new")), "the sign-in made just after the clock step stays")
+    check(db.take_sign_in(String("next"), NOW + 2)! == some(String("latest")), "the latest sign-in stays")
+
+    db.begin_sign_in(String("oldest"), String("oldest-verifier"), NOW, 2)!
+    db.begin_sign_in(String("duplicate"), String("original-verifier"), NOW + 1, 2)!
+    if let ok = db.begin_sign_in(String("duplicate"), String("replacement-verifier"), NOW + 2, 2) {
+        panic("a duplicate state was inserted")
+    }
+    db.begin_sign_in(String("fresh"), String("fresh-verifier"), NOW + 3, 3)!
+    check(db.take_sign_in(String("oldest"), NOW + 4)! == some(String("oldest-verifier")), "the failed insert rolls back the eviction")
+    check(db.take_sign_in(String("duplicate"), NOW + 4)! == some(String("original-verifier")), "the duplicate keeps its original verifier")
+    check(db.take_sign_in(String("fresh"), NOW + 4)! == some(String("fresh-verifier")), "the next sign-in can commit")
+
     // Sessions.
     let (token, session) = db.new_session(alice.copy(), NOW)!
     check(token.len() == 43 and session.form_token.len() == 43 and token != session.form_token, "random tokens")
@@ -462,6 +480,14 @@ fn sessions() {
 
     // Only hashes of session tokens and sign-in states are kept, so a copy of the file signs no one in.
     let again = ServiceDb.open(path.copy())!
+    check(again.ci_swept_at()! == NOW + SESSION_SECONDS, "the CI token sweep time survives a restart")
+    again.sweep(NOW + 599)!
+    check(again.ci_swept_at()! == NOW + SESSION_SECONDS, "a backward clock does not lower the CI token sweep time")
+    let latest = again.ci_swept_at()!
+    var clock = SweepClock.new(latest)
+    check(clock.due(NOW, 60) and clock.swept(NOW), "a restarted sweep detects the backward step")
+    check(not clock.swept(NOW + 60) and clock.latest == latest, "warn only once while the clock stays behind")
+    check(not clock.swept(latest) and clock.due(NOW, 60) and clock.swept(NOW), "warn again after catching up")
     let (kept, _) = again.new_session(bob.copy(), NOW)!
     again.begin_sign_in(String("state-3"), String("v3"), NOW, 1)!
     again.close()!
@@ -523,16 +549,23 @@ fn sign_timer() {
     t.signed(NOW - 100, NOW, NOW + 3600)
     check(not t.due(NOW + 1699) and t.due(NOW + 1700), "halfway from when it came")
     t.ask()
-    t.unsigned(NOW)
+    check(t.unsigned(NOW), "log the first signing failure")
     check(not t.due(NOW + SIGN_RETRY_SECONDS - 1) and t.due(NOW + SIGN_RETRY_SECONDS), "a minute after a failure")
     t.unserved(NOW + 1)
     check(t.behind() and not t.due(NOW + CHANGE_RETRY_SECONDS) and t.due(NOW + 1 + CHANGE_RETRY_SECONDS), "sooner while a change waits")
     t.ask()
-    t.unsigned(NOW + 11)
+    check(not t.unsigned(NOW + 11), "don't log the fast retry yet")
     check(not t.due(NOW + 10 + CHANGE_RETRY_SECONDS) and t.due(NOW + 11 + CHANGE_RETRY_SECONDS), "and again while it waits")
     t.ask()
     t.signed(NOW + 21, NOW + 21, NOW + 3621)
     check(not t.behind() and not t.due(NOW + 21 + CHANGE_RETRY_SECONDS), "caught up")
+    check(t.unsigned(NOW + 22), "log the first failure after a successful signing")
+    t.unserved(NOW + 22)
+    t.ask()
+    check(not t.unsigned(NOW + 32) and t.due(NOW + 42), "retry quickly without repeating the log")
+    check(not t.unsigned(NOW + 22 + SIGN_RETRY_SECONDS - 1), "don't log another failure before a minute")
+    check(t.unsigned(NOW + 22 + SIGN_RETRY_SECONDS), "log another failure after a minute")
+    check(t.unsigned(NOW - 1), "a backward clock step doesn't mute failures")
     println("ok sign_timer")
 }
 

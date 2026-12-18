@@ -105,7 +105,7 @@ Release discovery reads `https://calcitemc.com/api/releases.json` so servers on 
 
 Plugins can show virtual HUD elements to selected players without changing the world scoreboard.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for plugin reloads that would change synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removals, replacements and network-hook changes still require `/restart`. Reloads are refused while recording or replaying.
 
 For a plugin that exports services, a [live reload](../plugins/reloading.md#services) also checks whether the new version can keep the handles its callers are using.
 

@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Los manejadores se ejecutan en el ámbito de quien dispara el evento, y solo los que tienen un contexto que encaja: `RegionCtx` en una región, `GlobalCtx` en la fase global y `u64` en cualquiera de los dos. Cada uno se ejecuta como una llamada a un servicio, con lo que le queda a la llamada de quien dispara, y junto con los servicios a los que llaman llegan como mucho a 4 llamadas de profundidad. Un manejador que falla no cambia nada, y el siguiente se ejecuta. Uno detenido por falta de tiempo tampoco cambia nada y, como tras el `budget_exceeded` de una llamada a un servicio, ningún manejador posterior se ejecuta en ese disparo; su siguiente llamada se ejecuta como antes. Un plugin no recibe sus propios eventos. El host comprueba los nombres de los campos de un disparo, no sus tipos, así que un manejador que lee un campo como otro tipo obtiene none de `e.get`. Si ningún manejador asigna un campo, quien dispara recibe los mismos bytes que envió.
+Los manejadores se ejecutan en el ámbito de quien dispara el evento, y solo los que tienen un contexto que encaja: `RegionCtx` en una región, `GlobalCtx` en la fase global y `u64` en cualquiera de los dos. Cada uno se ejecuta como una llamada a un servicio, con lo que le queda a la llamada de quien dispara, y junto con los servicios a los que llaman llegan como mucho a 4 llamadas de profundidad. Un manejador que falla no cambia nada, y el siguiente se ejecuta. Uno detenido por falta de tiempo tampoco cambia nada y, como cuando una llamada a un servicio agota el presupuesto de enrutamiento, ningún manejador posterior se ejecuta en ese disparo; su siguiente llamada se ejecuta como antes. Un plugin no recibe sus propios eventos. El host comprueba los nombres y los tipos NBT conocidos al disparar un evento, incluso sin suscriptores, y comprueba los tipos conocidos al cambiar un campo. Un tipo incorrecto, incluso en un elemento de lista, devuelve `bad_argument`. Los nombres de tipos personalizados no describen su estructura NBT. Si ningún manejador asigna un campo, quien dispara recibe los mismos bytes que envió.
 
 Una recarga en vivo mantiene el ID del evento y sus suscriptores. La nueva versión puede añadir campos, pero una que quita un campo o cambia su tipo o si es modificable no se recarga.
 
@@ -192,15 +192,18 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_move"` | sí | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sí | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
+| `"player_death"` | no | `player`, `pos`, `drops`*, `xp`* |
 | `"player_chat"` | sí | `player`, `message`, `filter_mask`* |
 | `"command_preprocess"` | sí | `player`, `command`* |
 | `"player_interact_block"` | sí | `player`, `pos`, `face`, `hand`, `item` |
 | `"player_interact_entity"` | sí | `player`, `entity`, `hand` |
 
 Un jugador que un reinicio en caliente trajo consigo recibe `"hot_restart_adopt"` en lugar de `"player_join"`, nunca los dos. `how` dice si se quedó jugando, si pasó otra vez por la configuración o si se fue con una transferencia y volvió. A nadie se le avisa de que entró, así que no hay mensaje.
+
+Cada manejador de `"player_join"`, `"player_quit"`, `"player_transfer"` y `"hot_restart_adopt"` recibe un presupuesto de tick completo. El tiempo se carga solo a ese jugador y el manejador no se omite si se agota la parte del jugador. Si un manejador supera su propio límite, aún puede provocar un fallo del plugin.
 
 `"player_transfer"` se dispara antes de que `/transfer` o una llamada `player_transfer` de un plugin envíe a un jugador a otro servidor. Cancelarlo deja al jugador aquí, y `/transfer` no lo cuenta. Un manejador puede cambiar `host` y `port`; un host vacío, o un puerto fuera de 1 a 65535, mantiene el anterior. Las transferencias propias de un reinicio en caliente no lo disparan.
 
@@ -215,6 +218,8 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 `"command_preprocess"` también se ejecuta en la instancia global para los comandos de consola.
 
 `"player_respawn"` se dispara antes de que el servidor envíe el paquete de reaparición, incluso después de los créditos del End. Un manejador puede cambiar `world` y `at` para esa reaparición sin cambiar el punto guardado. `"player_change_world"` se dispara después de que el jugador entra en otro mundo, también al reaparecer.
+
+`"player_death"` se dispara cuando un jugador muere, después de que desaparezcan los objetos con maldición de desaparición y antes de que caiga nada. `drops` son las pilas del inventario y del equipo que van a caer, en orden de ranura, y `xp` es la experiencia que va a soltar; con `keepInventory` activado (o para un espectador), `drops` está vacío y `xp` es 0. Si reemplazas `drops`, cambia lo que cae al suelo: con una lista vacía no cae nada, algo que un plugin de tumbas puede usar después de guardar los objetos. Los objetos de otras tablas de botín no están en `drops`.
 
 ### Bloques, objetos e inventarios {#blocks-items-and-inventories}
 
@@ -233,6 +238,8 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 Estas interacciones usan el presupuesto del cliente. Al cancelar una interacción con un bloque o una entidad, se omite la acción habitual. `"player_interact_entity"` incluye un identificador para criaturas y otras entidades que no son jugadores, pero `entity_snapshot` no puede leerlas desde este manejador. Al cancelar `"inventory_click"`, se vuelven a enviar el menú y el objeto del cursor sin aplicar el clic. Su inventario es una instantánea de solo lectura en el orden de las ranuras del menú, válida solo durante el manejador.
 
 Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos que provoca ejecutan algo que el servidor no puede deshacer, como un comando de un plugin o un cambio en otro jugador: para entonces el bloque ya no está y la recompensa se ha ejecutado, así que `Event.cancel` devuelve `denied`. Tampoco se puede cancelar uno cuya rotura actualiza un bloque que un plugin reclama con `"block_rules"`, porque el servidor no puede preguntar a ese plugin antes de la rotura. Sus `drops` y `xp` aún se pueden cambiar, salvo un tipo del que ya ha aparecido algo, como el contenido de un cofre o la XP de un horno.
+
+`"block_place"` se emite después de las comprobaciones de interacción y colocación, antes de escribir el bloque o consumir el objeto. `pos` es el destino y `against` es el bloque que el jugador pulsó o al que apuntó sobre el agua. Cancelar evita que la colocación cambie el mundo o el objeto en la mano. Un `state` de reemplazo válido sustituye al del objeto; los estados no válidos y las ediciones de colocaciones de varios bloques, como camas y puertas, conservan el estado original.
 
 ### Entidades {#entities}
 
@@ -260,7 +267,11 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"piston_move"` | sí | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | sí | `world`, `raining`*, `thundering`* |
 
+`"redstone_change"` usa el presupuesto del tick en la región del polvo de redstone, antes de que cualquiera de los dos evaluadores aplique un cambio de potencia. Las modificaciones de `new_power` se limitan a 0–15 y afectan al polvo que recibe la señal. Los demás componentes de redstone no disparan este evento.
+
 `"weather_change"` se ejecuta en la instancia global.
+
+El evento `"piston_move"` se ejecuta en la región del pistón antes de que se extienda o se retraiga. `blocks` enumera las posiciones originales de los bloques que el pistón empujaría o arrastraría, no las de los que rompería. Cancelarlo impide el movimiento.
 
 ### Servidor {#server}
 
@@ -277,6 +288,6 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
 
 El evento `"container_open"` se dispara después de generar el botín, si lo hay, y antes de abrir el menú. Su `inventory` es una instantánea de solo lectura válida durante ese manejador. Se lee con `inventory_size` e `inventory_get`. Cancelar impide que se abra el menú y resincroniza el inventario del jugador sin deshacer la generación del botín.

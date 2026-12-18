@@ -22,8 +22,11 @@ import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData, ClientboundSelectKnownPacks, ClientboundUpdateEnabledFeatures}
 import protocol.state.{State}
 import protocol.wire.{MAX_STRING, Packet, Reader, Wire, Writer, write_packet}
+import registry.codec.{Codecs}
+import registry.codecs.{component_partial_of, text_raw}
+import registry.components.{component_patch}
 import registry.item_views.{has_views, shown_item_ids}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.streams.{WirePart, filter_wire, has_filters, write_filtered}
 import resources.identifier.{Identifier}
@@ -170,6 +173,30 @@ impl Configuration {
         if self.accepts(offered) {
             return
         }
+        var synced = try registry_packets(registries, self.offered_packs(offered), true, self.custom)
+        synced.push(tags_packet(registries))
+        self.known = offered.copy()
+        self.offer = packet(ClientboundSelectKnownPacks { packs: offered.copy() })
+        self.synced = synced
+        self.synced_comp = none
+    }
+
+    pub fn with_registry_reload(self, registries: Registries, custom: Shared<PluginRegistries>) -> Configuration ! String {
+        let tags = tags_packet(registries)
+        var synced = try registry_packets(registries, self.offered_packs(self.known), true, some(custom.copy()))
+        synced.push(tags.copy())
+        var full = try registry_packets(registries, self.started, false, some(custom.copy()))
+        full.push(tags)
+        var next = self.copy()
+        next.custom = some(custom.copy())
+        next.synced = synced
+        next.full = full
+        next.synced_comp = none
+        next.full_comp = none
+        return next
+    }
+
+    fn offered_packs(self, offered: List<KnownPack>) -> List<KnownPack?> {
         var kept = List<KnownPack?>()
         for p in self.started {
             var still: KnownPack? = none
@@ -182,12 +209,7 @@ impl Configuration {
             }
             kept.push(still)
         }
-        var synced = try registry_packets(registries, kept, true, self.custom)
-        synced.push(tags_packet(registries))
-        self.known = offered.copy()
-        self.offer = packet(ClientboundSelectKnownPacks { packs: offered.copy() })
-        self.synced = synced
-        self.synced_comp = none
+        return kept
     }
 
     /// The configuration with `registries`' tags in place of those it had, as those `/reload`
@@ -459,8 +481,22 @@ fn unreadable_file(name: String) -> String {
     return "java.lang.IllegalArgumentException: Failed to read Code of Conduct file {name}"
 }
 
-// The prompt's component, from its JSON, or `none` if there's none or it isn't one, which is
-// logged.
+// The codecs a prompt is read with, as vanilla's `RegistryAccess.EMPTY.createSerializationContext`
+// gives: the built-in registries, and none from data packs, so no dialog can be named.
+fn prompt_codecs() -> (Codecs, Registries) {
+    let registries = Registries { synced: [], builtin: builtin_registries() }
+    var codecs = Codecs.new()
+    codecs.frozen = true
+    codecs.empty_access = true
+    codecs.registries = some(Shared(registries.copy()))
+    _ = text_raw(mut codecs)
+    _ = component_patch(mut codecs)
+    codecs.share_defs()
+    return (codecs, registries)
+}
+
+// The prompt's component, from its JSON, or `none` if there's none. A component that only partly
+// read is kept, as vanilla's `resultOrPartial` keeps it, and what failed is logged.
 fn parse_prompt(text: String, lines: mut List<Entry>) -> Component? {
     if text.is_empty() {
         return none
@@ -469,13 +505,12 @@ fn parse_prompt(text: String, lines: mut List<Entry>) -> Component? {
         lines.push(Entry.warn("Failed to parse resource pack prompt '{text}'"))
         return none
     }
-    return match Component.from_json(json) {
-        ok(c) => some(c),
-        err(message) => {
-            lines.push(Entry.warn("Failed to parse resource pack prompt '{text}': {message}"))
-            none
-        },
+    let (codecs, registries) = prompt_codecs()
+    let (component, problem) = component_partial_of(codecs, json, registries)
+    if let message = problem {
+        lines.push(Entry.warn("Failed to parse resource pack prompt '{text}': {message}"))
     }
+    return component
 }
 
 // Whether `hash` is 40 hex digits, as vanilla's `^[a-fA-F0-9]{40}$` matches it.
@@ -635,6 +670,7 @@ fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool
                 let (name, group) = registry_name(key)
                 if group == 1 and r.name.is_named(name) {
                     for e in plugins.value.custom(key) {
+                        if r.id_named(e.name) == some(i32.wrap(e.id)) { continue }
                         extra.string(e.name, MAX_STRING)
                         extra.bool(true)
                         if let typed = part {

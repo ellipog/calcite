@@ -6,7 +6,7 @@ module test.cal_1795
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, SavedChunk, Whole}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, SavedChunk, Whole, check_renewed_ask_order}
 import server.play.{block_states}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Event, Net}
@@ -122,6 +122,36 @@ fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>) {
     }
 }
 
+fn run_overflow_renewal(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
+    let root = temp_dir()!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(join(root.copy(), "region"), ctx.copy(), some(setup), net.waker()!, workers, false)
+    jobs.set_gen_time(fixed_time())
+    var renewed = jobs.renew_on_overflow_for_test()
+    var finished = Map<i64, bool>()
+    var decorated = Map<i64, bool>()
+    for z in -4..5 {
+        for x in -4..5 {
+            let pos = ChunkPos { x: x, z: z }
+            if x.abs().max(z.abs()) == 4 {
+                jobs.init_only(pos, INIT_WANT)
+                decorated.insert(key(x, z), true)
+            } else {
+                finished.insert(key(x, z), true)
+            }
+            jobs.ask_chunk(pos)
+        }
+    }
+    var events = List<Event>()
+    var last = Map<i64, List<u8>>()
+    var saved_full = Map<i64, SavedChunk>()
+    collect(mut jobs, net, mut events, ctx, finished, decorated, mut last, mut saved_full)
+    assert(renewed.next() == some(true), "generation did not renew with overflow queued")
+    close_jobs(mut jobs, net, mut events)
+    remove_dir_all(root)!
+    return last
+}
+
 fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i64, List<u8>> {
     let root = temp_dir()!
     let dir = join(root.copy(), "world")
@@ -139,6 +169,7 @@ fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i
     for z in -3..4 {
         for x in -3..4 {
             let pos = ChunkPos { x: x, z: z }
+            jobs.ticket_level(pos, 31 + x.abs().max(z.abs()))
             if x.abs().max(z.abs()) == 3 {
                 jobs.init_only(pos, INIT_WANT)
                 decorated.insert(key(x, z), true)
@@ -158,6 +189,7 @@ fn run_view_shift(setup: own GenSetup, ctx: ChunkContext, workers: i32) -> Map<i
             let k = key(x, z)
             let pos = ChunkPos { x: x, z: z }
             let edge = (x - 3).abs().max(z.abs()) == 3
+            jobs.ticket_level(pos, 31 + (x - 3).abs().max(z.abs()))
             if finished.contains(k) {
                 continue
             }
@@ -743,13 +775,15 @@ fn run_early_ask_done(setup: own GenSetup, ctx: ChunkContext) {
 }
 
 fn main() {
+    let net = Net.new()!
+    check_renewed_ask_order(net.waker()!)
     let vanilla = load_vanilla()!
     let regs = vanilla.registries
     let table = block_states(regs)!
     let blocks = regs.builtin[regs.find_builtin("block")!].copy()
     let setup = GenSetup {
         settings: "minecraft:overworld", seed: 1751, structures: true,
-        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))),
         uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
         fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
         biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
@@ -761,6 +795,11 @@ fn main() {
     compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4), "workers=4 (run 1)")
     compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 4), "workers=4 (run 2)")
     compare_chunks(base, run_view_shift(setup.copy(), ctx.copy(), 8), "workers=8")
+
+    let overflow = run_overflow_renewal(setup.copy(), ctx.copy(), 1)
+    compare_chunks(overflow, run_overflow_renewal(setup.copy(), ctx.copy(), 2), "overflow/renewal workers=2")
+    compare_chunks(overflow, run_overflow_renewal(setup.copy(), ctx.copy(), 4), "overflow/renewal workers=4")
+    compare_chunks(overflow, run_overflow_renewal(setup.copy(), ctx.copy(), 8), "overflow/renewal workers=8")
 
     let mixed_base = run_mixed_saved(setup.copy(), ctx.copy(), 1)
     compare_chunks(mixed_base, run_mixed_saved(setup.copy(), ctx.copy(), 4), "mixed saved workers=4")

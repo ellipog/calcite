@@ -126,6 +126,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `from` | `vec3` | 否 | 玩家当前的位置。 |
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
 
 ## player_change_world
 
@@ -168,6 +169,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `str` | 否 | 消息。 |
 | `filter_mask` | `nbt` | 是 | 原版过滤掩码：`type`；部分遮盖时还包含长整数数组 `mask`。 可选。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 不应收到此消息的玩家句柄。缺省或空列表不会排除任何玩家。替换列表会覆盖先前的排除项。可以排除发送者。重复、失效或非玩家句柄不会产生影响。 可选。 |
 
 ## command_preprocess
 
@@ -298,6 +300,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `slot` | `i32` | 否 | 槽位；点击窗口外时为 -999。 |
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
+| `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
 
 ## container_open
 
@@ -742,3 +745,18 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 可选。 |
 | `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 可选。 |
 | `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 可选。 |
+
+## player_death
+
+玩家死亡，此时带有消失诅咒的物品已经消失，尚未掉落任何东西。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。其他战利品表不在 `drops` 中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 死亡位置。 |
+| `drops` | `list:item` | 是 | 掉落的背包和装备物品堆，按槽位顺序排列。 |
+| `xp` | `i32` | 是 | 掉落的经验。 |

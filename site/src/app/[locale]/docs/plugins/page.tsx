@@ -16,7 +16,7 @@ import { JsonLd, trail } from '@/lib/ld';
 import { inline, plain } from '@/lib/markdown';
 import { meta } from '@/lib/meta';
 import { localizedPath, phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
-import { SITE } from '@/lib/site';
+import { PLUGIN_DOCS, SITE } from '@/lib/site';
 
 const API = 'plugins/api/HOST_API.md', SAMPLES = 'plugins/samples/README.md';
 
@@ -24,7 +24,7 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	const { locale } = await params;
 	if (!isLocale(locale)) return {};
 	const p = getServerDict(locale).pages.plugins;
-	return meta({ title: p.title, description: p.description, path: '/plugins', locale });
+	return meta({ title: p.title, description: p.description, path: PLUGIN_DOCS, locale });
 }
 
 const across = (n: number) => (n % 5 === 0 ? 'xl:grid-cols-5' : n % 4 === 0 ? 'xl:grid-cols-4' : 'xl:grid-cols-3');
@@ -49,7 +49,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 
 	return (
 		<>
-			<JsonLd things={[trail([[sd.pages.plugins.title, '/plugins']], locale)]} />
+			<JsonLd things={[trail([[sd.pages.docs.docsLabel, '/docs'], [sd.pages.plugins.title, PLUGIN_DOCS]], locale)]} />
 			<PageHead title={pl.title} lead={<p>{pl.lead}</p>} />
 			<PluginPreview full />
 

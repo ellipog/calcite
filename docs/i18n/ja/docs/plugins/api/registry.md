@@ -25,7 +25,7 @@ int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint
 | --- | --- | --- |
 | `registry` | [`enum:Registry`](types.md#registry) | レジストリ。 |
 | `name` | `str` | プラグインの名前空間内にあるエントリーの ID。 |
-| `definition` | `bytes` | エントリーを表す NBT コンパウンド。構造はレジストリのデータパック形式またはリファレンスに従います。 |
+| `definition` | `bytes` | エントリーを表す NBT コンパウンド。構造はレジストリのデータパック形式またはリファレンスに従います。 ブロックやエンティティの `display` には、プラグインが配信するリソースパックのアイテムモデル ID を指定できます。エンティティには `template` も必要です。 |
 
 結果: [`handle:registry_entry`](README.md#handles). エントリー。
 

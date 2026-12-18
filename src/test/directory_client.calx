@@ -9,7 +9,7 @@ module test.directory_client
 
 import java.properties.{Properties}
 import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, tag_time}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list, official_directory}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list, official_directory, official_from_pins}
 import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
 import plugin.directory_setting.{SettingProblem}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
@@ -462,10 +462,10 @@ fn plugin_update() {
     forged.stop()
     _ = asked(mut h)
 
-    // The official directory has no root key yet. That isn't a failed check, since nobody else can
+    // An unpinned official directory isn't a failed check, since nobody else can
     // cause it: nothing is fetched or saved, and the binary update goes on.
     let bare = temp_dir()!
-    var official = plugin_updater(bare.copy(), h.base.copy(), none, Locale.Ja)
+    var official = plugin_updater(bare.copy(), h.base.copy(), some(official_from_pins([])), Locale.Ja)
     official.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
     let fourth = lines(mut official, 2, 1000)
     check(fourth == [updater_plugin_not_ready(Locale.Ja), updater_no_target_archive(Locale.Ja, false)], "official: {fourth}")
@@ -685,24 +685,33 @@ fn configured() {
     check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents")
     up.stop()
 
-    // The same host as a mirror of the official directory, its key list signed for the official
-    // ID by its own root key. Only the built-in root keys count, and there are none yet, so
-    // nothing is fetched and the binary update goes on. This passes on the missing built-in
-    // keys alone; that a mirror gets only those keys is `test.directory_setting`'s mirror case
-    // and the official ID refusing root keys below. Once root keys are built in, this case
-    // should check the mirror's key list is refused as untrusted.
+    // The same host as a mirror of the official directory, signing with a different key under
+    // the official root ID. The compiled pin must refuse the mirror's key list.
+    let mirror_root = Ed25519Key.generate()
+    let official_id = official_directory().id
     let official_keys = key_list(3, real - DAY, real + 365 * DAY, 1, [TrustedKey { key_id: String("online-1"), public: key(2).public_key().bytes(), not_after: some(real + 365 * DAY) }])
-    let signed_official = match sign(official_keys, key(1), String("root-1"), Context { doc: DocType.Keys, directory: official_directory().id }) {
+    let signed_official = match sign(official_keys, mirror_root, String("official-root-1"), Context { doc: DocType.Keys, directory: official_id.copy() }) {
+        ok(d) => d,
+        err(e) => panic("sign: {e}"),
+    }
+    let official_index = index_document(5, real - DAY, real + DAY, [], [])
+    let signed_index = match sign(official_index, key(2), String("online-1"), Context { doc: DocType.Index, directory: official_id.copy() }) {
         ok(d) => d,
         err(e) => panic("sign: {e}"),
     }
     put(h, String("keys.json"), "{signed_official}".to_bytes())
+    put(h, String("index.json"), "{signed_index}".to_bytes())
     var mirror = config_updater(state.copy(), "plugin-directory-url={h.base}\n", Locale.En)
     mirror.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
-    let second = lines(mut mirror, 2, 1000)
-    check(second == [updater_plugin_not_ready(Locale.En), updater_no_target_archive(Locale.En, false)], "a mirror: {second}")
-    check(asked(mut h).is_empty(), "nothing fetched from the mirror")
+    let second = lines(mut mirror, 1, 1000)
+    check(second.len() == 1 and second[0].contains("keys.json: its signature by `official-root-1` doesn't match its contents"), "the mirror's key list was refused: {second}")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the mirror's two documents were checked")
     mirror.stop()
+
+    let test_pin = official_from_pins([(String("official-root-1"), hex(mirror_root.public_key().bytes()))])
+    let index = check_directory(state.copy(), test_pin, source(h), real, real)!
+    check(index.sequence == 5 and index.keys_sequence == 3, "the same client trusts the chain with the matching test pin")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json")], "read both documents for the test pin")
 
     // Its root key set beside the official ID stops the update, before anything is fetched.
     var forced = config_updater(state.copy(), "plugin-directory-url={h.base}\nplugin-directory-root-keys={root}\n", Locale.Pt)

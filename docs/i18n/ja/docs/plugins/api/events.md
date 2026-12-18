@@ -126,6 +126,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `from` | `vec3` | いいえ | プレイヤーの現在位置。 |
 | `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
 
 ## player_change_world
 
@@ -168,6 +169,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `str` | いいえ | メッセージ。 |
 | `filter_mask` | `nbt` | はい | バニラのフィルターマスク。`type` と、部分的に伏字にする場合は long 配列の `mask` が含まれます。 省略できます。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | はい | このメッセージを受け取らないプレイヤーのハンドル。省略時や空のリストでは誰も除外しません。リストを置き換えると以前の除外も置き換わります。送信者も除外できます。重複、期限切れ、プレイヤー以外のハンドルは無視されます。 省略できます。 |
 
 ## command_preprocess
 
@@ -298,6 +300,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `slot` | `i32` | いいえ | スロット。ウィンドウ外の場合は -999。 |
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
+| `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
 
 ## container_open
 
@@ -742,3 +745,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使用した手。攻撃の場合は省略されます。 省略できます。 |
 | `hit` | `vec3` | いいえ | エンティティからの相対位置で表した命中点。攻撃の場合は省略されます。 省略できます。 |
 | `secondary` | `bool` | いいえ | プレイヤーがスニークキーを押していたかどうか。攻撃の場合は省略されます。 省略できます。 |
+
+## player_death
+
+プレイヤーが死亡しました。消滅の呪いのアイテムが消えた後、何もドロップする前です。`keepInventory` が有効（またはスペクテイター）のときは `drops` は空、`xp` は 0 です。別のルートテーブルは `drops` に含まれません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 死亡した場所。 |
+| `drops` | `list:item` | はい | ドロップするインベントリと装備のスタック（スロット順）。 |
+| `xp` | `i32` | はい | ドロップする経験値。 |

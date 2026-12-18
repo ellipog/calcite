@@ -51,6 +51,7 @@ import world.living.{LivingFacts}
 import world.loot.{Loot}
 import world.mob.{Occasion}
 import world.pos.{ChunkPos}
+import world.states.{StateCodec}
 import world.structure_mobs.{LiveMobs, Seeding, WorldgenMobs, with_structure_tags}
 import world.variants.{MobFacts}
 import worldgen.beardifier.{Beardifier, beard_kernel}
@@ -106,6 +107,17 @@ pub fn rank_of(x: i32, z: i32) -> i32 {
     return RANKS[usize.wrap(mx + 3 * mz)]
 }
 
+pub enum CenterEvent {
+    Reset
+    Ticket((i32, i32), i32)
+    Enqueue((i32, i32), u64, i64)
+    Cancel((i32, i32))
+    Run((i32, i32), i64)
+    Wait((i32, i32), i64)
+    Complete((i32, i32), i64)
+    Feature((i32, i32), (i32, i32))
+}
+
 /// What a generator is made from: the noise settings, such as `minecraft:overworld`, the block,
 /// fluid and biome registries, the block states' table, the blocks in `#uncarvable`, and the
 /// world's seed; then the dimension's biome source, as its generator's `biome_source` is written,
@@ -115,6 +127,7 @@ pub fn rank_of(x: i32, z: i32) -> i32 {
 pub struct GenSetup {
     pub custom_blocks: Shared<PluginRegistries>? = none
     pub terrain_hook: Shared<TerrainHook>? = none
+    pub terrain_registries: Shared<TerrainRegistries>? = none
     pub settings: String
     /// The noise settings where a stem writes them out rather than naming them, as
     /// `NoiseGeneratorSettings.CODEC` takes them either way (CAL-499).
@@ -146,6 +159,7 @@ pub struct GenSetup {
     /// The level's dimension, which a structure's mob is made in, as a piglin brute's home
     /// remembers it (CAL-318).
     pub dimension: String = String()
+    pub center_trace: Shared<Receiver<CenterEvent>>? = none
     /// A flat level's settings, where its generator is `FlatLevelSource`, which places with these
     /// noise settings but makes its terrain of its layers (CAL-385, CAL-500).
     pub flat: FlatGen? = none
@@ -167,7 +181,23 @@ pub struct GenSetup {
     pub entity_base: i64? = none
 }
 
+pub struct RegistryGenTables {
+    pub registries: Shared<Registries>
+    pub custom: Shared<PluginRegistries>
+    pub table: BlockStates
+    pub mobs: MobFacts?
+    pub terrain: Shared<TerrainRegistries>? = none
+}
+
 impl GenSetup {
+    pub fn registry_tables(self, tables: RegistryGenTables) -> GenSetup {
+        var out = self.retagged(tables.registries, tables.mobs)
+        out.table = tables.table.copy()
+        out.custom_blocks = some(tables.custom.copy())
+        out.terrain_registries = tables.terrain.copy()
+        return out
+    }
+
     pub fn block_facts(self) -> Facts ! String {
         let facts = try Facts.new(self.blocks, self.fluids, self.table.copy())
         if let custom = self.custom_blocks {
@@ -302,6 +332,13 @@ pub enum TerrainResult {
     Unavailable
 }
 
+pub struct TerrainRegistries {
+    pub vanilla: Shared<Registries>
+    pub items: Shared<ItemCodecs>
+    pub states: Shared<StateCodec>
+    pub custom: Shared<PluginRegistries>
+}
+
 pub struct StartOutput {
     pub id: String
     pub bytes: List<u8>
@@ -315,13 +352,20 @@ pub interface TerrainProvider {
     fn active(self) -> bool
     fn capacity(self) -> bool
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult
+
+    fn replace_with_registries(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries) -> TerrainResult {
+        _ = registries
+        return self.replace(x, z, states, mut chunk)
+    }
+
     fn claims_starts(self) -> bool { return false }
     fn claims_biomes(self) -> bool { return false }
     fn claims_chunk_stage(self, stage: u32) -> bool {
         _ = stage
         return false
     }
-    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool) -> TerrainResult {
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?) -> TerrainResult {
+        _ = registries
         _ = stage
         _ = x
         _ = z
@@ -331,7 +375,8 @@ pub interface TerrainProvider {
         vanilla = true
         return TerrainResult.Vanilla
     }
-    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
+        _ = registries
         _ = x
         _ = z
         _ = states
@@ -339,7 +384,8 @@ pub interface TerrainProvider {
         _ = chunk
         return TerrainResult.Vanilla
     }
-    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?) -> StartOutput? {
+        _ = registries
         _ = x
         _ = z
         _ = states
@@ -378,16 +424,16 @@ impl TerrainHook {
 
     pub fn claims_chunk_stage(self, stage: u32) -> bool { return self.provider.claims_chunk_stage(stage) }
 
-    pub fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool) -> TerrainResult {
-        return self.provider.replace_chunk_stage(stage, x, z, states, source, mut chunk, mut vanilla)
+    pub fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?) -> TerrainResult {
+        return self.provider.replace_chunk_stage(stage, x, z, states, source, mut chunk, mut vanilla, registries)
     }
 
-    pub fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
-        return self.provider.replace_biomes(x, z, states, source, mut chunk)
+    pub fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
+        return self.provider.replace_biomes(x, z, states, source, mut chunk, registries)
     }
 
-    pub fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
-        return self.provider.replace_starts(x, z, states, chunk, vanilla)
+    pub fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?) -> StartOutput? {
+        return self.provider.replace_starts(x, z, states, chunk, vanilla, registries)
     }
 
     pub fn record_starts(self, x: i32, z: i32, result: StartOutput) {
@@ -414,6 +460,10 @@ impl TerrainHook {
         return self.provider.replace(x, z, states, mut chunk)
     }
 
+    pub fn dispatch_with_registries(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries) -> TerrainResult {
+        return self.provider.replace_with_registries(x, z, states, mut chunk, registries)
+    }
+
     pub fn capacity(self) -> bool {
         return self.provider.capacity()
     }
@@ -427,7 +477,7 @@ impl TerrainHook {
         return Shared(TerrainHook { provider: provider })
     }
 
-    fn fill(self, job: TerrainJob, table: BlockStates, min_y: i32, upscaled: mut List<BiomeContainer>, unavailable: mut bool) -> Filled? {
+    fn fill(self, job: TerrainJob, table: BlockStates, min_y: i32, upscaled: mut List<BiomeContainer>, unavailable: mut bool, registries: Shared<TerrainRegistries>?) -> Filled? {
         if job.biomes.len() != 9 or upscaled.is_empty() or not self.provider.active() { return none }
         var sections = List<Section>()
         for i in 0..upscaled.len() {
@@ -436,7 +486,12 @@ impl TerrainHook {
             sections.push(section)
         }
         var chunk = Chunk.of(min_y, sections)
-        match self.dispatch(job.x, job.z, table, mut chunk) {
+        let result = if let updated = registries {
+            self.dispatch_with_registries(job.x, job.z, table, mut chunk, updated.value)
+        } else {
+            self.dispatch(job.x, job.z, table, mut chunk)
+        }
+        match result {
             TerrainResult.Unavailable => {
                 unavailable = true
                 return none
@@ -826,6 +881,11 @@ impl Job {
 }
 
 impl Worker {
+    fn stage_registries(self) -> TerrainRegistries? {
+        let tables = self.setup.value.terrain_registries else return none
+        return some(tables.value.copy())
+    }
+
     /// What a job of `kind` that panicked comes to, as one that went wrong makes, with the
     /// warning that says so (CAL-1046): no starts, biomes of the first biome, terrain of air, the
     /// nine chunks about the chunk decorated air, or the chunk finished as air. The chunks it
@@ -876,6 +936,7 @@ pub struct Terrain {
     rules: Shared<Rules>
     carvers: Shared<Carvers>
     table: BlockStates
+    registries: Shared<TerrainRegistries>?
     seed: i64
     // The world's bottom and height.
     min_y: i32
@@ -924,7 +985,7 @@ impl Terrain {
         precompile_materials(mut functions, mut mat)
         precompile_rules(mut functions, mut rules)
         functions.drop_compile_keys()
-        return Terrain { functions: Shared(functions), shape: shape, biomes: SourceBiomes.new(source, climate, setup.seed), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: Context.new(true) }
+        return Terrain { functions: Shared(functions), shape: shape, biomes: SourceBiomes.new(source, climate, setup.seed), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), registries: setup.terrain_registries.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: Context.new(true) }
     }
 
     /// The chunk's terrain: upscaled per-block 16 × 16 × 16 biomes, filled with its beardifier,
@@ -934,7 +995,7 @@ impl Terrain {
         let z = job.z
         var upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
         var unavailable = false
-        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable) } else { none }
+        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable, self.registries) } else { none }
         if unavailable { return none }
         self.ctx.reset()
         self.ctx.beard = job.beard
@@ -983,7 +1044,7 @@ impl Terrain {
                 let source = stage_chunk(self.table, air_filled(self.min_y, self.height), upscaled, quarts)
                 var result = stage_chunk(self.table, f, upscaled, quarts)
                 var vanilla = true
-                match hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, z, self.table, source, mut result, mut vanilla) {
+                match hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }) {
                     TerrainResult.Vanilla => {},
                     TerrainResult.Unavailable => return none,
                     TerrainResult.Replaced(_) => {
@@ -1027,7 +1088,7 @@ impl Terrain {
             let source = before!
             var result = stage_chunk(self.table, f, upscaled, job.biomes[4].value)
             var vanilla = true
-            match hook.value.replace_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, source, mut result, mut vanilla) {
+            match hook.value.replace_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }) {
                 TerrainResult.Vanilla => {},
                 TerrainResult.Unavailable => return none,
                 TerrainResult.Replaced(_) => {
@@ -1204,7 +1265,7 @@ impl Worker {
         let compile_logged = functions.take_logged()
         functions.drop_compile_keys()
         let shared_functions = Shared(functions)
-        let terrain = Terrain { functions: shared_functions.copy(), shape: shape.copy(), biomes: SourceBiomes.new(source.copy(), climate, setup.seed), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: Context.new(true) }
+        let terrain = Terrain { functions: shared_functions.copy(), shape: shape.copy(), biomes: SourceBiomes.new(source.copy(), climate, setup.seed), mat: Shared(mat), rules: Shared(rules), carvers: Shared(carvers), table: facts.table.copy(), registries: setup.terrain_registries.copy(), seed: setup.seed, min_y: setup.min_y, height: setup.height, corners: Corners.new(), levels: some(SurfaceLevels.kept()), faces: some(CornerFaces.new()), plains: setup.biomes.id_named(String("minecraft:plains")) ?? -1, ctx: Context.new(true) }
         let rd = Readers { blocks: setup.blocks.copy(), fluids: setup.fluids.copy(), biomes: setup.biomes.copy() }
         var catalog = Catalog.new()
         // Templates from the world's `generated` folder first (CAL-706).
@@ -1335,7 +1396,15 @@ impl Worker {
     /// and saves since are taken into as before, and the structures' state, the rings' places
     /// among it, which vanilla's `ChunkGeneratorStructureState` makes once.
     pub fn retagged(self, registries: Shared<Registries>, mob_facts: MobFacts?) -> Worker ! String {
-        var made = try Worker.new_shared(self.zip.copy(), self.setup.value.retagged(registries, mob_facts))
+        return try self.with_setup(self.setup.value.retagged(registries, mob_facts))
+    }
+
+    pub fn registry_tables(self, tables: RegistryGenTables) -> Worker ! String {
+        return try self.with_setup(self.setup.value.registry_tables(tables))
+    }
+
+    fn with_setup(self, setup: own GenSetup) -> Worker ! String {
+        var made = try Worker.new_shared(self.zip.copy(), setup)
         made.w.templates = self.w.templates.copy()
         var cat = made.g.catalog.value.copy()
         cat.templates = self.g.catalog.value.templates.copy()
@@ -1518,7 +1587,7 @@ impl Worker {
                         if hook.value.claims_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS) {
                             let source = chunk.copy()
                             var vanilla = true
-                            _ = hook.value.replace_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS, x, z, table, source, mut chunk, mut vanilla)
+                            _ = hook.value.replace_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS, x, z, table, source, mut chunk, mut vanilla, self.stage_registries())
                             chunk.skip_vanilla_mobs = not vanilla
                             if let edits = chunk.terrain_edits.take() {
                                 rest.entities.extend(edits.value.entities.copy())
@@ -1684,7 +1753,7 @@ impl Worker {
                         return out
                     },
                 }
-                if let result = hook.value.replace_starts(x, z, table, chunk, vanilla) {
+                if let result = hook.value.replace_starts(x, z, table, chunk, vanilla, self.stage_registries()) {
                     if let reason = result.rejected {
                         problems.push(invalid_provider_starts(result.id, x, z, reason))
                         hook.value.record_starts(x, z, result)
@@ -1786,7 +1855,7 @@ impl Worker {
                     let x = (bx << BLOCK_SHIFT) + (i32.wrap(i) & ((1 << BLOCK_SHIFT) - 1))
                     let z = (bz << BLOCK_SHIFT) + (i32.wrap(i) >> BLOCK_SHIFT)
                     var chunk = quart_chunk(table, min_y, count, biomes[i])
-                    if let TerrainResult.Replaced(_) = hook.value.replace_biomes(x, z, table, source, mut chunk) {
+                    if let TerrainResult.Replaced(_) = hook.value.replace_biomes(x, z, table, source, mut chunk, self.stage_registries()) {
                         for qx in 0..4 {
                             for qy in 0..(count * 4) {
                                 for qz in 0..4 {
@@ -1883,7 +1952,7 @@ impl Worker {
         if (self.debug or self.flat_layers != none) and j.hook != none and j.biomes.len() == 9 {
             if let ok(b) = CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
                 var upscaled = b
-                if let filled = j.hook!.value.fill(j, self.g.env.facts.table, self.w.level_min, mut upscaled, mut unavailable) {
+                if let filled = j.hook!.value.fill(j, self.g.env.facts.table, self.w.level_min, mut upscaled, mut unavailable, self.setup.value.terrain_registries) {
                     var rc = RegionChunk.of(self.g.env.facts, filled)
                     rc.upscaled_biomes = upscaled
                     return Made.Terrain(x, z, rc, [])
@@ -2007,7 +2076,7 @@ impl Worker {
             let source = stage_chunk(facts.table, original.chunks[4].filled, original.chunks[4].upscaled_biomes, original.zoom.chunks[4].value)
             var result = stage_chunk(facts.table, r.chunks[4].filled, r.chunks[4].upscaled_biomes, r.zoom.chunks[4].value)
             var vanilla = true
-            if let TerrainResult.Replaced(_) = selected.value.replace_chunk_stage(WORLDGEN_STAGE_FEATURES, x, z, facts.table, source, mut result, mut vanilla) {
+            if let TerrainResult.Replaced(_) = selected.value.replace_chunk_stage(WORLDGEN_STAGE_FEATURES, x, z, facts.table, source, mut result, mut vanilla, self.stage_registries()) {
                 if not vanilla {
                     r = original.copy()
                     starts = original_starts.copy()

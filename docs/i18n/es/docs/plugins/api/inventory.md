@@ -68,7 +68,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## inventory_open_virtual
 
-Abre una pantalla de contenedor sin bloque asociado. Los clics llegan al plugin como eventos `inventory_click`.
+Pone en cola una pantalla de cofre, yunque o tolva sin bloque asociado. Los clics emiten `inventory_click` sin mover objetos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | El tipo de menú. |
 | `title` | `bytes` | El título como componente de texto NBT. |
 
-Resultado: [`handle:inventory`](README.md#handles). El inventario del contenedor.
+Resultado: [`handle:inventory`](README.md#handles). El inventario del contenedor, modificable durante la llamada actual.
 
 ## item_make
 
@@ -92,7 +92,7 @@ Construye una pila de objetos y valida sus componentes de datos con sus códecs.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net | ninguna | `core` | independiente de la versión del protocolo |
+| 72 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Obtiene un componente de datos de una pila. Si la pila no lo modifica, se usa el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net | ninguna | `core` | independiente de la versión del protocolo |
+| 73 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
