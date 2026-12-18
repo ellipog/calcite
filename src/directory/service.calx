@@ -52,7 +52,7 @@ import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
 import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -63,7 +63,7 @@ import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
 import plugin.directory_mcp.{Result as McpResult, Tool, projects, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
 import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
@@ -234,7 +234,7 @@ enum StoreAsk {
     Featured(u64)
     SetFeatured(u64, List<Shelf>, Event?, Owner, i64)
     // The plugin ID's hand-over records.
-    Handovers(u64, String)
+    Handovers(u64, String, i64, usize)
     // An image taken in for the plugin ID as its icon or for its gallery, with its alt text,
     // from this publisher, the most gallery images an ID has, and the image's preview token.
     StageMedia(u64, String, MediaKind, Intake, String, Owner, usize, String, i64)
@@ -288,7 +288,7 @@ enum StoreAnswer {
     Featured(u64, String?)
     Shelved(u64, ShelfProblem?)
     // The plugin ID's hand-over records, or none when no one owns it.
-    Handovers(u64, List<HandoverRecord>?)
+    Handovers(u64, HandoverPage?)
     // A new index: its text, and when it was issued and expires.
     Index(String, i64, i64, i64?)
     // Signing an index failed: why, in English, for the operator's log.
@@ -651,7 +651,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             },
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Handovers(t, id) => match store.handover_records(id) {
+        StoreAsk.Handovers(t, id, after, limit) => match store.handover_records(id, after, limit) {
             ok(records) => [StoreAnswer.Handovers(t, records)],
             err(e) => [failed(t, e)],
         },
@@ -997,7 +997,10 @@ impl Task for ImageHostTask {
                             server.respond(w.req, image_busy())
                         }
                     },
-                    StoreAnswer.Image(_, some(MediaCopy.Bytes(bytes))) => server.respond(w.req, image_bytes(w.req.method.copy(), w.asked.ty(), w.asked.digest(), w.asked.public(), bytes)),
+                    StoreAnswer.Image(_, some(MediaCopy.Bytes(bytes))) => {
+                        let response = image_bytes(w.req, w.asked.ty(), w.asked.digest(), w.asked.public(), bytes)
+                        server.respond(w.req, response)
+                    },
                     StoreAnswer.Image(_, none) => server.respond(w.req, image_not_found()),
                     StoreAnswer.ImageFailed(_, why) => {
                         eprintln(directory_log_error(log, why))
@@ -1549,8 +1552,12 @@ impl Loop {
                 self.park(t, at, Then.Publisher(owner))
             },
             Route.Handovers(id) => {
+                let (after, limit) = handover_page_of(at.req.query.copy(), PAGE_SIZE, PAGE_SIZE) else {
+                    self.bad_request(at)
+                    return
+                }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Handovers(t, id.copy()))
+                self.store_asks.send(StoreAsk.Handovers(t, id.copy(), after, limit))
                 self.park(t, at, Then.Handovers(id))
             },
             Route.SignIn => self.start_sign_in(at, now),
@@ -2656,8 +2663,9 @@ impl Loop {
                 self.timer.signed(now, issued, expires)
             },
             StoreAnswer.Unsigned(why) => {
-                self.note(why)
-                self.timer.unsigned(now)
+                if self.timer.unsigned(now) {
+                    self.note(why)
+                }
             },
             StoreAnswer.Failed(_, why) => self.note(why),
             StoreAnswer.Event(kind, data) => self.emit(kind, data, now),

@@ -9,6 +9,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { utc } from '@/lib/store/admin';
 import { projectPath, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
 import { size } from '@/lib/store/format';
+import { directoryText } from '@/lib/store/safe';
 import { emptyDraft, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -171,12 +172,13 @@ export function ProjectStudio() {
 	const p = projects.find((x) => x.id === id);
 	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
 	const owned = p.releases.some((u) => u.state === 'approved');
+	const name = directoryText(p.name);
 	return (
 		<>
 			<div className="project-head">
 				<Mark id={p.id} />
 				<div>
-					<h2>{p.name}</h2>
+					<h2>{name}</h2>
 					<small>
 						{p.port ? d.tabs.ports : d.tabs.plugins} · <code>{p.id}</code>
 					</small>
@@ -188,7 +190,7 @@ export function ProjectStudio() {
 					</Link>
 				)}
 			</div>
-			<nav className="tabs sub-tabs" aria-label={fill(s.projectNav, { name: p.name })}>
+			<nav className="tabs sub-tabs" aria-label={fill(s.projectNav, { name })}>
 				{STUDIO_TABS.map((t) => (
 					<Link key={t} href={href(studioPath(p.id, t))} aria-current={t === tab ? 'page' : undefined}>
 						{s.tabs[t]}

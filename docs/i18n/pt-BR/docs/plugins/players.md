@@ -70,6 +70,7 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_abilities(player)` | Um `Abilities`: `flags` (1 invulnerável, 2 voando, 4 pode voar, 8 criativo: quebra blocos na hora e não gasta itens), `fly_speed` e `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | A `Entity` do jogador, para `entity_snapshot`. Renascer, mudar de mundo ou sair a torna obsoleta. | `unsupported` antes de a entidade do jogador existir. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | O inventário do jogador, para esta chamada. Veja [Inventários](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | O índice do slot da barra rápida selecionado pelo jogador, de `0` a `8` (igual aos slots da barra rápida em `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Um `Merchant` para o menu de troca que o jogador tem aberto: a `entity` do mercador, a experiência de troca (`xp`) e o nível (`level`) de um aldeão, e `flags` (1 é um aldeão, não um vendedor ambulante; 2 tem local de trabalho). Para um vendedor ambulante, `xp` e `level` são 0. | `not_found` quando não há menu de troca aberto. `out_of_region`, `stale_handle`. |
 
 ## Alterar um jogador {#changing-a-player}
@@ -106,5 +107,13 @@ Use `player_prefix(player)` para ler do snapshot o prefixo efetivo dos plugins c
 | `player_clear_op_level(player)` | Remove o nível de operador do plugin, voltando ao nível salvo do jogador. Exige `session_op`. | `stale_handle`. |
 
 `session_op` nunca é concedida mediante solicitação, nem a um plugin confiável. O operador a concede em `plugins/capabilities.toml`.
+
+## Títulos, alimento e livros
+
+Na ABI 1.1, `player_send_title` envia os tempos em ticks, o subtítulo e o título. Use componentes de texto NBT; bytes vazios mantêm a linha como está. `player_clear_title` limpa as duas linhas e pode restaurar os tempos padrão.
+
+`player_food` retorna o nível de alimento (0 a 20) e a saturação (0 até o nível de alimento), incluindo mudanças da chamada atual. `player_set_food` exige `world_write`, sincroniza o cliente e não muda a exaustão.
+
+Com `virtual`, `player_open_book` abre um livro escrito fornecido como item NBT sem mudar o inventário. O cliente não informa quando a página muda ou o livro fecha. Use um [diálogo](virtual-objects.md) se precisar confirmar uma ação.
 
 Referência (em inglês): [player](../../../../../docs/plugins/api/player.md).

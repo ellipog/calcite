@@ -745,3 +745,78 @@ Un jugador atacó o usó una entidad falsa visible. Solo el plugin propietario r
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. Se omite en los ataques. Opcional. |
 | `hit` | `vec3` | no | La posición del impacto relativa a la entidad. Se omite en los ataques. Opcional. |
 | `secondary` | `bool` | no | Si el jugador mantenía pulsado el control para agacharse. Se omite en los ataques. Opcional. |
+
+## player_death
+
+Un jugador murió, después de que desaparecieran los objetos con maldición de desaparición y antes de que cayera nada. Con `keepInventory` activado (o para un espectador), `drops` está vacío y `xp` es 0. Las otras tablas de botín no están en `drops`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | Dónde murió. |
+| `drops` | `list:item` | sí | Las pilas del inventario y del equipo que suelta, en orden de ranura. |
+| `xp` | `i32` | sí | La experiencia que suelta. |
+
+## player_swing
+
+El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquete no indica la mano; se usa la principal.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano principal. |
+| `item` | `item` | no | El objeto de la mano principal, si no está vacía. Opcional. |
+| `sneaking` | `bool` | no | Si el servidor considera que el jugador está agachado. |
+
+## player_slot_change
+
+El cliente pidió otra ranura. Cancelarlo mantiene y reenvía la anterior sin interrumpir el uso del objeto.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `old_slot` | `i32` | no | La ranura actual, de 0 a 8. |
+| `new_slot` | `i32` | no | La ranura solicitada, de 0 a 8. |
+
+## falling_block_land
+
+Un bloque en caída se asentó o soltará un objeto. No se emite si se aplaza el aterrizaje o caduca la entidad.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad, consultable durante el evento. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo donde aterrizó. |
+| `pos` | `block_pos` | no | La posición de aterrizaje. |
+| `state` | `u32` | no | El estado del bloque que se asentó o cayó. |
+| `dropped` | `bool` | no | Si suelta un objeto en lugar de asentarse. |
+
+## resource_pack_status
+
+El cliente comunicó un estado del paquete. En configuración se usa el ámbito de red y en juego el de región. No cambia el manejo de paquetes obligatorios.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión en configuración. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador en juego. Opcional. |
+| `pack` | `str` | no | El UUID del paquete con guiones. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | El estado comunicado. |

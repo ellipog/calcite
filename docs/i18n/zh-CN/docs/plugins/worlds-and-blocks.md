@@ -49,6 +49,18 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
 
+在固定存储提供方的回调中，`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove` 和 `storage_file_sync` 使用打开请求中的不透明句柄。只有存储工作线程持有该实例的有效句柄时才能调用这些函数。名称相对于存储目录，并遵循插件文件沙箱规则。
+
+要克隆模板，请在 `calcite.properties` 中将 `world-templates` 设为绝对目录或相对于服务器存档目录的路径。将离线 Anvil 世界放在子目录中，并将子目录名称作为可选 NBT 字符串 `source` 传给 `world_create`。名称只能含 ASCII 小写字母、数字、`_` 和 `-`。Calcite 在 tick 线程之外复制 `region`、`entities`、`poi` 和 `data`，并在 tick 屏障发布世界。目标已存在时直接重新打开，不会覆盖。不会复制 `level.dat` 或玩家文件；维度和生成器仍由创建设置决定。
+
+`world_snapshot(world)` 保存并卸载空世界，然后替换其唯一的快照。`world_rollback(world)` 卸载世界并恢复快照。`world_delete(world)` 卸载并删除实例和快照，不改变模板。这些操作需要动态 Anvil 世界和 `rescue-journal=false`，仅适用于服务器新建或从模板克隆的世界。收到 `pending` 后重复调用查询结果。已有文件夹没有服务器的所有权标记时会返回 `conflict`。世界中有玩家或仍在处理任务时也会返回 `conflict`，不会移动玩家。关闭后，用 `world_create` 按名称重新打开以获取新句柄。回放使用已记录的结果，不执行文件操作。
+
+## 真实世界边界 {#real-world-borders}
+
+在全局上下文中调用 `world_border(world)` 可读取真实边界的中心、当前和目标直径以及过渡剩余刻数。有 `world_write` 权限时，可调用 `world_set_border_center(world, x, z)` 和 `world_set_border_size(world, diameter, ticks)`。要在 30 秒内缩至直径 40 方块，请传入 `40.0, 600`；传入零刻则立即调整。两种调用都不需要 `console` 权限。设置函数会验证并将更改入队，调用成功后在刻屏障处应用，调用失败则丢弃。更改仅影响指定世界。与虚拟边界不同，真实边界会影响游戏玩法。
+
+有 `world_write` 权限时，全局插件还可修改指定世界的 PvP（`world_set_pvp`）、生物生成规则（`world_set_spawning`）、难度（`world_set_difficulty`）、默认时钟（`world_set_time`）和天气（`world_set_weather`）。这些更改也会在调用成功后的刻屏障处应用。
+
 ## 方块 {#blocks}
 
 写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。
@@ -82,6 +94,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_play_sound` 和 `player_particles` 只向指定玩家发送，不在服务端检查距离。两个粒子函数都只接受不需要选项的类型。
 
-宿主尚未实现：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。区块句柄可以跨调用保留；每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

@@ -327,6 +327,8 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 操作 1 の `attack_strength` はプレイヤーとモブの近接攻撃で、対象の被ダメージ処理が始まる前に呼ばれます。対象ではなく攻撃側の種類のチェーンを使います。`damage` は計算済みの基礎ダメージを置き換えます。別に計算されるエンチャントの追加ダメージはバニラのままです。プレイヤーでは `sweep` と `critical` がなぎ払いとクリティカルの判定を上書きし、なぎ払いは置き換え後の基礎ダメージを使います。モブにはその判定がないため、両方のフィールドが入力で 0 になり、応答の値は無視されます。各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md#combat)にあります。
 
+操作 4 の `shield` は、使用条件の確認後、アイテムが消耗する前に、防御側プレイヤーのチェーンを使います。防ぐダメージと無効化の基本時間を変更できます。消耗、攻撃側の反応、押し出し、クールダウン、効果音はサーバーが処理します。
+
 各操作は、攻撃を受けた種類の連鎖を実行します。まず種類と `*` に対するラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ（その操作を含む種類そのものへの取得があればその中から、なければ `*` への取得から）、最後にバニラが続きます。`plugins/overrides.toml` の `[combat]` は、`"minecraft:zombie" = "tough"` のように、種類または `*` に置き換えを指定します。種類への指定は、その種類そのものを取得しているプラグインがなければ `*` への取得の中から選び、`*` への指定は、そのプラグインが別に取得している種類には適用されません。レイヤーは、部品の `call_next` か `call_vanilla` のどちらか一方で、変更の有無にかかわらず操作の入力全体を渡して、操作を 1 回だけ次に渡します。2 回目の呼び出しは `wrong_phase` になります。バニラの答えはその入力だけから計算されるので、ラップは次に渡す内容を変えることで攻撃を変えられます。`@override` の `ops:`、または `provider_claim_ops` は、取得を一部の操作（それぞれ `1 << op`）に限定します。それ以外の操作では、連鎖はその取得がないものとして実行されます。
 
 操作は攻撃の途中にサーバーのスレッドで実行され、読み取りだけを行います。何かを変更する関数は `wrong_phase` を返し、`service_call` と `event_fire` は `denied` を返します。入力にある、攻撃を受けたエンティティの `EntitySnapshot` と `DamageSource` は、その攻撃自身のライブの値です。それ以外のエンティティの読み取りはライブではありません。`entity_snapshot`、`entities_in_box`、プレイヤーの読み取りからは、攻撃を受けたエンティティのワールドが、ティックの開始時点、つまりそのパケットより前の状態で見えます。RCON コマンドのようなティックの間のタスクでの攻撃なら、そのタスクの開始時点の状態です。ティックの間にタスクの外でプラグインが行った変更によって起きた攻撃なら、その変更が適用される時点の状態です。ティックの中で先に動いた攻撃者は、その時点にいた場所で読まれ、投射物は見つかりません。その後にリスポーン、ディメンションの移動、参加をした攻撃者は、`DamageSource` では今のハンドルで示されます。`entity_snapshot` はそのハンドルをまだ知らないため、`stale_handle` を返します。ティックの中でリロードがあった後は、エンティティはリロードが終わった時点の状態で読まれます。ブロックの読み取りは、[モブのゴール](#mob-goals)と同じく、攻撃の時点のライブの値です。`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。
@@ -383,6 +385,14 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 バニラへの委譲はワールドを変更せず、目印を返します。サーバーは最終結果を一度だけ適用し、失敗や無効な結果にはバニラの処理を使います。チャンクの後処理、気泡柱、溶岩のランダムティック、エンティティに作用する水流はこのプロバイダーを呼び出しません。
 
+## 経路探索 {#pathfinding}
+
+`provider_call_vanilla` または最後のクレームでの `provider_call_next` は、経路ではなくバニラを示す 1 バイトの `0` を返します。プラグインはこのマーカーをそのまま返すか置き換えられますが、バニラの経路を調べたり変更したりすることはできません。チェーンの終了後、最終応答がマーカーの場合、呼び出しが失敗した場合、または応答が無効な場合、サーバーはカスタムコストなしのバニラ探索を 1 回だけ実行します。有効な置換では探索を実行しません。`node_cost` は `find_path` が処理しない探索にのみ適用します。
+
+モブの種類ごとに `pathfinding` を置換またはラップできます。`provider_claim_ops` で `find_path`、`node_cost`、または両方を選びます。複数の目標への探索はバニラのままです。
+
+`find_path` は順番に並べた `BlockPos` の経由点を返し、経路がなければ空の応答を返します。`node_cost` は候補ノードのバニラのペナルティを置き換えます。負の値でノードは通行不可になります。委譲するには、元の入力で `provider_call_next` または `provider_call_vanilla` を呼びます。
+
 ## プロバイダー {#providers}
 
 各プロバイダーには、必要な機能が示されています。プラグインは機能に依存する前に `has_feature` で確認できます。
@@ -393,8 +403,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
-| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps` | 自然スポーンと特殊スポーン。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
+| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然スポーンと特殊スポーン。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`, 4 `shield` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
 | `"physics"` | `providers` | 0 `move` | プロバイダーがクレームしたサーバー制御の Mob の、衝突判定前の移動。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | 水と溶岩の予定された拡散。[流体のルール](#fluid-rules)を参照してください。 |
@@ -407,9 +417,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の 4 つの操作はすべてルーティングされます。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed`、`random_tick` と `redstone_power` だけです。
+現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed`、`random_tick` と `redstone_power` だけです。
 
-`natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコ、襲撃、チャンク生成時のスポーンは対象外です。
+`natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコとチャンク生成時のスポーンは対象外です。
+
+`raid_wave` は `minecraft:raid` を対象にします。選んだブロックで構成を抽選する前に一度呼ばれます。委譲はモブではなくバニラのマーカーを返します。スキップは一ウェーブとして数え、通常のカウントダウンを維持します。追加して騎乗させる騎手も含め、種類、難易度、ウェーブ、ボーナスごとの上限でリスト全体を検証します。選んだブロック内で高さはバニラのままです。襲撃状態、ボスバー、不吉な予感、隊長、襲撃者とウェーブの管理はサーバーに残ります。
 
 巡回隊を置き換えると、最初に受理されたピリジャーが隊長になり、サーバーはピリジャーにバニラの巡回設定を適用します。行商人を置き換えると、受理された行商人ごとに拠点を設定し、リードでつながる 2 頭のラマの出現場所を探し、行商人の出現確率をリセットします。
 

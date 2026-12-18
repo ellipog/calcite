@@ -13,27 +13,29 @@ module test.plugin_entity_spawn
 
 import nbt.tag.{Tag}
 import plugin.abi_v1.{AbiHandle, REGISTRY_ENTITY_TYPE, STATUS_DENIED, STATUS_OUT_OF_REGION}
+import plugin.host.{mob_handle}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundSetEntityData, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
+import server.link.{Link}
 import server.log.{Entry}
 import std.bytes.{put_u32_le}
-import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.net.{Net}
 import std.path.{join}
+import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
 import storage.region.{RegionFile}
 import storage.regions.{read_root}
-import test.support.hostile.{Rig, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.pos.{ChunkPos}
 
@@ -43,10 +45,10 @@ const SEEDS: i64 = 7919
 // The ID a mapped client knows the plugin's type by.
 const MAPPED: u32 = 7777
 
-const SPAWNER: str = #"
-import calcite.{RegionCtx, REGISTRY_ENTITY_TYPE, Vec3}
-import calcite.attrs.{command, entity, plugin}
-import calcite.kit.{Text, to_bytes}
+const SPAWNER: str = ##"
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import calcite.attrs.{command, entity, on, plugin, task}
+import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "spawner", name: "Spawner", version: "1.0.0")
@@ -59,6 +61,13 @@ pub struct Spawner {
     spawn_dragon: SpawnDragon
     far: Far
     broken: Broken
+    joined: Joined
+    later: Later
+    ordered: Ordered
+    health: CheckHealth
+    handover: Handover
+    died: Died
+    nbt: EntityNbt
 }
 
 @entity("spawner:wisp")
@@ -68,6 +77,7 @@ pub struct Wisp {
     pub tracking_range: i32 = 4
     pub update_interval: i32 = 1
     pub summonable: bool = true
+    pub data: String = #"[{name:'spawner:charge',index:8,serializer:1,codec:'varint',default:0}]"#
 }
 
 // The wisp's NBT: a tag, and a key of the plugin's own.
@@ -140,7 +150,142 @@ pub fn broken(ctx: RegionCtx, at: Vec3) -> Text {
     }
     return Text.plain(got)
 }
-"#
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, event: Event) ! AbiError {
+    let player = event.player("player") else return
+    if try ctx.player_name(player) != "EntityProbe" { return }
+    let at = try ctx.player_location(player)
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+    var nbt = LinkedMap<String, Tag>()
+    nbt.insert(String("NoAI"), Tag.Byte(1i8))
+    nbt.insert(String("Tags"), Tag.List([Tag.String(String("entity_probe"))]))
+    let mob = try ctx.entity_spawn(world, kind, Vec3 { x: at.x, y: at.y, z: at.z }, to_bytes(Tag.Compound(nbt)))
+    try ctx.entity_teleport(mob, Location { world: at.world, x: at.x + 1.0, y: at.y, z: at.z, yaw: 0.0f32, pitch: 0.0f32 })
+    let avatar = try ctx.player_entity(player)
+    let err(denied) = ctx.entity_remove(avatar) else panic("removed the player")
+    assert(denied.code == STATUS_DENIED)
+    let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    let source = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    try ctx.entity_damage(mob, 3.0f32, source, none)
+    try ctx.entity_heal(mob, 1.0f32)
+    try ctx.entity_add_effect(mob, effect, 100, 0, 6)
+    try ctx.entity_set_velocity(mob, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    _ = try Later.after(ctx, TaskOn.Player(player), 8, 0, [])
+}
+
+@on("player_death")
+pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
+    let Tag.IntArray(pos) = event.fields["pos"] else panic("no death position")
+    if pos[0] != 2 { return }
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")
+    let at = Vec3 { x: 2.5, y: -60.0, z: 3.5 }
+    match ctx.entity_spawn(world, kind, at, []) {
+        ok(_) => assert(pos[2] != 5, "spawned during an entity turn"),
+        err(refused) => {
+            assert(pos[2] == 5 and refused.code == STATUS_WRONG_PHASE)
+            try ctx.log(LOG_LEVEL_INFO, "death during entity turn refused spawn")
+        },
+    }
+}
+
+@task
+pub fn later(ctx: RegionCtx, _data: List<u8>) ! AbiError {
+    let player = try ctx.player_by_name("EntityProbe")
+    let avatar = try ctx.player_entity(player)
+    let at = try ctx.player_location(player)
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let box = BlockBox { min_x: x - 2, min_y: y - 2, min_z: z - 2, max_x: x + 2, max_y: y + 2, max_z: z + 2 }
+    let first = try ctx.entities_in_box(world, box)
+    let second = try ctx.entities_in_box(world, box)
+    assert(first.map(|s| s.entity) == second.map(|s| s.entity))
+    let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")
+    assert(first[0].flags & 128 != 0)
+    let found = first.find(|s| s.kind == pig.raw and s.x == at.x + 1.0) else panic("missing teleported pig")
+    assert(found.health == 8.0f32, "pig health: {found.health}")
+    let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    let source = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+    try ctx.entity_damage(avatar, 3.0f32, source, none)
+    try ctx.entity_heal(avatar, 1.0f32)
+    try ctx.entity_add_effect(avatar, effect, 100, 0, 6)
+    try ctx.entity_set_velocity(avatar, Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    _ = try CheckHealth.after(ctx, TaskOn.Player(player), 1, 0, [])
+    let mob = Entity { raw: found.entity }
+    try ctx.entity_remove_effect(mob, effect)
+    try ctx.entity_remove(mob)
+}
+
+@task
+pub fn check_health(ctx: RegionCtx, _data: List<u8>) ! AbiError {
+    let player = try ctx.player_by_name("EntityProbe")
+    let avatar = try ctx.player_entity(player)
+    let health = (try ctx.entity_snapshot(avatar)).health
+    assert(health == 18.0f32, "player health: {health}")
+    let effect = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")
+    try ctx.entity_remove_effect(avatar, effect)
+}
+
+@command("ordered")
+pub fn ordered(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let kind = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")!
+    let mob = ctx.entity_spawn(world, kind, at, [])!
+    ctx.entity_remove(mob)!
+    return Text.plain("ordered")
+}
+
+@command("handover")
+pub fn handover(ctx: RegionCtx, handle: String) -> Text {
+    let player = ctx.player_by_name("Steve")!
+    let avatar = ctx.player_entity(player)!
+    let remote = Entity { raw: u64.parse(handle)! }
+    let err(read) = ctx.entity_nbt_read(remote) else panic("read an entity in another region")
+    assert(read.code == STATUS_OUT_OF_REGION)
+    let err(merge) = ctx.entity_nbt_merge(remote, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged an entity in another region")
+    assert(merge.code == STATUS_OUT_OF_REGION)
+    let at = ctx.player_location(player)!
+    ctx.entity_teleport(avatar, Location { world: at.world, x: 4098.5, y: -60.0, z: 4096.5 })!
+    let still = ctx.player_location(player)!
+    assert(still.x == at.x and still.y == at.y and still.z == at.z)
+    return Text.plain("handover queued")
+}
+
+@command("entity-nbt")
+pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let avatar = ctx.player_entity(ctx.player_by_name("Steve")!)!
+    let here = ctx.player_location(ctx.player_by_name("Steve")!)!
+    let stale = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!, Vec3 { x: here.x, y: here.y, z: here.z }, [])!
+    let err(read) = ctx.entity_nbt_read(stale) else panic("read a not yet published entity")
+    assert(read.code == STATUS_STALE_HANDLE)
+    ctx.entity_remove(stale)!
+    assert(from_bytes(ctx.entity_nbt_read(avatar)!)!.to_snbt().contains("Inventory"))
+    let err(denied) = ctx.entity_nbt_merge(avatar, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged player NBT")
+    assert(denied.code == STATUS_DENIED)
+    let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+    let box = BlockBox { min_x: x, min_y: y - 2, min_z: z, max_x: x + 3, max_y: y + 2, max_z: z + 1 }
+    for e in ctx.entities_in_box(world, box)! {
+        let target = Entity { raw: e.entity }
+        let before = from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt()
+        var patch = LinkedMap<String, Tag>()
+        patch.insert(String("UUID"), Tag.IntArray([0, 0, 0, 0]))
+        if before.contains("spawner:charge") {
+            patch.insert(String("spawner:charge"), Tag.Int(9))
+            patch.insert(String("Glowing"), Tag.Byte(1i8))
+            patch.insert(String("Tags"), Tag.List([Tag.String(String("wisp")), Tag.String(String("nbt_probe"))]))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+            assert(from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt() == before)
+        } else if e.kind == ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!.raw {
+            patch.insert(String("Tags"), Tag.List([Tag.String(String("nbt_probe"))]))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+        }
+    }
+    return Text.plain("entity NBT queued")
+}
+"##
 
 fn check(okay: bool, reason: String) {
     if not okay {
@@ -161,10 +306,10 @@ fn wasmtime() -> bool {
 
 // A host for a copy of the plugins in `dir` of its own, `name`, as a native library binds to one
 // host in a process.
-fn host_for(dir: String, name: str, wasm: bool) -> PluginHost {
+fn host_for(dir: String, name: str, wasm: bool, replays: bool = false) -> PluginHost {
     let plugins = join(dir.copy(), "plugins-{name}")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
-    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"), trusted: [String(ID)], fault_limit: 5 }
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"), trusted: [String(ID)], fault_limit: 5, replays: replays }
     settings.budgets.tick_ms = 5000
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
@@ -178,10 +323,12 @@ fn host_for(dir: String, name: str, wasm: bool) -> PluginHost {
 
 // A server on the world in `dir`'s `world`, made anew where `wipe`, with the host `name`'s plugins
 // and their entity types, its new entities' seeds from `SEEDS`.
-fn started(dir: String, name: str, world: str, wipe: bool, wasm: bool) -> Rig {
+fn started(dir: String, name: str, world: str, wipe: bool, wasm: bool, record: bool = false) -> Rig {
     let (with_types, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
     let net = Net.new()!
-    var server = open_server(with_types, net, RsaKey.generate(1024), join(dir, String(world)), wipe)
+    var link = if record { Link.record(net) } else { Link.live(net) }
+    if record { link.dump_packets(join(dir.copy(), "death-recorded.packets"))! }
+    var server = open_server_on(with_types, link, join(dir, String(world)), wipe)
     server.seed_entities_from(SEEDS)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
@@ -204,7 +351,7 @@ fn prepared(rig: mut Rig) -> (usize, usize) {
 }
 
 // What player `at` is told after running `line`.
-fn said(rig: mut Rig, at: usize, line: String) -> String {
+fn said(rig: mut Rig, at: usize, line: String, after: i32 = 20) -> String {
     rig.clients[at].command_packets = some([])
     rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
     rig.tick()
@@ -223,7 +370,7 @@ fn said(rig: mut Rig, at: usize, line: String) -> String {
     }
     let got = reply else panic("no answer to {line}")
     // A command counts 20 towards the spam kick, which falls one a tick.
-    rig.tick_n(20)
+    rig.tick_n(after)
     rig.settle()
     return got
 }
@@ -309,6 +456,133 @@ fn faulted(rig: mut Rig) -> bool {
     return found
 }
 
+fn handover_tape(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "handover-record", wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.record(net), join(dir.copy(), "handover-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let (steve, alex) = prepared(mut rig)
+    rig.console("forceload add 0 0")
+    rig.console("tp Alex 4096.5 -60 4096.5")
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    let travelers = (rig.clients[steve].id, rig.clients[alex].id)
+    let origin = rig.server.entity_region(0, travelers.0)!
+    let destination = rig.server.entity_region(0, travelers.1)!
+    assert(origin != destination, "Steve and Alex must start in distinct regions")
+    rig.console(#"summon spawner:wisp 0.5 -60 3.5 {"spawner:charge":7}"#)
+    rig.tick_n(1)
+    check(said(mut rig, steve, "entity-nbt 0.5 -60 3.5").contains("entity NBT queued"), "recording did not merge NBT")
+    let wisp = rig.server.entity_turns(0).find(|row| row.0.kind == "spawner:wisp")!.0.id
+    rig.console("summon marker 4096.5 -60 4096.5")
+    rig.tick_n(1)
+    let marker = rig.server.entity_turns(0).find(|row| row.0.kind == "minecraft:marker")!.0.id
+    let reply = said(mut rig, steve, "spawner:handover {mob_handle(marker)}", 0)
+    check(reply.contains("handover queued"), "entity_teleport did not queue: {reply}")
+    assert(rig.clients[steve].at == (4098.5, -60.0, 4096.5), "no position packet at the barrier")
+    let owner = rig.server.entity_region(0, travelers.1)
+    let arrived = rig.server.entity_region(0, travelers.0)
+    assert(owner != none and arrived == owner, "Steve did not join Alex's region: Steve {arrived}, Alex {owner}")
+    assert(not faulted(mut rig))
+    _ = rig.server.take_logs()
+    let tape = join(dir.copy(), "handover.inputs")
+    write(tape.copy(), rig.server.take_log())!
+    stopped(mut rig)
+
+    let original = unsafe { workers() }
+    let log = read(tape)!
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (replay_vanilla, replay_host) = load_vanilla_data_for(host_for(dir.copy(), if threads == 1 { "handover-replay-one" } else { "handover-replay-four" }, wasm, true))
+        var replay = open_server_on(replay_vanilla, Link.replay(log.copy())!, join(dir.copy(), "handover-replay-world-{threads}"), true, false)
+        replay.install_plugins(replay_host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let replay_owner = replay.entity_region(0, travelers.1)
+        assert(replay_owner != none and replay.entity_region(0, travelers.0) == replay_owner, "replay did not move Steve into Alex's region")
+        assert(replay.entity_turns(0).any(|row| row.0.id == wisp and row.0.kind == "spawner:wisp" and row.0.tags.contains("nbt_probe")), "replay lost the wisp's merged tag")
+        println("{runtime} entity NBT and teleport replay on {threads} workers: {report.to_string()}")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+    }
+    set_workers(original)
+}
+
+fn death_draws(dir: String, wasm: bool) {
+    var a = started(dir.copy(), "death-event", "world-death-event", true, wasm, record: true)
+    var b = started(dir.copy(), "death-summon", "world-death-summon", true, wasm)
+    let (_, alex) = prepared(mut a)
+    let (_, twin) = prepared(mut b)
+    var control = b.server.driver.value.take()
+    for p in ["gamerule keep_inventory true", "gamerule mob_drops false", "tp Steve 0.5 -60 3.5", "kill Steve", "summon marker 0.5 -60 3.5"] {
+        a.console(String(p))
+        b.console(String(p))
+    }
+    a.tick_n(1)
+    b.tick_n(1)
+    check(entities(a).len() == 1 and entities(a) == entities(b), "passive death callback changed the next ID or seed")
+    a.console("tp Alex 2.5 -60 3.5")
+    b.console("tp Alex 2.5 -60 3.5")
+    a.accept_pending(alex)
+    b.accept_pending(twin)
+    a.tick_n(1)
+    b.tick_n(1)
+    a.console("kill Alex")
+    b.console("summon marker 2.5 -60 3.5")
+    b.console("kill Alex")
+    a.console("summon marker 4.5 -60 3.5")
+    b.console("summon marker 4.5 -60 3.5")
+    a.tick_n(1)
+    b.tick_n(1)
+    let actual = entities(a)
+    let expected = entities(b)
+    check(actual.len() == 3 and actual == expected, "death markers were {actual}, summons were {expected}")
+    check(not faulted(mut a), "death callback faulted")
+    let victim = a.join(String("Victim"))
+    a.console("tp Victim 2.5 -60 5.5")
+    a.accept_pending(victim)
+    a.tick_n(1)
+    a.console(#"summon falling_block 2.5 -54 5.5 {BlockState:{Name:"minecraft:anvil"},HurtEntities:1b,FallHurtAmount:10f,FallHurtMax:40}"#)
+    a.tick_n(30)
+    var refused = false
+    if let d = mut a.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = n {
+                if line == "death during entity turn refused spawn" { refused = true }
+            }
+        }
+    }
+    check(refused, "falling anvil did not trigger a wrong_phase death spawn")
+    b.server.driver.value = control.take()
+    a.server.finish_lockstep_dump()!
+    _ = a.server.take_logs()
+    write(join(dir, "death.inputs"), a.server.take_log())!
+    stopped(mut a)
+    stopped(mut b)
+}
+
+fn replay_death(dir: String, runtime: String, threads: usize) {
+    set_workers(threads)
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "death-replay", runtime == "wasm", true))
+    var link = Link.replay(read(join(dir.copy(), "death.inputs"))!)!
+    let packets = join(dir.copy(), "death-replay-{threads}.packets")
+    link.dump_packets(packets.copy())!
+    var server = open_server_on(vanilla, link, join(dir.copy(), "death-replay-{threads}"), true, false)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    _ = server.take_logs()
+    let report = server.replay_all()
+    check(report.same() and report.compared > 0, "{runtime} death replay on {threads} workers: {report.to_string()}")
+    server.finish_lockstep_dump()!
+    let recorded = read(join(dir, "death-recorded.packets"))!
+    check(not recorded.is_empty() and recorded == read(packets)!, "{runtime} death replay packets differ on {threads} workers")
+    if let d = mut server.driver.value { d.host.shutdown() }
+    println("{runtime} death replay on {threads} workers: {report.to_string()}, {recorded.len()} raw packet bytes identical")
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -320,8 +594,9 @@ fn exercise(dir: String, runtime: String) {
     check(a.server.driver.value!.host.plugins[0].runtime == runtime, "spawner isn't on {runtime}")
     let kind = a.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String("spawner:wisp")) ?? panic("no spawner:wisp")
     let (steve, alex) = prepared(mut a)
-    _ = prepared(mut b)
+    let (_, twin_alex) = prepared(mut b)
     check(a.server.remap_entity_types(String("Alex"), mapping(kind)) == 0, String("Alex's map of entity types"))
+    check(b.server.remap_entity_types(String("Alex"), mapping(kind)) == 0, String("Twin Alex's map of entity types"))
 
     // The plugin spawns where the twin summons; it also runs a command that spawns nothing, two
     // refused out of the region, a zombie refused on peaceful, and last, as a WebAssembly plugin
@@ -389,6 +664,32 @@ fn exercise(dir: String, runtime: String) {
     check(added_type(a, alex, wisp) == some(i32.wrap(MAPPED)), "Alex was told the wisp is {added_type(a, alex, wisp)}")
     check(added_type(a, steve, wisp) == none, String("Steve was told of the wisp"))
     let wisp_uuid = uuid_of(a, wisp)
+    b.console("summon marker 1.5 -60 3.5")
+    b.tick_n(1)
+    let marker = b.server.entity_turns(0).find(|row| row.0.kind == "minecraft:marker")!.0.id
+    let marker_uuid = uuid_of(b, marker)
+    check(said(mut b, 0, "entity-nbt 0.5 -60 3.5").contains("entity NBT queued"), "NBT command failed")
+    let packet_kinds = packet_names(State.Play, Bound.Clientbound)
+    let mut_slot = b.clients[twin_alex].play_bytes!.any(|row| {
+        if packet_kinds[usize.wrap(row.0)] == "set_entity_data" {
+            var r = Reader.new(row.1.copy())
+            let update = ClientboundSetEntityData.read(mut r)!
+            update.entity_id == wisp and update.items == [8u8, 1u8, 9u8, 255u8]
+        } else { false }
+    })
+    check(mut_slot, "mapped client did not receive the merged slot")
+    check(uuid_of(b, wisp) == wisp_uuid and uuid_of(b, marker) == marker_uuid, "NBT merge changed a UUID")
+    check(said(mut b, 0, #"data get entity @e[type=spawner:wisp,limit=1] "spawner:charge""#).contains("9"), "custom key wasn't merged")
+    let glowing = said(mut b, 0, "data get entity @e[type=spawner:wisp,limit=1] Glowing")
+    check(glowing.contains("commands.data.entity.query") and glowing.contains(#""text":"1","color":"gold""#) and glowing.contains(#""text":"b","color":"red""#), "custom Glowing wasn't merged: {glowing}")
+    check(entities(b).any(|e| e.starts_with("{marker} minecraft:marker ") and e.ends_with(" nbt_probe")), "vanilla entity NBT wasn't merged")
+    _ = said(mut b, 0, "tp @e[type=spawner:wisp] 3.5 -60 3.5")
+    check(b.server.entity_turns(0).any(|row| row.0.uuid == wisp_uuid and row.0.x == 3.5), "tp didn't select the wisp")
+    _ = said(mut b, 0, "kill @e[type=spawner:wisp]")
+    check(not entities(b).any(|e| e.contains("spawner:wisp")), "kill didn't select the wisp")
+    check(entities(b).any(|e| e.starts_with("{pig} minecraft:pig ")), "kill selected a vanilla pig")
+    a.console(String(#"summon tnt 2.5 -59.5 3.5 {fuse:1s,NoGravity:1b,Motion:[0.0d,0.0d,0.0d]}"#))
+    a.tick_n(5)
     stopped(mut a)
     stopped(mut b)
 
@@ -396,6 +697,7 @@ fn exercise(dir: String, runtime: String) {
     let folder = join(dir.copy(), "world-a")
     let m = saved(folder, "spawner:wisp")
     check(m["spawner:charge"] == Tag.Int(7) and m["Tags"] == Tag.List([Tag.Str(String("wisp"))]), "the wisp saved as {Tag.Compound(m.copy()).to_snbt()}")
+    check(m["Motion"] == Tag.List([Tag.Double(0.0), Tag.Double(0.0), Tag.Double(0.0)]), "the nearby explosion moved the wisp: {m["Motion"]}")
     var again = started(dir.copy(), "again", "world-a", false, wasm)
     again.console(String("forceload add 0 0"))
     var found = false
@@ -408,12 +710,36 @@ fn exercise(dir: String, runtime: String) {
     }
     check(found, "the wisp wasn't loaded again: {entities(again)}")
     stopped(mut again)
+    var regional = started(dir.copy(), "regional", "world-regional", true, wasm)
+    regional.console(String("gamerule spawn_mobs false"))
+    regional.console(String("gamerule natural_health_regeneration false"))
+    let probe = regional.configure(String("EntityProbe"))
+    regional.clients[probe].play_bytes = some([])
+    regional.finish_join(probe)
+    regional.console(String("op EntityProbe"))
+    regional.tick_n(30)
+    check(not faulted(mut regional), "region event or task faulted")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let seen = regional.clients[probe].play_bytes!.map(|p| names[usize.wrap(p.0)].copy())
+    check(seen.contains("damage_event") and seen.contains("set_health") and seen.contains("set_entity_motion"), "missing player damage, health or velocity")
+    check(seen.contains("update_mob_effect") and seen.contains("remove_mob_effect"), "missing player effect update")
+    check(not entities(regional).any(|e| e.contains("entity_probe")), "the task did not remove the pig")
+    check(said(mut regional, probe, "ordered 0.5 -60 3.5").contains("ordered"), "ordered command did not complete")
+    check(not faulted(mut regional) and entities(regional).is_empty(), "spawn then remove was not applied in order")
+    stopped(mut regional)
+    death_draws(dir.copy(), wasm)
+    handover_tape(dir, runtime.copy())
     println("{runtime}: spawned as summoned, a dragon's parts drawn in the call, refused out of the region and on peaceful, shown to the mapped client, saved and loaded")
 }
 
 pub fn main() {
     if let dir = variable("CALCITE_SPAWN_DIR") {
-        exercise(dir, variable("CALCITE_SPAWN_RUNTIME") ?? String("native"))
+        let runtime = variable("CALCITE_SPAWN_RUNTIME") ?? String("native")
+        if let threads = variable("CALCITE_SPAWN_REPLAY") {
+            replay_death(dir, runtime, usize.parse(threads)!)
+        } else {
+            exercise(dir, runtime)
+        }
         return
     }
     let prebuilt = variable("CALCITE_SPAWN_FIXTURES")
@@ -424,7 +750,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\"", runtime == "wasm"), String("building spawner needs calx"))
+            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\", \"events\"", runtime == "wasm"), String("building spawner needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
@@ -437,6 +763,13 @@ pub fn main() {
         let child = Command.new(current_exe()).arg("plugin_entity_spawn").env("CALCITE_SPAWN_DIR", dir.copy()).env("CALCITE_SPAWN_RUNTIME", String(runtime)).output()!
         check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
         print(child.text())
+        if runtime != "wasm" or wasmtime() {
+            for threads in [1, 4] {
+                let replay = Command.new(current_exe()).arg("plugin_entity_spawn").env("CALCITE_SPAWN_DIR", dir.copy()).env("CALCITE_SPAWN_RUNTIME", String(runtime)).env("CALCITE_SPAWN_REPLAY", "{threads}").output()!
+                check(replay.status.success(), "{runtime}: {replay.text()}{replay.error_text()}")
+                print(replay.text())
+            }
+        }
         remove_dir_all(dir)!
     }
     println("ok")

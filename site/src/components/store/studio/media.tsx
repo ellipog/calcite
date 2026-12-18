@@ -34,6 +34,7 @@ import {
 	type MediaKind,
 	type StudioProject,
 } from '@/lib/store/studio';
+import { directoryText } from '@/lib/store/safe';
 import { Requirement } from '../admin/shell';
 import { Avatar, Backdrop } from '../art';
 import { useStore } from '../context';
@@ -367,7 +368,7 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 				{iconSrc && <img className="emblem" alt="" src={iconSrc} />}
 			</span>
 			<div className="preview-text">
-				<h3>{p.name}</h3>
+				<h3>{directoryText(p.name)}</h3>
 				{p.draft?.summary && <p>{p.draft.summary}</p>}
 				{tags.length > 0 && <small>{tags.join(' · ')}</small>}
 				<span className="creator">

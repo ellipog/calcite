@@ -745,3 +745,78 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 可选。 |
 | `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 可选。 |
 | `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 可选。 |
+
+## player_death
+
+玩家死亡，此时带有消失诅咒的物品已经消失，尚未掉落任何东西。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。其他战利品表不在 `drops` 中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 死亡位置。 |
+| `drops` | `list:item` | 是 | 掉落的背包和装备物品堆，按槽位顺序排列。 |
+| `xp` | `i32` | 是 | 掉落的经验。 |
+
+## player_swing
+
+客户端请求挥手，服务器尚未处理。数据包不指定手，服务器使用主手。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
+| `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
+| `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
+
+## player_slot_change
+
+客户端请求切换快捷栏槽位。取消时保留并重发原槽位，不中断物品使用。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `old_slot` | `i32` | 否 | 当前槽位，范围为 0 到 8。 |
+| `new_slot` | `i32` | 否 | 请求的槽位，范围为 0 到 8。 |
+
+## falling_block_land
+
+下落方块已落地放置，或将改为掉落物品。落地推迟或实体超时时不触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 下落方块实体，在事件期间可读取。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 落地所在的世界。 |
+| `pos` | `block_pos` | 否 | 落地的方块位置。 |
+| `state` | `u32` | 否 | 落地或下落的方块状态。 |
+| `dropped` | `bool` | 否 | 是否掉落物品而非放置方块。 |
+
+## resource_pack_status
+
+客户端报告资源包状态。配置阶段使用网络作用域，游戏阶段使用区域作用域。不改变必需资源包的处理。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 配置阶段的连接。 可选。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 游戏阶段的玩家。 可选。 |
+| `pack` | `str` | 否 | 带连字符的资源包 UUID。 |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | 否 | 客户端报告的状态。 |

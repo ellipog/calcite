@@ -84,7 +84,7 @@ import world.menu.{count_of, same_components, same_held_components, with_count}
 import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
-import world.mob.{ALLAY, AXOLOTL, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
+import world.mob.{ALLAY, AXOLOTL, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
 import world.mob.{WakeBedWriter, WakeCtx}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
@@ -111,6 +111,11 @@ import world.modes.{Difficulty}
 /// Which chunks tick their entities.
 pub interface EntityTicking {
     fn serial_travel(self, kind: u32) -> bool {
+        _ = kind
+        return false
+    }
+
+    fn serial_paths(self, kind: u32) -> bool {
         _ = kind
         return false
     }
@@ -1171,6 +1176,67 @@ struct PartCut {
     local: Map<usize, OpenHashMap<i32, i32>> = Map<usize, OpenHashMap<i32, i32>>()
 }
 
+// A mob's row is stable during selection and ordinary velocity pushes. After
+// damage or special contacts the general loop looks it up again by ID.
+enum PushTarget {
+    Mob(usize),
+    Player(f64, f64),
+    Vehicle,
+}
+
+// Neighbors in one push query often stand in the same block or chunk. These
+// reads expire before cramming can change the world, even within the same tick.
+struct PushBlocks {
+    cx: i32 = 0
+    cz: i32 = 0
+    ticks: bool? = none
+    mixed: bool = false
+    cell: ((i32, i32, i32), u32)? = none
+}
+
+impl PushBlocks {
+    fn ticking<B: EntityTicking>(mut self, blocks: B, x: i32, z: i32) -> bool {
+        let cx = x >> 4
+        let cz = z >> 4
+        // A different chunk can evict the first from the level's four read
+        // slots. Its next block read may then queue a ticket (CAL-525).
+        if cx != self.cx or cz != self.cz {
+            self.mixed = true
+            return blocks.ticks_entities(cx, cz)
+        }
+        if let ticks = self.ticks {
+            return ticks
+        }
+        let ticks = blocks.ticks_entities(cx, cz)
+        self.ticks = some(ticks)
+        return ticks
+    }
+
+    fn state<B: CollisionBlocks>(mut self, blocks: B, pos: (i32, i32, i32)) -> u32 {
+        if self.mixed {
+            return blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
+        }
+        if let (last, value) = self.cell {
+            if last == pos {
+                return value
+            }
+        }
+        let value = blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
+        self.cell = some((pos, value))
+        return value
+    }
+}
+
+struct PushOrigin {
+    id: i32
+    row: usize
+    x: f64
+    z: f64
+    empty: bool
+    rides: bool
+    may_push: bool? = none
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -1271,6 +1337,7 @@ pub struct Entities {
     copper_golem_ids: List<i32> = List<i32>()
     iron_golem_ids: List<i32> = List<i32>()
     item_ids: OpenHashSet<i32> = OpenHashSet<i32>()
+    endermite_ids: OpenHashSet<i32> = OpenHashSet<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
     mob_ids: List<i32> = List<i32>()
@@ -2290,6 +2357,12 @@ impl Entities {
         let Entity.Mob(a) = row.value else return false
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
         return worker_mob(a) and not self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) and (not physics or not blocks.serial_travel(a.living.kind)) and blocks.ticks_entities(pos.x, pos.z)
+    }
+
+    pub fn serial_path_head<B: EntityTicking>(self, before: u64, blocks: B) -> bool {
+        let id = self.next_up(before) else return false
+        let kind = self.mob_kind(id) else return false
+        return blocks.serial_paths(kind)
     }
 
     // Resolve neighbors against the one cut, with this owner's latest rows
@@ -5678,7 +5751,12 @@ impl Entities {
             return
         }
         let i = self.at[id]
+        let key = section_key(c.body.x, c.body.y, c.body.z)
+        let removed = c.body.removed
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Custom(c)))
+        if not removed {
+            self.move_section(id, key)
+        }
     }
 
     /// The lightning bolt `id` put at x, y, z turned `y_rot`, `snapTo`, in the section it's in then
@@ -6065,6 +6143,11 @@ impl Entities {
                 self.hopper_gen += 1
                 self.item_ids.insert(id)
             },
+            Entity.Mob(m) => {
+                if m.species == ENDERMITE {
+                    self.endermite_ids.insert(id)
+                }
+            },
             Entity.Cart(_) => self.hopper_gen += 1,
             Entity.Boat(_) => self.hopper_gen += 1,
             _ => {},
@@ -6294,6 +6377,7 @@ impl Entities {
             self.items_gone.insert(id, item_stack)
         }
         self.item_ids.remove(id)
+        self.endermite_ids.remove(id)
         if self.iron_golem_ids.contains(id) {
             var kept_golems = List<i32>()
             for g in self.iron_golem_ids {
@@ -8596,6 +8680,15 @@ impl Entities {
             let key = self.section_of[id]
             self.refresh_merge_box(id, key)
         }
+    }
+
+    pub fn plugin_velocity(mut self, id: i32, x: f64, y: f64, z: f64) {
+        var b = self.body_at(id) else return
+        b.vx = x
+        b.vy = y
+        b.vz = z
+        b.sync_velocity = true
+        self.put_body(id, b)
     }
 
     // The body of the entity `id` as riding reads it, `body_at`, or an ender dragon's part's, which
@@ -12581,7 +12674,6 @@ impl Entities {
                             Entity.Bolt(_) => 32768,
                             Entity.Omen(_) => OMENS,
                             Entity.Prop(_) => PROPS,
-                            Entity.Custom(_) => PROPS,
                             _ => 0,
                         }
                         if kind & kinds == 0 {
@@ -12606,7 +12698,6 @@ impl Entities {
                             Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
                             Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
                             Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
-                            Entity.Custom(k) => reached_body(k.body, PROPS, false, 0.0),
                             _ => continue,
                         }
                         if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
@@ -19859,6 +19950,16 @@ impl Entities {
             i = self.sent_seen
         }
         self.sent_seen = total
+        // Every change invalidates the cached path type. Only a change in
+        // collision shape can tell a mob to recompute its path.
+        while i < total {
+            let b = blocks.sent_at(i)
+            if not self.mob_ids.is_empty() and not m.same_shape(f, b.old, b.now, b.x, b.z) {
+                break
+            }
+            cache.invalidate(b.x, b.y, b.z)
+            i += 1
+        }
         if i >= total {
             return false
         }
@@ -20031,14 +20132,14 @@ impl Entities {
         var bx = taken
         var stage = start_stage
         loop {
-            let entry = bx.value.take()
-            let res = match entry {
-                some(Entity.Mob(mob)) => {
-                    var a = mob
+            // The row is already out of the store. Keep the mob in its box
+            // across the tick stage and put the same row back before yielding.
+            let paused = match mut bx.value {
+                some(Entity.Mob(a)) => {
                     if a.species == CAT {
                         self.place_dirty = true
                     }
-                    let paused = match stage {
+                    some(match stage {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
                         MobStage.Prepared => self.tick_prepared(mut a, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
@@ -20052,17 +20153,12 @@ impl Entities {
                         MobStage.FoxAfter((bred, villages, crossbows)) => self.tick_mob_fox_after_in(mut a, bred, villages, crossbows, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.Rest((entered, bred)) => self.tick_mob_rest_in(mut a, entered, bred, false, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.RestAfterSquid((entered, bred)) => self.tick_mob_rest_in(mut a, entered, bred, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
-                    }
-                    bx.value = some(Entity.Mob(a))
-                    paused
+                    })
                 },
-                other => {
-                    bx.value = other
-                    self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
-                    return
-                },
+                _ => none,
             }
             self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
+            let res = paused else return
             if self.stores[self.home[i]].worker {
                 self.yield_turn(i, res, sounds)
                 return
@@ -22372,7 +22468,10 @@ impl Entities {
                 used_golem_fast = true
             }
         }
-        if not used_golem_fast {
+        // An Enderman looks only for endermites unless a goal or an attacker
+        // gives it another target. Keep the ordered search for split-region views.
+        let no_endermites = a.species == ENDERMAN and not self.cut_active and self.endermite_ids.is_empty() and not a.seeks_golems and hurt_uuid == none and not has_pinned and owner_t == none and wololo == none and offered == none
+        if not used_golem_fast and not no_endermites {
             for cand in self.found(wide, me, 8) {
                 let idx = self.at.get(cand) else continue
                 let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
@@ -23110,6 +23209,7 @@ impl Entities {
     fn push_entities_from<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         // A shulker's box from before its peek moved it, `push_box` (CAL-1003).
         let idx = self.at.get(id) else return
+        var nearby = PushBlocks()
         var is_mob = false
         var species = -1
         var mine: i32? = none
@@ -23119,6 +23219,9 @@ impl Entities {
             if let Entity.Mob(me) = slot.value {
                 is_mob = true
                 species = me.species
+                let pos = me.living.body.block()
+                nearby.cx = pos.0 >> 4
+                nearby.cz = pos.2 >> 4
                 has_push_box = me.push_box != none
                 if not has_push_box {
                     b = me.living.body.bounding_box()
@@ -23153,11 +23256,9 @@ impl Entities {
         // Each found, in turn: a mob, or a player, where they are and whether they ride; and the
         // players whose `push` of it does nothing, asleep, `LivingEntity.push`, or riding with it,
         // down to what they all ride, `isPassengerOfSameVehicle` (CAL-1403).
-        var mobs = List<i32>()
-        var order = List<(i32, bool, f64, f64)>()
-        var people = 0usize
-        var people_riding = 0usize
-        var boats = 0usize
+        var order = List<(i32, PushTarget)>()
+        var mobs_only = true
+        var free = 0usize
         var unpushed = List<i32>()
         let root = self.root_vehicle(id)
         for other in candidates {
@@ -23168,10 +23269,10 @@ impl Entities {
                     }
                     if let pb = p.pushable {
                         if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                            order.push((other, true, p.x, p.z))
-                            people += 1
-                            if p.riding {
-                                people_riding += 1
+                            order.push((other, PushTarget.Player(p.x, p.z)))
+                            mobs_only = false
+                            if not p.riding {
+                                free += 1
                             }
                             if p.sleeping or p.no_physics or self.root_of(other) == root {
                                 unpushed.push(other)
@@ -23179,22 +23280,24 @@ impl Entities {
                         }
                     }
                 }
-            } else if self.is_boat(other) or self.is_cart(other) {
-                if self.team_lets_push(mine, self.thing_team(other)) {
+            } else {
+                let row = self.at.get(other) else continue
+                if self.mob_pushable_near(row, mine, lf, f, blocks, mut nearby) {
+                    order.push((other, PushTarget.Mob(row)))
+                } else if (self.is_boat(other) or self.is_cart(other)) and self.team_lets_push(mine, self.thing_team(other)) {
+                    mobs_only = false
                     if self.vehicle_of(other) == none {
-                        boats += 1
+                        free += 1
                     }
-                    order.push((other, false, 0.0, 0.0))
+                    order.push((other, PushTarget.Vehicle))
                 }
-            } else if self.mob_pushable(other, mine, lf, f, blocks) {
-                mobs.push(other)
-                order.push((other, false, 0.0, 0.0))
             }
         }
         let n = order.len()
         if n == 0 {
             return
         }
+        var hurt_by_cramming = false
         if self.cramming > 0 and n > usize.wrap(self.cramming - 1) {
             let midx = self.at.get(id) else return
             let range = self.sensor_range
@@ -23216,7 +23319,17 @@ impl Entities {
             if not drew {
                 return
             }
-            if crams and self.not_riding(mobs, people, people_riding) + boats > usize.wrap(self.cramming - 1) {
+            if crams {
+                for (_, target) in order {
+                    if let PushTarget.Mob(row) = target {
+                        if self.mob_on_foot(row) {
+                            free += 1
+                        }
+                    }
+                }
+            }
+            if crams and free > usize.wrap(self.cramming - 1) {
+                hurt_by_cramming = true
                 var hurt = self.lend_mob(id) else return
                 // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-805).
                 hurt.level_random = self.level_random.take()
@@ -23229,15 +23342,31 @@ impl Entities {
                 self.heard = sounds.len()
             }
         }
+        // In a crowd of mobs, ordinary pushes change only velocity and sync flags.
+        // Each target just passed mob_pushable. Check the pusher on its first actual
+        // push, preserving the climbable update, and reuse that answer for this loop.
+        // Damage may wake a sleeper or change blocks. Special contacts have their own
+        // side effects, so keep all their checks in order too.
+        // mob_pushable treats air as empty. A pack can put air in #climbable.
+        let plain = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
+        if plain and mobs_only and not nearby.mixed and not hurt_by_cramming and not f.in_set(0, lf.climbable) {
+            var origin = self.push_origin(id) else return
+            for (other, target) in order {
+                let PushTarget.Mob(row) = target else continue
+                self.push_pair(mut origin, other, row, lf, f, blocks, true)
+            }
+            return
+        }
         self.apply_pushes(id, species, order, unpushed, lf, f, m, blocks, players, mut sounds)
     }
 
-    fn apply_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, species: i32, order: List<(i32, bool, f64, f64)>, unpushed: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
+    fn apply_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, species: i32, order: List<(i32, PushTarget)>, unpushed: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         // A vex has no physics through its tick, its push among it, `Vex.tick`, so it pushes and
         // is pushed by none of them then, `Entity.push` (CAL-200).
         let ghost = if species == VEX { self.ghost(id, true) } else { false }
         let is_warden = species == WARDEN and self.is_species(id, WARDEN)
-        for (other, player, px, pz) in order {
+        for (other, target) in order {
+            let player = match target { PushTarget.Player(_, _) => true, _ => false }
             if is_warden {
                 self.warden_push(id, other, mut sounds)
             }
@@ -23277,7 +23406,12 @@ impl Entities {
                 if species == IRON_GOLEM {
                     self.golem_push(id, other, players)
                 }
-                self.push_pair(id, other, lf, f, blocks)
+                if let start = self.push_origin(id) {
+                    if let oidx = self.at.get(other) {
+                        var origin = start
+                        self.push_pair(mut origin, other, oidx, lf, f, blocks, false)
+                    }
+                }
                 if species == SULFUR_CUBE {
                     self.cube_contact(id, other, false, sounds.len())
                 }
@@ -23286,6 +23420,7 @@ impl Entities {
                 }
                 continue
             }
+            let PushTarget.Player(px, pz) = target else continue
             // A parrot doesn't push players, `Parrot.doPush` (CAL-201).
             if species == PARROT {
                 continue
@@ -23373,14 +23508,18 @@ impl Entities {
     }
 
     /// Whether the entity `id` ignores an explosion, `ignoreExplosion`: a warden digging or
-    /// emerging (CAL-207).
+    /// emerging (CAL-207), or a marker-like custom entity.
     pub fn ignores_explosion(self, id: i32) -> bool {
         if not self.at.contains(id) {
             return false
         }
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
-        let Entity.Mob(m) = slot.value else return false
-        return m.ignores_explosion()
+        let entity = slot.value else return false
+        return match entity {
+            Entity.Mob(m) => m.ignores_explosion(),
+            Entity.Custom(_) => true,
+            _ => false,
+        }
     }
 
     /// Whether the entity of the UUID `u` here is living and what a warden whose alliances are
@@ -23549,23 +23688,25 @@ impl Entities {
         return vex
     }
 
+    // Velocity changes leave the pusher's position and riders untouched.
+    fn push_origin(self, id: i32) -> PushOrigin? {
+        let row = self.at.get(id) else return none
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return none
+        let Entity.Mob(m) = slot.value else return none
+        if m.living.body.no_physics {
+            return none
+        }
+        return some(PushOrigin {
+            id: id, row: row, x: m.living.body.x, z: m.living.body.z,
+            empty: m.living.body.passengers.is_empty(), rides: m.living.body.vehicle != none,
+        })
+    }
+
     // `Entity.push(entity)` of the mob `other` by the mob `pusher`: where `other` isn't asleep,
     // `LivingEntity.push` (CAL-160), or a shulker, whose `Shulker.push(Entity)` does nothing, so
     // what pushes it isn't pushed back (CAL-695), neither has no physics and they're far enough
     // apart across, each that may be pushed pushed away from the other.
-    fn push_pair<B: CollisionBlocks + EntityTicking>(mut self, pusher: i32, other: i32, lf: LivingFacts, f: Facts, blocks: B) {
-        let pidx = self.at.get(pusher) else return
-        let oidx = self.at.get(other) else return
-        let (ax, az, a_no_phys, a_empty, a_rides) = match self.stores[self.source(pidx)].rows[self.offset[pidx]] {
-            some(eb) => match eb.value! {
-                Entity.Mob(a_ref) => (a_ref.living.body.x, a_ref.living.body.z, a_ref.living.body.no_physics, a_ref.living.body.passengers.is_empty(), a_ref.living.body.vehicle != none),
-                _ => return,
-            },
-            none => return,
-        }
-        if a_no_phys {
-            return
-        }
+    fn push_pair<B: CollisionBlocks + EntityTicking>(mut self, origin: mut PushOrigin, other: i32, oidx: usize, lf: LivingFacts, f: Facts, blocks: B, checked: bool) {
         let (ox, oz, o_skip, o_empty, o_rides) = match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
             some(eb) => match eb.value! {
                 Entity.Mob(o_ref) => (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty(), o_ref.living.body.vehicle != none),
@@ -23573,25 +23714,25 @@ impl Entities {
             },
             none => return,
         }
-        if o_skip or (not o_empty and not a_empty) {
+        if o_skip or (not o_empty and not origin.empty) {
             return
         }
         // What rides with it, down to what they all ride, isn't pushed by it,
         // `isPassengerOfSameVehicle` (D708). When neither rides anything, their roots are their
         // own IDs.
-        if pusher == other or ((a_rides or o_rides) and self.root_vehicle(pusher) == self.root_vehicle(other)) {
+        if origin.id == other or ((origin.rides or o_rides) and self.root_vehicle(origin.id) == self.root_vehicle(other)) {
             return
         }
-        let pushed = push_between(ox, oz, ax, az) else return
+        let pushed = push_between(ox, oz, origin.x, origin.z) else return
         let (xa, za) = pushed
         // What something rides isn't moved by a push, `!isVehicle()` (D710).
         if o_empty {
-            if self.pushable_in_place(oidx, none, some((-xa, -za)), false, lf, f, blocks) == none {
+            if self.pushable_in_place(oidx, none, some((-xa, -za)), false, lf, f, blocks, if checked { some(true) } else { none }) == none {
                 return
             }
         }
-        if a_empty {
-            _ = self.pushable_in_place(pidx, none, some((xa, za)), true, lf, f, blocks)
+        if origin.empty {
+            origin.may_push = self.pushable_in_place(origin.row, none, some((xa, za)), true, lf, f, blocks, origin.may_push)
         }
     }
 
@@ -23599,7 +23740,7 @@ impl Entities {
     // `pushable_pushing`, where `pushing`, and where it may be, its push by `push`, done where it
     // is stored without lending or `move_section` (pushable checks and velocity pushes never
     // change position, #32). `ticks` is used when already known, else computed via `ticking_at`.
-    fn pushable_in_place<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, ticks: bool?, push: (f64, f64)?, pushing: bool, lf: LivingFacts, f: Facts, blocks: B) -> bool? {
+    fn pushable_in_place<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, ticks: bool?, push: (f64, f64)?, pushing: bool, lf: LivingFacts, f: Facts, blocks: B, known: bool? = none) -> bool? {
         let range = self.sensor_range
         var result: bool? = none
         self.ensure_frozen_handle(idx)
@@ -23608,8 +23749,12 @@ impl Entities {
                 match mut cx_ev {
                     Entity.Mob(m) => {
                         m.sensor_range = range
-                        let ticking = ticks ?? ticking_at(blocks, m.living.body.x, m.living.body.z)
-                        let may = if pushing { m.pushable_pushing(lf, f, blocks, ticking) } else { m.pushable(lf, f, blocks, ticking) }
+                        let may = if let cached = known {
+                            cached
+                        } else {
+                            let ticking = ticks ?? ticking_at(blocks, m.living.body.x, m.living.body.z)
+                            if pushing { m.pushable_pushing(lf, f, blocks, ticking) } else { m.pushable(lf, f, blocks, ticking) }
+                        }
                         if may {
                             if let (xa, za) = push {
                                 m.living.body.push(xa, 0.0, za)
@@ -23624,28 +23769,22 @@ impl Entities {
         return result
     }
 
-    // How many of the mobs `mobs` and the players, less the `riders` of them riding, aren't riding
-    // anything, `isPassenger`, as cramming counts them (CAL-189). `people` is how many players.
-    fn not_riding(self, mobs: List<i32>, people: usize, riders: usize) -> usize {
-        var n = people - riders
-        for id in mobs {
-            if let idx = self.at.get(id) {
-                if let cx_eb = self.stores[self.source(idx)].rows[self.offset[idx]] {
-                    if let Entity.Mob(m) = cx_eb.value {
-                        if m.living.body.vehicle == none {
-                            n += 1
-                        }
-                    }
-                }
-            }
-        }
-        return n
+    // Cramming counts only mobs that aren't passengers (CAL-189).
+    fn mob_on_foot(self, idx: usize) -> bool {
+        let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return false
+        let Entity.Mob(m) = slot.value else return false
+        return m.living.body.vehicle == none
     }
 
     // Whether the mob `id` may be pushed, `isPushable`, as `getPushableEntities` asks, by what's
     // on the team `by`, as their teams' collision rules have it, `pushableBy` (CAL-517).
     fn mob_pushable<B: CollisionBlocks + EntityTicking>(mut self, id: i32, by: i32?, lf: LivingFacts, f: Facts, blocks: B) -> bool {
+        var nearby = PushBlocks()
         let idx = self.at.get(id) else return false
+        return self.mob_pushable_near(idx, by, lf, f, blocks, mut nearby)
+    }
+
+    fn mob_pushable_near<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, by: i32?, lf: LivingFacts, f: Facts, blocks: B, nearby: mut PushBlocks) -> bool {
         var ticks = false
         // The block it's in, where it's been read and is climbable or an open trapdoor.
         var read: u32? = none
@@ -23668,7 +23807,8 @@ impl Entities {
                     if not m_ref.living.alive() {
                         return false
                     }
-                    ticks = ticking_at(blocks, m_ref.living.body.x, m_ref.living.body.z)
+                    let pos = m_ref.living.body.block()
+                    ticks = nearby.ticking(blocks, pos.0, pos.2)
                     if not ticks {
                         return false
                     }
@@ -23682,8 +23822,7 @@ impl Entities {
                         if m_ref.living.flying {
                             return true
                         }
-                        let (bx, by_b, bz) = m_ref.living.body.block()
-                        let state = blocks.collision_state(bx, by_b, bz) ?? 0
+                        let state = nearby.state(blocks, pos)
                         if state == 0 {
                             return true
                         }
@@ -23696,7 +23835,8 @@ impl Entities {
                         read = some(state)
                     }
                 } else {
-                    ticks = ticking_at(blocks, m_ref.living.body.x, m_ref.living.body.z)
+                    let pos = m_ref.living.body.block()
+                    ticks = nearby.ticking(blocks, pos.0, pos.2)
                 }
                 need_in_place = true
             }
@@ -23796,7 +23936,14 @@ impl Entities {
                 order.push((other, false))
             }
         }
-        self.pushed_not_riding = self.not_riding(mobs.copy(), 0, 0) + free_boats
+        self.pushed_not_riding = free_boats
+        for id in mobs {
+            if let idx = self.at.get(id) {
+                if self.mob_on_foot(idx) {
+                    self.pushed_not_riding += 1
+                }
+            }
+        }
         let found = mobs.len() + boats
         if not pushes {
             return found

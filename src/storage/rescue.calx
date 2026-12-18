@@ -114,6 +114,7 @@ import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_prob
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
+import server.i18n.{rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
@@ -125,8 +126,8 @@ import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
-import storage.section_delta.{SectionEntry, decode_section_entry}
-import storage.store.{JournalReplay, JournalRevision, JournalWrite, RecordKind, RecordStore, StoreId, keep_late}
+import storage.section_delta.{SectionEntry, decode_section_entry, wire_section_revision}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, keep_late, revision_start, revision_step}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -630,7 +631,10 @@ fn release_thread_mem() {
 pub const FORMAT: i32 = 2
 const SECTION_FORMAT: i32 = 3
 const POI_FORMAT: i32 = 4
+const PROVIDER_FORMAT: i32 = 5
 const POI_PREFIX: str = "entities-poi-"
+pub const PROVIDER_PREFIX: str = "entities-provider-"
+const SECTION_PREFIX: str = "entities-sections-"
 
 /// What a journal file starts with.
 pub const MAGIC: str = "calcite-rescue\n"
@@ -641,9 +645,11 @@ pub const KIND_FILE: u8 = 1
 const KIND_SECTION_SNAPSHOT: u8 = 2
 const KIND_SECTION_DELTA: u8 = 3
 const KIND_POI: u8 = 4
+const KIND_PROVIDER: u8 = 5
 
 /// The saver's journals' prefix.
 pub const SAVER: str = "journal"
+const DEFERRED: str = "journal-deferred-"
 
 // A batch's length and checksum, and its sequence, tick and count; and the least a record takes.
 const FRAME_HEAD: usize = 8
@@ -751,11 +757,34 @@ pub fn frame(seq: u64, tick: u64, records: List<Record>) -> List<u8> {
     return out
 }
 
-fn frame_selected(seq: u64, tick: u64, kind: u8, entries: List<(String, u64, List<u8>)>, keep: List<usize>) -> List<u8> {
+unsafe fn write_frame_record(out: *u8, kind: u8, tick: u64, key: String, bytes: List<u8>) -> usize {
+    let klen = key.len()
+    let plen = bytes.len()
+    unsafe {
+        out.write(kind)
+        write_u64_le_at(out.add(1), tick)
+        write_u16_le_at(out.add(9), u16.wrap(klen))
+        if klen > 0 {
+            _ = memcpy(out.add(11), key.as_ptr(), klen)
+        }
+        write_u32_le_at(out.add(11 + klen), u32.wrap(plen))
+        if plen > 0 {
+            _ = memcpy(out.add(RECORD_HEAD + klen), bytes.as_ptr(), plen)
+        }
+    }
+    return RECORD_HEAD + klen + plen
+}
+
+fn frame_selected(seq: u64, tick: u64, kind: u8, entries: List<(String, u64, List<u8>)>, providers: List<Record>, keep: List<usize>) -> List<u8> {
     var body_len: usize = BATCH_HEAD
     for idx in keep {
-        let (key, _, bytes) = entries[idx]
-        body_len += RECORD_HEAD + key.len() + bytes.len()
+        if idx < entries.len() {
+            let (key, _, bytes) = entries[idx]
+            body_len += RECORD_HEAD + key.len() + bytes.len()
+        } else {
+            let p = idx - entries.len()
+            body_len += RECORD_HEAD + providers[p].key.len() + providers[p].payload.len()
+        }
     }
     let total = FRAME_HEAD + body_len
     var out = List<u8>()
@@ -768,22 +797,12 @@ fn frame_selected(seq: u64, tick: u64, kind: u8, entries: List<(String, u64, Lis
         write_u32_le_at(base.add(24), u32.wrap(keep.len()))
         var at: usize = FRAME_HEAD + BATCH_HEAD
         for idx in keep {
-            let (key, t, bytes) = entries[idx]
-            let klen = key.len()
-            let plen = bytes.len()
-            base.add(at).write(kind)
-            write_u64_le_at(base.add(at + 1), t)
-            write_u16_le_at(base.add(at + 9), u16.wrap(klen))
-            at += 11
-            if klen > 0 {
-                _ = memcpy(base.add(at), key.as_ptr(), klen)
-                at += klen
-            }
-            write_u32_le_at(base.add(at), u32.wrap(plen))
-            at += 4
-            if plen > 0 {
-                _ = memcpy(base.add(at), bytes.as_ptr(), plen)
-                at += plen
+            if idx < entries.len() {
+                let (key, t, bytes) = entries[idx]
+                at += write_frame_record(base.add(at), kind, t, key, bytes)
+            } else {
+                let p = idx - entries.len()
+                at += write_frame_record(base.add(at), KIND_PROVIDER, providers[p].tick, providers[p].key, providers[p].payload)
             }
         }
         out.set_len(total)
@@ -822,6 +841,10 @@ pub fn section_file_start(header: Header) -> List<u8> {
     return file_start_format(header, SECTION_FORMAT)
 }
 
+pub fn provider_file_start(header: Header) -> List<u8> {
+    return file_start_format(header, PROVIDER_FORMAT)
+}
+
 fn file_start_format(header: Header, format: i32) -> List<u8> {
     var out = MAGIC.to_bytes()
     out.extend(frame(0, 0, [Record { kind: KIND_HEADER, tick: 0, key: String(), payload: header.text(format).to_bytes() }]))
@@ -843,6 +866,104 @@ pub fn read_section_record(record: own Record) -> SectionEntry ! String {
         fail "not a section entry"
     }
     return try decode_section_entry(record.payload, record.kind == KIND_SECTION_SNAPSHOT)
+}
+
+pub struct ProviderMutation {
+    pub base: [u8; 16]?
+    pub next: [u8; 16]
+    pub payload: List<u8>
+}
+
+pub fn provider_record(key: String, tick: u64, mutation: ProviderMutation) -> Record ! String {
+    if not provider_key(key) { fail "a provider mutation needs a spatial record key" }
+    if mutation.base == some(mutation.next) { fail "a provider mutation must change the revision" }
+    if mutation.payload.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD - 33 {
+        fail "provider mutation is too large for a journal batch"
+    }
+    var bytes = List<u8>()
+    if let base = mutation.base {
+        bytes.push(1)
+        for byte in base { bytes.push(byte) }
+    } else {
+        bytes.push(0)
+    }
+    for byte in mutation.next { bytes.push(byte) }
+    bytes.extend(mutation.payload)
+    return Record { kind: KIND_PROVIDER, tick: tick, key: key.copy(), payload: bytes }
+}
+
+pub fn read_provider_record(record: own Record) -> ProviderMutation ! String {
+    if record.kind != KIND_PROVIDER or not provider_key(record.key) { fail "not a provider mutation" }
+    let bytes = record.payload
+    if bytes.len() < 17 or bytes[0] > 1 { fail "invalid provider revision header" }
+    let has_base = bytes[0] == 1
+    let at: usize = if has_base { 17 } else { 1 }
+    if bytes.len() < at + 16 { fail "truncated provider revision" }
+    var base: [u8; 16] = [0; 16]
+    var next: [u8; 16] = [0; 16]
+    for i in 0..next.len() {
+        if has_base { base[i] = bytes[1 + i] }
+        next[i] = bytes[at + i]
+    }
+    if has_base and base == next { fail "a provider mutation must change the revision" }
+    return ProviderMutation { base: if has_base { some(base) } else { none }, next: next, payload: bytes[at + 16..].copy() }
+}
+
+pub fn shared_provider_record(key: String, tick: u64, world: String, mutation: ProviderMutation) -> Record ! String {
+    let record = try provider_record(key, tick, mutation)
+    return try shared_record(world, record)
+}
+
+pub fn shared_section_record(key: String, tick: u64, world: String, entry: SectionEntry) -> Record ! String {
+    let record = try section_record(key, tick, entry)
+    return try shared_record(world, record)
+}
+
+fn shared_record(world: String, given: own Record) -> Record ! String {
+    if WorldId.parse(world.copy()) == none { fail String("the provider mutation has no pinned world ID") }
+    var record = given
+    if record.payload.len() > usize(4294967295u32) - record.key.len() - RECORD_HEAD - BATCH_HEAD - 32 {
+        fail String("provider mutation is too large for a shared journal batch")
+    }
+    var bytes = world.to_bytes()
+    bytes.extend(record.payload.copy())
+    record.payload = bytes
+    return record
+}
+
+fn shared_kind(kind: u8) -> bool {
+    return kind == KIND_PROVIDER or kind == KIND_SECTION_SNAPSHOT or kind == KIND_SECTION_DELTA
+}
+
+fn decode_provider_record(record: own Record, shared: bool, sections: bool) -> (String?, ProviderMutation, SectionEntry?) ! String {
+    var inner = record
+    var pin: String? = none
+    if shared {
+        if inner.payload.len() < 32 { fail String("the shared provider mutation has no pinned world ID") }
+        let world = String.from_utf8(inner.payload[..32].copy()) else fail String("invalid pinned world ID")
+        if WorldId.parse(world.copy()) == none { fail String("invalid pinned world ID") }
+        pin = some(world)
+        inner.payload = inner.payload[32..].copy()
+    }
+    let (mutation, entry) = try read_spatial_mutation(inner, sections or (shared and inner.kind != KIND_PROVIDER))
+    return (pin, mutation, entry)
+}
+
+fn shared_dimension(key: String) -> String {
+    return match target_of(key) {
+        some(Target.Chunk(folder, _)) => dimension_of(folder.copy()),
+        some(Target.Entities(folder, _)) => dimension_of(folder.copy()),
+        some(Target.Poi(folder, _)) => dimension_of(folder.copy()),
+        _ => panic("invalid shared provider key"),
+    }
+}
+
+fn provider_key(key: String) -> bool {
+    if key.len() > 65535 { return false }
+    return match target_of(key) {
+        some(Target.Chunk(_, _)) | some(Target.Entities(_, _)) | some(Target.Poi(_, _)) => true,
+        _ => false,
+    }
 }
 
 fn section_key(key: String) -> bool {
@@ -876,6 +997,10 @@ pub fn read_journal(bytes: List<u8>) -> Read {
 
 pub fn read_section_journal(bytes: List<u8>) -> Read {
     return read_journal_format(bytes, SECTION_FORMAT)
+}
+
+pub fn read_provider_journal(bytes: List<u8>) -> Read {
+    return read_journal_format(bytes, PROVIDER_FORMAT)
 }
 
 fn read_journal_format(bytes: List<u8>, format: i32) -> Read {
@@ -1440,7 +1565,7 @@ fn journal_name(name: String) -> (String, u64)? {
     let dash = name.find_last("-") else return none
     let n = u64.parse(name[dash + 1..name.len() - 4].copy()) else return none
     let prefix = name[..dash].copy()
-    if prefix != SAVER and not prefix.starts_with("entities-") {
+    if prefix != SAVER and not prefix.starts_with(DEFERRED) and not prefix.starts_with("entities-") {
         return none
     }
     return some((prefix, n))
@@ -1468,6 +1593,10 @@ fn later(a: (String, u64, String), b: (String, u64, String)) -> bool {
     if a_saver != b_saver {
         return a_saver
     }
+    let a_deferred = a.0.starts_with(DEFERRED)
+    let b_deferred = b.0.starts_with(DEFERRED)
+    if a_deferred != b_deferred { return a_deferred }
+    if a_deferred and a.1 != b.1 { return a.1 > b.1 }
     if a.0 != b.0 {
         return a.0 > b.0
     }
@@ -1512,6 +1641,20 @@ pub enum Recovery {
 struct Latest {
     tick: u64
     payload: List<u8>
+    chain: List<(ProviderMutation, JournalRevision, SectionEntry?)> = []
+    pinned_world: String? = none
+}
+
+fn read_spatial_mutation(record: Record, sections: bool) -> (ProviderMutation, SectionEntry?) ! String {
+    if not sections { return (try read_provider_record(record.copy()), none) }
+    let entry = try read_section_record(record.copy())
+    let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
+    return (ProviderMutation { base: base, next: wire_section_revision(entry.revision), payload: record.payload.copy() }, some(entry))
+}
+
+fn journal_write(id: StoreId, kind: RecordKind, pos: ChunkPos, mutation: ProviderMutation, order: own JournalRevision, sections: SectionEntry?) -> JournalWrite {
+    let nbt: List<u8>? = if sections != none or mutation.payload.is_empty() { none } else { some(mutation.payload.copy()) }
+    return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt, sections: sections.copy(), revision: order, provider: some(ProviderRevision { base: mutation.base, next: mutation.next }) }
 }
 
 /// How the folder a restartable recovery keeps its marker in starts, `recovering-<id>` in the
@@ -1559,6 +1702,16 @@ impl Attempt {
     /// Its folder's name in the rescue folder.
     pub fn folder(self) -> String {
         return "{RECOVERING}{self.id}"
+    }
+
+    fn deferred_name(self) -> String {
+        var number = 1u64
+        for (name, _, _) in self.journals {
+            if let (prefix, n) = journal_name(name.copy()) {
+                if prefix.starts_with(DEFERRED) and n >= number { number = n + 1 }
+            }
+        }
+        return "{DEFERRED}{self.id}-{number}.bin"
     }
 
     /// Its marker: the magic, then `name=value` lines, the level's and the world's names in hex.
@@ -1922,6 +2075,13 @@ fn plan_digest(latest: Map<String, Latest>, order: List<String>) -> String {
         all.extend(k)
         put_u32_le(mut all, u32.wrap(latest[key].payload.len()))
         all.extend(sha256(latest[key].payload.copy()))
+        for (mutation, _, sections) in latest[key].chain {
+            let encoded = if let pin = latest[key].pinned_world {
+                if let entry = sections { shared_section_record(key.copy(), latest[key].tick, pin.copy(), entry)! } else { shared_provider_record(key.copy(), latest[key].tick, pin.copy(), mutation)! }
+            } else if let entry = sections { section_record(key.copy(), latest[key].tick, entry)! } else { provider_record(key.copy(), latest[key].tick, mutation)! }
+            if sections != none { all.push(encoded.kind) }
+            all.extend(sha256(encoded.payload.copy()))
+        }
     }
     return hex(sha256(all))
 }
@@ -2011,20 +2171,28 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
 /// region files, so an attempt begun through a provider's store isn't finished here (CAL-1939).
 pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
     var anvil = AnvilRecovery {}
-    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false)
+    var preview: RecoveryPreview? = none
+    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false, mut preview, Set<String>())
 }
 
 /// Recover at startup, with the world locked. Path-named levels first move their unfinished
 /// legacy journals, not the shared directory or another level's files.
 pub fn recover_level(universe: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    match prepare_rescue_folder(universe, level.copy(), loc, mut lines) {
+        ok(rescue) => return recover_in(rescue, world, level, stamp, after_crash, loc, mut lines),
+        err(result) => return result,
+    }
+}
+
+pub fn prepare_rescue_folder(universe: String, level: String, loc: Locale, lines: mut List<Entry>) -> String ! Recovery {
     let rescue = rescue_folder(universe.copy(), level.copy())
     let legacy = legacy_rescue_folder(universe.copy(), level.copy())
     if rescue != legacy {
-        if let err(why) = migrate_rescue(universe, legacy, rescue.copy(), level.copy()) {
-            return unfinished(rescue, why, loc, mut lines)
+        if let err(why) = migrate_rescue(universe, legacy, rescue.copy(), level) {
+            fail unfinished(rescue, why, loc, mut lines)
         }
     }
-    return recover_in(rescue, world, level, stamp, after_crash, loc, mut lines)
+    return rescue
 }
 
 fn migration_read(file: String) -> List<u8> ! String {
@@ -2050,7 +2218,8 @@ fn migrate_rescue(universe: String, legacy: String, rescue: String, level: Strin
         if let (prefix, _) = journal_name(name.copy()) {
             if try migration_kind(from.copy()) != some(Kind.File) { continue }
             let bytes = try migration_read(from)
-            let journal = read_journal_format(bytes, if prefix.starts_with(POI_PREFIX) { POI_FORMAT } else { FORMAT })
+            let format = if prefix.starts_with(PROVIDER_PREFIX) { PROVIDER_FORMAT } else if prefix.starts_with(POI_PREFIX) { POI_FORMAT } else { FORMAT }
+            let journal = read_journal_format(bytes, format)
             if let header = journal.header {
                 if header.level == level { journals.push(name.copy()) }
             }
@@ -2101,10 +2270,51 @@ fn migrate_rescue(universe: String, legacy: String, rescue: String, level: Strin
 /// provider's store given must name as its world; one that's the world's own region files isn't
 /// taken as a provider's (CAL-1939).
 pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>) -> Recovery {
-    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true)
+    var preview: RecoveryPreview? = none
+    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true, mut preview, Set<String>())
 }
 
-fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool) -> Recovery {
+pub fn recover_shared<S: RecoveryStores>(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, unavailable: Set<String>) -> Recovery {
+    var preview: RecoveryPreview? = none
+    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut stores, mut lines, true, mut preview, unavailable)
+}
+
+pub struct RecoveryPreview {
+    pub level: List<u8>? = none
+    pub plugin_data: Map<String, List<u8>> = Map<String, List<u8>>()
+    pub dynamic_worlds: Map<String, String> = Map<String, String>()
+    pub player_worlds: Set<String> = Set<String>()
+}
+
+pub fn has_shared_recovery(rescue: String, level: String) -> bool {
+    let ok(names) = listed(rescue.copy()) else return false
+    var journals = List<(String, u64, String)>()
+    add_named(rescue.copy(), names, mut journals)
+    if let ok(some(a)) = find_attempt_in(rescue.copy(), level, names) {
+        let folder = join(rescue.copy(), a.folder())
+        if let ok(inside) = listed(folder.copy()) { add_named(folder, inside, mut journals) }
+    }
+    for (prefix, _, file) in journals {
+        if prefix.starts_with(DEFERRED) { return true }
+        if prefix != SAVER { continue }
+        if let ok(bytes) = read(file.copy()) {
+            if read_journal(bytes).batches.any(|b| b.records.any(|r| shared_kind(r.kind))) { return true }
+        }
+    }
+    return false
+}
+
+pub fn preview_pinned_recovery(rescue: String, world: String, level: String, world_id: String, loc: Locale, lines: mut List<Entry>) -> RecoveryPreview ! String {
+    var preview = some(RecoveryPreview {})
+    var stores = AnvilRecovery {}
+    match recover_with(rescue, world, level, world_id, String(), none, loc, mut stores, mut lines, true, mut preview, Set<String>()) {
+        Recovery.Nothing => return preview!,
+        Recovery.Retry(why) => fail why.copy(),
+        _ => fail "the pinned journal could not be previewed",
+    }
+}
+
+fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool, preview: mut RecoveryPreview?, unavailable: Set<String>) -> Recovery {
     // A start before this one began applying the journal through the stores and didn't finish:
     // the world is part way to it, so whatever's wrong with it now, nothing's set aside or
     // removed, and the server doesn't start till it's applied (D2306). One cut off before its
@@ -2115,7 +2325,28 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     }
     // A start before this one was cut off as it let go of a set of journals: the rest are let go
     // of first, so none of the set is replayed without the others (CAL-1938, D2320).
-    if names.contains(String(RETIRING)) or names.contains("{RETIRING}{PART}") {
+    var retiring = Set<String>()
+    if preview != none {
+        let record = join(rescue.copy(), String(RETIRING))
+        if names.contains(String(RETIRING)) {
+            let bytes = match read(record.copy()) {
+                ok(b) => b,
+                err(e) => return retiring_unreadable(rescue, record, "{e}", loc, mut lines),
+            }
+            let r = parse_retiring(bytes) else return retiring_unreadable(rescue, record, rescue_why_not_retiring(loc), loc, mut lines)
+            if r.level != level {
+                return unfinished(rescue, "{RETIRING} is the level {r.level}'s, not {level}", loc, mut lines)
+            }
+            for (name, size, sum) in r.journals {
+                if not names.contains(name.copy()) { continue }
+                match as_recorded(join(rescue.copy(), name.copy()), size, sum.copy()) {
+                    Named.Same => retiring.insert(name.copy()),
+                    Named.Changed => {},
+                    Named.Unread(why) => return cant_let_go(rescue, rescue_why_unread(loc, name.copy(), why), loc, mut lines),
+                }
+            }
+        }
+    } else if names.contains(String(RETIRING)) or names.contains("{RETIRING}{PART}") {
         if let r = finish_retiring(rescue.copy(), level.copy(), loc, mut stores, mut lines) {
             return r
         }
@@ -2124,7 +2355,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             err(e) => return cant_read(rescue, e, loc, mut lines),
         }
     }
-    clear_cut_attempts(rescue.copy(), names)
+    if preview == none { clear_cut_attempts(rescue.copy(), names) }
     var begun: Attempt? = none
     match find_attempt_in(rescue.copy(), level.copy(), names) {
         ok(some(a)) => {
@@ -2146,12 +2377,14 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                         }
                         // Moved aside first, its folder synced, so a crash as it's removed leaves
                         // only what the next start clears.
-                        let aside = "{folder}{PART}"
-                        if let err(e) = rename_synced(folder.copy(), aside.copy()) {
-                            return unfinished(rescue, "{folder} can't be moved to {aside}: {e}", loc, mut lines)
-                        }
-                        if let err(e) = remove_dir_all(aside.copy()) {
-                            return unfinished(rescue, "{aside} can't be removed: {e}", loc, mut lines)
+                        if preview == none {
+                            let aside = "{folder}{PART}"
+                            if let err(e) = rename_synced(folder.copy(), aside.copy()) {
+                                return unfinished(rescue, "{folder} can't be moved to {aside}: {e}", loc, mut lines)
+                            }
+                            if let err(e) = remove_dir_all(aside.copy()) {
+                                return unfinished(rescue, "{aside} can't be removed: {e}", loc, mut lines)
+                            }
                         }
                     }
                 },
@@ -2182,6 +2415,15 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
     }
     var files = List<(u64, String)>()
+    if not retiring.is_empty() {
+        var remaining = List<(String, u64, String)>()
+        for (prefix, n, file) in journals {
+            if not retiring.contains(path.file_name(file.copy()) ?? file.copy()) {
+                remaining.push((prefix.copy(), n, file.copy()))
+            }
+        }
+        journals = remaining
+    }
     for (_, n, file) in journals {
         files.push((n, file.copy()))
     }
@@ -2213,16 +2455,23 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     // applies it and the record it's let go of with.
     var sums = Map<String, (u64, String)>()
     var provider_journal = false
+    var shared_provider_journal = false
+    var ordinary_journal = false
+    var ordinary_batches = false
+    var deferred_batches = List<Batch>()
+    var player_worlds = Set<String>()
     for (prefix, _, _) in journals {
-        if prefix.starts_with(POI_PREFIX) {
+        if prefix.starts_with(DEFERRED) {
+            shared_provider_journal = true
+        }
+        if prefix.starts_with(POI_PREFIX) or prefix.starts_with(PROVIDER_PREFIX) or prefix.starts_with(SECTION_PREFIX) {
             provider_journal = true
-            break
         }
     }
     if provider_journal and not allow_poi {
-        return unfinished(rescue, String("a POI journal requires its pinned provider"), loc, mut lines)
+        return unfinished(rescue, String("the journal requires its pinned provider"), loc, mut lines)
     }
-    for (prefix, _, file) in journals {
+    for (prefix, number, file) in journals {
         let name = path.file_name(file.copy()) ?? file.copy()
         let bytes = match read(file.copy()) {
             ok(b) => b,
@@ -2233,7 +2482,11 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
         sums.insert(name.copy(), (u64(bytes.len()), hex(sha256(bytes))))
         let poi = prefix.starts_with(POI_PREFIX)
-        let r = read_journal_format(bytes, if poi { POI_FORMAT } else { FORMAT })
+        let sections = prefix.starts_with(SECTION_PREFIX)
+        let provider = sections or prefix.starts_with(PROVIDER_PREFIX)
+        let deferred = prefix.starts_with(DEFERRED)
+        ordinary_journal = ordinary_journal or not deferred
+        let r = read_journal_format(bytes, if sections { SECTION_FORMAT } else if provider { PROVIDER_FORMAT } else if poi { POI_FORMAT } else { FORMAT })
         if let p = r.problem {
             problem = some("{name}: {p}")
             break
@@ -2248,16 +2501,82 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             problem = some("{name}: it was written at data version {h.data_version}, not {DATA_VERSION}")
             break
         }
-        if not h.level_hash.is_empty() {
+        if not deferred and not h.level_hash.is_empty() {
             known.insert(h.level_hash.copy())
         }
-        let saver = prefix == SAVER
+        let saver = prefix == SAVER or deferred
         for b in r.batches {
             batches += 1
+            ordinary_batches = ordinary_batches or not deferred
+            let player = saver and b.records.any(|rec| rec.kind == KIND_FILE and rec.key.starts_with("players/data/"))
+            var deferred_records = List<Record>()
             if b.tick > tick {
                 tick = b.tick
             }
-            for rec in b.records {
+            for i in 0..b.records.len() {
+                let rec = b.records[i].copy()
+                let shared = saver and shared_kind(rec.kind)
+                if deferred and not shared {
+                    return unfinished(rescue, "{name}: {rec.key}: a deferred journal holds a non-provider record", loc, mut lines)
+                }
+                if shared and not allow_poi {
+                    return unfinished(rescue, "{name}: {rec.key}: the shared journal requires its dynamic provider", loc, mut lines)
+                }
+                if provider or shared {
+                    if shared { shared_provider_journal = true }
+                    let (pin, mutation, entry) = match decode_provider_record(rec.copy(), shared, sections) {
+                        ok(pair) => pair,
+                        err(why) => {
+                            problem = some("{name}: {rec.key}: {why}")
+                            break
+                        },
+                    }
+                    if shared {
+                        let dimension = shared_dimension(rec.key)
+                        if player { player_worlds.insert(dimension.copy()) }
+                        if unavailable.contains(dimension) {
+                            if player {
+                                return unfinished(rescue, "{name}: pinned world {dimension} has a pending player write", loc, mut lines)
+                            }
+                            deferred_records.push(rec.copy())
+                        }
+                    }
+                    if mutation.payload.is_empty() {
+                        if let Target.Chunk(_, _) = target_of(rec.key) {
+                            problem = some("{name}: {rec.key}: a provider chunk record may not be deleted")
+                            break
+                        }
+                    }
+                    let mutating = JournalRevision { tick: rec.tick, saver: saver, prefix: prefix.copy(), file: number, batch: b.seq, index: i }
+                    var chain = List<(ProviderMutation, JournalRevision, SectionEntry?)>()
+                    if let prev = latest.remove(rec.key) {
+                        if prev.chain.is_empty() or prev.pinned_world != pin {
+                            problem = some("{name}: {rec.key}: mixed provider and legacy records")
+                            break
+                        }
+                        chain = prev.chain
+                    } else {
+                        order.push(rec.key.copy())
+                    }
+                    if chain.any(|pair| pair.0.next == mutation.next) {
+                        let last = chain.len() - 1
+                        if section_retry(entry, chain[last].2) {
+                            chain[last] = (mutation.copy(), mutating, entry)
+                        } else if not chain.any(|pair| pair.0 == mutation and pair.2 == entry) {
+                            problem = some("{name}: {rec.key}: a provider revision was reused")
+                            break
+                        }
+                    } else {
+                        chain.push((mutation.copy(), mutating, entry))
+                    }
+                    let payload = chain[chain.len() - 1].0.payload.copy()
+                    latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: payload, chain: chain, pinned_world: pin })
+                    continue
+                }
+                if latest.contains(rec.key) and not latest[rec.key].chain.is_empty() {
+                    problem = some("{name}: {rec.key}: mixed provider and legacy records")
+                    break
+                }
                 if rec.kind != (if poi { KIND_POI } else { KIND_FILE }) {
                     problem = some("{name}: {rec.key}: a record of kind {rec.kind} past the header")
                     break
@@ -2281,6 +2600,9 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 }
                 latest.insert(rec.key.copy(), Latest { tick: rec.tick, payload: rec.payload.copy() })
             }
+            if not deferred_records.is_empty() {
+                deferred_batches.push(Batch { seq: b.seq, tick: b.tick, records: deferred_records })
+            }
             if problem != none {
                 break
             }
@@ -2293,6 +2615,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         problem = some(String("its journal holds no batch"))
     }
     if problem == none and batches == 0 {
+        if preview != none { return Recovery.Nothing }
         // Nothing but headers, and what a crash cut off: nothing to replay.
         for (_, file) in files {
             stores.before_change()
@@ -2304,7 +2627,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         return Recovery.Nothing
     }
     // The world must be the one the journal was written for: its level.dat one the journal saw.
-    if problem == none {
+    if problem == none and (ordinary_batches or not shared_provider_journal) {
         let live = join(world.copy(), String("level.dat"))
         if not is_file(live.copy()) {
             problem = some(String("the world has no level.dat"))
@@ -2321,7 +2644,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
     }
     if let p = problem {
-        if provider_journal {
+        if provider_journal or shared_provider_journal or preview != none {
             return unfinished(rescue, p, loc, mut lines)
         }
         if half_applied {
@@ -2334,6 +2657,32 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         lines.push(Entry.error(log_rescue_refused(loc, join(rescue, aside), p.copy())))
         return Recovery.Refused(p)
     }
+    var dynamic_worlds = Map<String, String>()
+    for key in order {
+        if let pin = latest[key].pinned_world {
+            let dimension = shared_dimension(key)
+            if dynamic_worlds.contains(dimension) and dynamic_worlds[dimension] != pin {
+                return unfinished(rescue, "the shared journal names different pinned worlds for {dimension}", loc, mut lines)
+            }
+            dynamic_worlds.insert(dimension, pin.copy())
+        }
+    }
+    if let p = mut preview {
+        p.dynamic_worlds = dynamic_worlds.copy()
+        p.player_worlds = player_worlds
+        var planned = List<PlannedFile>()
+        if let why = plan_files(world, latest, order, mut planned) {
+            return unfinished(rescue, why, loc, mut lines)
+        }
+        for file in planned {
+            match file.target {
+                Target.Level => p.level = some(file.payload.copy()),
+                Target.Plugin(_) => p.plugin_data.insert(file.key.copy(), file.payload.copy()),
+                _ => {},
+            }
+        }
+        return Recovery.Nothing
+    }
     // Each region folder's store, asked for before anything changes. Where any is a store's of
     // its own, or a recovery before this one didn't finish, the journal is applied through the
     // stores, restartably (D2306); where every one is the world's own region files, as below.
@@ -2343,7 +2692,10 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
     // Each folder asked for, in order, and whether its store is a provider's, for the marker.
     var through = List<(String, bool)>()
     var unopened: String? = none
+    var apply_order = List<String>()
     for key in order {
+        let defer = latest[key].pinned_world != none and unavailable.contains(shared_dimension(key))
+        if not defer { apply_order.push(key.copy()) }
         let target = target_of(key) else continue
         var folder = String()
         var kind = RecordKind.Chunk
@@ -2368,6 +2720,10 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             continue
         }
         asked.insert(folder.copy())
+        if defer {
+            through.push((folder.copy(), true))
+            continue
+        }
         match stores.store(folder.copy(), kind) {
             ok(StoreFor.Pinned(s)) => {
                 // Only a store of the folder's own records is written through.
@@ -2381,8 +2737,9 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                     break
                 }
                 // And of this world's, or this world's journal goes into another's (CAL-1939).
-                if id.world != world_id {
-                    unopened = some(rescue_why_other_world(loc, folder.copy(), id.world.copy(), world_id.copy()))
+                let expected_world = latest[key].pinned_world.copy() ?? world_id.copy()
+                if id.world != expected_world or (dynamic_worlds.contains(dimension) and latest[key].pinned_world == none) {
+                    unopened = some(rescue_why_other_world(loc, folder.copy(), id.world.copy(), expected_world))
                     var wrong = s
                     _ = wrong.close()
                     break
@@ -2400,7 +2757,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 held.push(FolderStore { folder: folder, kind: kind, store: s })
             },
             ok(StoreFor.Anvil) => {
-                if provider_journal {
+                if provider_journal or latest[key].pinned_world != none {
                     unopened = some("the journal needs the pinned provider's store for {folder}")
                     break
                 }
@@ -2430,7 +2787,8 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         lines.push(Entry.error(log_rescue_unfinished(loc, rescue.copy(), why.copy())))
         return Recovery.Retry(why)
     }
-    if not held.is_empty() or half_applied {
+    if not held.is_empty() or half_applied or provider_journal or not dynamic_worlds.is_empty() {
+        if not half_applied and not ordinary_journal and apply_order.is_empty() { return Recovery.Nothing }
         for (folder, kind) in anvil_folders {
             held.push(FolderStore { folder: folder.copy(), kind: kind, store: RecordStore.anvil(StoreId { world: level.copy(), dimension: dimension_of(folder.copy()) }, kind, join(world.copy(), folder.copy()), true) })
         }
@@ -2455,7 +2813,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                 }
             }
         }
-        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, order, tick, torn, mut stores, held, attempt, half_applied, mut lines)
+        return recover_restartable(rescue, world, stamp, after_crash, loc, files, latest, apply_order, tick, torn, mut stores, held, attempt, half_applied, deferred_batches, mut lines)
     }
     let applied = join(rescue.copy(), "applied-{stamp}")
     let replaced = join(applied.copy(), String("replaced"))
@@ -2715,11 +3073,14 @@ struct PlannedRecord {
     nbt: List<u8>?
     old: List<u8>?
     differs: bool
+    chain: List<JournalWrite> = []
+    start: usize = 0
+    corrupt: String? = none
 }
 
 // The journal applied through `held`, each region folder's store, restartably, as the module's
 // top says: nothing put back where it fails, and every step one a second start can take again.
-fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, lines: mut List<Entry>) -> Recovery {
+fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: String, after_crash: String?, loc: Locale, files: List<(u64, String)>, latest: Map<String, Latest>, order: List<String>, tick: u64, torn: usize, stores: mut S, held: own List<FolderStore>, attempt: Attempt, resumed: bool, deferred: List<Batch>, lines: mut List<Entry>) -> Recovery {
     var folders = held
     let recovering = join(rescue.copy(), attempt.folder())
     let replaced = join(recovering.copy(), String("replaced"))
@@ -2753,7 +3114,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     if failed == none {
         failed = plan_records(latest, order, mut folders, mut planned, mut done, loc, mut lines)
     }
-    var changes = false
+    var changes = not deferred.is_empty()
     for p in planned_files {
         changes = changes or p.differs
     }
@@ -2894,12 +3255,50 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
             stores.before_change()
             var logged = List<Entry>()
-            let result = folders[p.at].store.write([(p.pos, p.bytes.copy())], now, mut logged)
-            keep_late(logged, mut lines)
-            if not result.all_written() {
-                failed = some("{p.key} can't be written to its store: {result.failed[0].1}")
-                break
+            if not p.chain.is_empty() {
+                var start = p.start
+                if let why = p.corrupt {
+                    var accepted = false
+                    for offset in 0..p.chain.len() {
+                        let i = p.chain.len() - 1 - offset
+                        if p.chain[i].provider!.base == none { continue }
+                        if let entry = p.chain[i].sections {
+                            if not entry.snapshot { continue }
+                        }
+                        stores.before_change()
+                        match folders[p.at].store.repair_revision(p.chain[i].copy(), mut logged) {
+                            RevisionWrite.Accepted => {
+                                start = i + 1
+                                accepted = true
+                                break
+                            },
+                            RevisionWrite.Conflict => {},
+                            RevisionWrite.Failed(error) => {
+                                failed = some(rescue_why_corrupt_revision(loc, p.key.copy(), "{why} ({error})"))
+                                break
+                            },
+                        }
+                    }
+                    if not accepted and failed == none {
+                        failed = some(rescue_why_corrupt_revision(loc, p.key.copy(), why.copy()))
+                    }
+                }
+                for i in start..p.chain.len() {
+                    if failed != none { break }
+                    if i != p.start { stores.before_change() }
+                    if let why = folders[p.at].store.write_journaled(p.chain[i].copy(), mut logged) {
+                        failed = some("{p.key} can't be written to its store: {why}")
+                        break
+                    }
+                }
+            } else {
+                let result = folders[p.at].store.write([(p.pos, p.bytes.copy())], now, mut logged)
+                if not result.all_written() {
+                    failed = some("{p.key} can't be written to its store: {result.failed[0].1}")
+                }
             }
+            keep_late(logged, mut lines)
+            if failed != none { break }
         }
     }
     // Each store's saves made durable, then everything read back through it.
@@ -2938,9 +3337,31 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             failed = some("a store of the world's provider can't be closed: {why}")
         }
     }
+    // Publish deferred provider records before retiring any of the source journals. The attempt
+    // excludes its own output from its inputs, so a cut can repeat this step from the same set.
+    if failed == none and not deferred.is_empty() {
+        let header = Header { level: attempt.level.copy(), data_version: DATA_VERSION, id: attempt.id.copy(), level_hash: String(), started_ms: 0 }
+        var bytes = file_start(header)
+        var seq = 0u64
+        for batch in deferred {
+            seq += 1
+            bytes.extend(frame(seq, batch.tick, batch.records))
+        }
+        stores.before_change()
+        failed = write_synced(join(rescue.copy(), attempt.deferred_name()), bytes, PART, mut stores, true)
+    } else if failed == none and resumed {
+        let output = join(rescue.copy(), attempt.deferred_name())
+        if exists(output.copy()) {
+            stores.before_change()
+            if let err(e) = rename_recovering(output.copy(), join(recovering.copy(), "replayed-deferred"), mut stores, true) {
+                failed = some("{output} can't be retired: {e}")
+            }
+        }
+    }
     // Only then is the journal let go: each moved into the attempt's folder, read again from there if
     // this is cut off, which then becomes `applied-<stamp>`.
-    let kept = join(rescue.copy(), "applied-{stamp}")
+    let shared_deferral = not deferred.is_empty() or attempt.journals.any(|journal| journal.0.starts_with(DEFERRED))
+    let kept = join(rescue.copy(), if shared_deferral { "applied-{stamp}-{attempt.id}" } else { "applied-{stamp}" })
     if failed == none {
         for (_, file) in files {
             let to = join(recovering.copy(), path.file_name(file.copy()) ?? String("journal.bin"))
@@ -3042,6 +3463,25 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
             return some("{key}: no store was opened for {folder}")
         }
         var ignored = List<Entry>()
+        if not latest[key].chain.is_empty() {
+            let id = folders[at].store.store_id()
+            let kind = folders[at].kind
+            if chunk { done.chunks += 1 } else if kind == RecordKind.Poi { done.pois += 1 } else { done.entities += 1 }
+            var chain = List<JournalWrite>()
+            for (mutation, revision, sections) in latest[key].chain {
+                chain.push(journal_write(id, kind, pos, mutation, revision.copy(), sections))
+            }
+            let current = folders[at].store.read_revision(pos, mut ignored)
+            keep_late(ignored, mut lines)
+            let corrupt = if let RevisionRead.Corrupt(why) = current { some(why.copy()) } else { none }
+            let start = match revision_start(current, chain) {
+                ok(i) => i,
+                err(why) => return some(if let damage = corrupt { rescue_why_corrupt_revision(loc, key.copy(), damage.copy()) } else { "{key}: {why}" }),
+            }
+            let original: List<u8>? = if let RevisionRead.Found(_, old_nbt) = current { old_nbt.copy() } else { none }
+            out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: none, nbt: none, old: original, differs: start < chain.len(), chain: chain, start: start, corrupt: corrupt })
+            continue
+        }
         var bytes: List<u8>? = none
         var nbt: List<u8>? = none
         if not payload.is_empty() {
@@ -3157,6 +3597,14 @@ fn read_back_files(world: String, planned: List<PlannedFile>) -> String? {
 fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord>, lines: mut List<Entry>) -> String? {
     for p in planned {
         var ignored = List<Entry>()
+        if not p.chain.is_empty() {
+            let current = folders[p.at].store.read_revision(p.pos, mut ignored)
+            keep_late(ignored, mut lines)
+            match revision_step(current, p.chain[p.chain.len() - 1]) {
+                ok(false) => continue,
+                _ => return some("{p.key} doesn't read back from its store as it was written"),
+            }
+        }
         let read_back = folders[p.at].store.read_chunk(p.pos, mut ignored)
         keep_late(ignored, mut lines)
         let holds = match read_back {
@@ -3366,7 +3814,11 @@ fn listed(rescue: String) -> List<String> ! String {
 // in both folders, or one's there the attempt doesn't name.
 fn attempt_journals(rescue: String, a: Attempt, missing: mut List<String>) -> List<(String, u64, String)> ! String {
     let folder = join(rescue.copy(), a.folder())
-    var here = try listed_journals(rescue.copy())
+    var here = List<(String, u64, String)>()
+    let output = a.deferred_name()
+    for (prefix, n, file) in try listed_journals(rescue.copy()) {
+        if path.file_name(file.copy()) != some(output.copy()) { here.push((prefix.copy(), n, file.copy())) }
+    }
     here.extend(try listed_journals(folder.copy()))
     var seen = Set<String>()
     for (_, _, file) in here {
@@ -3697,6 +4149,7 @@ fn prune_applied(rescue: String) {
 /// Where a journal goes and how big it may grow.
 pub struct JournalSetup {
     pub poi_records: bool = false
+    pub provider_records: bool = false
     /// The level's rescue folder, `rescue_folder`.
     pub folder: String
     /// The level's name, its folder's.
@@ -3713,15 +4166,28 @@ pub struct JournalSetup {
 }
 
 struct SyncedFile {
-    poi: bool
+    format: i32
     path: String
     number: u64
     size: u64
+    section_io: SectionJournalIo
+}
+
+pub struct SectionJournalIo {
+    pub encoded: u64 = 0
+    pub copied: u64 = 0
+    pub written: u64 = 0
 }
 
 struct SyncedFiles {
     serial: u64 = 0
     files: Map<String, SyncedFile> = Map<String, SyncedFile>()
+}
+
+fn section_retry(snapshot: SectionEntry?, delta: SectionEntry?) -> bool {
+    let retry = snapshot else return false
+    let original = delta else return false
+    return retry.replaces_delta(original)
 }
 
 /// The synced prefixes of one running world's journals. The file list, not the payloads, is
@@ -3730,6 +4196,7 @@ pub struct LiveJournal {
     level: String
     world: String
     files: Shared<Receiver<SyncedFiles>>
+    provider_only: bool = false
 }
 
 impl LiveJournal {
@@ -3740,8 +4207,13 @@ impl LiveJournal {
         return LiveJournal { level: level.copy(), world: world.copy(), files: Shared(files) }
     }
 
+    pub fn for_provider(self, world: String) -> LiveJournal {
+        return LiveJournal { level: self.level.copy(), world: world.copy(), files: self.files.copy(), provider_only: true }
+    }
+
     fn publish(self, prefix: String, file: own SyncedFile?) {
         var from = self.files.value.share()
+        var to = from.sender()
         var set = from.wait() ?? panic("synced journal queue closed")
         set.serial += 1
         if let f = file {
@@ -3749,21 +4221,28 @@ impl LiveJournal {
         } else {
             _ = set.files.remove(prefix)
         }
-        var to = from.sender()
         to.send(set)
     }
 
     fn published(self) -> SyncedFiles {
         var from = self.files.value.share()
-        let set = from.wait() ?? panic("synced journal queue closed")
         var to = from.sender()
+        let set = from.wait() ?? panic("synced journal queue closed")
         to.send(set.copy())
         return set
+    }
+
+    pub fn section_io(self, dimension: String) -> SectionJournalIo {
+        let set = self.published()
+        let prefix = if self.provider_only { String(SAVER) } else { "{SECTION_PREFIX}{hex(dimension.to_bytes())}" }
+        let file = set.files.find(prefix) else return SectionJournalIo {}
+        return file.section_io
     }
 
     fn read_synced(self, id: StoreId, files: Map<String, SyncedFile>) -> List<JournalWrite> ! String {
         var journals = List<(String, u64, String)>()
         for (prefix, file) in files {
+            if self.provider_only and prefix != SAVER { continue }
             journals.push((prefix.copy(), file.number, file.path.copy()))
         }
         sort_journals(mut journals)
@@ -3776,7 +4255,7 @@ impl LiveJournal {
                 err(e) => fail "can't read the published journal {f.path}: {e}",
             }
             if u64(bytes.len()) != f.size { fail "the published journal {f.path} is truncated" }
-            let parsed = read_journal_format(bytes, if f.poi { POI_FORMAT } else { FORMAT })
+            let parsed = read_journal_format(bytes, f.format)
             let header = parsed.header else fail "the published journal {f.path} has no header"
             if parsed.problem != none or parsed.torn != 0 or header.level != self.level or header.data_version != DATA_VERSION {
                 fail "the published journal {f.path} is invalid"
@@ -3785,7 +4264,7 @@ impl LiveJournal {
                 for i in 0..batch.records.len() {
                     let r = batch.records[i].copy()
                     let target = target_of(r.key)
-                    if f.poi {
+                    if f.format == POI_FORMAT {
                         if r.kind != KIND_POI { fail "invalid record kind in {r.key}" }
                         if let problem = journal_record_problem(r.key, r.payload, DATA_VERSION, true) { fail problem.copy() }
                     }
@@ -3798,11 +4277,34 @@ impl LiveJournal {
                     if dimension_of(folder.copy()) != id.dimension {
                         continue
                     }
-                    if not f.poi {
+                    if self.provider_only and not shared_kind(r.kind) { continue }
+                    if f.format == FORMAT and not self.provider_only {
                         if r.kind != KIND_FILE { fail "invalid record kind in {r.key}" }
                         if let problem = record_problem(r.key, r.payload, DATA_VERSION) { fail problem.copy() }
                     }
                     let revision = JournalRevision { tick: r.tick, saver: prefix == SAVER, prefix: prefix.copy(), file: f.number, batch: batch.seq, index: i }
+                    if f.format == PROVIDER_FORMAT or f.format == SECTION_FORMAT or (self.provider_only and shared_kind(r.kind)) {
+                        let (pin, mutation, sections) = try decode_provider_record(r.copy(), f.format == FORMAT, f.format == SECTION_FORMAT)
+                        if let world = pin {
+                            if world != id.world { fail "{r.key}: the shared journal belongs to pinned world {world}, not {id.world}" }
+                        }
+                        if kind == RecordKind.Chunk and mutation.payload.is_empty() { fail "a provider chunk record may not be deleted" }
+                        let write = journal_write(id, kind, pos, mutation, revision, sections)
+                        if sections != none {
+                            let key = (folder.copy(), pos.pack())
+                            if let prev = latest.get(key) {
+                                if records[prev].provider == write.provider and section_retry(write.sections, records[prev].sections) {
+                                    records[prev] = write
+                                    continue
+                                }
+                            }
+                            // Section chains retain all revisions; this index only tracks the last
+                            // revision so a fenced snapshot retry can replace its delta.
+                            latest.insert(key, records.len())
+                        }
+                        records.push(write)
+                        continue
+                    }
                     let key = (folder.copy(), pos.pack())
                     if let prev = latest.get(key) {
                         if revision.precedes(records[prev].revision) { continue }
@@ -3821,11 +4323,16 @@ impl LiveJournal {
             }
         }
         var chosen = List<usize>()
-        for (_, i) in latest { chosen.push(i) }
+        for (_, i) in latest {
+            if records[i].provider == none { chosen.push(i) }
+        }
+        for i in 0..records.len() {
+            if records[i].provider != none { chosen.push(i) }
+        }
         chosen.sort()
         var out = List<JournalWrite>()
         for i in chosen {
-            if records[i].kind == RecordKind.Chunk and records[i].nbt == none { continue }
+            if records[i].kind == RecordKind.Chunk and records[i].nbt == none and records[i].sections == none { continue }
             out.push(records[i].copy())
         }
         return out
@@ -3844,6 +4351,114 @@ impl JournalReplay for LiveJournal {
                 return try self.read_synced(id, newer.files)
             },
         }
+    }
+}
+
+pub struct LiveProviderJournal {
+    live: LiveJournal
+    journal: Shared<Receiver<Journal>>
+    dimension: String
+    failed: bool = false
+    sections: Shared<Receiver<Journal?>>
+}
+
+impl LiveProviderJournal {
+    pub fn open(setup: own JournalSetup, folder: String, dimension: String, live: own LiveJournal, lines: mut List<Entry>) -> LiveProviderJournal ! String {
+        if not setup.provider_records or setup.level != live.level {
+            fail "the journal setup does not match the provider world"
+        }
+        var journal = Journal.open(setup, folder.copy(), mut lines)
+        if not journal.active() { fail "the provider journal could not be opened" }
+        journal.publish_to(live.copy())
+        let owned = Receiver<Journal>()
+        var put = owned.sender()
+        put.send(journal)
+        let sections = Receiver<Journal?>()
+        var put_section = sections.sender()
+        put_section.send(none)
+        return LiveProviderJournal { live: live, journal: Shared(owned), dimension: dimension.copy(), sections: Shared(sections) }
+    }
+
+    pub fn fail_next_sync(self) {
+        var from = self.journal.value.share()
+        var put = from.sender()
+        var journal = from.wait()!
+        journal.fail_next_sync()
+        put.send(journal)
+    }
+}
+
+impl JournalReplay for LiveProviderJournal {
+    fn takes_mutations(self) -> bool { return true }
+
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String {
+        return try self.live.snapshot(id)
+    }
+
+    fn sync_sections(mut self, id: StoreId, pos: ChunkPos, entry: SectionEntry) -> JournalWrite ! String {
+        if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
+        if self.failed { fail "the provider journal has an unresolved sync failure" }
+        let names = id.dimension.split(":")
+        if names.len() != 2 { fail "invalid provider dimension" }
+        let key = spatial_key("dimensions/{names[0]}/{names[1]}/region", pos)
+        let record = try section_record(key.copy(), 0, entry)
+        var lines = List<Entry>()
+        var section_queue = self.sections.value.share()
+        var send_section = section_queue.sender()
+        var section = section_queue.wait()!
+        if section == none {
+            var from = self.journal.value.share()
+            var put = from.sender()
+            let journal = from.wait()!
+            var setup = journal.setup.copy()
+            let world = journal.world.copy()
+            put.send(journal)
+            setup.provider_records = false
+            setup.prefix = "{SECTION_PREFIX}{hex(id.dimension.to_bytes())}"
+            var section_log = Journal.open(setup, world, mut lines)
+            if not section_log.active() {
+                send_section.send(none)
+                fail "the section journal could not be opened"
+            }
+            section_log.publish_to(self.live.copy())
+            section = some(section_log)
+        }
+        var section_log = section else panic("missing section journal")
+        section_log.add(0, [(key, 0, record.payload)], mut lines, [true], [], [record.kind])
+        let active = section_log.active()
+        let order = JournalRevision { tick: 0, saver: false, prefix: section_log.setup.prefix.copy(), file: section_log.number, batch: section_log.seq, index: 0 }
+        send_section.send(some(section_log))
+        if not active {
+            self.failed = true
+            fail "the provider section mutation could not be synced"
+        }
+        let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
+        return JournalWrite { id: id.copy(), kind: RecordKind.Chunk, pos: pos, nbt: none, sections: some(entry.copy()), revision: order, provider: some(ProviderRevision { base: base, next: wire_section_revision(entry.revision) }) }
+    }
+
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        if id.world != self.live.world or id.dimension != self.dimension {
+            fail "the journal belongs to another store"
+        }
+        if self.failed { fail "the provider journal has an unresolved sync failure" }
+        let names = id.dimension.split(":")
+        if names.len() != 2 { fail "invalid provider dimension" }
+        let key = spatial_key("dimensions/{names[0]}/{names[1]}/{kind.folder()}", pos)
+        let tick = 0u64
+        let record = try provider_record(key.copy(), tick, ProviderMutation { base: revision.base, next: revision.next, payload: nbt.copy() ?? [] })
+        var lines = List<Entry>()
+        var from = self.journal.value.share()
+        var put = from.sender()
+        var journal = from.wait()!
+        journal.add(tick, [(key, tick, record.payload)], mut lines, [true])
+        let synced = journal.active()
+        let order = JournalRevision { tick: tick, saver: false, prefix: journal.setup.prefix.copy(), file: journal.number, batch: journal.seq, index: 0 }
+        put.send(journal)
+        if not synced {
+            self.failed = true
+            fail "the provider journal mutation could not be synced"
+        }
+        return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: order, provider: some(revision) }
     }
 }
 
@@ -3877,6 +4492,7 @@ fn lower(a: u64?, b: u64) -> u64? {
 }
 
 /// The journal the saver, or an entity thread, writes, as the module's top says.
+@handle
 pub struct Journal {
     setup: JournalSetup
     world: String
@@ -3894,6 +4510,7 @@ pub struct Journal {
     pub bytes: u64 = 0
     pub syncs: u64 = 0
     pub batches: u64 = 0
+    section_io: SectionJournalIo = SectionJournalIo {}
     // Next file-size threshold that triggers compaction, raised past `self.size` when the live
     // un-pruned set itself exceeds `max_bytes` so `add()` doesn't rewrite the entire journal on
     // every batch.
@@ -3909,12 +4526,14 @@ pub struct Journal {
 }
 
 impl Journal {
+    fn section_records(self) -> bool { return self.setup.prefix.starts_with(SECTION_PREFIX) }
+
     fn format(self) -> i32 {
-        return if self.setup.poi_records { POI_FORMAT } else { FORMAT }
+        return if self.section_records() { SECTION_FORMAT } else if self.setup.provider_records { PROVIDER_FORMAT } else if self.setup.poi_records { POI_FORMAT } else { FORMAT }
     }
 
     fn record_kind(self) -> u8 {
-        return if self.setup.poi_records { KIND_POI } else { KIND_FILE }
+        return if self.setup.provider_records { KIND_PROVIDER } else if self.setup.poi_records { KIND_POI } else { KIND_FILE }
     }
 
     /// A journal in `setup`'s folder for the world in `world`, empty for an entity thread's log,
@@ -3926,6 +4545,9 @@ impl Journal {
         var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b, last_ok: false, next_sync_fails: false }
         if j.setup.poi_records != j.setup.prefix.starts_with(POI_PREFIX) {
             panic("a POI journal must use the {POI_PREFIX} prefix")
+        }
+        if j.setup.provider_records != j.setup.prefix.starts_with(PROVIDER_PREFIX) {
+            panic("a provider journal must use the {PROVIDER_PREFIX} prefix")
         }
         j.last_ok = j.start_file(Keep.Nothing, false, mut lines)
         return j
@@ -3939,7 +4561,7 @@ impl Journal {
 
     fn publish(self) {
         if let live = self.live {
-            let file = if let p = self.current_path { some(SyncedFile { path: p.copy(), number: self.number, size: self.size, poi: self.setup.poi_records }) } else { none }
+            let file = if let p = self.current_path { some(SyncedFile { path: p.copy(), number: self.number, size: self.size, format: self.format(), section_io: self.section_io }) } else { none }
             live.publish(self.setup.prefix, file)
         }
     }
@@ -3978,6 +4600,7 @@ impl Journal {
             }
         }
         var records = List<Record>()
+        var shared_frames = List<Batch>()
         var kept_order = List<String>()
         if not want.is_empty() {
             if let f = self.file.take() {
@@ -4005,26 +4628,56 @@ impl Journal {
                 lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
                 return false
             }
-            var payloads = Map<String, (u64, List<u8>)>()
+            var payloads = Map<String, Record>()
+            var provider_keys = Set<String>()
+            var last_file = Map<String, usize>()
+            var i = 0usize
             for b in parsed.batches {
                 for r in b.records {
                     if want.contains(r.key) {
-                        payloads.insert(r.key.copy(), (r.tick, r.payload.copy()))
+                        if shared_kind(r.kind) {
+                            if self.setup.prefix != SAVER { records.push(r.copy()) }
+                            provider_keys.insert(r.key.copy())
+                        } else {
+                            last_file.insert(r.key.copy(), i)
+                            payloads.insert(r.key.copy(), r.copy())
+                        }
                     }
+                }
+                i += 1
+            }
+            if self.setup.prefix == SAVER and not provider_keys.is_empty() {
+                i = 0
+                for b in parsed.batches {
+                    let provider = b.records.any(|r| shared_kind(r.kind) and provider_keys.contains(r.key))
+                    var batch_records = List<Record>()
+                    for r in b.records {
+                        if not want.contains(r.key) { continue }
+                        if shared_kind(r.kind) or last_file[r.key] == i or (provider and r.key.starts_with("players/data/")) {
+                            batch_records.push(r.copy())
+                        }
+                    }
+                    if not batch_records.is_empty() {
+                        shared_frames.push(Batch { seq: b.seq, tick: b.tick, records: batch_records })
+                    }
+                    i += 1
                 }
             }
             for key in order {
+                if provider_keys.contains(key) {
+                    kept_order.push(key.copy())
+                    continue
+                }
                 let expected = want[key]
                 let found = payloads.remove(key) else {
                     lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
                     return false
                 }
-                let (t, payload) = found
-                if t != expected.tick or payload.len() != expected.len or crc32c_range(payload, 0, payload.len()) != expected.sum {
+                if found.tick != expected.tick or found.payload.len() != expected.len or crc32c_range(found.payload, 0, found.payload.len()) != expected.sum {
                     lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
                     return false
                 }
-                records.push(Record { kind: self.record_kind(), tick: t, key: key.copy(), payload: payload })
+                records.push(found)
                 kept_order.push(key.copy())
             }
         }
@@ -4043,7 +4696,12 @@ impl Journal {
         let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
         var bytes = file_start_format(header, self.format())
         var new_seq: u64 = 0
-        if not records.is_empty() {
+        if not shared_frames.is_empty() {
+            for batch in shared_frames {
+                new_seq += 1
+                bytes.extend(frame(new_seq, batch.tick, batch.records))
+            }
+        } else if not records.is_empty() {
             new_seq = 1
             bytes.extend(frame(new_seq, most, records))
         }
@@ -4079,9 +4737,7 @@ impl Journal {
         self.order = kept_order
         self.oldest = oldest
         self.seq = new_seq
-        if new_seq > 0 {
-            self.batches += 1
-        }
+        self.batches += new_seq
         self.bytes += u64(bytes.len())
         self.syncs += 2
         self.size = u64(bytes.len())
@@ -4105,7 +4761,16 @@ impl Journal {
     /// deduplicate against this journal alone, since the other writer may have a newer value.
     /// If writing or rotating fails, the last valid journal file and its recorded metadata are
     /// kept intact so a subsequent retry preserves prior committed records.
-    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = [], gens: List<u64> = []) {
+    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = [], gens: List<u64> = [], section_kinds: List<u8> = []) {
+        var orders = List<JournalRevision>()
+        self.add_batch(tick, entries, mut lines, force, gens, section_kinds, [], mut orders)
+    }
+
+    pub fn add_shared(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, providers: List<Record>, lines: mut List<Entry>, orders: mut List<JournalRevision>) {
+        self.add_batch(tick, entries, mut lines, [], [], [], providers, mut orders)
+    }
+
+    fn add_batch(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool>, gens: List<u64>, section_kinds: List<u8>, providers: List<Record>, orders: mut List<JournalRevision>) {
         if self.file == none {
             let keep = if self.current_path != none and not self.meta.is_empty() { Keep.All } else { Keep.Nothing }
             if not self.start_file(keep, true, mut lines) {
@@ -4118,11 +4783,55 @@ impl Journal {
         var batch_new = Set<String>()
         var batch_new_order = List<String>()
         var batch_oldest: u64? = none
-        for i in 0..entries.len() {
-            let (key, t, bytes) = entries[i]
-            let sum = crc32c_range(bytes, 0, bytes.len())
-            let len = bytes.len()
-            let forced = i < force.len() and force[i]
+        var section_io = SectionJournalIo {}
+        let section_records = self.section_records()
+        let section_batch = section_records or providers.any(|record| record.kind != KIND_PROVIDER)
+        for i in 0..entries.len() + providers.len() {
+            let provider = i >= entries.len()
+            let (key, t, sum, len, kind) = if provider {
+                let p = i - entries.len()
+                if self.setup.prefix != SAVER {
+                    lines.push(Entry.error("Shared provider records must use the saver journal"))
+                    self.last_ok = false
+                    return
+                }
+                if let err(why) = decode_provider_record(providers[p].copy(), true, false) {
+                    lines.push(Entry.error(why))
+                    self.last_ok = false
+                    return
+                }
+                let n = providers[p].payload.len()
+                (providers[p].key.copy(), providers[p].tick, crc32c_range(providers[p].payload, 0, n), n, providers[p].kind)
+            } else {
+                let (k, entry_tick, bytes) = entries[i]
+                if section_records and i >= section_kinds.len() {
+                    lines.push(Entry.error("missing section record kind"))
+                    self.last_ok = false
+                    return
+                }
+                let kind = if section_records { section_kinds[i] } else { self.record_kind() }
+                if section_records or self.setup.provider_records {
+                    let record = Record { kind: kind, tick: entry_tick, key: k.copy(), payload: bytes.copy() }
+                    let problem: String? = if section_records {
+                        match read_section_record(record) {
+                            ok(_) => none,
+                            err(why) => some(why),
+                        }
+                    } else {
+                        match read_provider_record(record) {
+                            ok(_) => none,
+                            err(why) => some(why),
+                        }
+                    }
+                    if let why = problem {
+                        lines.push(Entry.error(why))
+                        self.last_ok = false
+                        return
+                    }
+                }
+                (k.copy(), entry_tick, crc32c_range(bytes, 0, bytes.len()), bytes.len(), kind)
+            }
+            let forced = provider or (not providers.is_empty() and key.starts_with("players/data/")) or (i < force.len() and force[i])
             let gen = if i < gens.len() { gens[i] } else { self.gen }
             let prev: LatestMeta? = if batch_meta.contains(key) {
                 some(batch_meta[key])
@@ -4145,20 +4854,45 @@ impl Journal {
             batch_oldest = lower(batch_oldest, gen)
             batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len, gen: gen })
             keep.push(i)
+            if section_records or (provider and kind != KIND_PROVIDER) {
+                section_io.encoded += u64(len)
+                section_io.copied += u64(len)
+            }
         }
         if keep.is_empty() {
             self.last_ok = self.file != none
             return
         }
         let next_seq = self.seq + 1
-        let framed = frame_selected(next_seq, tick, self.record_kind(), entries, keep)
+        let first_provider = keep.len() - providers.len()
+        let framed = if section_batch {
+            var records = List<Record>()
+            for i in keep {
+                if i < entries.len() {
+                    let (key, t, bytes) = entries[i]
+                    let kind = if section_records { section_kinds[i] } else { self.record_kind() }
+                    records.push(Record { kind: kind, tick: t, key: key.copy(), payload: bytes.copy() })
+                } else {
+                    records.push(providers[i - entries.len()].copy())
+                }
+            }
+            frame(next_seq, tick, records)
+        } else {
+            frame_selected(next_seq, tick, self.record_kind(), entries, providers, keep)
+        }
         let framed_len = u64(framed.len())
+        let count_sections = section_io.encoded != 0
+        if count_sections {
+            section_io.copied += section_io.encoded + framed_len - u64(FRAME_HEAD)
+        }
         let inject_sync_fail = self.next_sync_fails
         self.next_sync_fails = false
         var failed = true
         if let f = self.file.take() {
             let held = f
-            failed = match held.write_parts([(self.size, framed)], not inject_sync_fail) {
+            let pending = if count_sections { framed.copy() } else { framed }
+            if count_sections { section_io.copied += framed_len }
+            failed = match held.write_parts([(self.size, pending)], not inject_sync_fail) {
                 ok => inject_sync_fail,
                 err(_) => true,
             }
@@ -4184,7 +4918,15 @@ impl Journal {
         }
         self.seq = next_seq
         self.size += framed_len
+        if count_sections {
+            self.section_io.encoded += section_io.encoded
+            self.section_io.copied += section_io.copied
+            self.section_io.written += framed_len
+        }
         self.publish()
+        for i in 0..providers.len() {
+            orders.push(JournalRevision { tick: providers[i].tick, saver: true, prefix: self.setup.prefix.copy(), file: self.number, batch: next_seq, index: first_provider + i })
+        }
         self.bytes += framed_len
         self.syncs += 1
         self.batches += 1
@@ -4259,6 +5001,10 @@ impl Journal {
         self.current_path = none
     }
 
+    fn drop(mut self) {
+        self.close()
+    }
+
     // Every journal file of its prefix removed and what it held forgotten.
     fn drop_all(mut self) {
         if let f = self.file.take() {
@@ -4294,8 +5040,8 @@ pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>) {
                     return
                 }
             }
-            for (_, _, file) in left {
-                forget(file.copy())
+            for (prefix, _, file) in left {
+                if not prefix.starts_with(DEFERRED) { forget(file.copy()) }
             }
         },
         err(why) => lines.push(Entry.warn(log_rescue_prune_unlisted(loc, folder.copy(), why))),

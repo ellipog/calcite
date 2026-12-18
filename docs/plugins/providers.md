@@ -327,6 +327,8 @@ A hit asks three ops:
 
 `attack_strength`, op 1, runs for player and mob melee before the target's hurt pipeline. It uses the attacker's type, not the victim's, to select the chain. `damage` replaces the prepared base damage; the separate enchantment contribution stays vanilla. For players, `sweep` and `critical` override the prepared decisions, and sweep damage uses the substituted base. Mobs have neither decision: both fields are zero in the input, and their values in the answer are ignored. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
 
+`shield`, op 4, uses the blocking player's chain after the eligibility checks and before wear. It can change how much damage the shield blocks and the base time the attacking weapon disables it for. The server still applies wear, the attacker's response, pushes, cooldown and sounds.
+
 Each op runs the chain of the type hit: its wraps, on the type and on `*`, the highest `priority` first and then the plugin that loaded first; then one replacement, a claim on the type itself where one covers the op and else a `*` claim, picked as [Who wins](#who-wins) says; then vanilla. `[combat]` in `plugins/overrides.toml` pins the replacement for a type or for `*`, as `"minecraft:zombie" = "tough"`. A type's pin picks among the `*` claims where no plugin claims the type itself, and a `*` pin passes by a type its plugin claims on its own. A layer hands the op on once, with its part's `call_next` or its `call_vanilla` but not both, and with the op's whole input, changed or not. A second call gets `wrong_phase`. Vanilla's answer is worked out from that input alone, so a wrap can change a hit by changing what it hands on. `ops:` on `@override`, or `provider_claim_ops`, limits a claim to some ops, `1 << op` for each. For the others, the chain runs as if the claim weren't there.
 
 Ops run on the server's thread in the middle of the hit, and only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. The victim's `EntitySnapshot` and the `DamageSource` in the input are the hit's own, live. Other entity reads are not live. `entity_snapshot`, `entities_in_box` and the player reads see the victim's level as the tick began, before its packets, or, for a hit in a task between ticks such as an RCON command's, as that task began, or, for one that plugins' changes between ticks outside a task bring about, as those changes are applied. An attacker that moved earlier in the tick is read where it was then, and a projectile isn't found. An attacker who respawned, changed dimension or joined since is named in the `DamageSource` by the handle they have now, which `entity_snapshot` doesn't know yet, so it gives `stale_handle`. After a reload in the tick, entities are read as the reload ended. Block reads are live at the hit, as in [Mob goals](#mob-goals). `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same.
@@ -383,6 +385,12 @@ Claim `minecraft:water` or `minecraft:lava`, including water held in waterlogged
 
 Vanilla delegation returns a marker without applying changes. The server applies the final answer once and uses vanilla on a failed or invalid answer. Chunk post-processing, bubble columns, random lava ticks and entity currents do not call this provider.
 
+## Pathfinding {#pathfinding}
+
+Claim `pathfinding` for a mob type in replace or wrap mode. `provider_claim_ops` selects `find_path`, `node_cost`, or both. Multi-goal searches stay vanilla.
+
+`find_path` returns ordered `BlockPos` waypoints, or an empty answer for no path. Pass the original input to `provider_call_next` to hand off to the next claim. `provider_call_vanilla`, or `provider_call_next` past the last claim, returns a single zero byte as a vanilla marker, not a path. Plugins can pass the marker through or replace it, but cannot inspect or modify the vanilla path. After the chain returns, the server runs one unpriced vanilla search if the final answer is the marker, the call faults, or the answer is invalid. A valid replacement runs no search. `node_cost` only prices searches not intercepted by `find_path`. It replaces the candidate's vanilla malus; a negative answer blocks the node.
+
 ## Providers
 
 Each provider names the feature it needs. A plugin can check a feature with `has_feature` before relying on it.
@@ -393,8 +401,8 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Where a world's chunks are kept. See [chunk storage](STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps` | Natural and special spawners. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natural and special spawners. |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Pre-collision travel of claimed server-controlled mobs. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Scheduled water and lava spread. See [Fluid rules](#fluid-rules). |
@@ -407,9 +415,11 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. All four `"combat"` ops are routed. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed`, `random_tick` and `redstone_power` are called.
 
-Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts, raids and chunk-generation spawning are not routed.
+Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts and chunk-generation spawning are not routed.
+
+Claim `minecraft:raid` for `raid_wave`. The server calls it once after picking the wave block, before drawing the composition. Delegation returns the vanilla marker, not the drawn mobs. A skip advances one wave and keeps the usual countdown. The server validates the whole replacement against vanilla maxima for each type, difficulty, wave and bonus status, including the usual riders it adds and mounts. Positions stay inside the selected block at vanilla height. The host keeps raid state, bossbar, omen, captains, raider tracking and wave counting.
 
 For a patrol replacement, the first accepted pillager leads the patrol; the server applies vanilla patrol setup to the pillagers. For each accepted wandering trader in a trader replacement, the server sets its home, looks for places for its two leashed llamas, and resets the trader spawn chance.
 

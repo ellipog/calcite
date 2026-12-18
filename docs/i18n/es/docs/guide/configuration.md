@@ -66,6 +66,40 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
 
+## Anti-xray {#anti-xray}
+
+Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `hide-ores=true`.
+
+- `hide-ores=true` envía cada bloque que vale la pena encontrar (una mena, un cofre u otro contenedor, un generador y similares) rodeado por sus seis lados de bloques opacos completos como la piedra que lo rodea: una mena en granito como granito, una en pizarra profunda como pizarra profunda. Lo que no está rodeado se envía tal cual. Cuando se rompe, se quema, explota o se empuja un bloque junto a uno oculto, el oculto se envía tal cual en el mismo tick, así que los jugadores nunca ven nada raro. Tampoco se envía la entidad de bloque de un cofre oculto, y la paleta de una sección nunca nombra un tipo oculto.
+- `hide-ores-decoys=veins` añade pequeñas vetas de menas falsas aquí y allá en lo hondo de la roca, de los tipos que se generan a esa altura; `full` envía como mena cada bloque de roca lo bastante profundo, las reales entre ellas, así que un cliente de x-ray ve un muro de menas. Nunca hay una falsa a menos de 5 bloques de aire, un fluido o un bloque que deje ver a través, y las falsas a las que se acerca una excavación se envían como lo que son antes de que el jugador llegue, así que minar nunca muestra una.
+- `hide-ores-raycast=true` oculta también los mismos bloques en las paredes de las cuevas a las que no llega la luz del día. A cada jugador se le envían los que están a menos de 3 secciones (48 bloques) de la suya solo mientras una línea desde sus ojos llega a ellos, y más allá, hasta su distancia de visión, los de las cuevas unidas a la suya. Trabaja para cada jugador en cada tick, en dos hilos en segundo plano, así que es la capa costosa.
+- `hide-ores-extra-blocks` nombra más bloques que ocultar, por ID, separados por comas.
+
+Lo que oculta un chunk depende solo de sus bloques, nunca de quién mira, así que su paquete se calcula una vez, en los hilos que codifican paquetes, y lo comparten todos los jugadores a los que se envía. Con el anti-xray desactivado, cada paquete es byte a byte el de antes.
+
+| Ajuste | Por defecto | Qué hace |
+| --- | --- | --- |
+| `hide-ores` | `false` | Envía las menas, cofres, generadores y similares rodeados como la piedra que los rodea |
+| `hide-ores-decoys` | `false` | `false`, `veins` o `full`: menas falsas en lo hondo de la roca. `true` se lee como `veins` |
+| `hide-ores-raycast` | `false` | Los oculta también en paredes de cuevas oscuras, hasta que un jugador puede verlos |
+| `hide-ores-extra-blocks` | vacío | Más bloques que ocultar, por ID, separados por comas, como `vault,trial_spawner` |
+
+Un cambio se aplica en el siguiente arranque, y el servidor dice al arrancar qué está activado. Mientras el anti-xray está activado, `/mspt` tiene una línea con su tiempo.
+
+## Crackeo de la semilla {#seed-cracking}
+
+La semilla de un mundo decide dónde están sus minerales, estructuras y botines. Quien conoce la semilla, o la deduce a partir de lo que ve su cliente del juego, puede trazar el mapa de todo el mundo sin conectarse e ir directo a los diamantes, las fortalezas y las ciudades antiguas. Calcite es de código abierto, así que cómo convierte una semilla en un mundo tampoco es un secreto.
+
+Con `seed-protection=true` en `calcite.properties`, Calcite coloca los minerales (también las grandes vetas de hierro y cobre), los demás elementos del terreno, las estructuras, las salas y tesoros que hay dentro, y el botín que se tira sin semilla propia, como las recompensas de las bóvedas, la pesca y lo que sueltan bloques y criaturas, a partir de una clave secreta en vez de la semilla. El terreno, los biomas y las cuevas siguen la semilla, así que el mundo se ve y se juega igual y los jugadores no notan nada. Una semilla conocida o crackeada dice dónde están las colinas, pero no dónde hay nada de valor. No impide el x-ray.
+
+- La clave se crea la primera vez que el servidor arranca con el ajuste activado y se guarda enseguida en la carpeta del mundo, en `data/calcite/worldgen_secret.dat`. Nunca se envía a los jugadores, ni se escribe en el registro, ni se muestra. Haz copia de seguridad de ella junto con el mundo y no la incluyas en las copias del mundo que compartas: con ella, cualquiera puede volver a deducir dónde está todo.
+- Solo los chunks generados mientras está activado se colocan así. Si lo activas en un mundo ya jugado, lo que ya está generado se queda como está. Los chunks nuevos junto a los viejos pueden cortar una veta o un árbol en el borde, como haría cualquier cambio de semilla. `/locate` y los ojos de ender solo encuentran estructuras colocadas con la clave, así que una aldea generada antes, en terreno ya explorado, deja de aparecer con ellos.
+- Si lo vuelves a desactivar, los chunks nuevos siguen otra vez la semilla. Si lo activas de nuevo, continúa con la misma clave.
+- Si se pierde el archivo de la clave, el siguiente arranque con el ajuste activado crea una clave nueva, y los chunks nuevos se colocan de forma distinta a los viejos. Si el archivo está pero no se puede leer, el servidor no arranca y pide restaurar una copia o borrarlo.
+- El mundo sigue siendo un mundo normal: vanilla lo abre, ignora el archivo de la clave y genera los chunks nuevos a partir de la semilla.
+- `/seed` sigue mostrando la semilla a los operadores.
+- Cuesta unos pocos microsegundos por chunk, y solo al generar chunks.
+
 ## Idioma {#language}
 
 Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`) y portugués de Brasil (`pt`).

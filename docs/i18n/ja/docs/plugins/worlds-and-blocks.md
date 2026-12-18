@@ -49,6 +49,18 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
+固定されたプロバイダーのコールバックでは、`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_sync` がオープン要求で渡された不透明なハンドルを使います。有効なインスタンスのハンドルを持つストレージワーカーでのみ呼び出せます。名前はストアのディレクトリからの相対名で、プラグインのファイルサンドボックスの規則に従います。
+
+テンプレートを複製するには、`calcite.properties` の `world-templates` に絶対パスかサーバーのユニバースからの相対パスを指定します。その下のサブフォルダーに未使用の Anvil ワールドを置き、フォルダー名を任意の NBT 文字列 `source` として `world_create` に渡します。名前に使えるのは ASCII の小文字、数字、`_`、`-` です。Calcite は `region`、`entities`、`poi`、`data` をティックスレッドの外でコピーし、ティックの境界でワールドを公開します。保存先が存在する場合は上書きせずに開きます。`level.dat` とプレイヤーファイルはコピーせず、ディメンションとジェネレーターには作成時の設定を使います。
+
+`world_snapshot(world)` は空のワールドを保存してアンロードし、唯一のスナップショットを置き換えます。`world_rollback(world)` はアンロードしてスナップショットを復元します。`world_delete(world)` はアンロードしてインスタンスとスナップショットを削除しますが、テンプレートは残ります。動的 Anvil ワールドと `rescue-journal=false` が必要です。対象は、サーバーが新規作成したかテンプレートから複製したワールドに限ります。`pending` の後は同じ呼び出しで結果を確認します。既存のフォルダーにサーバーの所有マーカーがなければ `conflict` が返ります。プレイヤーがいる場合や処理中の場合も `conflict` が返り、プレイヤーは移動しません。閉じたワールドは `world_create` で名前から開き直して新しいハンドルを取得します。リプレイではファイル操作を実行せず、記録された結果を使います。
+
+## 実際のワールド境界 {#real-world-borders}
+
+グローバルコンテキストから `world_border(world)` を呼び出すと、実際の境界の中心、現在と目標の直径、移行の残りティック数を取得できます。`world_write` 権限があれば `world_set_border_center(world, x, z)` と `world_set_border_size(world, diameter, ticks)` を使えます。30 秒で直径 40 ブロックに縮めるには `40.0, 600` を渡し、即時に変更するにはティック数を 0 にします。`console` 権限は不要です。変更は検証してキューに追加され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。変更されるのは指定したワールドだけです。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
+
+`world_write` 権限があれば、グローバルプラグインは対象ワールドの PvP (`world_set_pvp`)、モブのスポーンルール (`world_set_spawning`)、難易度 (`world_set_difficulty`)、既定の時計 (`world_set_time`)、天候 (`world_set_weather`) も変更できます。これらの変更も呼び出し成功後のティックバリアで適用されます。
+
 ## ブロック {#blocks}
 
 書き込みは、バニラの `setBlock` と同じく [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) フラグを受け取ります。通常の値は `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS` です。書き込みには `world_write` が必要です。
@@ -82,6 +94,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_play_sound` と `player_particles` はサーバー側で距離を判定せず、指定したプレイヤーだけに送信します。どちらのパーティクル関数もオプションのない種類のみ受け付けます。
 
-まだホストにないもの：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。これらは `unsupported` を返します。
+ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。チャンクハンドルは呼び出しをまたいで保持できます。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 
 リファレンス（英語）：[ワールド](../../../../../docs/plugins/api/world.md)、[ブロック](../../../../../docs/plugins/api/block.md)。

@@ -66,6 +66,40 @@ Players are told what vanilla tells them: that they're banned, why and until whe
 
 Vanilla lets an address try to log in as often as it likes. On a public server, `login-throttle=4000` in `calcite.properties` refuses a try from an address that tried less than 4 seconds before, and tells the player to wait a moment.
 
+## Anti-xray
+
+An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.
+
+- `hide-ores=true` sends each block worth finding, an ore, a chest or other container, a spawner and the like, that's walled in on all six sides by full opaque blocks as the stone around it: an ore in granite as granite, one in deepslate as deepslate. What isn't walled in is sent as it is. When a block beside a hidden one is broken, burnt, blown up or pushed away, the hidden one is sent as it is in the same tick, so players never see anything wrong. A hidden chest's block entity isn't sent either, and a section's palette never names a hidden kind.
+- `hide-ores-decoys=veins` adds small veins of fake ore here and there deep in the rock, of the kinds that generate at that height; `full` sends every block of rock deep enough as an ore, the real ones among them, so an x-ray client sees a wall of ore. Nothing within 5 blocks of air, a fluid or a block a player can see through is ever a fake, and the fakes a dig comes near are sent as what they are before the player reaches them, so mining never shows one.
+- `hide-ores-raycast=true` hides the same kinds of block on cave walls too, where no daylight reaches them. Each player is sent those within 3 sections (48 blocks) of theirs only while a line from their eyes reaches them, and past that, out to their view distance, those in the caves joined to theirs. It runs for every player every tick, on two background threads, so it's the costly layer.
+- `hide-ores-extra-blocks` names more blocks to hide, by ID, separated by commas.
+
+What a chunk hides depends only on its blocks, never on who's looking, so its packet is worked out once, on the threads that encode packets, and shared by every player it's sent to. With anti-xray off, every packet is byte for byte what it was before.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `hide-ores` | `false` | Sends walled-in ores, chests, spawners and the like as the stone around them |
+| `hide-ores-decoys` | `false` | `false`, `veins` or `full`: fake ores deep in the rock. `true` is read as `veins` |
+| `hide-ores-raycast` | `false` | Hides them on dark cave walls too, till a player can see them |
+| `hide-ores-extra-blocks` | empty | More blocks to hide, by ID, separated by commas, as `vault,trial_spawner` |
+
+A change takes effect at the next start, and the server says what's on as it starts. While anti-xray is on, `/mspt` has a line with its time.
+
+## Seed cracking
+
+A world's seed decides where its ores, structures and loot are. Anyone who knows the seed, or works it out from what their game client sees, can map the whole world offline and go straight to the diamonds, strongholds and ancient cities. Calcite is open source, so how it turns a seed into a world is no secret either.
+
+With `seed-protection=true` in `calcite.properties`, Calcite places ores (the large iron and copper veins too), other features, structures, the rooms and treasure inside them, and loot rolled without a seed of its own, such as vault rewards, fishing and drops, from a secret key instead of from the seed. Terrain, biomes and caves still follow the seed, so the world looks and plays the same and players notice nothing. A known or cracked seed then tells where the hills are, but not where anything valuable is. It doesn't stop x-ray.
+
+- The key is made the first time the server starts with the setting on and saved at once in the world folder, as `data/calcite/worldgen_secret.dat`. It's never sent to players, logged or shown. Back it up with the world, and leave it out of copies of the world you share: with it, anyone can work out the placement again.
+- Only chunks generated while it's on are placed this way. Turned on in a world that's been played, what's already generated stays as it is. New chunks beside old ones may cut an ore vein or a tree at the border, as any change of seed would. `/locate` and eyes of ender find only structures placed with the key, so a village generated before, in land already explored, isn't found by them any more.
+- Turned off again, new chunks follow the seed again. Turned on again, the same key carries on.
+- If the key file is lost, the next start with the setting on makes a new key, and new chunks are placed apart from the old ones. If the file is there but can't be read, the server doesn't start, and says to put a copy back or remove it.
+- The world stays an ordinary world: vanilla opens it, ignores the key file and generates any new chunks from the seed.
+- `/seed` still shows the seed to operators.
+- It costs a few microseconds a chunk, and only as chunks are generated.
+
 ## Language
 
 Calcite's own commands, in-game notices (restart and crash hotbar messages, rejoin and upgrade reasons, pregen updates), and Calcite-styled console UI and server logs are available in English (`en`), Simplified Chinese (`zh`), Japanese (`ja`), Spanish (`es`), and Brazilian Portuguese (`pt`).
