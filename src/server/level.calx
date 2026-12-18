@@ -163,7 +163,7 @@ import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, PowerAsk, RUL
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
-import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, raw_brightness}
+import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listeners.{Listeners}
 import world.pos.{BlockPos, ChunkPos}
@@ -22169,25 +22169,71 @@ pub struct SpawnInputs {
     order: OpenHashMap<i64, usize>
     ticking: OpenHashSet<i64>
     referenced: OpenHashSet<i64>
+    override_masks: OpenHashMap<i64, u32>
+    fortresses: OpenHashSet<i64>
     owners: Shared<Owners>
     dim: usize
 }
 
+@test
+fn spawn_snapshot_preserves_category_and_fortress_overrides() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    let pos = ChunkPos { x: -1, z: 0 }
+    let key = pos.pack()
+    level.accept(key, Loaded.Generate)
+    level.lit.insert(key)
+    level.sync_loaded(key)
+    level.confirm_at(key, FULL)
+    level.reconcile_read_owners(0, Shared(Owners.of_layout(Layout.new(), [])), [])
+    let fortress = String("minecraft:fortress")
+    let monument = String("minecraft:monument")
+    let spawners = List<Spawner>()
+    var mobs = Mobs { by_biome: [], reduced_water: [], surface_slimes: [] }
+    mobs.structures.insert(fortress.copy(), StructureSpawns { id: fortress.copy(), adapted: false, cats: false, overrides: [] })
+    mobs.structures.insert(monument.copy(), StructureSpawns { id: monument.copy(), adapted: false, cats: false, overrides: [some((false, spawners))] })
+    level.columns.rests.index.insert(key, StructureIndex { references: [(monument, []), (fortress, [key])] })
+    let inputs = level.snapshot_spawn_inputs([pos], mobs)
+    let terrain = level.mob_terrain(none)
+    var view = Box(Level.new(0, 0))
+    level.spawn_view(mut view, terrain, inputs, GLOBAL)
+    assert(view.value.spawn_override_absent(false, MONSTER, -1, 0))
+    assert(not view.value.spawn_override_absent(true, MONSTER, -1, 0))
+    assert(not view.value.spawn_override_absent(false, MONSTER, 0, 0))
+    level.columns.rests.index[key].references[0].1.push(key)
+    let updated = level.snapshot_spawn_inputs([pos], mobs)
+    level.spawn_view(mut view, terrain, updated, GLOBAL)
+    assert(not view.value.spawn_override_absent(false, MONSTER, -1, 0))
+    assert(view.value.spawn_override_absent(false, MONSTER + 1, -1, 0))
+}
+
 impl Level {
-    pub fn snapshot_spawn_inputs(mut self, chunks: List<ChunkPos>) -> Shared<SpawnInputs> {
+    pub fn snapshot_spawn_inputs(mut self, chunks: List<ChunkPos>, mobs: Mobs) -> Shared<SpawnInputs> {
         var order = OpenHashMap<i64, usize>()
         for (i, pos) in chunks.enumerate() {
             order.insert(pos.pack(), i)
         }
         var referenced = OpenHashSet<i64>()
+        var override_masks = OpenHashMap<i64, u32>()
+        var fortresses = OpenHashSet<i64>()
         for (key, index) in self.columns.rests.index {
             if not index.references.is_empty() {
                 referenced.insert(key)
             }
+            var mask = 0u32
+            for (id, keys) in index.references {
+                if keys.is_empty() or not mobs.structures.contains(id) { continue }
+                if id == "minecraft:fortress" { fortresses.insert(key) }
+                for (c, entry) in mobs.structures[id].overrides.enumerate() {
+                    if c < 32 and entry != none { mask = mask | (1u32 << u32.wrap(c)) }
+                }
+            }
+            if mask != 0u32 { override_masks.insert(key, mask) }
         }
         let nearby = self.dm.spawn_nearby_chunks()
         let reads = self.region_reads else panic("missing region read owners")
-        return Shared(SpawnInputs { nearby: nearby, inhabited: self.inhabited.copy(), order: order, ticking: self.entity_listed.copy(), referenced: referenced, owners: reads.owners.copy(), dim: reads.dim })
+        return Shared(SpawnInputs { nearby: nearby, inhabited: self.inhabited.copy(), order: order, ticking: self.entity_listed.copy(), referenced: referenced, override_masks: override_masks, fortresses: fortresses, owners: reads.owners.copy(), dim: reads.dim })
     }
 
     pub fn spawn_view(self, view: mut Box<Level>, terrain: Shared<MobTerrain>, inputs: Shared<SpawnInputs>, actor: u32) {
@@ -22199,6 +22245,29 @@ impl Level {
 
     pub fn set_spawn_ordinal(mut self, ordinal: usize) {
         self.spawn_ordinal = ordinal
+    }
+
+    pub fn spawn_override_absent(self, bricks: bool, category: i32, x: i32, z: i32) -> bool {
+        let inputs = self.spawn_inputs else return false
+        if category < 0 or category >= 32 { return false }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if (inputs.value.override_masks.get(k) ?? 0u32) & (1u32 << u32.wrap(category)) != 0u32 { return false }
+        if bricks and category == MONSTER and inputs.value.fortresses.contains(k) { return false }
+        return self.full_k(k)
+    }
+
+    pub fn stage_spawn_reads(self, tickets: mut List<(i64, i32)>) {
+        for i in 0..self.asked_chunks.pending() {
+            tickets.push(self.asked_chunks.pending_at(i))
+        }
+        self.asked_chunks.taken()
+    }
+
+    pub fn accept_spawn_reads(self, tickets: List<(i64, i32)>, from: usize, to: usize) {
+        for i in from..to {
+            let (k, level) = tickets[i]
+            _ = self.asked_chunks.wait(k, level)
+        }
     }
 }
 
