@@ -349,6 +349,21 @@ Which hand an interaction uses.
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
 
+### ResourcePackAction
+
+What a client reported about a resource pack.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | The pack loaded. |
+| `declined` | 1 | The client declined the pack. |
+| `failed_download` | 2 | The download failed. |
+| `accepted` | 3 | The client accepted the offer. |
+| `downloaded` | 4 | The download finished. |
+| `invalid_url` | 5 | The URL was invalid. |
+| `failed_reload` | 6 | Loading the downloaded pack failed. |
+| `discarded` | 7 | The client discarded the pack. |
+
 ### VirtualInteractAction
 
 What the player tried to do to a fake entity.

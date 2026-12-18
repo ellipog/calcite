@@ -161,6 +161,10 @@ Los atributos hacen estas llamadas; un plugin sin el SDK las hace por su cuenta.
 
 ## Eventos {#events}
 
+`player_swing` observa la petición antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. `player_slot_change` puede rechazar otra ranura: el servidor reenvía la anterior sin interrumpir el uso del objeto.
+
+`falling_block_land` informa de la colocación o la caída de un objeto al aterrizar. La entidad se puede consultar durante el evento. `resource_pack_status` informa del UUID del paquete y de la acción del cliente. En configuración entrega una conexión en el ámbito de red; en juego, un jugador en el ámbito de región. Para manejar ambos, usa un token `u64` y comprueba qué campo está presente.
+
 Cada campo es una etiqueta NBT: un handle como `player` es un long, y una posición, un int array de 3 elementos. Los campos marcados con un asterisco se pueden cambiar. Todos los campos están en la [referencia de eventos](../../../../../docs/plugins/api/events.md) (en inglés).
 
 ### Conexiones {#connections}

@@ -349,6 +349,21 @@ Qual mão é usada em uma interação.
 | `main` | 0 | A mão principal. |
 | `off` | 1 | A mão secundária. |
 
+### ResourcePackAction
+
+Estado de um pacote de recursos informado pelo cliente.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | O pacote foi carregado. |
+| `declined` | 1 | Recusou o pacote. |
+| `failed_download` | 2 | O download falhou. |
+| `accepted` | 3 | Aceitou a oferta. |
+| `downloaded` | 4 | O download terminou. |
+| `invalid_url` | 5 | A URL era inválida. |
+| `failed_reload` | 6 | Falhou ao carregar o pacote baixado. |
+| `discarded` | 7 | Descartou o pacote. |
+
 ### VirtualInteractAction
 
 O que o jogador tentou fazer com uma entidade falsa.

@@ -161,6 +161,10 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 ## Events
 
+`player_swing` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. `player_slot_change` can reject a different hotbar slot; the server resends the old slot and keeps any item use running.
+
+`falling_block_land` reports placement or an item drop at landing. Read the falling entity during the handler. `resource_pack_status` reports the pack UUID and the client-reported action. In configuration it supplies a connection in net scope; in play it supplies a player in region scope. A plugin that handles both can use a raw `u64` context token and branch on the field present.
+
 Each field is an NBT tag: a handle such as `player` is a long, a position an int array of 3. Fields marked with a star can be changed. Every field is in the [event reference](api/events.md).
 
 ### Connections

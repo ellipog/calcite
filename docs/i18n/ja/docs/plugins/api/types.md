@@ -349,6 +349,21 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `main` | 0 | メインハンド。 |
 | `off` | 1 | オフハンド。 |
 
+### ResourcePackAction
+
+クライアントが報告したリソースパックの状態。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `successfully_loaded` | 0 | パックが読み込まれた。 |
+| `declined` | 1 | パックを拒否した。 |
+| `failed_download` | 2 | ダウンロードに失敗した。 |
+| `accepted` | 3 | 提示を承諾した。 |
+| `downloaded` | 4 | ダウンロードが完了した。 |
+| `invalid_url` | 5 | URL が無効だった。 |
+| `failed_reload` | 6 | ダウンロードしたパックの読み込みに失敗した。 |
+| `discarded` | 7 | パックを破棄した。 |
+
 ### VirtualInteractAction
 
 プレイヤーが偽のエンティティに対して試みた操作。

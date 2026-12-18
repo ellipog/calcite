@@ -161,6 +161,10 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## 事件 {#events}
 
+`player_swing` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。`player_slot_change` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。
+
+`falling_block_land` 报告落地时放置的方块或掉落的物品。可在处理器运行时读取下落方块实体。`resource_pack_status` 报告资源包 UUID 和客户端报告的操作。配置阶段在网络作用域中提供连接，游戏阶段在区域作用域中提供玩家。要同时处理这两个阶段，可接收 `u64` 令牌并根据存在的字段分支。
+
 每个字段都是一个 NBT 标签：句柄（如 `player`）是长整型，位置是包含 3 个元素的整型数组。带星号的字段可以修改。所有字段见[事件参考](../../../../../docs/plugins/api/events.md)（英文）。
 
 ### 连接 {#connections}

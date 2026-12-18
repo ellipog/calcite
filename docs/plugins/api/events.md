@@ -745,3 +745,63 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used, omitted for an attack. Optional. |
 | `hit` | `vec3` | no | The hit position relative to the entity, omitted for an attack. Optional. |
 | `secondary` | `bool` | no | Whether the player held sneak, omitted for an attack. Optional. |
+
+## player_swing
+
+A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 53 | 1.1 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The main hand. |
+| `item` | `item` | no | The main-hand stack, omitted when empty. Optional. |
+| `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
+
+## player_slot_change
+
+A client requested a different hotbar slot. Cancelling keeps the old slot and resends it to the client, without stopping item use.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old_slot` | `i32` | no | The current hotbar slot, from 0 through 8. |
+| `new_slot` | `i32` | no | The requested hotbar slot, from 0 through 8. |
+
+## falling_block_land
+
+A falling block settled or will drop an item instead. It does not fire for a postponed landing or an expired entity.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The falling block entity, readable during the event. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `pos` | `block_pos` | no | The landing block position. |
+| `state` | `u32` | no | The block state that settled or fell. |
+| `dropped` | `bool` | no | Whether it drops as an item rather than settling. |
+
+## resource_pack_status
+
+A client reported a resource pack status. Configuration replies use net scope, and play replies use region scope. This does not change required pack handling.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | net, region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection in configuration. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player in play. Optional. |
+| `pack` | `str` | no | The pack UUID in its standard hyphenated form. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | The status reported by the client. |

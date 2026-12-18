@@ -745,3 +745,63 @@ Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin propriet�
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. Omitida em ataques. Opcional. |
 | `hit` | `vec3` | não | A posição do acerto relativa à entidade. Omitida em ataques. Opcional. |
 | `secondary` | `bool` | não | Se o jogador manteve pressionado o controle de agachar. Omitido em ataques. Opcional. |
+
+## player_swing
+
+O cliente pediu para balançar o braço, antes de o servidor processar o pedido. O pacote não indica a mão; o servidor usa a principal.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 53 | 1.1 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão principal. |
+| `item` | `item` | não | A pilha da mão principal, omitida se estiver vazia. Opcional. |
+| `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
+
+## player_slot_change
+
+O cliente solicitou outro espaço da barra rápida. Cancelar mantém e reenvia o anterior sem interromper o uso do item.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `old_slot` | `i32` | não | O espaço atual, de 0 a 8. |
+| `new_slot` | `i32` | não | O espaço solicitado, de 0 a 8. |
+
+## falling_block_land
+
+Um bloco em queda se assentou ou soltará um item. Não dispara se o pouso for adiado ou se a entidade expirar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade do bloco, consultável durante o evento. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que pousou. |
+| `pos` | `block_pos` | não | A posição onde pousou. |
+| `state` | `u32` | não | O estado do bloco que se assentou ou caiu. |
+| `dropped` | `bool` | não | Se vai soltar um item em vez de se assentar. |
+
+## resource_pack_status
+
+O cliente informou o estado do pacote. Na configuração o escopo é de rede; no jogo é de região. Não altera o tratamento de pacotes obrigatórios.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | net, region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão na configuração. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador em jogo. Opcional. |
+| `pack` | `str` | não | O UUID do pacote com hífens. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | não | O estado informado. |
