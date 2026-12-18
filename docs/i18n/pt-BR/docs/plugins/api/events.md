@@ -216,7 +216,7 @@ Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
 
 ## block_break
 
-Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se as recompensas de progresso acionadas fizerem algo que o servidor não pode desfazer, como executar um comando de plugin ou alterar outro jogador. Nesse ponto o bloco já sumiu, a função de recompensa já rodou e `event_cancel` retorna `denied`. Ainda é possível mudar `drops` e `xp`, exceto se algo daquele tipo já tiver aparecido, como o conteúdo de um baú ou a experiência de uma fornalha: `event_set_field` retorna `denied` nesse caso.
+Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se as recompensas de progresso acionadas fizerem algo que o servidor não pode desfazer, como executar um comando de plugin ou alterar outro jogador ou outra entidade. Nesse ponto o bloco já sumiu, a função de recompensa já rodou e `event_cancel` retorna `denied`. Ainda é possível mudar `drops` e `xp`, exceto se algo daquele tipo já tiver aparecido, como o conteúdo de um baú ou a experiência de uma fornalha: `event_set_field` retorna `denied` nesse caso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

@@ -98,6 +98,7 @@ export const STORE_ZH: StoreDict = {
 		trustNative: '原生代码不在沙箱中运行。仅在信任此二进制文件时才将 {id} 加入 {setting}，例如启用了 require-trusted-plugins 时。',
 		capabilities: '能力',
 		grant: '（未列入信任列表的插件需要授权）',
+		ownerGrant: '（必须由服务器所有者授权）',
 	},
 	capabilities: {
 		events: '响应游戏事件',
@@ -118,6 +119,8 @@ export const STORE_ZH: StoreDict = {
 		raw_packets: '读取、修改和丢弃玩家收发的数据包',
 		auth: '处理玩家登录',
 		modded_clients: '与模组客户端通信',
+		session_op: '授予会话管理员权限',
+		management_rpc: '处理服务器管理请求',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
