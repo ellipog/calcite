@@ -212,6 +212,50 @@ fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
 }
 "#
 
+const QUERY: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_SERVICE, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE, Vec3}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.service_export(ctx, String("read"), String("1.0.0"), mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_SERVICE or abi.invocation_input(ctx, mut input) < 0 or input.len() != 10 { return STATUS_BAD_ARGUMENT }
+    if abi.entity_set_velocity(ctx, 0, Vec3 {}.encode()) != STATUS_WRONG_PHASE { return -1 }
+    return abi.invocation_output(ctx, [input[9]])
+}
+"#
+
+const QUERY_CALLER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() < 4 { return -1 }
+    let sense = u32_le(input, 0) == PROVIDER_MOB_AI_OP_SENSE
+    let byte = if sense { 11u8 } else { 22u8 }
+    var h = 0u64
+    if abi.service_lookup(ctx, String("reader"), String("read"), String("1"), mut h) != STATUS_OK { return -2 }
+    var got = List<u8>()
+    if abi.service_call(ctx, h, 0, [byte], mut got) < 0 or got != [byte] { return -3 }
+    return abi.log(ctx, LOG_LEVEL_INFO, if sense { "sense query" } else { "act query" })
+}
+"#
+
 // Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
 // state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
 // zombie to 9.5, 2.5 and fails.
@@ -888,6 +932,13 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
     build(dir.copy(), calx.copy(), "herd", "herd", herd, join(plugins.copy(), "herd"), wasm: wasm)
     let calm = source(HERD, [("@DRAWS@", "0")])
     build(dir.copy(), calx.copy(), "calm", "herd", calm, join(plugins.copy(), "calm"), wasm: wasm)
+    let queries = join(plugins.copy(), "queries")
+    build(dir.copy(), calx.copy(), "query-caller", "herd", String(QUERY_CALLER), queries.copy(), wasm: wasm)
+    build(dir.copy(), calx.copy(), "query", "reader", String(QUERY), queries.copy(), wasm: wasm)
+    write_text(join(queries.copy(), "herd.toml"), manifest("herd", false).replace("\"providers\"", "\"providers\", \"messaging\""))!
+    var reader = manifest("reader", false).replace("\"providers\"", "\"messaging\"")
+    reader.push_str("query_services = [\"read\"]\n")
+    write_text(join(queries, "reader.toml"), reader)!
     build(dir.copy(), calx.copy(), "idle", "idle", String(IDLE), join(plugins.copy(), "idle"), wasm: wasm)
     let rivals = join(plugins.copy(), "rivals")
     copy_dir_all(join(plugins.copy(), "calm"), rivals.copy())!
@@ -2510,6 +2561,19 @@ fn clocks(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
 }
 
+fn query_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let queries = join(plugins, "queries")
+    let live = recorded_scene(v, dir.copy(), queries.copy(), "query-live", 5000, herd_ns: 1, wasm: wasm)
+    assert(faults_of(live.notices, "herd").is_empty(), "live mob queries faulted: {live.notices}")
+    let lines = logs_of(live.notices, "herd")
+    assert(lines.contains(String("sense query")) and lines.contains(String("act query")), "missing query calls: {lines}")
+    let reader = live.plugins.split("; ").find(|line| line.starts_with("reader ")) ?? String()
+    assert(reader.starts_with("reader true ") and reader.ends_with(" 0") and reader != "reader true 1 0", "recording did not invoke the query service successfully: {live.plugins}")
+    let back = replayed_scene(v, dir, queries, "query-back", 5000, live.log, herd_ns: 1, wasm: wasm)
+    assert(back.plugins.contains("reader true 1 0;"), "replay invoked the query service: {back.plugins}")
+    same_lines(lines, logs_of(back.notices, "herd"), "mob query answers")
+}
+
 // A level for `block_reads` whose blocks say where they are, with chunk 3, 0 not full, and each
 // heightmap's top 60 below 0 and its kind up.
 struct StubLevel {}
@@ -2880,6 +2944,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     randoms(v, dir.copy(), plugins.copy(), wasm)
     handover(v, dir.copy(), plugins.copy(), wasm)
     limits(v, dir.copy(), plugins.copy(), wasm)
+    query_replay(v, dir.copy(), plugins.copy(), wasm)
     clocks(v, dir, plugins, wasm)
 }
 
