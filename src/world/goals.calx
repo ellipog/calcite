@@ -1597,6 +1597,20 @@ fn goal_kind_bit(g: Goal) -> u32 {
     }
 }
 
+fn goal_has_pinned_prey(g: Goal) -> bool {
+    return match g {
+        Goal.Avoid(a) => a.to_avoid != none,
+        Goal.LookAtPlayer(l) => l.of != LOOK_PLAYERS and l.look_at != none,
+        Goal.Nearest(n) => n.found != none or n.targeting.target_mob != none,
+        Goal.HurtBy(h) => h.targeting.target_mob != none,
+        Goal.OwnerHurt(o) => o.chosen != none or o.targeting.target_mob != none,
+        Goal.EnderLook(el) => el.target >= 0 or el.targeting.target_mob != none,
+        Goal.Ranged(r) => r.target >= 0,
+        Goal.FollowMob(fm) => fm.following != none,
+        _ => false,
+    }
+}
+
 /// A mob's `GoalSelector`: its goals in the order they were added, which goal holds each control,
 /// by the goal's place, and the controls turned off, `disabledFlags`; and what plugins change of
 /// its type's goals, none for nothing (CAL-1853).
@@ -1608,6 +1622,9 @@ pub struct GoalSelector {
     target_holder: i32 = -1
     disabled: u32 = 0
     maybe_kinds: u32 = 0
+    every_tick_mask: u64 = 0u64
+    running_mask: u64 = 0u64
+    pinned_mask: u64 = 0u64
     edits: Shared<GoalEdits>? = none
     // Whether `removeAllGoals` took all its goals out and its type hasn't added them again since,
     // so plugins' edits coming add none of their goals (CAL-1853).
@@ -1884,49 +1901,14 @@ impl GoalSelector {
         if self.maybe_kinds & KIND_PINNED_PREY == 0 {
             return false
         }
+        if self.entries.len() <= 64 {
+            return self.pinned_mask != 0u64
+        }
         for e in self.entries {
-            match e.goal {
-                some(Goal.Avoid(a)) => {
-                    if a.to_avoid != none {
-                        return true
-                    }
-                },
-                some(Goal.LookAtPlayer(l)) => {
-                    if l.of != LOOK_PLAYERS and l.look_at != none {
-                        return true
-                    }
-                },
-                some(Goal.Nearest(n)) => {
-                    if n.found != none or n.targeting.target_mob != none {
-                        return true
-                    }
-                },
-                some(Goal.HurtBy(h)) => {
-                    if h.targeting.target_mob != none {
-                        return true
-                    }
-                },
-                some(Goal.OwnerHurt(o)) => {
-                    if o.chosen != none or o.targeting.target_mob != none {
-                        return true
-                    }
-                },
-                some(Goal.EnderLook(el)) => {
-                    if el.target >= 0 or el.targeting.target_mob != none {
-                        return true
-                    }
-                },
-                some(Goal.Ranged(r)) => {
-                    if r.target >= 0 {
-                        return true
-                    }
-                },
-                some(Goal.FollowMob(fm)) => {
-                    if fm.following != none {
-                        return true
-                    }
-                },
-                _ => {},
+            if let g = e.goal {
+                if goal_has_pinned_prey(g) {
+                    return true
+                }
             }
         }
         return false
@@ -1936,6 +1918,68 @@ impl GoalSelector {
     /// pre-filtering in `Entities.prey_near` always retains them unconditionally (CAL-589).
     pub fn push_pinned_prey(self, out: mut List<i32>) {
         if self.maybe_kinds & KIND_PINNED_PREY == 0 {
+            return
+        }
+        if self.entries.len() <= 64 {
+            var m = self.pinned_mask
+            while m != 0u64 {
+                let idx = usize.wrap(m.trailing_zeros())
+                m = m & (m - 1u64)
+                match self.entries[idx].goal {
+                    some(Goal.Avoid(a)) => {
+                        if let id = a.to_avoid {
+                            out.push(id)
+                        }
+                    },
+                    some(Goal.LookAtPlayer(l)) => {
+                        if l.of != LOOK_PLAYERS {
+                            if let id = l.look_at {
+                                out.push(id)
+                            }
+                        }
+                    },
+                    some(Goal.Nearest(n)) => {
+                        if let id = n.found {
+                            out.push(id)
+                        }
+                        if let id = n.targeting.target_mob {
+                            out.push(id)
+                        }
+                    },
+                    some(Goal.HurtBy(h)) => {
+                        if let id = h.targeting.target_mob {
+                            out.push(id)
+                        }
+                    },
+                    some(Goal.OwnerHurt(o)) => {
+                        if let id = o.chosen {
+                            out.push(id)
+                        }
+                        if let id = o.targeting.target_mob {
+                            out.push(id)
+                        }
+                    },
+                    some(Goal.EnderLook(el)) => {
+                        if el.target >= 0 {
+                            out.push(el.target)
+                        }
+                        if let id = el.targeting.target_mob {
+                            out.push(id)
+                        }
+                    },
+                    some(Goal.Ranged(r)) => {
+                        if r.target >= 0 {
+                            out.push(r.target)
+                        }
+                    },
+                    some(Goal.FollowMob(fm)) => {
+                        if let id = fm.following {
+                            out.push(id)
+                        }
+                    },
+                    _ => {},
+                }
+            }
             return
         }
         for e in self.entries {
@@ -1996,14 +2040,49 @@ impl GoalSelector {
         }
     }
 
+    fn rebuild_masks(mut self) {
+        var et: u64 = 0u64
+        var rn: u64 = 0u64
+        var pn: u64 = 0u64
+        let n = self.entries.len().min(64usize)
+        for i in 0..n {
+            let bit = 1u64 << u64(i)
+            if self.entries[i].every_tick {
+                et |= bit
+            }
+            if self.entries[i].running {
+                rn |= bit
+            }
+            if let g = self.entries[i].goal {
+                if goal_has_pinned_prey(g) {
+                    pn |= bit
+                }
+            }
+        }
+        self.every_tick_mask = et
+        self.running_mask = rn
+        self.pinned_mask = pn
+    }
+
     /// `addGoal`, its flags and whether it ticks every tick, `requiresUpdateEveryTick`, as its
     /// kind sets them.
     pub fn add(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
-        self.maybe_kinds |= goal_kind_bit(goal)
+        let kb = goal_kind_bit(goal)
+        self.maybe_kinds |= kb
         // What plugins change of its type's goals, for a type they change only (CAL-1853).
         if self.edits != none {
             self.add_edited(priority, flags, every_tick, goal)
             return
+        }
+        let idx = self.entries.len()
+        if idx < 64 {
+            let bit = 1u64 << u64(idx)
+            if every_tick {
+                self.every_tick_mask |= bit
+            }
+            if kb & KIND_PINNED_PREY != 0 and goal_has_pinned_prey(goal) {
+                self.pinned_mask |= bit
+            }
         }
         self.entries.push(Wrapped { priority: priority, flags: flags, every_tick: every_tick, goal: some(goal) })
     }
@@ -2012,6 +2091,16 @@ impl GoalSelector {
     // never to start, one they move added at its new priority in its place.
     fn add_edited(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
         let (removed, moved) = edit_of(self.edits, goal, priority)
+        let idx = self.entries.len()
+        if idx < 64 {
+            let bit = 1u64 << u64(idx)
+            if every_tick {
+                self.every_tick_mask |= bit
+            }
+            if goal_has_pinned_prey(goal) {
+                self.pinned_mask |= bit
+            }
+        }
         var w = Wrapped { priority: priority, flags: flags, every_tick: every_tick, goal: some(goal) }
         if removed {
             w.flags |= FLAG_REMOVED
@@ -2044,6 +2133,10 @@ impl GoalSelector {
         }
         for a in added {
             self.maybe_kinds |= KIND_PLUGIN
+            let idx = self.entries.len()
+            if idx < 64 and a.every_tick {
+                self.every_tick_mask |= 1u64 << u64(idx)
+            }
             self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Goal.Plugin(a.goal)) })
         }
         return not added.is_empty()
@@ -2140,6 +2233,7 @@ impl GoalSelector {
             self.maybe_kinds |= KIND_PLUGIN
             self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Goal.Plugin(a.goal)) })
         }
+        self.rebuild_masks()
         return held
     }
 
@@ -2169,6 +2263,7 @@ impl GoalSelector {
         self.look_holder = shifted(self.look_holder, gone)
         self.jump_holder = shifted(self.jump_holder, gone)
         self.target_holder = shifted(self.target_holder, gone)
+        self.rebuild_masks()
         return at
     }
 
@@ -2199,6 +2294,7 @@ impl GoalSelector {
         self.look_holder = shifted(self.look_holder, gone)
         self.jump_holder = shifted(self.jump_holder, gone)
         self.target_holder = shifted(self.target_holder, gone)
+        self.rebuild_masks()
     }
 
     /// The goal added last made one no other may interrupt, `isInterruptable` false (CAL-201).
@@ -2250,6 +2346,9 @@ impl GoalSelector {
     }
 
     pub fn running(self, i: usize) -> bool {
+        if i < 64 {
+            return (self.running_mask & (1u64 << u64(i))) != 0u64
+        }
         return self.entries[i].running
     }
 
@@ -2288,9 +2387,20 @@ impl GoalSelector {
 
     pub fn set_running(mut self, i: usize, on: bool) {
         self.entries[i].running = on
+        if i < 64 {
+            let bit = 1u64 << u64(i)
+            if on {
+                self.running_mask |= bit
+            } else {
+                self.running_mask &= ~bit
+            }
+        }
     }
 
     pub fn every_tick(self, i: usize) -> bool {
+        if i < 64 {
+            return (self.every_tick_mask & (1u64 << u64(i))) != 0u64
+        }
         return self.entries[i].every_tick
     }
 
@@ -2406,6 +2516,9 @@ impl GoalSelector {
 
     /// The goal at `i`'s state, lent out to be worked on and given back with `put`.
     pub fn take(mut self, i: usize) -> Goal? {
+        if i < 64 {
+            self.pinned_mask &= ~(1u64 << u64(i))
+        }
         return self.entries[i].goal.take()
     }
 
@@ -2460,6 +2573,9 @@ impl GoalSelector {
         // goals again (CAL-1853).
         self.disabled = self.disabled & ~FLAG_REMOVED
         self.maybe_kinds = 0
+        self.every_tick_mask = 0u64
+        self.running_mask = 0u64
+        self.pinned_mask = 0u64
         self.emptied = true
     }
 
@@ -2500,6 +2616,7 @@ impl GoalSelector {
                 self.lock_at(k, h - 1)
             }
         }
+        self.rebuild_masks()
         let g = e.goal else return none
         return some((g.copy(), e.running))
     }
@@ -2518,7 +2635,16 @@ impl GoalSelector {
     }
 
     pub fn put(mut self, i: usize, g: own Goal) {
-        self.maybe_kinds |= goal_kind_bit(g)
+        let kb = goal_kind_bit(g)
+        self.maybe_kinds |= kb
+        if i < 64 {
+            let bit = 1u64 << u64(i)
+            if kb & KIND_PINNED_PREY != 0 and goal_has_pinned_prey(g) {
+                self.pinned_mask |= bit
+            } else {
+                self.pinned_mask &= ~bit
+            }
+        }
         self.entries[i].goal = some(g)
     }
 

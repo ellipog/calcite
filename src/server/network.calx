@@ -35,7 +35,7 @@ import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
-import protocol.codec.{Decoder, preframe_body, preframe_compressed, preframe_plain}
+import protocol.codec.{Decoder, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
@@ -3097,6 +3097,12 @@ struct DirtySee {
     has_sender_diff: bool = false
     sender_seq_from: u64 = 0
     sender_seq_to: u64 = 0
+    viewer_slot: usize = 0
+    single_chunk: i64 = i64.MIN
+    min_cx: i32 = i32.MIN
+    max_cx: i32 = i32.MAX
+    min_cz: i32 = i32.MIN
+    max_cz: i32 = i32.MAX
     old_x: f64 = 0.0
     old_z: f64 = 0.0
     new_x: f64 = 0.0
@@ -3154,9 +3160,21 @@ impl TrackSeeState {
         self.push_dirty_entry(DirtySee { id: id, is_player: is_player, force: true })
     }
 
-    fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, chunk: i64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender_gen: u64, sender_full_gen: u64, sender_change_seq: u64, slot: usize) {
+    fn note_player(mut self, tick: i32, sync_seq: u64, id: i32, x: f64, z: f64, chunk: i64, view: i32, spec: bool, cam_none: bool, in_w: bool, sender: ChunkSender, slot: usize) {
         self.roll_player_tick(tick)
-        if let prev = self.player_snap.get(id) {
+        let sender_gen = sender.gen
+        let sender_full_gen = sender.full_gen
+        let sender_change_seq = sender.change_seq
+        var push_mode: u8 = 0u8
+        var prev_seq: u64 = 0
+        var prev_chunk_changed = false
+        var prev_sender_seq_changed = false
+        var prev_sender_full_changed = false
+        var old_ax = 0.0
+        var old_az = 0.0
+        var found = false
+        if let prev = mut self.player_snap.find(id) {
+            found = true
             let non_pos_meta = prev.view != view or prev.spec != spec or prev.cam_none != cam_none or prev.in_world != in_w or prev.slot != slot
             let sender_changed = prev.sender_gen != sender_gen
             let sender_full_changed = sender_changed and (prev.sender_full_gen != sender_full_gen or view >= 33)
@@ -3192,28 +3210,71 @@ impl TrackSeeState {
                     }
                 }
             }
+            prev_seq = prev.sender_change_seq
+            prev_chunk_changed = chunk_changed
+            prev_sender_seq_changed = sender_seq_changed
+            prev_sender_full_changed = sender_full_changed
+            old_ax = ax
+            old_az = az
             if dirty {
-                if non_pos_meta {
-                    self.push_dirty(id, true)
-                } else {
-                    self.push_dirty_entry(DirtySee { id: id, is_player: true, force: false, same_chunk: not chunk_changed, has_sender_diff: sender_seq_changed, sender_seq_from: prev.sender_change_seq, sender_seq_to: sender_change_seq, old_x: ax, old_z: az, new_x: x, new_z: z, reach: view })
-                    if sender_full_changed {
-                        self.push_dirty_entry(DirtySee { id: id, is_player: true, force: true, viewer_only: true })
-                    }
-                }
+                push_mode = if non_pos_meta { 1u8 } else { 2u8 }
                 disp = 0.0
                 ax = x
                 az = z
             } else if sender_full_changed {
-                self.push_dirty_entry(DirtySee { id: id, is_player: true, force: true, viewer_only: true })
+                push_mode = 3u8
             } else if sender_seq_changed {
-                self.push_dirty_entry(DirtySee { id: id, is_player: true, force: false, viewer_only: true, has_sender_diff: true, sender_seq_from: prev.sender_change_seq, sender_seq_to: sender_change_seq })
+                push_mode = 4u8
             }
-            let keep_sync = if sync_seq != 0 { sync_seq } else { prev.seen_sync }
-            self.player_snap.insert(id, PlayerSnap { x: x, z: z, anchor_x: ax, anchor_z: az, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, sender_full_gen: sender_full_gen, sender_change_seq: sender_change_seq, slot: slot, tick_id: tick, tick_disp: disp, seen_sync: keep_sync })
-        } else {
+            prev.x = x
+            prev.z = z
+            prev.anchor_x = ax
+            prev.anchor_z = az
+            prev.chunk = chunk
+            prev.view = view
+            prev.spec = spec
+            prev.cam_none = cam_none
+            prev.in_world = in_w
+            prev.sender_gen = sender_gen
+            prev.sender_full_gen = sender_full_gen
+            prev.sender_change_seq = sender_change_seq
+            prev.slot = slot
+            prev.tick_id = tick
+            prev.tick_disp = disp
+            if sync_seq != 0 {
+                prev.seen_sync = sync_seq
+            }
+        }
+        if not found {
             self.player_snap.insert(id, PlayerSnap { x: x, z: z, anchor_x: x, anchor_z: z, chunk: chunk, view: view, spec: spec, cam_none: cam_none, in_world: in_w, sender_gen: sender_gen, sender_full_gen: sender_full_gen, sender_change_seq: sender_change_seq, slot: slot, tick_id: tick, tick_disp: 0.0, seen_sync: sync_seq })
             self.push_dirty(id, true)
+            return
+        }
+        if push_mode == 1u8 {
+            self.push_dirty(id, true)
+        } else if push_mode == 2u8 {
+            var sc = i64.MIN
+            var mn_cx = i32.MIN
+            var mx_cx = i32.MAX
+            var mn_cz = i32.MIN
+            var mx_cz = i32.MAX
+            if prev_sender_seq_changed {
+                let (s, x0, x1, z0, z1) = sender.changed_bounds(prev_seq, sender_change_seq)
+                sc = s
+                mn_cx = x0
+                mx_cx = x1
+                mn_cz = z0
+                mx_cz = z1
+            }
+            self.push_dirty_entry(DirtySee { id: id, is_player: true, force: false, same_chunk: not prev_chunk_changed, has_sender_diff: prev_sender_seq_changed, sender_seq_from: prev_seq, sender_seq_to: sender_change_seq, viewer_slot: slot, single_chunk: sc, min_cx: mn_cx, max_cx: mx_cx, min_cz: mn_cz, max_cz: mx_cz, old_x: old_ax, old_z: old_az, new_x: x, new_z: z, reach: view })
+            if prev_sender_full_changed {
+                self.push_dirty_entry(DirtySee { id: id, is_player: true, force: true, viewer_only: true })
+            }
+        } else if push_mode == 3u8 {
+            self.push_dirty_entry(DirtySee { id: id, is_player: true, force: true, viewer_only: true })
+        } else if push_mode == 4u8 {
+            let (sc, mn_cx, mx_cx, mn_cz, mx_cz) = sender.changed_bounds(prev_seq, sender_change_seq)
+            self.push_dirty_entry(DirtySee { id: id, is_player: true, force: false, viewer_only: true, has_sender_diff: true, sender_seq_from: prev_seq, sender_seq_to: sender_change_seq, viewer_slot: slot, single_chunk: sc, min_cx: mn_cx, max_cx: mx_cx, min_cz: mn_cz, max_cz: mx_cz })
         }
     }
 }
@@ -6553,6 +6614,7 @@ pub struct Network {
     ahead_lanes: List<AheadLane> = List<AheadLane>()
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
+    fanout_buf: List<u8>? = some(List<u8>())
     map_loans_active: usize = 0
     cached_tnt_block: (u32, Tag)? = none
     item_facts: BodyFacts? = none
@@ -18143,9 +18205,12 @@ impl Network {
         // `onMove`: into the section they're in now, last there, where they're among the level's
         // entities (CAL-190).
         if not con.player.removed and ((was_bx >> 4) != (now_bx >> 4) or (was_by >> 4) != (now_by >> 4) or (was_bz >> 4) != (now_bz >> 4)) {
-            var moving = self.take_entities(con.player.dim)
-            moving.list.move_player(con.player.entity_id, con.player.x, con.player.y, con.player.z)
-            self.put_entities_inner(con.player.dim, moving, false)
+            let md = con.player.dim
+            if md < self.entities.len() {
+                if let moving = mut self.entities[md] {
+                    moving.list.move_player(con.player.entity_id, con.player.x, con.player.y, con.player.z)
+                }
+            }
         }
         let d = con.player.dim
         self.note_player_tracking(con)
@@ -18202,13 +18267,22 @@ impl Network {
                         }
                     }
                     if try_step {
-                        var es = self.take_entities(d)
-                        let fast = es.waypoints.value.step_block_fast_view(con.player.entity_id, now_bx, now_by, now_bz, con.player.center_x, con.player.center_z, con.player.view, tx, rx, spec, false, multi_icon)
-                        if let (receivers, op, body) = fast {
-                            self.put_entities_inner(d, es, false)
-                            if not receivers.is_empty() {
-                                let packet = encode_play(ClientboundWaypoint { operation: op, body: body })
-                                self.send_to_seen(receivers, packet)
+                        var step_hit = false
+                        var step_receivers = List<i32>()
+                        var step_packet = List<u8>()
+                        if let es_mut = mut self.entities[d] {
+                            let fast = es_mut.waypoints.value.step_block_fast_view(con.player.entity_id, now_bx, now_by, now_bz, con.player.center_x, con.player.center_z, con.player.view, tx, rx, spec, false, multi_icon)
+                            if let (receivers, op, body) = fast {
+                                step_hit = true
+                                if not receivers.is_empty() {
+                                    step_receivers = receivers
+                                    step_packet = encode_play(ClientboundWaypoint { operation: op, body: body })
+                                }
+                            }
+                        }
+                        if step_hit {
+                            if not step_receivers.is_empty() {
+                                self.send_to_seen(step_receivers, step_packet)
                             }
                             return true
                         }
@@ -18226,6 +18300,7 @@ impl Network {
                                 },
                             }
                             let me_view = PeerView { x: con.player.x, y: con.player.y, z: con.player.z, center_x: con.player.center_x, center_z: con.player.center_z, view: con.player.view }
+                            var es = self.take_entities(d)
                             var batches = List<ToldBatch>()
                             let done = es.waypoints.value.update_moved_fast(con.player.entity_id, me_view, uuid, style, color, tx, rx, spec, false, d, self, mut batches)
                             self.put_entities_inner(d, es, false)
@@ -18233,8 +18308,6 @@ impl Network {
                                 self.tell_waypoint_batches(batches, mut con)
                                 return true
                             }
-                        } else {
-                            self.put_entities_inner(d, es, false)
                         }
                     } else if self.pairs_held != some(d) {
                         let (style, own_color) = icon_of(con)
@@ -19861,7 +19934,7 @@ impl Network {
         let r2 = range * range
         var fan: Fanout? = none
         if self.push_grid_active and self.push_grid_dim == d and not self.net_hooks.active() and self.driver.value == none {
-            if self.push_grid_has_cells and range <= 128.0 {
+            if self.push_grid_has_cells and range <= 48.0 {
                 let pad = range + 4.0
                 let min_cx = i32.saturate(((x - pad) / 16.0).floor())
                 let max_cx = i32.saturate(((x + pad) / 16.0).floor())
@@ -19872,14 +19945,16 @@ impl Network {
                     var cz = min_cz
                     while cz <= max_cz {
                         let key = ChunkPos { x: cx, z: cz }.pack()
-                        let candidates = if let bucket = self.push_grid_cells.find(key) { bucket.copy() } else { List<usize>() }
-                        for i in candidates {
-                            if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) {
-                                if fan == none {
-                                    fan = some(self.fanout_of(packet))
-                                }
-                                if let f = mut fan {
-                                    self.send_fanout_slot(i, mut f, packet)
+                        let candidates = if let bucket = self.push_grid_cells.find(key) { some(bucket.copy()) } else { none }
+                        if let list = candidates {
+                            for i in list {
+                                if self.slot_in_hear_range(i, d, x, y, z, r2, except, centered) {
+                                    if fan == none {
+                                        fan = some(self.fanout_of(packet))
+                                    }
+                                    if let f = mut fan {
+                                        self.send_fanout_slot(i, mut f, packet)
+                                    }
                                 }
                             }
                         }
@@ -64783,7 +64858,7 @@ impl Network {
         if con.phase != Phase.Play or con.gone {
             return
         }
-        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.player.sender.full_gen, con.player.sender.change_seq, con.conn.slot())
+        state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
     }
 
     fn sync_see_snapshots(mut self, d: usize, con: Connection) {
@@ -64917,7 +64992,7 @@ impl Network {
                     let seq = state_box.value.player_sync_seq
                     var present: usize = 0
                     if con.phase == Phase.Play and not con.gone and con.player.dim == d {
-                        state_box.value.note_player(self.ticks, seq, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.player.sender.full_gen, con.player.sender.change_seq, con.conn.slot())
+                        state_box.value.note_player(self.ticks, seq, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
                         present += 1
                     }
                     let my_slot = con.conn.slot()
@@ -64929,7 +65004,7 @@ impl Network {
                         if c.phase != Phase.Play or c.gone or c.player.dim != d {
                             continue
                         }
-                        state_box.value.note_player(self.ticks, seq, c.player.entity_id, c.player.x, c.player.z, ChunkPos.containing(c.player.x, c.player.z).pack(), c.player.view, c.player.mode == GameType.Spectator, c.player.camera == none, in_world(c), c.player.sender.gen, c.player.sender.full_gen, c.player.sender.change_seq, slot)
+                        state_box.value.note_player(self.ticks, seq, c.player.entity_id, c.player.x, c.player.z, ChunkPos.containing(c.player.x, c.player.z).pack(), c.player.view, c.player.mode == GameType.Spectator, c.player.camera == none, in_world(c), c.player.sender, slot)
                         present += 1
                     }
                     if present != state_box.value.player_snap.len() {
@@ -64947,7 +65022,7 @@ impl Network {
                     state_box.value.player_sync_tick = self.ticks
                     state_box.value.player_sync_epoch = self.player_state_epoch
                 } else if con.phase == Phase.Play and not con.gone and con.player.dim == d {
-                    state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender.gen, con.player.sender.full_gen, con.player.sender.change_seq, con.conn.slot())
+                    state_box.value.note_player(self.ticks, 0, con.player.entity_id, con.player.x, con.player.z, ChunkPos.containing(con.player.x, con.player.z).pack(), con.player.view, con.player.mode == GameType.Spectator, con.player.camera == none, in_world(con), con.player.sender, con.conn.slot())
                 }
             }
         }
@@ -65059,7 +65134,9 @@ impl Network {
                             let dirty_floor = state_box.value.dirty_floor()
                             if let taken_cache = con.player.see_cache.take() {
                                 var cache_box = taken_cache
-                                var me_chunk_changed = cache_box.value.me_chunk != me_chunk
+                                let old_me_chunk = cache_box.value.me_chunk
+                                var me_chunk_changed = old_me_chunk != me_chunk
+                                var me_chunk_vis_dirty = false
                                 var meta_ok = cache_box.value.dim == d and cache_box.value.me_id == me_id and cache_box.value.me_tracked == me_tracked and cache_box.value.me_riders == me_riders and cache_box.value.me_in_world == me_in_world and cache_box.value.me_view == me_view and cache_box.value.me_spec == me_spec and cache_box.value.me_cam_none == me_cam_none and cache_box.value.me_sender_full_gen == me_sender_full_gen and cache_box.value.pct == pct and cache_box.value.vis_reset_gen == state_box.value.vis_reset_gen and cache_box.value.dirty_seq >= dirty_floor
                                 if meta_ok {
                                     cache_box.value.scratch_chunks.clear()
@@ -65069,8 +65146,9 @@ impl Network {
                                     if meta_ok and cache_box.value.me_sender_change_seq != me_sender_change_seq {
                                         meta_ok = con.player.sender.changed_chunks_since(cache_box.value.me_sender_change_seq, mut cache_box.value.scratch_chunks)
                                     }
-                                    if meta_ok and not me_chunk_changed and not cache_box.value.scratch_chunks.is_empty() and cache_box.value.scratch_chunks.contains(me_chunk) {
+                                    if meta_ok and not cache_box.value.scratch_chunks.is_empty() and cache_box.value.scratch_chunks.contains(me_chunk) {
                                         me_chunk_changed = true
+                                        me_chunk_vis_dirty = true
                                     }
                                 }
                                 if meta_ok {
@@ -65131,10 +65209,25 @@ impl Network {
                                             cache_box.value.scratch_dwp.clear()
                                             cache_box.value.scratch_dwv.clear()
                                             if me_chunk_changed and me_tracked {
+                                                let old_me_pos = ChunkPos { x: i32.wrap(old_me_chunk), z: i32.wrap(old_me_chunk >> 32) }
                                                 for vslot in self.level_slots(d) {
                                                     let vc = self.connections[vslot] else continue
                                                     let vid = vc.player.entity_id
                                                     if vid != me_id {
+                                                        if not me_chunk_vis_dirty {
+                                                            let has_old = vc.player.sender.has(old_me_pos)
+                                                            let has_new = vc.player.sender.has(me_chunk_pos)
+                                                            if has_old and has_new {
+                                                                continue
+                                                            }
+                                                            if not has_old and not has_new {
+                                                                let in_old = vc.player.sender.sees(old_me_pos) and vc.player.sender.near(old_me_pos)
+                                                                let in_new = vc.player.sender.sees(me_chunk_pos) and vc.player.sender.near(me_chunk_pos)
+                                                                if not in_old and not in_new {
+                                                                    continue
+                                                                }
+                                                            }
+                                                        }
                                                         cache_box.value.scratch_extra_v.push(vid)
                                                         if need_watch_v and cache_box.value.watch_viewers_set.contains(vid) {
                                                             cache_box.value.scratch_dwv.push(vid)
@@ -65241,10 +65334,33 @@ impl Network {
                                                             continue
                                                         }
                                                         if not entry.force {
-                                                            let vslot = self.slot_of_entity(did) else continue
-                                                            let vcon = self.connections[vslot] else continue
-                                                            if not vcon.player.sender.chunk_changed_in_range(entry.sender_seq_from, entry.sender_seq_to, me_chunk) {
-                                                                continue
+                                                            if entry.single_chunk != i64.MIN {
+                                                                if entry.single_chunk != me_chunk {
+                                                                    continue
+                                                                }
+                                                            } else {
+                                                                if me_chunk_pos.x < entry.min_cx or me_chunk_pos.x > entry.max_cx or me_chunk_pos.z < entry.min_cz or me_chunk_pos.z > entry.max_cz {
+                                                                    continue
+                                                                }
+                                                                let vslot = entry.viewer_slot
+                                                                var matched = false
+                                                                if vslot < self.connections.len() {
+                                                                    if let vc = self.connections[vslot] {
+                                                                        if vc.player.entity_id == did {
+                                                                            matched = true
+                                                                            if not vc.player.sender.chunk_changed_in_range(entry.sender_seq_from, entry.sender_seq_to, me_chunk) {
+                                                                                continue
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if not matched {
+                                                                    let found_slot = self.slot_of_entity(did) else continue
+                                                                    let vcon = self.connections[found_slot] else continue
+                                                                    if not vcon.player.sender.chunk_changed_in_range(entry.sender_seq_from, entry.sender_seq_to, me_chunk) {
+                                                                        continue
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                         if use_stamps and did >= 0 and did < 65536 {
@@ -65293,10 +65409,29 @@ impl Network {
                                                                 }
                                                             }
                                                             if not want_v and entry.has_sender_diff and me_tracked and not me_chunk_changed {
-                                                                if let vslot = self.slot_of_entity(did) {
-                                                                    if let vcon = self.connections[vslot] {
-                                                                        if vcon.player.sender.chunk_changed_in_range(entry.sender_seq_from, entry.sender_seq_to, me_chunk) {
-                                                                            want_v = true
+                                                                if entry.single_chunk != i64.MIN {
+                                                                    if entry.single_chunk == me_chunk {
+                                                                        want_v = true
+                                                                    }
+                                                                } else if me_chunk_pos.x >= entry.min_cx and me_chunk_pos.x <= entry.max_cx and me_chunk_pos.z >= entry.min_cz and me_chunk_pos.z <= entry.max_cz {
+                                                                    var matched = false
+                                                                    if entry.viewer_slot < self.connections.len() {
+                                                                        if let vc = self.connections[entry.viewer_slot] {
+                                                                            if vc.player.entity_id == did {
+                                                                                matched = true
+                                                                                if vc.player.sender.chunk_changed_in_range(entry.sender_seq_from, entry.sender_seq_to, me_chunk) {
+                                                                                    want_v = true
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if not matched {
+                                                                        if let vslot = self.slot_of_entity(did) {
+                                                                            if let vcon = self.connections[vslot] {
+                                                                                if vcon.player.sender.chunk_changed_in_range(entry.sender_seq_from, entry.sender_seq_to, me_chunk) {
+                                                                                    want_v = true
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
@@ -66233,9 +66368,11 @@ impl Network {
                 }
             },
             4u8 => {
-                if let mb = es.list.lend_mob(id) {
-                    self.living_seen(mut tr, mb.living, mut con)
-                    es.list.give_back_mob(mb)
+                if let bx = es.list.lend_mob_box(id) {
+                    if let Entity.Mob(mb) = bx.value {
+                        self.living_seen(mut tr, mb.living, mut con)
+                    }
+                    es.list.give_back_mob_box(bx)
                 }
             },
             5u8 => {
@@ -67410,54 +67547,62 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        var fan = self.fanout_of(packet)
-        if self.dry == none and not fan.global_slow and fan.link_live and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition {
-            if let f = fan.framed.take() {
-                let threshold = fan.threshold
-                let pid = fan.pid
-                let fake_add = fan.fake_add
-                let can_fake = packet_can_fake(pid, fake_add)
-                let n = tr.seen_by.len()
-                let conns_len = self.connections.len()
-                var fallbacks = List<i32>()
-                for i in 0..n {
-                    let id = tr.seen_by[i]
-                    let cached = tr.seen_slots[i]
-                    var handled = false
-                    var list_conn: Conn? = none
-                    if cached < conns_len {
-                        if let c = mut self.connections[cached] {
-                            if c.player.entity_id == id and in_world(c) {
-                                if c.gone or c.closing {
-                                    handled = true
-                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
-                                    c.last_sent = (State.Play, pid)
-                                    if c.out.push_preframed_wire(f, threshold) {
-                                        if not c.listed {
-                                            c.listed = true
-                                            list_conn = some(c.conn)
-                                        }
+        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test {
+            let pid = leading_varint(packet)
+            if pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
+                let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
+                var f = self.fanout_buf.take() ?? List<u8>()
+                f.clear()
+                if preframe_plain_into(packet, threshold, mut f) {
+                    let fake_add = spawns_fake_id(pid, packet)
+                    let can_fake = packet_can_fake(pid, fake_add)
+                    let n = tr.seen_by.len()
+                    let conns_len = self.connections.len()
+                    var fallbacks = List<i32>()
+                    for i in 0..n {
+                        let id = tr.seen_by[i]
+                        let cached = tr.seen_slots[i]
+                        var handled = false
+                        var list_conn: Conn? = none
+                        if cached < conns_len {
+                            if let c = mut self.connections[cached] {
+                                if c.player.entity_id == id and in_world(c) {
+                                    if c.gone or c.closing {
                                         handled = true
+                                    } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
+                                        c.last_sent = (State.Play, pid)
+                                        if c.out.push_preframed_wire(f, threshold) {
+                                            if not c.listed {
+                                                c.listed = true
+                                                list_conn = some(c.conn)
+                                            }
+                                            handled = true
+                                        }
                                     }
                                 }
                             }
                         }
+                        if let fc = list_conn {
+                            self.to_flush.push(fc)
+                        }
+                        if not handled {
+                            fallbacks.push(id)
+                        }
                     }
-                    if let fc = list_conn {
-                        self.to_flush.push(fc)
+                    self.fanout_buf = some(f)
+                    if not fallbacks.is_empty() {
+                        var fan = self.fanout_of(packet)
+                        for id in fallbacks {
+                            let slot = self.slot_of_entity(id) else continue
+                            self.send_fanout_slot(slot, mut fan, packet)
+                        }
                     }
-                    if not handled {
-                        fallbacks.push(id)
-                    }
+                    return
                 }
-                fan.framed = some(f)
-                for id in fallbacks {
-                    let slot = self.slot_of_entity(id) else continue
-                    self.send_fanout_slot(slot, mut fan, packet)
-                }
-                return
+                self.fanout_buf = some(f)
             }
         }
+        var fan = self.fanout_of(packet)
         for i in 0..tr.seen_by.len() {
             let id = tr.seen_by[i]
             let cached = tr.seen_slots[i]
@@ -67475,38 +67620,41 @@ impl Network {
         if seen.is_empty() {
             return
         }
-        var fan = self.fanout_of(packet)
-        if self.dry == none and not fan.global_slow and fan.link_live and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition {
-            if let f = fan.framed.take() {
-                let threshold = fan.threshold
-                let pid = fan.pid
-                let fake_add = fan.fake_add
-                let can_fake = packet_can_fake(pid, fake_add)
-                let fast_len = self.entity_slot_fast.len()
-                let conns_len = self.connections.len()
-                var fallbacks = List<i32>()
-                for p in seen {
-                    var handled = false
-                    var list_conn: Conn? = none
-                    if p >= 0 {
-                        let idx = usize.wrap(p)
-                        if idx < fast_len {
-                            let s1 = self.entity_slot_fast[idx]
-                            if s1 > 0usize {
-                                let slot = s1 - 1usize
-                                if slot < conns_len {
-                                    if let c = mut self.connections[slot] {
-                                        if c.player.entity_id == p and in_world(c) {
-                                            if c.gone or c.closing {
-                                                handled = true
-                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
-                                                c.last_sent = (State.Play, pid)
-                                                if c.out.push_preframed_wire(f, threshold) {
-                                                    if not c.listed {
-                                                        c.listed = true
-                                                        list_conn = some(c.conn)
-                                                    }
+        if self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test {
+            let pid = leading_varint(packet)
+            if pid != ClientboundBossEvent.id(State.Play) and pid != ClientboundStartConfiguration.id(State.Play) and unwritable(packet) == none and not filter_metadata(self.packet_items, State.Play, pid) {
+                let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
+                var f = self.fanout_buf.take() ?? List<u8>()
+                f.clear()
+                if preframe_plain_into(packet, threshold, mut f) {
+                    let fake_add = spawns_fake_id(pid, packet)
+                    let can_fake = packet_can_fake(pid, fake_add)
+                    let fast_len = self.entity_slot_fast.len()
+                    let conns_len = self.connections.len()
+                    var fallbacks = List<i32>()
+                    for p in seen {
+                        var handled = false
+                        var list_conn: Conn? = none
+                        if p >= 0 {
+                            let idx = usize.wrap(p)
+                            if idx < fast_len {
+                                let s1 = self.entity_slot_fast[idx]
+                                if s1 > 0usize {
+                                    let slot = s1 - 1usize
+                                    if slot < conns_len {
+                                        if let c = mut self.connections[slot] {
+                                            if c.player.entity_id == p and in_world(c) {
+                                                if c.gone or c.closing {
                                                     handled = true
+                                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and (not can_fake or not faked_packet(c, pid, fake_add)) {
+                                                    c.last_sent = (State.Play, pid)
+                                                    if c.out.push_preframed_wire(f, threshold) {
+                                                        if not c.listed {
+                                                            c.listed = true
+                                                            list_conn = some(c.conn)
+                                                        }
+                                                        handled = true
+                                                    }
                                                 }
                                             }
                                         }
@@ -67514,22 +67662,27 @@ impl Network {
                                 }
                             }
                         }
+                        if let fc = list_conn {
+                            self.to_flush.push(fc)
+                        }
+                        if not handled {
+                            fallbacks.push(p)
+                        }
                     }
-                    if let fc = list_conn {
-                        self.to_flush.push(fc)
+                    self.fanout_buf = some(f)
+                    if not fallbacks.is_empty() {
+                        var fan = self.fanout_of(packet)
+                        for p in fallbacks {
+                            let slot = self.slot_of_entity(p) else continue
+                            self.send_fanout_slot(slot, mut fan, packet)
+                        }
                     }
-                    if not handled {
-                        fallbacks.push(p)
-                    }
+                    return
                 }
-                fan.framed = some(f)
-                for p in fallbacks {
-                    let slot = self.slot_of_entity(p) else continue
-                    self.send_fanout_slot(slot, mut fan, packet)
-                }
-                return
+                self.fanout_buf = some(f)
             }
         }
+        var fan = self.fanout_of(packet)
         for p in seen {
             let slot = self.slot_of_entity(p) else continue
             self.send_fanout_slot(slot, mut fan, packet)
@@ -71511,10 +71664,14 @@ impl Network {
             if let tr = es.trackers.remove(id) {
                 removed.push((id, tr))
             }
-            if let mb = es.list.lend_mob(id) {
-                var mob = mb
-                mob.living.listener_removed()
-                es.list.give_back_mob(mob)
+            if let lent = es.list.lend_mob_box(id) {
+                var bx = lent
+                if let e = mut bx.value {
+                    if let Entity.Mob(mob) = mut e {
+                        mob.living.listener_removed()
+                    }
+                }
+                es.list.give_back_mob_box(bx)
                 gone_listeners.insert(id)
             }
         }
@@ -71542,10 +71699,14 @@ impl Network {
         _ = es.track_remove(id)
         let dropped = es.trackers.remove(id)
         var had_mob = false
-        if let mb = es.list.lend_mob(id) {
-            var mob = mb
-            mob.living.listener_removed()
-            es.list.give_back_mob(mob)
+        if let lent = es.list.lend_mob_box(id) {
+            var bx = lent
+            if let e = mut bx.value {
+                if let Entity.Mob(mob) = mut e {
+                    mob.living.listener_removed()
+                }
+            }
+            es.list.give_back_mob_box(bx)
             had_mob = true
         }
         self.put_entities(d, es)
@@ -71585,15 +71746,19 @@ impl Network {
             es.list.give_back_stand(a)
             return some(tr)
         }
-        if let mb = es.list.lend_mob(id) {
-            var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
-            tr.range = mb.tracking_range()
-            tr.interval = mb.update_interval()
-            tr.deltas = mb.species != BAT and mb.species != WITHER_BOSS
-            tr.bar = mb.living.body.bar
-            tr.no_steps = mb.species == SHULKER
-            es.list.give_back_mob(mb)
-            return some(tr)
+        if let bx = es.list.lend_mob_box(id) {
+            var out: Tracker? = none
+            if let Entity.Mob(mb) = bx.value {
+                var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
+                tr.range = mb.tracking_range()
+                tr.interval = mb.update_interval()
+                tr.deltas = mb.species != BAT and mb.species != WITHER_BOSS
+                tr.bar = mb.living.body.bar
+                tr.no_steps = mb.species == SHULKER
+                out = some(tr)
+            }
+            es.list.give_back_mob_box(bx)
+            return out
         }
         if let a = es.list.lend_arrow(id) {
             let tr = Tracker.of_arrow(a.body, a.data.pack_non_default())
@@ -99569,7 +99734,11 @@ impl Network {
         }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
-        self.flush()
+        if self.in_tick_now() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() {
+            self.flush_non_raw()
+        } else {
+            self.flush()
+        }
     }
 
     // A task of the server's begun, a command a player sent or RCON's, each of which vanilla runs
@@ -122380,13 +122549,20 @@ impl Network {
     // `aiStep`.
     fn mob_equipment_located(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
-        let lent = all.list.lend_mob(id) else return all
-        var mob = lent
-        let species = mob.species
-        let worn = mob.living.equipment.copy()
-        let seen = mob.located_worn.copy()
-        mob.located_worn = worn.copy()
-        all.list.give_back_mob(mob)
+        let lent = all.list.lend_mob_box(id) else return all
+        var bx = lent
+        var species = -1
+        var worn = List<Tag?>()
+        var seen = List<Tag?>()
+        if let e = mut bx.value {
+            if let Entity.Mob(mob) = mut e {
+                species = mob.species
+                worn = mob.living.equipment.copy()
+                seen = mob.located_worn.copy()
+                mob.located_worn = worn.copy()
+            }
+        }
+        all.list.give_back_mob_box(bx)
         let is_sulfur = species == SULFUR_CUBE
         if not is_sulfur and not self.any_enchanted(worn.copy()) and not self.any_enchanted(seen.copy()) {
             return all
@@ -137079,6 +137255,54 @@ impl Network {
             }
         }
         self.to_flush.clear()
+        self.keep_compressed()
+    }
+
+    // Dispatches only connections that have non-raw steps, compression, flush_now, or closing
+    // state; pure inline `raw_buf` connections stay listed in `to_flush` for tick-end
+    // `flush_by_joining`, avoiding a duplicate mid-tick socket flush via `read_arrived`'s pump.
+    fn flush_non_raw(mut self) {
+        self.apply_virtual_ops()
+        if not self.rider_pending.is_empty() {
+            for slot in 0..self.connections.len() {
+                var con = self.connections[slot].take() else continue
+                self.send_rider_pending(mut con)
+                self.connections[slot] = some(con)
+            }
+        }
+        var kept = List<Conn>()
+        var i: usize = 0
+        while i < self.to_flush.len() {
+            let c = self.to_flush[i]
+            i += 1
+            if not self.owns(c) {
+                continue
+            }
+            let slot = c.slot()
+            var problems = List<String>()
+            var panicked = false
+            var deferred = false
+            if let con = mut self.connections[slot] {
+                if not con.listed {
+                    continue
+                }
+                if con.out.deferrable_raw() {
+                    deferred = true
+                } else {
+                    con.listed = false
+                    self.sending.dispatch(c, mut con.out, mut problems, self.link)
+                    panicked = con.out.panicked != none
+                }
+            }
+            if deferred {
+                kept.push(c)
+            } else if panicked or not problems.is_empty() {
+                var con = self.connections[slot].take() else continue
+                self.failed(mut con, problems)
+                self.connections[slot] = some(con)
+            }
+        }
+        self.to_flush = kept
         self.keep_compressed()
     }
 

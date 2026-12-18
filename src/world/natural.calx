@@ -2551,6 +2551,10 @@ pub struct SpawnPlayerIndex {
     grid_offsets: List<usize> = List<usize>()
     grid_players: List<ActivePlayer> = List<ActivePlayer>()
     grid_bvh_idx: List<usize> = List<usize>()
+    near24_active: bool = false
+    near24_ox: i32 = 0
+    near24_oz: i32 = 0
+    near24_bits: List<u64> = List<u64>()
 }
 
 impl SpawnPlayerIndex {
@@ -2603,19 +2607,56 @@ impl SpawnPlayerIndex {
         var grid_offsets = List<usize>()
         var grid_players = List<ActivePlayer>()
         var grid_bvh_idx = List<usize>()
+        var near24_active = false
+        var near24_ox = 0
+        var near24_oz = 0
+        var near24_bits = List<u64>()
         if all_ok and active_len > PLAYER_BVH_THRESHOLD {
+            var mn_pcx = i32.MAX
+            var mx_pcx = i32.MIN
+            var mn_pcz = i32.MAX
+            var mx_pcz = i32.MIN
             var mn_cx = i32.MAX
             var mx_cx = i32.MIN
             var mn_cz = i32.MAX
             var mx_cz = i32.MIN
             for i in 0..active_len {
                 let p = active[i]
-                let cx = i32.saturate(p.x.floor()) >> 5
-                let cz = i32.saturate(p.z.floor()) >> 5
+                let bx = i32.saturate(p.x.floor())
+                let bz = i32.saturate(p.z.floor())
+                let pcx = bx >> 4
+                let pcz = bz >> 4
+                if pcx < mn_pcx { mn_pcx = pcx }
+                if pcx > mx_pcx { mx_pcx = pcx }
+                if pcz < mn_pcz { mn_pcz = pcz }
+                if pcz > mx_pcz { mx_pcz = pcz }
+                let cx = bx >> 5
+                let cz = bz >> 5
                 if cx < mn_cx { mn_cx = cx }
                 if cx > mx_cx { mx_cx = cx }
                 if cz < mn_cz { mn_cz = cz }
                 if cz > mx_cz { mx_cz = cz }
+            }
+            if mx_pcx - mn_pcx <= 59 and mx_pcz - mn_pcz <= 59 {
+                near24_active = true
+                near24_ox = mn_pcx - 2
+                near24_oz = mn_pcz - 2
+                near24_bits.reserve(64usize)
+                for _ in 0..64usize {
+                    near24_bits.push(0u64)
+                }
+                for i in 0..active_len {
+                    let p = active[i]
+                    let pcx = i32.saturate(p.x.floor()) >> 4
+                    let pcz = i32.saturate(p.z.floor()) >> 4
+                    let row_mask = 0x1Fu64 << u64.wrap(pcx - mn_pcx)
+                    let base_z = usize.wrap(pcz - mn_pcz)
+                    near24_bits[base_z] |= row_mask
+                    near24_bits[base_z + 1usize] |= row_mask
+                    near24_bits[base_z + 2usize] |= row_mask
+                    near24_bits[base_z + 3usize] |= row_mask
+                    near24_bits[base_z + 4usize] |= row_mask
+                }
             }
             let gw = mx_cx - mn_cx + 1
             let gh = mx_cz - mn_cz + 1
@@ -2683,6 +2724,10 @@ impl SpawnPlayerIndex {
             grid_offsets: grid_offsets,
             grid_players: grid_players,
             grid_bvh_idx: grid_bvh_idx,
+            near24_active: near24_active,
+            near24_ox: near24_ox,
+            near24_oz: near24_oz,
+            near24_bits: near24_bits,
         }
     }
 
@@ -2790,6 +2835,16 @@ impl SpawnPlayerIndex {
                 let dz = hp.z - z
                 if dx * dx + dy * dy + dz * dz <= 576.0 {
                     return true
+                }
+            }
+            if self.near24_active and player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z) {
+                let rx = (i32.saturate(x.floor()) >> 4) - self.near24_ox
+                let rz = (i32.saturate(z.floor()) >> 4) - self.near24_oz
+                if rx < 0 or rx >= 64 or rz < 0 or rz >= 64 {
+                    return false
+                }
+                if (self.near24_bits.as_ptr().add(usize.wrap(rz)).read() & (1u64 << u64.wrap(rx))) == 0u64 {
+                    return false
                 }
             }
             if self.grid_active and player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z) {
@@ -3626,21 +3681,29 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 }
             }
             if not got_d {
-                if place.hint_player_dist_sq(player_hint, fx, fy, fz) <= 576.0 {
+                let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
+                if dh <= 576.0 {
                     continue
                 }
-                let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
-                d = d_exact
-                if place.player_index != none {
-                    let d_root = d_exact.sqrt()
-                    let r_safe = d_root - 24.0 - 1.0e-6
-                    if r_safe > 0.0 {
-                        safe.valid = true
-                        safe.x = fx
-                        safe.y = fy
-                        safe.z = fz
-                        safe.d_root = d_root
-                        safe.r_sq = r_safe * r_safe
+                if dh <= cat_far_sq and place.player_index != none {
+                    if place.any_player_within_24(fx, fy, fz, mut player_hint) {
+                        continue
+                    }
+                    d = dh
+                } else {
+                    let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
+                    d = d_exact
+                    if place.player_index != none {
+                        let d_root = d_exact.sqrt()
+                        let r_safe = d_root - 24.0 - 1.0e-6
+                        if r_safe > 0.0 {
+                            safe.valid = true
+                            safe.x = fx
+                            safe.y = fy
+                            safe.z = fz
+                            safe.d_root = d_root
+                            safe.r_sq = r_safe * r_safe
+                        }
                     }
                 }
             }
@@ -3825,21 +3888,29 @@ fn spawn_category_for_position_limited<L: SpawnLevel + CollisionBlocks, M: MobMa
                 }
             }
             if not got_d {
-                if place.hint_player_dist_sq(player_hint, fx, fy, fz) <= 576.0 {
+                let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
+                if dh <= 576.0 {
                     continue
                 }
-                let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
-                d = d_exact
-                if place.player_index != none {
-                    let d_root = d_exact.sqrt()
-                    let r_safe = d_root - 24.0 - 1.0e-6
-                    if r_safe > 0.0 {
-                        safe.valid = true
-                        safe.x = fx
-                        safe.y = fy
-                        safe.z = fz
-                        safe.d_root = d_root
-                        safe.r_sq = r_safe * r_safe
+                if dh <= cat_far_sq and place.player_index != none {
+                    if place.any_player_within_24(fx, fy, fz, mut player_hint) {
+                        continue
+                    }
+                    d = dh
+                } else {
+                    let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
+                    d = d_exact
+                    if place.player_index != none {
+                        let d_root = d_exact.sqrt()
+                        let r_safe = d_root - 24.0 - 1.0e-6
+                        if r_safe > 0.0 {
+                            safe.valid = true
+                            safe.x = fx
+                            safe.y = fy
+                            safe.z = fz
+                            safe.d_root = d_root
+                            safe.r_sq = r_safe * r_safe
+                        }
                     }
                 }
             }
