@@ -80,7 +80,7 @@ import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityOrder, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
-import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
+import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, tick_cutoff_ns}
@@ -1860,6 +1860,57 @@ impl LentWorlds for LentLevels {
         let f = shared.value.facts.copy()
         let kind = f.block_entity_kind(f.block(state)) else return false
         return loot_container_kind(kind)
+    }
+
+    fn block_entity(self, dim: usize, pos: PluginBlockPos) -> Tag? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let saved = level.value.saved_block_entity(pos.x, pos.y, pos.z)
+        unsafe { _ = level.into_ptr() }
+        if let found = saved { return some(block_data_order(found)) }
+        return none
+    }
+
+    fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let base = sy * 16
+        let found = level.value.plugin_section_biomes(ChunkPos { x: cx, z: cz }, base)
+        let env = level.value.shared_env()
+        let answer: ChunkSection? = if found != none and env != none {
+            var states = List<u32>()
+            states.reserve(4096)
+            var non_air: u32 = 0
+            let f = env!.value.facts.copy()
+            for dy in 0..16 {
+                for dz in 0..16 {
+                    for dx in 0..16 {
+                        let state = level.value.state_here(cx * 16 + dx, base + dy, cz * 16 + dz) ?? f.ids.air_state
+                        if not f.is_air(state) { non_air += 1 }
+                        states.push(state)
+                    }
+                }
+            }
+            some(ChunkSection { states: states, biomes: found!, non_air: non_air })
+        } else { none }
+        unsafe { _ = level.into_ptr() }
+        return answer
+    }
+
+    fn biome_count(self, dim: usize) -> u32 {
+        let lent = self.level(dim) else return 0
+        let level = unsafe { level_at(lent.at) }
+        let count = level.value.plugin_biome_count()
+        unsafe { _ = level.into_ptr() }
+        return count
+    }
+
+    fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let nbt = level.value.plugin_chunk_nbt(ChunkPos { x: cx, z: cz })
+        unsafe { _ = level.into_ptr() }
+        return nbt
     }
 }
 
@@ -29320,7 +29371,7 @@ impl Network {
         }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy() }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy() }))
         }
         for order in entities {
             let dim = self.plugin_world_slot(order.world) else continue
@@ -29525,6 +29576,35 @@ impl Network {
     // Where it replaces a hopper whose tick yielded, the rest of that tick is dropped.
     fn plugin_set(mut self, d: usize, s: PluginBlock, generation: u32) {
         self.give_env(d)
+        if let biomes = s.biomes {
+            let pos = ChunkPos { x: s.x >> 4, z: s.z >> 4 }
+            if self.levels[d].replace_plugin_biomes(pos, s.y, biomes) and (s.flags & i32.wrap(BLOCK_UPDATE_CLIENTS)) != 0 {
+                let bytes = self.levels[d].biome_bytes(pos) else return
+                let packet = ClientboundChunksBiomes { chunks: [ChunkBiomeData { pos: pos.pack(), buffer: bytes }] }
+                for slot in 0..self.connections.len() {
+                    var con = self.connections[slot].take() else continue
+                    if con.player.dim == d and self.chunk_tracked(con, pos) {
+                        self.send(mut con, packet, State.Play)
+                    }
+                    self.connections[slot] = some(con)
+                }
+            }
+            return
+        }
+        if let (kind, Tag.Compound(patch)) = s.nbt {
+            let at = Accessor.Block(d, s.x, s.y, s.z)
+            let Tag.Compound(saved) = self.data_read(at) else return
+            let Tag.Str(current) = saved.find("id") else return
+            if current != kind { return }
+            var data = saved.copy()
+            merge_compound(mut data, patch)
+            if Tag.Compound(data.copy()) == Tag.Compound(saved.copy()) { return }
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = generation + 1
+            if let err(_) = self.data_write(at, Tag.Compound(data)) {}
+            self.levels[d].queue.generation = outer
+            return
+        }
         if let (table, seed) = s.loot {
             let outer = self.levels[d].queue.generation
             self.levels[d].queue.generation = generation + 1
@@ -102676,13 +102756,8 @@ impl Network {
                 return Tag.Compound(JavaHashMap<String, Tag>())
             },
             Accessor.Block(d, x, y, z) => {
-                // Without the `keepPacked` its chunk saved it with, which `saveWithFullMetadata`
-                // doesn't write (CAL-869).
                 let saved = self.levels[d].saved_block_entity(x, y, z) ?? Tag.Compound(JavaHashMap<String, Tag>())
-                let Tag.Compound(m) = saved else return saved_order(saved)
-                var fields = m.copy()
-                _ = fields.remove("keepPacked")
-                return saved_order(Tag.Compound(fields))
+                return block_data_order(saved)
             },
             Accessor.Storage(id) => {
                 self.ready_storage(id.namespace.copy())
@@ -136875,6 +136950,13 @@ fn page_too_large(pages: Tag) -> bool {
 // `saveAdditional` puts, then its `components`, then `saveMetadata`'s `id`, `x`, `y` and `z`, so
 // a key Calcite set later, as a container's `Items` once its loot's made, goes in the order
 // vanilla's hash map keeps them (CAL-295).
+fn block_data_order(saved: own Tag) -> Tag {
+    let Tag.Compound(m) = saved else return saved_order(saved)
+    var fields = m.copy()
+    _ = fields.remove("keepPacked")
+    return saved_order(Tag.Compound(fields))
+}
+
 fn saved_order(saved: own Tag) -> Tag {
     let Tag.Compound(m) = saved else return saved
     let last: List<str> = ["components", "id", "x", "y", "z"]
