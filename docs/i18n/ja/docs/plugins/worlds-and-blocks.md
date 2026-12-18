@@ -51,6 +51,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 固定されたプロバイダーのコールバックでは、`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_sync` がオープン要求で渡された不透明なハンドルを使います。有効なインスタンスのハンドルを持つストレージワーカーでのみ呼び出せます。名前はストアのディレクトリからの相対名で、プラグインのファイルサンドボックスの規則に従います。
 
+## 実際のワールド境界 {#real-world-borders}
+
+グローバルコンテキストから `world_border(world)` を呼び出すと、実際の境界の中心、現在と目標の直径、移行の残りティック数を取得できます。`world_write` 権限があれば `world_set_border_center(world, x, z)` と `world_set_border_size(world, diameter, ticks)` を使えます。30 秒で直径 40 ブロックに縮めるには `40.0, 600` を渡し、即時に変更するにはティック数を 0 にします。`console` 権限は不要です。変更は検証してキューに追加され、呼び出し成功後のティックバリアで適用されます。呼び出しが失敗した場合は破棄されます。変更されるのは指定したワールドだけです。仮想境界とは異なり、実際の境界はゲームプレイに影響します。
+
 ## ブロック {#blocks}
 
 書き込みは、バニラの `setBlock` と同じく [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) フラグを受け取ります。通常の値は `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS` です。書き込みには `world_write` が必要です。

@@ -1511,4 +1511,108 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
     return t->storage_file_sync(t->host, ctx, store, name_ptr, name_len);
 }
 
+int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 185u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_send_title) + sizeof(t->player_send_title) || t->player_send_title == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_send_title(t->host, ctx, player, title_ptr, title_len, subtitle_ptr, subtitle_len, fade_in, stay, fade_out);
+}
+
+int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 186u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_clear_title) + sizeof(t->player_clear_title) || t->player_clear_title == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_clear_title(t->host, ctx, player, reset);
+}
+
+int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 187u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_food) + sizeof(t->player_food) || t->player_food == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_food(t->host, ctx, player, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 188u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_set_food) + sizeof(t->player_set_food) || t->player_set_food == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_set_food(t->host, ctx, player, food, saturation);
+}
+
+int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 189u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_open_book) + sizeof(t->player_open_book) || t->player_open_book == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_open_book(t->host, ctx, player, book_ptr, book_len);
+}
+
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 190u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_border) + sizeof(t->world_border) || t->world_border == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_border(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 191u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_border_size) + sizeof(t->world_set_border_size) || t->world_set_border_size == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_border_size(t->host, ctx, world, diameter, ticks);
+}
+
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 192u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_border_center) + sizeof(t->world_set_border_center) || t->world_set_border_center == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_border_center(t->host, ctx, world, x, z);
+}
+
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 193u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_pvp) + sizeof(t->world_set_pvp) || t->world_set_pvp == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_pvp(t->host, ctx, world, enabled);
+}
+
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 194u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_spawning) + sizeof(t->world_set_spawning) || t->world_set_spawning == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_spawning(t->host, ctx, world, enabled);
+}
+
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 195u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_difficulty) + sizeof(t->world_set_difficulty) || t->world_set_difficulty == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_difficulty(t->host, ctx, world, difficulty);
+}
+
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 196u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_time) + sizeof(t->world_set_time) || t->world_set_time == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_time(t->host, ctx, world, ticks);
+}
+
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 197u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_weather) + sizeof(t->world_set_weather) || t->world_set_weather == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_weather(t->host, ctx, world, weather, ticks);
+}
+
 #endif
