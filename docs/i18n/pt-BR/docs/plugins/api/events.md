@@ -746,13 +746,28 @@ Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin propriet�
 | `hit` | `vec3` | não | A posição do acerto relativa à entidade. Omitida em ataques. Opcional. |
 | `secondary` | `bool` | não | Se o jogador manteve pressionado o controle de agachar. Omitido em ataques. Opcional. |
 
+## player_death
+
+Um jogador morreu, depois que os itens com Maldição do Desaparecimento sumiram e antes que algo caísse. Com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Outras tabelas de saque não estão em `drops`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | Onde morreu. |
+| `drops` | `list:item` | sim | As pilhas do inventário e do equipamento que ele derruba, na ordem dos slots. |
+| `xp` | `i32` | sim | A experiência que ele solta. |
+
 ## player_swing
 
 O cliente pediu para balançar o braço, antes de o servidor processar o pedido. O pacote não indica a mão; o servidor usa a principal.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 53 | 1.1 | region | não | `core` |
+| 54 | 1.1 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -767,7 +782,7 @@ O cliente solicitou outro espaço da barra rápida. Cancelar mantém e reenvia o
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | sim | `core` |
+| 55 | 1.1 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -781,7 +796,7 @@ Um bloco em queda se assentou ou soltará um item. Não dispara se o pouso for a
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 55 | 1.1 | region | não | `core` |
+| 56 | 1.1 | region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -797,7 +812,7 @@ O cliente informou o estado do pacote. Na configuração o escopo é de rede; no
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 56 | 1.1 | net, region | não | `core` |
+| 57 | 1.1 | net, region | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

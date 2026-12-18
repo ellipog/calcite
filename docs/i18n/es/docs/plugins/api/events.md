@@ -746,13 +746,28 @@ Un jugador atacó o usó una entidad falsa visible. Solo el plugin propietario r
 | `hit` | `vec3` | no | La posición del impacto relativa a la entidad. Se omite en los ataques. Opcional. |
 | `secondary` | `bool` | no | Si el jugador mantenía pulsado el control para agacharse. Se omite en los ataques. Opcional. |
 
+## player_death
+
+Un jugador murió, después de que desaparecieran los objetos con maldición de desaparición y antes de que cayera nada. Con `keepInventory` activado (o para un espectador), `drops` está vacío y `xp` es 0. Las otras tablas de botín no están en `drops`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | Dónde murió. |
+| `drops` | `list:item` | sí | Las pilas del inventario y del equipo que suelta, en orden de ranura. |
+| `xp` | `i32` | sí | La experiencia que suelta. |
+
 ## player_swing
 
 El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquete no indica la mano; se usa la principal.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 53 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -767,7 +782,7 @@ El cliente pidió otra ranura. Cancelarlo mantiene y reenvía la anterior sin in
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | sí | `core` |
+| 55 | 1.1 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -781,7 +796,7 @@ Un bloque en caída se asentó o soltará un objeto. No se emite si se aplaza el
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 55 | 1.1 | region | no | `core` |
+| 56 | 1.1 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -797,7 +812,7 @@ El cliente comunicó un estado del paquete. En configuración se usa el ámbito 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 56 | 1.1 | net, region | no | `core` |
+| 57 | 1.1 | net, region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

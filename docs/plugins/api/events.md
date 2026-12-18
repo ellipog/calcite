@@ -746,13 +746,28 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 | `hit` | `vec3` | no | The hit position relative to the entity, omitted for an attack. Optional. |
 | `secondary` | `bool` | no | Whether the player held sneak, omitted for an attack. Optional. |
 
+## player_death
+
+A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | Where they died. |
+| `drops` | `list:item` | yes | The inventory and equipment stacks they drop, in slot order. |
+| `xp` | `i32` | yes | The experience they drop. |
+
 ## player_swing
 
 A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 53 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -767,7 +782,7 @@ A client requested a different hotbar slot. Cancelling keeps the old slot and re
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | yes | `core` |
+| 55 | 1.1 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -781,7 +796,7 @@ A falling block settled or will drop an item instead. It does not fire for a pos
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 55 | 1.1 | region | no | `core` |
+| 56 | 1.1 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -797,7 +812,7 @@ A client reported a resource pack status. Configuration replies use net scope, a
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 56 | 1.1 | net, region | no | `core` |
+| 57 | 1.1 | net, region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

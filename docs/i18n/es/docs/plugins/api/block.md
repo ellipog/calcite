@@ -194,7 +194,7 @@ Resultado: [`handle:chunk`](README.md#handles). El chunk.
 
 ## chunk_nbt_read
 
-El NBT del chunk tal como lo guarda Anvil, en un búfer temporal.
+El NBT del chunk en formato de archivo Anvil sin comprimir, en un búfer temporal.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

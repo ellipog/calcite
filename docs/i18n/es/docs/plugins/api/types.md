@@ -776,6 +776,18 @@ La función de retorno `hurt` de una entidad personalizada, después de los 4 by
 | `amount` | `f32` | 32 | La cantidad de daño. |
 | `reserved` | `u32` | 36 | Cero. |
 
+### WorldBorderState
+
+El borde real de un mundo cargado. 40 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `center_x` | `f64` | 0 | Centro X en bloques. |
+| `center_z` | `f64` | 8 | Centro Z en bloques. |
+| `diameter` | `f64` | 16 | Diámetro actual en bloques. |
+| `target` | `f64` | 24 | Diámetro objetivo en bloques. |
+| `remaining_ticks` | `i64` | 32 | Ticks restantes de la transición, o cero. |
+
 ### DamageSource
 
 El origen del daño de un golpe, tal como lo reciben las operaciones de `combat`. 56 bytes, con alineación de 8.
@@ -920,3 +932,12 @@ El comerciante cuyo menú de comercio tiene abierto un jugador, tal como estaba 
 | `level` | `i32` | 12 | El nivel de un aldeano, de 1 a 5, 0 para un comerciante ambulante. |
 | `flags` | `u32` | 16 | Bits: 1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### FoodStatus
+
+El nivel de alimento y la saturación del jugador. 8 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `food` | `i32` | 0 | Nivel de alimento de 0 a 20. |
+| `saturation` | `f32` | 4 | Saturación de 0 al nivel de alimento. |

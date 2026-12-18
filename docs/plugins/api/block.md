@@ -194,7 +194,7 @@ Result: [`handle:chunk`](README.md#handles). The chunk.
 
 ## chunk_nbt_read
 
-A chunk's NBT as Anvil saves it, in a scratch buffer.
+A chunk's uncompressed Anvil NBT in file format, in a scratch buffer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

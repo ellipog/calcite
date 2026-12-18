@@ -82,6 +82,6 @@ Los registros se identifican con constantes `REGISTRY_*`. Un handle de `id_resol
 | `text_parse` | Un componente de texto, como NBT, a partir de marcado como `<green>Hi <bold>{name}`. `kit.Text.parse` lo envuelve. | `unsupported` en los hilos de trabajo de worldgen. |
 | `text_plain` | El texto plano de un componente. | `bad_argument` si los bytes no son un componente de texto. `unsupported` en los hilos de trabajo de worldgen. |
 
-Aún no están en el host: `scratch_free`, `server_protocol`, `server_game_version`, `id_in_tag`. Devuelven `unsupported`.
+Aún no están en el host: `server_protocol`, `server_game_version`, `id_in_tag`. Devuelven `unsupported`.
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).
