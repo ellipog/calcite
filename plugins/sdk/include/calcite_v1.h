@@ -1686,8 +1686,8 @@ CALCITE_V1_IMPORT("worldgen_heightmap_write") int32_t calcite_v1_worldgen_height
 CALCITE_V1_IMPORT("worldgen_add_entity") int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Adds a block entity to the chunk being generated. (ID 108) */
 CALCITE_V1_IMPORT("worldgen_add_block_entity") int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
-/* Samples a density function, vanilla's or a data pack's, at a block, for generators that build on
- * vanilla's noise. (ID 109)
+/* Samples a vanilla or data-pack density function at a block using the generating dimension's
+ * seeded sampler. It does not advance the stage's random stream. (ID 109)
  */
 CALCITE_V1_IMPORT("worldgen_density") int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, int32_t y, int32_t z, double* out);
 /* Creates a packet-only object, shown to no one yet. (ID 110) */

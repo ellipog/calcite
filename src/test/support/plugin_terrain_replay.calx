@@ -1,9 +1,10 @@
 /// Shared helpers for native terrain providers' results recorded through the input log and replayed (CAL-1689).
 module test.support.plugin_terrain_replay
 
+import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
-import pack.data.{Data}
+import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar}
 import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import plugin.abi_v1.{EVENT_TICK_START, LOG_LEVEL_WARN, SCOPE_GLOBAL}
@@ -14,6 +15,7 @@ import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
+import resources.identifier.{Identifier}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, Whole, prepare, starts_of}
 import server.i18n.{Locale, dynamic_worlds_need_journal_support}
@@ -26,6 +28,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
+import std.pool.{set_workers, workers as pool_workers}
 import std.process.{Command, Stdio, current_exe}
 import std.thread.{sleep}
 import std.time.{Instant}
@@ -44,8 +47,10 @@ import world.flat.{FlatWorld}
 import world.light.{LightStates}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.flat_gen.{FlatGen}
-import worldgen.generator.{GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
+import worldgen.density.{DensitySource, Functions}
+import worldgen.generator.{TerrainRegistries, GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
 import worldgen.pieces.{Start}
+import worldgen.sampler.{Context, sample}
 import worldgen.structures.{Rings}
 import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, RecordedStarts, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_recorded_starts, encode_terrain}
 
@@ -210,7 +215,7 @@ impl TerrainProvider for Ordered {
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return self.inner.value.active() }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
         let first = x == self.first.x and z == self.first.z
         if first and self.reverse {
             var rx = self.committed.value.share()
@@ -220,7 +225,7 @@ impl TerrainProvider for Ordered {
             assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "the second chunk's terrain wasn't made first")
             _ = keep
         }
-        let result = self.inner.value.dispatch(x, z, states, mut chunk)
+        let result = self.inner.value.dispatch(x, z, states, mut chunk, density, registries)
         if first and not self.reverse {
             var signal = self.ready.value.sender()
             signal.send(true)
@@ -247,7 +252,9 @@ impl TerrainProvider for Paused {
     fn draining(self) -> bool { return false }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = density
+        _ = registries
         if x == self.pos.x and z == self.pos.z {
             var ready = self.started.value.sender()
             ready.send(true)
@@ -695,6 +702,63 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
 }
 "#
 
+const DENSITY: str = #"
+import calcite.abi
+import calcite.{REGISTRY_BIOME, REGISTRY_DENSITY_FUNCTION, STATUS_BAD_HANDLE}
+import std.bytes.{i32_le}
+import std.random.{Random}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return CLAIM
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var stage = List<u8>()
+    if abi.worldgen_stage(ctx, mut stage) != 40 { return -1 }
+    let x = i32_le(stage, 16)
+    let z = i32_le(stage, 20)
+    if x == 0 and z == 0 {
+        var seed = 0u64
+        var drawn = 0u64
+        if abi.worldgen_seed(ctx, mut seed) != 0 { return -1 }
+        var rng = Random.new(seed)
+        var wrong = 0u64
+        var ignored = 0.0
+        if abi.id_resolve(ctx, REGISTRY_BIOME, "minecraft:plains", mut wrong) != 0 { return -1 }
+        if abi.worldgen_density(ctx, wrong, -29, 73, 41, mut ignored) != STATUS_BAD_HANDLE { return -1 }
+        for name in ["minecraft:overworld/continents", "example:continental"] {
+            var entry = 0u64
+            var value = 0.0
+            var again = 0.0
+            let found = abi.id_resolve(ctx, REGISTRY_DENSITY_FUNCTION, name, mut entry)
+            if found != 0 { return found }
+            let sampled = abi.worldgen_density(ctx, entry, -29, 73, 41, mut value)
+            if sampled != 0 { return sampled }
+            if abi.worldgen_density(ctx, entry, -29, 73, 41, mut again) != 0 or value.to_bits() != again.to_bits() { return -1 }
+            if abi.random_u64(ctx, mut drawn) != 0 or drawn != rng.next_u64() { return -1 }
+            _ = abi.log(ctx, 1, "density {name} {value.to_bits()}")
+        }
+    }
+    FINISH
+}
+"#
+
+fn density_source(legacy: bool) -> String {
+    return if legacy {
+        String(DENSITY).replace("CLAIM", "abi.provider_claim(ctx, 0, \"*\", 1, 0, mut claim)").replace("FINISH", "_ = target\n    return 0")
+    } else {
+        String(DENSITY).replace("CLAIM", "abi.worldgen_claim(ctx, \"*\", 0, 0, 2, mut claim)").replace("FINISH", #"
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    var out = List<u8>()
+    return abi.provider_call_next(ctx, target, input, mut out)
+"#)
+    }
+}
+
 // The same folders as the release fixtures' builds were made from.
 fn plugins(dir: String, providers: List<(str, String)>) {
     make_dir_all("{dir}/plugins")!
@@ -943,7 +1007,7 @@ fn codec(table: BlockStates, plains: u32) {
     let replay = ReplayTerrain.new(roles.copy())
     roles.looking(true)
     var looked = Chunk.new(table, -64, 24, plains)
-    let by_lookup = match replay.replace(0, 0, table, mut looked) {
+    let by_lookup = match replay.replace(0, 0, table, mut looked, none, none) {
         TerrainResult.Vanilla => true,
         _ => false,
     }
@@ -952,7 +1016,7 @@ fn codec(table: BlockStates, plains: u32) {
     let looked_why = roles.problem() ?? String()
     assert(looked_why.contains("a lookup made the terrain of chunk 0, 0"), "terrain a lookup made went on: {looked_why}")
     var generated = Chunk.new(table, -64, 24, plains)
-    let by_own = match replay.replace(0, 0, table, mut generated) {
+    let by_own = match replay.replace(0, 0, table, mut generated, none, none) {
         TerrainResult.Replaced(id) => id == "ridge",
         _ => false,
     }
@@ -1390,6 +1454,60 @@ fn pass_through_chunks(world: World, dir: String, builds: Builds, wasm: String?)
     assert(tick_fields(recorded.fluids) == tick_fields(replayed_ticks.fluids), "{kind} pass-through replay changed fluid ticks")
     assert(replay.settle_terrain(skip_empty: true).is_empty(), "{kind} replay ran the pass-through provider")
     replay.shutdown()
+}
+
+fn density_chunks(base: World, dir: String, builds: Builds, wasm: String?, legacy: bool) {
+    var world = base.copy()
+    let name = if legacy { "ridge_density_legacy" } else { "ridge_density" }
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/{name}-{kind}"
+    let zip = vanilla_jar("oracle/jars/server-26.4.1.jar")!
+    var files = List<(String, Place)>()
+    for i in 0..zip.len() { files.push((zip.name(i), Place.Archive(0, i))) }
+    let custom = #"{"type":"minecraft:add","left":"minecraft:overworld/continents","right":0}"#
+    files.push(("data/example/worldgen/density_function/continental.json", Place.Bytes(custom.to_bytes())))
+    let data = Shared(Data.new([zip], files))
+    world.setup.data = some(data.copy())
+    var regs = world.regs.value.copy()
+    let density = regs.find_world("worldgen/density_function")!
+    regs.world[density].add(Identifier.parse("example:continental")!, none)
+    world.regs = Shared(regs)
+    var vanilla = Functions.new(false, world.setup.seed)
+    let ref = vanilla.read(data.value, Json.Str(String("minecraft:overworld/continents")))!
+    let sampler = vanilla.sampler(ref)!
+    var context = Context.new(false)
+    let expected = f64(sample(vanilla.program, mut context, sampler, -29, 73, 41)!).to_bits()
+    if wasm == none { plugins("{dir}/{name}", [("ridge", density_source(legacy))]) }
+
+    let ids: List<String> = ["ridge"]
+    let asks = row(0)
+    var host = if let fixtures = wasm {
+        wasm_host(world, "{path}/live", builds, fixtures, name, false, true)
+    } else {
+        open_host(world, dir, builds, name, "live", ids, 40, false)
+    }
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)
+    assert(hook != none, "{path}: no density provider selected")
+    let rec = record_waves(world, mut host, hook, "{path}/chunks", 4, [asks.copy()], false, false)
+    assert(rec.seen.logs == ["log ridge density minecraft:overworld/continents {expected}", "log ridge density example:continental {expected}"], "{path}: wrong density results: {rec.seen.ticked}")
+    host.shutdown()
+
+    let original = unsafe { pool_workers() }
+    for count in [1usize, 4usize] {
+        set_workers(count)
+        var replay = if let fixtures = wasm {
+            wasm_host(world, "{path}/replay-{count}", builds, fixtures, name, true, true)
+        } else {
+            open_host(world, dir, builds, name, "replay-{count}", ids, 40, true)
+        }
+        let selected = replay.replay_terrain(0, 3, world.type_id, world.setup.seed, -64, 384)
+        assert(selected == some(ids.copy()), "{path}: no replay density provider selected")
+        let back = replay_log(world, rec.log, mut replay, selected, asks.copy())
+        matches(rec, back, asks, "{path} replay at pool {count}")
+        assert(replay.settle_terrain(skip_empty: true).is_empty(), "{path}: replay ran the density provider")
+        replay.shutdown()
+    }
+    set_workers(original)
 }
 
 fn generation_commands(world: World, dir: String, builds: Builds, wasm: String?) {
@@ -2351,6 +2469,8 @@ fn all_replay_sources() -> List<(str, String)> {
     sources.push(("ridge", String(CUSTOM_PROVIDER)))
     sources.push(("ridge", starts_source()))
     sources.push(("ridge", String(PASS_THROUGH)))
+    sources.push(("ridge", density_source(false)))
+    sources.push(("ridge", density_source(true)))
     sources.push(("ridge", String(LIFECYCLE)))
     return sources
 }
@@ -2588,9 +2708,10 @@ pub fn run_replay_core() {
         run_child("plugin_terrain_replay")
         return
     }
-    let stages: List<(str, String)> = [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE))]
+    let stages: List<(str, String)> = [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE)), ("ridge_density", density_source(false)), ("ridge_density_legacy", density_source(true))]
     if let (dir, builds) = child_builds(all_replay_sources(), extra_wasm: stages) {
         exercise_core(dir, builds)
+        for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, none, legacy) }
         exercise_lifecycle(make_world_only(), dir, builds, none)
         exercise_slow_open(make_world_only(), dir, builds, none)
         exercise_templates(make_world_only(), dir, builds, none)
@@ -2600,6 +2721,7 @@ pub fn run_replay_core() {
         if let wasm = wasm_builds(dir, builds, stages) {
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
             pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
+            for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, some(wasm.copy()), legacy) }
             generation_commands(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_slow_open(make_world_only(), dir, builds, some(wasm.copy()))
