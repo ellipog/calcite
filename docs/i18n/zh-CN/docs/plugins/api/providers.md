@@ -22,6 +22,8 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 | `stage` | 0 | 对区块运行一个 `WorldgenStage`。 | 操作 ID。用 `worldgen_stage` 读取区块，用 `worldgen_section_read` 读取区段。 | 对于 `structure_starts`，通过 `invocation_output` 返回一个 NBT 列表，其中的复合标签采用结构起点的保存格式。任何无效起点都会使整个结果被拒绝。其他阶段不需要返回值，可使用世界生成函数写入区段、高度图、实体和方块实体。 |
 | `spawn_position` | 1 | 选择世界的出生位置。 | 操作 ID，后跟小端序 `u64` 的世界句柄。 | 一个 `BlockPos`。 |
 | `locate_structure` | 2 | 为 `/locate` 查找最近的结构。 | 操作 ID，后跟包含 `structure` 和方块坐标 `from` 的 NBT 复合标签。 | 一个 `BlockPos`；范围内找不到时无返回。 |
+| `init` | 3 | 使用 `provider_claim_ops` 显式启用。生成工作线程的副本首次使用该声明时运行。阶段调用的输入会在操作 ID 后附加缓存字节。 | 依次为小端序的操作 ID、原始种子（`i64`）、最低 Y 和高度（`i32`），随后是 UTF-8 世界 ID。 | 通过 `invocation_output` 返回最多 64 KiB 的不可变缓存。 |
+| `shutdown` | 4 | 与 `init` 一起启用。成功初始化的工作线程副本退出时运行，提供程序已禁用时除外。 | 操作 ID 后接缓存字节。 | 无。 |
 
 ## chunk_storage
 

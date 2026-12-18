@@ -60,6 +60,15 @@ struct Watch {
 
 static _Thread_local Deadline *active;
 static _Thread_local unsigned char storage_thread;
+static _Thread_local uint64_t terrain_cache;
+
+uint64_t calcite_terrain_cache(void) {
+    return terrain_cache;
+}
+
+void calcite_set_terrain_cache(uint64_t cache) {
+    terrain_cache = cache;
+}
 
 uint64_t calcite_storage_thread(void) {
     return (uint64_t)(uintptr_t)&storage_thread;
