@@ -70,12 +70,13 @@ import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_e
 import server.lent.{Sequences}
 import server.log.{Entry}
 import server.pregen.{Holds}
-import server.sending.{Compressed, PendingChunk, encode_chunk_packet}
+import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
 import std.bytes.{put_u32_le}
+import std.crypto.{random_bytes}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
@@ -96,6 +97,9 @@ import plugin.registries.{Def as PluginDef, PluginRegistries}
 import world.block_entity_ticks.{PLUGIN_TICKER}
 import world.block_entity_updates.{custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
+import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
+import server.ray_work.{ColumnNow, ColumnWords}
+import world.anti_xray.{AntiXray, Band as XrayBand, COVERS, Config as XrayConfig, FAKEABLE, FAKE_REACH, FIELD_TRACED, GROUND, HIDES, IN_FIELD, NEAR as XRAY_NEAR, Scratch as XrayScratch, Setup as XraySetup, SkyLight, TRACED, TRACED_TAGS, UNCOVER_REACH, VEIN_SIDES, dark_kept as xray_dark_kept, kind_of as xray_kind, scatter_table}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
@@ -173,6 +177,7 @@ import server.listeners.{Listeners}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
+import world.states.{StateCodec}
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
 import world.ticks.{ChunkTicks, ScheduledTick}
 import server.region_ticks.{TickQueues}
@@ -279,6 +284,10 @@ const RTICK_LIVE: u8 = 3
 // in `block_entities`, in place of those its rest saved, which they go back into as it's taken out
 // (CAL-115). A flat chunk with blocks set in it is taken out whole, with a rest of its own, of
 // `sections`, to be saved (CAL-145).
+// The most chunks given a body or let go a level keeps for `Level.repair_edges` between looks; past
+// it, a side the chunk come would open is left as its packet hid it (D2490).
+const ARRIVED_MOST: usize = 65536
+
 struct Columns {
     // Valid only until the next block, block entity, ticker or column change.
     hopper_batch: HopperBatch? = none
@@ -341,6 +350,10 @@ struct Columns {
     // again, and the listeners, packed, that have (CAL-275).
     reload_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     reloaded: OpenHashSet<i64> = OpenHashSet<i64>()
+    // While the level owes chunks' sides, `Level.edges_owed`, the chunks given a body or let go
+    // since it last looked, for it to look at those beside them (D2490).
+    track_arrivals: bool = false
+    arrived: List<i64> = List<i64>()
     // The listeners, packed, whose data didn't read as their block entity was last loaded, or
     // made of a `DUMMY`, which have a new one, `Data::new`, whose particle isn't sent again
     // (CAL-1017).
@@ -895,6 +908,7 @@ impl Columns {
                     _ = self.rests.take(k)
                 }
                 self.slots.insert(k, Body.Saved(saved))
+                self.note_arrived(k)
             },
             Body.Loading => {
                 _ = self.rests.take(k)
@@ -903,7 +917,16 @@ impl Columns {
             Body.Flat => {
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Flat)
+                self.note_arrived(k)
             },
+        }
+    }
+
+    // The column at `k` given a body to read or let go, kept for `Level.repair_edges` while it
+    // owes sides (D2490).
+    fn note_arrived(mut self, k: i64) {
+        if self.track_arrivals and self.arrived.len() < ARRIVED_MOST {
+            self.arrived.push(k)
         }
     }
 
@@ -912,6 +935,7 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
+        self.note_arrived(k)
         _ = self.flush_hoppers()
         self.invalidate_rtick()
         let rest = self.rests.take(k)
@@ -1160,6 +1184,102 @@ pub enum ChunkPacket {
 // whether it's still the packet the chunk would make (CAL-1350). `view` is the packet as a
 // client sent custom blocks as vanilla ones has it, once one has been sent it, and `view_body` its
 // frame's body once a codec thread translated and compressed it, with `view_threshold`.
+// What a chunk's packets send as another but to a player near it, with anti-xray's `near`
+// (D2490): the stamp of the packet queued last that's to tell it, 0 where none is; the sections
+// whose blocks so sent are known as the chunk is now, and those a block changed in since that
+// packet was queued, a bit each by index from the bottom; and the sections known with any.
+struct ChunkReveals {
+    asked: u64 = 0
+    known: List<u64>
+    dirty: List<u64>
+    found: List<SectionReveal> = List<SectionReveal>()
+}
+
+impl ChunkReveals {
+    fn new(sections: i32) -> ChunkReveals {
+        let words = usize.wrap((sections.max(1) + 63) >> 6)
+        return ChunkReveals { known: [0u64; words], dirty: [0u64; words] }
+    }
+
+    fn knows(self, i: usize) -> bool {
+        return i >> 6 < self.known.len() and (self.known[i >> 6] >> u64(i & 63usize)) & 1u64 != 0
+    }
+
+    fn knows_all(self, n: usize) -> bool {
+        for i in 0usize..n {
+            if not self.knows(i) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn is_dirty(self, i: usize) -> bool {
+        return i >> 6 < self.dirty.len() and (self.dirty[i >> 6] >> u64(i & 63usize)) & 1u64 != 0
+    }
+
+    fn mark(mut self, i: usize) {
+        if i >> 6 < self.known.len() {
+            self.known[i >> 6] = self.known[i >> 6] | (1u64 << u64(i & 63usize))
+        }
+    }
+
+    fn clean(mut self) {
+        for w in 0usize..self.dirty.len() {
+            self.dirty[w] = 0u64
+        }
+    }
+
+    // The section `i`'s, `r`, none where it has nothing so sent, as known.
+    fn set(mut self, i: usize, r: own SectionReveal?) {
+        self.found.retain(|f| f.index != i)
+        if let f = r {
+            self.found.push(f)
+        }
+        self.mark(i)
+    }
+
+    // The section `i`'s let go, as a block in it changed: changed since the packet asked, too.
+    fn forget(mut self, i: usize) {
+        if i >> 6 >= self.known.len() {
+            return
+        }
+        self.known[i >> 6] = self.known[i >> 6] & ~(1u64 << u64(i & 63usize))
+        self.found.retain(|f| f.index != i)
+        if self.asked != 0 {
+            self.dirty[i >> 6] = self.dirty[i >> 6] | (1u64 << u64(i & 63usize))
+        }
+    }
+}
+
+// The sky light the level holds now for a chunk, `own`, and the chunks beside it, read as its
+// packet's is (D2490). Without its own, `mine`, every block is dark, so all are found.
+struct LevelSky {
+    mine: Shared<CompactLight>?
+    edges: List<Shared<CompactLight>?>
+    around: List<Shared<Chunk>?>
+    has_sky: bool
+}
+
+impl SkyLight for LevelSky {
+    fn sky_at(self, l: usize, i: usize) -> i32 {
+        if not self.has_sky {
+            return 0
+        }
+        if let o = self.mine {
+            return compact_sky(o.value, l, i)
+        }
+        return 0
+    }
+
+    fn side_at(self, side: usize, l: usize, i: usize) -> i32 {
+        if not self.has_sky or self.mine == none {
+            return 0
+        }
+        return side_sky(self.edges, self.around, side, l, i)
+    }
+}
+
 struct Kept {
     packet: List<u8>?
     pending: Shared<PendingChunk>? = none
@@ -1188,7 +1308,7 @@ impl Kept {
             if defer_encode {
                 return ChunkPacket.PendingShared { pending: pend.copy(), key: k, version: self.version }
             }
-            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy())
+            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy(), pend.value.hiding.copy())
             return ChunkPacket.Shared { packet: bytes, key: k, version: self.version }
         }
         return ChunkPacket.Plain(List<u8>())
@@ -1210,7 +1330,7 @@ impl Kept {
             if defer_encode {
                 return ChunkPacket.PendingRef(pend)
             }
-            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy())
+            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy(), pend.value.hiding.copy())
             return ChunkPacket.Plain(bytes)
         }
         return ChunkPacket.Plain(List<u8>())
@@ -2352,6 +2472,29 @@ pub struct Level {
     // the last version given one, whose top bits are the level's dimension (`set_dimension`).
     packets: OpenHashMap<i64, Kept> = OpenHashMap<i64, Kept>()
     versions: u64 = 0
+    // What the level hides from x-ray clients, as `calcite.properties` sets it, and the
+    // anti-xray made from that once the level has its block facts; none where it hides
+    // nothing (D2490).
+    xray_config: XrayConfig? = none
+    xray: Shared<AntiXray>? = none
+    // With the anti-xray's `ray`, which blocks stop sight, by column, for the players' watches,
+    // and the blocks that changed since the network last took them, each with whether a line or
+    // a candidate may have changed with it, `sight_block` (D2490).
+    ray_terrain: RayTerrain? = none
+    ray_changes: List<(i32, i32, i32, bool)> = List<(i32, i32, i32, bool)>()
+    // The block changes no watch was told of, as nothing they look at changed, since it began.
+    ray_changes_quiet: u64 = 0
+    // The chunks the rays' terrain was given since `take_ray_chunks`.
+    ray_chunks: List<(i32, i32)> = List<(i32, i32)>()
+    // The columns the rays' terrain let go as their chunks changed, to be read again.
+    ray_refill: List<i64> = List<i64>()
+    // Nanoseconds the anti-xray took of the tick thread as blocks changed, since `take_xray_ns`.
+    xray_ns: u64 = 0
+    // With its `near`, what each chunk's packet sends as another but to a player near it, by
+    // chunk, each section's as its packet's encoded, or as it's found here where a block in it
+    // changed since; and what finding them here is done with (D2490).
+    reveals: OpenHashMap<i64, ChunkReveals> = OpenHashMap<i64, ChunkReveals>()
+    reveal_scratch: XrayScratch = XrayScratch()
     // The level's dimension, its whole ID, `dimension()`, which a location predicate asks
     // (CAL-164).
     key: String = String()
@@ -2393,6 +2536,48 @@ pub struct Level {
     // had either, as one set of holders, `chunkHoldersToBroadcast`, has them (CAL-872).
     broadcast_order: LinkedSet<i64> = LinkedSet<i64>()
     changed_blocks: OpenHashMap<i64, OpenHashSet<i16>> = OpenHashMap<i64, OpenHashSet<i16>>()
+    // The blocks set in chunks that don't tick, by section, and their chunks, for the players
+    // who were sent those chunks all the same, as a view wider than the tickets reach sends them:
+    // vanilla never sends a chunk that doesn't tick, so it drops these, and so does the next
+    // broadcast for any chunk no player has (D2490).
+    held_blocks: OpenHashMap<i64, OpenHashSet<i16>> = OpenHashMap<i64, OpenHashSet<i16>>()
+    held_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The traced blocks a block beside them stopped covering where the place it left stays dark,
+    // with ray tracing on: not sent as they are to everyone who has their chunk, but by the
+    // network only to those near the change or whose far tier showed their section, and to the
+    // rest as their watches find them in sight (D2490).
+    withheld: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    // With fake ores, the blocks that left the field since the changes were last sent, whose
+    // fakes within `FAKE_REACH`, and with veins one more, `flush_fakes` sends as the chunks'
+    // packets send them now; while it works, those blocks, as in the field still, to tell what was
+    // sent before; and the steps to the blocks within `FAKE_REACH` + 1 of one, nearest first, each
+    // with how far it is (D2490).
+    fake_queue: List<(i32, i32, i32, u32)> = List<(i32, i32, i32, u32)>()
+    fake_lost: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    fake_ball: List<(i32, i32, i32, i32)> = List<(i32, i32, i32, i32)>()
+    // The hidden blocks set from one hidden state to another since their change was last sent, by
+    // section, as `changed_blocks` holds them: the change goes out as the chunk's packet would send
+    // the block now, so no one's told a block they can't see changed, its block entity's update
+    // left out; the network sends it as it is after to those whose watch or far tier shows it. A
+    // block shown as uncovered meanwhile, `mark_shown`, goes as it is (D2490).
+    restated: OpenHashMap<i64, OpenHashSet<i16>> = OpenHashMap<i64, OpenHashSet<i16>>()
+    // Those of them withheld for the watches as well, uncovered in the dark in the same tick:
+    // their change goes to no one, as the players near are sent them as they are, which it would
+    // overwrite, and the rest have them as their chunks' packets hid them (D2490).
+    hushed: OpenHashMap<i64, OpenHashSet<i16>> = OpenHashMap<i64, OpenHashSet<i16>>()
+    // Those whose change went out so since this was last asked, for the network, and how many
+    // ever did.
+    disguised: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    disguised_total: u64 = 0
+    // The sides of chunks whose packet was made while the chunk beside wasn't held to read, which
+    // it took as covering, by chunk: a bit for each side, in the order `hiding_for` reads them,
+    // till `repair_edges` finds the chunk beside held (D2490).
+    edges_owed: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
+    // How many sides were ever owed so, of chunks held and of far ones a packet's made of and let
+    // go; chunks given a body or let go that `repair_edges` looked at; sides it repaired and
+    // blocks it sent as they are on them; and owed sides let go unrepaired as their chunk was
+    // let go first, for `mspt` (D2490).
+    edge_stats: EdgeStats = EdgeStats()
     // Each full chunk's scheduled block and fluid ticks, from when it's full until it unloads, as
     // `registerTickContainerInLevel` adds them, with those it was saved with scheduled once it
     // ticks, as `startTickingChunk` schedules them (D322); the chunks that may have come to be
@@ -4367,6 +4552,1132 @@ impl Level {
         self.adventure_base = -((i64.wrap(dim) + 1) << 40)
     }
 
+    /// Has the level hide from x-ray clients what `config` says, or nothing where it's none
+    /// (D2490). The anti-xray is made from it once the level has its block facts.
+    pub fn set_anti_xray(mut self, config: own XrayConfig?) {
+        self.xray_config = config
+        self.xray = none
+        self.ray_terrain = none
+        self.ray_changes.clear()
+        self.ray_chunks.clear()
+        self.ray_refill.clear()
+        self.reveals.clear()
+    }
+
+    /// The level's anti-xray, made from its config the first time it's asked for once the level
+    /// has its block facts, and kept; none where it hides nothing (D2490).
+    pub fn anti_xray(mut self) -> Shared<AntiXray>? {
+        if let x = self.xray {
+            return some(x.copy())
+        }
+        let config = self.xray_config.copy() else return none
+        let env = self.env.copy() else return none
+        let codec = env.value.facts.codec.copy()
+        let table = env.value.facts.table.copy()
+        var flags = List<u32>()
+        let n = table.len()
+        flags.reserve(usize(n))
+        for st in 0u32..n {
+            flags.push(table.flags(st))
+        }
+        // Each block's states hidden by their kind, as `kind_of` sorts them, from its name, their
+        // flags and its tags, and those `extra` names where they're seen too, with `ray`. Without
+        // sky light, those hidden where they're seen are only those `dark_kept` keeps; the rest
+        // are hidden only where they're covered. Without `ray` every one is hidden only where
+        // it's covered.
+        var hidden = List<u32>()
+        let named = named_states(codec, config.extra)
+        var traced = named.copy()
+        for b in 0u32..codec.blocks.len() {
+            let name = codec.blocks.name(b)
+            let open = not self.has_sky and not xray_dark_kept(name.copy())
+            let first = codec.first_state(b)
+            var tagged = false
+            for t in TRACED_TAGS {
+                if first < n and env.value.facts.in_tag(first, t) {
+                    tagged = true
+                }
+            }
+            for st in first..first + codec.state_count(b) {
+                if st >= n {
+                    break
+                }
+                let k = xray_kind(name.copy(), flags[usize(st)], tagged)
+                if k & TRACED != 0u8 and not open {
+                    traced.push(st)
+                } else if k & HIDES != 0u8 {
+                    hidden.push(st)
+                }
+            }
+        }
+        // Lava covers only where it fills its block: a source, level 0, or a fall, 8 and up.
+        var lava = List<u32>()
+        for amount in [0, 8, 9, 10, 11, 12, 13, 14, 15] {
+            if let ok(st) = env.value.facts.with_int(env.value.facts.ids.lava_state, String("level"), amount) {
+                lava.push(st)
+            }
+        }
+        // Each infested block hidden where it's covered, as an ore is, and sent as it is where it
+        // isn't, as every block that isn't covered is.
+        for b in 0u32..codec.blocks.len() {
+            if codec.blocks.name(b).starts_with("minecraft:infested_") {
+                let first = codec.first_state(b)
+                for k in 0u32..codec.state_count(b) {
+                    hidden.push(first + k)
+                }
+            }
+        }
+        let stone = named_default(codec, String("minecraft:stone")) ?? AIR_STATE
+        // With `ray`, the traced kinds that aren't covered and no daylight reaches are sent as
+        // another but to a player near them, `near`, who's sent them as they are while they see
+        // them. Without it, `near` is 0: what isn't covered is sent as it is at any distance,
+        // and none of near's work is done, no light read, no reveal kept and no player tracked.
+        // With `scatter`, the dimension's ground, every state, and its ores, the default state of
+        // each, by `scatter_table`; the key the picks are hashed with, drawn at random once a
+        // start, as the picks tell nothing of what's there whatever it is.
+        var ground = List<u32>()
+        var bands = List<XrayBand>()
+        var key = 0u64
+        if config.scatter {
+            let picks = scatter_table(self.key.copy())
+            ground = named_states(codec, picks.ground)
+            for b in picks.bands {
+                var band = XrayBand { from: b.from, high: [], low: [] }
+                for name in b.high {
+                    if let st = named_default(codec, name) {
+                        band.high.push(st)
+                    }
+                }
+                for name in b.low {
+                    if let st = named_default(codec, name) {
+                        band.low.push(st)
+                    }
+                }
+                bands.push(band)
+            }
+            for b in random_bytes(8) {
+                key = (key << 8) | u64(b)
+            }
+        }
+        let setup = XraySetup { hidden: hidden, traced: traced, named: named, lava: lava, near: if config.ray { XRAY_NEAR } else { 0 }, ray: config.ray, low: named_default(codec, config.low.copy()) ?? stone, high: named_default(codec, config.high.copy()) ?? stone, split: config.split, air: AIR_STATE, water: named_default(codec, String("minecraft:water")) ?? AIR_STATE, scatter: config.scatter, ground: ground, bands: bands, key: key, veins: config.veins }
+        let made = Shared(AntiXray.new(setup, flags))
+        self.xray = some(made.copy())
+        self.fake_ball = fake_ball_steps()
+        if made.value.ray {
+            self.ray_terrain = some(RayTerrain.new(self.min_section, self.sections))
+        }
+        return some(made)
+    }
+
+    // What the packet of the chunk at `pos` hides, with the chunks beside it as they are now,
+    // where the level hides blocks (D2490).
+    // With its `near`, the light the level holds for them too, and the stamp that what it sends
+    // as another but to a player near it comes back with, where the level asks for that.
+    fn hiding_for(mut self, pos: ChunkPos) -> Hiding? {
+        let xray = self.anti_xray() else return none
+        var around = List<Shared<Chunk>?>()
+        var edges = List<Shared<CompactLight>?>()
+        let near = xray.value.near > 0
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let side = ChunkPos { x: pos.x + dx, z: pos.z + dz }
+            around.push(self.chunk_snapshot(side))
+            if near {
+                edges.push(if let l = self.light_data.find(side.pack()) { some(l.copy()) } else { none })
+            }
+        }
+        // With fake ores, the chunks at the corners too, as the field reaches past them; one not
+        // held is out of it, so nothing near it is a fake and nothing is owed.
+        if xray.value.scatter {
+            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                around.push(self.chunk_snapshot(ChunkPos { x: pos.x + dx, z: pos.z + dz }))
+            }
+        }
+        if self.far.contains(pos.pack()) {
+            self.edge_stats.encoded_far += 1
+        } else {
+            self.edge_stats.encoded_held += 1
+        }
+        // A side it takes as covering as the chunk there isn't held, looked at again once it is.
+        // A corner's isn't owed.
+        var missing = 0u8
+        for i in 0usize..4 {
+            match around[i] {
+                some(_) => {},
+                none => missing = missing | u8.wrap(1u32 << u32.wrap(i)),
+            }
+        }
+        if missing != 0u8 {
+            let k = pos.pack()
+            let sides = u64.wrap(u32(missing).count_ones())
+            if self.far.contains(k) {
+                self.edge_stats.owed_far += sides
+            } else {
+                self.edge_stats.owed_held += sides
+            }
+            let had = self.edges_owed.get(k) ?? 0u8
+            self.edges_owed.insert(k, had | missing)
+            self.columns.track_arrivals = true
+        }
+        let stamp = if near { self.reveal_ask(pos.pack()) } else { 0u64 }
+        return some(Hiding { xray: xray, around: around, edges: edges, stamp: stamp })
+    }
+
+    /// The sides of chunks sent while the chunk beside wasn't held to read, `edges_owed`, looked
+    /// at again as the chunks beside them come: each block hidden there as walled in that the
+    /// chunk come leaves open is sent as it is, as a block uncovered is, `show_beside`, and the
+    /// chunk's kept packet goes. A chunk let go has its own sides let go, as its next packet reads
+    /// what's beside it again. Only the chunks given a body or let go since it last looked are
+    /// looked at, so a tick with none costs a length check (D2490).
+    pub fn repair_edges(mut self) {
+        if self.columns.arrived.is_empty() {
+            return
+        }
+        var came = List<i64>()
+        while let k = self.columns.arrived.pop() {
+            came.push(k)
+        }
+        if self.xray == none {
+            self.edges_owed.clear()
+            self.columns.track_arrivals = false
+            return
+        }
+        let xray = self.xray.copy() else return
+        let dirs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        self.edge_stats.arrivals += u64(came.len())
+        for k in came {
+            if not self.body_ready(k) {
+                if let gone = self.edges_owed.remove(k) {
+                    self.edge_stats.unready += u64.wrap(u32(gone).count_ones())
+                }
+                continue
+            }
+            let pos = unpacked(k)
+            for i in 0usize..4 {
+                let (dx, dz) = dirs[i]
+                let n = ChunkPos { x: pos.x + dx, z: pos.z + dz }
+                let nk = n.pack()
+                let mask = self.edges_owed.get(nk) else continue
+                // Its side toward the chunk come, the other way.
+                let bit = u8.wrap(1u32 << u32.wrap(i ^ 1usize))
+                if mask & bit == 0u8 {
+                    continue
+                }
+                if self.body_ready(nk) {
+                    let shown = self.repair_side(xray.value, n, -dx, -dz)
+                    self.edge_stats.sides += 1
+                    self.edge_stats.blocks += shown
+                    _ = self.packets.remove(nk)
+                } else {
+                    self.edge_stats.unready += 1
+                }
+                let left = mask & ~bit
+                if left == 0u8 {
+                    _ = self.edges_owed.remove(nk)
+                } else {
+                    self.edges_owed.insert(nk, left)
+                }
+            }
+        }
+        if self.edges_owed.is_empty() {
+            self.columns.track_arrivals = false
+        }
+    }
+
+    // The blocks on the side dx, dz of the chunk at `pos` hidden as walled in that the chunk
+    // beside, held now, leaves open, sent as they are as `show_beside` sends them.
+    fn repair_side(mut self, xray: AntiXray, pos: ChunkPos, dx: i32, dz: i32) -> u64 {
+        var shown = 0u64
+        let k = pos.pack()
+        let bottom = self.min_section * 16
+        let high = xray.max_y.min((self.min_section + self.sections) * 16)
+        for along in 0..16 {
+            let x = if dx < 0 { pos.x * 16 } else if dx > 0 { pos.x * 16 + 15 } else { pos.x * 16 + along }
+            let z = if dz < 0 { pos.z * 16 } else if dz > 0 { pos.z * 16 + 15 } else { pos.z * 16 + along }
+            let nk = ChunkPos { x: (x + dx) >> 4, z: (z + dz) >> 4 }.pack()
+            for y in bottom..high {
+                let st = self.own_state(k, x, y, z) else continue
+                // No fake is near a side whose chunk wasn't held, so only the hidden kinds.
+                if xray.class(st) & HIDES == 0u8 {
+                    continue
+                }
+                let n = self.own_state(nk, x + dx, y, z + dz) else continue
+                if xray.covers(n) or not self.walled_but(xray, x, y, z, dx, dz) {
+                    continue
+                }
+                if xray.ray and xray.class(st) & TRACED != 0u8 and self.sight_disguise(x, y, z) != none {
+                    self.withheld.push((x, y, z))
+                    self.hush(x, y, z)
+                } else {
+                    self.mark_shown(pos, k, x, y, z)
+                }
+                shown += 1
+            }
+        }
+        return shown
+    }
+
+    /// The level's edge repair counts since it was made, `edge_stats` (D2490).
+    pub fn edge_counts(self) -> EdgeStats {
+        return self.edge_stats
+    }
+
+    // Whether every side of the block at x, y, z but the one toward dx, dz covers it, as a chunk's
+    // packet takes them: a chunk the level doesn't hold covers, as below the world does; above it
+    // doesn't.
+    fn walled_but(self, xray: AntiXray, x: i32, y: i32, z: i32, dx: i32, dz: i32) -> bool {
+        let top = (self.min_section + self.sections) * 16
+        for (sx, sy, sz) in SIDES {
+            if sx == dx and sy == 0 and sz == dz {
+                continue
+            }
+            let (px, py, pz) = (x + sx, y + sy, z + sz)
+            if py >= top {
+                return false
+            }
+            if not self.in_height(py) {
+                continue
+            }
+            if let n = self.own_state(ChunkPos { x: px >> 4, z: pz >> 4 }.pack(), px, py, pz) {
+                if xray.class(n) & COVERS == 0u8 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    // Whether the level holds the chunk at `k` to read, as `chunk_snapshot` reads it.
+    fn body_ready(self, k: i64) -> bool {
+        if self.columns.live_idx.contains(k) {
+            return true
+        }
+        if self.columns.slots.contains(k) {
+            match self.columns.slots[k] {
+                Body.Saved(_) => return true,
+                Body.Flat => {
+                    match self.columns.flat {
+                        some(_) => return true,
+                        none => {},
+                    }
+                },
+                Body.Loading => {},
+            }
+        }
+        if self.far.contains(k) {
+            if let Body.Saved(_) = self.far[k].body {
+                return true
+            }
+        }
+        return false
+    }
+
+    // The chunk at `pos` as it is now, shared as a packet's is, where the level holds it.
+    fn chunk_snapshot(mut self, pos: ChunkPos) -> Shared<Chunk>? {
+        let k = pos.pack()
+        if let idx = self.columns.live_idx.get(k) {
+            self.columns.live_chunks[idx].share()
+            return some(Shared(self.columns.live_chunks[idx].copy()))
+        }
+        if self.columns.slots.contains(k) {
+            match self.columns.slots[k] {
+                Body.Saved(s) => return some(s.chunk.copy()),
+                Body.Flat => {
+                    if let f = self.columns.flat {
+                        return some(Shared(f.chunk.copy()))
+                    }
+                },
+                Body.Loading => {},
+            }
+        }
+        if self.far.contains(k) {
+            if let Body.Saved(s) = self.far[k].body {
+                return some(s.chunk.copy())
+            }
+        }
+        return none
+    }
+
+    /// The hidden blocks beside x, y, z, where a block that covered them stopped covering, marked
+    /// to be sent as they are to the players who have their chunks, as blocks that changed are
+    /// (D2490). Only those within `UNCOVER_REACH` of it, those six: any farther is still covered
+    /// by those between.
+    fn show_beside(mut self, xray: AntiXray, x: i32, y: i32, z: i32) {
+        // Only with `hide-ores-raycast` on: without it, everything uncovered is sent to all.
+        let dark = xray.ray and self.stays_dark(xray, x, y, z)
+        if UNCOVER_REACH == 1 {
+            for (dx, dy, dz) in SIDES {
+                let (px, py, pz) = (x + dx, y + dy, z + dz)
+                if not self.open_before(xray, px, py, pz, x, y, z) {
+                    self.show_one(xray, dark, px, py, pz)
+                }
+            }
+        } else {
+            for (dx, dy, dz) in uncover_offsets() {
+                self.show_one(xray, dark, x + dx, y + dy, z + dz)
+            }
+        }
+    }
+
+    // Whether the block at px, py, pz, beside x, y, z, which stopped covering it, was sent as it
+    // is already, so needn't be again: another block beside it doesn't cover it, so no chunk's
+    // packet hid it, and isn't in the field, so it wasn't a fake either, and didn't leave the
+    // field this tick, whose fakes `flush_fakes` leaves to `show_beside`. One hidden where it's
+    // seen too, traced, may still have been hidden, so isn't skipped (D2490).
+    fn open_before(self, xray: AntiXray, px: i32, py: i32, pz: i32, x: i32, y: i32, z: i32) -> bool {
+        if not self.in_height(py) {
+            return false
+        }
+        let st = self.own_state(ChunkPos { x: px >> 4, z: pz >> 4 }.pack(), px, py, pz) else return false
+        if xray.class(st) & HIDES == 0u8 or (xray.class(st) & TRACED != 0u8 and xray.open_too()) {
+            return false
+        }
+        let top = (self.min_section + self.sections) * 16
+        for (dx, dy, dz) in SIDES {
+            let (nx, ny, nz) = (px + dx, py + dy, pz + dz)
+            if (nx == x and ny == y and nz == z) or not self.in_height(ny) {
+                if ny >= top {
+                    return true
+                }
+                continue
+            }
+            let n = self.own_state(ChunkPos { x: nx >> 4, z: nz >> 4 }.pack(), nx, ny, nz) else continue
+            if xray.class(n) & COVERS != 0u8 {
+                continue
+            }
+            if xray.scatter and (xray.field_of(n) & IN_FIELD != 0u8 or self.left_field(nx, ny, nz)) {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    // Whether the block at x, y, z left the field this tick, `fake_queue`.
+    fn left_field(self, x: i32, y: i32, z: i32) -> bool {
+        for (qx, qy, qz, _) in self.fake_queue {
+            if qx == x and qy == y and qz == z {
+                return true
+            }
+        }
+        return false
+    }
+
+    // The block at x, y, z, near one that stopped covering, marked to be sent as it is where it's
+    // hidden, as `show_beside` shows them; with `dark`, a traced one the packet still hides is
+    // the watches' alone.
+    fn show_one(mut self, xray: AntiXray, dark: bool, px: i32, py: i32, pz: i32) {
+        if not self.in_height(py) {
+            return
+        }
+        let pos = ChunkPos { x: px >> 4, z: pz >> 4 }
+        let k = pos.pack()
+        let st = self.own_state(k, px, py, pz) else return
+        // The ground is sent as it is but where it was a fake, which `flush_fakes` tells.
+        if xray.class(st) & HIDES == 0u8 {
+            return
+        }
+        // A traced one a chunk's packet would still hide, as the place beside it stays dark,
+        // is the watches' to show, not everyone's.
+        if dark and xray.class(st) & TRACED != 0u8 and self.sight_disguise(px, py, pz) != none {
+            self.withheld.push((px, py, pz))
+            self.hush(px, py, pz)
+        } else {
+            self.mark_shown(pos, k, px, py, pz)
+        }
+    }
+
+    // Whether the place x, y, z, where a block that covered was set to one that doesn't, stays
+    // out of the sky's light: no block beside it has any, nor is it at the top of the world, so
+    // the light that spreads into it is none. Light is worked out on its own thread, so what's
+    // beside it is as it was before this change.
+    fn stays_dark(self, xray: AntiXray, x: i32, y: i32, z: i32) -> bool {
+        let top = (self.min_section + self.sections) * 16
+        for (dx, dy, dz) in SIDES {
+            let (px, py, pz) = (x + dx, y + dy, z + dz)
+            if py >= top {
+                return false
+            }
+            if self.in_height(py) and self.light_at(true, px, py, pz) >= xray.lit {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether blocks were withheld since the last broadcast, `take_withheld` (D2490).
+    pub fn has_withheld(self) -> bool {
+        return not self.withheld.is_empty()
+    }
+
+    /// The traced blocks withheld since this was last asked, `show_beside`, each with its state now,
+    /// where the level holds its chunk (D2490).
+    pub fn take_withheld(mut self) -> List<(i32, i32, i32, u32)> {
+        var out = List<(i32, i32, i32, u32)>()
+        while let (x, y, z) = self.withheld.pop() {
+            let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
+            out.push((x, y, z, st))
+        }
+        return out
+    }
+
+    /// How near a player's section, in sections along each axis, the blocks hidden where they
+    /// aren't covered are sent them as they are, with the level's anti-xray's `near`; none where
+    /// it hasn't one (D2490).
+    pub fn reveal_reach(self) -> i32? {
+        let xray = self.xray.copy() else return none
+        if xray.value.near <= 0 {
+            return none
+        }
+        return some(xray.value.near)
+    }
+
+    /// The blocks of the section at sx, sy, sz, in sections, that a player near it is sent as they
+    /// are, with the level's anti-xray's `near`, as they are now: each of its traced kinds that
+    /// isn't covered and no daylight reaches, as the chunk, those beside it and the light the level
+    /// holds are now, as `Chunk.exposed` finds them, with its state now (D2490). Where the level
+    /// holds no light for the chunk, every such block whatever its light, as its packet may have
+    /// sent any as another.
+    pub fn reveal(mut self, sx: i32, sy: i32, sz: i32) -> List<(BlockPos, u32)> {
+        var out = List<(BlockPos, u32)>()
+        let xray = self.xray.copy() else return out
+        if xray.value.near <= 0 or sy < self.min_section or sy >= self.min_section + self.sections {
+            return out
+        }
+        let pos = ChunkPos { x: sx, z: sz }
+        let chunk = self.chunk_snapshot(pos) else return out
+        var around = List<Shared<Chunk>?>()
+        var edges = List<Shared<CompactLight>?>()
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let side = ChunkPos { x: sx + dx, z: sz + dz }
+            around.push(self.chunk_snapshot(side))
+            edges.push(if let l = self.light_data.find(side.pack()) { some(l.copy()) } else { none })
+        }
+        let mine = if let l = self.light_data.find(pos.pack()) { some(l.copy()) } else { none }
+        let sky = LevelSky { mine: mine, edges: edges, around: around.copy(), has_sky: self.has_sky }
+        let found = chunk.value.exposed(usize.wrap(sy - self.min_section), xray.value, around, mut self.reveal_scratch, sky)
+        let k = pos.pack()
+        let (x0, y0, z0) = (sx * 16, sy * 16, sz * 16)
+        for i in found {
+            let at = i32(i)
+            let (x, y, z) = (x0 + (at & 15), y0 + (at >> 8), z0 + ((at >> 4) & 15))
+            let st = self.own_state(k, x, y, z) else continue
+            out.push((BlockPos { x: x, y: y, z: z }, st))
+        }
+        return out
+    }
+
+    /// What the sections of the chunk at cx, cz from y `lo` to `hi`, in sections, sent as another
+    /// but to a player near them, as they are now, added to `out`, a section's with any each, as
+    /// a `SectionReveal`, with the level's anti-xray's `near` (D2490); whether they all were. Each
+    /// is as the chunk's last packet's encoding found it, where no block in the section changed
+    /// since; or found here, as `reveal` finds it, where one did, or `live`, at most `budget` of
+    /// them, each taken from it. None are added while a packet's still to tell them and it isn't
+    /// `live`. What's found here is kept as the packet's is, till a block in its section changes.
+    pub fn reveal_column(mut self, cx: i32, cz: i32, lo: i32, hi: i32, live: bool, budget: mut i32, out: mut List<SectionReveal>) -> bool {
+        let xray = self.xray.copy() else return true
+        let from = lo.max(self.min_section)
+        let to = hi.min(self.min_section + self.sections - 1)
+        if xray.value.near <= 0 or from > to {
+            return true
+        }
+        let k = ChunkPos { x: cx, z: cz }.pack()
+        if not self.reveals.contains(k) {
+            if not live {
+                return false
+            }
+            self.reveals.insert(k, ChunkReveals.new(self.sections))
+        }
+        var left = List<i32>()
+        for sy in from..to + 1 {
+            if not self.reveals[k].knows(usize.wrap(sy - self.min_section)) {
+                left.push(sy)
+            }
+        }
+        if not left.is_empty() {
+            if self.reveals[k].asked != 0 and not live {
+                return false
+            }
+            for sy in left {
+                if budget <= 0 {
+                    return false
+                }
+                budget -= 1
+                let found = self.reveal(cx, sy, cz)
+                let index = usize.wrap(sy - self.min_section)
+                var made: SectionReveal? = none
+                if not found.is_empty() {
+                    made = some(section_reveal(index, section_key(cx, sy, cz), found, xray.value))
+                }
+                var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
+                e.set(index, made)
+                self.reveals.insert(k, e)
+            }
+        }
+        for r in self.reveals[k].found {
+            let sy = i32.wrap(r.index) + self.min_section
+            if sy >= from and sy <= to {
+                out.push(r.copy())
+            }
+        }
+        return true
+    }
+
+    // The blocks of the chunk at `k` that stop sight, `solid` and `words`, as its packet's encoding
+    // found them, kept for the players' watches, but those of each section a block changed in
+    // since it was asked for, `e`'s dirty ones, which are read as they are now (D2490).
+    fn ray_words(mut self, k: i64, solid: own List<u8>, words: own List<Shared<List<u64>>?>, e: ChunkReveals) {
+        let xray = self.xray.copy() else return
+        var t = self.ray_terrain.take() else return
+        let pos = unpacked(k)
+        // One held is as the level is now, each block set since told it and the column let go
+        // where anything else changed it, so a packet sent again of it changes nothing: a column
+        // set again would have every watch and reach near it look again (D2490).
+        if t.has_chunk(pos.x, pos.z) {
+            self.ray_terrain = some(t)
+            return
+        }
+        t.set_chunk(ColumnWords { cx: pos.x, cz: pos.z, min_section: self.min_section, kinds: solid, words: words }, pos.x, pos.z)
+        self.ray_chunks.push((pos.x, pos.z))
+        var now: ColumnNow? = none
+        for i in 0..self.sections {
+            if not e.is_dirty(usize.wrap(i)) {
+                continue
+            }
+            if now == none {
+                now = some(ColumnNow { cx: pos.x, cz: pos.z, min_section: self.min_section, sections: self.sections, chunk: self.chunk_snapshot(pos), xray: xray.copy() })
+            }
+            if let c = now {
+                t.set_section(c, section_key(pos.x, self.min_section + i, pos.z))
+            }
+        }
+        self.ray_terrain = some(t)
+    }
+
+    /// Whether the level's anti-xray sends a player the blocks near them that are sent as another
+    /// only while they're in their sight, `ray` (D2490).
+    pub fn ray_mode(mut self) -> bool {
+        let xray = self.anti_xray() else return false
+        return xray.value.ray
+    }
+
+    /// The columns around the chunk at `cx`, `cz` a player's watch is stepped with, those within
+    /// 4 its packets' encodings haven't told read here first, at most `budget` of them, each taken
+    /// from it; none where the level doesn't trace rays (D2490).
+    pub fn ray_view(mut self, cx: i32, cz: i32, budget: mut i32) -> RayTerrainView? {
+        let xray = self.xray.copy() else return none
+        var t = self.ray_terrain.take() else return none
+        for dz in -4..5 {
+            for dx in -4..5 {
+                let (x, z) = (cx + dx, cz + dz)
+                if budget <= 0 or t.has_chunk(x, z) {
+                    continue
+                }
+                let pos = ChunkPos { x: x, z: z }
+                let chunk = self.chunk_snapshot(pos) else continue
+                budget -= 1
+                t.set_chunk(ColumnNow { cx: x, cz: z, min_section: self.min_section, sections: self.sections, chunk: some(chunk), xray: xray.copy() }, x, z)
+                self.ray_chunks.push((x, z))
+            }
+        }
+        let view = t.view(cx, cz)
+        self.ray_terrain = some(t)
+        return some(view)
+    }
+
+    /// The nanoseconds the anti-xray took as blocks changed since this was last asked, for `mspt`.
+    pub fn take_xray_ns(mut self) -> u64 {
+        let ns = self.xray_ns
+        self.xray_ns = 0
+        return ns
+    }
+
+    /// The level's lowest section and how many it has, in sections.
+    pub fn section_span(self) -> (i32, i32) {
+        return (self.min_section, self.sections)
+    }
+
+    /// Whether a player's reach is to walk, from their eyes' section `home` with the far range
+    /// `far`, by the level's rays' terrain; false where it has none (D2490).
+    pub fn ray_wants(mut self, reach: mut RayReach, home: i64, far: i32, tick: i64) -> bool {
+        let t = self.ray_terrain.take() else return false
+        let wants = reach.wants(t, home, far, tick)
+        self.ray_terrain = some(t)
+        return wants
+    }
+
+    /// The rays' terrain `far` columns each way around the chunk at cx, cz, for a reach's walk.
+    pub fn ray_far_view(self, cx: i32, cz: i32, far: i32) -> RayTerrainView? {
+        if let t = self.ray_terrain {
+            return some(t.far_view(cx, cz, far))
+        }
+        return none
+    }
+
+    /// The sections and bricks the rays' terrain keeps bits for, for `mspt xray`; it walks every
+    /// column.
+    pub fn ray_terrain_kept(self) -> (usize, usize) {
+        if let t = self.ray_terrain {
+            return t.kept()
+        }
+        return (0usize, 0usize)
+    }
+
+    /// About how many bytes the rays' terrain holds, for `mspt xray`; it walks every column.
+    pub fn ray_terrain_bytes(self) -> usize {
+        if let t = self.ray_terrain {
+            return t.bytes()
+        }
+        return 0
+    }
+
+    /// What the level keeps that line of sight's memory may be in, for `mspt xray`'s peaks
+    /// (D2490): the chunk packets kept and their bytes, and the blocks it holds marked restated,
+    /// hushed, withheld or queued for fake ores.
+    pub fn xray_kept(self) -> (usize, usize, usize) {
+        var bytes = 0usize
+        for (_, k) in self.packets {
+            bytes += k.entities.len()
+            if let p = k.packet {
+                bytes += p.len()
+            }
+            if let b = k.body {
+                bytes += b.value.len()
+            }
+            if let v = k.view {
+                bytes += v.len()
+            }
+            if let vb = k.view_body {
+                bytes += vb.value.len()
+            }
+        }
+        var cells = self.withheld.len() + self.fake_queue.len()
+        for (_, set) in self.restated {
+            cells += set.len()
+        }
+        for (_, set) in self.hushed {
+            cells += set.len()
+        }
+        return (self.packets.len(), bytes, cells)
+    }
+
+    /// Whether the level hides blocks: its anti-xray has been made.
+    pub fn hides_blocks(self) -> bool {
+        return self.xray != none
+    }
+
+    /// The columns the rays' terrain let go as their chunks changed read again from the chunks,
+    /// where the level still holds them and nothing set them since, at most `budget` (D2490).
+    pub fn ray_read_again(mut self, budget: i32) {
+        if self.ray_refill.is_empty() {
+            return
+        }
+        let xray = self.xray.copy() else return
+        var t = self.ray_terrain.take() else return
+        var left = budget
+        while left > 0 {
+            let k = self.ray_refill.pop() else break
+            let pos = unpacked(k)
+            if t.has_chunk(pos.x, pos.z) {
+                continue
+            }
+            let chunk = self.chunk_snapshot(pos) else continue
+            left -= 1
+            t.set_chunk(ColumnNow { cx: pos.x, cz: pos.z, min_section: self.min_section, sections: self.sections, chunk: some(chunk), xray: xray.copy() }, pos.x, pos.z)
+            self.ray_chunks.push((pos.x, pos.z))
+        }
+        self.ray_terrain = some(t)
+    }
+
+    /// The chunks the rays' terrain was given since this was last asked, for the watches that see
+    /// them to try again what they doubted while it was missing (D2490).
+    pub fn take_ray_chunks(mut self) -> List<(i32, i32)> {
+        var out = List<(i32, i32)>()
+        while let c = self.ray_chunks.pop() {
+            out.push(c)
+        }
+        return out
+    }
+
+    /// The blocks that changed since this was last asked, with the anti-xray's `ray`, each with
+    /// whether what stops sight there or a candidate changed with it, for the watches to look
+    /// again; where not, only their section's candidates are to be found again (D2490).
+    pub fn take_ray_changes(mut self) -> List<(i32, i32, i32, bool)> {
+        if self.ray_changes.is_empty() {
+            return List<(i32, i32, i32, bool)>()
+        }
+        var out = List<(i32, i32, i32, bool)>()
+        while let c = self.ray_changes.pop() {
+            out.push(c)
+        }
+        return out
+    }
+
+    /// The block changes the level told no watch of since it began, as nothing a watch looks at
+    /// changed with them, `sight_block` (D2490).
+    pub fn ray_changes_skipped(self) -> u64 {
+        return self.ray_changes_quiet
+    }
+
+    /// The blocks a player's watch found to send them as they are, `show`, and as another again,
+    /// `hide`, each section's as one `SectionReveal`: shown as they are now, hidden as the
+    /// chunk's packet would send them now, `sight_disguise`. One no longer hidden at all is left
+    /// out of either: the block changes already sent it as it is (D2490).
+    pub fn ray_updates(self, show: List<(i32, i32, i32)>, hide: List<(i32, i32, i32)>) -> List<SectionReveal> {
+        var out = List<SectionReveal>()
+        let xray = self.xray.copy() else return out
+        var by = SortedMap<i64, List<(BlockPos, u32)>>()
+        for (x, y, z) in show {
+            if self.sight_disguise(x, y, z) == none {
+                continue
+            }
+            let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
+            let key = section_key(x >> 4, y >> 4, z >> 4)
+            if not by.contains(key) {
+                by.insert(key, List<(BlockPos, u32)>())
+            }
+            by[key].push((BlockPos { x: x, y: y, z: z }, st))
+        }
+        for (x, y, z) in hide {
+            let st = self.sight_disguise(x, y, z) else continue
+            let key = section_key(x >> 4, y >> 4, z >> 4)
+            if not by.contains(key) {
+                by.insert(key, List<(BlockPos, u32)>())
+            }
+            by[key].push((BlockPos { x: x, y: y, z: z }, st))
+        }
+        for (key, blocks) in by {
+            let sy = i32.wrap((key << 44) >> 44)
+            out.push(section_reveal(usize.wrap(sy - self.min_section), key, blocks, xray.value))
+        }
+        return out
+    }
+
+    /// The packet that sends the blocks of the section at sx, sy, sz a player near them was sent
+    /// as they are as the chunk's packet sends them, hidden again, made with the reveal on a codec
+    /// thread, shared by every player; none where it isn't kept or has nothing to hide (D2490).
+    pub fn reveal_hidden(self, sx: i32, sy: i32, sz: i32) -> Shared<List<u8>>? {
+        let e = self.reveals.find(ChunkPos { x: sx, z: sz }.pack()) else return none
+        let index = usize.wrap(sy - self.min_section)
+        if not e.knows(index) {
+            return none
+        }
+        for r in e.found {
+            if r.index == index {
+                return r.hidden.copy()
+            }
+        }
+        return none
+    }
+
+    /// About how many bytes the reveals kept take, for `mspt xray` (D2490): each one's packets,
+    /// cells and block entities, and each chunk's bits.
+    pub fn reveal_bytes(self) -> usize {
+        var n = 0usize
+        for (_, e) in self.reveals {
+            n += 64usize + (e.known.len() + e.dirty.len()) * 8usize
+            for r in e.found {
+                n += 96usize + r.packet.value.len() + r.cells.len() * 2usize + r.entities.len() * 24usize
+                if let h = r.hidden {
+                    n += h.value.len()
+                }
+            }
+        }
+        return n
+    }
+
+    /// The blocks of the section at sx, sy, sz sent as another but to a player near them, by their
+    /// index in it, as kept of the chunk's packet; none where they aren't kept (D2490).
+    pub fn reveal_cells(self, sx: i32, sy: i32, sz: i32) -> List<u16>? {
+        let k = ChunkPos { x: sx, z: sz }.pack()
+        let e = self.reveals.find(k) else return none
+        let index = usize.wrap(sy - self.min_section)
+        if not e.knows(index) {
+            return none
+        }
+        for r in e.found {
+            if r.index == index {
+                return some(r.cells.copy())
+            }
+        }
+        return some(List<u16>())
+    }
+
+    /// Keeps what a chunk's packet's encoding found it sent as another but to a player near it,
+    /// `r`, where it's what the level last asked for of the chunk, but for each section a block
+    /// changed in since it was asked (D2490).
+    pub fn reveal_back(mut self, r: own ChunkReveal) {
+        let k = r.pos.pack()
+        if not self.reveals.contains(k) or self.reveals[k].asked != r.stamp {
+            return
+        }
+        var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
+        let ChunkReveal { sections: found, solid: solid, words: words, .. } = r
+        if not solid.is_empty() {
+            self.ray_words(k, solid, words, e)
+        }
+        var left = found
+        while let f = left.pop() {
+            if not e.knows(f.index) and not e.is_dirty(f.index) {
+                e.found.push(f)
+            }
+        }
+        for i in 0usize..usize.wrap(self.sections) {
+            if not e.is_dirty(i) {
+                e.mark(i)
+            }
+        }
+        e.asked = 0
+        e.clean()
+        self.reveals.insert(k, e)
+    }
+
+    // What the packet of the chunk at `k` about to be queued is asked to tell of what it sends as
+    // another but to a player near it, as a stamp, the level's next version; 0 where every section's
+    // is known and none is asked, as nothing's to tell (D2490).
+    fn reveal_ask(mut self, k: i64) -> u64 {
+        if self.reveals.contains(k) and self.reveals[k].asked == 0 and self.reveals[k].knows_all(usize.wrap(self.sections)) {
+            return 0
+        }
+        self.versions += 1
+        var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
+        e.asked = self.versions
+        e.clean()
+        self.reveals.insert(k, e)
+        return self.versions
+    }
+
+    // What's kept of the section the block at x, y, z is in, that a player near it is sent as it
+    // is, let go as the block changed, so nothing kept sends a block as it was (D2490).
+    fn forget_reveals(mut self, x: i32, y: i32, z: i32) {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let i = (y >> 4) - self.min_section
+        if i < 0 or i >= self.sections or not self.reveals.contains(k) {
+            return
+        }
+        var e = self.reveals.remove(k) ?? ChunkReveals.new(self.sections)
+        e.forget(usize.wrap(i))
+        self.reveals.insert(k, e)
+    }
+
+    // What line of sight is told: the block at x, y, z was set from `old` to `now`.
+    fn sight_block(mut self, x: i32, y: i32, z: i32, old: u32, now: u32) {
+        if self.xray == none {
+            return
+        }
+        let xray = self.xray.copy() else return
+        let start = unsafe { Instant.now() }
+        if not self.reveals.is_empty() {
+            self.forget_reveals(x, y, z)
+        }
+        // Whether what stops sight there changed, as the rays' terrain and the reaches read it,
+        // or a candidate came or went: the watches look again at the lines and proofs that may
+        // cross it. Where neither did but the block is another, as air a fluid flows into, its
+        // section's candidates are found again, what they're sent as beside it and the light at
+        // them perhaps changed, but no line is. A state of the same block that changes neither,
+        // as water levelling out, is told no one.
+        let lines = xray.value.covers(old) != xray.value.covers(now) or xray.value.hides(old) or xray.value.hides(now)
+        let told = lines or not self.same_block(old, now)
+        if let t = mut self.ray_terrain {
+            t.block_changed(x, y, z, xray.value.covers(now))
+            if told {
+                self.ray_changes.push((x, y, z, lines))
+            } else {
+                self.ray_changes_quiet += 1
+            }
+        }
+        // A hidden block's own state changed, as a redstone ore lit or a trial spawner woken.
+        if xray.value.hides(old) and xray.value.hides(now) {
+            mark_cell(mut self.restated, x, y, z)
+        }
+        self.xray_ns += unsafe { Instant.now() }.nanos_since(start)
+    }
+
+    // Whether `old` and `now` are states of the same block, by the level's block facts; not where
+    // it has none.
+    fn same_block(self, old: u32, now: u32) -> bool {
+        if old == now {
+            return true
+        }
+        if let e = self.env {
+            return e.value.facts.block(old) == e.value.facts.block(now)
+        }
+        return false
+    }
+
+    // A block that covered those beside it, `old`, replaced at x, y, z with `now`, which doesn't
+    // (D2490): the hidden blocks beside it are sent as they are, and the packets kept of the
+    // chunks beside its chunk, which may hide those at their sides, are made again.
+    fn uncovered(mut self, x: i32, y: i32, z: i32, old: u32, now: u32) {
+        let xray = self.xray.copy() else return
+        if xray.value.scatter and xray.value.leaves_field(old, now) {
+            self.fake_queue.push((x, y, z, old))
+        }
+        if y > xray.value.max_y or not xray.value.uncovers(old, now) {
+            return
+        }
+        self.show_beside(xray.value, x, y, z)
+        self.forget_beside(x, z)
+    }
+
+    // A block set at x, y, z over `old` that was set again before its own set was done, as fire
+    // that can't stay takes itself away in its `onPlace`: that set sends nothing, and the set that
+    // came after it judged the uncovering against the block it replaced, not `old`, which is what
+    // the players last had there. Judged here against `old` and what's there now (D2490).
+    fn uncovered_since(mut self, x: i32, y: i32, z: i32, old: u32) {
+        if self.xray == none {
+            return
+        }
+        let now = self.block_state(x, y, z) ?? old
+        self.uncovered(x, y, z, old, now)
+    }
+
+    // What's kept of the chunks beside the block at x, z, which may hide those at their sides as
+    // the block was, made again where it's on its chunk's side (D2490): their packets.
+    fn forget_beside(mut self, x: i32, z: i32) {
+        if self.packets.is_empty() {
+            return
+        }
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (bx, bz) = ((x + dx) >> 4, (z + dz) >> 4)
+            if bx != x >> 4 or bz != z >> 4 {
+                let k = ChunkPos { x: bx, z: bz }.pack()
+                _ = self.packets.remove(k)
+            }
+        }
+    }
+
+    // The block at x, y, z, in the chunk at `pos`, packed as `k`, marked to be sent as it is to
+    // the players who have its chunk, as a block that changed is, where its chunk ticks.
+    fn mark_shown(mut self, pos: ChunkPos, k: i64, x: i32, y: i32, z: i32) {
+        // Shown as it is, though its own state changed too.
+        _ = unmark_cell(mut self.restated, x, y, z)
+        _ = unmark_cell(mut self.hushed, x, y, z)
+        if not self.sendable(pos) {
+            self.note_held(pos, x, y, z)
+            return
+        }
+        let skey = section_key(pos.x, y >> 4, pos.z)
+        let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+        if let set = mut self.changed_blocks.find(skey) {
+            set.insert(packed)
+        } else {
+            var set = OpenHashSet<i16>()
+            set.insert(packed)
+            self.changed_blocks.insert(skey, set)
+        }
+        self.to_broadcast.insert(k)
+        self.broadcast_order.insert(k)
+    }
+
+    // The block at x, y, z, in the chunk at `pos`, packed as `k`, marked to be sent as the chunk's
+    // packet would send it now, as a hidden block whose own state changed is, `restated` (D2490).
+    fn mark_covered(mut self, pos: ChunkPos, k: i64, x: i32, y: i32, z: i32) {
+        _ = unmark_cell(mut self.hushed, x, y, z)
+        mark_cell(mut self.restated, x, y, z)
+        if not self.sendable(pos) {
+            self.note_held(pos, x, y, z)
+            return
+        }
+        mark_cell(mut self.changed_blocks, x, y, z)
+        self.to_broadcast.insert(k)
+        self.broadcast_order.insert(k)
+    }
+
+    /// With fake ores, the fakes the blocks that left the field this tick, `fake_queue`, made no
+    /// more, each marked to be sent as the chunk's packet would send it now, in the same tick as
+    /// the change, with the blocks changed (D2490): those within `FAKE_REACH` of one, and with
+    /// veins one more, as a vein's arm goes with its anchor. A hidden block beside one is sent as
+    /// it's uncovered, `show_beside`; a block whose fake was what it's sent as now is left.
+    pub fn flush_fakes(mut self) {
+        if self.fake_queue.is_empty() {
+            return
+        }
+        let made = self.xray.copy() else {
+            self.fake_queue.clear()
+            return
+        }
+        if not made.value.scatter {
+            self.fake_queue.clear()
+            return
+        }
+        let start = unsafe { Instant.now() }
+        // What each was before its first change this tick, as the players had it.
+        self.fake_lost.clear()
+        for (x, y, z, old) in self.fake_queue {
+            let key = block_key(x, y, z)
+            if not self.fake_lost.contains(key) {
+                self.fake_lost.insert(key, old)
+            }
+        }
+        let reach = FAKE_REACH + (if made.value.veins { 1 } else { 0 })
+        var looked = OpenHashSet<i64>()
+        var before = List<(i32, i32, i32, u32)>()
+        let queue = self.fake_queue.copy()
+        self.fake_queue.clear()
+        for (px, py, pz, _) in queue {
+            for (dx, dy, dz, d) in self.fake_ball {
+                if d > reach {
+                    break
+                }
+                let (x, y, z) = (px + dx, py + dy, pz + dz)
+                let key = block_key(x, y, z)
+                if not self.in_height(y) or looked.contains(key) {
+                    continue
+                }
+                looked.insert(key)
+                let st = self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z) else continue
+                if made.value.field_of(st) & FAKEABLE == 0u8 {
+                    continue
+                }
+                // Beside a block that left: `show_beside`'s, if it's a hidden one; but not one it
+                // left the watches, which is sent to those near it alone, after the rest: where
+                // it was a fake, the rest have that fake till their watch sees it, so it's sent to
+                // them as the packet would send it now, as any is here (D2490).
+                if made.value.class(st) & HIDES != 0u8 and self.beside_lost(x, y, z) and not self.is_withheld(x, y, z) {
+                    continue
+                }
+                if let was = self.fake_at(made.value, x, y, z) {
+                    before.push((x, y, z, was))
+                }
+            }
+        }
+        self.fake_lost.clear()
+        for (x, y, z, was) in before {
+            let pos = ChunkPos { x: x >> 4, z: z >> 4 }
+            let k = pos.pack()
+            let real = self.own_state(k, x, y, z) else continue
+            let cover = self.sight_disguise(x, y, z)
+            if (cover ?? real) == was {
+                continue
+            }
+            match cover {
+                some(_) => self.mark_covered(pos, k, x, y, z),
+                none => self.mark_shown(pos, k, x, y, z),
+            }
+        }
+        self.xray_ns += unsafe { Instant.now() }.nanos_since(start)
+    }
+
+    // Whether the block at x, y, z is among those `show_beside` left the watches, `withheld`.
+    fn is_withheld(self, x: i32, y: i32, z: i32) -> bool {
+        for (wx, wy, wz) in self.withheld {
+            if wx == x and wy == y and wz == z {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether a block beside x, y, z left the field this tick, `fake_lost`.
+    fn beside_lost(self, x: i32, y: i32, z: i32) -> bool {
+        for (dx, dy, dz) in SIDES {
+            if self.fake_lost.contains(block_key(x + dx, y + dy, z + dz)) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Gives the level its dimension's bottom and height, which a level that's opened has from
     /// what its chunks are made with, and the world's hashed seed, which zooms its biomes in from
     /// quarts to blocks, as `BiomeManager` zooms them (D317).
@@ -4574,6 +5885,13 @@ impl Level {
         self.min_section = context.min_section
         self.sections = context.sections
         self.has_sky = context.sky_light
+        // Its anti-xray is made again for its sky (`anti_xray`).
+        self.xray = none
+        self.ray_terrain = none
+        self.ray_changes.clear()
+        self.ray_chunks.clear()
+        self.ray_refill.clear()
+        self.reveals.clear()
         var pois = Pois.new(context.min_section, context.sections)
         let (village, bee_home) = self.poi_tags
         pois.set_tags(village, bee_home)
@@ -6969,6 +8287,8 @@ impl Level {
     /// now have theirs dropped. Each is as `take_watched_changes` gives it to a player who has
     /// its chunk.
     pub fn take_changes(mut self) -> List<SectionChanges> {
+        // The fakes made no more are marked first, as their chunks are among those broadcast.
+        self.flush_fakes()
         var watched = OpenHashSet<i64>()
         for k in self.to_broadcast {
             watched.insert(k)
@@ -6976,9 +8296,89 @@ impl Level {
         return self.take_watched_changes(watched)
     }
 
+    // The block at x, y, z, in the chunk at `pos`, which doesn't tick, marked to be sent as it is
+    // to the players who have the chunk all the same (D2490).
+    fn note_held(mut self, pos: ChunkPos, x: i32, y: i32, z: i32) {
+        let key = section_key(pos.x, y >> 4, pos.z)
+        let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+        if let set = mut self.held_blocks.find(key) {
+            set.insert(packed)
+        } else {
+            var set = OpenHashSet<i16>()
+            set.insert(packed)
+            self.held_blocks.insert(key, set)
+        }
+        self.held_chunks.insert(pos.pack())
+    }
+
+    /// Whether blocks were set in chunks that don't tick since the last broadcast (D2490).
+    pub fn has_held_changes(self) -> bool {
+        return not self.held_chunks.is_empty()
+    }
+
+    /// The chunks that don't tick with blocks set since the last broadcast, for the network to
+    /// tell which of them a player has all the same (D2490).
+    pub fn held_change_chunks(self) -> List<ChunkPos> {
+        var out = List<ChunkPos>()
+        for k in self.held_chunks {
+            out.push(unpacked(k))
+        }
+        return out
+    }
+
+    /// The blocks set in chunks that don't tick since this was last asked, as they are now, by
+    /// section, for those in `watched`, which a player has all the same, as a view wider than the
+    /// tickets reach sends them; the others' are dropped, as vanilla drops them all (D2490). Each
+    /// is read from the chunk as it's held, so nothing's ticketed.
+    pub fn take_held_changes(mut self, watched: OpenHashSet<i64>) -> List<SectionChanges> {
+        var out = List<SectionChanges>()
+        var chunks = List<i64>()
+        for k in self.held_chunks {
+            if watched.contains(k) {
+                chunks.push(k)
+            }
+        }
+        for k in chunks {
+            let pos = unpacked(k)
+            for section_y in self.min_section..self.min_section + self.sections {
+                let set = self.held_blocks.remove(section_key(pos.x, section_y, pos.z)) else continue
+                let marked = self.take_restated(section_key(pos.x, section_y, pos.z))
+                let hushed = self.take_hushed(section_key(pos.x, section_y, pos.z))
+                var places = List<i16>()
+                var states = List<u32>()
+                var entities = List<ClientboundBlockEntityData>()
+                for p in set {
+                    if hushed.contains(p) {
+                        continue
+                    }
+                    let place = i32(p)
+                    let at = BlockPos { x: pos.x * 16 + ((place >> 8) & 15), y: section_y * 16 + (place & 15), z: pos.z * 16 + ((place >> 4) & 15) }
+                    let state = self.own_state(k, at.x, at.y, at.z) else continue
+                    places.push(p)
+                    if marked.contains(p) {
+                        if let cover = self.disguise_change(at) {
+                            states.push(cover)
+                            continue
+                        }
+                    }
+                    states.push(state)
+                    if let packet = self.update_packet(k, at, state) {
+                        entities.push(packet)
+                    }
+                }
+                if not places.is_empty() {
+                    out.push(SectionChanges { chunk: pos, section_y: section_y, places: places, states: states, block_entities: entities })
+                }
+            }
+        }
+        self.held_blocks.clear()
+        self.held_chunks.clear()
+        return out
+    }
+
     /// Whether any chunks have pending block changes to broadcast.
     pub fn has_broadcast_chunks(self) -> bool {
-        return not self.to_broadcast.is_empty()
+        return not self.to_broadcast.is_empty() or not self.fake_queue.is_empty()
     }
 
     /// The chunks with blocks set since the last broadcast, in the order they first had one, for
@@ -7014,6 +8414,7 @@ impl Level {
     /// the chunk source's tick has run the tickets down (CAL-1392).
     pub fn take_watched_changes(mut self, watched: OpenHashSet<i64>) -> List<SectionChanges> {
         var out = List<SectionChanges>()
+        self.flush_fakes()
         if self.to_broadcast.is_empty() {
             return out
         }
@@ -7031,6 +8432,8 @@ impl Level {
             let seen = watched.contains(k)
             for section_y in self.min_section..self.min_section + self.sections {
                 let set = self.changed_blocks.remove(section_key(pos.x, section_y, pos.z)) else continue
+                let marked = self.take_restated(section_key(pos.x, section_y, pos.z))
+                let hushed = self.take_hushed(section_key(pos.x, section_y, pos.z))
                 if not seen {
                     continue
                 }
@@ -7039,10 +8442,19 @@ impl Level {
                 var states = List<u32>()
                 var entities = List<ClientboundBlockEntityData>()
                 for p in set {
+                    if hushed.contains(p) {
+                        continue
+                    }
                     let place = i32(p)
                     places.push(p)
                     let at = BlockPos { x: pos.x * 16 + ((place >> 8) & 15), y: section_y * 16 + (place & 15), z: pos.z * 16 + ((place >> 4) & 15) }
                     let state = if lone { self.spawn_state(at.x, at.y, at.z) } else { self.own_state(k, at.x, at.y, at.z) ?? AIR_STATE }
+                    if marked.contains(p) {
+                        if let cover = self.disguise_change(at) {
+                            states.push(cover)
+                            continue
+                        }
+                    }
                     states.push(state)
                     if not lone and self.state_has_block_entity(state) {
                         self.read_block_chunk(at.x, at.y, at.z)
@@ -7051,10 +8463,96 @@ impl Level {
                         entities.push(packet)
                     }
                 }
-                out.push(SectionChanges { chunk: pos, section_y: section_y, places: places, states: states, block_entities: entities })
+                if not places.is_empty() {
+                    out.push(SectionChanges { chunk: pos, section_y: section_y, places: places, states: states, block_entities: entities })
+                }
             }
         }
+        self.prune_restated()
         return out
+    }
+
+    // The hidden blocks marked as set from one hidden state to another in the section at `key`,
+    // taken, `restated`.
+    fn take_restated(mut self, key: i64) -> OpenHashSet<i16> {
+        if self.restated.is_empty() {
+            return OpenHashSet<i16>()
+        }
+        return self.restated.remove(key) ?? OpenHashSet<i16>()
+    }
+
+    // Those marked withheld as well in the section at `key`, taken, `hushed`.
+    fn take_hushed(mut self, key: i64) -> OpenHashSet<i16> {
+        if self.hushed.is_empty() {
+            return OpenHashSet<i16>()
+        }
+        return self.hushed.remove(key) ?? OpenHashSet<i16>()
+    }
+
+    // The block at x, y, z withheld for the watches: where it's marked as set from one hidden
+    // state to another, marked to go to no one instead, `hushed`.
+    fn hush(mut self, x: i32, y: i32, z: i32) {
+        if unmark_cell(mut self.restated, x, y, z) {
+            mark_cell(mut self.hushed, x, y, z)
+        }
+    }
+
+    // Those marked in sections with no change left to send, as a set that sends nothing leaves,
+    // let go.
+    fn prune_restated(mut self) {
+        if self.restated.is_empty() and self.hushed.is_empty() {
+            return
+        }
+        var gone = List<i64>()
+        for (key, _) in self.restated {
+            if not self.changed_blocks.contains(key) and not self.held_blocks.contains(key) {
+                gone.push(key)
+            }
+        }
+        for key in gone {
+            _ = self.restated.remove(key)
+        }
+        gone.clear()
+        for (key, _) in self.hushed {
+            if not self.changed_blocks.contains(key) and not self.held_blocks.contains(key) {
+                gone.push(key)
+            }
+        }
+        for key in gone {
+            _ = self.hushed.remove(key)
+        }
+    }
+
+    // What the change of the hidden block at `at`, set from one hidden state to another, is sent
+    // as: what the chunk's packet would send it as now, noted for the network to send it as it is
+    // to those who see it; none where it's sent as it is.
+    fn disguise_change(mut self, at: BlockPos) -> u32? {
+        let cover = self.sight_disguise(at.x, at.y, at.z) else return none
+        self.disguised.push((at.x, at.y, at.z))
+        self.disguised_total += 1
+        return some(cover)
+    }
+
+    /// Whether changes of hidden blocks went out hidden since this was last asked,
+    /// `take_disguised` (D2490).
+    pub fn has_disguised(self) -> bool {
+        return not self.disguised.is_empty()
+    }
+
+    /// The hidden blocks whose change went out as the chunk's packet sends them since this was
+    /// last asked, for the network to send as they are to the players whose watch or far tier
+    /// shows them (D2490).
+    pub fn take_disguised(mut self) -> List<(i32, i32, i32)> {
+        var out = List<(i32, i32, i32)>()
+        while let c = self.disguised.pop() {
+            out.push(c)
+        }
+        return out
+    }
+
+    /// How many changes of hidden blocks ever went out as the chunk's packet sends them (D2490).
+    pub fn disguised_changes(self) -> u64 {
+        return self.disguised_total
     }
 
     /// Whether any chunks have pending light changes to broadcast.
@@ -8106,6 +9604,7 @@ impl Level {
     /// chunk, with the blocks set as the chunks next broadcast, as it is then (D376).
     pub fn block_updated(mut self, x: i32, y: i32, z: i32) {
         let state = self.block_state(x, y, z) ?? AIR_STATE
+        self.restate_hidden(x, y, z, state)
         self.sent_block(ChunkPos { x: x >> 4, z: z >> 4 }, x, y, z, state, state, UPDATE_CLIENTS)
     }
 
@@ -8114,7 +9613,18 @@ impl Level {
     /// from air, so the mobs whose paths go by it look for new ones, as its shape isn't air's.
     pub fn block_updated_from_air(mut self, x: i32, y: i32, z: i32) {
         let state = self.block_state(x, y, z) ?? AIR_STATE
+        self.restate_hidden(x, y, z, state)
         self.sent_block(ChunkPos { x: x >> 4, z: z >> 4 }, x, y, z, AIR_STATE, state, UPDATE_CLIENTS)
+    }
+
+    // A hidden block sent again with no change to its state, as a trial spawner's block entity's
+    // data changes: marked as its own change of state is, `restated`, so it goes out as its
+    // chunk's packet sends it where that still hides it, without its block entity (D2490).
+    fn restate_hidden(mut self, x: i32, y: i32, z: i32, state: u32) {
+        let xray = self.xray.copy() else return
+        if xray.value.hides(state) {
+            mark_cell(mut self.restated, x, y, z)
+        }
     }
 
     /// What the end gateway's block entity at x, y, z saves, where there's one (D593, D594).
@@ -14260,20 +15770,22 @@ impl Level {
                     entities = infos_bytes(infos.copy())
                 }
                 if let idx = self.columns.live_idx.get(k) {
+                    let hiding = self.hiding_for(pos)
                     if defer_encode {
                         self.columns.live_chunks[idx].share()
                         let snap = Shared(self.columns.live_chunks[idx].copy())
-                        pending_made = some(PendingChunk { pos: pos, chunk: snap, light: light, block_entities: infos })
+                        pending_made = some(PendingChunk { pos: pos, chunk: snap, light: light, block_entities: infos, hiding: hiding })
                     } else {
-                        made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos))
+                        made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos, hiding))
                     }
                 } else {
+                    let hiding = if let Body.Saved(_) = self.columns.slots[k] { self.hiding_for(pos) } else { none }
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
                             if defer_encode {
-                                pending_made = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: light, block_entities: infos })
+                                pending_made = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: light, block_entities: infos, hiding: hiding })
                             } else {
-                                made = some(chunk_packet(pos, s.chunk.value, light, infos))
+                                made = some(chunk_packet(pos, s.chunk.value, light, infos, hiding))
                             }
                         },
                         Body.Flat => {
@@ -14282,7 +15794,7 @@ impl Level {
                                     if defer_encode {
                                         pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: light, block_entities: [] })
                                     } else {
-                                        made = some(chunk_packet(pos, f.chunk, light, []))
+                                        made = some(chunk_packet(pos, f.chunk, light, [], none))
                                     }
                                 }
                             }
@@ -14315,14 +15827,15 @@ impl Level {
         if self.far.contains(k) {
             var packet: List<u8>? = none
             var pending_far: PendingChunk? = none
+            let hiding = if let Body.Saved(_) = self.far[k].body { self.hiding_for(pos) } else { none }
             match self.far[k].body {
                 Body.Saved(s) => {
                     let saved = if let r = s.rest { r.block_entities() } else { List<Tag>() }
                     let infos = self.infos(ordered_block_entity_map(saved, s.map_order.copy()), s.chunk.value)
                     if defer_encode {
-                        pending_far = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: s.saved_light(), block_entities: infos })
+                        pending_far = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: s.saved_light(), block_entities: infos, hiding: hiding })
                     } else {
-                        packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos))
+                        packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos, hiding))
                     }
                 },
                 _ => {},
@@ -17723,7 +19236,8 @@ impl Level {
         self.note_pos_mutated(BlockPos { x: x, y: y, z: z }.pack())
         let t = self.table.take() else return
         let li = self.columns.live_idx[k]
-        let changed = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state) != none
+        let was = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
+        let changed = was != none
         self.table = some(t)
         self.block_edits += 1
         let flushed = self.refresh_rtick_live(k, li)
@@ -17731,6 +19245,13 @@ impl Level {
             self.mark_terrain_dirty(k)
         }
         _ = self.packets.remove(k)
+        if let o = was {
+            self.sight_block(x, y, z, o, state)
+        }
+        // A chunk beside it may hide the blocks at its side as this one was (D2490).
+        if changed and self.xray != none {
+            self.forget_beside(x, z)
+        }
     }
 
     /// Sets each block a decoration set through a `BulkSectionAccess` in a full chunk it read
@@ -18131,6 +19652,7 @@ impl Level {
             if loading {
                 let owner = self.far[k].owner
                 self.far[k].body = body(loaded)
+                self.columns.note_arrived(k)
                 self.far_loads.insert(owner, (self.far_loads.get(owner) ?? 1) - 1)
                 return true
             }
@@ -20352,6 +21874,7 @@ impl Level {
         if not self.packets.is_empty() {
             _ = self.packets.remove(k)
         }
+        self.sight_block(x, y, z, old, state)
         if self.lighting {
             self.send_light(LightAsk.Block { k: k, x: x, y: y, z: z, state: state })
         }
@@ -20375,6 +21898,7 @@ impl Level {
             let here = self.block_state(x, y, z) ?? state
             if f.block(here) != block {
                 row.valid = false
+                self.uncovered_since(x, y, z, old)
                 return false
             }
         }
@@ -20393,6 +21917,7 @@ impl Level {
         let now = if hooks_ran { self.block_state(x, y, z) ?? state } else { state }
         if now != state {
             row.valid = false
+            self.uncovered_since(x, y, z, old)
             return true
         }
         if flags & UPDATE_CLIENTS != 0 and self.sendable(pos) {
@@ -20411,7 +21936,20 @@ impl Level {
                 self.to_broadcast.insert(k)
                 self.broadcast_order.insert(k)
             }
+            if self.xray != none {
+                self.uncovered(x, y, z, old, state)
+            }
             self.tell_navigation()
+        } else if flags & UPDATE_CLIENTS != 0 {
+            // Sent only to the players who have the chunk though it doesn't tick, and what it
+            // uncovers judged, as `sent_block` does (D2490).
+            self.note_held(pos, x, y, z)
+            if self.xray != none {
+                self.uncovered(x, y, z, old, state)
+            }
+        } else if self.xray != none {
+            // Not sent, as a piston's moving block isn't, but what it uncovers is, as `sent_block`.
+            self.uncovered(x, y, z, old, state)
         }
         let do_neighbours = flags & UPDATE_NEIGHBORS != 0
         let do_shapes = flags & UPDATE_KNOWN_SHAPE == 0 and limit > 0
@@ -21752,6 +23290,19 @@ impl Level {
     // The chunk at `k` came, went or changed: the packets kept for it and those around it go, as a
     // flat chunk is sent as the flat world's body only while those around it are flat too.
     fn stale(mut self, k: i64) {
+        // What it sent as another but to a player near it is found again (D2490).
+        if not self.reveals.is_empty() {
+            _ = self.reveals.remove(k)
+        }
+        if let t = mut self.ray_terrain {
+            let pos = unpacked(k)
+            // Read again where the level still holds it, as no packet may be sent of it again
+            // for a while, and a reach takes a column missing as stopping sight.
+            if t.has_chunk(pos.x, pos.z) {
+                self.ray_refill.push(k)
+            }
+            t.drop_chunk(pos.x, pos.z)
+        }
         if self.packets.len() == 0 {
             return
         }
@@ -22221,6 +23772,7 @@ impl Level {
     // Lets the far chunk at `k` go, and its read if it's still being read.
     fn free_far(mut self, k: i64) {
         let f = self.far.remove(k) else return
+        self.columns.note_arrived(k)
         if not self.reading.chunks.contains(k) {
             self.reading.failed.remove(k)
             _ = self.terrain_retried.remove(k)
@@ -22237,6 +23789,7 @@ impl Level {
     // it brought, if it's back, isn't saved, as the level's copy is.
     fn drop_far(mut self, k: i64) {
         let f = self.far.remove(k) else return
+        self.columns.note_arrived(k)
         match f.body {
             Body.Loading => self.far_loads.insert(f.owner, (self.far_loads.get(f.owner) ?? 1) - 1),
             _ => {},
@@ -27302,6 +28855,12 @@ impl Level {
     // broadcast after the chunks tick, through `ChunkHolder.blockChanged` (D321).
     fn sent_block(mut self, pos: ChunkPos, x: i32, y: i32, z: i32, old: u32, now: u32, flags: i32) {
         if flags & UPDATE_CLIENTS == 0 {
+            // A block the players aren't sent, as a piston's moving one, which their own piston
+            // moves from its block event: what it uncovers or ends a fake of is theirs in the
+            // tick it's set all the same, not when the move is done (D2490).
+            if self.xray != none {
+                self.uncovered(x, y, z, old, now)
+            }
             return
         }
         var exp_ci: usize = 99
@@ -27315,6 +28874,11 @@ impl Level {
             }
         }
         if not already_sent and not self.sendable(pos) {
+            // Sent only to the players who have the chunk though it doesn't tick (D2490).
+            self.note_held(pos, x, y, z)
+            if self.xray != none {
+                self.uncovered(x, y, z, old, now)
+            }
             return
         }
         self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: now })
@@ -27334,6 +28898,9 @@ impl Level {
             if exp_ci < 9 {
                 self.exp_cache.sent_mask = self.exp_cache.sent_mask | (1u32 << u32.wrap(exp_ci))
             }
+        }
+        if self.xray != none {
+            self.uncovered(x, y, z, old, now)
         }
         self.tell_navigation()
     }
@@ -27589,6 +29156,7 @@ impl Level {
         if not self.packets.is_empty() {
             _ = self.packets.remove(k)
         }
+        self.sight_block(x, y, z, old, state)
         let some_env = self.env.copy()
         let shared = some_env else {
             if self.lighting {
@@ -27630,11 +29198,13 @@ impl Level {
         if hooks_ran {
             let here = self.block_state(x, y, z) ?? state
             if f.block(here) != block {
+                self.uncovered_since(x, y, z, old)
                 return false
             }
         } else if state != AIR_STATE {
             let here = self.columns.live_chunks[li].block(x & 15, y, z & 15)
             if f.block(here) != block {
+                self.uncovered_since(x, y, z, old)
                 return false
             }
         }
@@ -27652,6 +29222,7 @@ impl Level {
         }
         let now = if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }
         if now != state {
+            self.uncovered_since(x, y, z, old)
             return true
         }
         let before = self.sent_total()
@@ -28870,8 +30441,281 @@ fn infos_bytes(infos: own List<BlockEntityInfo>) -> List<u8> {
     return w.into_bytes()
 }
 
-fn chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>) -> List<u8> {
-    return encode_chunk_packet(pos, chunk, light, block_entities)
+impl Level {
+    /// Whether every block beside x, y, z covers it, as a chunk's packet takes them, by the level's
+    /// anti-xray; not where it has none (D2490).
+    pub fn covered_now(self, x: i32, y: i32, z: i32) -> bool {
+        let made = self.xray.copy() else return false
+        return self.covered_by(made.value, x, y, z)
+    }
+
+    /// What a chunk's packet made now sends the block at x, y, z as, where it hides it, by the
+    /// level's anti-xray; none where it sends it as it is, or hides nothing (D2490).
+    pub fn packet_disguise(self, x: i32, y: i32, z: i32) -> u32? {
+        return self.sight_disguise(x, y, z)
+    }
+
+    // The block at x, y, z as the fakes are worked out: while `flush_fakes` tells what was sent,
+    // one that left the field this tick as it was before, `fake_lost`; as it is otherwise.
+    fn then_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if not self.fake_lost.is_empty() {
+            if let old = self.fake_lost.get(block_key(x, y, z)) {
+                return some(old)
+            }
+        }
+        return self.own_state(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), x, y, z)
+    }
+
+    // With fake ores, whether the block at x, y, z is in the field as a chunk's packet takes it:
+    // below the world it is, above it isn't, nor in a chunk the level doesn't hold; and one that
+    // left it this tick is taken as it was while `flush_fakes` tells what was sent, `then_state`
+    // (D2490).
+    fn in_field(self, xray: AntiXray, x: i32, y: i32, z: i32) -> bool {
+        if y < self.min_section * 16 {
+            return true
+        }
+        if y >= (self.min_section + self.sections) * 16 {
+            return false
+        }
+        let st = self.then_state(x, y, z) else return false
+        return xray.field_of(st) & IN_FIELD != 0u8
+    }
+
+    // With fake ores, whether the block at x, y, z may be a fake, as `Chunk.fake_picks` works it
+    // out: a ground or hidden block below `max_y` whose band has ores, not one hidden where it's
+    // seen that isn't covered, with every block within `FAKE_REACH` in the field (D2490).
+    fn fakeable(self, xray: AntiXray, x: i32, y: i32, z: i32) -> bool {
+        if not xray.fakes_at(y) or not self.in_height(y) {
+            return false
+        }
+        let st = self.then_state(x, y, z) else return false
+        let f = xray.field_of(st)
+        if f & FAKEABLE == 0u8 {
+            return false
+        }
+        if f & FIELD_TRACED != 0u8 and not self.covered_by(xray, x, y, z) {
+            return false
+        }
+        for (dx, dy, dz, d) in self.fake_ball {
+            if d > FAKE_REACH {
+                break
+            }
+            if not self.in_field(xray, x + dx, y + dy, z + dz) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // With fake ores, what the block at x, y, z is sent as by a chunk's packet where it's a fake:
+    // its pick, or with veins its vein's, where it's an anchor or joins one beside it; none where
+    // it isn't one (D2490).
+    fn fake_at(self, xray: AntiXray, x: i32, y: i32, z: i32) -> u32? {
+        if not xray.veins {
+            return if self.fakeable(xray, x, y, z) { some(xray.pick(x, y, z)) } else { none }
+        }
+        if xray.anchor_at(x, y, z) {
+            return if self.fakeable(xray, x, y, z) { some(xray.vein_pick(x, y, z, y)) } else { none }
+        }
+        var looked = false
+        for d in 0usize..6 {
+            let (dx, dy, dz) = VEIN_SIDES[d]
+            if not xray.anchor_at(x + dx, y + dy, z + dz) or not xray.arm_at(x, y, z, d) {
+                continue
+            }
+            if not looked {
+                if not self.fakeable(xray, x, y, z) {
+                    return none
+                }
+                looked = true
+            }
+            if self.fakeable(xray, x + dx, y + dy, z + dz) {
+                return some(xray.vein_pick(x + dx, y + dy, z + dz, y))
+            }
+        }
+        return none
+    }
+
+    // Whether every block beside x, y, z covers it by `xray`, as a chunk's packet takes them: a
+    // chunk the level doesn't hold covers, as below the world does; above it doesn't.
+    fn covered_by(self, xray: AntiXray, x: i32, y: i32, z: i32) -> bool {
+        let top = (self.min_section + self.sections) * 16
+        for (dx, dy, dz) in SIDES {
+            let (px, py, pz) = (x + dx, y + dy, z + dz)
+            if py >= top {
+                return false
+            }
+            if self.in_height(py) {
+                if let n = self.then_state(px, py, pz) {
+                    if xray.class(n) & COVERS == 0u8 {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+}
+
+impl Level {
+    /// What a chunk's packet would send the block at x, y, z as now, as `Chunk.write_sections_hidden`
+    /// works it out, by `AntiXray.sent_as`: the dimension's stone where it's covered, or, where
+    /// it's traced and isn't, that stone, air or water; none where it's sent as it is: not hidden,
+    /// or in the sky's light, `lit` of it, in its block or one beside it in its chunk.
+    pub fn sight_disguise(self, x: i32, y: i32, z: i32) -> u32? {
+        let made = self.xray.copy() else return none
+        if y >= made.value.max_y or not self.in_height(y) {
+            return none
+        }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let st = self.own_state(k, x, y, z) else return none
+        let c = made.value.class(st)
+        if c & (HIDES | GROUND) == 0u8 {
+            return none
+        }
+        // With fake ores, one deep enough in the field is sent as its fake, ground or hidden kind.
+        if made.value.scatter {
+            if let fake = self.fake_at(made.value, x, y, z) {
+                return some(fake)
+            }
+        }
+        if c & HIDES == 0u8 {
+            return none
+        }
+        let covered = self.covered_by(made.value, x, y, z)
+        if not covered {
+            if c & TRACED == 0u8 or not made.value.open_too() {
+                return none
+            }
+            if self.light_at(true, x, y, z) >= made.value.lit {
+                return none
+            }
+            for (dx, dy, dz) in SIDES {
+                let (px, py, pz) = (x + dx, y + dy, z + dz)
+                if (dx != 0 and px >> 4 != x >> 4) or (dz != 0 and pz >> 4 != z >> 4) {
+                    continue
+                }
+                if self.light_at(true, px, py, pz) >= made.value.lit {
+                    return none
+                }
+            }
+        }
+        return some(made.value.sent_as(c, y, not covered))
+    }
+}
+
+/// What the edge repair did, as running totals (D2490): sides owed by chunks held and by far
+/// chunks, arrivals looked at, sides repaired and blocks shown on them, and owed sides let go
+/// unrepaired as the chunk that owed them was let go.
+pub struct EdgeStats {
+    pub owed_held: u64 = 0
+    pub owed_far: u64 = 0
+    pub arrivals: u64 = 0
+    pub sides: u64 = 0
+    pub blocks: u64 = 0
+    pub unready: u64 = 0
+    pub encoded_held: u64 = 0
+    pub encoded_far: u64 = 0
+}
+
+// The block at x, y, z marked in `cells`, by section, as `changed_blocks` holds blocks (D2490).
+fn mark_cell(cells: mut OpenHashMap<i64, OpenHashSet<i16>>, x: i32, y: i32, z: i32) {
+    let key = section_key(x >> 4, y >> 4, z >> 4)
+    let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+    if let set = mut cells.find(key) {
+        set.insert(packed)
+    } else {
+        var set = OpenHashSet<i16>()
+        set.insert(packed)
+        cells.insert(key, set)
+    }
+}
+
+// The block at x, y, z no longer marked in `cells`; whether it was.
+fn unmark_cell(cells: mut OpenHashMap<i64, OpenHashSet<i16>>, x: i32, y: i32, z: i32) -> bool {
+    if cells.is_empty() {
+        return false
+    }
+    let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+    if let set = mut cells.find(section_key(x >> 4, y >> 4, z >> 4)) {
+        if set.contains(packed) {
+            set.remove(packed)
+            return true
+        }
+    }
+    return false
+}
+
+// The six blocks beside a block, as steps along x, y and z.
+const SIDES: [(i32, i32, i32); 6] = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)]
+
+// A block's place packed in an i64, as `fake_lost` keeps them.
+fn block_key(x: i32, y: i32, z: i32) -> i64 {
+    return (i64(x) & 0x3FFFFFF) << 38 | (i64(z) & 0x3FFFFFF) << 12 | (i64(y) & 0xFFF)
+}
+
+// The steps to the blocks within `FAKE_REACH` + 1 steps along the axes of one, not it, each with
+// how far it is, nearest first, as `fakeable` and `flush_fakes` look at them (D2490).
+fn fake_ball_steps() -> List<(i32, i32, i32, i32)> {
+    var out = List<(i32, i32, i32, i32)>()
+    let r = FAKE_REACH + 1
+    for d in 1..r + 1 {
+        for dx in -r..r + 1 {
+            for dy in -r..r + 1 {
+                for dz in -r..r + 1 {
+                    if dx.abs() + dy.abs() + dz.abs() == d {
+                        out.push((dx, dy, dz, d))
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The places within `UNCOVER_REACH` steps along the axes of a block, not it, as `show_beside`
+// shows them: the six beside it at 1.
+fn uncover_offsets() -> List<(i32, i32, i32)> {
+    var out = List<(i32, i32, i32)>()
+    let r = UNCOVER_REACH
+    for dx in -r..r + 1 {
+        for dy in -r..r + 1 {
+            for dz in -r..r + 1 {
+                let d = dx.abs() + dy.abs() + dz.abs()
+                if d >= 1 and d <= r {
+                    out.push((dx, dy, dz))
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?) -> List<u8> {
+    return encode_chunk_packet(pos, chunk, light, block_entities, hiding)
+}
+
+// Every state of each block `names` names that `codec` has, in order; a name it hasn't is
+// left out (D2490).
+fn named_states(codec: StateCodec, names: List<String>) -> List<u32> {
+    var out = List<u32>()
+    for n in names {
+        if let ok(b) = codec.blocks.parse(n.copy()) {
+            let first = codec.first_state(b)
+            for st in first..first + codec.state_count(b) {
+                out.push(st)
+            }
+        }
+    }
+    return out
+}
+
+// The default state of the block `name` names, none where `codec` hasn't it.
+fn named_default(codec: StateCodec, name: String) -> u32? {
+    if let ok(b) = codec.blocks.parse(name) {
+        return some(codec.default_state(b))
+    }
+    return none
 }
 
 // `shouldChangedStateKeepBlockEntity`: whether `state`, set in place of `old`, keeps its block

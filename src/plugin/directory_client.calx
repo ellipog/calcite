@@ -13,13 +13,14 @@
 module plugin.directory_client
 
 import directory.remote_blobs.{base_problem}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, VerifiedBlob, download_limit}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, VerifiedBlob, VerifiedFile, download_limit}
 import plugin.directory_seen.{Refusal, accept_index}
 import server.build_info.{BUILD_TAG}
 import server.i18n.{Locale, plugin_directory_bad_blob, plugin_directory_bad_source, plugin_directory_below_floor, plugin_directory_changed, plugin_directory_expired, plugin_directory_no_download, plugin_directory_not_set_up, plugin_directory_not_text, plugin_directory_rollback, plugin_directory_state, plugin_directory_status, plugin_directory_too_long, plugin_directory_unreachable, plugin_directory_untrusted}
+import std.fs.{File, create_new}
 import std.http
 import std.http.{Header, Version}
-import std.time.{DateTime, Timestamp}
+import std.time.{DateTime, Instant, Timestamp}
 
 // The longest a connection may take to make, the longest wait for anything to come, and the
 // longest a whole document request may take, in milliseconds.
@@ -225,5 +226,65 @@ pub fn fetch_release(source: Source, index: Index, release: own Release) -> Veri
     return match index.verified_blob(release, bytes) {
         ok(b) => b,
         err(why) => fail FetchProblem.BadBlob(file, why),
+    }
+}
+
+/// Streams a release into a new file in the caller's staging directory, then verifies it.
+pub fn stage_release(source: Source, index: Index, release: own Release, path: own String) -> VerifiedFile ! FetchProblem {
+    let file = "blobs/{release.sha256}.calcite"
+    if not index.contains_release(release) {
+        fail FetchProblem.BadBlob(file, String("it isn't one of the checked index's releases"))
+    }
+    let limit = download_limit(release.copy()) else fail FetchProblem.NoDownload(file)
+    let part = match create_new(path.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => fail FetchProblem.Unreachable(file, "{path}: {e}"),
+    }
+    if let err(e) = stream_bundle(source, file.copy(), limit, part) {
+        if let err(_) = part.close() {}
+        fail e
+    }
+    if let err(e) = part.close() {
+        fail FetchProblem.Unreachable(file, "{path}: {e}")
+    }
+    return match index.verified_file(release, path) {
+        ok(b) => b,
+        err(why) => fail FetchProblem.BadBlob(file, why),
+    }
+}
+
+fn stream_bundle(source: Source, file: String, limit: u64, part: File) ! FetchProblem {
+    let start = unsafe { Instant.now() }
+    var stream = http.stream_get("{source.url}{file}", [], BLOB_MS, READ_MS, Version.Http1, REDIRECTS, CONNECT_MS)
+    let head = match stream.head() {
+        ok(h) => h,
+        err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
+    }
+    if head.status != 200 {
+        fail FetchProblem.Status(file.copy(), head.status)
+    }
+    if let length = u64.parse(head.header(String("Content-Length")) ?? String()) {
+        if length > limit {
+            fail FetchProblem.TooLong(file.copy(), limit)
+        }
+    }
+    var at: u64 = 0
+    loop {
+        let chunk = match stream.read() {
+            ok(b) => b,
+            err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
+        }
+        if unsafe { Instant.now() }.nanos_since(start) >= u64(BLOB_MS) * 1000000 {
+            fail FetchProblem.Unreachable(file.copy(), "{http.Error.Timeout}")
+        }
+        let bytes = chunk else break
+        let size = u64(bytes.len())
+        if size > limit - at {
+            fail FetchProblem.TooLong(file.copy(), limit)
+        }
+        if let err(e) = part.write_parts([(at, bytes)], false) {
+            fail FetchProblem.Unreachable(file.copy(), "{part.path()}: {e}")
+        }
+        at += size
     }
 }
