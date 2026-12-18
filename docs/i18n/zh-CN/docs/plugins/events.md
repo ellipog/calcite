@@ -195,6 +195,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause` |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`* |
+| `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`* |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`* |
 | `"command_preprocess"` | 是 | `player`、`command`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item` |
@@ -217,6 +218,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 `"command_preprocess"` 也会在全局实例中针对控制台命令运行。
 
 `"player_respawn"` 在服务器发送重生数据包之前触发，也适用于末地通关字幕之后的重生。处理函数可以修改本次重生的 `world` 和 `at`，不会改变已保存的重生点。`"player_change_world"` 在玩家进入另一个世界后触发，也包括因重生进入另一个世界。
+
+`"player_death"` 在玩家死亡时触发，时机是带有消失诅咒的物品消失之后、任何东西掉落之前。`drops` 是即将掉落的背包和装备物品堆，按槽位顺序排列；`xp` 是即将掉落的经验。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。替换 `drops` 会改变落到地上的东西：空列表表示什么都不掉，墓地插件可以在保存物品后这样做。来自其他战利品表的物品不在 `drops` 中。
 
 ### 方块、物品和物品栏 {#blocks-items-and-inventories}
 
@@ -264,6 +267,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks` |
 | `"weather_change"` | 是 | `world`、`raining`*、`thundering`* |
 
+`"block_physics"` 在响应方方块所在的区域内使用 tick 预算，先于其邻居变化处理器运行。即使通知经过转发，`source` 仍是发出通知的位置。取消只会跳过这次响应，不会撤销来源方块的变化，也不会阻止单独的形状更新。
+
 `"redstone_change"` 使用红石粉所在区域的刻预算，在任一求值器写入新的信号强度之前触发。修改后的 `new_power` 会限制在 0–15，并影响下游红石粉。其他红石元件不会触发此事件。
 
 `"weather_change"` 在全局实例中运行。
@@ -285,6 +290,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`, `"redstone_change"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"block_physics"`、`"block_place"`、`"command_preprocess"`、`"configuration_start"`、`"container_open"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"piston_move"`、`"player_change_world"`、`"player_chat"`、`"player_death"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_teleport"`、`"player_transfer"`、`"pre_auth"`、`"redstone_change"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。其 `inventory` 是只在当前处理函数中有效的只读快照，可用 `inventory_size` 和 `inventory_get` 读取。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。

@@ -160,6 +160,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 Las funciones `on_neighbor`, `on_tick`, `on_random_tick` y `on_place` de un bloque devuelven un retardo, 0 para ninguno; `on_use` y el `on_interact` de una entidad devuelven si manejaron el uso; `on_break` y el `on_tick` de una entidad no devuelven nada.
 
+Un bloque personalizado indica su tipo de entidad de bloque en `block_entity`. Con `ticks: 1b` en ese tipo, el plugin que lo registró recibe una llamada cada tick en el que la entidad puede actualizarse, en el orden de las entidades de bloque. El destino es el identificador de la entrada del tipo; la entrada es `BLOCK_CALLBACK_TICK` seguido de `BlockTickCall`, y la respuesta debe estar vacía. Usa `block_entity_nbt_read` y `block_entity_nbt_merge` para sus datos guardados. Con `sync: 1b` (por defecto), se envían los cambios y los datos iniciales del chunk a los clientes con un remapeo o una vista vanilla para el tipo.
+
 ## Clientes {#clients}
 
 Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.

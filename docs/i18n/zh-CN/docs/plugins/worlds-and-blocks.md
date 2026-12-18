@@ -51,6 +51,12 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 在固定存储提供方的回调中，`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove` 和 `storage_file_sync` 使用打开请求中的不透明句柄。只有存储工作线程持有该实例的有效句柄时才能调用这些函数。名称相对于存储目录，并遵循插件文件沙箱规则。
 
+## 真实世界边界 {#real-world-borders}
+
+在全局上下文中调用 `world_border(world)` 可读取真实边界的中心、当前和目标直径以及过渡剩余刻数。有 `world_write` 权限时，可调用 `world_set_border_center(world, x, z)` 和 `world_set_border_size(world, diameter, ticks)`。要在 30 秒内缩至直径 40 方块，请传入 `40.0, 600`；传入零刻则立即调整。两种调用都不需要 `console` 权限。设置函数会验证并将更改入队，调用成功后在刻屏障处应用，调用失败则丢弃。更改仅影响指定世界。与虚拟边界不同，真实边界会影响游戏玩法。
+
+有 `world_write` 权限时，全局插件还可修改指定世界的 PvP（`world_set_pvp`）、生物生成规则（`world_set_spawning`）、难度（`world_set_difficulty`）、默认时钟（`world_set_time`）和天气（`world_set_weather`）。这些更改也会在调用成功后的刻屏障处应用。
+
 ## 方块 {#blocks}
 
 写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。
@@ -84,6 +90,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_play_sound` 和 `player_particles` 只向指定玩家发送，不在服务端检查距离。两个粒子函数都只接受不需要选项的类型。
 
-宿主尚未实现：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。区块句柄可以跨调用保留；每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。
