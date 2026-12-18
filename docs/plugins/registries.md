@@ -160,6 +160,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 
 A block's `on_neighbor`, `on_tick`, `on_random_tick` and `on_place` functions return a delay, 0 for none; `on_use` and an entity's `on_interact` return whether they handled the use; `on_break` and an entity's `on_tick` return nothing.
 
+A custom block names its block entity type in `block_entity`. With `ticks: 1b` on that type, its registering plugin receives a callback each tick the block entity is eligible to tick, in block entity order. The target is the block entity type's entry handle; the input is `BLOCK_CALLBACK_TICK` followed by `BlockTickCall`, and the answer must be empty. Use `block_entity_nbt_read` and `block_entity_nbt_merge` for its saved data. With `sync: 1b` (the default), changed data and initial chunk data are sent to clients that have a remap or a vanilla view of the type.
+
 ## Clients
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.
