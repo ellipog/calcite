@@ -61,6 +61,25 @@ O heap de um plugin, que `/health`, `/profile plugins`, o relatório de um perfi
 - Com `enable-query`, a consulta completa lista os plugins ativos e suas versões, como o Bukkit faz. `query-plugins=false` no `calcite.properties` não lista nenhum, como o vanilla.
 - O servidor de gerenciamento responde a `calcite:plugins` com as linhas de cada plugin em JSON, incluindo as etapas em threads de trabalho e os métodos RPC de gerenciamento que ele registrou. `rpc.discover` não o lista, então o documento continua igual ao do vanilla.
 
+## Anti-xray {#anti-xray}
+
+Com o anti-xray ligado, o tempo dele é medido sempre, haja ou não um perfil em andamento, em dez partes. Cada parte roda em um de três lugares, e só um deles pode deixar o servidor lento:
+
+| Onde | Partes | Pode deixar os ticks lentos? |
+| --- | --- | --- |
+| Thread do tick | `rays` (resultados da linha de visão recolhidos e avisados das mudanças), `sight` (blocos ocultos mostrados quando os jogadores passam a vê-los), `far` (seções distantes mostradas), `keep` (pacotes de revelação guardados), `block_changes` (a linha de visão avisada de mudanças de blocos), `repair` (blocos ocultos que uma mudança descobriu, enviados, e minérios falsos que ela desfez) | Sim. Esse tempo fica dentro do tick, principalmente nas fases de rede e de chunks |
+| Threads de raios | `watch` (os raios da linha de visão), `reach` (as seções distantes dela) | Não, rodam ao lado do tick |
+| Escritores de chunks | `writer` (blocos ocultados ao escrever os pacotes de chunk), `decoys` (os minérios falsos neles) | Não, rodam ao lado do tick, nas mesmas threads que escrevem todos os pacotes de chunk |
+
+- `/mspt` mostra a fatia do trabalho da thread do tick que fica com o anti-xray em 10 s, 1 min e 5 min, e o tempo dele por tick nas threads de raios e nos escritores de chunks.
+- `/health` mostra as camadas, o tempo por tick em cada lugar no último minuto e a memória que ele ocupa agora, com um botão para `/profile xray`.
+- Uma linha de pico de lag ou de `/profile monitor` cita o anti-xray e a parte mais lenta dele quando ele levou um décimo daquele tick ou mais.
+- O relatório de um perfil tem uma seção `hide_ores`: o modo e as camadas; o tempo na thread do tick no total, por tick, como fatia do trabalho dos ticks e no tick mais lento; o tempo nas threads de raios e nos escritores de chunks; o tempo, os ticks e o máximo de cada parte; o que ele contou durante a gravação; e a memória agora e o máximo desde que o servidor iniciou. O resumo tem `xray_ns`, `xray_share` e `xray_off_tick_ns`, cada tick o seu `xray_ns` e cada pico o seu `xray_ns`, `xray_part` e `xray_part_ns`. A árvore põe sob a fase de rede as partes que rodam nela, como `hide_ores`.
+- O que ele conta: os chunks enviados escondendo blocos, os blocos enviados como outro e os minérios falsos enviados com eles; os passos da linha de visão, as linhas testadas, os passos cortados pelo orçamento de tempo e as varreduras das seções distantes; os blocos que mostrou e escondeu de novo, as seções que mostrou de uma vez, as entidades de bloco que enviou e os bytes delas; as mudanças mostradas um tick atrasadas; e quantas vezes respondeu a um cliente que perguntava por um bloco oculto para ele, e quantas dessas foram limitadas.
+- A memória: as vigílias e seções distantes da linha de visão, o terreno que os raios leem, os caches de revelação de cada nível e os pacotes de chunk que eles guardam, com o máximo de cada um, e quantos blocos que o chunk escondia foram mostrados aos jogadores.
+- Com o anti-xray desligado, nada disso é medido nem mostrado, e um perfil não tem seção `hide_ores`.
+- Nenhuma linha cita um jogador. As contagens e os tempos são totais.
+
 ## Avisos de sobrecarga {#overload-warnings}
 
 Assim como no vanilla, o Calcite emite um aviso quando o loop de ticks atrasa mais de `1 s + 20 * step` (2 s a 20 TPS) e pelo menos `10 s + 100 * step` de tempo de jogo (15 s, ou 300 ticks a 20 TPS) se passaram desde o aviso anterior. `logs/latest.log` e `console-style=vanilla` mantêm a linha exata do vanilla: `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.

@@ -70,6 +70,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_abilities(player)` | Un `Abilities`: `flags` (1 invulnerable, 2 volando, 4 puede volar, 8 creativo: rompe bloques al instante y no gasta objetos), `fly_speed` y `walk_speed`. | `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | La `Entity` del jugador, para `entity_snapshot`. Reaparecer, cambiar de mundo o irse la invalida. | `unsupported` antes de que exista la entidad del jugador. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | El inventario del jugador, para esta llamada. Consulta [Inventarios](inventories.md). | `out_of_region`, `stale_handle`. |
+| `player_selected_slot(player)` | La ranura de la barra rápida seleccionada por el jugador, de `0` a `8` (las mismas ranuras que en `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Un `Merchant` para el menú de comercio que el jugador tiene abierto: la `entity` del comerciante, la experiencia de comercio (`xp`) y el nivel (`level`) de un aldeano, y `flags` (1 es un aldeano y no un comerciante ambulante; 2 tiene puesto de trabajo). Para un comerciante ambulante, `xp` y `level` valen 0. | `not_found` si no hay ningún menú de comercio abierto. `out_of_region`, `stale_handle`. |
 
 ## Cambiar un jugador {#changing-a-player}
@@ -89,6 +90,10 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 
 Aún no están en el host: `player_kick`. Devuelve `unsupported`.
 
+## Bloqueos de jugadores {#player-bans}
+
+En comandos globales y callbacks programados, `moderation` permite usar `player_ban_create` para bloquear a un jugador por UUID. Tras vencer un bloqueo temporal, el primer intento de conexión pasa a las demás comprobaciones de acceso. Usa `player_ban_read` para consultar el bloqueo activo y `player_ban_pardon` con su identificador de entrada para retirarlo solo si sigue siendo el mismo.
+
 ## Equipos, prefijos y niveles de operador {#teams-prefixes-and-operator-levels}
 
 Funcionan en una región o en la instancia global, con cualquier jugador conectado.
@@ -106,5 +111,13 @@ Usa `player_prefix(player)` para leer el prefijo efectivo de plugins del jugador
 | `player_clear_op_level(player)` | Quita el nivel de operador del plugin y vuelve al guardado del jugador. Requiere `session_op`. | `stale_handle`. |
 
 `session_op` nunca se concede al solicitarla, ni siquiera a un plugin de confianza. La concede el operador en `plugins/capabilities.toml`.
+
+## Títulos, alimento y libros
+
+Con la ABI 1.1, `player_send_title` envía los tiempos en ticks, el subtítulo y el título. Usa componentes de texto NBT; los bytes vacíos dejan esa línea sin cambios. `player_clear_title` borra ambas líneas y puede restablecer los tiempos.
+
+`player_food` devuelve el alimento (0 a 20) y la saturación (0 hasta el nivel de alimento), incluidos los cambios de la llamada actual. `player_set_food` requiere `world_write`, sincroniza el cliente y no cambia el agotamiento.
+
+Con `virtual`, `player_open_book` abre un libro escrito codificado como un objeto NBT sin cambiar el inventario. El cliente no notifica el cambio de página ni el cierre. Usa un [diálogo](virtual-objects.md) si necesitas confirmar una acción.
 
 Referencia (en inglés): [jugador](../../../../../docs/plugins/api/player.md).

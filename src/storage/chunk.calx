@@ -12,7 +12,7 @@
 /// biomes is when the chunk is written.
 module storage.chunk
 
-import nbt.tag.{Accounter, MAX_DEPTH, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed}
+import nbt.tag.{Accounter, CompoundScan, MAX_DEPTH, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed}
 import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
@@ -20,6 +20,7 @@ import server.log.{Entry}
 import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
+import storage.section_delta.{SectionState}
 import world.beacon.{loaded_beacon}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{loaded_crafter, loaded_gateway}
@@ -30,6 +31,53 @@ import world.pos.{ChunkPos}
 import world.states.{StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
+fn section_metadata(bytes: own List<u8>, fields: mut Map<String, List<u8>>) ! ChunkError {
+    var scan = match CompoundScan.open(bytes, 9223372036854775807) {
+        ok(s) => s,
+        err(e) => fail ChunkError { exception: e.exception, message: e.message },
+    }
+    var start: usize = 1
+    loop {
+        let key = match scan.next(bytes) {
+            ok(next) => next,
+            err(e) => fail ChunkError { exception: e.exception, message: e.message },
+        }
+        let (from, to) = key else break
+        let name = String.from_utf8(bytes[from..to].copy()) ?? panic("invalid saved metadata name")
+        let end = scan.position()
+        fields.insert(name, bytes[start..end].copy())
+        start = end
+    }
+}
+
+pub fn join_chunk_sections(state: SectionState) -> List<u8> {
+    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
+    let after: List<str> = ["isLightOn", "retrogen", "entities", "UpgradeData", "block_ticks", "PostProcessing", "DataVersion", "fluid_ticks", "status"]
+    var bytes: List<u8> = [10, 0, 0]
+    for name in before {
+        if let field = state.metadata.find(String(name)) { bytes.extend(field) }
+    }
+    put_key(mut bytes, 9, "sections")
+    put_list_head(mut bytes, if state.sections.is_empty() { 0 } else { 10 }, state.sections.len())
+    var slots = List<u32>()
+    for (slot, _) in state.sections { slots.push(slot) }
+    slots.sort()
+    for slot in slots { bytes.extend(state.sections[slot]) }
+    for name in after {
+        if let field = state.metadata.find(String(name)) { bytes.extend(field) }
+    }
+    var extra = List<String>()
+    for (name, _) in state.metadata {
+        if not before.any(|key| key == name) and not after.any(|key| key == name) {
+            extra.push(name.copy())
+        }
+    }
+    extra.sort()
+    for name in extra { bytes.extend(state.metadata[name]) }
+    put_end(mut bytes)
+    return bytes
+}
 
 /// The heightmaps' names in saves, in the order of `world.chunk`'s heightmap kinds, which is the
 /// order of vanilla's `Heightmap.Types`.
@@ -3003,49 +3051,16 @@ impl ChunkData {
     /// palette entry bytes to avoid repeated `JavaHashMap` allocations.
     pub fn write_bytes_cached(own self, format: ChunkFormat, out: mut List<u8>, cache: mut SaveCache) ! ChunkError {
         var me = self
-        for i in 0..me.sections.len() {
-            if me.sections[i].biomes != none {
-                if let e = me.sections[i].broken.take() {
-                    fail e
-                }
-            }
-            if me.sections[i].noise_biomes != none {
-                if let e = me.sections[i].noise_broken.take() {
-                    fail e
-                }
-            }
-        }
+        try me.check_saved_sections()
         if out.is_empty() {
             out.reserve(32768)
         }
         out.push(10)
         out.push(0)
         out.push(0)
-        put_int_entry(mut out, "zPos", me.pos.z)
-        if let quarts = me.provider_biomes {
-            put_entry(mut out, "calcite:provider_biomes", provider_tag(format, quarts.value))
-        }
-        put_entry(mut out, "block_entities", Tag.List(me.block_entities))
-        put_int_entry(mut out, "yPos", me.min_section)
-        put_long_entry(mut out, "LastUpdate", me.last_update)
-        put_entry(mut out, "structures", me.structures)
-        put_long_entry(mut out, "InhabitedTime", me.inhabited_time)
-        put_int_entry(mut out, "xPos", me.pos.x)
-        if let b = me.blending {
-            put_entry(mut out, "blending_data", blending_tag(b))
-        }
-        put_key(mut out, 10, "Heightmaps")
-        let map_names: List<str> = ["OCEAN_FLOOR", "MOTION_BLOCKING_NO_LEAVES", "MOTION_BLOCKING", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "WORLD_SURFACE_WG"]
-        let map_kinds: List<usize> = [3, 5, 4, 1, 2, 0]
-        for m in 0..map_kinds.len() {
-            let k = map_kinds[m]
-            if k < me.heightmaps.len() {
-                if let longs = me.heightmaps[k].take() {
-                    put_long_array_entry(mut out, map_names[m], longs)
-                }
-            }
-        }
-        put_end(mut out)
+        let block_entities = me.block_entities
+        me.block_entities = []
+        me.write_metadata_before_sections(format, Tag.List(block_entities), mut out)
         put_key(mut out, 9, "sections")
         var count: usize = 0
         for i in 0..me.sections.len() {
@@ -3055,62 +3070,99 @@ impl ChunkData {
         }
         put_list_head(mut out, if count == 0 { 0 } else { 10 }, count)
         for i in 0..me.sections.len() {
-            if not saves_something(me.sections[i]) {
-                continue
-            }
-            if let nb = me.sections[i].noise_biomes.take() {
-                if nb.bits() == 0 {
-                    put_single_container_cached(mut out, format, false, "noise_biomes", nb.get_at(0), mut cache)
-                } else {
-                    put_container_cached(mut out, format, false, "noise_biomes", nb.pack(), mut cache)
-                }
-            }
-            if let cached = me.sections[i].packed_blocks.take() {
-                put_container_cached(mut out, format, true, "block_states", cached.value, mut cache)
-            } else if let blocks = me.sections[i].blocks.take() {
-                if blocks.bits() == 0 {
-                    put_single_container_cached(mut out, format, true, "block_states", blocks.get_at(0), mut cache)
-                } else {
-                    let packed = blocks.pack()
-                    put_container_cached(mut out, format, true, "block_states", packed, mut cache)
-                }
-            }
-            if let bytes = me.sections[i].sky_light.take() {
-                put_byte_array_entry(mut out, "SkyLight", bytes)
-            }
-            if let biomes = me.sections[i].biomes.take() {
-                if biomes.bits() == 0 {
-                    put_single_container_cached(mut out, format, false, "biomes", biomes.get_at(0), mut cache)
-                } else {
-                    let packed = if me.preserve_biome_palette { biomes.pack_preserving() } else { biomes.pack() }
-                    put_container_cached(mut out, format, false, "biomes", packed, mut cache)
-                }
-            }
-            if let bytes = me.sections[i].block_light.take() {
-                put_byte_array_entry(mut out, "BlockLight", bytes)
-            }
-            put_byte_entry(mut out, "Y", i8.wrap(me.sections[i].y))
-            put_end(mut out)
+            if not saves_something(me.sections[i]) { continue }
+            write_section(mut me.sections[i], format, me.preserve_biome_palette, mut out, mut cache)
         }
-        if me.light_correct {
+        let entities = me.entities
+        me.entities = []
+        me.write_metadata_after_sections(format, Tag.List(entities), mut out)
+        put_end(mut out)
+    }
+
+    pub fn write_sections_cached(own self, format: ChunkFormat, cache: mut SaveCache) -> SectionState ! ChunkError {
+        var me = self
+        try me.check_saved_sections()
+        var state = SectionState()
+        var before: List<u8> = [10]
+        let block_entities = me.block_entities
+        me.block_entities = []
+        me.write_metadata_before_sections(format, Tag.List(block_entities), mut before)
+        put_end(mut before)
+        try section_metadata(before, mut state.metadata)
+        var after: List<u8> = [10]
+        let entities = me.entities
+        me.entities = []
+        me.write_metadata_after_sections(format, Tag.List(entities), mut after)
+        put_end(mut after)
+        try section_metadata(after, mut state.metadata)
+        for i in 0..me.sections.len() {
+            if not saves_something(me.sections[i]) { continue }
+            var bytes = List<u8>()
+            write_section(mut me.sections[i], format, me.preserve_biome_palette, mut bytes, mut cache)
+            state.sections.insert(u32.wrap(i), bytes)
+        }
+        return state
+    }
+
+    fn check_saved_sections(mut self) ! ChunkError {
+        for i in 0..self.sections.len() {
+            if self.sections[i].biomes != none {
+                if let e = self.sections[i].broken.take() { fail e }
+            }
+            if self.sections[i].noise_biomes != none {
+                if let e = self.sections[i].noise_broken.take() { fail e }
+            }
+        }
+    }
+
+    fn write_metadata_before_sections(mut self, format: ChunkFormat, block_entities: Tag, out: mut List<u8>) {
+        put_int_entry(mut out, "zPos", self.pos.z)
+        if let quarts = self.provider_biomes.take() {
+            put_entry(mut out, "calcite:provider_biomes", provider_tag(format, quarts.value))
+        }
+        put_entry(mut out, "block_entities", block_entities)
+        put_int_entry(mut out, "yPos", self.min_section)
+        put_long_entry(mut out, "LastUpdate", self.last_update)
+        put_entry(mut out, "structures", self.structures)
+        put_long_entry(mut out, "InhabitedTime", self.inhabited_time)
+        put_int_entry(mut out, "xPos", self.pos.x)
+        if let b = self.blending.take() {
+            put_entry(mut out, "blending_data", blending_tag(b))
+        }
+        put_key(mut out, 10, "Heightmaps")
+        let map_names: List<str> = ["OCEAN_FLOOR", "MOTION_BLOCKING_NO_LEAVES", "MOTION_BLOCKING", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "WORLD_SURFACE_WG"]
+        let map_kinds: List<usize> = [3, 5, 4, 1, 2, 0]
+        for m in 0..map_kinds.len() {
+            let k = map_kinds[m]
+            if k < self.heightmaps.len() {
+                if let longs = self.heightmaps[k].take() {
+                    put_long_array_entry(mut out, map_names[m], longs)
+                }
+            }
+        }
+        put_end(mut out)
+    }
+
+    fn write_metadata_after_sections(mut self, format: ChunkFormat, entities: Tag, out: mut List<u8>) {
+        if self.light_correct {
             put_byte_entry(mut out, "isLightOn", 1)
         }
-        if let r = me.retrogen {
+        if let r = self.retrogen.take() {
             put_entry(mut out, "retrogen", retrogen_tag(format, r))
         }
-        if me.status != format.full_status {
-            put_entry(mut out, "entities", Tag.List(me.entities))
+        if self.status != format.full_status {
+            put_entry(mut out, "entities", entities)
         }
-        if let u = me.upgrade {
+        if let u = self.upgrade.take() {
             if not u.is_empty() {
                 put_entry(mut out, "UpgradeData", upgrade_tag(format, u))
             }
         }
-        put_tick_list(mut out, "block_ticks", me.block_ticks, format.states.blocks)
+        put_tick_list(mut out, "block_ticks", self.block_ticks, format.states.blocks)
         put_key(mut out, 9, "PostProcessing")
-        put_list_head(mut out, if me.post_processing.is_empty() { 0 } else { 9 }, me.post_processing.len())
-        for s in 0..me.post_processing.len() {
-            if let packed = me.post_processing[s].take() {
+        put_list_head(mut out, if self.post_processing.is_empty() { 0 } else { 9 }, self.post_processing.len())
+        for s in 0..self.post_processing.len() {
+            if let packed = self.post_processing[s].take() {
                 put_list_head(mut out, if packed.is_empty() { 0 } else { 2 }, packed.len())
                 for o in packed {
                     put_short(mut out, o)
@@ -3120,9 +3172,8 @@ impl ChunkData {
             }
         }
         put_int_entry(mut out, "DataVersion", DATA_VERSION)
-        put_tick_list(mut out, "fluid_ticks", me.fluid_ticks, format.fluids)
-        put_entry(mut out, "status", format.statuses.encode(me.status))
-        put_end(mut out)
+        put_tick_list(mut out, "fluid_ticks", self.fluid_ticks, format.fluids)
+        put_entry(mut out, "status", format.statuses.encode(self.status))
     }
 
     pub fn write(own self, format: ChunkFormat) -> Tag ! ChunkError {
@@ -3516,6 +3567,42 @@ fn recoverable(pos: ChunkPos, y: i32, message: String) -> String {
 }
 
 // A container written as its codec writes it: the palette, then the data if there's any.
+fn write_section(section: mut SectionData, format: ChunkFormat, preserve_biome_palette: bool, out: mut List<u8>, cache: mut SaveCache) {
+    if let nb = section.noise_biomes.take() {
+        if nb.bits() == 0 {
+            put_single_container_cached(mut out, format, false, "noise_biomes", nb.get_at(0), mut cache)
+        } else {
+            put_container_cached(mut out, format, false, "noise_biomes", nb.pack(), mut cache)
+        }
+    }
+    if let cached = section.packed_blocks.take() {
+        put_container_cached(mut out, format, true, "block_states", cached.value, mut cache)
+    } else if let blocks = section.blocks.take() {
+        if blocks.bits() == 0 {
+            put_single_container_cached(mut out, format, true, "block_states", blocks.get_at(0), mut cache)
+        } else {
+            let packed = blocks.pack()
+            put_container_cached(mut out, format, true, "block_states", packed, mut cache)
+        }
+    }
+    if let bytes = section.sky_light.take() {
+        put_byte_array_entry(mut out, "SkyLight", bytes)
+    }
+    if let biomes = section.biomes.take() {
+        if biomes.bits() == 0 {
+            put_single_container_cached(mut out, format, false, "biomes", biomes.get_at(0), mut cache)
+        } else {
+            let packed = if preserve_biome_palette { biomes.pack_preserving() } else { biomes.pack() }
+            put_container_cached(mut out, format, false, "biomes", packed, mut cache)
+        }
+    }
+    if let bytes = section.block_light.take() {
+        put_byte_array_entry(mut out, "BlockLight", bytes)
+    }
+    put_byte_entry(mut out, "Y", i8.wrap(section.y))
+    put_end(mut out)
+}
+
 // Whether `write` makes a compound of the section: whether it has anything but its height.
 fn saves_something(s: SectionData) -> bool {
     return s.blocks != none or s.packed_blocks != none or s.biomes != none or s.noise_biomes != none or s.block_light != none or s.sky_light != none

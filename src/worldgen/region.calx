@@ -15,6 +15,7 @@ module worldgen.region
 import nbt.tag.{Tag}
 import protocol.play.{LightData}
 import random.any.{AnyRandom}
+import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
@@ -34,7 +35,8 @@ import worldgen.block_entities.{components_loaded, fresh_of, loaded, loaded_repo
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.material.{old_bedrock_replaced}
-import worldgen.terrain.{Filled, compact_state, padded}
+import worldgen.secret.{Keyed}
+import worldgen.terrain.{Filled, padded}
 
 /// `Block.UPDATE_KNOWN_SHAPE`: a set with this flag doesn't mark its block for post-processing.
 pub const UPDATE_KNOWN_SHAPE: i32 = 16
@@ -227,7 +229,7 @@ impl RegionChunk {
         let mask = heightmap_mask(kind)
         let air_counts = (facts.table.entry(facts.ids.air_state) & mask) != 0
         let sections = self.non_air.len()
-        let states_len = self.filled.states.len()
+        let states_len = self.filled.state_len()
         var top_sec = sections
         if not air_counts {
             while top_sec > 0 and self.non_air[top_sec - 1] == 0 {
@@ -242,7 +244,7 @@ impl RegionChunk {
         }
         let max_y = min_y + i32.wrap(top_sec) * 16 - 1
         unsafe {
-            let sp = self.filled.states.as_ptr()
+            let sp = self.filled.state_reader()
             let hp = heights.as_mut_ptr()
             for col in 0..256usize {
                 var y = max_y
@@ -258,7 +260,7 @@ impl RegionChunk {
                         var idx = idx_top
                         var cy = y
                         while cy >= sec_bottom {
-                            let st = u32(sp.add(idx).read())
+                            let st = sp.at(idx)
                             if (facts.table.entry(st) & mask) != 0 {
                                 hp.add(col).write(cy + 1)
                                 y = min_y - 1
@@ -323,9 +325,9 @@ impl RegionChunk {
         }
         if top_sec > 0 {
             let max_y = min_y + i32.wrap(top_sec) * 16 - 1
-            let states_len = self.filled.states.len()
+            let states_len = self.filled.state_len()
             unsafe {
-                let sp = self.filled.states.as_ptr()
+                let sp = self.filled.state_reader()
                 for col in 0..256usize {
                     var rem = want
                     var y = max_y
@@ -344,7 +346,7 @@ impl RegionChunk {
                         var idx = idx_top
                         var cy = y
                         while cy >= sec_bottom {
-                            let st = u32(sp.add(idx).read())
+                            let st = sp.at(idx)
                             let hit = facts.table.entry(st) & rem
                             if hit != 0 {
                                 let v = cy + 1
@@ -399,10 +401,10 @@ impl RegionChunk {
         let mask = heightmap_mask(kind)
         let air_counts = (facts.table.entry(facts.ids.air_state) & mask) != 0
         let col = usize.wrap(((z & 15) << 4) | (x & 15))
-        let states_len = self.filled.states.len()
+        let states_len = self.filled.state_len()
         var y = min_y + self.filled.height - 1
         unsafe {
-            let sp = self.filled.states.as_ptr()
+            let sp = self.filled.state_reader()
             while y >= min_y {
                 let sec = usize.wrap((y - min_y) >> 4)
                 if not air_counts and self.non_air[sec] == 0 {
@@ -421,7 +423,7 @@ impl RegionChunk {
                 var idx = idx_top
                 var cy = y
                 while cy >= sec_bottom {
-                    let st = u32(sp.add(idx).read())
+                    let st = sp.at(idx)
                     if (facts.table.entry(st) & mask) != 0 {
                         return cy + 1
                     }
@@ -445,10 +447,10 @@ impl RegionChunk {
             return facts.ids.void_air_state
         }
         let i = index(min_y, x & 15, y, z & 15)
-        if self.non_air[usize.wrap((y - min_y) >> 4)] == 0 or i >= self.filled.states.len() {
+        if self.non_air[usize.wrap((y - min_y) >> 4)] == 0 or i >= self.filled.state_len() {
             return facts.ids.air_state
         }
-        return u32(self.filled.states[i])
+        return self.filled.state_at(i)
     }
 
     /// `ProtoChunk.markPosForPostProcessing` of the block across the chunk at `x`, `z`, if it's
@@ -467,7 +469,7 @@ impl RegionChunk {
         if self.non_air[section] == 0 {
             return facts.ids.air_state
         }
-        return u32(self.filled.states[index(min_y, x, y, z)])
+        return self.filled.state_at(index(min_y, x, y, z))
     }
 
     /// Its block entities as the full chunk made of it holds them, once `LevelChunk` has them
@@ -677,7 +679,7 @@ impl RegionChunk {
         var maps = saved_maps
         let count = usize.wrap(height) / 16
         let min_section = min_y >> 4
-        var states: List<u16> = [u16.wrap(facts.ids.air_state); count * 4096]
+        var filled = Filled { min_y: min_y, height: height, states: [u16.wrap(facts.ids.air_state); count * 4096], ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: [] }
         var placed: List<bool> = [false; count]
         var saved_biomes = List<BiomeContainer?>()
         for _ in 0..count {
@@ -697,7 +699,7 @@ impl RegionChunk {
             placed[usize.wrap(i)] = true
             let base = usize.wrap(i) * 4096
             for k in 0..4096usize {
-                states[base + k] = u16.wrap(blocks.get_at(k))
+                filled.set_state(base + k, blocks.get_at(k))
             }
         }
         var marked = List<List<u16>>()
@@ -712,7 +714,7 @@ impl RegionChunk {
             }
             marked.push(list)
         }
-        let filled = Filled { min_y: min_y, height: height, states: states, ocean_floor: [min_y; 256], world_surface: [min_y; 256], marked: marked }
+        filled.marked = marked
         var c = RegionChunk.of(facts, filled)
         if let palettes = provider_biomes {
             var quarts = List<i32>()
@@ -876,9 +878,23 @@ impl RegionChunk {
         var non_air = List<i32>()
         var non_air_mask: u64 = 0u64
         var kept: usize = 0
-        let sections = f.states.len() / 4096
+        let sections = f.state_len() / 4096
         non_air.reserve(sections)
-        unsafe {
+        if f.is_wide() {
+            for s in 0..sections {
+                let base = s * 4096
+                var n = 0
+                var plain = true
+                for i in base..base + 4096 {
+                    let state = f.wide_states[i]
+                    if state != facts.ids.air_state { plain = false }
+                    if not facts.is_air(state) { n += 1 }
+                }
+                non_air.push(n)
+                if n > 0 and s < 64usize { non_air_mask = non_air_mask | (1u64 << u64(s)) }
+                if not plain { kept = s + 1 }
+            }
+        } else { unsafe {
             let sp = f.states.as_ptr()
             let ep = facts.table.entries_ptr()
             var solid_u16: u16 = 0u16
@@ -957,8 +973,10 @@ impl RegionChunk {
                     kept = s + 1
                 }
             }
-        }
-        if kept < sections {
+        } }
+        if kept < sections and f.is_wide() {
+            f.truncate_wide(kept * 4096)
+        } else if kept < sections {
             let need = kept * 4096
             var shrunk = List<u16>()
             if need > 0 {
@@ -1053,6 +1071,9 @@ pub struct Region {
     /// The biomes of the nine chunks, which features read through the biome manager.
     pub zoom: Zoom
     pub seed: i64
+    /// With `seed-protection`, the dimension's keyed draws, which its decoration seeds each
+    /// feature and structure step from in place of the seed (D2491).
+    pub keyed: Keyed? = none
     pub sea_level: i32
     pub poi: List<PoiChange>
     sub_ticks: i64
@@ -1226,6 +1247,34 @@ impl Region {
         return Region.around(cx, cz, chunks, zoom, seed, sea_level, random)
     }
 
+    /// The random a structure draws a choice of its from where it is, for `what`: vanilla's,
+    /// from the world's seed forked positional at the place, or with `seed-protection` one of
+    /// the place's own from the key (D2491).
+    pub fn placed_random(self, what: str, x: i32, y: i32, z: i32) -> LegacyRandom {
+        if let k = self.keyed {
+            return LegacyRandom.new(k.placed(String(what), x, y, z))
+        }
+        var seeded = LegacyRandom.new(self.seed)
+        return seeded.fork_positional().at(x, y, z)
+    }
+
+    /// The seed a random a structure or feature makes is seeded with for `what` at a place:
+    /// vanilla's, the world's seed, or with `seed-protection` one of the place's own from the
+    /// key (D2491).
+    pub fn placed_seed(self, what: str, x: i32, y: i32, z: i32) -> i64 {
+        if let k = self.keyed {
+            return k.placed(String(what), x, y, z)
+        }
+        return self.seed
+    }
+
+    /// With `seed-protection`, the loot seed of a loot table set at a place for `what` from
+    /// the key, in place of the one vanilla draws there; none without it (D2491).
+    pub fn keyed_loot_seed(self, what: str, x: i32, y: i32, z: i32) -> i64? {
+        let k = self.keyed else return none
+        return some(k.placed(String(what), x, y, z))
+    }
+
     /// The region around the chunk at `cx`, `cz`, from nine chunks as they are, which other
     /// regions' features may have changed, as a `ProtoChunk` keeps what each decoration leaves.
     pub fn around(cx: i32, cz: i32, chunks: own List<RegionChunk>, zoom: own Zoom, seed: i64, sea_level: i32, random: own AnyRandom) -> Region {
@@ -1346,10 +1395,10 @@ impl Region {
             return facts.ids.air_state
         }
         let i = index(self.min_y, x, y, z)
-        if i >= self.chunks[c].filled.states.len() {
+        if i >= self.chunks[c].filled.state_len() {
             return facts.ids.air_state
         }
-        return u32(self.chunks[c].filled.states[i])
+        return self.chunks[c].filled.state_at(i)
     }
 
     /// `ensureCanWrite`: whether a block there may be set: in the chunks it may write, and, where
@@ -1361,16 +1410,6 @@ impl Region {
         return self.chunk_at(x, z) != none
     }
 
-    // Providers and shape updates can change properties after the configured state was read.
-    // Reject before journaling the write or changing any section and heightmap bookkeeping.
-    fn accepts_state(mut self, state: u32) -> bool {
-        if let err(message) = compact_state(state, "placement") {
-            self.logged.push(Entry.error(message))
-            return false
-        }
-        return true
-    }
-
     /// `LevelChunkSection.setBlockState` through a `BulkSectionAccess`, as ores set their
     /// blocks: the block only, its section's counts with it, and nothing else. The caller has
     /// checked `can_write` and the world's height.
@@ -1379,7 +1418,6 @@ impl Region {
             return
         }
         let c = self.chunk_at(x, z) else return
-        if not self.accepts_state(state) { return }
         if c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
@@ -1391,8 +1429,8 @@ impl Region {
             self.imposter_sets.push((x, y, z, state))
         }
         self.reach(c, i, facts.ids.air_state)
-        let old = u32(self.chunks[c].filled.states[i])
-        self.chunks[c].filled.states[i] = u16.wrap(state)
+        let old = self.chunks[c].filled.state_at(i)
+        self.chunks[c].filled.set_state(i, state)
         let section = usize.wrap((y - self.min_y) >> 4)
         if facts.is_air(old) and not facts.is_air(state) {
             self.chunks[c].non_air[section] += 1
@@ -1438,7 +1476,6 @@ impl Region {
         if self.chunks[c].imposter {
             return true
         }
-        if not self.accepts_state(state) { return false }
         self.note(Placing.Set(x, y, z, state, flags))
         self.put_block(facts, c, x, y, z, state, flags)
         return true
@@ -1506,7 +1543,7 @@ impl Region {
             return false
         }
         let c = self.chunk_at(x, z) else return false
-        if self.chunks[c].imposter or not self.accepts_state(state) {
+        if self.chunks[c].imposter {
             return false
         }
         self.put_block(facts, c, x, y, z, state, flags)
@@ -1662,8 +1699,18 @@ impl Region {
         }
         let i = index(self.min_y, x, y, z)
         self.reach(c, i, facts.ids.air_state)
-        let old = unsafe { u32(self.chunks[c].filled.states.as_ptr().add(i).read()) }
-        unsafe { self.chunks[c].filled.states.as_mut_ptr().add(i).write(u16.wrap(state)) }
+        let old = if self.chunks[c].filled.wide_states.is_empty() and state <= u32(u16.MAX) {
+            unsafe {
+                let slot = self.chunks[c].filled.states.as_mut_ptr().add(i)
+                let before = u32(slot.read())
+                slot.write(u16.wrap(state))
+                before
+            }
+        } else {
+            let before = self.chunks[c].filled.state_at(i)
+            self.chunks[c].filled.set_state(i, state)
+            before
+        }
         if old != state and c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
@@ -1713,13 +1760,18 @@ impl Region {
     // Brings back the sections of the chunk's states up to the one holding block `i`, each of
     // only air, as they were before the chunk let them go.
     fn reach(mut self, c: usize, i: usize, air: u32) {
-        let len = self.chunks[c].filled.states.len()
+        let wide_len = self.chunks[c].filled.wide_states.len()
+        let len = if wide_len == 0 { self.chunks[c].filled.states.len() } else { wide_len }
         if i < len {
             return
         }
         // To the end of `i`'s section and no further: grown by doubling, the blocks held up to
         // twice what they used, 44 MB at the peak of a view-32 flight.
         let to = (i / 4096 + 1) * 4096
+        if wide_len != 0 {
+            self.chunks[c].filled.extend_wide(to, air)
+            return
+        }
         let air16 = u16.wrap(air)
         if to <= self.chunks[c].filled.states.capacity() {
             unsafe {
@@ -1758,7 +1810,7 @@ impl Region {
         let xz_off = usize.wrap(((z & 15) << 4) | (x & 15))
         unsafe {
             let ep = facts.table.entries_ptr()
-            let sp = self.chunks[c].filled.states.as_ptr()
+            let sp = self.chunks[c].filled.state_reader()
             while below >= self.min_y {
                 let ry = below - self.min_y
                 let sec = usize.wrap(ry >> 4)
@@ -1771,7 +1823,7 @@ impl Region {
                     below = ((ry & ~15) + self.min_y) - 1
                     continue
                 }
-                let st = u32(sp.add(usize.wrap(ry << 8) | xz_off).read())
+                let st = sp.at(usize.wrap(ry << 8) | xz_off)
                 if (ep.add(usize(st)).read() & mask) != 0 {
                     self.chunks[c].finals[ku].as_mut_ptr().add(column).write(below + 1)
                     return
@@ -2325,7 +2377,13 @@ impl BlockAccess for Region {
             return facts.ids.air_state
         }
         let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
-        return unsafe { u32(self.chunks[c].filled.states.as_ptr().add(idx).read()) }
+        return unsafe {
+            if self.chunks[c].filled.wide_states.is_empty() {
+                u32(self.chunks[c].filled.states.as_ptr().add(idx).read())
+            } else {
+                self.chunks[c].filled.wide_states.as_ptr().add(idx).read()
+            }
+        }
     }
 
     // `BeehiveBlock.updateShape` of a hive a placed feature or template sets fire beside,

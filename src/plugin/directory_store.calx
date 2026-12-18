@@ -1543,14 +1543,16 @@ impl DirectoryStore {
         return changed == 1
     }
 
-    /// The size of the release `digest` while the index lists it, published and not revoked,
+    /// The size, ID and version of the release `digest` while the index lists it, published and not revoked,
     /// from the catalog alone, without reading its bytes: none otherwise.
-    pub fn published_size(self, digest: String) -> i64? ! StoreError {
+    pub fn published_blob(self, digest: String) -> (i64, String, String)? ! StoreError {
         if not digest_ok(digest.copy()) { return none }
-        let row = try self.db.query_one("SELECT size FROM reviews WHERE sha256=? AND published=1 AND decision='approved' AND revoked_at IS NULL",
+        let row = try self.db.query_one("SELECT size,id,release FROM reviews WHERE sha256=? AND published=1 AND decision='approved' AND revoked_at IS NULL",
             [Value.Text(digest.copy())]) else return none
         let size = row[0].as_int() else fail StoreError.InvalidRecord
-        return some(size)
+        let id = row[1].as_text() else fail StoreError.InvalidRecord
+        let version = row[2].as_text() else fail StoreError.InvalidRecord
+        return some((size, id, version))
     }
 
     /// Signs every published entry of an unrevoked release again with `signer`, in one
@@ -1974,31 +1976,44 @@ impl DirectoryStore {
 
     /// The plugin ID's hand-over records by sequence, as kept and unchecked, for a client to
     /// check as `handovers` does: none when no one owns the ID.
-    pub fn handover_records(self, id: String) -> List<HandoverRecord>? ! StoreError {
+    pub fn handover_records(self, id: String, after: i64, limit: usize) -> HandoverPage? ! StoreError {
         if try self.db.query_one("SELECT 1 FROM owners WHERE id=?", [Value.Text(id.copy())]) == none {
             return none
         }
         let rows = try self.db.query(#"
-            SELECT h.document,k.text FROM handovers h
-            LEFT JOIN key_lists k ON k.sha256 = h.key_list WHERE h.id=? ORDER BY h.sequence
-            "#, [Value.Text(id.copy())])
+            SELECT sequence,document,key_list FROM handovers
+            WHERE id=? AND sequence>? ORDER BY sequence LIMIT ?
+            "#, [Value.Text(id.copy()), Value.Int(after), Value.Int(i64.wrap(u64(limit + 1)))])
         var out: List<HandoverRecord> = []
+        var lists = LinkedMap<String, Json>()
+        var last = after
+        var next: i64? = none
         for row in rows {
-            let text = row[0].as_text() else fail StoreError.InvalidRecord
+            if out.len() == limit {
+                next = some(last)
+                break
+            }
+            let sequence = row[0].as_int() else fail StoreError.InvalidRecord
+            last = sequence
+            let text = row[1].as_text() else fail StoreError.InvalidRecord
             let record = match parse_strict(text) {
                 ok(d) => d,
                 err(_) => fail StoreError.InvalidRecord,
             }
-            var key_list: Json? = none
-            if let list = row[1].as_text() {
-                key_list = match parse_strict(list) {
-                    ok(d) => some(d),
-                    err(_) => fail StoreError.InvalidRecord,
+            let digest = row[2].as_text()
+            if let sha = digest.copy() {
+                if not lists.contains(sha.copy()) {
+                    let saved = try self.db.query_one("SELECT text FROM key_lists WHERE sha256=?", [Value.Text(sha.copy())]) else fail StoreError.InvalidRecord
+                    let list = saved[0].as_text() else fail StoreError.InvalidRecord
+                    match parse_strict(list) {
+                        ok(d) => lists.insert(sha, d),
+                        err(_) => fail StoreError.InvalidRecord,
+                    }
                 }
             }
-            out.push(HandoverRecord { record: record, key_list: key_list })
+            out.push(HandoverRecord { record: record, key_list: digest })
         }
-        return some(out)
+        return some(HandoverPage { records: out, key_lists: lists, next: next })
     }
 
     /// Lists `repositories`, by GitHub's numeric repository IDs, as the ones besides its own
@@ -2256,11 +2271,17 @@ impl DirectoryStore {
     }
 }
 
-/// A hand-over record as the store keeps it: the signed record, and the key list kept with it,
+/// A hand-over record as the store keeps it: the signed record, and the SHA-256 of its key list,
 /// or none for one kept without, which is never trusted.
 pub struct HandoverRecord {
     pub record: Json
-    pub key_list: Json?
+    pub key_list: String?
+}
+
+pub struct HandoverPage {
+    pub records: List<HandoverRecord>
+    pub key_lists: LinkedMap<String, Json>
+    pub next: i64?
 }
 
 // The index sequence after `last`: one above it, or the index floor of the key list `signer` was

@@ -171,9 +171,10 @@
 ///   "views": {"search", "browse", "featured", "direct"}, "saves", "downloads"}`, `day` being the
 ///   Unix day.
 ///
-/// `GET /api/v1/ids/<id>/handovers` gives `{"id", "handovers": [{"record", "key_list"}, ...]}`:
-/// each signed hand-over record of the ID by sequence, with the key list that named the key it's
-/// signed with, or null for a record kept without one, which is never trusted. A client checks
+/// `GET /api/v1/ids/<id>/handovers` pages by sequence and gives
+/// `{"id", "handovers": [{"record", "key_list"}, ...], "key_lists", "next"}`. Each record names
+/// its key list by SHA-256 (or null if kept without one, which is never trusted).
+/// `key_lists` maps each named digest to its signed list, once per page. A client checks
 /// them in order from the ID's first owner, so it can follow an ID to its new owner. An ID no one
 /// owns is `not_found`.
 module directory.routes
@@ -181,10 +182,11 @@ module directory.routes
 import directory.blobs.{canonical_digest}
 import directory.limits.{Over}
 import directory.media.{MediaKind}
+import plugin.directory_canonical.{SAFE_INTEGER}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverRecord, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
+import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
 import plugin.directory_listing.{characters, link_problem, long_text, text_problem}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
@@ -690,13 +692,20 @@ pub fn document(bytes: own List<u8>) -> Response {
 }
 
 /// A published blob, which never changes, for caches to keep a year.
-pub fn blob(bytes: own List<u8>) -> Response {
-    return Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("private, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+pub fn blob(bytes: own List<u8>, id: String, version: String) -> Response {
+    let response = Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("private, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+    let filename = "{id}-{version}.calcite"
+    for c in filename.to_bytes() {
+        if not ((c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'.' or c == b'-' or c == b'_') {
+            return response
+        }
+    }
+    return response.with_header(String("Content-Disposition"), #"attachment; filename="#{filename}""#)
 }
 
 /// The answer to `HEAD` of a published blob of `size` bytes: its headers, without its bytes.
-pub fn blob_head(size: i64) -> Response {
-    return blob(List<u8>()).with_header(String("Content-Length"), "{size}")
+pub fn blob_head(size: i64, id: String, version: String) -> Response {
+    return blob(List<u8>(), id, version).with_header(String("Content-Length"), "{size}")
 }
 
 /// The JSON object in a request's `body`, or none when it isn't one or is over `BODY_MAX` bytes.
@@ -867,6 +876,7 @@ enum PageKey {
     Id
     Digest
     Media
+    Sequence
 }
 
 /// The page `query` asks for, with `after` a plugin ID, or a SHA-256 when `digests`, and `limit`
@@ -881,6 +891,11 @@ pub fn media_page_of(query: String, standard: usize, max: usize) -> Page? {
     return paged(query, PageKey.Media, standard, max)
 }
 
+pub fn handover_page_of(query: String, standard: usize, max: usize) -> (i64, usize)? {
+    let page = paged(query, PageKey.Sequence, standard, max) else return none
+    return some((i64.parse(page.after ?? String()) ?? 0, page.limit))
+}
+
 fn paged(query: String, key: PageKey, standard: usize, max: usize) -> Page? {
     var after: String? = none
     var limit = standard
@@ -890,6 +905,7 @@ fn paged(query: String, key: PageKey, standard: usize, max: usize) -> Page? {
                 PageKey.Id => id_problem(v.copy()) == none,
                 PageKey.Digest => canonical_digest(v.copy()),
                 PageKey.Media => media_after(v.copy()),
+                PageKey.Sequence => if let n = i64.parse(v.copy()) { n >= 0 and n <= SAFE_INTEGER } else { false },
             }
             if not fits {
                 return none
@@ -1233,16 +1249,18 @@ pub fn media_decision_in(doc: Json) -> (String, bool, String?)? {
 }
 
 /// The plugin ID's hand-over records, as `GET /api/v1/ids/<id>/handovers` gives them.
-pub fn handovers_json(id: String, records: List<HandoverRecord>) -> Json {
+pub fn handovers_json(id: String, page: own HandoverPage) -> Json {
     var list: List<Json> = []
-    for r in records {
+    for r in page.records {
         var m = LinkedMap<String, Json>()
         m.insert(String("record"), r.record.copy())
-        m.insert(String("key_list"), r.key_list.copy() ?? Json.Null)
+        m.insert(String("key_list"), if let sha = r.key_list.copy() { Json.Str(sha) } else { Json.Null })
         list.push(Json.Object(m))
     }
     var body = LinkedMap<String, Json>()
     body.insert(String("id"), Json.Str(id.copy()))
     body.insert(String("handovers"), Json.Array(list))
+    body.insert(String("key_lists"), Json.Object(page.key_lists))
+    body.insert(String("next"), if let next = page.next { Json.Str("{next}") } else { Json.Null })
     return Json.Object(body)
 }

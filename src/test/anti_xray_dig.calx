@@ -1,0 +1,547 @@
+/// Fake ores against a player digging, on a server with a client (D2490): what the client has of
+/// the ground around a tunnel it digs is, a tick after each block it breaks, what a chunk's packet
+/// made then would send it, or the block as it is: no fake it was sent before stays once the
+/// ground around it changed. The client's view is built from the chunk packets and block updates
+/// it was sent, with the blocks it breaks taken as air at once, as a client predicts them.
+///
+/// Each case digs two tunnels through a box of its ground with real ores in it, beside the
+/// tunnels and behind their faces: a block wide and two high along a chunk's side, across two
+/// chunks' borders and a section's, then three wide. A column is dug a tick, the player walking
+/// behind it. Each prints how many blocks were had wrong and the most ticks one stayed so, and
+/// fails where one stayed wrong more than `GRACE` ticks.
+module test.anti_xray_dig
+
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries}
+import std.crypto.{RsaKey}
+import std.palette.{BitStorage}
+import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data, one_player, packet, stopped}
+import world.anti_xray.{Settings}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.blocks.{default_offsets, first_states}
+import world.pos.{BlockPos}
+
+// A block's update may come the tick after the break, as a dig read in a tick's packets is
+// broadcast with the next tick's changes, as vanilla's is.
+const GRACE: i32 = 1
+
+// The ticks a column takes to dig.
+const PACE: i32 = 3
+
+// The block's index among the built-in blocks.
+fn index(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("anti_xray_dig: no block {name}")
+}
+
+// The default state of the block `name`.
+fn state(name: str) -> u32 {
+    let i = index(name)
+    return first_states()[i] + default_offsets()[i]
+}
+
+// What the client has of a level: each chunk's blocks from the level's bottom, `min_y`.
+struct View {
+    min_y: i32
+    chunks: Map<i64, List<u32>> = Map<i64, List<u32>>()
+}
+
+fn ckey(cx: i32, cz: i32) -> i64 {
+    return (i64(cx) << 32) | (i64(cz) & 0xffffffff)
+}
+
+impl View {
+    fn get(self, x: i32, y: i32, z: i32) -> u32? {
+        let dy = y - self.min_y
+        if dy < 0 {
+            return none
+        }
+        let i = usize.wrap(dy * 256 + ((z & 15) << 4) + (x & 15))
+        if let blocks = self.chunks.find(ckey(x >> 4, z >> 4)) {
+            if i < blocks.len() {
+                return some(blocks[i])
+            }
+        }
+        return none
+    }
+
+    fn set(mut self, x: i32, y: i32, z: i32, st: u32) {
+        let dy = y - self.min_y
+        if dy < 0 {
+            return
+        }
+        let i = usize.wrap(dy * 256 + ((z & 15) << 4) + (x & 15))
+        if let blocks = mut self.chunks.find(ckey(x >> 4, z >> 4)) {
+            if i < blocks.len() {
+                blocks[i] = st
+            }
+        }
+    }
+}
+
+// A paletted container of `size` entries, as a chunk packet sends it.
+fn read_container(r: mut Reader, size: usize, most_local: i32) -> List<u32> ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        return [v; size]
+    }
+    var palette = List<u32>()
+    let local = i32(bits) <= most_local
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n {
+            palette.push(u32.wrap(try r.varint()))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words {
+        longs.push(try r.i64())
+    }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(st) => st,
+        err(_) => fail DecodeError { message: "a container doesn't read" },
+    }
+    var values = storage.values()
+    if local {
+        for i in 0..values.len() {
+            values[i] = palette[usize(values[i])]
+        }
+    }
+    return values
+}
+
+// The packets the client was sent from `from` on, taken into `view`; how many it was sent in all.
+fn take_packets(rig: Rig, a: usize, from: usize, view: mut View) -> usize {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[a].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in from..raw.len() {
+        let (id, body) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body)
+        if name == "respawn" {
+            view.chunks.clear()
+        } else if name == "level_chunk_with_light" {
+            let p = ClientboundLevelChunkWithLight.read(mut r)!
+            var blocks = List<u32>()
+            var s = Reader.new(p.chunk.sections.copy())
+            while s.left() != 0 {
+                _ = s.i16()!
+                _ = s.i16()!
+                for st in read_container(mut s, 4096usize, 8)! {
+                    blocks.push(st)
+                }
+                _ = read_container(mut s, BIOME_ENTRIES, BIOME_MAX_BITS)!
+            }
+            view.chunks.insert(ckey(p.x, p.z), blocks)
+        } else if name == "block_update" {
+            let u = ClientboundBlockUpdate.read(mut r)!
+            view.set(u.pos.x, u.pos.y, u.pos.z, u32.wrap(u.state))
+        } else if name == "section_blocks_update" {
+            let u = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(u.section >> 42)
+            let sy = i32.wrap((u.section << 44) >> 44)
+            let sz = i32.wrap((u.section << 22) >> 42)
+            for k in 0..u.blocks.len() {
+                let b = u.blocks[k]
+                let place = i32.wrap(b & 4095)
+                view.set(sx * 16 + ((place >> 8) & 15), sy * 16 + (place & 15), sz * 16 + ((place >> 4) & 15), u32.wrap(b >> 12))
+            }
+        }
+    }
+    return raw.len()
+}
+
+// A case: the dimension, its ground and ores, the height of its tunnels, and the layers.
+struct Case {
+    dimension: str
+    ground: str
+    ores: List<str>
+    y: i32
+    min_y: i32
+    ray: bool
+    veins: bool
+    survival: bool
+}
+
+fn in_dim(c: Case, command: String) -> String {
+    return "execute in {c.dimension} run {command}"
+}
+
+// What the client sends.
+const START: i32 = 0
+
+fn dig(x: i32, y: i32, z: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundPlayerAction { action: START, pos: BlockPos { x: x, y: y, z: z }, direction: 1u8, sequence: sequence }, State.Play)
+}
+
+fn walk(x: f64, y: f64, z: f64) -> List<u8> {
+    return packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play)
+}
+
+// The box's corners.
+const LOW_X: i32 = -12
+const HIGH_X: i32 = 48
+const LOW_Z: i32 = -8
+const HIGH_Z: i32 = 12
+const START_X: i32 = -5
+const END_X: i32 = 30
+
+// What one dig run found: the blocks had wrong at a tick's end, counted each tick, the most ticks
+// one stayed wrong, and the first few, why.
+struct Found {
+    wrong: i64 = 0
+    worst: i32 = 0
+    seen: Map<i64, i32> = Map<i64, i32>()
+    notes: List<String> = List<String>()
+    why: Map<i64, String> = Map<i64, String>()
+    worst_note: String = String()
+}
+
+fn cell_key(x: i32, y: i32, z: i32) -> i64 {
+    return ((i64(x) & 0xfffff) << 40) | ((i64(y) & 0xfff) << 20) | (i64(z) & 0xfffff)
+}
+
+// What the client has around x, y, z checked at tick `tick` against the level: each block it has
+// as other than it is and other than a packet made now sends it.
+fn check_around(rig: Rig, d: usize, view: View, x0: i32, y0: i32, z0: i32, tick: i32, found: mut Found, ores: List<u32>, moving: List<u32>) {
+    var now_wrong = Set<i64>()
+    for y in y0 - 6..y0 + 8 {
+        for z in (z0 - 8).max(LOW_Z + 1)..(z0 + 9).min(HIGH_Z) {
+            for x in (x0 - 10).max(LOW_X + 1)..(x0 + 7).min(HIGH_X) {
+                let had = view.get(x, y, z) else continue
+                let (real, sent) = rig.server.xray_cell_for_test(d, x, y, z)
+                // A piston's moving block isn't sent: the client's own piston moves it.
+                if had == real or had == sent or moving.contains(real) {
+                    continue
+                }
+                let k = cell_key(x, y, z)
+                now_wrong.insert(k)
+                found.wrong += 1
+                if not found.seen.contains(k) {
+                    found.seen.insert(k, tick)
+                    let describe = found.why.len() < 100000
+                    if describe {
+                        var near_ore = false
+                        for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                            let (r, _) = rig.server.xray_cell_for_test(d, x + dx, y + dy, z + dz)
+                            if ores.contains(r) {
+                                near_ore = true
+                            }
+                        }
+                        let note = "tick {tick}: {x}, {y}, {z} had as {had}, is {real}, a packet sends {sent}; dug at {x0}, {z0}; chunk {x >> 4}, {z >> 4} (dug in {x0 >> 4}, {z0 >> 4}); section {y >> 4}; real ore beside: {near_ore}"
+                        if found.notes.len() < 6 {
+                            found.notes.push(note.copy())
+                        }
+                        found.why.insert(k, note)
+                    }
+                }
+            }
+        }
+    }
+    var gone = List<i64>()
+    for (k, since) in found.seen {
+        let long = tick - since
+        if long > found.worst {
+            found.worst = long
+            var note = String()
+            if let w = found.why.find(k) {
+                note = w.copy()
+            }
+            found.worst_note = note
+        }
+        if not now_wrong.contains(k) {
+            gone.push(k)
+        }
+    }
+    for k in gone {
+        _ = found.seen.remove(k)
+    }
+}
+
+// How many packets named `want` the client was sent.
+fn count_named(rig: Rig, a: usize, want: str) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var n = 0
+    for (id, _) in rig.clients[a].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        if names[usize.wrap(id)] == want {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn ticks(rig: mut Rig, a: usize, n: i32) {
+    for _ in 0..n {
+        rig.send(a, chunks_received())
+        rig.send(a, end_tick())
+        rig.tick()
+    }
+}
+
+// The client's tick ended, after which it may move again.
+fn end_tick() -> List<u8> {
+    return packet(ServerboundClientTickEnd {}, State.Play)
+}
+
+// Runs case `c` in `folder`: none where every block the client had wrong was put right within
+// `GRACE` ticks, else why.
+fn run(c: Case, folder: String) -> String? {
+    var v = load_vanilla_data()
+    var s = Settings.parse_rays(true, String(""), c.ray)
+    _ = s.fake_ores(String(if c.veins { "veins" } else { "full" }))
+    v.world.settings.anti_xray = s
+    let rsa = RsaKey.generate(1024)
+    let (made, a) = one_player(v, rsa, folder, String("Bot"), true)
+    var rig = made
+    rig.console(String("gamemode creative Bot"))
+    rig.console(String("give Bot minecraft:netherite_pickaxe[enchantments=\{efficiency:5\}]"))
+    rig.console(String("effect give Bot minecraft:haste infinite 1 true"))
+    // Near the box, so its chunks are loaded to fill, then away, so they're sent again as the
+    // packets hide them.
+    rig.console(in_dim(c, "tp Bot 16.5 {c.y + 30} 2.5"))
+    rig.accept_pending(a)
+    ticks(mut rig, a, 20)
+    let y = c.y
+    rig.console(in_dim(c, "fill {LOW_X} {y - 12} {LOW_Z} {HIGH_X} {y + 12} {HIGH_Z} minecraft:{c.ground}"))
+    // The cave the player starts in, west of the tunnels.
+    rig.console(in_dim(c, "fill {LOW_X + 1} {y} -4 {START_X - 1} {y + 2} 10 minecraft:air"))
+    // Real ores: in the first tunnel's roof, behind it, in its wall, and beside the second's.
+    var moving = List<u32>()
+    let mi = index("moving_piston")
+    let firsts = first_states()
+    var st = firsts[mi]
+    while st < firsts[mi + 1] {
+        moving.push(st)
+        st += 1u32
+    }
+    var ores = List<u32>()
+    for o in c.ores {
+        ores.push(state(o))
+    }
+    var x = START_X + 1
+    var k = 0usize
+    while x < END_X {
+        let ore = c.ores[k % c.ores.len()]
+        let other = c.ores[(k + 1) % c.ores.len()]
+        rig.console(in_dim(c, "setblock {x} {y + 2} 1 minecraft:{ore}"))
+        rig.console(in_dim(c, "setblock {x + 1} {y + 3} 1 minecraft:{other}"))
+        rig.console(in_dim(c, "setblock {x + 2} {y} 3 minecraft:{ore}"))
+        rig.console(in_dim(c, "setblock {x + 3} {y + 1} 0 minecraft:{other}"))
+        rig.console(in_dim(c, "setblock {x} {y - 1} 7 minecraft:{other}"))
+        rig.console(in_dim(c, "setblock {x + 2} {y + 2} 10 minecraft:{ore}"))
+        x += 4
+        k += 1
+    }
+    ticks(mut rig, a, 5)
+    // The level the ground is in.
+    var d = 99usize
+    let ground = state(c.ground)
+    // Not the End's, whose generator a test doesn't run.
+    for i in 0usize..2 {
+        let (real, _) = rig.server.xray_cell_for_test(i, 0, y, 1)
+        if real == ground {
+            d = i
+        }
+    }
+    if d == 99usize {
+        stopped(mut rig)
+        return some("the box of {c.ground} wasn't filled")
+    }
+    rig.console(in_dim(c, "tp Bot 400.5 {c.y + 30} 400.5"))
+    rig.accept_pending(a)
+    ticks(mut rig, a, 20)
+    rig.clients[a].play_bytes = some(List<(i32, List<u8>)>())
+    if c.survival {
+        rig.console(String("gamemode survival Bot"))
+    }
+    rig.console(in_dim(c, "tp Bot {START_X - 2}.5 {y} 1.5 -90 0"))
+    rig.accept_pending(a)
+    ticks(mut rig, a, 40)
+    var view = View { min_y: c.min_y }
+    var read = take_packets(rig, a, 0, mut view)
+    if view.get(0, y, 1) == none {
+        stopped(mut rig)
+        return some("the client wasn't sent the tunnels' chunks")
+    }
+    var found = Found()
+    // Before any dig: what the client has is what a packet sends.
+    check_around(rig, d, view, 4, y, 4, 0, mut found, ores, moving)
+    if found.wrong > 0 {
+        stopped(mut rig)
+        for n in found.notes {
+            println("    {n}")
+        }
+        return some("before any dig, {found.wrong} blocks were had wrong")
+    }
+    var tick = 0
+    var sequence = 1
+    // The first tunnel, a block wide along z 1, then the second, three wide along z 5 to 7.
+    for (z_low, z_high) in [(1, 1), (5, 7)] {
+        let zm = (z_low + z_high) / 2
+        rig.console(in_dim(c, "tp Bot {START_X - 2}.5 {y} {zm}.5 -90 0"))
+        rig.accept_pending(a)
+        ticks(mut rig, a, 2)
+        read = take_packets(rig, a, read, mut view)
+        for cx in START_X..END_X {
+            rig.send(a, walk(f64(cx - 1) + 0.5, f64(y), f64(zm) + 0.5))
+            for z in z_low..z_high + 1 {
+                for dy in 0..2 {
+                    rig.send(a, dig(cx, y + dy, z, sequence))
+                    sequence += 1
+                    view.set(cx, y + dy, z, 0u32)
+                }
+            }
+            // A column each `PACE` ticks, as a player sprinting with a pickaxe that breaks the
+            // ground at once digs about.
+            for _ in 0..PACE {
+                rig.send(a, chunks_received())
+                rig.send(a, end_tick())
+                rig.tick()
+                tick += 1
+                if rig.clients[a].pending {
+                    println("  tick {tick}: the server moved the player back")
+                    rig.accept_pending(a)
+                }
+                read = take_packets(rig, a, read, mut view)
+                check_around(rig, d, view, cx, y, zm, tick, mut found, ores, moving)
+            }
+        }
+        for _ in 0..10 {
+            ticks(mut rig, a, 1)
+            tick += 1
+            read = take_packets(rig, a, read, mut view)
+            check_around(rig, d, view, END_X - 1, y, zm, tick, mut found, ores, moving)
+        }
+        var undug = 0
+        var first_undug = END_X
+        for cx in START_X..END_X {
+            let (b, _) = rig.server.xray_cell_for_test(d, cx, y, zm)
+            if b != 0u32 {
+                undug += 1
+                first_undug = first_undug.min(cx)
+                print(" {cx}")
+            }
+        }
+        if undug > 0 {
+            println("  first undug column {first_undug}; {found.wrong} blocks had wrong so far, the longest {found.worst} ticks")
+            for n in found.notes {
+                println("    {n}")
+            }
+            let names = packet_names(State.Play, Bound.Clientbound)
+            let raw = rig.clients[a].play_bytes.copy() ?? List<(i32, List<u8>)>()
+            var last = String()
+            var shown = 0
+            for i in 0..raw.len() {
+                let nm = names[usize.wrap(raw[i].0)].copy()
+                if nm == "disconnect" or nm == "system_chat" or nm == "set_health" or nm == "player_combat_kill" or nm == "respawn" {
+                    if shown < 12 {
+                        last.push_str(" {i}:{nm}")
+                        if nm == "system_chat" or nm == "disconnect" {
+                            last.push_str("({String.from_utf8(raw[i].1.copy()) ?? String()})")
+                        }
+                        shown += 1
+                    }
+                }
+            }
+            println("  of {raw.len()} packets:{last}; closed {rig.clients[a].closed}")
+            let moved = count_named(rig, a, "player_position")
+            let acks = count_named(rig, a, "block_changed_ack")
+            println("  {moved} position corrections, {acks} acks; the player: {answer(mut rig, String("data get entity Bot Pos"))}; {answer(mut rig, String("data get entity Bot SelectedItem"))}")
+        }
+        let (dug, _) = rig.server.xray_cell_for_test(d, END_X - 1, y, zm)
+        if dug != 0u32 {
+            println("  {undug} of the tunnel's columns at z {zm} weren't dug; the first at {START_X} is {rig.server.xray_cell_for_test(d, START_X, y, zm).0}")
+            stopped(mut rig)
+            return some("the tunnel at z {zm} wasn't dug: {END_X - 1}, {y}, {zm} is {dug}")
+        }
+    }
+    // Then a sticky piston that pushes the ground into a pocket beyond a chunk's border and pulls
+    // it back, and TNT blown on the border: each checked as the digs are.
+    let g = c.ground
+    rig.console(in_dim(c, "fill 16 {y + 1} -6 17 {y + 1} -6 minecraft:air"))
+    rig.console(in_dim(c, "setblock 13 {y + 1} -6 minecraft:sticky_piston[facing=east]"))
+    let steps: List<(String, i32)> = [
+        (String(""), 3),
+        (in_dim(c, "setblock 12 {y + 1} -6 minecraft:redstone_block"), 6),
+        (in_dim(c, "setblock 12 {y + 1} -6 minecraft:{g}"), 6),
+        (in_dim(c, "setblock 16 {y - 3} -2 minecraft:tnt"), 1),
+        (in_dim(c, "setblock 16 {y - 4} -2 minecraft:redstone_block"), 100),
+    ]
+    for (command, wait) in steps {
+        if not command.is_empty() {
+            rig.console(command.copy())
+        }
+        found.notes.clear()
+        let before = found.worst
+        for _ in 0..wait {
+            ticks(mut rig, a, 1)
+            tick += 1
+            read = take_packets(rig, a, read, mut view)
+            check_around(rig, d, view, 16, y - 2, -2, tick, mut found, ores, moving)
+        }
+        println("  step to tick {tick}: the longest so far {found.worst} (before {before})")
+        for n in found.notes {
+            println("    {n}")
+        }
+    }
+    let (pulled, _) = rig.server.xray_cell_for_test(d, 15, y + 1, -6)
+    let (pushed, _) = rig.server.xray_cell_for_test(d, 16, y + 1, -6)
+    let (blown, _) = rig.server.xray_cell_for_test(d, 16, y - 3, -2)
+    let (beside, _) = rig.server.xray_cell_for_test(d, 15, y - 3, -2)
+    println("  after the piston: 15 is {pulled}, 16 is {pushed}; after the TNT: {blown} and {beside}")
+    if pushed != ground {
+        stopped(mut rig)
+        return some("the piston didn't push the ground over the border")
+    }
+    if blown != 0u32 or beside != 0u32 {
+        stopped(mut rig)
+        return some("the TNT didn't blow a crater")
+    }
+    stopped(mut rig)
+    println("  {found.wrong} blocks had wrong at a tick's end, the longest {found.worst} ticks")
+    println("  the longest: {found.worst_note}")
+    if found.worst > GRACE {
+        return some("a block stayed wrong {found.worst} ticks")
+    }
+    return none
+}
+
+pub fn main() {
+    let nether: List<str> = ["nether_quartz_ore", "nether_gold_ore", "ancient_debris"]
+    let deep: List<str> = ["deepslate_diamond_ore", "deepslate_iron_ore", "deepslate_gold_ore", "deepslate_redstone_ore"]
+    let cases: List<(str, Case)> = [
+        ("nether full, line of sight", Case { dimension: "minecraft:the_nether", ground: "netherrack", ores: nether.copy(), y: 31, min_y: 0, ray: true, veins: false, survival: true }),
+        ("nether full", Case { dimension: "minecraft:the_nether", ground: "netherrack", ores: nether.copy(), y: 31, min_y: 0, ray: false, veins: false, survival: true }),
+        ("nether veins, line of sight", Case { dimension: "minecraft:the_nether", ground: "netherrack", ores: nether.copy(), y: 31, min_y: 0, ray: true, veins: true, survival: true }),
+        ("overworld full, line of sight", Case { dimension: "minecraft:overworld", ground: "deepslate", ores: deep.copy(), y: -49, min_y: -64, ray: true, veins: false, survival: false }),
+        ("overworld veins", Case { dimension: "minecraft:overworld", ground: "deepslate", ores: deep.copy(), y: -49, min_y: -64, ray: false, veins: true, survival: false }),
+    ]
+    var failed = List<String>()
+    var n = 0
+    for (name, c) in cases {
+        println("{name}:")
+        let folder = "build/anti_xray_dig_{n}"
+        n += 1
+        if let why = run(c, folder) {
+            println("FAIL {name}: {why}")
+            failed.push("{name}: {why}")
+        } else {
+            println("ok {name}")
+        }
+    }
+    if not failed.is_empty() {
+        panic("anti_xray_dig: {failed.len()} failed")
+    }
+    println("ok")
+}

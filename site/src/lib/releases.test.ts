@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { GET as releaseIndex } from '@/app/api/releases.json/route';
 import { GET as archive } from '@/app/download/archive/[...path]/route';
-import { releaseArchives, targetAvailability, TARGETS } from '@/lib/downloads';
+import { downloadVersionOptions, releaseArchives, targetAvailability, TARGETS } from '@/lib/downloads';
 import { fetchReleaseCatalog } from '@/lib/releases';
 
 const originalFetch = globalThis.fetch;
@@ -62,4 +62,39 @@ test('an empty GitHub catalog confirms there is no release', async () => {
 
 	assert.deepEqual(await fetchReleaseCatalog(), []);
 	assert.equal((await requestLatestArchive()).status, 404);
+});
+
+test('download versions show the newest build date and explicit support status', async () => {
+	globalThis.fetch = async (input) => {
+		const url = String(input);
+		if (url.endsWith('/nightly.json')) {
+			return Response.json({ built: '2026-12-16T12:00:00Z', committed: '2026-12-15T00:00:00Z' });
+		}
+		return Response.json([
+			{ tag_name: '26.4-2026-12-16', published_at: '2026-12-18T00:00:00Z', assets: [{ name: 'nightly.json' }] },
+			{ tag_name: '26.3-2026-12-16', published_at: '2026-12-16T00:00:00Z', assets: [] },
+			{ tag_name: 'nightly-2026-12-17', name: 'Minecraft 26.4.1', published_at: '2026-12-17T00:00:00Z', assets: [] },
+			{ tag_name: 'nightly-2026-12-16', name: 'Minecraft 26.2', published_at: '2026-12-16T00:00:00Z', assets: [] },
+		]);
+	};
+
+	const lines = await fetchReleaseCatalog();
+	assert.deepEqual(downloadVersionOptions(lines).map(({ version, updatedAt, support }) => [version, updatedAt, support]), [
+		['26.4.1', '2026-12-17T00:00:00Z', 'current'],
+		['26.4', '2026-12-16T12:00:00Z', 'maintenance'],
+		['26.3', '2026-12-16T00:00:00Z', 'unsupported'],
+		['26.2', '2026-12-16T00:00:00Z', 'unsupported'],
+	]);
+});
+
+test('the newest version is current even before any support table update', async () => {
+	globalThis.fetch = async () => Response.json([
+		{ tag_name: 'nightly-2026-12-17', name: 'Minecraft 26.4.1', published_at: '2026-12-17T00:00:00Z', assets: [] },
+		{ tag_name: '26.5-2026-12-18', published_at: '2026-12-18T00:00:00Z', assets: [] },
+	]);
+	const lines = await fetchReleaseCatalog();
+	assert.deepEqual(downloadVersionOptions(lines).map(({ version, support }) => [version, support]), [
+		['26.5', 'current'],
+		['26.4.1', 'unsupported'],
+	]);
 });

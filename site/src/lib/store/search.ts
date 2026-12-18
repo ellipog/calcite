@@ -44,12 +44,10 @@ export function matches(p: Project, f: Filters, saved: ReadonlySet<string>): boo
 	return loaded(latest, f.target).some((b) => b !== undefined && (!f.trust || f.trust === b));
 }
 
-// The badges of the builds servers on `target` load: a native build for its platform if there is
-// one, else the WASM build. For `plugin.wasm`, the WASM build when some platform loads it.
 function loaded(entry: Entry, target: Target | undefined): (Badge | undefined)[] {
 	if (target === undefined) return loadedBadges(entry);
 	if (target === 'plugin.wasm') return runsOn(entry, 'WASM Sandboxed').length > 0 ? ['WASM Sandboxed'] : [];
-	return [buildFor(entry, target)];
+	return [buildFor(entry, target), entry.targets['plugin.wasm']];
 }
 
 export const normalize = (text: string) =>

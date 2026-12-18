@@ -122,7 +122,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | 数据包或新构建带来的标签、配方与进度变化 | 重新下发标签、配方、配方书与进度 |
 | 其他游戏内状态 | 重新同步玩家列表（Tab 栏）、时间、天气、出生点、刻速率、生命值、经验、状态效果、属性、Boss 血条、命令与背包 |
 
-以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中的所有设置：`console-style`、`console-dashboard`、`chunk-send-cap`、`chunk-send-multiplier`、`chunk-send-boost`、`chunk-send-batches`、`player-chunk-loads`、`chunk-workers`、`hot-restart`、`restart-binary`、`restart-messages` 及其提示文本、`restart-rejoin-message`、`restart-timeout`、`restart-into-from-rcon`、`restart-transfer-address`、`level-random-seed`、`rig-gate`、`rescue-journal`、`rescue-interval-ticks`、`rescue-journal-max-mb`。
+以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中的所有设置：`console-style`、`console-dashboard`、`chunk-send-cap`、`chunk-send-multiplier`、`chunk-send-boost`、`chunk-send-batches`、`player-chunk-loads`、`chunk-workers`、`hot-restart`、`restart-binary`、`restart-messages` 及其提示文本、`restart-rejoin-message`、`restart-timeout`、`restart-into-from-rcon`、`restart-transfer-address`、`level-random-seed`、`rig-gate`、`rescue-journal`、`rescue-interval-ticks`、`rescue-journal-max-mb`、`hide-ores` 及其 `hide-ores-*` 设置。
 
 **对已在线玩家保持原状。** 已有连接沿用登录时协商的值，新值仅对之后新登录的玩家生效：
 
@@ -237,6 +237,8 @@ Cookie 内携带的令牌包含：
 Cookie 被拒绝时，日志会记录原因，玩家将按普通流程进入游戏。Cookie 绝不替代身份验证：正版模式下仍需经由 Mojang 会话服务器验证，且 Cookie 中的 UUID 必须与认证身份一致。Cookie 仅决定此次加入是否静默，以及当存档缺失位置信息时玩家的落点；背包及其他游戏数据始终来自玩家存档。
 
 ## 升级与回滚中的插件 {#plugins-across-upgrades-and-rollbacks}
+
+如果二进制更新或回滚中断，不要手动换上旧版可执行文件。旧版可能无法识别交换日志，因此拒绝启动。降级之前，先让能识别该日志的版本完成恢复。不要删除日志，因为可执行文件与 Wasmtime 库可能不匹配。
 
 `upgrade` 会在世界备份之后、下载任何内容之前，把 `plugins/` 和 `plugins-data/` 复制到 `backups/pre-upgrade-<from>-<timestamp>-plugins/`。每个文件写入后都会重新读取并用 SHA-256 校验，文件夹中的 `plugin-set.txt` 记录了每个文件的 SHA-256 和大小。复制与世界备份一样在服务端运行时进行，因此插件当时正在写入的文件可能只复制到一半。复制失败时升级会停止，正在使用的内容不会有任何改变。
 

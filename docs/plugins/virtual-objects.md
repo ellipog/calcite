@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-Fake blocks, fake entities, holograms, boss bars, sidebars, teams, tab entries, dialogs, cameras and per-player borders work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
+Fake blocks, fake entities, holograms, boss bars, sidebars, teams, tab entries, dialogs, cameras and per-player borders work. See the [kinds](#kinds) table. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 

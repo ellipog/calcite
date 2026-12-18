@@ -207,13 +207,21 @@ impl Sub4Blocks {
             }
             return longs
         }
-        var i = 0usize
+        // Three bits a value, 21 a word, read a word at a time.
+        var w = 0usize
+        var bits = u64.wrap(self.words[0])
+        var left = 21usize
         for _ in 0usize..256usize {
             var dst = 0u64
             for k in 0usize..16usize {
-                let v = u64(self.index_at(i))
-                dst |= v << (k << 2)
-                i += 1usize
+                if left == 0usize {
+                    w += 1usize
+                    bits = u64.wrap(self.words[w])
+                    left = 21usize
+                }
+                dst |= (bits & 7u64) << (k << 2)
+                bits >>= 3
+                left -= 1usize
             }
             longs.push(i64.wrap(dst))
         }
@@ -269,38 +277,62 @@ impl Sub4Blocks {
         return out
     }
 
+    // Each block's kind looked up in `table`, over `out`, as `PalettedContainer.map_into` does:
+    // written in place, not pushed, and where every kind the palette names maps the same, that
+    // byte throughout.
     fn map_into(self, table: List<u8>, out: mut List<u8>) {
         var mapped: [u8; 8] = [0u8; 8]
         let n = usize(self.len)
+        var same = true
         for j in 0usize..n {
             mapped[j] = table[usize(self.palette[j])]
+            if mapped[j] != mapped[0] {
+                same = false
+            }
         }
         out.clear()
         out.reserve(ENTRIES)
-        if self.bits == 1u8 {
-            let m0 = mapped[0]
-            let m1 = mapped[1]
-            for w in 0usize..64usize {
-                var bits = u64.wrap(self.words[w])
-                for _ in 0usize..64usize {
-                    out.push(if (bits & 1u64) == 0u64 { m0 } else { m1 })
-                    bits >>= 1
+        unsafe {
+            let to = out.as_mut_ptr()
+            if same {
+                let b = mapped[0]
+                for i in 0usize..ENTRIES {
+                    to.add(i).write(b)
+                }
+            } else if self.bits == 1u8 {
+                let m0 = mapped[0]
+                let m1 = mapped[1]
+                for w in 0usize..64usize {
+                    var bits = u64.wrap(self.words[w])
+                    let at = w * 64usize
+                    for k in 0usize..64usize {
+                        to.add(at + k).write(if (bits & 1u64) == 0u64 { m0 } else { m1 })
+                        bits >>= 1
+                    }
+                }
+            } else if self.bits == 2u8 {
+                for w in 0usize..128usize {
+                    var bits = u64.wrap(self.words[w])
+                    let at = w * 32usize
+                    for k in 0usize..32usize {
+                        to.add(at + k).write(mapped[usize.wrap(bits & 3u64)])
+                        bits >>= 2
+                    }
+                }
+            } else {
+                // Three bits a value, 21 a word.
+                var i = 0usize
+                for w in 0usize..196usize {
+                    var bits = u64.wrap(self.words[w])
+                    let end = (i + 21usize).min(ENTRIES)
+                    while i < end {
+                        to.add(i).write(mapped[usize.wrap(bits & 7u64)])
+                        bits >>= 3
+                        i += 1usize
+                    }
                 }
             }
-            return
-        }
-        if self.bits == 2u8 {
-            for w in 0usize..128usize {
-                var bits = u64.wrap(self.words[w])
-                for _ in 0usize..32usize {
-                    out.push(mapped[usize.wrap(bits & 3u64)])
-                    bits >>= 2
-                }
-            }
-            return
-        }
-        for i in 0usize..ENTRIES {
-            out.push(mapped[self.index_at(i)])
+            out.set_len(ENTRIES)
         }
     }
 
@@ -329,8 +361,16 @@ impl Sub4Blocks {
             }
             return
         }
-        for i in 0usize..ENTRIES {
-            out.push(self.palette[self.index_at(i)])
+        // Three bits a value, 21 a word.
+        var i = 0usize
+        for w in 0usize..196usize {
+            var bits = u64.wrap(self.words[w])
+            let end = (i + 21usize).min(ENTRIES)
+            while i < end {
+                out.push(self.palette[usize.wrap(bits & 7u64)])
+                bits >>= 3
+                i += 1usize
+            }
         }
     }
 }
@@ -434,6 +474,36 @@ impl BlockContainer {
             BlockContainer.Single { .. } => 0,
             BlockContainer.Sub4(s) => i32(s.value.bits),
             BlockContainer.Full(c) => c.value.bits(),
+        }
+    }
+
+    /// Read local X slots lo through hi. Pass the index of X=0 as base,
+    /// a multiple of 16 so that a one-bit row fits in a single word.
+    pub fn read_row(self, base: usize, lo: usize, hi: usize, states: mut [u32; 16]) {
+        match self {
+            BlockContainer.Single { value, .. } => {
+                for x in lo..=hi {
+                    states[x] = value
+                }
+            },
+            BlockContainer.Sub4(s) => {
+                if s.value.bits == 1u8 {
+                    let word = u64.wrap(s.value.words[base >> 6]) >> (base & 63usize)
+                    for x in lo..=hi {
+                        states[x] = s.value.palette[usize.wrap((word >> x) & 1u64)]
+                    }
+                } else {
+                    for x in lo..=hi {
+                        states[x] = s.value.get_at(base + x)
+                    }
+                }
+            },
+            BlockContainer.Full(c) => {
+                let single = c.value.bits() == 0
+                for x in lo..=hi {
+                    states[x] = c.value.get_at(if single { 0usize } else { base + x })
+                }
+            },
         }
     }
 
@@ -547,13 +617,60 @@ impl BlockContainer {
         match self {
             BlockContainer.Single { value, .. } => {
                 let mapped = table[usize(value)]
+                out.clear()
                 out.reserve(ENTRIES)
-                for _ in 0usize..ENTRIES {
-                    out.push(mapped)
+                unsafe {
+                    let to = out.as_mut_ptr()
+                    for i in 0usize..ENTRIES {
+                        to.add(i).write(mapped)
+                    }
+                    out.set_len(ENTRIES)
                 }
             },
             BlockContainer.Sub4(s) => s.value.map_into(table, mut out),
             BlockContainer.Full(c) => c.value.map_into(table, mut out),
+        }
+    }
+
+    /// Whether a kind its palette names has a bit of `mask` in `table`, where the palette can be
+    /// read, as with one kind or 2 to 8: a kind no block is of any more may be named too. None
+    /// with more, whose palette isn't read here.
+    pub fn palette_has(self, table: List<u8>, mask: u8) -> bool? {
+        return match self {
+            BlockContainer.Single { value, .. } => some(table[usize(value)] & mask != 0u8),
+            BlockContainer.Sub4(s) => {
+                var found = false
+                for j in 0usize..usize(s.value.len) {
+                    if table[usize(s.value.palette[j])] & mask != 0u8 {
+                        found = true
+                    }
+                }
+                some(found)
+            },
+            BlockContainer.Full(_) => none,
+        }
+    }
+
+    /// Whether every kind its palette names has a bit of `mask` in `table`, 1, none does, 0, or
+    /// some do, -1, where the palette can be read, as with one kind or 2 to 8; -1 with more,
+    /// whose palette isn't read here. A kind no block is of any more may be named, so -1 may be
+    /// said of blocks that are all one way, never 1 or 0 of blocks that aren't (D2490).
+    pub fn palette_all(self, table: List<u8>, mask: u8) -> i32 {
+        return match self {
+            BlockContainer.Single { value, .. } => if table[usize(value)] & mask != 0u8 { 1 } else { 0 },
+            BlockContainer.Sub4(s) => {
+                var all = true
+                var no_one = true
+                for j in 0usize..usize(s.value.len) {
+                    if table[usize(s.value.palette[j])] & mask != 0u8 {
+                        no_one = false
+                    } else {
+                        all = false
+                    }
+                }
+                if all { 1 } else if no_one { 0 } else { -1 }
+            },
+            BlockContainer.Full(_) => -1,
         }
     }
 

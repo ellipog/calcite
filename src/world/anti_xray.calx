@@ -1,0 +1,1806 @@
+/// Anti-xray (D2490): what a chunk's packet shows of the blocks a player can't see. A block is
+/// covered where each of its six neighbours is a full opaque cube, `isSolidRender`, or lava, so a
+/// client that draws through walls learns nothing from what's sent there.
+///
+/// Every covered block that isn't plain terrain, whatever it is, is sent as the stone around it:
+/// the natural stone most of its neighbours in its section are, so an ore in granite is sent as
+/// granite, or else the dimension's own, stone (deepslate below y 0), netherrack or end stone. A
+/// client that draws all but stone sees no hole where something was. It stays so till a block
+/// beside it stops covering. That's all `hide-ores` does: what isn't covered is sent as it is, at
+/// any distance. With `hide-ores-raycast`, `near`, the blocks that give something away,
+/// `kind_of`'s `TRACED` ones, are hidden where they aren't covered too, on a cave's wall: a full
+/// cube as that stone, any other as the air or water that would be there without it, so no solid
+/// block is sent in open space. Each is sent a player as it is while they're within `NEAR`
+/// sections of its section and a line from their eyes reaches it, and never hidden where any
+/// daylight reaches it, so nothing on the surface, under a roof or behind a window changes as a
+/// player comes near.
+///
+/// What's sent in the chunk's packet depends only on the chunk and the four beside it, never on
+/// who it's sent to or when: a chunk's packet is worked out once, on a codec thread, compressed
+/// once and shared by every player sent it, and sending it again sends the same bytes. Which
+/// blocks are covered is worked out 64 at a time, a bit a block, from a byte a state looked up
+/// once per palette entry, and a section with none of the hidden kinds is written as it was.
+module world.anti_xray
+
+import std.palette.{PalettedContainer, Strategy}
+import world.block_flags.{AIR, BLOCK_ENTITY, FLUID, LIGHT_EMISSION_SHIFT, SOLID_RENDER}
+
+/// What a state is to anti-xray, a bit each in its byte of `AntiXray.classes`: whether it covers
+/// the blocks beside it,
+pub const COVERS: u8 = 1
+/// whether it's hidden where it's covered,
+pub const HIDES: u8 = 2
+/// whether it's the dimension's plain ground, stone or the like, sent as a pick of its ores where
+/// every block beside it is a solid block, with `hide-ores-decoys`,
+pub const GROUND: u8 = 4
+/// whether it holds a fluid, which the section's count of fluids counts,
+pub const FLUIDS: u8 = 8
+/// whether it has a block entity, which isn't sent where it's hidden,
+pub const ENTITY: u8 = 16
+/// whether it's air, which the section's count of blocks leaves out,
+pub const AIRY: u8 = 32
+/// whether it's hidden even where it's seen, with `near`, till a player has it in sight,
+pub const TRACED: u8 = 64
+/// and whether it's always sent as another block that looks the same, as an infested block is
+/// sent as the plain one, so nothing tells them apart.
+pub const DISGUISE: u8 = 128
+
+/// How far from a block that stops covering the hidden blocks are sent as they are: those beside
+/// it, the only ones it leaves open (D2490). With `hide-ores-decoys`, those sent as a fake that
+/// it brings within `FAKE_REACH` are sent as the chunk's packet sends them now, as well.
+pub const UNCOVER_REACH: i32 = 1
+
+/// With `hide-ores-decoys`, how many layers of blocks sent as normal mode sends them lie between
+/// every block a player sees past and the nearest fake (D2490). A client takes a block away the
+/// moment it breaks it and shows what's behind it at once, and what the server sends back comes a
+/// round trip later; with Efficiency V on netherrack, or Haste II on stone, that's a block a tick.
+/// A fake is at least `MARGIN` + 2 steps along the axes from anything a player sees past, so
+/// mining straight into rock bares one only after `MARGIN` + 1 blocks broken before the server's
+/// answer to the first comes back: with 4, a round trip of 200 ms at a block a tick. A player
+/// standing at a wall reaches 5 blocks into it, faces at 0.3 to 4.3 blocks of their 4.5, so 4 holds
+/// such a burst up to 200 ms and 5 at any round trip; past that a player walks, a block in about 4
+/// ticks sprinting, which 4 holds up to about 700 ms.
+pub const MARGIN: i32 = 4
+/// How far, in steps along the axes, every block from a fake is one a fake may be beside, `in
+/// the field`: `MARGIN` + 1 (D2490).
+pub const FAKE_REACH: i32 = MARGIN + 1
+
+/// A state's bits in `AntiXray.field`: whether a fake may be beside it, a solid block or a ground or
+/// hidden one, whether it may be sent as a fake itself, a ground or hidden one, and whether it
+/// covers and is hidden where it's seen, as its class says: one hidden where it's seen that isn't
+/// covered is never a fake, so what a player near it or seeing it is sent stays as it was (D2490).
+pub const IN_FIELD: u8 = 1
+pub const FAKEABLE: u8 = 2
+pub const FIELD_COVERS: u8 = 4
+pub const FIELD_TRACED: u8 = 8
+
+/// The steps to a block's six neighbours in the order a vein's arm looks for its anchor, as
+/// Census's study has them: down, up, north, south, west, east (D2490).
+pub const VEIN_SIDES: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+/// With `hide-ores-decoys=veins`, a block a fake may be is a vein's anchor at a share of 1/128,
+/// each bit the AND of this many words of keyed random bits, and each block beside an anchor that
+/// a fake may be joins it at 1/2, a word of them (D2490). Census's pattern study chose these from
+/// the chunk bytes they cost against what a cheat can filter: 1/128 anchors with arms at 1/2 make
+/// fakes in small veins, about 0.75% of the blocks a fake may be, 1.18 times normal mode's
+/// compressed bytes with the margin, and neither "has a neighbour of the same kind" nor "has three"
+/// tells them from real ores, as it does lone fakes and fakes in blocks of a grid.
+pub const VEIN_ANCHOR_WORDS: u64 = 7
+
+/// The ores a dimension's covered blocks are sent as with `hide-ores-decoys`, from y `from` up
+/// to the next band's: `high`, those of its stone, from the split up, and `low`, those of its
+/// deepslate, below it. Each `from` is a multiple of 16, so a section has one band (D2490).
+pub struct Band {
+    pub from: i32
+    pub high: List<u32>
+    pub low: List<u32>
+}
+
+/// What a dimension's covered blocks are sent as with `hide-ores-decoys`, by name: its plain
+/// ground, `ground`, which is sent as a pick where it's covered by solid blocks, and its `bands`
+/// of ores, each only those that generate in the dimension at its heights, so a pick never gives
+/// itself away as an ore that couldn't be there (D2490).
+pub struct ScatterTable {
+    pub ground: List<String>
+    pub bands: List<BandNames>
+}
+
+/// A `Band` by name: the ores of the stone and of the deepslate from y `from`.
+pub struct BandNames {
+    pub from: i32
+    pub high: List<String>
+    pub low: List<String>
+}
+
+/// The Overworld's ores, as `scatter_table` bands them: from each y, the ores that generate there,
+/// by the name of the stone one without `_ore`, the deepslate one being `deepslate_` before it.
+/// Coal from y 0, copper from -16 to 112, gold to 32, redstone and diamond to 16, lapis to 64,
+/// and iron at every height. Emerald is left out, as it's only in the mountains.
+const OVERWORLD_BANDS: [(i32, str); 7] = [(-64, "iron gold redstone lapis diamond"), (-16, "iron copper gold redstone lapis diamond"), (0, "coal iron copper gold redstone lapis diamond"), (16, "coal iron copper gold lapis"), (32, "coal iron copper lapis"), (64, "coal iron copper"), (112, "coal iron")]
+
+/// The dimension `dimension`'s `ScatterTable`, by its ID: the Overworld's stones and its ores by
+/// `OVERWORLD_BANDS`; the Nether's netherrack, basalt and blackstone, and its quartz and gold ores
+/// and ancient debris up to y 128, where its roof is; and none in any other, the End having no
+/// ores, so with `hide-ores-decoys` nothing there is sent as a pick (D2490).
+pub fn scatter_table(dimension: String) -> ScatterTable {
+    var t = ScatterTable { ground: [], bands: [] }
+    if dimension == "minecraft:overworld" {
+        for g in ["stone", "deepslate", "granite", "diorite", "andesite", "tuff"] {
+            t.ground.push("minecraft:{g}")
+        }
+        for (from, ores) in OVERWORLD_BANDS {
+            var band = BandNames { from: from, high: [], low: [] }
+            for o in String(ores).split(" ") {
+                band.high.push("minecraft:{o}_ore")
+                band.low.push("minecraft:deepslate_{o}_ore")
+            }
+            t.bands.push(band)
+        }
+    } else if dimension == "minecraft:the_nether" {
+        for g in ["netherrack", "basalt", "blackstone"] {
+            t.ground.push("minecraft:{g}")
+        }
+        var ores = List<String>()
+        for o in ["nether_quartz_ore", "nether_gold_ore", "ancient_debris"] {
+            ores.push("minecraft:{o}")
+        }
+        t.bands.push(BandNames { from: 0, high: ores.copy(), low: ores })
+        t.bands.push(BandNames { from: 128, high: [], low: [] })
+    }
+    return t
+}
+
+/// What a block at x, y, z sent as a fake is sent as with `hide-ores-decoys=full`: one of
+/// `choices`, which isn't empty, by a hash of where it is and `key`, the same every time, whatever
+/// the block is, so the real ores among them tell nothing, and a packet made again and a block sent
+/// again agree. A vein's blocks are all its anchor's (D2490).
+pub fn scatter_pick(key: u64, x: i32, y: i32, z: i32, choices: List<u32>) -> u32 {
+    return choices[pick_index(key, x, y, z, choices.len())]
+}
+
+// Which of `n` choices `scatter_pick` takes at x, y, z by `key`.
+fn pick_index(key: u64, x: i32, y: i32, z: i32, n: usize) -> usize {
+    return pick_of(pick_layer(key, y) ^ pick_xz(x, z), n)
+}
+
+// `pick_index`'s hash in parts: what the key and y give, the same for a layer of blocks, and
+// what x and z give, which are XORed and mixed by `pick_of`.
+fn pick_layer(key: u64, y: i32) -> u64 {
+    return key ^ (u64.wrap(i64(y)) * 0xC2B2AE3D27D4EB4Fu64)
+}
+
+fn pick_xz(x: i32, z: i32) -> u64 {
+    return (u64.wrap(i64(x)) * 0x9E3779B97F4A7C15u64) ^ (u64.wrap(i64(z)) * 0x165667B19E3779F9u64)
+}
+
+fn pick_of(start: u64, n: usize) -> usize {
+    var h = start
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9u64
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBu64
+    h = h ^ (h >> 31)
+    return usize.wrap(((h >> 32) * u64(n)) >> 32)
+}
+
+/// 64 keyed random bits for the word `w` of the section at sx, sy, sz, in sections, by `key` and
+/// `salt`: the same every time (D2490).
+pub fn vein_word(key: u64, sx: i32, sy: i32, sz: i32, w: usize, salt: u64) -> u64 {
+    var h = key ^ (u64.wrap(i64(sx)) * 0x9E3779B97F4A7C15u64) ^ (u64.wrap(i64(sy)) * 0xC2B2AE3D27D4EB4Fu64) ^ (u64.wrap(i64(sz)) * 0x165667B19E3779F9u64) ^ ((u64(w) << 8 | salt) * 0xD6E8FEB86659FD93u64)
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9u64
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBu64
+    return h ^ (h >> 31)
+}
+
+/// The blocks of the word `w` of the section at sx, sy, sz that are a vein's anchor where a fake
+/// may be, by `key`: each at 1/128, `VEIN_ANCHOR_WORDS` words ANDed (D2490).
+pub fn anchor_word(key: u64, sx: i32, sy: i32, sz: i32, w: usize) -> u64 {
+    var bits = 0xFFFFFFFFFFFFFFFFu64
+    for salt in 0u64..VEIN_ANCHOR_WORDS {
+        bits = bits & vein_word(key, sx, sy, sz, w, salt)
+    }
+    return bits
+}
+
+/// The blocks of the word `w` of the section at sx, sy, sz that join an anchor beside them on the
+/// side `side` of `VEIN_SIDES`, by `key`: each at 1/2 (D2490).
+pub fn arm_word(key: u64, sx: i32, sy: i32, sz: i32, w: usize, side: usize) -> u64 {
+    return vein_word(key, sx, sy, sz, w, VEIN_ANCHOR_WORDS + u64(side))
+}
+
+/// `rows`, a box of rows of up to 32 blocks along x, `nz` rows of z to a layer of y, each block a
+/// bit, eroded `times` times by the six blocks beside each, into `out`: a block is left set only
+/// where every block within `times` steps along the axes is set. Past the box is unset, so only
+/// the blocks at least `times` from its sides are right; `width` is its blocks along x (D2490).
+pub fn erode(rows: List<u32>, width: usize, nz: usize, times: i32, out: mut List<u32>, spare: mut List<u32>) {
+    let n = rows.len()
+    let full = if width >= 32usize { 0xFFFFFFFFu32 } else { (1u32 << u32.wrap(width)) - 1u32 }
+    out.clear()
+    out.extend(rows.copy())
+    for _ in 0..times {
+        spare.clear()
+        spare.reserve(n)
+        for i in 0usize..n {
+            let r = out[i]
+            if r == 0u32 {
+                spare.push(0u32)
+                continue
+            }
+            let z = i % nz
+            var v = r & (r << 1) & (r >> 1) & full
+            v = v & (if z > 0 { out[i - 1usize] } else { 0u32 }) & (if z + 1 < nz { out[i + 1usize] } else { 0u32 })
+            v = v & (if i >= nz { out[i - nz] } else { 0u32 }) & (if i + nz < n { out[i + nz] } else { 0u32 })
+            spare.push(v)
+        }
+        out.clear()
+        out.extend(spare.copy())
+    }
+}
+
+/// The blocks in a section, and the bits of them in a word.
+const BLOCKS: usize = 4096
+const WORDS: usize = 64
+
+// A section's word's blocks at x 0 and at x 15, one in each of its four rows of 16.
+const X0: u64 = 0x0001000100010001u64
+const X15: u64 = 0x8000800080008000u64
+
+/// How near a player's section, in sections along each axis, the blocks hidden where they aren't
+/// covered are sent them as they are: 3, so the nearest still hidden is 48 to
+/// 64 blocks away (D2490).
+pub const NEAR: i32 = 3
+
+/// The most of a player's latency, in milliseconds, their eyes are looked ahead for (D2490):
+/// a client slow to answer its keep-alives would otherwise buy a look far along its velocity.
+pub const AHEAD_LATENCY_MOST: i32 = 250
+
+/// How many ticks ahead a player's eyes are looked for (D2490): their latency, `latency_ms`, at
+/// most `AHEAD_LATENCY_MOST`, in ticks, and 2 more.
+pub fn look_ahead(latency_ms: i32) -> f64 {
+    return f64(latency_ms.max(0).min(AHEAD_LATENCY_MOST)) / 50.0 + 2.0
+}
+/// A height above every world's top, so blocks are hidden at every height.
+pub const TOP: i32 = 1 << 20
+
+/// What a level's anti-xray hides, and as what. It's made once, when the level's block states
+/// are known, and shared with the codec threads, which only read it.
+pub struct AntiXray {
+    /// The lowest y that isn't hidden: blocks below it are.
+    pub max_y: i32
+    /// How near a player's section, in sections along each axis, the hidden
+    /// kinds that aren't covered are sent them as they are, `NEAR`; 0 where those are sent as they
+    /// are anywhere, as only covered blocks are hidden.
+    pub near: i32
+    /// The sky's light, at the block or one beside it in its chunk, from which one of the hidden
+    /// kinds that isn't covered is sent as it is: 1, so a block
+    /// any daylight reaches is never sent as another (D2490).
+    pub lit: i32
+    /// With `near`, whether a player near the hidden kinds that aren't covered is sent them as
+    /// they are only while they're in their sight, as `server.rays` finds it, not as they come
+    /// near: `hide-ores-raycast`.
+    pub ray: bool
+    /// Each state's class, by state ID: `COVERS`, `HIDES` and the rest.
+    pub classes: List<u8>
+    /// Whether any state is `DISGUISE`d.
+    pub disguises: bool
+    // What each state is sent as where it's `DISGUISE`d, by state ID.
+    plain: List<u32>
+    // The stone a hidden block is sent as where none of its neighbours is one: `low` below
+    // `split`, and `high` from it up.
+    low: u32
+    high: u32
+    split: i32
+    air: u32
+    water: u32
+    strategy: Strategy
+    /// `hide-ores-decoys`: whether the `GROUND` and hidden blocks covered on every side by solid
+    /// blocks are sent as a pick of the dimension's ores, `pick` (D2490).
+    pub scatter: bool
+    /// Each state's class with `COVERS` only where it's a solid block, not a fluid, as lava is:
+    /// what a block sent as a pick has beside it.
+    pub solid: List<u8>
+    /// With `scatter`, each state's `IN_FIELD` and `FAKEABLE` bits, by state ID (D2490).
+    pub field: List<u8>
+    /// With `scatter`, whether fakes are sent in veins, `hide-ores-decoys=veins`, or at every
+    /// block a fake may be, `full` (D2490).
+    pub veins: bool
+    bands: List<Band>
+    /// The key the fakes are hashed with, drawn at random as the level starts; never sent or
+    /// written anywhere.
+    pub key: u64
+}
+
+/// What a level's anti-xray is made from: state IDs, as its block states number them.
+pub struct Setup {
+    pub max_y: i32 = TOP
+    /// Whether `lava` covers what's behind it, as a full block does.
+    pub lava_obscures: bool = true
+    /// The states hidden where they're covered.
+    pub hidden: List<u32>
+    /// The states hidden where they aren't covered too, till a player is near them, with `near`;
+    /// each is hidden where it's covered as well.
+    pub traced: List<u32> = []
+    /// The states of the blocks an operator named to hide, `hide-ores-extra-blocks`: hidden in
+    /// every state, those that give off light too, as they asked for them by name (D2490).
+    pub named: List<u32> = []
+    /// The states of lava that fill their block, a source or a fall; a thinner flow is seen over.
+    pub lava: List<u32>
+    /// Each state always sent as another, and that other, as an infested block and the plain one:
+    /// the first takes the second's class too.
+    pub plain: List<(u32, u32)> = []
+    pub low: u32
+    pub high: u32
+    pub split: i32
+    /// What a hidden block that isn't a full cube is sent as where it isn't covered: air, or
+    /// water where it holds a fluid.
+    pub air: u32 = 0u32
+    pub water: u32 = 0u32
+    /// How near a player the hidden kinds that aren't covered are sent as they
+    /// are, in sections; 0 sends them as they are anywhere.
+    pub near: i32 = 0
+    /// With `near`, whether they're sent as they are only while in a player's sight.
+    pub ray: bool = false
+    /// `hide-ores-decoys`: whether the dimension's plain ground, `ground`, and the hidden blocks,
+    /// where every block beside them is solid, are sent as a pick of `bands` by `key`. Only
+    /// those of each band that are a full cube with no block entity that gives off no light are
+    /// picked; with none at all, nothing is (D2490).
+    pub scatter: bool = false
+    pub ground: List<u32> = []
+    pub bands: List<Band> = []
+    pub key: u64 = 0u64
+    /// With `scatter`, fakes in veins, `hide-ores-decoys=veins`, not at every block a fake may
+    /// be, `full`.
+    pub veins: bool = false
+}
+
+/// A level's anti-xray as `calcite.properties` sets it, its blocks by name, such as
+/// `minecraft:diamond_ore`, each with all its states (D2490).
+pub struct Config {
+    /// The blocks hidden where they aren't covered too, on top of `kind_of`'s.
+    pub extra: List<String>
+    /// The dimension's stone, which hidden blocks with no block near them to be sent as are sent
+    /// as, below `split` and from it up.
+    pub low: String
+    pub high: String
+    pub split: i32
+    /// `hide-ores-raycast`: whether a player near the hidden blocks that aren't covered is sent
+    /// them as they are only while they're in their sight.
+    pub ray: bool = false
+    /// `hide-ores-decoys`: whether the ground and hidden blocks deep in the field are sent as
+    /// fakes, and whether in veins, `veins`, or every one, `full`.
+    pub scatter: bool = false
+    pub veins: bool = false
+}
+
+impl Config {
+    /// Takes the dimension's stones from its generator where it gives them: `stone`, and `deep`
+    /// below `below`, as the dimension's `default_block` and its deepslate (D2490).
+    pub fn ground(mut self, stone: String?, deep: String?, below: i32) {
+        let top = stone else return
+        self.high = top.copy()
+        if let d = deep {
+            self.low = d.copy()
+            self.split = below
+        } else {
+            self.low = top.copy()
+            self.split = i32.MIN
+        }
+    }
+}
+
+/// Plain terrain, which is never hidden: the stones, and the ground, sand, snow and ice the world
+/// is made of. Hiding them hides nothing, and leaves the sections of nothing else to be written as
+/// they are.
+const TERRAIN: [str; 38] = ["stone", "deepslate", "granite", "diorite", "andesite", "tuff", "netherrack", "basalt", "blackstone", "soul_soil", "end_stone", "bedrock", "dirt", "coarse_dirt", "rooted_dirt", "grass_block", "podzol", "mycelium", "mud", "gravel", "sand", "red_sand", "sandstone", "red_sandstone", "clay", "terracotta", "snow", "snow_block", "powder_snow", "ice", "packed_ice", "blue_ice", "dripstone_block", "moss_block", "soul_sand", "magma_block", "crimson_nylium", "warped_nylium"]
+
+/// The block tags whose blocks give something away: the ores, the blocks a beacon stands on,
+/// rails and shulker boxes.
+pub const TRACED_TAGS: [str; 11] = ["minecraft:coal_ores", "minecraft:iron_ores", "minecraft:copper_ores", "minecraft:gold_ores", "minecraft:redstone_ores", "minecraft:lapis_ores", "minecraft:diamond_ores", "minecraft:emerald_ores", "minecraft:beacon_base_blocks", "minecraft:rails", "minecraft:shulker_boxes"]
+
+/// The blocks, by path, that give a structure or a base away where they're seen, besides those
+/// `kind_of` finds by their kind.
+/// The ores, by path, hidden only where they're covered: the Nether's quartz and gold, which lie
+/// open on netherrack all over a dimension a player sees far into by the lava's light, and so
+/// would be seen to turn from netherrack to ore as a player comes near them (D2490).
+const OPEN_NAMES: [str; 2] = ["nether_quartz_ore", "nether_gold_ore"]
+
+/// The blocks, by path, hidden only where they're covered though `kind_of` would trace them by
+/// their kind: sculk and its veins, which cover the deep dark that every chunk's packet already
+/// names by its biomes, and the amethyst blocks of a geode's shell; its budding amethyst, the one
+/// thing in it worth finding, is still traced (D2490).
+const PLAIN_SEEN: [str; 3] = ["sculk", "sculk_vein", "amethyst_block"]
+
+const TRACED_NAMES: [str; 16] = ["ancient_debris", "coal_block", "lapis_block", "redstone_block", "ladder", "cobweb", "bookshelf", "end_portal_frame", "obsidian", "crying_obsidian", "sponge", "wet_sponge", "reinforced_deepslate", "gilded_blackstone", "cracked_stone_bricks", "heavy_core"]
+
+/// What anti-xray does with a state of the block named `name`, whose flags, as
+/// `world.block_flags` names them, are `flags`, and which is in one of `TRACED_TAGS` where
+/// `tagged` (D2490): `HIDES` where it isn't air, a fluid or plain terrain, with `TRACED` too where
+/// it gives something away where it's seen: every ore, raw metal and gem block, every block with a
+/// block entity (chests, barrels, hoppers, spawners, trial spawners, vaults, pots, signs and the
+/// rest), the amethyst, copper, prismarine and sculk blocks, the trial chambers' tuff bricks,
+/// torches, lanterns, candles, rails, mossy blocks, and `TRACED_NAMES`; but `OPEN_NAMES`, which
+/// and `PLAIN_SEEN`, are only `HIDES`. Infested blocks are sent as the plain ones, and take their
+/// class, as `Setup.plain` says.
+/// A state of any of them that gives off light is hidden nowhere, as `AntiXray.new` takes it out.
+pub fn kind_of(name: String, flags: u32, tagged: bool) -> u8 {
+    if flags & AIR != 0 {
+        return 0u8
+    }
+    let path = if name.starts_with("minecraft:") { name[10..] } else { name.copy() }
+    // Fluids, and the block a piston moves, which the client draws from the piston's own packets.
+    // and infested blocks, which take the class of the plain block they're sent as.
+    if path == "water" or path == "lava" or path == "bubble_column" or path == "moving_piston" or path.starts_with("infested_") {
+        return 0u8
+    }
+    for t in TERRAIN {
+        if path == t {
+            return 0u8
+        }
+    }
+    if path.ends_with("_terracotta") and not path.ends_with("glazed_terracotta") {
+        return 0u8
+    }
+    for t in OPEN_NAMES {
+        if path == t {
+            return HIDES
+        }
+    }
+    for t in PLAIN_SEEN {
+        if path == t {
+            return HIDES
+        }
+    }
+    var traced = tagged or flags & BLOCK_ENTITY != 0
+    if not traced {
+        for t in TRACED_NAMES {
+            if path == t {
+                traced = true
+            }
+        }
+    }
+    if not traced {
+        traced = path.ends_with("_ore") or (path.starts_with("raw_") and path.ends_with("_block")) or path.contains("amethyst") or path.contains("copper") or path.contains("prismarine") or path.contains("sculk") or path.contains("tuff_brick") or path == "chiseled_tuff" or path.starts_with("polished_tuff") or path.ends_with("torch") or path.ends_with("lantern") or path.contains("candle") or path.ends_with("rail") or path.starts_with("mossy_")
+    }
+    return if traced { HIDES | TRACED } else { HIDES }
+}
+
+/// Whether a block `kind_of` hides where it's seen too, named `name`, is still hidden where it's
+/// seen in a dimension without sky light, where every block a player sees is unlit by the sky and
+/// so would be sent as another till they come near (D2490). There only what a structure's or a
+/// base's loot is in is: the ores but the dimension's own surface ones, `OPEN_NAMES`, which
+/// `kind_of` already hides only where covered; the containers; and the spawners. The rest, such
+/// as the End's obsidian pillars and gateways and the Nether's bastion gold and lanterns, is sent
+/// as it is where it isn't covered, so nothing a player sees far off changes as they come near.
+pub fn dark_kept(name: String) -> bool {
+    let path = if name.starts_with("minecraft:") { name[10..] } else { name.copy() }
+    for t in OPEN_NAMES {
+        if path == t {
+            return false
+        }
+    }
+    if path == "ancient_debris" or path.ends_with("_ore") {
+        return true
+    }
+    for t in DARK_CONTAINERS {
+        if path == t {
+            return true
+        }
+    }
+    return path.ends_with("chest") or path.ends_with("shulker_box") or path.ends_with("_shelf")
+}
+
+/// The containers, spawners and vaults, by path, besides the chests, shulker boxes and shelves, that stay
+/// hidden where they're seen in a dimension without sky light (`dark_kept`).
+const DARK_CONTAINERS: [str; 14] = ["barrel", "hopper", "dispenser", "dropper", "crafter", "furnace", "blast_furnace", "smoker", "brewing_stand", "chiseled_bookshelf", "decorated_pot", "spawner", "trial_spawner", "vault"]
+
+/// What a dimension hides, by its ID, at every height: every block `kind_of` hides, and `extra`
+/// too where it isn't covered; sent as its stone, deepslate below y 0 and stone above in the
+/// Overworld and any other, netherrack in the Nether and end stone in the End.
+pub fn defaults(dimension: String, extra: List<String>) -> Config {
+    let (low, high) = if dimension == "minecraft:the_nether" { ("minecraft:netherrack", "minecraft:netherrack") } else if dimension == "minecraft:the_end" { ("minecraft:end_stone", "minecraft:end_stone") } else { ("minecraft:deepslate", "minecraft:stone") }
+    return Config { extra: extra.copy(), low: String(low), high: String(high), split: 1 }
+}
+
+/// The names of anti-xray's settings in `calcite.properties`, each in this one place: the base,
+/// the fake ores, the line of sight and the extra blocks (D2490).
+pub const KEY_ON: str = "hide-ores"
+pub const KEY_FAKE_ORES: str = "hide-ores-decoys"
+pub const KEY_LINE_OF_SIGHT: str = "hide-ores-raycast"
+pub const KEY_EXTRA_BLOCKS: str = "hide-ores-extra-blocks"
+
+/// Anti-xray as `calcite.properties` sets it for the whole server (D2490).
+pub struct Settings {
+    /// `hide-ores`.
+    pub on: bool = false
+    /// `hide-ores-extra-blocks`: blocks hidden where they aren't covered too, on top of those
+    /// `kind_of` hides.
+    pub hidden: List<String> = []
+    /// `hide-ores-raycast`: whether a player near the hidden blocks that aren't covered is sent
+    /// them as they are only while they're in their sight, not as they come near.
+    pub ray: bool = false
+    /// `hide-ores-decoys`: whether the ground and hidden blocks deep in the field are sent as
+    /// fakes, and whether in veins, `veins`, or every one, `full`.
+    pub scatter: bool = false
+    pub veins: bool = false
+}
+
+/// `hide-ores-decoys`'s values: off, fakes in veins, and every block a fake may be; `true` is
+/// read as `veins` (D2490).
+pub const FAKE_ORES_OFF: str = "false"
+pub const FAKE_ORES_VEINS: str = "veins"
+pub const FAKE_ORES_FULL: str = "full"
+
+impl Settings {
+    /// Sets fake ores by `hide-ores-decoys`' value, `false`, `veins` or `full`, `true` as
+    /// `veins`; gives whether it's one of them, any other leaving them off (D2490).
+    pub fn fake_ores(mut self, value: String) -> bool {
+        let v = value.trim().to_lower_root()
+        self.scatter = v == FAKE_ORES_VEINS or v == FAKE_ORES_FULL or v == "true"
+        self.veins = v == FAKE_ORES_VEINS or v == "true"
+        return self.scatter or v == FAKE_ORES_OFF
+    }
+
+    /// The settings from `calcite.properties`' values: `hidden` a list of IDs separated by commas,
+    /// an ID with no namespace in `minecraft`.
+    pub fn parse(on: bool, hidden: String) -> Settings {
+        return Settings { on: on, hidden: ids(hidden) }
+    }
+
+    /// The settings as `parse` reads them, with `hide-ores-raycast` `ray`.
+    pub fn parse_rays(on: bool, hidden: String, ray: bool) -> Settings {
+        return Settings { on: on, hidden: ids(hidden), ray: ray }
+    }
+
+    /// What's in effect, in the words of `calcite.properties`, as the server says it as it starts
+    /// and `mspt xray` gives it: `Anti-xray: on, with fake ores (veins) and line of sight; extra
+    /// blocks: vault, trial_spawner`, or `Anti-xray: off`, saying what's set that needs it on
+    /// (D2490).
+    pub fn summary(self) -> String {
+        var layers = List<String>()
+        if self.scatter {
+            layers.push("fake ores ({self.fake_ores_text()})")
+        }
+        if self.ray {
+            layers.push(String("line of sight"))
+        }
+        let extra = self.extra_text()
+        if not self.on {
+            if layers.is_empty() and extra.is_empty() {
+                return String("Anti-xray: off")
+            }
+            if not extra.is_empty() {
+                layers.push(String("extra blocks"))
+            }
+            return "Anti-xray: off; {join_and(layers)} set, which need {KEY_ON}=true"
+        }
+        var out = String("Anti-xray: on")
+        if not layers.is_empty() {
+            out.push_str(", with {join_and(layers)}")
+        }
+        out.push_str("; extra blocks: {if extra.is_empty() { String("none") } else { extra }}")
+        return out
+    }
+
+    /// `hide-ores-extra-blocks` as `summary` gives it: the IDs separated by commas, those in the
+    /// `minecraft` namespace without it; empty for none.
+    pub fn extra_text(self) -> String {
+        var extra = String()
+        for id in self.hidden {
+            if not extra.is_empty() {
+                extra.push_str(", ")
+            }
+            extra.push_str(if id.starts_with("minecraft:") { id[10..] } else { id.copy() })
+        }
+        return extra
+    }
+
+    /// The `hide-ores-decoys` value in effect: `veins`, `full`, or empty where fake ores are off.
+    pub fn fake_ores_text(self) -> String {
+        if not self.scatter {
+            return String()
+        }
+        return String(if self.veins { FAKE_ORES_VEINS } else { FAKE_ORES_FULL })
+    }
+
+    /// What the dimension `dimension`, by its ID, hides, or none where it hides nothing.
+    pub fn for_dimension(self, dimension: String) -> Config? {
+        if not self.on {
+            return none
+        }
+        var config = defaults(dimension, self.hidden.copy())
+        config.ray = self.ray
+        config.scatter = self.scatter
+        config.veins = self.veins
+        return some(config)
+    }
+
+    /// What the dimension `dimension` hides, as `for_dimension`, sent as its generator's ground:
+    /// `stone`, and `deep` below `below` (`Config.ground`).
+    pub fn grounded(self, dimension: String, stone: String?, deep: String?, below: i32) -> Config? {
+        let given = self.for_dimension(dimension) else return none
+        var config = given
+        config.ground(stone, deep, below)
+        return some(config)
+    }
+}
+
+// The words `words` joined as a sentence lists them: `a`, `a and b`, `a, b and c`.
+fn join_and(words: List<String>) -> String {
+    var out = String()
+    for i in 0usize..words.len() {
+        if i > 0 {
+            out.push_str(if i + 1 == words.len() { " and " } else { ", " })
+        }
+        out.push_str(words[i])
+    }
+    return out
+}
+
+// The IDs in `list`, separated by commas, each with `minecraft:` before it where it has no
+// namespace.
+fn ids(list: String) -> List<String> {
+    var out = List<String>()
+    for part in list.split(",") {
+        let id = part.trim().to_lower_root()
+        if id.is_empty() {
+            continue
+        }
+        out.push(if id.contains(":") { id } else { "minecraft:{id}" })
+    }
+    return out
+}
+
+impl AntiXray {
+    /// The anti-xray `setup` says, for block states whose flags are `flags`, as
+    /// `world.block_flags` names them, a state each. A state past the end of `flags` is left out.
+    pub fn new(setup: Setup, flags: List<u32>) -> AntiXray {
+        let n = flags.len()
+        var classes: List<u8> = [0u8; n]
+        for i in 0usize..n {
+            let f = flags[i]
+            var c = 0u8
+            if f & SOLID_RENDER != 0 {
+                c = c | COVERS
+            }
+            if f & FLUID != 0 {
+                c = c | FLUIDS
+            }
+            if f & BLOCK_ENTITY != 0 {
+                c = c | ENTITY
+            }
+            if f & AIR != 0 {
+                c = c | AIRY
+            }
+            classes[i] = c
+        }
+        if setup.lava_obscures {
+            mark(mut classes, setup.lava, COVERS)
+        }
+        mark(mut classes, setup.hidden, HIDES)
+        mark(mut classes, setup.traced, if setup.near > 0 { HIDES | TRACED } else { HIDES })
+        // Air is never hidden, so a section's count of blocks stays as it is where it isn't sent
+        // as air; a hidden block is never a host, as that would hide nothing. Nor is a state that
+        // gives off light, as a lit furnace, a lit candle or a trial spawner waiting for players:
+        // the block light the client's sent has its peak in its block, which no disguise has, so
+        // hiding it would hide nothing either; but one of a block an operator named, `named`,
+        // which they asked to have hidden in every state, the light it gives off notwithstanding.
+        var named: List<bool> = [false; n]
+        for st in setup.named {
+            if usize(st) < n {
+                named[usize(st)] = true
+            }
+        }
+        for i in 0usize..n {
+            if classes[i] & AIRY != 0 or ((flags[i] >> LIGHT_EMISSION_SHIFT) & 15u32 != 0u32 and not named[i]) {
+                classes[i] = classes[i] & ~(HIDES | TRACED)
+            }
+        }
+        var plain = List<u32>()
+        plain.reserve(n)
+        for i in 0usize..n {
+            plain.push(u32.wrap(i))
+        }
+        for (from, to) in setup.plain {
+            if usize(from) < n and usize(to) < n {
+                classes[usize(from)] = classes[usize(to)] | DISGUISE
+                plain[usize(from)] = to
+            }
+        }
+        // With `scatter`, the picks: only full cubes with no block entity that give off no light,
+        // so a pick is never a solid block that isn't one, an entity or a light a client reads.
+        var bands = List<Band>()
+        var picks = false
+        if setup.scatter {
+            for b in setup.bands {
+                var band = Band { from: b.from, high: [], low: [] }
+                for st in b.high {
+                    if pickable(flags, st) {
+                        band.high.push(st)
+                    }
+                }
+                for st in b.low {
+                    if pickable(flags, st) {
+                        band.low.push(st)
+                    }
+                }
+                if not band.high.is_empty() or not band.low.is_empty() {
+                    picks = true
+                }
+                bands.push(band)
+            }
+        }
+        // The ground, a solid full cube itself, is `GROUND` only where there's something to pick.
+        var solid = List<u8>()
+        var field = List<u8>()
+        if picks {
+            field = [0u8; n]
+            for st in setup.ground {
+                let i = usize(st)
+                if i < n and pickable(flags, st) and classes[i] & (HIDES | DISGUISE) == 0u8 {
+                    classes[i] = classes[i] | GROUND
+                }
+            }
+            solid = classes.copy()
+            for i in 0usize..n {
+                if solid[i] & FLUIDS != 0u8 {
+                    solid[i] = solid[i] & ~COVERS
+                }
+                let c = solid[i]
+                field[i] = (if c & COVERS != 0u8 or c & (HIDES | GROUND) != 0u8 { IN_FIELD } else { 0u8 }) | (if c & (HIDES | GROUND) != 0u8 { FAKEABLE } else { 0u8 }) | (if classes[i] & COVERS != 0u8 { FIELD_COVERS } else { 0u8 }) | (if classes[i] & TRACED != 0u8 { FIELD_TRACED } else { 0u8 })
+            }
+        }
+        return AntiXray { max_y: setup.max_y, disguises: not setup.plain.is_empty(), plain: plain, near: setup.near.max(0).min(32), ray: setup.ray and setup.near > 0, lit: 1, classes: classes, low: setup.low, high: setup.high, split: setup.split, air: setup.air, water: setup.water, strategy: Strategy.block_states(u32.wrap(n.max(1usize))), scatter: picks, solid: solid, field: field, veins: setup.veins, bands: bands, key: setup.key }
+    }
+
+    /// The state's class, 0 for one the table hasn't.
+    pub fn class(self, state: u32) -> u8 {
+        let i = usize(state)
+        if i >= self.classes.len() {
+            return 0u8
+        }
+        return self.classes[i]
+    }
+
+    /// Whether the state is hidden where it's covered: one of the hidden kinds, or with `scatter`
+    /// the ground, where it's covered by solid blocks.
+    pub fn hides(self, state: u32) -> bool {
+        return self.class(state) & (HIDES | GROUND) != 0
+    }
+
+    /// Whether the state is a solid block beside one sent as a pick, with `scatter`: one that
+    /// covers and isn't a fluid.
+    pub fn solid_covers(self, state: u32) -> bool {
+        let i = usize(state)
+        return i < self.solid.len() and self.solid[i] & COVERS != 0
+    }
+
+    /// Whether `old` replaced by `now` beside hidden blocks leaves them uncovered, as they were
+    /// sent: where `old` covers and `now` doesn't.
+    pub fn uncovers(self, old: u32, now: u32) -> bool {
+        return self.covers(old) and not self.covers(now)
+    }
+
+    /// Whether `old` replaced by `now` leaves the field, with `scatter`: the fakes within
+    /// `FAKE_REACH` of it, and with veins one more, are fakes no more (D2490).
+    pub fn leaves_field(self, old: u32, now: u32) -> bool {
+        return self.field_of(old) & IN_FIELD != 0u8 and self.field_of(now) & IN_FIELD == 0u8
+    }
+
+    /// The band of picks of the section at y `y0`, with `scatter`, none where it has none.
+    pub fn band_at(self, y0: i32) -> usize? {
+        var found: usize? = none
+        for i in 0usize..self.bands.len() {
+            if self.bands[i].from <= y0 {
+                found = some(i)
+            }
+        }
+        return found
+    }
+
+    /// Whether the section at y `y0` has picks, with `scatter`: its band has ores to pick.
+    pub fn scatters_at(self, y0: i32) -> bool {
+        if not self.scatter {
+            return false
+        }
+        let b = self.band_at(y0) else return false
+        return not self.bands[b].high.is_empty() or not self.bands[b].low.is_empty()
+    }
+
+    /// The ores `pick` takes from at y `y`: its band's, the deepslate's below `split` and the
+    /// stone's from it up; none where it sends the dimension's stone, `host`'s.
+    pub fn picks_at(self, y: i32) -> List<u32> {
+        let b = self.band_at(y & ~15) else return []
+        return if y < self.split { self.bands[b].low.copy() } else { self.bands[b].high.copy() }
+    }
+
+    /// What a block at x, y, z sent as a pick is sent as, with `scatter`, `scatter_pick`'s pick of
+    /// its band's ores for its stone or deepslate; the dimension's stone where its band has none.
+    pub fn pick(self, x: i32, y: i32, z: i32) -> u32 {
+        let b = self.band_at(y & ~15) else return self.host(y)
+        if y < self.split {
+            if self.bands[b].low.is_empty() {
+                return self.host(y)
+            }
+            return scatter_pick(self.key, x, y, z, self.bands[b].low)
+        }
+        if self.bands[b].high.is_empty() {
+            return self.host(y)
+        }
+        return scatter_pick(self.key, x, y, z, self.bands[b].high)
+    }
+
+    /// What a block at y `y` in a vein whose anchor is at ax, ay, az is sent as, with `scatter`:
+    /// the ore `scatter_pick` picks for the anchor from its band, the stone's or the deepslate's
+    /// one of it as y is above or below `split`, so a vein across a section's side or the split is
+    /// one kind (D2490).
+    pub fn vein_pick(self, ax: i32, ay: i32, az: i32, y: i32) -> u32 {
+        let b = self.band_at(ay & ~15) else return self.host(y)
+        let anchor_low = ay < self.split
+        let n = if anchor_low { self.bands[b].low.len() } else { self.bands[b].high.len() }
+        if n == 0usize {
+            return self.host(y)
+        }
+        let j = pick_index(self.key, ax, ay, az, n)
+        let here_low = y < self.split
+        let here = if here_low { self.bands[b].low.len() } else { self.bands[b].high.len() }
+        let low = if here == n { here_low } else { anchor_low }
+        return if low { self.bands[b].low[j] } else { self.bands[b].high[j] }
+    }
+
+    /// Whether the block at x, y, z is a vein's anchor where a fake may be, by the key (D2490).
+    pub fn anchor_at(self, x: i32, y: i32, z: i32) -> bool {
+        let i = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+        return (anchor_word(self.key, x >> 4, y >> 4, z >> 4, i >> 6) >> u64(i & 63usize)) & 1u64 != 0u64
+    }
+
+    /// Whether the block at x, y, z joins an anchor on the side `side` of `VEIN_SIDES` (D2490).
+    pub fn arm_at(self, x: i32, y: i32, z: i32, side: usize) -> bool {
+        let i = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+        return (arm_word(self.key, x >> 4, y >> 4, z >> 4, i >> 6, side) >> u64(i & 63usize)) & 1u64 != 0u64
+    }
+
+    /// The state's `IN_FIELD` and `FAKEABLE` bits, with `scatter`; none without (D2490).
+    pub fn field_of(self, state: u32) -> u8 {
+        let i = usize(state)
+        return if i < self.field.len() { self.field[i] } else { 0u8 }
+    }
+
+    /// Whether a block at y `y` may be sent as a fake: it's below `max_y` and its section's band
+    /// has ores to pick (D2490).
+    pub fn fakes_at(self, y: i32) -> bool {
+        return y < self.max_y and self.scatters_at(y & ~15)
+    }
+
+    /// Whether the hidden kinds are hidden where they aren't covered too: with `near`.
+    pub fn open_too(self) -> bool {
+        return self.near > 0
+    }
+
+    /// Whether the state covers the blocks beside it.
+    pub fn covers(self, state: u32) -> bool {
+        return self.class(state) & COVERS != 0
+    }
+
+    /// What the `DISGUISE`d state is sent as, or the state itself where it isn't.
+    pub fn plain_of(self, state: u32) -> u32 {
+        let i = usize(state)
+        return if i < self.plain.len() { self.plain[i] } else { state }
+    }
+
+    /// How many layers from the bottom of a section at y `y0` are sent as `low`, the rest as
+    /// `high`.
+    pub fn cut(self, y0: i32) -> i32 {
+        return if self.split <= y0 { 0 } else if self.split >= y0 + 16 { 16 } else { self.split - y0 }
+    }
+
+    /// What a covered block at y `y` is sent as: the dimension's stone there, `low` below
+    /// `split` and `high` from it up, as its generator makes it (D2490).
+    pub fn host(self, y: i32) -> u32 {
+        return if y < self.split { self.low } else { self.high }
+    }
+
+    /// What a hidden block of the class `class`, at y `y`, is sent as, as `swap` sends it: where
+    /// `open`, as it isn't covered, one that isn't a full cube as air, or water where it holds a
+    /// fluid; else the dimension's stone, `host`'s.
+    pub fn sent_as(self, class: u8, y: i32, open: bool) -> u32 {
+        return if not open or class & COVERS != 0 { self.host(y) } else if class & FLUIDS != 0 { self.water } else { self.air }
+    }
+}
+
+/// The sections whose blocks hidden where they aren't covered a player is sent as they are, with
+/// `near` (D2490), as columns: each chunk's x and z, in chunks, and the sections from y `lo` to
+/// `hi`, both in, nearest the player first. Where they're in the section `here` and were last sent
+/// these in `was`, none where that was in another level or never, those within `near` along each
+/// axis of `here` that weren't of `was`, and every such section of each of the chunks `fresh`, by
+/// chunk x and z, sent them since, as those are hidden again. None where they stayed and were
+/// sent no chunk. A chunk the player hasn't is left to the caller.
+pub fn columns_near(was: (i32, i32, i32)?, here: (i32, i32, i32), near: i32, fresh: List<(i32, i32)>) -> List<(i32, i32, i32, i32)> {
+    var out = List<(i32, i32, i32, i32)>()
+    let (sx, sy, sz) = here
+    for (cx, cz) in fresh {
+        if (cx - sx).abs() <= near and (cz - sz).abs() <= near {
+            out.push((cx, cz, sy - near, sy + near))
+        }
+    }
+    if was != some(here) {
+        for x in sx - near..sx + near + 1 {
+            for z in sz - near..sz + near + 1 {
+                if fresh.contains((x, z)) {
+                    continue
+                }
+                var lo = sy - near
+                var hi = sy + near
+                if let (ox, oy, oz) = was {
+                    // The column was near them already: only its sections past the old ones.
+                    if (x - ox).abs() <= near and (z - oz).abs() <= near {
+                        if oy < sy {
+                            lo = lo.max(oy + near + 1)
+                        } else {
+                            hi = hi.min(oy - near - 1)
+                        }
+                    }
+                }
+                if lo <= hi {
+                    out.push((x, z, lo, hi))
+                }
+            }
+        }
+    }
+    out.sort_by_key(|c| (c.0 - sx) * (c.0 - sx) + (c.1 - sz) * (c.1 - sz))
+    return out
+}
+
+// Whether the state, by `flags`, may be sent as a pick: a full opaque cube with no block entity that
+// gives off no light.
+fn pickable(flags: List<u32>, st: u32) -> bool {
+    let i = usize(st)
+    if i >= flags.len() {
+        return false
+    }
+    let f = flags[i]
+    return f & SOLID_RENDER != 0 and f & (BLOCK_ENTITY | AIR | FLUID) == 0 and (f >> LIGHT_EMISSION_SHIFT) & 15u32 == 0u32
+}
+
+// Sets `bit` in the class of each of `states` the table has.
+fn mark(classes: mut List<u8>, states: List<u32>, bit: u8) {
+    for s in states {
+        let i = usize(s)
+        if i < classes.len() {
+            classes[i] = classes[i] | bit
+        }
+    }
+}
+
+/// The bits of a section's blocks whose class has bit `shift` set, `COVERS` being bit 0 and
+/// `HIDES` bit 1, 64 to a word, from their classes, `classes`, a byte each in index order: `y`,
+/// then `z`, then `x`. Gives whether any is set.
+pub fn bits_of(classes: List<u8>, shift: u64, out: mut List<u64>) -> bool {
+    out.clear()
+    out.reserve(WORDS)
+    var any = 0u64
+    unsafe {
+        let from = classes.as_ptr().cast<u64>()
+        for w in 0usize..WORDS {
+            var word = 0u64
+            for k in 0usize..8 {
+                // Eight bytes, each one's `bit` moved to its lowest bit, then gathered into eight
+                // bits of the word by one multiply: byte j's lands at bit 56 + j (little-endian).
+                let eight = (from.add(w * 8 + k).read() >> shift) & 0x0101010101010101u64
+                word = word | (((eight * 0x0102040810204080u64) >> 56) << u64(k * 8))
+            }
+            out.push(word)
+            any = any | word
+        }
+    }
+    return any != 0
+}
+
+/// The four words of the layer `layer`, from the bottom, of a section's `bits_of(classes, shift)`,
+/// over `out`, without the other 60.
+pub fn layer_bits(classes: List<u8>, shift: u64, layer: usize, out: mut List<u64>) {
+    out.clear()
+    unsafe {
+        let from = classes.as_ptr().cast<u64>()
+        for w in layer * 4..layer * 4 + 4 {
+            var word = 0u64
+            for k in 0usize..8 {
+                let eight = (from.add(w * 8 + k).read() >> shift) & 0x0101010101010101u64
+                word = word | (((eight * 0x0102040810204080u64) >> 56) << u64(k * 8))
+            }
+            out.push(word)
+        }
+    }
+}
+
+/// Every bit of a section's 64 words `bits` set where `one`, and none where not.
+pub fn fill(out: mut List<u64>, one: bool) {
+    out.clear()
+    let w = if one { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    for _ in 0usize..WORDS {
+        out.push(w)
+    }
+}
+
+/// Which of a section's blocks to hide, a bit each, into `out`: those in `hides` whose six
+/// neighbours each cover them, by `covers`, the section's own, and, past its sides, `below`
+/// and `above`, the covering blocks of the layers next to it, a word each of four rows of z as
+/// the section's are, and `faces`, those of the chunks beside it, west, east, north and south,
+/// four words each, a y a 16-bit lane, from the low bits up, of its z, or of its x for north and
+/// south. Only layers below `top`, from 0 to 16, are hidden. Gives whether any is.
+pub fn covered(hides: List<u64>, covers: List<u64>, below: List<u64>, above: List<u64>, faces: List<u64>, top: i32, out: mut List<u64>) -> bool {
+    out.clear()
+    out.reserve(WORDS)
+    var any = 0u64
+    for w in 0usize..WORDS {
+        let h = hides[w]
+        let y = w >> 2
+        if h == 0 or i32.wrap(y) >= top {
+            out.push(0u64)
+            continue
+        }
+        let q = w & 3usize
+        let c = covers[w]
+        let lane = u64((y & 3usize) * 16usize)
+        let fw = y >> 2
+        let west = spread((faces[fw] >> (lane + u64(q * 4))) & 15u64)
+        let east = spread((faces[4usize + fw] >> (lane + u64(q * 4))) & 15u64) << 15
+        var shown = h & (((c << 1) & ~X0) | west) & (((c >> 1) & ~X15) | east)
+        let north = if q > 0 { covers[w - 1] >> 48 } else { (faces[8usize + fw] >> lane) & 0xFFFFu64 }
+        let south = if q < 3 { covers[w + 1] << 48 } else { ((faces[12usize + fw] >> lane) & 0xFFFFu64) << 48 }
+        shown = shown & ((c << 16) | north) & ((c >> 16) | south)
+        shown = shown & (if y > 0 { covers[w - 4] } else { below[q] })
+        shown = shown & (if y < 15 { covers[w + 4] } else { above[q] })
+        out.push(shown)
+        any = any | shown
+    }
+    return any != 0
+}
+
+/// The blocks of a section hidden where they're seen, `traced`, that `hidden`, those covered,
+/// hasn't, below its `top`, a bit each in 64 words written to `out`; whether there's any (D2490).
+pub fn seen_bits(traced: List<u64>, hidden: List<u64>, top: i32, out: mut List<u64>) -> bool {
+    out.clear()
+    out.reserve(WORDS)
+    var any = 0u64
+    for w in 0usize..WORDS {
+        let b = if i32.wrap(w >> 2) < top { traced[w] & ~hidden[w] } else { 0u64 }
+        out.push(b)
+        any = any | b
+    }
+    return any != 0
+}
+
+/// The blocks along each side of a section, west, east, north and south, that `covered` reads
+/// `faces` for: those where `hides` has a block on that side, into `out` as 16 a side, one a layer
+/// from the bottom, each a bit by z, or by x for north and south. A side's chunk is read only
+/// there.
+pub fn face_lanes(hides: List<u64>, out: mut List<u16>) {
+    out.clear()
+    for _ in 0usize..64 {
+        out.push(0u16)
+    }
+    for w in 0usize..WORDS {
+        let h = hides[w]
+        if h == 0 {
+            continue
+        }
+        let y = w >> 2
+        let q = w & 3usize
+        // Four rows of z a word, so its x 0 and x 15 are four of z each.
+        let shift = u64(q * 4)
+        out[y] = out[y] | u16.wrap(gather(h & X0) << shift)
+        out[16usize + y] = out[16usize + y] | u16.wrap(gather((h >> 15) & X0) << shift)
+        if q == 0usize {
+            out[32usize + y] = out[32usize + y] | u16.wrap(h)
+        }
+        if q == 3usize {
+            out[48usize + y] = out[48usize + y] | u16.wrap(h >> 48)
+        }
+    }
+}
+
+// The bits 0, 16, 32 and 48 of `n` as four bits from 0.
+fn gather(n: u64) -> u64 {
+    return (n & 1u64) | ((n >> 15) & 2u64) | ((n >> 30) & 4u64) | ((n >> 45) & 8u64)
+}
+
+// Four bits, each moved to the start of a row of 16.
+fn spread(n: u64) -> u64 {
+    return (n & 1u64) | ((n & 2u64) << 15) | ((n & 4u64) << 30) | ((n & 8u64) << 45)
+}
+
+/// The sky's light a chunk's blocks are sent with, as `drop_lit` reads it (D2490).
+pub interface SkyLight {
+    /// The sky's light, 0 to 15, at index `i` of the chunk's light section `l`, from the one
+    /// below the world, as the client reads it.
+    fn sky_at(self, l: usize, i: usize) -> i32
+    /// The sky's light at index `i` of the light section `l` of the chunk beside it on `side`,
+    /// west, east, north or south, as the client reads it there; 15 where it can't be told, so
+    /// a block whose light that is, is sent as it is.
+    fn side_at(self, side: usize, l: usize, i: usize) -> i32
+}
+
+/// A chunk's sky light as its packet sends it, by light section: the one below the world first,
+/// then each of the world's, then the one above it, each its 2048 bytes where it's sent and none
+/// where it isn't, and whether it's sent as all dark, its bit of the empty mask (D2490); and the
+/// light of the chunks beside it, west, east, north and south, as theirs send it, a side not
+/// given dark.
+pub struct Sky {
+    pub layers: List<List<u8>> = List<List<u8>>()
+    pub dark: List<bool> = List<bool>()
+    pub sides: List<Sky> = List<Sky>()
+}
+
+impl SkyLight for Sky {
+    fn sky_at(self, l: usize, i: usize) -> i32 {
+        return self.at(l, i)
+    }
+
+    fn side_at(self, side: usize, l: usize, i: usize) -> i32 {
+        return if side < self.sides.len() { self.sides[side].at(l, i) } else { 0 }
+    }
+}
+
+impl Sky {
+    /// The sky light, 0 to 15, at index `i` of the light section `l`, as the client reads it,
+    /// `SkyLightSectionStorage.getLightValue`: a section sent dark is 0, and one not sent takes
+    /// the light at the bottom of the next one up that is, at the same x and z, or the sky's full
+    /// light, 15, where none above it is. Without any light, as `Sky()` has, every block is dark.
+    pub fn at(self, l: usize, i: usize) -> i32 {
+        if self.layers.is_empty() {
+            return 0
+        }
+        var k = l
+        var j = i
+        while k < self.layers.len() {
+            if self.layers[k].len() >= 2048usize {
+                return (i32(self.layers[k][j >> 1]) >> i32.wrap((j & 1usize) * 4)) & 15
+            }
+            if k < self.dark.len() and self.dark[k] {
+                return 0
+            }
+            k += 1
+            j = i & 255usize
+        }
+        return 15
+    }
+}
+
+/// Clears from `seen`, the blocks of the world's section `index` hidden where they aren't
+/// covered, those the sky's light reaches: with at least `lit` of it, in their own block or one
+/// beside them, in the chunk or the one beside it, so a player may see them from farther than
+/// they're hidden (D2490). The chunk beside is read only for a block at its side that its own
+/// chunk has no light at.
+/// With `near`, `lit` is 1, so only a block no daylight reaches is hidden. Gives whether any is
+/// left.
+pub fn drop_lit<T: SkyLight>(seen: mut List<u64>, sky: T, index: usize, lit: i32) -> bool {
+    let l = index + 1usize
+    var any = 0u64
+    for w in 0usize..WORDS {
+        var bits = seen[w]
+        var kept = seen[w]
+        while bits != 0 {
+            let b = bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            let i = w * 64 + usize.wrap(b)
+            let x = i & 15usize
+            let z = (i >> 4) & 15usize
+            let y = i >> 8
+            var bright = sky.sky_at(l, i) >= lit
+            if not bright and x > 0 { bright = sky.sky_at(l, i - 1usize) >= lit }
+            if not bright and x < 15 { bright = sky.sky_at(l, i + 1usize) >= lit }
+            if not bright and z > 0 { bright = sky.sky_at(l, i - 16usize) >= lit }
+            if not bright and z < 15 { bright = sky.sky_at(l, i + 16usize) >= lit }
+            if not bright { bright = if y > 0 { sky.sky_at(l, i - 256usize) >= lit } else { sky.sky_at(l - 1usize, i + 3840usize) >= lit } }
+            if not bright { bright = if y < 15 { sky.sky_at(l, i + 256usize) >= lit } else { sky.sky_at(l + 1usize, i - 3840usize) >= lit } }
+            // Past the chunk's side, the same block of the chunk beside it.
+            if not bright and x == 0 { bright = sky.side_at(0usize, l, i + 15usize) >= lit }
+            if not bright and x == 15 { bright = sky.side_at(1usize, l, i - 15usize) >= lit }
+            if not bright and z == 0 { bright = sky.side_at(2usize, l, i + 240usize) >= lit }
+            if not bright and z == 15 { bright = sky.side_at(3usize, l, i - 240usize) >= lit }
+            if bright {
+                kept = kept & ~(1u64 << u64.wrap(b))
+            }
+        }
+        seen[w] = kept
+        any = any | kept
+    }
+    return any != 0
+}
+
+/// What a codec thread keeps to hide a chunk's blocks with, so that hiding them allocates
+/// nothing after the first chunk.
+pub struct Scratch {
+    /// The blocks hidden where they're seen, and those of them seen, a bit each, with `near`.
+    pub traced: List<u64> = List<u64>()
+    pub seen: List<u64> = List<u64>()
+    /// The classes of the section being written and of the one above it.
+    pub classes: List<u8> = List<u8>()
+    pub next: List<u8> = List<u8>()
+    /// The covering blocks and hidden kinds of the section being written, of the one above it,
+    /// and the covering blocks of the one below's top layer.
+    pub covers: List<u64> = List<u64>()
+    pub next_covers: List<u64> = List<u64>()
+    pub hides: List<u64> = List<u64>()
+    pub below: List<u64> = List<u64>()
+    pub above: List<u64> = List<u64>()
+    /// The faces of the chunks beside it, four words each, and the blocks along each side read
+    /// for them, as `face_lanes` gives them.
+    pub faces: List<u64> = List<u64>()
+    pub lanes: List<u16> = List<u16>()
+    /// The blocks to hide, and the section's states.
+    pub hidden: List<u64> = List<u64>()
+    pub states: List<u32> = List<u32>()
+    /// The section's `DISGUISE`d blocks, a bit each.
+    pub disguised: List<u64> = List<u64>()
+    /// With `near`, the blocks the chunk was last written with as another but to a player near
+    /// them, each its section's index from the bottom times 4096 plus its index in it, and their
+    /// states, in the same order (D2490).
+    pub opened: List<i32> = List<i32>()
+    pub opened_states: List<u32> = List<u32>()
+    /// With `scatter`, the section's ground, the blocks to send as picks, those of them and the
+    /// hidden kinds, and the solid blocks of it, of the layers next to it and of the faces of the
+    /// chunks beside it, as `covered` reads them, and the chunk's west and north sides, x `x0`
+    /// and z `z0`, which its writer sets (D2490).
+    pub grounds: List<u64> = List<u64>()
+    pub scatter: List<u64> = List<u64>()
+    pub picked: List<u64> = List<u64>()
+    pub solids: List<u64> = List<u64>()
+    pub fluids: List<u64> = List<u64>()
+    pub solid_below: List<u64> = List<u64>()
+    pub solid_above: List<u64> = List<u64>()
+    pub solid_faces: List<u64> = List<u64>()
+    pub solid_lanes: List<u16> = List<u16>()
+    pub x0: i32 = 0
+    pub z0: i32 = 0
+    /// With `scatter`, what the chunk's writer works fakes out with first (D2490): the blocks in
+    /// the field and those that may be fakes, a bit each in rows of a box around the chunk's
+    /// sections that may hold fakes, as `erode` takes them, those of the field eroded, the
+    /// anchors of veins, a section's classes by field and its bits; and what it comes to, the
+    /// fakes of every section, 64 words each, and with veins each fake's index in its section and
+    /// state, from `vein_from` of its section to the next's.
+    pub fbox: List<u32> = List<u32>()
+    pub pbox: List<u32> = List<u32>()
+    pub ebox: List<u32> = List<u32>()
+    pub cbox: List<u32> = List<u32>()
+    pub tbox: List<u32> = List<u32>()
+    pub cwords: List<u64> = List<u64>()
+    pub twords: List<u64> = List<u64>()
+    pub abox: List<u32> = List<u32>()
+    pub spare: List<u32> = List<u32>()
+    pub fmap: List<u8> = List<u8>()
+    pub fwords: List<u64> = List<u64>()
+    pub pwords: List<u64> = List<u64>()
+    pub picks: List<u64> = List<u64>()
+    pub vein_from: List<usize> = List<usize>()
+    pub vein_at: List<u16> = List<u16>()
+    pub vein_state: List<u32> = List<u32>()
+    /// Nanoseconds spent writing sections that hide blocks, for `mspt xray`, and of those, the
+    /// fake ores', their field worked out and their picks swapped in; the chunks written so, the
+    /// blocks they sent as another, and the fakes among them, for the profiler (D2490). Its user
+    /// zeroes them.
+    pub hide_ns: u64 = 0
+    pub fake_ns: u64 = 0
+    pub hid_chunks: u64 = 0
+    pub hid_cells: u64 = 0
+    pub fake_cells: u64 = 0
+    pub row: List<u8> = List<u8>()
+}
+
+/// How many blocks fewer aren't air and how many fewer hold a fluid once those `hidden` holds
+/// are sent as the stone around them, as `swap` counts them without `open`, adding those with an
+/// entity to `entities` as `base` plus their index, without changing any.
+fn tally(xray: AntiXray, hidden: List<u64>, classes: List<u8>, y0: i32, base: i32, entities: mut List<i32>) -> (i32, i32) {
+    var gone = 0
+    var drained = 0
+    let cut = xray.cut(y0)
+    let (low_class, high_class) = (xray.class(xray.low), xray.class(xray.high))
+    for w in 0usize..WORDS {
+        var bits = hidden[w]
+        let now = if i32.wrap(w >> 2) < cut { low_class } else { high_class }
+        while bits != 0 {
+            let i = w * 64 + usize.wrap(bits.trailing_zeros())
+            bits = bits & (bits - 1)
+            let was = classes[i]
+            if was & AIRY == 0 and now & AIRY != 0 {
+                gone += 1
+            }
+            if was & FLUIDS != 0 and now & FLUIDS == 0 {
+                drained += 1
+            } else if was & FLUIDS == 0 and now & FLUIDS != 0 {
+                drained -= 1
+            }
+            if was & ENTITY != 0 {
+                entities.push(base + i32.wrap(i))
+            }
+        }
+    }
+    return (gone, drained)
+}
+
+/// The section's blocks with those `hidden` holds swapped for what `xray` sends them as, in
+/// `states`, a state each, the section's bottom at y `y0`: the stone around them, or, where
+/// `open`, as they aren't covered, air or water for one that isn't a full cube: how many blocks fewer aren't air, and how many fewer hold a fluid,
+/// for the counts it's sent with. The hidden blocks with a block entity are added to `entities`,
+/// each as `base` plus its index, as `Section.send_hidden` leaves their entities out.
+pub fn swap(xray: AntiXray, hidden: List<u64>, states: mut List<u32>, classes: List<u8>, y0: i32, base: i32, entities: mut List<i32>, open: bool = false) -> (i32, i32) {
+    var gone = 0
+    var drained = 0
+    // The section's layers below `cut` are sent as `low`, the rest as `high`.
+    let cut = xray.cut(y0)
+    let (low_class, high_class) = (xray.class(xray.low), xray.class(xray.high))
+    for w in 0usize..WORDS {
+        var bits = hidden[w]
+        while bits != 0 {
+            let i = w * 64 + usize.wrap(bits.trailing_zeros())
+            bits = bits & (bits - 1)
+            let was = classes[i]
+            var fake = xray.high
+            var now = high_class
+            if open and was & COVERS == 0 {
+                fake = if was & FLUIDS != 0 { xray.water } else { xray.air }
+                now = xray.class(fake)
+            } else if i32.wrap(i >> 8) < cut {
+                fake = xray.low
+                now = low_class
+            }
+            if was & AIRY == 0 and now & AIRY != 0 {
+                gone += 1
+            }
+            if was & FLUIDS != 0 and now & FLUIDS == 0 {
+                drained += 1
+            } else if was & FLUIDS == 0 and now & FLUIDS != 0 {
+                drained -= 1
+            }
+            if was & ENTITY != 0 {
+                entities.push(base + i32.wrap(i))
+            }
+            states[i] = fake
+        }
+    }
+    return (gone, drained)
+}
+
+/// The section's blocks that `scatter` holds, a bit each, swapped in `states` for their picks,
+/// `AntiXray.pick`'s, the section's bottom at y `y0` and its chunk's west and north sides at x
+/// `x0` and z `z0`: how many blocks fewer aren't air, and how many fewer hold a fluid, as `swap`
+/// gives them, and those with a block entity added to `entities` as `base` plus their index
+/// (D2490).
+pub fn scatter_swap(xray: AntiXray, scatter: List<u64>, states: mut List<u32>, classes: List<u8>, x0: i32, y0: i32, z0: i32, base: i32, entities: mut List<i32>) -> (i32, i32) {
+    var gone = 0
+    var drained = 0
+    // A layer at a time: its band's ores, as `pick` takes them, and its part of the hash, once.
+    for ly in 0usize..16 {
+        let y = y0 + i32.wrap(ly)
+        if scatter[ly * 4] | scatter[ly * 4 + 1] | scatter[ly * 4 + 2] | scatter[ly * 4 + 3] == 0u64 {
+            continue
+        }
+        let choices = xray.picks_at(y)
+        let layer = pick_layer(xray.key, y)
+        let host = xray.host(y)
+        for w in ly * 4..ly * 4 + 4 {
+            var bits = scatter[w]
+            while bits != 0 {
+                let i = w * 64 + usize.wrap(bits.trailing_zeros())
+                bits = bits & (bits - 1)
+                let was = classes[i]
+                let fake = if choices.is_empty() { host } else { choices[pick_of(layer ^ pick_xz(x0 + i32.wrap(i & 15), z0 + i32.wrap((i >> 4) & 15)), choices.len())] }
+                let now = xray.class(fake)
+                if was & AIRY == 0 and now & AIRY != 0 {
+                    gone += 1
+                }
+                if was & FLUIDS != 0 and now & FLUIDS == 0 {
+                    drained += 1
+                } else if was & FLUIDS == 0 and now & FLUIDS != 0 {
+                    drained -= 1
+                }
+                if was & ENTITY != 0 {
+                    entities.push(base + i32.wrap(i))
+                }
+                states[i] = fake
+            }
+        }
+    }
+    return (gone, drained)
+}
+
+/// The section's blocks `at` from `from` to `to`, each swapped in `states` for its state of
+/// `sent`, as `scatter_swap` swaps its picks: how many blocks fewer aren't air and how many fewer
+/// hold a fluid, and those with a block entity added to `entities` as `base` plus their index
+/// (D2490).
+pub fn vein_swap(xray: AntiXray, at: List<u16>, sent: List<u32>, from: usize, to: usize, states: mut List<u32>, classes: List<u8>, base: i32, entities: mut List<i32>) -> (i32, i32) {
+    var gone = 0
+    var drained = 0
+    for k in from..to {
+        let i = usize(at[k])
+        let was = classes[i]
+        let fake = sent[k]
+        let now = xray.class(fake)
+        if was & AIRY == 0 and now & AIRY != 0 {
+            gone += 1
+        }
+        if was & FLUIDS != 0 and now & FLUIDS == 0 {
+            drained += 1
+        } else if was & FLUIDS == 0 and now & FLUIDS != 0 {
+            drained -= 1
+        }
+        if was & ENTITY != 0 {
+            entities.push(base + i32.wrap(i))
+        }
+        states[i] = fake
+    }
+    return (gone, drained)
+}
+
+/// The section's `DISGUISE`d blocks, those `disguised` holds, a bit each, that are still as they
+/// were in `states`, swapped for what they're sent as (D2490).
+pub fn unmask(xray: AntiXray, disguised: List<u64>, states: mut List<u32>) {
+    for w in 0usize..WORDS {
+        var bits = disguised[w]
+        while bits != 0 {
+            let i = w * 64 + usize.wrap(bits.trailing_zeros())
+            bits = bits & (bits - 1)
+            if xray.class(states[i]) & DISGUISE != 0 {
+                states[i] = xray.plain_of(states[i])
+            }
+        }
+    }
+}
+
+/// Writes a section's states, `states`, as a chunk packet sends them, as `Section.send` does:
+/// the bytes `PalettedContainer.from_values(states[0], ...).write_aligned` writes, its palette in
+/// the order the states first come, without making the container. Past 256 kinds it makes it.
+pub fn write_states(xray: AntiXray, states: List<u32>, out: mut List<u8>) {
+    // An open-addressed table from a state to its index in the palette, looked up only where a
+    // state isn't the one before it; all on the stack, so nothing is allocated.
+    var keys: [u32; 512] = [0xFFFFFFFFu32; 512]
+    var slots: [u8; 512] = [0u8; 512]
+    var palette: [u32; 256] = [0u32; 256]
+    var index: [u8; 4096] = [0u8; 4096]
+    var k = 0usize
+    var last = 0xFFFFFFFFu32
+    var id = 0u8
+    for i in 0usize..BLOCKS {
+        let v = states[i]
+        if v != last {
+            last = v
+            var h = usize.wrap((u64(v) * 0x9E3779B97F4A7C15u64) >> 55)
+            loop {
+                if keys[h] == v {
+                    id = slots[h]
+                    break
+                }
+                if keys[h] == 0xFFFFFFFFu32 {
+                    if k == 256 {
+                        PalettedContainer.from_values(states[0], xray.strategy, states).write_aligned(mut out)
+                        return
+                    }
+                    keys[h] = v
+                    id = u8.wrap(k)
+                    slots[h] = id
+                    palette[k] = v
+                    k += 1
+                    break
+                }
+                h = (h + 1usize) & 511usize
+            }
+        }
+        index[i] = id
+    }
+    if k == 1 {
+        out.push(0u8)
+        varint(mut out, palette[0])
+        return
+    }
+    // Up to 16 kinds take 4 bits, 16 to a long; more are written a byte each, 8 to a long, as
+    // `write_aligned` writes 5 to 8 bits. Either way the longs are big-endian, their first value
+    // in their low bits.
+    let wide = k > 16
+    out.push(if wide { 8u8 } else { 4u8 })
+    varint(mut out, u32.wrap(k))
+    for j in 0usize..k {
+        varint(mut out, palette[j])
+    }
+    let bytes = if wide { BLOCKS } else { BLOCKS / 2usize }
+    let start = out.len()
+    out.reserve(bytes)
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        if wide {
+            for i in 0usize..BLOCKS {
+                to.add(i - (i & 7usize) + 7usize - (i & 7usize)).write(index[i])
+            }
+        } else {
+            // Two values a byte, the later one in the high half, from the end of each long.
+            for b in 0usize..BLOCKS / 2usize {
+                let i = b * 2usize
+                to.add(b - (b & 7usize) + 7usize - (b & 7usize)).write(index[i] | u8.wrap(u32(index[i + 1usize]) << 4))
+            }
+        }
+        out.set_len(start + bytes)
+    }
+}
+
+/// Sets the blocks `hidden` holds, a bit each, to the stone around them, as `swap` sends them,
+/// in a section's states as `write_aligned` wrote them into `out` from `from`, with nothing after
+/// them: each one's index is set to its stone's in the palette, so the rest are sent byte for
+/// byte as they're kept. A kind every one of whose blocks is hidden leaves the palette, which
+/// keeps its order otherwise, so nothing in it names a kind only hidden blocks are of. Gives how
+/// many blocks fewer aren't air and how many fewer hold a fluid, as `swap` does, and adds the
+/// hidden blocks with an entity to `entities` as `base` plus their index; or none, with `out`
+/// and `entities` as they were but for what it wrote, where it can't: past 8 bits, where the
+/// palette has no stone it needs, or where it would come to 16 kinds or fewer at 8 bits, or one,
+/// which a section of them isn't sent as (D2490).
+///
+/// With `open`, the blocks `seen` holds, hidden where they aren't covered, are set too, each to
+/// what `swap` sends it as there: a full cube to its stone, any other to air, or water where it
+/// holds a fluid; none where the palette hasn't the air or water it needs.
+pub fn patch_hidden(xray: AntiXray, out: mut List<u8>, from: usize, hidden: List<u64>, classes: List<u8>, y0: i32, base: i32, entities: mut List<i32>, seen: List<u64>, open: bool) -> (i32, i32)? {
+    let bits = out[from]
+    if bits != 4u8 and bits != 8u8 {
+        return none
+    }
+    var palette: [u32; 256] = [0u32; 256]
+    let (n, first) = read_varint(out, from + 1)
+    if n > 256u32 {
+        return none
+    }
+    var at = first
+    for j in 0usize..usize(n) {
+        let (v, next) = read_varint(out, at)
+        palette[j] = v
+        at = next
+    }
+    let data = at
+    let size = if bits == 4u8 { BLOCKS / 2usize } else { BLOCKS }
+    if out.len() != data + size {
+        return none
+    }
+    // The stone below the split and above it, by their places in the palette.
+    let cut = xray.cut(y0)
+    var low_at = 256usize
+    var high_at = 256usize
+    for j in 0usize..usize(n) {
+        if palette[j] == xray.low and low_at == 256usize {
+            low_at = j
+        }
+        if palette[j] == xray.high and high_at == 256usize {
+            high_at = j
+        }
+    }
+    if (cut > 0 and low_at == 256usize) or (cut < 16 and high_at == 256usize) {
+        return none
+    }
+    // The air and water the open blocks that aren't full cubes are set to, where any is.
+    var air_at = 256usize
+    var water_at = 256usize
+    if open {
+        for j in 0usize..usize(n) {
+            if palette[j] == xray.air and air_at == 256usize {
+                air_at = j
+            }
+            if palette[j] == xray.water and water_at == 256usize {
+                water_at = j
+            }
+        }
+        for w in 0usize..WORDS {
+            var left = seen[w]
+            while left != 0 {
+                let c = classes[w * 64 + usize.wrap(left.trailing_zeros())]
+                left = left & (left - 1)
+                if c & COVERS == 0u8 and (if c & FLUIDS != 0u8 { water_at } else { air_at }) == 256usize {
+                    return none
+                }
+            }
+        }
+    }
+    let (low_class, high_class) = (xray.class(xray.low), xray.class(xray.high))
+    // The hidden kinds the palette names, and whether any of them, or the stone, changes the
+    // counts or has an entity left out, which only then are read block by block.
+    var kinds: [u16; 256] = [0u16; 256]
+    var named = 0usize
+    var counted = (low_class | high_class) & (AIRY | FLUIDS) != 0u8
+    for j in 0usize..usize(n) {
+        let c = xray.class(palette[j])
+        if c & HIDES != 0u8 {
+            kinds[named] = u16.wrap(j)
+            named += 1
+            if c & (FLUIDS | ENTITY) != 0u8 {
+                counted = true
+            }
+        }
+    }
+    var gone = 0
+    var drained = 0
+    let given = entities.len()
+    if counted {
+        let (g, d) = tally(xray, hidden, classes, y0, base, mut entities)
+        gone = g
+        drained = d
+    }
+    // A long at a time, the hidden ones' nibbles or bytes set to their stone's index. Each long's
+    // bytes are big-endian, its first value in its low bits.
+    let ones = if bits == 4u8 { 0x1111111111111111u64 } else { 0x0101010101010101u64 }
+    // Longs a word, and values a long, each as many bits of the word.
+    let (per, lanes, lane) = if bits == 4u8 { (4usize, 16usize, 0xFFFFu64) } else { (8usize, 8usize, 0xFFu64) }
+    unsafe {
+        let p = out.as_mut_ptr().add(data)
+        for w in 0usize..WORDS {
+            let word = hidden[w]
+            if word == 0 {
+                continue
+            }
+            // Four words a layer.
+            let host = u64(if i32.wrap(w >> 2) < cut { low_at } else { high_at })
+            let pattern = host * ones
+            for q in 0usize..per {
+                let these = (word >> u64(q * lanes)) & lane
+                if these == 0 {
+                    continue
+                }
+                // Read as its bytes come, so the mask's bytes are swapped to them, as the stone's
+                // are the same each way.
+                let mask = swap_bytes(if bits == 4u8 { nibbles(these) } else { bytes_of(these) })
+                let at_long = p.add((w * per + q) * 8).cast<u64>()
+                let was = at_long.read()
+                at_long.write((was & ~mask) | (pattern & mask))
+            }
+        }
+        // The open ones, a block at a time, as few are: each one's nibble or byte, from the end
+        // of its long as its bytes come, and the counts as `swap` takes them.
+        if open {
+            let (air_class, water_class) = (xray.class(xray.air), xray.class(xray.water))
+            for w in 0usize..WORDS {
+                var left = seen[w]
+                while left != 0 {
+                    let i = w * 64 + usize.wrap(left.trailing_zeros())
+                    left = left & (left - 1)
+                    let was = classes[i]
+                    var to = air_at
+                    var now = air_class
+                    if was & COVERS != 0u8 {
+                        let low = i32.wrap(i >> 8) < cut
+                        to = if low { low_at } else { high_at }
+                        now = if low { low_class } else { high_class }
+                    } else if was & FLUIDS != 0u8 {
+                        to = water_at
+                        now = water_class
+                    }
+                    if was & AIRY == 0u8 and now & AIRY != 0u8 {
+                        gone += 1
+                    }
+                    if was & FLUIDS != 0u8 and now & FLUIDS == 0u8 {
+                        drained += 1
+                    } else if was & FLUIDS == 0u8 and now & FLUIDS != 0u8 {
+                        drained -= 1
+                    }
+                    if was & ENTITY != 0u8 {
+                        entities.push(base + i32.wrap(i))
+                    }
+                    if bits == 4u8 {
+                        let byte = p.add((i >> 4) * 8 + 7 - ((i & 15usize) >> 1))
+                        let shift = u32.wrap((i & 1usize) * 4)
+                        byte.write((byte.read() & u8.wrap(~(15u32 << shift))) | u8.wrap(u32.wrap(to) << shift))
+                    } else {
+                        p.add((i >> 3) * 8 + 7 - (i & 7usize)).write(u8.wrap(to))
+                    }
+                }
+            }
+        }
+    }
+    // Which of the hidden kinds no block is of now: each looked for till one is found.
+    var gone_kinds: [u64; 4] = [0u64; 4]
+    var dropped = 0usize
+    for e in 0usize..named {
+        let j = usize(kinds[e])
+        if not holds(out, data, size, bits, j) {
+            gone_kinds[j >> 6] = gone_kinds[j >> 6] | (1u64 << u64(j & 63usize))
+            dropped += 1
+        }
+    }
+    if dropped == 0 {
+        return some((gone, drained))
+    }
+    let m = usize(n) - dropped
+    if m <= 1usize or (bits == 8u8 and m <= 16usize) {
+        entities.truncate(given)
+        return none
+    }
+    // The palette less those, in its order, over the old one, and the indices moved down to it,
+    // each byte through a table.
+    var moved: [u8; 256] = [0u8; 256]
+    var k = 0usize
+    out.truncate(from + 1)
+    varint(mut out, u32.wrap(m))
+    for j in 0usize..usize(n) {
+        if gone_kinds[j >> 6] & (1u64 << u64(j & 63usize)) != 0 {
+            continue
+        }
+        moved[j] = u8.wrap(k)
+        k += 1
+        varint(mut out, palette[j])
+    }
+    var table: [u8; 256] = [0u8; 256]
+    for b in 0usize..256 {
+        table[b] = if bits == 4u8 { moved[b & 15usize] | u8.wrap(u32(moved[b >> 4]) << 4) } else { moved[b] }
+    }
+    let to = out.len()
+    unsafe {
+        // The palette only shrinks, so each byte goes down or stays, after it's read.
+        let p = out.as_mut_ptr()
+        for b in 0usize..size {
+            p.add(to + b).write(table[usize(p.add(data + b).read())])
+        }
+        out.set_len(to + size)
+    }
+    return some((gone, drained))
+}
+
+// The 16 bits of `these` spread to the 16 nibbles of a long, each all set where its bit is.
+fn nibbles(these: u64) -> u64 {
+    var x = these
+    x = (x | (x << 24)) & 0x000000FF000000FFu64
+    x = (x | (x << 12)) & 0x000F000F000F000Fu64
+    x = (x | (x << 6)) & 0x0303030303030303u64
+    x = (x | (x << 3)) & 0x1111111111111111u64
+    return x * 15u64
+}
+
+// The 8 bits of `these` spread to the 8 bytes of a long, each all set where its bit is.
+fn bytes_of(these: u64) -> u64 {
+    var x = these
+    x = (x | (x << 28)) & 0x0000000F0000000Fu64
+    x = (x | (x << 14)) & 0x0003000300030003u64
+    x = (x | (x << 7)) & 0x0101010101010101u64
+    return x * 255u64
+}
+
+// `x` with its bytes in the other order.
+fn swap_bytes(x: u64) -> u64 {
+    var v = ((x >> 8) & 0x00FF00FF00FF00FFu64) | ((x & 0x00FF00FF00FF00FFu64) << 8)
+    v = ((v >> 16) & 0x0000FFFF0000FFFFu64) | ((v & 0x0000FFFF0000FFFFu64) << 16)
+    return (v >> 32) | (v << 32)
+}
+
+// Whether a block of `out`'s states from `data`, `size` bytes of them at `bits`, 4 or 8, has the
+// index `j`, a long at a time in whatever order its bytes are: a nibble or byte of the long
+// XORed with `j` in each is zero.
+fn holds(out: List<u8>, data: usize, size: usize, bits: u8, j: usize) -> bool {
+    let (ones, highs) = if bits == 4u8 { (0x1111111111111111u64, 0x8888888888888888u64) } else { (0x0101010101010101u64, 0x8080808080808080u64) }
+    let all = ones * u64(j)
+    unsafe {
+        let p = out.as_ptr().add(data)
+        for w in 0usize..size / 8usize {
+            let v = p.add(w * 8usize).cast<u64>().read() ^ all
+            if (v - ones) & ~v & highs != 0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A VarInt in `bytes` from `at`, and where it ends.
+fn read_varint(bytes: List<u8>, at: usize) -> (u32, usize) {
+    var v = 0u32
+    var shift = 0u32
+    var i = at
+    loop {
+        let b = bytes[i]
+        i += 1
+        v = v | (u32(b & 0x7Fu8) << shift)
+        if b & 0x80u8 == 0u8 {
+            return (v, i)
+        }
+        shift += 7
+        if shift > 28 {
+            return (v, i)
+        }
+    }
+}
+
+fn varint(out: mut List<u8>, v: u32) {
+    var x = v
+    while x >= 0x80u32 {
+        out.push(u8.wrap(x) | 0x80u8)
+        x = x >> 7
+    }
+    out.push(u8.wrap(x))
+}

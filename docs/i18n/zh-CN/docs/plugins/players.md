@@ -70,6 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
+| `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | 玩家打开的交易界面对应的 `Merchant`：商人的 `entity`、村民的交易经验 `xp` 和等级 `level`，以及 `flags`（1 表示是村民而不是流浪商人；2 表示有工作站点）。流浪商人的 `xp` 和 `level` 为 0。 | 没有打开交易界面时返回 `not_found`。`out_of_region`、`stale_handle`。 |
 
 ## 更改玩家 {#changing-a-player}
@@ -89,6 +90,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 宿主尚未实现：`player_kick`。它返回 `unsupported`。
 
+## 玩家封禁 {#player-bans}
+
+在全局命令和定时回调中，拥有 `moderation` 权限的插件可用 `player_ban_create` 按 UUID 封禁玩家。临时封禁到期后的首次登录会继续进行其余的访问检查。用 `player_ban_read` 读取当前生效的封禁，再将其条目令牌传给 `player_ban_pardon`，仅在该条封禁仍然生效时解除。
+
 ## 队伍、前缀和管理员等级 {#teams-prefixes-and-operator-levels}
 
 这些调用在区域或全局实例中可用，适用于任何在线玩家。
@@ -106,5 +111,13 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_clear_op_level(player)` | 移除插件设置的管理员等级，恢复为玩家保存的等级。需要 `session_op`。 | `stale_handle`。 |
 
 `session_op` 从不在申请后授予，即使是受信任的插件也不例外。由管理员在 `plugins/capabilities.toml` 中授予。
+
+## 标题、饥饿值与成书
+
+ABI 1.1 中，`player_send_title` 依次发送显示时长（以刻为单位）、副标题和标题。文本使用 NBT 文本组件；传入空字节序列将保留该行。`player_clear_title` 清除两行，也可恢复默认时长。
+
+`player_food` 返回饥饿值（0 到 20）和饱和度（0 到当前饥饿值），包括本次调用中的修改。`player_set_food` 需要 `world_write`，会同步客户端，但不会修改消耗度。
+
+具备 `virtual` 能力时，`player_open_book` 可打开以 NBT 物品形式提供的成书，不改变玩家物品栏。客户端不会发送翻页或关闭通知。若需要玩家确认操作，请使用[对话框](virtual-objects.md)。
 
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。

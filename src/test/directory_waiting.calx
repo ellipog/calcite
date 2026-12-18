@@ -2,13 +2,13 @@
 /// store lock cannot grow the waiting list without limit.
 module test.directory_waiting
 
-import directory.routes.{SESSION_COOKIE}
+import directory.routes.{SESSION_COOKIE, SIGN_IN_COOKIE}
 import std.fs.{remove_dir_all, temp_dir}
 import std.http
 import std.sqlite.{Database}
 import std.thread.{sleep}
 import std.time.{Instant}
-import test.support.directory_web.{DISK_BLOBS, h, header, json_of, service_settings, sign_in_as, started}
+import test.support.directory_web.{DISK_BLOBS, h, header, json_of, refused, send, service_settings, set_cookie_of, sign_in_as, sign_in_callback, started}
 import test.support.fake_github.{FakeGitHub}
 
 fn check(good: bool, what: String) {
@@ -59,6 +59,63 @@ fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
     check(busy == 8 and answered == 32, "{what}: {busy} busy, {answered} other")
 }
 
+fn failed_store_reads(port: u16, catalog: String) {
+    let db = Database.open(catalog.copy())!
+    db.execute_script("ALTER TABLE reviews RENAME TO unavailable_reviews;")!
+    for _ in 0..40 {
+        refused(send("GET", port, String("/api/v1/listings"), [], []), 503, "unavailable", "a failed listing read releases its waiting slot")
+    }
+    db.execute_script("ALTER TABLE unavailable_reviews RENAME TO reviews;")!
+    db.close()!
+    waiting(port, catalog, "/api/v1/listings", none, "public store waiting after failed reads")
+}
+
+fn provider_waiting() {
+    let gate = Receiver<bool>()
+    var release = gate.sender()
+    let gh = FakeGitHub.start_with_token_gate("kid-1", some(gate))
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    var callbacks = List<(String, String)>()
+    for _ in 0..33 {
+        callbacks.push(sign_in_callback(svc.port, "4242"))
+    }
+    release.send(true)
+    var requests = List<http.Request>()
+    for (path, state) in callbacks {
+        requests.push(http.request(String("GET"), "http://127.0.0.1:{svc.port}{path}", [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [], 10000, 1 << 20, http.Version.Http1, 0))
+    }
+    let began = unsafe { Instant.now() }
+    while not requests.any(|r| r.done()) and unsafe { Instant.now() }.nanos_since(began) < 3000000000 {
+        unsafe { sleep(1000000) }
+    }
+    let refused_while_held = requests.any(|r| r.done())
+    release.send(true)
+    check(refused_while_held, "no callback was refused while the provider was held")
+    var busy: usize? = none
+    var i: usize = 0
+    for r in requests {
+        var req = r
+        let resp = req.wait()!
+        if resp.status == 503 {
+            check(busy == none, "more than one callback was refused")
+            check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "a busy callback says when to retry")
+            refused(resp, 503, "busy", "the provider call cap")
+            busy = some(i)
+        } else {
+            check(resp.status == 302 and set_cookie_of(resp, SESSION_COOKIE) != none, "a waiting callback: HTTP {resp.status}")
+        }
+        i += 1
+    }
+    let (path, state) = callbacks[busy ?? panic("no busy callback")].copy()
+    let retried = send("GET", svc.port, path, [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
+    check(retried.status == 302 and set_cookie_of(retried, SESSION_COOKIE) != none, "the refused callback can be retried")
+
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     let gh = FakeGitHub.start("kid-1")
     let dir = temp_dir()!
@@ -66,9 +123,11 @@ pub fn main() {
     let session = sign_in_as(svc.port, "4242")
     let catalog = "{dir}/store/catalog.sqlite"
     waiting(svc.port, catalog.copy(), "/api/v1/uploads", some(session), "signed-in store waiting")
-    waiting(svc.port, catalog, "/api/v1/listings", none, "public store waiting")
+    waiting(svc.port, catalog.copy(), "/api/v1/listings", none, "public store waiting")
+    failed_store_reads(svc.port, catalog)
     svc.stop()
     gh.stop()
     remove_dir_all(dir)!
+    provider_waiting()
     println("ok")
 }

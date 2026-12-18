@@ -3,7 +3,6 @@
 // The featured row: an admin's shelves of listings (CAL-1955), one slide at a time, with the
 // shelf's list beside it to jump between them.
 
-import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
@@ -11,8 +10,10 @@ import { projectPath, type Tab } from '@/lib/store/config';
 import type { Shelf } from '@/lib/store/listing';
 import { Banner, Emblem } from './art';
 import { useStore } from './context';
+import { DetailLink } from './detail-link';
 import { Icon } from './icons';
 import { StatusText, Tags } from './parts';
+import { StoreImage } from './store-image';
 import { cameFrom } from '@/lib/store/visits';
 
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion:reduce)').matches ? 'instant' : 'smooth');
@@ -26,9 +27,9 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 	return (
 		<div className="slide" inert={!active}>
 			<div className={peek ? 'stage alternate' : 'stage'}>
-				<Link className="open-feature" href={url} aria-label={project.name} onNavigate={() => cameFrom('featured')}>
-					<Banner listing={project.listing} scene={options[peek]} />
-				</Link>
+				<DetailLink className="open-feature" href={url} aria-label={project.name} onNavigate={() => cameFrom('featured')}>
+					<Banner listing={project.listing} scene={options[peek]} featured={active} />
+				</DetailLink>
 				{options.length > 1 && (
 					<div className="peek">
 						{options.map((s, j) => (
@@ -42,8 +43,7 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 									if (e.pointerType === 'mouse') setPeek(j);
 								}}
 							>
-								{/* eslint-disable-next-line @next/next/no-img-element */}
-								<img loading="lazy" src={s.url} alt="" />
+								<StoreImage image={s} alt="" sizes="96px" />
 							</button>
 						))}
 					</div>
@@ -62,10 +62,10 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 				</div>
 				<p>{project.listing.directory.summary}</p>
 				<Tags project={project} limit={3} onTag={onTag} />
-				<Link href={url} className="open-feature action" onNavigate={() => cameFrom('featured')}>
+				<DetailLink href={url} className="open-feature action" onNavigate={() => cameFrom('featured')}>
 					{project.tab === 'ports' ? d.featured.viewPort : d.featured.viewPlugin}
 					<Icon name="arrow" size={19} />
-				</Link>
+				</DetailLink>
 			</div>
 		</div>
 	);

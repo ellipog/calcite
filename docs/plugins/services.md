@@ -205,6 +205,8 @@ A service runs inside its caller's call, in the caller's scope, and what it does
 
 Undoing a call reaches what it asked the host to do, not the service plugin itself: its memory, the lines it logged, the draws from its random stream and its metrics stay. A service that keeps state in memory derives it from its stored data rather than counting calls, so an undone call leaves it right.
 
+List exported names in `service_undo = ["bank"]` in `plugin.toml` to receive `CALL_KIND_SERVICE_UNDO` once per undone invocation. After the outermost call ends, the host sends it in the same scope with the original handle and input. The notification cannot route other services.
+
 A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps stays broken: each later call to it gets `service_failed` and counts another fault, until enough of them disable its plugin and calls get `stale_handle`.
 
 A change a service makes to a player, such as a prefix, is the service's plugin's, not its caller's: that plugin can undo it, and it goes when that plugin is disabled.
@@ -213,7 +215,7 @@ A plugin can't call its own services, or a plugin already running in the chain o
 
 A [live reload](reloading.md#services) of the service's plugin keeps the handle where its new version exports the service again at a version that meets every requirement its callers looked it up with, so its callers go on calling the new version. Otherwise the handle goes stale.
 
-A `"mob_ai"` provider's calls can't call services: `service_call` from one returns `denied`. In a service's call, the mob orders `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity` return `wrong_phase`.
+In `plugin.toml`, list exported names in `query_services = ["lookup"]` to allow `mob_ai` `sense` and `act` to call them. Other services return `denied`. Queries can read and return bytes; host mutations, random draws, nested calls and mob orders return `wrong_phase`. WASM uses a disposable instance with the load registrations, not live guest memory. Trusted native code must not change persistent state outside the host ABI. Replay returns the recorded status and bytes, including budget refusals and late outcomes, without running the service.
 
 ## Time
 
@@ -223,7 +225,7 @@ A call also runs on its caller's time. Its cap is the smaller of the service's o
 
 The service is stopped at its cap: a native one when the fuel runs out, a WebAssembly one when the fuel or the time does, which gives it a fresh instance for its next call. A call that's stopped at its cap or ends past it is undone, and the caller gets `budget_exceeded` as a status. When the cap was the service's own budget, because the caller had more left, a service stopped on it or ending more than 2 ms past it gets `service_failed` instead, as a service that runs out of its own budget does: the caller can tell the service's budget running out from its own. A WebAssembly caller doesn't trap, and once a call exhausts the routed budget, every later service call in the same outermost call returns `budget_exceeded` without starting, at any depth.
 
-The caller pays for the call's time up to the cap and never more, so after a call that's stopped or late it still has its reserve. A caller that then carries on past its own budget faults as usual. Nobody is at fault for a call that's stopped at its cap or ends within 2 ms past it (18 ms for a WebAssembly service on Windows). A service that ends later than that is at fault, not its caller, even inside its own budget: a native service that sleeps, for example, isn't stopped on fuel. A call in which the service faults is the service's time, report included, and isn't charged to its caller.
+The caller pays for the call's time up to the cap and never more, so after a call that's stopped or late it still has its reserve. A caller that then carries on past its own budget faults as usual. Nobody is at fault for a call that's stopped at its cap or ends within 2 ms past it (18 ms for a WebAssembly service on Windows). A service that ends later than that is at fault, not its caller, even inside its own budget: a native service that sleeps, for example, isn't stopped on fuel. A call in which the service faults is the service's time, report included, and isn't charged to its caller. The exclusion applies to both elapsed time and CPU time.
 
 A service pays for the services it calls in the same way: their time is its own, so each level of a chain gets less, keeping its own 1 ms. The tick waits for a service until it stops, though, which can be past its cap. Fuel counts loop turns and calls, not time, so a native service stops later the slower its code runs for its fuel, and one that waits, as in a sleep, isn't stopped until it returns. A WebAssembly service is also stopped on time, within about 1 ms past its cap, or about 16 ms on Windows, where the system's timer runs in 15.6 ms steps.
 
@@ -281,7 +283,7 @@ What `service_call` fails with:
 | Status | When |
 | --- | --- |
 | `stale_handle` | The service's plugin was disabled or unloaded since the lookup, or a live reload put in a version of it that doesn't export the service at a version every lookup of it takes. |
-| `denied` | The service is the caller's own, its plugin is already running in this chain of calls or runs on another runtime than native or WebAssembly, the chain is 4 calls deep, or the caller is a `"mob_ai"` provider. |
+| `denied` | The service is the caller's own, its plugin is already running in this chain of calls or runs on another runtime than native or WebAssembly, the chain is 4 calls deep, or a `"mob_ai"` caller may not call this service. |
 | `service_failed` | The service panicked, trapped or answered with more than 1 MiB, or its own budget ran out: the caller had more left, and the service was stopped on its budget or ended more than 2 ms past it (18 ms for a WebAssembly service on Windows). Nothing it did stands. Each of these counts a fault against the service, except an answer over 1 MiB, which counts none. |
 | `budget_exceeded` | The caller had nothing left past its 1 ms reserve of time or fuel when the call started, an earlier call in the same outermost call exhausted the routed budget, the service was stopped at the cap the caller's time or fuel set or ended past it, a service on its own budget ended up to 2 ms past it, or what the service changed would take the caller's queued changes past their limit. Nothing the service did stands. The service is at fault only when it ended more than 2 ms past its cap (18 ms for a WebAssembly service on Windows). |
 | `bad_argument` | `input` is over 1 MiB. |
