@@ -20,6 +20,7 @@ export const STORE_JA: StoreDict = {
 	},
 	browse: {
 		heading: '一覧',
+		loading: '読み込み中…',
 		results: '検索結果',
 		saved: '保存済み',
 		filters: '絞り込み',

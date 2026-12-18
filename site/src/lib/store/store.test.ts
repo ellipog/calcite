@@ -413,6 +413,27 @@ test('without a directory address the store is empty, and with one it reads /api
 	}
 });
 
+test('directory reads retry a transient failure without treating it as an empty catalogue', async () => {
+	const real = globalThis.fetch;
+	const get = directory('https://directory.example.invalid');
+	assert.ok(get);
+	const hits: RequestInit[] = [];
+	const responses = [new Response(null, { status: 503 }), Response.json({ listings: [] })];
+	globalThis.fetch = (async (_: string, init: RequestInit) => {
+		hits.push(init);
+		return responses.shift() ?? new Response(null, { status: 403 });
+	}) as typeof fetch;
+	try {
+		assert.deepEqual(await get('/listings'), { listings: [] });
+		assert.equal(hits.length, 2);
+		assert.ok(hits.every((init) => init.signal instanceof AbortSignal));
+		await assert.rejects(get('/listings'), /HTTP 403/);
+		assert.equal(hits.length, 3, 'do not retry an authentication failure');
+	} finally {
+		globalThis.fetch = real;
+	}
+});
+
 test('filters, search and order', () => {
 	const { plugins, ports } = catalogueOf(NEWEST);
 	const none = new Set<string>();

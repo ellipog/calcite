@@ -15,6 +15,7 @@ export interface StoreDict {
 	event: { browse: string; browseOne: string };
 	browse: {
 		heading: string;
+		loading: string;
 		results: string;
 		saved: string;
 		filters: string;
@@ -383,6 +384,7 @@ export const STORE_EN: StoreDict = {
 	},
 	browse: {
 		heading: 'Browse',
+		loading: 'Loading…',
 		results: 'Results',
 		saved: 'Saved',
 		filters: 'Filters',

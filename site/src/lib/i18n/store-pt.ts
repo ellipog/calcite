@@ -20,6 +20,7 @@ export const STORE_PT: StoreDict = {
 	},
 	browse: {
 		heading: 'Explorar',
+		loading: 'Carregando…',
 		results: 'Resultados',
 		saved: 'Salvos',
 		filters: 'Filtros',

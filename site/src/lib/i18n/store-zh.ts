@@ -20,6 +20,7 @@ export const STORE_ZH: StoreDict = {
 	},
 	browse: {
 		heading: '浏览',
+		loading: '加载中…',
 		results: '结果',
 		saved: '已收藏',
 		filters: '筛选',
