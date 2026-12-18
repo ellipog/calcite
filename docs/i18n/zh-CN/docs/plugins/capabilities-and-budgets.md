@@ -28,6 +28,8 @@ deny = ["files"]
 
 ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op` 除外，它只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
 
+自动加载未列入名单的原生插件不会授予额外的服务端能力。这些授权不会为原生代码提供沙箱。
+
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
 
 ## 预算 {#budgets}
