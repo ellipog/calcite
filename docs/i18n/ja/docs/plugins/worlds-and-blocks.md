@@ -49,6 +49,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
+固定されたプロバイダーのコールバックでは、`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_sync` がオープン要求で渡された不透明なハンドルを使います。有効なインスタンスのハンドルを持つストレージワーカーでのみ呼び出せます。名前はストアのディレクトリからの相対名で、プラグインのファイルサンドボックスの規則に従います。
+
 ## 実際のワールド境界 {#real-world-borders}
 
 オペレーターが付与した `console` 権限を持つグローバル呼び出しから、`command_run_console("execute in example:arena run worldborder set 40 30s")` をキューに追加します。サーバーはロード済みのそのワールドの境界を 30 秒かけて直径 40 ブロックに縮め、ほかのワールドは変更しません。コマンドはティックのバリアで実行され、キューへの追加が成功しても実行結果はわかりません。仮想境界とは異なり、実際の境界はゲームプレイに影響します。

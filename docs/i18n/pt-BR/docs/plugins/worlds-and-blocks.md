@@ -49,6 +49,8 @@ Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador
 
 `storage_claim(target, format)` registra, no carregamento, uma oferta de armazenamento com nome e versão de formato diferente de zero. `anvil` e `memory` são nomes reservados. A seleção negociada de provedores continua desativada; registrar uma oferta não abre o armazenamento.
 
+No callback de um provedor fixado, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` e `storage_file_sync` usam o identificador opaco da solicitação de abertura. Só funcionam no worker de armazenamento com o identificador ativo da instância. Os nomes são relativos ao diretório do armazenamento e seguem as regras da sandbox de arquivos do plugin.
+
 ## Bordas reais do mundo {#real-world-borders}
 
 Em uma chamada global com a capacidade `console` concedida pelo operador, enfileire `command_run_console("execute in example:arena run worldborder set 40 30s")`. O servidor reduz a borda real desse mundo carregado para 40 blocos de diâmetro em 30 segundos, sem alterar os outros mundos. O comando roda na barreira do tick; o sucesso ao enfileirar não indica se ele foi executado com sucesso. Ao contrário da borda virtual, a borda real afeta o jogo.

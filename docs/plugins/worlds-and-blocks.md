@@ -49,6 +49,8 @@ Both calls need the `dynamic_worlds` feature and capability. An untrusted plugin
 
 `storage_claim(target, format)` registers a named storage offer at load time with a nonzero format version. `anvil` and `memory` are reserved. Negotiated provider selection is still disabled; a claim does not open a store.
 
+In a pinned provider callback, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, and `storage_file_sync` use the opaque handle from the open request. They are available only on the storage worker with that instance's live handle. Names are relative to the store directory and follow the plugin file sandbox rules.
+
 ## Real world borders {#real-world-borders}
 
 From a global call with the operator-granted `console` capability, queue `command_run_console("execute in example:arena run worldborder set 40 30s")`. The server shrinks that loaded world's real border to 40 blocks across over 30 seconds, leaving other worlds unchanged. The command runs at the tick barrier; a successful queue call does not report whether the command ran successfully. Unlike the virtual border, the real border applies to gameplay.
