@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator` (`generator` はバニラのノイズ設定 ID)、long 型の `seed`、省略可能な文字列の `storage` (既定値は `anvil` で、唯一サポートされるストレージ)。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID）、long 型の `seed`、任意の文字列 `storage`（既定値は `anvil`）、任意の文字列 `source`（保存先が存在しない場合に使う Anvil テンプレート名）。 |
 
 結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
@@ -318,5 +318,59 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 | `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
 | `weather` | `i32` | 0 晴れ、1 雨、2 雷雨。 |
 | `ticks` | `i32` | 期間（正のティック数）。 |
+
+成功時は 0 を返します。
+
+## world_snapshot
+
+空の動的 Anvil ワールドを永続保存してアンロードし、ティックスレッドの外で唯一のスナップショットを置き換えます。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。
+
+## world_rollback
+
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でスナップショットを復元します。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。
+
+## world_delete
+
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でワールドとスナップショットを削除します。`pending` の後は同じ呼び出しで結果を確認します。テンプレートは変更されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
 
 成功時は 0 を返します。
