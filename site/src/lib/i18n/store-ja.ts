@@ -3,7 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_JA: StoreDict = {
 	meta: { title: 'プラグインストア', description: 'Calcite サーバー向けのプラグインと Mod 移植。' },
 	tabs: { plugins: 'プラグイン', ports: 'Mod 移植', label: 'ディレクトリの区分' },
-	creators: { title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター' },
+	creators: { empty: '公開済みの作品があるクリエイターはまだいません', noProjects: '公開済みのプラグインはまだありません', title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', unnamed: 'クリエイター' },
 	search: { label: '検索', plugins: 'プラグインを検索', ports: 'Mod 移植を検索', one: '{n} 件', many: '{n} 件' },
 	featured: {
 		plugins: '注目のプラグイン',
@@ -20,6 +20,7 @@ export const STORE_JA: StoreDict = {
 	},
 	browse: {
 		heading: '一覧',
+		loading: '読み込み中…',
 		results: '検索結果',
 		saved: '保存済み',
 		filters: '絞り込み',
@@ -43,6 +44,7 @@ export const STORE_JA: StoreDict = {
 	card: { downloads: 'ダウンロード数', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
 	clients: { vanilla: 'バニラクライアント' },
 	port: { unofficial: '非公式', confirmed: '公式と確認済み' },
+	byline: '{name} のプラグインと Mod 移植。',
 	badges: { 'WASM Sandboxed': 'WASM サンドボックス', 'Safe Native Calx': '安全なネイティブ Calx', 'Trusted Native': '信頼済みネイティブ', 'Verified CI Build': '検証済み CI ビルド' },
 	page: {
 		source: 'ソース',
@@ -79,6 +81,7 @@ export const STORE_JA: StoreDict = {
 		console: 'サーバーコンソール',
 		version: 'プラグインのバージョン',
 		install: 'インストール',
+		downloadBundle: '.calcite をダウンロード',
 		updateAll: 'すべてのプラグインを更新',
 		copy: 'コピー',
 		copied: 'コピーしました',
@@ -92,9 +95,9 @@ export const STORE_JA: StoreDict = {
 			'Trusted Native': 'unsafe な Calx や C ライブラリを使うネイティブコードです。サーバーのプロセスができることは何でもできます。',
 			'Verified CI Build': 'ディレクトリがソースのコミットとビルドのワークフローを検証しました。',
 		},
-		trustNative: 'ネイティブコードを読み込むには、このバイナリを信頼できる場合だけ {id} を {setting} に追加します。',
+		trustNative: 'ネイティブコードはサンドボックスなしで実行されます。require-trusted-plugins を有効にした場合など、バイナリを信頼できるときだけ {id} を {setting} に追加してください。',
 		capabilities: '機能',
-		grant: '（WASM では許可が必要）',
+		grant: '（信頼リストにないプラグインには許可が必要）',
 	},
 	capabilities: {
 		events: 'ゲームのイベントに反応する',
@@ -155,6 +158,8 @@ export const STORE_JA: StoreDict = {
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
+		mediaReview: '審査待ちのメディア',
+		noMedia: '審査待ちのメディアはありません',
 		title: 'ストア管理',
 		nav: 'ストア管理',
 		reviews: '審査',
@@ -301,6 +306,9 @@ export const STORE_JA: StoreDict = {
 		},
 	},
 	studio: {
+		signIn: 'GitHub でサインイン',
+		publishPlugin: 'プラグインを公開',
+		publishFirst: '最初のプラグインを公開',
 		title: 'クリエイタースタジオ',
 		nav: 'クリエイタースタジオ',
 		projects: 'プロジェクト',
@@ -334,6 +342,10 @@ export const STORE_JA: StoreDict = {
 		gallery: 'ギャラリー',
 		iconFile: 'アイコン画像',
 		imageFile: '画像',
+		addImages: '画像を選択、ドロップ、または貼り付け',
+		imagesOnly: 'PNG または JPEG の画像を使用してください。',
+		galleryRoom: '残りの画像枠：{n}',
+		uploadProgress: '{total} 枚中 {n} 枚目をアップロード中',
 		alt: '代替テキスト',
 		mediaUploaded: '審査用にアップロードしました',
 		mediaRemoved: '削除しました',
@@ -429,6 +441,8 @@ export const STORE_JA: StoreDict = {
 			revoke: '取り消し',
 			confirmRevoke: 'キーを取り消す',
 			keyIssued: 'キーを作成しました',
+			revealKey: '表示',
+			hideKey: '非表示',
 			keyRevoked: 'キーを取り消しました',
 			tools: 'ツール',
 			required: '必須の引数',

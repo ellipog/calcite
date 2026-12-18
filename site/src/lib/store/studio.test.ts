@@ -41,6 +41,7 @@ import {
 	listOf,
 	mediaSrc,
 	moved,
+	moveGallery,
 	profile,
 	profileOf,
 	profileProblems,
@@ -196,6 +197,7 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+	assert.deepEqual(moveGallery([...g, { ...g[0], sha256: '3' }], 0, 2), ['1', '3', '2']);
 });
 
 test('a banner crop counts as saved only once the directory takes it', async () => {

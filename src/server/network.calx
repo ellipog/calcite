@@ -117,7 +117,7 @@ import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPA
 import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, RAID_CHAIN, RaidWaveAnswer, RaidWaveLimits, SPAWNER_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
 import plugin.abi_v1.{PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
 import plugin.abi_v1.{BLOCK_POS_SIZE, PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
-import plugin.pathfinding.{is_vanilla_path, node_price, path_answer_valid, path_handler, path_input}
+import plugin.pathfinding.{is_vanilla_path, node_price, path_answer_valid, path_find_input, path_handler, path_input}
 import plugin.physics.{move_answer, move_input, vanilla_move}
 import plugin.stats.{SLOT_PHYSICS_MOVE}
 import plugin.stats.{SLOT_SPAWNING_RAID_WAVE}
@@ -179,7 +179,7 @@ import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, EdgeStats, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
+import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -204,7 +204,7 @@ import server.play.{environment_with, World, WorldState, block_states, component
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
-import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, restart_stores}
+import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_prune_resumed, log_rescue_prune_waiting, plugin_pack_source, replay_plugin_trust, restart_stores}
 import server.i18n.{anti_xray_layers, log_queue_too_deep, log_sets_too_deep, mspt_anti_xray}
 import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, BLOCK_CALLBACK_TICK, CALL_KIND_CALLBACK, EntityCollideCall, EntityHurtCall, EntityInteractCall, EntityPhysicsCall, EntityTickCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
@@ -345,7 +345,7 @@ import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
 import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
 import world.block_use.{Handed, Used, User, douse_fire, douse_places, item_stack, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
-import world.level_writer.{UPDATE_LIMIT}
+import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT}
 import world.pistons.{base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
 import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, placement_state, stack_has_enchantments, stack_is_item, stack_item}
 import world.anti_xray.{columns_near, look_ahead}
@@ -1092,6 +1092,65 @@ fn plugin_player(con: Connection) -> u64 {
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
 
+fn replay_plugin_roster(host: PluginHost) -> List<ReplayPlugin> {
+    var roster = List<ReplayPlugin>()
+    for p in host.plugins {
+        if not p.enabled { continue }
+        let version = if p.manifest.version_text.is_empty() { "{p.manifest.version}" } else { p.manifest.version_text.copy() }
+        roster.push(ReplayPlugin { id: p.manifest.id.copy(), version: version, hash: p.replay_hash(), runtime: p.runtime.copy(), trusted: p.trusted })
+    }
+    return roster
+}
+
+fn replay_plugin_details(p: ReplayPlugin, loc: Locale) -> String {
+    return "{escape_log_text(p.version)} / {escape_log_text(p.hash)} / {escape_log_text(p.runtime)} / {replay_plugin_trust(loc, p.trusted)}"
+}
+
+fn replay_plugin_warnings(recorded: List<ReplayPlugin>, loaded: List<ReplayPlugin>, loc: Locale) -> List<Entry> {
+    var before = Map<String, bool>()
+    var after = Map<String, usize>()
+    for p in recorded { before.insert(p.id.copy(), true) }
+    for i in 0..loaded.len() { after.insert(loaded[i].id.copy(), i) }
+    var warnings = List<Entry>()
+    for p in recorded {
+        let id = escape_log_text(p.id.copy())
+        if let i = after.get(p.id.copy()) {
+            let q = loaded[i].copy()
+            if p.version != q.version or p.hash != q.hash or p.runtime != q.runtime or p.trusted != q.trusted {
+                warnings.push(Entry.warn(log_replay_plugin(loc, id, some(replay_plugin_details(p, loc)), some(replay_plugin_details(q, loc)))))
+            }
+        } else {
+            warnings.push(Entry.warn(log_replay_plugin(loc, id, some(replay_plugin_details(p, loc)), none)))
+        }
+    }
+    for p in loaded {
+        if not before.contains(p.id.copy()) {
+            warnings.push(Entry.warn(log_replay_plugin(loc, escape_log_text(p.id.copy()), none, some(replay_plugin_details(p, loc)))))
+        }
+    }
+    return warnings
+}
+
+@test
+fn compares_replay_plugin_identity() {
+    let p = ReplayPlugin { id: String("example"), version: String("1.0.0"), hash: String("abc"), runtime: String("native"), trusted: true }
+    let loc = Locale.En
+    assert(replay_plugin_warnings([p.copy()], [p.copy()], loc).is_empty())
+    let missing = replay_plugin_warnings([p.copy()], [], loc)
+    assert(missing.len() == 1 and missing[0].message == "Replay plugin example was recorded but is not loaded.")
+    let extra = replay_plugin_warnings([], [p.copy()], loc)
+    assert(extra.len() == 1 and extra[0].message == "Replay plugin example is loaded but was not recorded.")
+    var changed = p.copy()
+    changed.hash = String("def")
+    assert(replay_plugin_warnings([p.copy()], [changed], loc).len() == 1)
+    var newer = p.copy()
+    newer.version = String("2.0.0")
+    assert(replay_plugin_warnings([p.copy()], [newer], loc).len() == 1)
+    var untrusted = p.copy()
+    untrusted.trusted = false
+    assert(replay_plugin_warnings([p], [untrusted], loc).len() == 1)
+}
+
 // The client the plugins' calls for what `con` sent in `state` are for, whose part of their
 // budget for clients those spend (CAL-2019): in configuration and play, the player's own handle,
 // so players behind one address don't share it; before, the address it comes from,
@@ -1514,8 +1573,9 @@ impl PathCalls for PathCaller {
         return (if chain[0].is_empty() { 0u32 } else { 1u32 }) | (if chain[1].is_empty() { 0u32 } else { 2u32 })
     }
 
-    fn find(self, subject: PathSubject, goal: (i32, i32, i32)) -> List<(i32, i32, i32)>? {
-        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_FIND_PATH, goal, none) else return none
+    fn find(self, subject: PathSubject, goals: List<(i32, i32, i32)>) -> List<(i32, i32, i32)>? {
+        let input = path_find_input(mob_handle(subject.id), goals)
+        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_FIND_PATH, input, none) else return none
         if is_vanilla_path(raw) { return none }
         var nodes = List<(i32, i32, i32)>()
         for i in 0..raw.len() / BLOCK_POS_SIZE {
@@ -1528,25 +1588,27 @@ impl PathCalls for PathCaller {
     fn price(self, subject: PathSubject, node: (i32, i32, i32), vanilla: f32) -> f32? {
         var base = List<u8>()
         put_f32_le(mut base, vanilla)
-        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_NODE_COST, node, some(Shared(base))) else return none
+        let (x, y, z) = node
+        let input = path_input(PROVIDER_PATHFINDING_OP_NODE_COST, mob_handle(subject.id), x, y, z)
+        let raw = self.call_path(subject, PROVIDER_PATHFINDING_OP_NODE_COST, input, some(Shared(base))) else return none
         return node_price(raw)
     }
 }
 
 impl PathCaller {
-    fn call_path(self, subject: PathSubject, op: u32, at: (i32, i32, i32), vanilla: Shared<List<u8>>?) -> List<u8>? {
+    fn call_path(self, subject: PathSubject, op: u32, input: own List<u8>, vanilla: Shared<List<u8>>?) -> List<u8>? {
         let ops = self.kinds.value.find(subject.kind) else return none
         let chain = ops[usize(op)].copy()
         if chain.is_empty() { return none }
         let snapshot = self.subjects.value.find(subject.id) else return none
         var turn = unsafe { turn_at(self.at) }
-        let result = path_call(mut turn.value.driver, self, subject, snapshot, chain, op, at, vanilla)
+        let result = path_call(mut turn.value.driver, self, subject, snapshot, chain, op, input, vanilla)
         unsafe { _ = turn.into_ptr() }
         return result
     }
 }
 
-fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot: EntitySnapshot, chain: List<(usize, u64)>, op: u32, at: (i32, i32, i32), vanilla: Shared<List<u8>>?) -> List<u8>? {
+fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot: EntitySnapshot, chain: List<(usize, u64)>, op: u32, input: own List<u8>, vanilla: Shared<List<u8>>?) -> List<u8>? {
     let (i, claim) = chain[0]
     if not dr.host.plugins[i].enabled { return none }
     if dr.pathfinding_time != caller.time {
@@ -1556,8 +1618,6 @@ fn path_call(dr: mut Driver, caller: PathCaller, subject: PathSubject, snapshot:
     let n = dr.pathfinding_count
     dr.pathfinding_count += 1
     let entity = snapshot.entity
-    let (x, y, z) = at
-    let input = path_input(op, entity, x, y, z)
     var layers = List<MobLayer>()
     for (slot, handle) in chain {
         let seed = seed_mix(caller.seed, "{dr.host.plugins[slot].manifest.id}\0pathfinding {op} {caller.d} {entity} {caller.time} {n}")
@@ -22078,16 +22138,19 @@ impl Network {
             if self.live_actors != none and not taping and self.regions.entity_owners.regions_in(d).len() > 1 and not self.has_plugins() and self.levels[d].can_try_regional_weather() {
                 self.tick_regional_weather(d, ticking.copy(), speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
             } else {
+                // Consecutive chunk steps can keep the tables lent until network work runs.
+                var navigation: List<NavigationNotice>? = none
                 for pos in ticking.value {
                     if taping {
                         self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
                     }
                     let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-                    self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random)
+                    self.tick_chunk_fast(d, pos, speed, precipitation, ticks, shared_env, shared_climate, mut block_random, mut navigation)
                     if self.profiler.active {
                         self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
                     }
                 }
+                self.finish_chunk_navigation(d, mut navigation)
             }
             self.world.dims[d].block_random = block_random
             self.world.random_ticks = ticks
@@ -23425,12 +23488,14 @@ impl Network {
             if turn.failed { audit_fallback += turn.chunks.len() }
         }
         if audit_fallback > 0 {
+            var navigation: List<NavigationNotice>? = none
             for (i, pos) in ticking.value.enumerate() {
                 if let slot = plan.dispatch[i] {
                     if not plan.turns[slot].failed { continue }
                 }
-                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random)
+                self.tick_chunk_fast(d, pos, speed, precipitation, ticks, env, climate, mut block_random, mut navigation)
             }
+            self.finish_chunk_navigation(d, mut navigation)
         }
         let audit_end = unsafe { Instant.now() }
         if self.weather_loan_audit {
@@ -23439,7 +23504,13 @@ impl Network {
         self.weather_plans[d] = some(plan)
     }
 
-    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom) {
+    fn finish_chunk_navigation(mut self, d: usize, navigation: mut List<NavigationNotice>?) {
+        if let scope = navigation.take() {
+            _ = self.end_block_navigation(d, scope)
+        }
+    }
+
+    fn tick_chunk_fast(mut self, d: usize, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, shared_env: Shared<Env>?, shared_climate: Shared<Temperatures>?, block_random: mut BlockRandom, navigation: mut List<NavigationNotice>?) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
         let k = pos.pack()
@@ -23448,11 +23519,11 @@ impl Network {
                 let (x, _, z) = block_random.next_pos(min_x, 0, min_z, 15)
                 var needs_flush = false
                 if let p = precipitation {
-                    let navigation = self.begin_block_navigation(d)
+                    if navigation == none { navigation = some(self.begin_block_navigation(d)) }
                     needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
-                    _ = self.end_block_navigation(d, navigation)
                 }
                 if needs_flush or not self.levels[d].queue.is_empty() {
+                    self.finish_chunk_navigation(d, mut navigation)
                     self.flush_level_work(d)
                 }
             }
@@ -23460,10 +23531,10 @@ impl Network {
         var cur_sec: usize = 0
         var cur_roll = 0
         loop {
-            let navigation = self.begin_block_navigation(d)
+            if navigation == none { navigation = some(self.begin_block_navigation(d)) }
             let (next_sec, next_roll, needs_flush, tall_fallback) = self.levels[d].tick_chunk_random_step(ticks, shared_env, pos, k, speed, mut block_random, cur_sec, cur_roll)
-            _ = self.end_block_navigation(d, navigation)
             if tall_fallback {
+                self.finish_chunk_navigation(d, mut navigation)
                 var index: usize = 0
                 loop {
                     let (bottom, ticking) = self.levels[d].ticking_section(pos, index) else break
@@ -23486,6 +23557,7 @@ impl Network {
             if not needs_flush {
                 return
             }
+            self.finish_chunk_navigation(d, mut navigation)
             self.flush_random_tick_work(d)
             cur_sec = next_sec
             cur_roll = next_roll
@@ -27320,6 +27392,17 @@ impl Network {
         return some(wire)
     }
 
+    pub fn note_startup_plugins(mut self) -> List<Entry> {
+        if self.link.recording() {
+            let loaded = if let d = self.driver.value { replay_plugin_roster(d.host) } else { [] }
+            self.link.keep_plugin_roster(loaded)
+            return []
+        }
+        let recorded = self.link.take_plugin_roster() else return []
+        let loaded = if let d = self.driver.value { replay_plugin_roster(d.host) } else { [] }
+        return replay_plugin_warnings(recorded, loaded, self.locale)
+    }
+
     pub fn install_plugins(mut self, host: own PluginHost) {
         self.hooks = host.hooks
         self.commands = none
@@ -28847,6 +28930,19 @@ impl Network {
         return answer
     }
 
+    fn filter_paths_ahead(self, d: usize, asked: mut List<(i32, i32, i32, List<PathAsk>)>) {
+        let paths = self.pathfinding_types else return
+        for row in mut asked {
+            let kind = self.entities[d]!.list.mob_kind(row.0) else continue
+            let chains = paths.value.find(kind) else continue
+            if not chains[0].is_empty() {
+                row.3.clear()
+            } else if not chains[1].is_empty() {
+                row.3.retain(|ask| ask.targets.len() != 1)
+            }
+        }
+    }
+
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
     // tick, before any of them moves (CAL-2038): each mob's, `Entities.path_asks`, in the order
     // they came, all found at once in parallel, each reading the level with its chunk cache set
@@ -28882,18 +28978,15 @@ impl Network {
         let min_y = self.world.dims[d].min_y
         self.levels[d].set_reads_aside(true)
         var asked = self.entities[d]!.list.path_asks(lf, f, self.levels[d], players, min_y)
+        if self.pathfinding_types != none { self.filter_paths_ahead(d, mut asked) }
         asked.reverse()
         var searches = List<AheadSearch>()
         while let row = asked.pop() {
             let (id, cx, cz, asks) = row
             if self.levels[d].ticks_entities(cx, cz) {
-                let routed = if self.pathfinding_types != none {
-                    if let kind = self.entities[d]!.list.mob_kind(id) { self.levels[d].serial_paths(kind) } else { false }
-                } else { false }
                 var mine = asks
                 mine.reverse()
                 while let ask = mine.pop() {
-                    if routed and ask.targets.len() == 1 { continue }
                     searches.push(AheadSearch { id: id, ask: some(ask) })
                 }
             }
@@ -147565,6 +147658,54 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
         }
     }
     panic("no connection")
+}
+
+pub fn send_waiting_chunks_for_test(level: own Level, hooks: own NetHooks, remapped: own ConnHooks, replacement: u32, dump: own String) {
+    let net = Net.new()!
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 4, none), motd: "test" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var server = Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    server.link.dump_packets(dump)!
+    server.levels[0] = level
+    server.net_hooks = hooks
+    let pos = ChunkPos { x: 0, z: 0 }
+    for i in 0usize..4 {
+        server.take_connection(Conn.from_id(u32.wrap(i)), none, Outbox.new(), 0)
+        var con = server.connections[i].take()!
+        con.phase = Phase.Play
+        con.outbound = State.Play
+        con.player.entity_id = i32.wrap(i) + 1
+        con.player.sender.move_to(pos, 2)
+        con.player.sender.mark_all()
+        con.player.sender.enter(pos)
+        if i == 1 { con.hooks = remapped.copy() }
+        server.connections[i] = some(con)
+    }
+    var kept: List<u8>? = none
+    for i in 0usize..4 {
+        var con = server.connections[i].take()!
+        let before = server.xray_stats.since.chunk_packets
+        server.send_chunks(mut con)
+        assert(not con.player.sender.waiting(pos), "send_chunks did not send the waiting chunk")
+        let cached = server.levels[0].kept_view(pos, true)
+        match i {
+            0 => {
+                assert(cached != none, "the first vanilla send did not keep a view for the waiting clients")
+                kept = cached
+            },
+            1 => assert(cached == kept, "the remapped client consumed or replaced the vanilla view"),
+            2 => {
+                assert(server.xray_stats.since.chunk_packets == before, "the second vanilla client did not use the kept view")
+                assert(cached == kept, "the view was dropped while another vanilla client was waiting")
+                assert(server.levels[0].set_block(3, -60, 3, replacement, UPDATE_ALL), "the block wasn't changed between sends")
+                assert(server.levels[0].kept_view(pos, true) == none, "the old view survived the block change")
+            },
+            _ => assert(cached == none, "the view outlived the last waiting client"),
+        }
+        server.connections[i] = some(con)
+    }
+    server.link.finish_packet_dump()!
 }
 
 @test
