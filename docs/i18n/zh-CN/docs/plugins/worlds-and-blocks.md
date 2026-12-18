@@ -42,12 +42,14 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_play_sound(world, sound, at, volume, pitch)` | 向范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | |
 | `world_particles(world, particle, at, spread, count, speed)` | 向范围内的玩家显示粒子，与 `/particle` 相同。 | |
 | `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 用 `world_name` 查询返回的句柄：结果为 `pending`、已就绪的世界名称或 `io_error`。 | 同名世界已加载或正在等待打开时返回 `conflict`。 |
-| `world_open_state(world)` | 返回 `pending`、`ready` 或 `failed`。世界在成功打开后的第一个游戏刻边界发布；发布前无法按名称查找。 | `stale_handle` |
+| `world_open_state(world)` | 返回 `pending`、`ready` 或 `failed`。世界在成功打开后的第一个游戏刻边界发布；发布前无法按名称查找。如果打开操作仍在准备，句柄在下一个游戏刻后可能仍处于等待状态。 | `stale_handle` |
 | `world_unload(world, save)` | 卸载插件创建的世界。如果世界内有任何玩家，则拒绝卸载，不会移动玩家。请将玩家传送到其他世界后重试。只有在写入持久化之后才报告成功。需要 `dynamic_worlds`。 请将 `save` 设为 `true`，收到 `pending` 后再次调用以查询结果。 | 有玩家或待处理工作时返回 `conflict`。 |
 
 未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。输入日志记录打开和卸载世界的结果。回放使用这些结果，无需打开存储或将更改写入磁盘。`rescue-journal=true`（默认值）时，由于恢复功能不涵盖动态世界的存储，两个函数均返回 `unsupported`。可通过 `last_error` 查看原因；服务器也会在首次拒绝该插件的调用时记录原因。
 
 `storage_claim(target, format)` 在加载时注册命名的存储选项，格式版本必须非零。`anvil` 和 `memory` 是保留名称。协商选择存储提供方的功能仍未启用，注册不会打开存储。
+
+在固定存储提供方的回调中，`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove` 和 `storage_file_sync` 使用打开请求中的不透明句柄。只有存储工作线程持有该实例的有效句柄时才能调用这些函数。名称相对于存储目录，并遵循插件文件沙箱规则。
 
 ## 方块 {#blocks}
 
@@ -82,6 +84,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_play_sound` 和 `player_particles` 只向指定玩家发送，不在服务端检查距离。两个粒子函数都只接受不需要选项的类型。
 
-宿主尚未实现：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。区块句柄可以跨调用保留；每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

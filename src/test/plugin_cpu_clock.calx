@@ -73,8 +73,8 @@ fn cpu_of(k: u64) -> u64 {
 // A call into `g` on `budget` that takes `cpu` of the thread's CPU time and `stall` more of its wall
 // time.
 fn call(g: mut Guard, budget: Budget, cpu: u64, stall: u64) -> Outcome {
-    g.call_clock.before_ns = cpu
-    g.call_clock.stall_ns = stall
+    g.set_call_time(cpu, 0)
+    g.set_call_stall(stall)
     return g.run(String("call"), budget, false, || 0i32)
 }
 
@@ -82,7 +82,7 @@ fn call(g: mut Guard, budget: Budget, cpu: u64, stall: u64) -> Outcome {
 fn new_tick(g: mut Guard, ms: i32) {
     g.budgets.tick_ms = ms
     g.new_tick()
-    g.call_clock.forget()
+    g.forget_call_clock()
 }
 
 // Runs `steps` as a tick of `ms` milliseconds on `g`, whose clock is set to `cells`: the first call
@@ -287,6 +287,19 @@ fn cases(g: mut Guard, cells: Cells) {
     assert(busy.fault == none and g.client_over(7), "a client's call of {cpu_of(2442)} ns of CPU time left its client within its part")
 }
 
+fn client_short_stalls(g: mut Guard) {
+    new_tick(mut g, 10)
+    g.client = 11
+    for i in 1..=3 {
+        let out = call(mut g, Budget.Client, 600000, 500000)
+        assert(out.ran and out.fault == none and not g.client_over(11), "client call {i}: a short stall spent the client's share")
+    }
+    let last = call(mut g, Budget.Client, 700000, 500000)
+    assert(last.ran and last.fault == none and g.client_over(11), "2.5 ms of CPU time didn't spend the client's share")
+    let skipped = call(mut g, Budget.Client, 600000, 500000)
+    assert(not skipped.ran and skipped.fault == none, "the next call ran or faulted after the client spent its share")
+}
+
 // A raw hook's calls for what the server sends share a budget of their own in a tick (CAL-2072),
 // each charged as a client's is: its CPU time where it took `CPU_READ_NS` or more. A call held up
 // 5 ms spends little of it, the call that takes the tick's calls past it faults, the later ones are
@@ -353,8 +366,8 @@ fn random(g: mut Guard, cells: Cells) {
 // charged its wall time, as then: the 40 ms stall faults, and in random ticks the first fault is
 // the wall charge's, and a worldgen call faults just where its own wall time is past its budget.
 fn on_wall(g: mut Guard, cells: Cells) {
-    let cpu = g.call_clock
-    g.call_clock = cpu.on_wall()
+    let cpu = unsafe { CallClock.set_at(cells.at).marked(cells.mark) }
+    unsafe { g.use_call_clock(cpu.on_wall()) }
     let long: List<Step> = [Step.Tick(cpu_of(1), 39062 * GRAIN)]
     let (stalled, _) = run_tick(mut g, cells, long, 10, String("a long stall on the wall"))
     assert(stalled == some(0usize), "a 40 ms stall on the wall: the first fault is call {stalled}")
@@ -377,7 +390,7 @@ fn on_wall(g: mut Guard, cells: Cells) {
             }
         }
     }
-    g.call_clock = cpu
+    unsafe { g.use_call_clock(cpu) }
 }
 
 pub fn main() {
@@ -387,8 +400,9 @@ pub fn main() {
     var g = Guard.new(String("clocked"), Budgets { tick_ms: 5, worldgen_ms: GEN_MS, heap_mb: 1 }, i32.MAX, 1)!
     g.reports = join(scratch.copy(), "file/reports")
     let cells = Cells.new()
-    g.call_clock = CallClock.set_at(cells.at).marked(cells.mark)
+    unsafe { g.use_call_clock(CallClock.set_at(cells.at).marked(cells.mark)) }
     cases(mut g, cells)
+    client_short_stalls(mut g)
     random(mut g, cells)
     on_wall(mut g, cells)
     outbound(mut g)

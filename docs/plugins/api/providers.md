@@ -61,8 +61,8 @@ Path searches and node costs for mobs.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Finds a path. | The op ID, the mob's handle as a little-endian `u64`, then the goal as a `BlockPos`. | The path as `BlockPos` records, or nothing if there's none. |
-| `node_cost` | 1 | Prices one node of a search. | The op ID, the mob's handle as a little-endian `u64`, then a `BlockPos`. | A little-endian `f32` cost, or negative to block the node. |
+| `find_path` | 0 | Replaces a single-goal search. Multi-goal searches stay vanilla. Delegation to vanilla returns a marker, not a path plugins can inspect or modify. After the chain returns, the server runs one unpriced vanilla search on the marker, a fault, or an invalid answer. A valid replacement skips the search. | The op ID, the mob's handle as a little-endian `u64`, then the goal as a `BlockPos`. | Ordered `BlockPos` records, an empty answer for no path, or a single zero byte to delegate to vanilla. |
+| `node_cost` | 1 | Replaces the vanilla malus for a candidate node of a claimed mob's single-goal search, only if `find_path` does not intercept the search. | The op ID, the mob's handle as a little-endian `u64`, then a `BlockPos`. | A finite little-endian `f32` cost, or a negative value to block the node. |
 
 ## spawning
 
@@ -76,6 +76,9 @@ Natural and special spawners: what spawns where and when.
 | --- | --- | --- | --- | --- |
 | `natural` | 0 | Picks a chunk's natural spawns for a tick. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `chunk` (X/Z int array), `category` (namespaced string), and `caps` (`count` and `limit` ints, `regional` and `local_eligible` bytes). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
 | `special` | 1 | Runs a special spawner. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `spawner` (namespaced string), and optional `origin` (XYZ double list). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
+| `spawner_block` | 2 | Runs once per due cycle for a `minecraft:spawner` block, not a minecart. A replacement applies to this cycle only. The server retains delays, nearby limits and effects; a skip counts as failed tries. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), and `spawn_data` (compound). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
+| `trial_spawner` | 3 | Runs once per due attempt for a `minecraft:trial_spawner` block. A replacement applies to this attempt only. The server retains effects, delays, and UUID tracking; a skip counts as a failed attempt. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), `spawn_data` (compound), and `ominous` (byte). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
+| `caps` | 4 | Sets a claimed category's natural mob caps once per level tick before filtering chunks. Region limits apply only in a split level. Select this op explicitly with `provider_claim_ops`. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte). | Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla. |
 
 ## combat
 
@@ -88,13 +91,13 @@ Damage, armor, enchantment, knockback, sweep, shield and invulnerability formula
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
 | `damage` | 0 | Works out what armor, Resistance, enchantments and a witch's resistance leave of a hit, after the armor's wear. Absorption, health, the combat tracker and statistics follow the answer as vanilla's. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, the `DamageSource`, then a `DamageIn`. | The damage left for absorption and health, as a little-endian `f32`, at least 0. Vanilla's applies the reductions `DamageIn` names in its order: armor, Resistance, protection, then a witch's. |
-| `attack_strength` | 1 | Works out a melee attack's strength. | The op ID, then an NBT compound: `attacker` and `weapon`. | An NBT compound: `damage`, `sweep` and `critical`. |
+| `attack_strength` | 1 | Overrides prepared base damage and the sweep and critical decisions of a player's melee attack before the victim is hurt. The separate enchantment contribution stays vanilla. Sweep damage uses the substituted base. | The op ID as a little-endian `u32`, then an unnamed NBT compound: `attacker` (Long entity handle), `weapon` (item stack compound, empty if unarmed), and `vanilla` (the prepared answer as a compound). | An unnamed NBT compound of at most 128 bytes: `damage` (finite, nonnegative Float), `sweep` and `critical` (Byte, 0 or 1). |
 | `invulnerability` | 2 | Decides what a hit does against its victim's damage cooldown, before `damage`. `excess` sets `last_hurt` to the hit's damage; `full` sets it too. Spawn protection and other invulnerability that isn't the damage cooldown stay vanilla's and come first. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, the `DamageSource`, then a `CooldownIn`. | A `CooldownOut`. Vanilla's, where the damage type doesn't bypass the cooldown and more than 10 ticks of it are left, is `ignore` for damage no more than `last_hurt` and `excess` otherwise; else `full` with 20 ticks. An unknown outcome, `full` with a cooldown outside 0 to 1200 ticks, or `excess` for damage no more than `last_hurt` is out of range. |
 | `knockback` | 3 | Works out how a hit or an explosion pushes a living victim, wherever vanilla pushes it, even where its resistance leaves nothing. A player, or a mob a player steers, that an explosion pushes is sent how much the answer changes its velocity, as their client moves them; a player a hit pushes is sent the answer where the hit's hurt sends them their motion, as vanilla's push is. The attacker's own slowdown after its attack stays vanilla's, as do armor stands, a hit's push of a sitting ender dragon, which takes none, or of a sulfur cube holding a block, which follows where it was aimed at, though an explosion pushes both and asks, as an arrow does the sulfur cube, a creaking that can't move, which nothing pushes, players an explosion doesn't push (riding, spectating, or flying in creative), and pushes that aren't knockback, such as a mace smash's push of those around it. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, whose velocity and on-ground flag are from before the push, the `DamageSource`, then a `KnockbackIn`. | The victim's new velocity, as a `Vec3`, each component finite and at most 10 either way. Vanilla's, with `p` as `strength` times one less `resistance`: for `hurt`, `attack`, `sweep` and `shield`, the velocity as it was where `p` isn't above 0, else half of it across less the way made a unit long times `p`, and on the ground, half of it up and `p` more, at most 0.4; for `projectile`, with `p` at least 0, the velocity and the way made a unit long times `p` and 0.1 up, where that's anything across; for `explosion`, the velocity and the way times `p`, where that's finite. |
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+Travel displacement for claimed server-controlled mobs. Gravity, drag, fluid pushing and projectile flight are not separate hooks here.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -102,7 +105,7 @@ Entity movement, gravity, drag, fluid pushing and projectile flight.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | Runs before collision during a claimed mob's own travel. Vanilla returns the wanted motion. The host retains collision and fall effects. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The displacement to try as a finite `Vec3`, at most 10 blocks per axis unless unchanged. |
 
 ## block_rules
 
@@ -116,7 +119,7 @@ Block behavior, for vanilla and custom blocks. A claim's target is one block's I
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | A block's neighbor changed: vanilla's `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after `keep` or `set`, neither runs. | The op ID as a little-endian `u32`, then a `BlockNeighborCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
 | `random_tick` | 1 | A state that already ticks randomly got a random tick. A claim does not make a state tick. `set` sets the block with flags 3. A custom block's template and its `random_tick` callback run only for `vanilla`. The fluid still gets its separate random tick, based on the state at the hit. | The op ID as a little-endian `u32`, then a `BlockTickCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
-| `redstone_power` | 2 | The power a block gives on a face. | The op ID, then an NBT compound: `pos`, `state` and `face`. | The power as a little-endian `i32`. |
+| `redstone_power` | 2 | The weak or direct power a block gives on a face. A claim does not change whether the block is a signal source or conducts redstone, and never runs during world generation. | The op ID as a little-endian `u32`, then a `BlockPowerCall`. | One little-endian `i32` from 0 to 15. Vanilla's answer reads the block's own power without entering the chain again. |
 
 ## loot
 
@@ -152,7 +155,7 @@ Villager and wandering trader offers.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Makes a trader's new offers. | The op ID, then an NBT compound: `trader`, `profession` and `level`. | An NBT list of offers. |
+| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. |
 
 ## auth
 
@@ -164,7 +167,7 @@ Custom identity for direct offline-mode logins only, with both the providers and
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` (long), `name` and `address` (strings). | Nothing. Decide with `auth_complete` in this call. |
+| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). | Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. |
 
 ## permissions
 

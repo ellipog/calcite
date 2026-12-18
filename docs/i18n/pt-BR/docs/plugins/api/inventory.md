@@ -68,7 +68,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## inventory_open_virtual
 
-Abre a tela de um contêiner sem bloco associado. Os cliques chegam ao plugin como eventos `inventory_click`.
+Enfileira a abertura de uma tela de baú, bigorna ou funil sem bloco associado. Os cliques emitem `inventory_click` sem mover itens.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | `menu` | [`handle:registry_entry`](README.md#handles) | O tipo de menu. |
 | `title` | `bytes` | O título como componente de texto NBT. |
 
-Resultado: [`handle:inventory`](README.md#handles). O inventário do contêiner.
+Resultado: [`handle:inventory`](README.md#handles). O inventário do contêiner, gravável durante a chamada atual.
 
 ## item_make
 
@@ -92,7 +92,7 @@ Monta uma pilha de itens e valida seus componentes de dados com os codecs corres
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+| 72 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Obtém um componente de dados de uma pilha. Se a pilha não o alterar, usa o val
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+| 73 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);

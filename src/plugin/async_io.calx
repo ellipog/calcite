@@ -32,7 +32,8 @@ import plugin.abi_v1.{
 import plugin.bundle.{device_name}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
 import plugin.manifest.{id_problem}
-import server.link.{Link}
+import server.link.{Link, PlayerFileTape}
+import protocol.wire.{DecodeError, Reader, Writer}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
@@ -56,6 +57,9 @@ pub const HTTP_TIMEOUT_MS: u32 = 30000
 
 /// Where each cut's completions are recorded and replayed from: the input log.
 pub interface IoTape {
+    fn player_file_tape(mut self) -> PlayerFileTape { return PlayerFileTape {} }
+    fn records_load_clocks(self) -> bool { return false }
+    fn take_load_clocks(mut self) -> List<u8>? { return none }
     /// Recording, keeps `live`, the cut's completions, and gives them back; replaying, gives the
     /// log's in their place; live, gives `live`.
     fn tape_pass(mut self, live: own List<u8>) -> List<u8>
@@ -65,6 +69,9 @@ pub interface IoTape {
 }
 
 impl IoTape for Link {
+    fn player_file_tape(mut self) -> PlayerFileTape { return self.take_player_file_tape() }
+    fn records_load_clocks(self) -> bool { return self.recording() }
+    fn take_load_clocks(mut self) -> List<u8>? { return self.take_load_clock_log() }
     fn tape_pass(mut self, live: own List<u8>) -> List<u8> {
         return self.plugin_io(live)
     }
@@ -1211,6 +1218,65 @@ impl AsyncIo {
     pub fn inherit(mut self, serial: u32, holding: bool) {
         self.count = serial
         self.holding = holding
+    }
+
+    pub fn auth_mark(self) -> (u32, List<u64>) {
+        var handles = List<u64>()
+        for (handle, _) in self.ops { handles.push(handle) }
+        return (self.count, handles)
+    }
+
+    pub fn write_auth_ops(self, w: mut Writer, before: (u32, List<u64>)) {
+        let (serial, handles) = before
+        w.i32(i32.wrap(self.count))
+        var removed = List<u64>()
+        for handle in handles {
+            if not self.ops.contains(handle) { removed.push(handle) }
+        }
+        w.count(removed.len())
+        for handle in removed { w.i64(i64.wrap(handle)) }
+        var added = List<(u64, u64)>()
+        for (handle, op) in self.ops {
+            let h = AbiHandle { raw: handle }
+            if h.generation() == 0xffffff and h.index() > serial { added.push((op.submitted, handle)) }
+        }
+        added.sort()
+        w.count(added.len())
+        for (_, handle) in added {
+            let op = self.ops.find(handle) else continue
+            w.i64(i64.wrap(handle))
+            w.string(op.plugin, 128)
+            w.i32(i32.wrap(op.callback))
+            w.bool(op.socket)
+        }
+    }
+
+    pub fn read_auth_ops(mut self, r: mut Reader) ! DecodeError {
+        let serial = u32.wrap(try r.i32())
+        if not self.replays or serial < self.count {
+            fail DecodeError { message: "invalid auth async serial" }
+        }
+        let max_removed = r.left() / 8
+        let removed = try r.count(max_removed)
+        for _ in 0..removed {
+            let handle = u64.wrap(try r.i64())
+            if not self.ops.contains(handle) { fail DecodeError { message: "unknown cancelled auth async operation" } }
+            self.end(handle)
+        }
+        let max_added = r.left() / 14
+        let added = try r.count(max_added)
+        for _ in 0..added {
+            let handle = u64.wrap(try r.i64())
+            let h = AbiHandle { raw: handle }
+            let plugin = try r.string(128)
+            let callback = u32.wrap(try r.i32())
+            let socket = try r.bool()
+            if h.raw != AbiHandle.make(HANDLE_ASYNC_OP, h.index(), 0xffffff).raw or h.index() <= self.count or h.index() > serial or self.ops.contains(handle) or id_problem(plugin) != none {
+                fail DecodeError { message: "invalid auth async operation" }
+            }
+            self.add(handle, plugin, callback, socket)
+        }
+        self.count = serial
     }
 
     pub fn release(mut self) {

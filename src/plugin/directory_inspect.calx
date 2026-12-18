@@ -44,7 +44,7 @@ module plugin.directory_inspect
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, fn_by_name, fn_info}
 import plugin.bundle.{ReadError, WASM_ENTRY, name_problem, names_clash, open_upload}
 import plugin.capabilities.{CAPABILITY_NAMES, capability_bit, capability_names}
-import plugin.directory_listing.{Listing, VERIFIED_CI_BUILD, description_of, description_size_problem, listed_members, listing_of, page_json}
+import plugin.directory_listing.{Listing, TRANSLATIONS_MAX, VERIFIED_CI_BUILD, description_of, description_size_problem, listed_members, listing_of, page_json, translations_from_bytes}
 import plugin.directory_review.{Decision, RELEASE_VERSION_MAX, Review, approved, release_version}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Manifest, reserved_namespace}
@@ -549,16 +549,35 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
     // Every other file and folder is read too, so that the whole upload reads back as its
     // records say. The description file the listing names is kept while it's checked.
     let description = if let l = r.listing { l.description_file.copy() } else { none }
+    let translations_file = if let l = r.listing { l.translations_file.copy() } else { none }
     var described = false
     var description_text: String? = none
+    var translated = false
+    var translations: Json? = none
     for f in files {
         if builds.contains(f.name.copy()) {
             continue
         }
         let named = description == some(f.name.copy())
+        let localized = translations_file == some(f.name.copy())
         // An oversized one is still read and verified, but not kept.
         let big = if named { description_size_problem(f.size) } else { none }
-        let read = try read_file(kept, f, named and big == none, mut left)
+        let large = localized and f.size > TRANSLATIONS_MAX
+        let read = try read_file(kept, f, (named and big == none) or (localized and not large), mut left)
+        if localized {
+            translated = true
+            if large {
+                problem(mut r, "plugin.toml: directory.translations_file: exceeds {TRANSLATIONS_MAX} bytes")
+            } else {
+                match isolate(|| translations_checked(read.copy())) {
+                    ok((values, reason)) => {
+                        translations = values
+                        if let why = reason { problem(mut r, "plugin.toml: directory.translations_file: {escaped(why)}") }
+                    },
+                    err(_) => problem(mut r, String("plugin.toml: directory.translations_file: can't be read")),
+                }
+            }
+        }
         if not named {
             continue
         }
@@ -581,6 +600,11 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
             problem(mut r, "plugin.toml: directory.description_file: `{escaped(d.copy())}` isn't in the bundle")
         }
     }
+    if let file = translations_file {
+        if not translated {
+            problem(mut r, "plugin.toml: directory.translations_file: `{escaped(file)}` isn't in the bundle")
+        }
+    }
     if r.left_out > 0 {
         r.problems.push("and {r.left_out} more problems")
     }
@@ -589,13 +613,20 @@ pub fn inspect_upload(bytes: own List<u8>) -> (Inspection, List<u8>) ! String {
     if r.problems.is_empty() {
         if let l = r.listing {
             sealed.entry = some(draft_of(manifest, l, r.targets))
-            sealed.page = some(page_json(l, description_text))
+            sealed.page = some(page_json(l, description_text, translations))
         } else {
             sealed.problems = [String("plugin.toml has no [directory] table")]
         }
     }
     r.sealed = some(sealed)
     return (r, kept)
+}
+
+fn translations_checked(bytes: own List<u8>) -> (Json?, String?) {
+    return match translations_from_bytes(bytes) {
+        ok(values) => (some(values), none),
+        err(why) => (none, some(why)),
+    }
 }
 
 // The description in `bytes`, or why it can't be one.

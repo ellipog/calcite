@@ -38,8 +38,8 @@ commands = ["/home set <name>", "/home <name>"]
 trailer = "https://example.org/homes/trailer"
 
 [[directory.compatibility]]
-mc_version = "26.4"
-protocol = 778
+mc_version = "26.4.1"
+protocol = 779
 calcite_version = "0.1.0"
 players = "no_client_install"
 ```
@@ -51,6 +51,7 @@ players = "no_client_install"
 - `license`: the release's license, as an SPDX license expression of at most 256 bytes, such as `MIT` or `Apache-2.0 OR MIT`. A port's upstream license stays in `license_or_permission`.
 - `notes`: what changed in this release, at most 2000 characters. It can run over several lines.
 - `description_file`: a Markdown file in the archive's `assets/` directory, such as `assets/description.md`, that describes the plugin on its directory page. It's UTF-8, at most 20000 characters, and follows the same character rules as the other text, apart from tabs and line breaks. The directory checks it at upload and shows it beside the entry, but it isn't part of the signed entry.
+- `translations_file`: an optional UTF-8 JSON file in `assets/`, such as `assets/translations.json`. Studio can export it with the listing table. Use locale keys `en`, `zh`, `ja`, `es` or `pt`, for example `{"es":{"summary":"Guarda tus hogares"}}`. Each locale may override `name`, `summary` and Markdown `description` independently. Omitted fields use the default listing text. The directory checks and reviews these overrides with the bundle and serves them separately from the signed entry.
 - `commands`: how the plugin's commands are used, for its directory page: at most 16, none twice, each at most 128 characters and starting with `/` and the command's name, such as `/home set <name>`.
 - `trailer`: an `https://` link to a page with a video of the plugin, with a path, under the same rules as `homepage`. The directory page links to it and doesn't play it. Like the description, `commands` and `trailer` aren't part of the signed entry.
 - `[[directory.compatibility]]` (at least one): a Minecraft version and protocol the release supports, and the Calcite version it runs on. If `plugin.toml` sets `mc_version` or `protocol`, every row must match it. `players` is `no_client_install`, or a `[directory.compatibility.players]` table naming the mod players install: `mod`, `mod_version`, `loader`, `loader_version` and an optional `dependencies` table of mod names and versions. The entry gives each row the hard dependencies from `[dependencies]`.

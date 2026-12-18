@@ -8,15 +8,16 @@ import json.tree.{Json, parse, write_object}
 import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, StageInfo, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_BLOCK, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_OK, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.isolation.{CLOCK_FUEL, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
-import plugin.registries.{entry_handle}
+import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.services.{Randoms, mix}
 import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import random.any.{AnyRandom}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
 import rig.registries.{load_vanilla}
@@ -55,7 +56,7 @@ import world.pos.{BlockPos, ChunkPos}
 import worldgen.biome_manager.{Zoom}
 import worldgen.density.{data_json}
 import worldgen.flat_gen.{FlatGen}
-import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult, Worker}
+import worldgen.generator.{GenSetup, RegistryGenTables, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult, Worker}
 import worldgen.region.{Region}
 import worldgen.scheduler.{Saved, scheduler_for}
 import worldgen.terrain.{air_filled}
@@ -96,6 +97,10 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     var data = List<u8>()
     if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
     data[0] = 2
+    if world == 2 and x == 4 and z == 0 {
+        var added = 0u32
+        if abi.block_state_resolve(ctx, "reload:terrain", mut added) == 0 and added != 0 { data[0] = 3 }
+    }
     data[4] = u8.wrap(2 + i32_le(stage, 8))
     put_state(mut data, 16 + seed_column(seed), 2)
     if world == 2 and z == 0 and (x == 0 or x == 8) {
@@ -238,7 +243,7 @@ pub fn run_child(test: str, fixture_set: str = "") {
     }
     // Plugins build with calx's own compiler, not a CI wrapper.
     let run = child.env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
-    assert(run.status.success(), "{run.text()}{run.error_text()}")
+    assert(run.status.success(), "{test} child failed:\n{run.text()}{run.error_text()}")
     remove_dir_all(dir)!
     println("ok")
 }
@@ -351,17 +356,17 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-fn terrain_host(settings: own Settings, regs: Shared<Registries>) -> PluginHost {
+fn terrain_host(settings: own Settings, regs: Shared<Registries>, asymmetric: bool = false) -> PluginHost {
     var host = PluginHost.before_packs(settings)
     host.bind_registries(regs)
     var tape = LiveInputs {}
-    host.publish_services(Snapshot {
-        worlds: [
-            (AbiHandle.make(HANDLE_WORLD, 0, 1).raw, "minecraft:overworld"),
-            (AbiHandle.make(HANDLE_WORLD, 1, 1).raw, "example:moon"),
-            (AbiHandle.make(HANDLE_WORLD, 2, 1).raw, "example:sky"),
-        ],
-    }, mut tape)
+    var worlds: List<(u64, String)> = [
+        (AbiHandle.make(HANDLE_WORLD, 0, 1).raw, "minecraft:overworld"),
+        (AbiHandle.make(HANDLE_WORLD, 1, 1).raw, "example:moon"),
+        (AbiHandle.make(HANDLE_WORLD, 2, 1).raw, "example:sky"),
+    ]
+    if asymmetric { worlds.push((AbiHandle.make(HANDLE_WORLD, 3, 1).raw, "example:asymmetric")) }
+    host.publish_services(Snapshot { worlds: worlds }, mut tape)
     return host
 }
 
@@ -696,6 +701,33 @@ fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, se
 
 fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = false) -> Map<i32, Chunk> {
     return finish_with_terrain(net, mut jobs, count, saved, keep, none)
+}
+
+fn refresh_terrain_bindings(dir: String, setup: GenSetup, context: ChunkContext, registries: Shared<Registries>, hook: own Shared<TerrainHook>) {
+    let net = Net.new()!
+    make_dir_all(dir.copy())!
+    var jobs = ChunkJobs.new(dir, context.copy(), some(setup.copy()), net.waker()!, 2, false)
+    jobs.bind_terrain(hook)
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    let before = finish(net, mut jobs, 1, false, keep: true)
+    assert(before[0].block(0, 304, 0) == 2)
+
+    var custom = PluginRegistries.of(registries.value, STATE_COUNT)
+    assert(custom.register(0, "reload", REGISTRY_BLOCK, "terrain", []).0 == STATUS_OK)
+    custom.freeze()
+    var next = context.copy()
+    next.format.states = custom.states_codec(context.format.states)
+    next.table = custom.states_table(context.table, next.format.states)
+    let shared = Shared(custom)
+    let bindings = Shared(TerrainRegistries { vanilla: registries.copy(), items: Shared(ItemCodecs.new(registries.copy())), states: Shared(next.format.states.copy()), custom: shared.copy() })
+    let tables = Shared(RegistryGenTables { registries: registries.copy(), custom: shared, table: next.table.copy(), mobs: setup.mob_facts.copy(), terrain: some(bindings) })
+    var fence = jobs.fence_registry_workers(some(tables.copy()))
+    assert(fence.wait(30000000000))
+    assert(jobs.refresh_registry_workers(next, fence, some(tables)))
+
+    jobs.ask_chunk(ChunkPos { x: 4, z: 0 })
+    let after = finish(net, mut jobs, 1, false)
+    assert(after[4].block(0, 304, 0) == 3, "installed terrain provider did not resolve the new state")
 }
 
 fn finish_with_terrain(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool, recording: (TerrainTape, ChunkContext)?) -> Map<i32, Chunk> {
@@ -1406,8 +1438,12 @@ fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plu
 // The uniform flat world's server on `link` with `host`'s plugins, its spawn searched as the world
 // opens, and the Overworld's chunk context. A replay opens no folders, as a replay has none.
 pub fn terrain_server(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own Link, host: own PluginHost, flat: bool = true, chunk_distance: i32? = none) -> (Network, ChunkContext) {
+    return open_terrain_server(dir, setup, regs, link, some(host), flat, chunk_distance)
+}
+
+fn open_terrain_server(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own Link, host: own PluginHost?, flat: bool, chunk_distance: i32?) -> (Network, ChunkContext) {
     let lang = load_language()!
-    let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
+    let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.1.jar")!), regs.value)!
     var props = ServerProperties.defaults()
     if let distance = chunk_distance {
         props.view_distance = distance
@@ -1424,7 +1460,7 @@ pub fn terrain_server(dir: String, setup: GenSetup, regs: Shared<Registries>, li
     let config = Configuration.new("calcite", [], [], regs.value, [none])
     let replaying = link.replaying()
     var server = Network.new(link, status, login, lang, Services.offline(), config, world)
-    server.install_plugins(host)
+    if let plugins = host { server.install_plugins(plugins) }
     let data = LevelData.new_world("world", GameType.Survival, props.difficulty, false, DataPacks { enabled: ["vanilla"], disabled: [] }, VANILLA_FEATURES)
     server.set_level(some(data), "world", "calcite")
     server.set_world_gen(gen.write(), false)
@@ -1477,23 +1513,28 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
                 for e in events { _ = server.handle(e, 0) }
             }
             var occupied = List<Heap>()
-            for _ in memory().1..1024usize { occupied.push(Heap.new(1048576)) }
+            let heap_limit = 1024usize
+            for _ in memory().1..heap_limit { occupied.push(Heap.new(1048576)) }
             let query = "execute positioned 1024 100 0 positioned over world_surface run seed"
-            let began = unsafe { Instant.now() }
             server.rcon("forceload add 1024 0")
             server.rcon(query)
             assert(not server.rcon_reply().contains("{setup.seed}"), "managed read exposed substitute")
-            assert(unsafe { Instant.now() }.nanos_since(began) < 30000000000, "managed read waited for timeout")
+            for e in server.take_logs() {
+                assert(not e.message.contains("Gave up waiting on the server thread"), "exhausted managed read gave up instead of reporting unavailable")
+            }
             occupied.clear()
             let recovery = unsafe { Instant.now() }
-            loop {
-                server.rcon(query)
-                let retried = server.rcon_reply()
-                if retried.contains("{setup.seed}") { break }
-                assert(unsafe { Instant.now() }.nanos_since(recovery) < 30000000000, "managed read did not recover: {retried}")
+            var now = 0u64
+            while not server.chunk_full_for_test(0, 64, 0) {
+                assert(unsafe { Instant.now() }.nanos_since(recovery) < 30000000000, "managed read did not recover: {server.loopback_work_for_test()}; plugin heap slots {memory().1}/{heap_limit}")
+                now += server.tick_nanos()
+                server.tick(now)
                 net.poll(100, mut events)
-                for e in events { _ = server.handle(e, 0) }
+                for e in events { _ = server.handle(e, now) }
             }
+            server.rcon(query)
+            let recovered = server.rcon_reply()
+            assert(recovered.contains("{setup.seed}"), "managed read failed after the full chunk arrived: {recovered}")
         }
     }
     terrain_server_halt(mut server, net)
@@ -1554,6 +1595,12 @@ fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     _ = server.take_logs()
     let recorded = disposition(server)
     let log = server.take_log()
+    let without_driver = Link.replay(log.copy())!
+    assert(without_driver.terrain_was_live(), "opening the recorded world kept no plugin block numbering")
+    let (missing, _) = open_terrain_server("{dir}/missing", setup, regs, without_driver, none, true, none)
+    var blocked = missing
+    let stopped = blocked.report().stopped ?? String()
+    assert(stopped.contains("no live terrain driver") and not blocked.replay_step(), "the replay opened without a driver: {stopped}")
     var replaying = settings.copy()
     replaying.cache = builds.cache_at("{dir}/replay-cache")
     replaying.terrain_inputs = true
@@ -1650,7 +1697,20 @@ fn biome_surface(dir: String, builds: Builds, source: String, setup: GenSetup, c
 
 // The terrain of (2,0) is parked by (0,0) and participates in (3,0)'s
 // decoration. One stray plains quart would select the snow feature.
-fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>) {
+fn asymmetric_biomes(chunk: Chunk, desert: u32, badlands: u32) {
+    for section in 0..2 {
+        for qy in 0..4 {
+            for qz in 0..4 {
+                for qx in 0..4 {
+                    let special = (section == 0 and (qx, qy, qz) == (3, 1, 0)) or (section == 1 and (qx, qy, qz) == (0, 2, 1))
+                    assert(chunk.biome_at(qx * 4, 288 + section * 16 + qy * 4, qz * 4) == (if special { badlands } else { desert }), "wrong provider quart at {section}/{qx}/{qy}/{qz}")
+                }
+            }
+        }
+    }
+}
+
+fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>, asymmetric: (u32, u32)? = none) {
     let net = Net.new()!
     var reference: Chunk? = none
     var serialized = List<u8>()
@@ -1672,13 +1732,15 @@ fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<Te
                 jobs.flush()
                 let parked = jobs.read_starts_now(ChunkPos { x: 2, z: 0 })
                 assert(parked.chunk != none, "missing parked terrain in {mode}")
+                if let (desert, badlands) = asymmetric { asymmetric_biomes(parked.chunk!.value, desert, badlands) }
             }
             jobs.ask_chunk(pos)
             let chunks = finish(net, mut jobs, 1, false)
             let layer = chunks[3].block(5, 306, 7)
             assert(layer == 0, "parked desert selected plains snow: {mode}, {workers} workers, layer={layer}")
+            if let (desert, badlands) = asymmetric { asymmetric_biomes(chunks[3], desert, badlands) }
             if let one = reference { same(one, chunks[3]) } else { reference = some(chunks[3].copy()) }
-            let data = ChunkData.generated(ctx.format, pos, chunks[3], ChunkRest.empty(1))
+            let data = ChunkData.generated(ctx.format, pos, chunks[3], ChunkRest.empty(chunks[3].section_count()))
             assert(data.provider_biomes == none, "decoration quarts leaked into a full save")
             let bytes = encode_tag(data.write(ctx.format)!, Compression.Deflate)
             if serialized.is_empty() { serialized = bytes } else { assert(bytes == serialized, "save changed after {mode}") }
@@ -1738,6 +1800,22 @@ fn biome_features(dir: String, builds: Builds, source: String, setup: GenSetup, 
     }
     assert(host.plugins[0].guard.faults == 50, "wrong rollback count")
     host.shutdown()
+    let badlands = setup.biomes.id_named("minecraft:badlands")!
+    flat.min_y = 288
+    flat.height = 32
+    var layers = List<u32>()
+    for _ in 0..16 { layers.push(0) }
+    layers.push(1)
+    layers.push(0)
+    layers.push(snow)
+    flat.flat = some(FlatGen { layers: layers })
+    short.min_section = 18
+    short.sections = 2
+    let path = "{dir}/asymmetric"
+    var asymmetric_host = terrain_host(fixture(path.copy(), builds, source), regs, asymmetric: true)
+    let hook = asymmetric_host.terrain_hook(3, 4, type_id, flat.seed, 288, 32) else panic("asymmetric biome provider unavailable: {asymmetric_host.take_notices()}")
+    biome_restart(path, flat, short, hook, some((u32.wrap(desert), u32.wrap(badlands))))
+    asymmetric_host.shutdown()
 }
 
 // Keep one batch open across the priming jobs. With a two-fault limit,
@@ -1835,11 +1913,23 @@ fn provider_sources() -> List<(str, String)> {
     if z == 0 and (x == 0 or x == 8 or x == 16) { panic("terrain panic {x}!") }
     return if x < -3 { -1 } else { 0 }
 "#)
-    let edited = source.replace("data[0] = 2", #"
+    let edited = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
     data[0] = 2
     var desert = 0u64
     if abi.id_resolve(ctx, 5, "minecraft:desert", mut desert) != 0 { return -1 }
-    for i in 0..64usize { if world != 1 or x != 1 or z != 1 or i != 63 { data[16384 + i * 4] = u8.wrap(desert) } }
+    for i in 0..64usize {
+        if world != 1 or x != 1 or z != 1 or i != 63 { set_u32_le(mut data, 16384 + i * 4, u32.wrap(desert)) }
+    }
+    if world == 3 {
+        var lower = List<u8>()
+        var badlands = 0u64
+        if abi.id_resolve(ctx, 5, "minecraft:badlands", mut badlands) != 0 { return -1 }
+        if abi.worldgen_section_read(ctx, 18, mut lower) != 16648 { return -1 }
+        for i in 0..64usize { set_u32_le(mut lower, 16384 + i * 4, u32.wrap(desert)) }
+        set_u32_le(mut lower, 16384 + 19 * 4, u32.wrap(badlands))
+        set_u32_le(mut data, 16384 + 36 * 4, u32.wrap(badlands))
+        if abi.worldgen_section_write(ctx, 18, lower) != 0 { return -1 }
+    }
 "#)
     let surface = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
     data[0] = 1
@@ -1949,7 +2039,7 @@ fn custom_features(dir: String, setup: GenSetup, ctx: ChunkContext, hook: Shared
     var gen = setup.copy()
     gen.flat = some(FlatGen { layers: [1], features: true })
     gen.source = some(parse(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#)!)
-    let jar = vanilla_jar("oracle/jars/server-26.4.jar")!
+    let jar = vanilla_jar("oracle/jars/server-26.4.1.jar")!
     var files = List<(String, Place)>()
     for i in 0..jar.len() { files.push((jar.name(i), Place.Archive(0, i))) }
     let Json.Object(base) = data_json(setup.data!.value, "minecraft:plains", "biome")! else panic("missing plains")
@@ -2012,7 +2102,7 @@ pub fn custom_world(host: PluginHost, setup: GenSetup, regs: Shared<Registries>)
     let total = custom.value.state_total()
     assert(total == STATE_COUNT + 167 * 166 and custom.value.block_state(STATE_COUNT) != none and custom.value.block_state(65535) != none and custom.value.block_state(65536) != none, "registry did not number 65535 and 65536: {total} states")
     let lang = load_language()!
-    let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
+    let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.1.jar")!), regs.value)!
     let gen = WorldGenSettings.new_world(setup.seed, false, "minecraft:flat")
     var world = World.load_with_plugins(ServerProperties.defaults(), setup.seed, regs, types, gen.dimensions, setup.data, Shared(lang.copy()), some(custom.copy()))!
     world.set_data(setup.data!)
@@ -2105,7 +2195,7 @@ fn jobs_env() -> JobsEnv {
     let blocks = regs.value.builtin[regs.value.find_builtin("block")!].copy()
     let setup = GenSetup {
         settings: "minecraft:overworld", seed: -173, structures: false,
-        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))),
         uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
         fluids: regs.value.builtin[regs.value.find_builtin("fluid")!].copy(),
         biomes: regs.value.synced[regs.value.find("worldgen/biome")!].copy(),
@@ -2172,6 +2262,8 @@ pub fn run_jobs_core() {
         if let Notice.Log(_, _, message) = notice { logged.push(message.copy()) }
     }
     assert(logged == ["terrain 0", draw], "called provider for saved terrain or full chunk: {logged}")
+    refresh_terrain_bindings("{dir}/registry-bindings", setup, ctx, regs, hook.copy())
+    _ = host.take_notices()
     let fail_hook = host.terrain_hook(0, 3, type_id, setup.seed, -64, 384)!
     make_dir_all("{dir}/failed")!
     let net = Net.new()!
@@ -2461,6 +2553,30 @@ fn wasm_forced(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
     host.shutdown()
 }
 
+fn wasm_store_survives_bad_stage(settings: own Settings, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32, seed: i64) {
+    var host = terrain_host(settings, regs)
+    let info = StageInfo {
+        world: AbiHandle.make(HANDLE_WORLD, 2, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
+        min_y: -64, height: 384, stage: WORLDGEN_STAGE_TERRAIN,
+    }
+    var worker = host.terrain_slot(info, seed)!.start()!
+    var chunk = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+    let (made, _) = worker.stage(0, 0, ctx.table, mut chunk)!
+    assert(made.code() == STATUS_OK and made.fault == none and worker.kept_wasm_stores_for_test() == 1, "the stage did not warm the store pool")
+
+    var bad = Chunk.new(ctx.table, -64, 1, ctx.format.plains)
+    match worker.stage(0, 0, ctx.table, mut bad) {
+        err(code) => assert(code == STATUS_BAD_ARGUMENT, "stage setup failed with {code}"),
+        ok(_) => panic("stage setup accepted the wrong chunk height"),
+    }
+    assert(worker.kept_wasm_stores_for_test() == 1, "stage setup lost the pooled store")
+
+    var next = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+    let (retried, _) = worker.stage(0, 0, ctx.table, mut next)!
+    assert(retried.code() == STATUS_OK and retried.fault == none and worker.kept_wasm_stores_for_test() == 1, "the next stage could not reuse the store")
+    host.shutdown()
+}
+
 /// The ridge provider built for wasm32, on the chunk workers (CAL-1736, CAL-1695): the same
 /// chunks, draws and logs as its native build with 1 worker or 3; the sky's world handle; a
 /// failing stage rolled back; faults counted, reported and disabling it only after the batch;
@@ -2481,6 +2597,7 @@ pub fn run_jobs_wasm() {
     }
     let env = jobs_env()
     let (regs, type_id, setup, ctx) = (env.regs, env.type_id, env.setup, env.ctx)
+    wasm_store_survives_bad_stage(wasm_fixture("{dir}/wasm-bad-stage", builds, wasm, "ridge"), ctx, regs, type_id, setup.seed)
 
     var native = terrain_host(fixture("{dir}/native", builds, all[0].1.copy()), regs)
     let native_hook = native.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!

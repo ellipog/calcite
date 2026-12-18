@@ -15,7 +15,7 @@ Ticks desde a criação do mundo, o tempo de jogo original.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+| 10 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -76,7 +76,7 @@ A versão do protocolo que o servidor usa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+| 14 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ A versão do Minecraft que o servidor executa, como `26.4`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+| 15 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

@@ -42,6 +42,7 @@ import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_RANDOM_TICK, BLOCK_USE}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
+import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
@@ -69,6 +70,7 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// `minecraft:redstone_lamp` gives light where its `lit` is true, as the lamp does.
 pub struct BlockDef {
     pub template: String = "minecraft:stone"
+    pub display: String? = none
     pub hardness: f32? = none
     pub resistance: f32? = none
     pub sound: String? = none
@@ -122,12 +124,15 @@ pub struct BlockEntityDef {
     pub sync: bool = true
 }
 
-/// A custom entity type: `width`, `height` and `eye_height`; `category`, the mob category it
+/// A custom entity type: `template`, the type vanilla clients see; `width`, `height` and
+/// `eye_height`; `category`, the mob category it
 /// spawns in (default `misc`); `tracking_range` in chunks and `update_interval` in ticks, as
 /// `EntityType.Builder` has them; `fire_immune`; `summonable`; its own synced data, `data`, a
 /// list of `{name, index, serializer, codec, default}` after its base's; and `callbacks`, a list
 /// of `tick`, `physics`, `collide`, `interact` and `hurt`.
 pub struct EntityDef {
+    pub template: (i32, usize)? = none
+    pub display: String? = none
     pub width: f32 = 0.6f32
     pub height: f32 = 1.8f32
     pub eye_height: f32 = 1.53f32
@@ -247,7 +252,7 @@ pub struct RemapTable {
     client_starts: List<u32> = List<u32>()
     // Registry data is positional. Its final lengths are unknown until packs bind.
     synced_counts: Map<u32, u32> = Map<u32, u32>()
-    // Nonzero only if plugin biomes widen the pack's global wire palette.
+    // Width of a global wire palette when the plugin suffix widens the biome registry.
     pub biome_bits: u8 = 0
 }
 
@@ -489,6 +494,7 @@ pub struct PluginRegistries {
     state_definitions: Map<u32, Tag> = Map<u32, Tag>()
     reload_entries: Set<(u32, u32)>? = none
     reload_states: Set<u32> = Set<u32>()
+    reload_counts: List<u32> = List<u32>()
 }
 
 impl PluginRegistries {
@@ -502,6 +508,18 @@ impl PluginRegistries {
         }
         var r = vanilla.value.copy()
         try self.install_items(mut r)
+        return Shared(try bind_item_views(r))
+    }
+
+    pub fn append_items(self, installed: Shared<Registries>, previous: PluginRegistries) -> Shared<Registries> ! String {
+        let items = previous.custom_count(REGISTRY_ITEM)
+        let components = previous.custom_count(REGISTRY_DATA_COMPONENT_TYPE)
+        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) {
+            return installed.copy()
+        }
+        var r = installed.value.copy()
+        let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
+        try self.extend_items(mut r, extensions, items, components)
         return Shared(try bind_item_views(r))
     }
 
@@ -544,16 +562,55 @@ impl PluginRegistries {
         return Shared(r)
     }
 
+    pub fn append_synced(self, installed: Shared<Registries>) -> Shared<Registries> ! String {
+        if not self.has_synced() { return installed.copy() }
+        var r = installed.value.copy()
+        for key in 0..REGISTRY_COUNT {
+            if self.custom_count(key) == 0 { continue }
+            let (name, group) = registry_name(key)
+            if group != 1 { continue }
+            let at = r.find(name) else fail "missing synchronized registry {name}"
+            for e in self.entries[usize(key)] {
+                let index = usize(e.id)
+                if index < r.synced[at].entries.len() {
+                    if r.synced[at].entries[index].to_string() != e.name {
+                        fail "{name} entry {e.name} would change its ID"
+                    }
+                    continue
+                }
+                if index != r.synced[at].entries.len() {
+                    fail "{name} entry {e.name} is not at the registry tail"
+                }
+                let id = try Identifier.parse(e.name.copy())
+                var bytes = List<u8>()
+                try e.definition.write_any(mut bytes)
+                r.synced[at].add(id, none)
+                r.synced[at].contents.push(bytes.copy())
+                while r.synced[at].full.len() < index {
+                    r.synced[at].full.push([])
+                }
+                r.synced[at].full.push(bytes)
+            }
+            try r.synced[at].bind_network_tail([])
+        }
+        return Shared(r)
+    }
+
     // Append in declaration order before tags and resource codecs resolve names.
     pub fn install_items(self, r: mut Registries) ! String {
         if not self.has_items() {
             return
         }
-        var ext = ItemExtensions()
-        for key in [REGISTRY_ITEM, REGISTRY_DATA_COMPONENT_TYPE] {
+        try self.extend_items(mut r, ItemExtensions(), 0, 0)
+    }
+
+    fn extend_items(self, r: mut Registries, extensions: own ItemExtensions, items: u32, components: u32) ! String {
+        var ext = extensions
+        for (key, first) in [(REGISTRY_ITEM, items), (REGISTRY_DATA_COMPONENT_TYPE, components)] {
             let (name, _) = registry_name(key)
             let at = r.find_builtin(name) else continue
-            for e in self.entries[usize(key)] {
+            for i in usize(first)..self.entries[usize(key)].len() {
+                let e = self.entries[usize(key)][i].copy()
                 if r.builtin[at].id_named(e.name) != none {
                     fail "duplicate {name} entry {e.name} in built-in and plugin registry"
                 }
@@ -650,14 +707,20 @@ impl PluginRegistries {
         return false
     }
 
-    pub fn check_reload(mut self) {
+    pub fn check_reload(mut self, append: bool = false) {
         self.reload_entries = some(Set<(u32, u32)>())
+        if append {
+            for key in 0..REGISTRY_COUNT {
+                self.reload_counts.push(self.custom_count(key))
+            }
+        }
     }
 
     pub fn reload_matches(self, plugin: u32) -> bool {
         let seen = self.reload_entries else return false
         for list in self.entries {
             for e in list {
+                if self.appended(e.registry, e.id) { continue }
                 if e.plugin != plugin { continue }
                 if not seen.contains((e.registry, e.id)) { return false }
                 if e.registry == REGISTRY_BLOCK and self.state_definitions.contains(e.id - self.base(REGISTRY_BLOCK)) and not self.reload_states.contains(e.id) { return false }
@@ -666,9 +729,31 @@ impl PluginRegistries {
         return true
     }
 
+    fn appended(self, registry: u32, id: u32) -> bool {
+        return not self.reload_counts.is_empty() and id >= self.base(registry) + self.reload_counts[usize(registry)]
+    }
+
+    pub fn finish_reload(mut self) -> bool {
+        var added = false
+        if not self.reload_counts.is_empty() {
+            for key in 0..REGISTRY_COUNT {
+                if self.custom_count(key) != self.reload_counts[usize(key)] { added = true }
+            }
+        }
+        self.reload_entries = none
+        self.reload_states.clear()
+        self.reload_counts.clear()
+        if added {
+            self.frozen = false
+            self.freeze()
+        }
+        return added
+    }
+
     // A reload declares against the frozen IDs, without rebuilding or renumbering any entry.
     fn redeclare(mut self, plugin: u32, registry: u32, name: String, definition: List<u8>) -> AbiHandle? {
         let id = self.resolve(registry, name) else return none
+        if self.appended(registry, id) { return none }
         let e = self.entry(registry, id) else return none
         let ok(tag) = read_definition(definition) else return none
         if e.plugin != plugin or e.definition != tag { return none }
@@ -708,7 +793,7 @@ impl PluginRegistries {
         let biomes = usize(self.base(REGISTRY_BIOME))
         let pack_bits = ceil_log2(biomes)
         let bits = ceil_log2(biomes + usize(self.custom_count(REGISTRY_BIOME)))
-        if pack_bits > BIOME_MAX_BITS and bits > pack_bits {
+        if bits > BIOME_MAX_BITS and bits > pack_bits {
             self.server_remap.biome_bits = u8.wrap(bits)
         }
         if self.custom_count(REGISTRY_BLOCK) != 0 {
@@ -846,8 +931,12 @@ impl PluginRegistries {
             if self.reload_entries != none {
                 let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
                 if let h = self.redeclare(plugin, registry, full, definition) { return (STATUS_OK, h) }
+                if self.reload_counts.is_empty() or self.resolve(registry, full) != none {
+                    return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
+                }
+            } else {
+                return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
             }
-            return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
         }
         if registry >= REGISTRY_COUNT {
             return self.failed(STATUS_BAD_ARGUMENT, "{registry} isn't a registry")
@@ -879,7 +968,7 @@ impl PluginRegistries {
             ok(t) => t,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
-        var def = match read_def(registry, tag) {
+        var def = match read_def(registry, tag, modded) {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
@@ -937,7 +1026,8 @@ impl PluginRegistries {
     /// `modded_clients` capability, a state a vanilla client would be shown otherwise than the
     /// server has it is refused, as `register_budgeted` refuses a block's.
     pub fn block_states_budgeted(mut self, block: AbiHandle, properties: List<u8>, left: mut usize, modded: bool = true) -> (i32, u32) {
-        if self.frozen or self.reload_entries != none {
+        let is_new = if let (registry, id) = entry_of(block) { self.appended(registry, id) } else { false }
+        if (self.frozen or self.reload_entries != none) and not is_new {
             if let first = self.redeclare_states(block, properties) { return (STATUS_OK, first) }
             let (s, _) = self.failed(STATUS_WRONG_PHASE, String("custom blocks' states are given while plugins load"))
             return (s, 0)
@@ -1168,9 +1258,10 @@ impl PluginRegistries {
 
     /// The `set_entity_data` items of the custom entity type `kind` with `values`, by slot name,
     /// in `SynchedEntityData.DataValue` form: each slot's index, its serializer and its value,
-    /// those `values` leaves out at their defaults where `all`, and an end of `0xFF`. Or why
+    /// those `values` leaves out at their defaults where `all`, and an end of `0xFF`.
+    /// The vanilla view sends only slots in the template's layout, in index order. Or why
     /// not: the type isn't custom, or a value isn't its slot's shape.
-    pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool) -> List<u8> ! String {
+    pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool = false) -> List<u8> ! String {
         let e = self.entry(REGISTRY_ENTITY_TYPE, kind) else fail "{kind} isn't a custom entity type"
         let Def.Entity(en) = e.def else fail "{e.name} isn't an entity type"
         for (key, _) in values {
@@ -1183,7 +1274,20 @@ impl PluginRegistries {
             }
         }
         var w = Writer.new()
-        for s in en.data {
+        var slots = List<u8>()
+        if vanilla_view {
+            let limit = if let (_, n) = en.template { n } else { 0usize }
+            for (i, s) in en.data.enumerate() {
+                if usize(s.index) < limit {
+                    slots.push(u8.wrap(i))
+                }
+            }
+            slots.sort_by(|a, b| en.data[usize(a)].index.cmp(en.data[usize(b)].index))
+        }
+        let count = if vanilla_view { slots.len() } else { en.data.len() }
+        for j in 0..count {
+            let i = if vanilla_view { usize(slots[j]) } else { j }
+            let s = en.data[i].copy()
             if not values.contains(s.name) and not all {
                 continue
             }
@@ -1444,7 +1548,7 @@ fn codec_bytes(codec: Codec) -> usize {
 // Count the actual typed copies, including any nested NBT they own.
 fn typed_bytes(def: Def) -> usize {
     match def {
-        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
+        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
         Def.Item(i) => {
             var bytes = optional_bytes(i.block) + optional_bytes(i.base)
             if let components = i.components { bytes += tag_bytes(components) }
@@ -1457,7 +1561,7 @@ fn typed_bytes(def: Def) -> usize {
             return bytes
         },
         Def.Entity(en) => {
-            var bytes = text_bytes(en.category) + 128 * en.data.capacity()
+            var bytes = text_bytes(en.category) + optional_bytes(en.display) + 128 * en.data.capacity()
             for slot in en.data {
                 bytes += text_bytes(slot.name) + codec_bytes(slot.codec) + tag_bytes(slot.default)
             }
@@ -1481,7 +1585,7 @@ pub const ITEM_KEYS: [str; 5] = ["max_stack", "components", "block", "base", "cr
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
-pub const ENTITY_KEYS: [str; 10] = ["width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "data", "callbacks"]
+pub const ENTITY_KEYS: [str; 12] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "data", "callbacks", "display"]
 
 /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
 /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
@@ -1489,11 +1593,12 @@ pub const ENTITY_CALLBACKS: [str; 5] = ["tick", "physics", "collide", "interact"
 
 // What `tag` defines in the registry, or why it doesn't read. The item and entity branches read
 // only the keys in `ITEM_KEYS` and `ENTITY_KEYS`; a new key goes in those lists too.
-fn read_def(registry: u32, tag: Tag) -> Def ! String {
+fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     if registry == REGISTRY_BLOCK {
         var b = BlockDef()
         b.template = try id_or(m, "template", b.template)
+        b.display = try opt_id(m, "display")
         if m.contains("hardness") {
             b.hardness = some(try float_or(m, "hardness", 1.5f32))
         }
@@ -1591,6 +1696,13 @@ fn read_def(registry: u32, tag: Tag) -> Def ! String {
         en.fire_immune = try bool_or(m, "fire_immune", en.fire_immune)
         en.summonable = try bool_or(m, "summonable", en.summonable)
         en.data = try read_slots(m)
+        if let template = (try opt_id(m, "template")) {
+            en.template = some(try entity_template(en, template, modded))
+        }
+        en.display = try opt_id(m, "display")
+        if en.display != none and en.template == none {
+            fail "display requires a vanilla entity template"
+        }
         var callbacks = List<str>()
         for name in ENTITY_CALLBACKS {
             callbacks.push(name)
@@ -1859,7 +1971,7 @@ fn client_states(f: ClientFacts, key: String, b: BlockDef, modded: bool) -> Stri
             err(e) => return some("{key}: {e}"),
         }
     }
-    // The template's use, which a client predicts, reads and sets values by their place.
+    // A client predicts the template's use with the template's properties and values.
     if not modded and (b.callbacks & BLOCK_USE) == 0 and f.predicts_use(template) and not f.same_properties(template, b.properties) {
         return some("{key} keeps the use of {f.codec.blocks.name(template)}, which a vanilla client predicts, and so needs each of its properties with its values in its order, which only a plugin with modded_clients can leave out")
     }
@@ -2140,6 +2252,24 @@ fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {
         out.push(DataSlot { name: name, index: u8.wrap(index), serializer: serializer, codec: codec, default: default })
     }
     return out
+}
+
+fn entity_template(en: EntityDef, key: String, modded: bool) -> (i32, usize) ! String {
+    let registry = builtin_names().position(|n| n == "entity_type") else fail "no vanilla entity types"
+    if not key.starts_with("minecraft:") { fail "{key} isn't a vanilla entity type" }
+    let id = builtin_entries(registry).position(|n| n == key[10..]) else fail "{key} isn't a vanilla entity type"
+    let (width, height, eyes, serializers) = vanilla_entity_template(id) else fail "{key} has no vanilla entity template facts"
+    if not modded and (en.width != width or en.height != height or en.eye_height != eyes) {
+        fail "width, height and eye_height must match {key} without modded_clients"
+    }
+    for s in en.data {
+        let index = usize(s.index)
+        if index < 8 { fail "data slot {index} is reserved for the base entity" }
+        if index < serializers.len() and s.serializer != serializers[index] {
+            fail "data slot {index} must use {key}'s serializer {serializers[index]}"
+        }
+    }
+    return (i32.wrap(id), serializers.len())
 }
 
 // The bits of the names `m[key]` lists, each the bit of its place in `names`.

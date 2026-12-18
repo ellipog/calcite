@@ -7,7 +7,8 @@ import java.number.{parse_int}
 import java.uri.{Uri, exception_message}
 import java.uuid.{Uuid}
 import json.gson.{JsonWriter, int_value}
-import json.tree.{Json, Member, as_string, get, write}
+import json.tree.{Json, Member, as_string, get}
+import math.mth.{floor as mth_floor}
 import nbt.tag.{Tag, json_number_tag}
 import registry.builtin.{builtin_names, builtin_entries}
 import resources.identifier.{Identifier}
@@ -359,23 +360,12 @@ impl Component {
     /// The component in JSON, as `from_nbt` reads it. A key given twice is the last, as Gson
     /// reads it.
     pub fn from_json(value: Json) -> Component ! String {
-        match value {
-            Json.Str(s) => return Component.literal(s),
-            Json.Array(items) => {
-                if items.is_empty() {
-                    fail String("List must have contents")
-                }
-                var first = try Component.from_json(items[0])
-                for i in 1..items.len() {
-                    first.extra.push(try Component.from_json(items[i]))
-                }
-                return first
-            },
-            Json.Object(members) => return try from_fields(Fields.Json(members.copy())),
-            _ => {
-                fail "Not a component: {to_json_text(value)}"
-            },
+        var errors = List<String>()
+        let component = read_json(value, mut errors)
+        if not errors.is_empty() {
+            fail errors.join("; ")
         }
+        return component!
     }
 
     /// The component as text, as vanilla's `getString` gives it: its contents, with a
@@ -392,6 +382,75 @@ impl Component {
             e.append_string(lang, mut out)
         }
     }
+}
+
+fn either_error(first: String, second: String) -> String {
+    return "Failed to parse either. First: {first}; Second: {second}"
+}
+
+fn component_list(items: List<Json>, nonempty: bool, errors: mut List<String>) -> List<Component> {
+    var components = List<Component>()
+    var failures = List<List<String>>()
+    for item in items {
+        var item_errors = List<String>()
+        if let component = read_json(item, mut item_errors) {
+            components.push(component)
+        }
+        if not item_errors.is_empty() {
+            failures.push(item_errors)
+        }
+    }
+    var i = failures.len()
+    while i > 0 {
+        i -= 1
+        errors.push(failures[i].join("; "))
+    }
+    if nonempty and components.is_empty() {
+        errors.push(String("List must have contents"))
+    }
+    return components
+}
+
+fn read_json(value: Json, errors: mut List<String>) -> Component? {
+    if let Json.Str(text) = value {
+        return some(Component.literal(text))
+    }
+    if let Json.Array(items) = value {
+        var list_errors = List<String>()
+        var components = component_list(items, true, mut list_errors)
+        if not components.is_empty() {
+            var first = components.remove(0)
+            for component in components {
+                first.extra.push(component.copy())
+            }
+            for e in list_errors { errors.push(e.copy()) }
+            return some(first)
+        }
+        let text = to_json_text(value)
+        errors.push(either_error(either_error("Not a string: {text}", list_errors.join("; ")), "Not a JSON object: {text}"))
+        return none
+    }
+    var field_errors = List<String>()
+    if let Json.Object(members) = value {
+        let fields = Fields.Json(members.copy())
+        let style = read_json_style(members, mut field_errors)
+        var extra = List<Component>()
+        if let v = member(members, "extra") {
+            if let Json.Array(items) = v {
+                extra = component_list(items, true, mut field_errors)
+            } else {
+                field_errors.push("Not a json array: {to_json_text(v)}")
+            }
+        }
+        if let contents = (match Contents.from_fields(fields) { ok(decoded) => some(decoded), err(e) => { field_errors.push(e); none } }) {
+            for e in field_errors { errors.push(e.copy()) }
+            return some(Component { contents: contents, extra: extra, style: style })
+        }
+    }
+    let text = to_json_text(value)
+    let object_error = if field_errors.is_empty() { "Not a JSON object: {text}" } else { field_errors.join("; ") }
+    errors.push(either_error(either_error("Not a string: {text}", "Not a json array: {text}"), object_error))
+    return none
 }
 
 // A component in NBT, as `from_nbt` and `from_raw` read it.
@@ -488,8 +547,8 @@ fn object_info(f: Fields) -> ObjectInfo? ! String {
 // `AtlasSprite.MAP_CODEC`: the sprite, of the blocks' atlas unless another's given.
 fn atlas_info(f: Fields) -> ObjectInfo ! String {
     var atlas = blocks_atlas()
-    if let a = f.text_at("atlas") {
-        atlas = try Identifier.parse(a)
+    if f.has("atlas") {
+        atlas = try Identifier.parse(try f.string("atlas"))
     }
     let sprite = try Identifier.parse(try f.string("sprite"))
     return ObjectInfo.Atlas(atlas, sprite)
@@ -499,7 +558,7 @@ fn atlas_info(f: Fields) -> ObjectInfo ! String {
 // shows.
 fn player_info(f: Fields) -> ObjectInfo ! String {
     if not f.has("player") {
-        fail String("No key player in MapLike")
+        fail f.missing("player")
     }
     let given = (try f.tag("player")) ?? Tag.End
     let profile = match given {
@@ -530,6 +589,21 @@ impl Contents {
     // kind whose fields `f` has, in the order the fuzzy codec tries them: text, a translation, a
     // key binding, a score, a selector, NBT, then an object (CAL-1090).
     fn from_fields(f: Fields) -> Contents ! String {
+        if let Fields.Json(_) = f {
+            if f.has("type") {
+                let kind = try f.string("type")
+                if not content_kinds().contains(kind) {
+                    fail "Unknown element id: {kind}"
+                }
+                return try json_contents(f, kind)
+            }
+            for kind in content_kinds() {
+                if let ok(c) = json_contents(f, kind) {
+                    return c
+                }
+            }
+            fail String("No matching codec found")
+        }
         if f.has("type") {
             let kind = try f.string("type")
             if not content_kinds().contains(kind) {
@@ -580,13 +654,13 @@ impl Contents {
         if kind == "nbt" {
             let path = f.text_at("nbt") else return none
             let source = try data_source(f) else return none
-            let text = NbtText {
-                path: path,
-                interpret: try f.flag("interpret", false),
-                plain: try f.flag("plain", false),
-                separator: try f.boxed("separator"),
-                source: source,
+            let interpret = if let ok(v) = f.flag("interpret", false) { v } else { false }
+            let plain = if let ok(v) = f.flag("plain", false) { v } else { false }
+            if interpret and plain {
+                fail String("'interpret' and 'plain' flags can't be both on")
             }
+            let separator = if let ok(v) = f.boxed("separator") { v } else { none }
+            let text = NbtText { path: path, interpret: interpret, plain: plain, separator: separator, source: source }
             return some(Contents.Nbt(text))
         }
         let info = try object_info(f) else return none
@@ -781,6 +855,70 @@ impl Contents {
                 }
             },
         }
+    }
+}
+
+fn json_contents(f: Fields, kind: String) -> Contents ! String {
+    var errors = List<String>()
+    if kind == "text" {
+        return Contents.Text(try f.string("text"))
+    }
+    if kind == "translatable" {
+        let args = (match f.args("with") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let key = (match f.string("translate") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        if not errors.is_empty() { fail errors.join("; ") }
+        return Contents.Translatable(Translation { key: key!, fallback: f.text_at("fallback"), args: args! })
+    }
+    if kind == "keybind" {
+        return Contents.Keybind(try f.string("keybind"))
+    }
+    if kind == "score" {
+        let score = try f.inner("score")
+        let objective = (match score.string("objective") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let name = (match score_name(score) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        if not errors.is_empty() { fail errors.join("; ") }
+        return Contents.Score(Score { name: name!, objective: objective! })
+    }
+    if kind == "selector" {
+        let separator = (match f.boxed("separator") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+        let pattern = (match f.string("selector") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        if not errors.is_empty() { fail errors.join("; ") }
+        return Contents.Selector(Selector { pattern: pattern!, separator: separator })
+    }
+    if kind == "nbt" {
+        let source = (match json_data_source(f) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let path = (match f.string("nbt") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        if not errors.is_empty() { fail errors.join("; ") }
+        let interpret = if let ok(v) = f.flag("interpret", false) { v } else { false }
+        let plain = if let ok(v) = f.flag("plain", false) { v } else { false }
+        if interpret and plain {
+            fail String("'interpret' and 'plain' flags can't be both on")
+        }
+        let separator = if let ok(v) = f.boxed("separator") { v } else { none }
+        return Contents.Nbt(NbtText { path: path!, source: source!, interpret: interpret, plain: plain, separator: separator })
+    }
+    let fallback = (match f.boxed("fallback") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    let info = (match json_object_info(f) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if not errors.is_empty() { fail errors.join("; ") }
+    return Contents.Object(ObjectText { info: info!, fallback: fallback })
+}
+
+fn json_data_source(f: Fields) -> DataSource ! String {
+    let source = try data_source(f) else fail String("No matching codec found")
+    return source
+}
+
+fn json_object_info(f: Fields) -> ObjectInfo ! String {
+    let info = try object_info(f) else fail String("No matching codec found")
+    return info
+}
+
+fn score_name(f: Fields) -> String ! String {
+    let Fields.Json(members) = f else return try f.string("name")
+    let value = member(members, "name") else fail f.missing("name")
+    return match json_string(value) {
+        ok(name) => name,
+        err(e) => fail either_error(e, e),
     }
 }
 
@@ -1078,34 +1216,57 @@ impl Style {
     // The style a component's JSON object holds.
     /// The style of an object with these members, as `Style.Serializer.MAP_CODEC` reads it.
     pub fn from_json(members: List<Member>) -> Style ! String {
-        var s = Style()
-        if let v = member(members, "color") {
-            s.color = some(try TextColor.parse(try json_string(v, "color")))
+        var errors = List<String>()
+        let style = read_json_style(members, mut errors)
+        if not errors.is_empty() {
+            fail errors.join("; ")
         }
-        if let v = member(members, "shadow_color") {
-            s.shadow_color = some(try json_color(v))
-        }
-        s.bold = try json_bool_at(members, "bold")
-        s.italic = try json_bool_at(members, "italic")
-        s.underlined = try json_bool_at(members, "underlined")
-        s.strikethrough = try json_bool_at(members, "strikethrough")
-        s.obfuscated = try json_bool_at(members, "obfuscated")
-        if let v = member(members, "click_event") {
-            let fields = try json_object(v, "click_event")
-            s.click_event = some(try ClickEvent.from_fields(Fields.Json(fields)))
-        }
-        if let v = member(members, "hover_event") {
-            let fields = try json_object(v, "hover_event")
-            s.hover_event = some(try HoverEvent.from_fields(Fields.Json(fields)))
-        }
-        if let v = member(members, "insertion") {
-            s.insertion = some(try json_string(v, "insertion"))
-        }
-        if let v = member(members, "font") {
-            s.font = some(try Identifier.parse(try json_string(v, "font")))
-        }
-        return s
+        return style
     }
+}
+
+fn read_json_style(members: List<Member>, errors: mut List<String>) -> Style {
+    var s = Style()
+    if let v = member(members, "font") {
+        s.font = (match json_identifier(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    }
+    if let v = member(members, "insertion") {
+        s.insertion = (match json_string(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    }
+    if let v = member(members, "hover_event") {
+        s.hover_event = (match json_hover_event(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    }
+    if let v = member(members, "click_event") {
+        s.click_event = (match json_click_event(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    }
+    s.obfuscated = (match json_bool_at(members, "obfuscated") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    s.strikethrough = (match json_bool_at(members, "strikethrough") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    s.underlined = (match json_bool_at(members, "underlined") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    s.italic = (match json_bool_at(members, "italic") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    s.bold = (match json_bool_at(members, "bold") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    if let v = member(members, "shadow_color") {
+        s.shadow_color = (match json_color(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    }
+    if let v = member(members, "color") {
+        s.color = (match json_text_color(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    }
+    return s
+}
+
+fn json_identifier(v: Json) -> Identifier ! String {
+    return try Identifier.parse(try json_string(v))
+}
+
+fn json_text_color(v: Json) -> TextColor ! String {
+    return try TextColor.parse(try json_string(v))
+}
+
+fn json_hover_event(v: Json) -> HoverEvent ! String {
+    return try HoverEvent.from_fields(Fields.Json(try json_object(v)))
+}
+
+fn json_click_event(v: Json) -> ClickEvent ! String {
+    return try ClickEvent.from_fields(Fields.Json(try json_object(v)))
 }
 
 impl TextColor {
@@ -1172,6 +1333,13 @@ enum Fields {
 }
 
 impl Fields {
+    fn missing(self, key: String) -> String {
+        if let Fields.Json(members) = self {
+            return "No key {key} in MapLike[{to_json_text(Json.Object(members.copy()))}]"
+        }
+        return "No key {key} in MapLike"
+    }
+
     // Whether there's a value at `key`.
     fn has(self, key: String) -> bool {
         return match self {
@@ -1202,10 +1370,8 @@ impl Fields {
                 return Fields.Nbt(try nbt_compound(m[key], key), raw)
             },
             Fields.Json(members) => {
-                let v = member(members, key) else {
-                    fail "No key {key} in MapLike"
-                }
-                return Fields.Json(try json_object(v, key))
+                let v = member(members, key) else fail self.missing(key)
+                return Fields.Json(try json_object(v))
             },
         }
     }
@@ -1253,9 +1419,16 @@ impl Fields {
                 }
             },
             Fields.Json(members) => {
-                for item in try json_list_at(members, key) {
-                    out.push(try json_argument(item))
+                var errors = List<String>()
+                let items = try json_list_at(members, key)
+                var i = items.len()
+                while i > 0 {
+                    i -= 1
+                    if let arg = (match json_argument(items[i]) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } }) {
+                        out.insert(0, arg)
+                    }
                 }
+                if not errors.is_empty() { fail errors.join("; ") }
             },
         }
         return out
@@ -1271,10 +1444,8 @@ impl Fields {
                 return try nbt_string(m[key], key)
             },
             Fields.Json(members) => {
-                let v = member(members, key) else {
-                    fail "No key {key} in MapLike"
-                }
-                return try json_string(v, key)
+                let v = member(members, key) else fail self.missing(key)
+                return try json_string(v)
             },
         }
     }
@@ -1293,7 +1464,7 @@ impl Fields {
             },
             Fields.Json(members) => {
                 let v = member(members, key) else {
-                    fail "No key {key} in MapLike"
+                    fail self.missing(key)
                 }
                 let n = json_number(v) else {
                     fail "Not a number: {to_json_text(v)}"
@@ -1344,21 +1515,8 @@ impl Fields {
                 }
             },
             Fields.Json(members) => {
-                let v = member(members, key) else {
-                    fail "No key {key} in MapLike"
-                }
-                match v {
-                    Json.Array(items) => {
-                        for item in items {
-                            let n = json_number(item) else {
-                                fail "Not a number: {to_json_text(item)}"
-                            }
-                            ints.push(i32.wrap(n))
-                        }
-                    },
-                    Json.Str(s) => text = some(s),
-                    _ => {},
-                }
+                let v = member(members, key) else fail self.missing(key)
+                return try json_uuid(v)
             },
         }
         if let t = text {
@@ -1505,7 +1663,7 @@ impl ClickEvent {
         }
         if action == "show_dialog" {
             let dialog = try f.tag("dialog") else {
-                fail String("No key dialog in MapLike")
+                fail f.missing("dialog")
             }
             return ClickEvent.ShowDialog(dialog)
         }
@@ -1597,7 +1755,7 @@ impl HoverEvent {
         let action = try f.string("action")
         if action == "show_text" {
             let text = try f.component("value") else {
-                fail String("No key value in MapLike")
+                fail f.missing("value")
             }
             return HoverEvent.ShowText(Box(text))
         }
@@ -1824,19 +1982,61 @@ fn json_color(v: Json) -> i32 ! String {
     if let n = json_number(v) {
         return i32.wrap(n)
     }
+    let text = to_json_text(v)
+    let first = "Not a number: {text}"
+    let Json.Array(items) = v else fail either_error(first, "Not a json array: {text}")
     var floats = List<f32>()
-    match v {
-        Json.Array(items) => {
-            for item in items {
-                let text = number_text(item) else {
-                    fail "Not a number: {to_json_text(item)}"
-                }
-                floats.push(f32.parse(text) ?? 0.0)
-            }
-        },
-        _ => {},
+    var errors = List<String>()
+    var i = items.len()
+    while i > 0 {
+        i -= 1
+        if let n = number_text(items[i]) {
+            floats.insert(0, f32.parse(n) ?? 0.0)
+        } else {
+            errors.push("Not a number: {to_json_text(items[i])}")
+        }
     }
-    return try argb(floats)
+    if let color = (match argb(floats) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } }) {
+        if not errors.is_empty() { fail errors.join("; ") }
+        return color
+    }
+    if errors.len() == 1 {
+        fail errors[0].copy()
+    }
+    fail either_error(first, errors.join("; "))
+}
+
+fn json_uuid(v: Json) -> Uuid ! String {
+    let text = to_json_text(v)
+    var first = "Not a json array: {text}"
+    if let Json.Array(items) = v {
+        var ints = List<i32>()
+        for item in items {
+            if let n = json_number(item) {
+                ints.push(i32.wrap(n))
+            }
+        }
+        if ints.len() == items.len() {
+            if ints.len() >= 4 {
+                if ints.len() > 4 { fail String("Input is not a list of 4 ints") }
+                let most = (i64(ints[0]) << 32) | (i64(ints[1]) & 0xFFFFFFFF)
+                let least = (i64(ints[2]) << 32) | (i64(ints[3]) & 0xFFFFFFFF)
+                return Uuid.new(most, least)
+            }
+            first = String("Input is not a list of 4 ints")
+        } else {
+            first = "Some elements are not ints: {text}"
+        }
+    }
+    if let Json.Str(s) = v {
+        let id = Uuid.parse(s) else {
+            let error = Uuid.parse_error(s) ?? String("Invalid UUID string")
+            let at = error.find(": ") ?? 0
+            fail either_error(first, "Invalid UUID {s}: {error[at + 2..]}")
+        }
+        return id
+    }
+    fail either_error(first, "Not a string: {text}")
 }
 
 // The ARGB of a vector's x, y, z and w, as red, green, blue and alpha, as `ARGB.colorFromFloat`
@@ -1853,13 +2053,9 @@ fn argb(floats: List<f32>) -> i32 ! String {
 }
 
 /// `ARGB.as8BitChannel`, as `ARGB.color` keeps it: the float times 255, rounded down as
-/// `Mth.floor` rounds, which gives `Integer.MAX_VALUE` below `Integer.MIN_VALUE`, and its low 8
-/// bits.
+/// `Mth.floor` rounds, `(int) Math.floor(v)`, and its low 8 bits.
 pub fn as_8bit_channel(f: f32) -> i32 {
-    let v = f * 255.0f32
-    let i = i32.saturate(v)
-    let floor = if f64(v) < f64(i) { i - 1 } else { i }
-    return floor & 255
+    return mth_floor(f64(f * 255.0f32)) & 255
 }
 
 // The JSON value under `key`, or `none` if there's none or it's null, which `JsonOps`' `MapLike`
@@ -1883,25 +2079,25 @@ fn json_list_at(members: List<Member>, key: String) -> List<Json> ! String {
     return match value {
         Json.Array(items) => items,
         _ => {
-            fail "Not a list: {key}"
+            fail "Not a json array: {to_json_text(value)}"
         },
     }
 }
 
-fn json_string(v: Json, key: String) -> String ! String {
+fn json_string(v: Json) -> String ! String {
     return match v {
         Json.Str(s) => s.copy(),
         _ => {
-            fail "Not a string: {key}"
+            fail "Not a string: {to_json_text(v)}"
         },
     }
 }
 
-fn json_object(v: Json, key: String) -> List<Member> ! String {
+fn json_object(v: Json) -> List<Member> ! String {
     return match v {
         Json.Object(members) => members.copy(),
         _ => {
-            fail "Not a map: {key}"
+            fail "Not a JSON object: {to_json_text(v)}"
         },
     }
 }
@@ -1959,15 +2155,18 @@ fn json_argument(value: Json) -> Argument ! String {
     return match value {
         Json.Number(text) => Argument.Number(json_number_tag(text)),
         Json.Bool(b) => Argument.Bool(b),
-        _ => Argument.Text(try Component.from_json(value)),
+        _ => match Component.from_json(value) {
+            ok(component) => Argument.Text(component),
+            err(e) => fail either_error(String("This value needs to be parsed as component"), e),
+        },
     }
 }
 
 // A JSON value as text, for a message.
 fn to_json_text(value: Json) -> String {
-    var out = List<u8>()
-    write(mut out, value)
-    return String.from_utf8(out) ?? String("?")
+    var out = JsonWriter.new()
+    out.tree(value)
+    return out.into_string()
 }
 
 fn is_digit(b: u8) -> bool {

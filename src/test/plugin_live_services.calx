@@ -12,7 +12,7 @@ import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.repository.{Setup}
-import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, PlayerInfo, SCOPE_REGION}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, AbiHandle, PlayerInfo, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.async_io.{Completion, MemoryTape}
 import plugin.bundle.{native_ext}
 import plugin.host.{OnlinePlayer}
@@ -40,7 +40,8 @@ import std.process.{Command, current_exe, exit, which}
 import std.thread.{sleep}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
-import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_cli, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_held_cli, plugin_io_cli, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
+import test.support.boot_settle.{check_boot_settle}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.advancements.{Advancement, Advancements}
 import world.pos.{BlockPos}
@@ -278,6 +279,65 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 }
+
+const OFFLINE_RECORDS: str = #"
+import calcite.{AbiError, DATA_OWNER_PLAYER, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, RegionCtx, Uuid}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "offline_records")
+pub struct OfflineRecords {
+    tick: Tick
+    joined: Joined
+}
+
+fn record(n: u8) -> List<u8> { return [10, 1, 0, 1, 110, n, 0] }
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let uuid = Uuid { most: 1, least: 2 }
+    let current = try ctx.player_data_read(uuid, "homes")
+    if try ctx.server_tick() == 1 {
+        assert(current.is_empty())
+        try ctx.player_data_write(uuid, "homes", record(1))
+        assert((try ctx.player_data_read(uuid, "homes")) == record(1))
+        try ctx.log(LOG_LEVEL_INFO, "wrote unknown player")
+    } else {
+        assert(current == record(2))
+        try ctx.player_data_write(uuid, "homes", record(3))
+        try ctx.log(LOG_LEVEL_INFO, "ordered after regional write")
+    }
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let current = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "homes")
+    if current == record(1) {
+        try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "homes", record(2))
+        try ctx.log(LOG_LEVEL_INFO, "joined with imported record")
+    } else {
+        assert(current == record(3))
+        try ctx.log(LOG_LEVEL_INFO, "joined with latest record")
+    }
+}
+"#
+
+const OFFLINE_PEER: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Uuid}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "offline_peer")
+pub struct OfflinePeer { tick: Tick }
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let uuid = Uuid { most: 1, least: 2 }
+    assert((try ctx.player_data_read(uuid, "homes")).is_empty())
+    try ctx.log(LOG_LEVEL_INFO, "cannot see another plugin's homes")
+}
+"#
 
 const NOTES: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
@@ -1547,10 +1607,66 @@ fn gate_functions(host: own PluginHost, dir: String) {
     stopped(mut rig)
 }
 
+fn offline_records(settings: own Settings, dir: String, mode: String) {
+    let wasm = mode.starts_with("offline-wasm")
+    let replays = mode.ends_with("-replay")
+    let suffix = if wasm { "wasm" } else { "native" }
+    var config = settings
+    config.dir = join(config.dir.copy(), "offline-{suffix}")
+    config.universe = join(dir.copy(), "offline-{suffix}-world")
+    config.trusted = ["offline_records", "offline_peer"]
+    if wasm { config.wasm = some(WasmConfig { allow_download: true }) }
+    let path = join(dir.copy(), "offline-{suffix}.inputs")
+    var tape = if replays { Link.replay(read(path.copy())!)! } else { Link.record(Net.new()!) }
+    let file = join(config.universe.copy(), "plugins-data/offline_records/players/00000000-0000-0001-0000-000000000002.dat")
+    if replays {
+        make_dir_all(join(config.universe.copy(), "plugins-data/offline_records/players"))!
+        write(file, [255])!
+    }
+    var host = PluginHost.before_packs_with_inputs(config, mut tape)
+    assert(host.load_order == [String("offline_peer"), String("offline_records")], "{host.take_notices()}")
+    let uuid = Uuid.new(1, 2)
+    let player = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
+    let online = Snapshot { players: [(player, uuid, 0)] }
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    _ = host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, [])
+    host.publish_services(online.copy(), mut tape)
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(player))
+    // Do not settle the regional write first: the global UUID access has to order against it.
+    host.start_service_tick(2, 2, 2)
+    _ = host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, [])
+    host.barrier_services(online.copy())
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(player))
+    let got = lines(mut host)
+    assert(got.contains("offline_records: wrote unknown player"), "{got}")
+    assert(got.contains("offline_records: joined with imported record"), "{got}")
+    assert(got.contains("offline_records: ordered after regional write"), "{got}")
+    assert(got.contains("offline_records: joined with latest record"), "{got}")
+    assert(got.contains("offline_peer: cannot see another plugin's homes"), "{got}")
+    if replays {
+        tape.compare_player_files(host.player_file_problem())
+        let report = tape.report()
+        assert(report.differences == 0 and report.stopped == none, "{report}")
+    } else {
+        host.keep_player_files(mut tape)
+        write(path, tape.take_log())!
+    }
+    println("ok {mode}")
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode.starts_with("offline-") {
+            offline_records(settings, dir, mode)
+            return
+        }
+        if mode == "boot-settle-cli" {
+            check_boot_settle(variable("CALCITE_TEST_SERVER") ?? current_exe(), join(dir, mode))
+            return
+        }
         if mode == "plans" or mode == "gate" or mode == "help" {
             settings.dir = join(settings.dir.copy(), "plans-only")
             settings.trusted = ["alpha", "routes"]
@@ -1618,7 +1734,7 @@ fn exercise(dir: String) {
                 for name in [String("io_lockstep.toml"), "io_lockstep.{ext}"] {
                     write(join(dest.copy(), name.copy()), read(join(fixture.copy(), name.copy()))!)!
                 }
-                plugin_io_cli(root, wasm)
+                if mode == "io-cli-held" { plugin_held_cli(root) } else { plugin_io_cli(root, wasm) }
                 return
             }
             if mode.starts_with("io-lockstep-") {
@@ -1769,6 +1885,10 @@ fn exercise(dir: String) {
     assert(got.is_empty(), "nothing runs once it's unloaded: {got}")
 }
 
+fn cli_mode(mode: String) -> bool {
+    return mode == "boot-settle-cli" or mode.starts_with("io-cli-")
+}
+
 fn cli_server(dir: String) -> String? {
     if variable("CALCITE_TEST_SERVER") != none {
         return none
@@ -1813,6 +1933,9 @@ pub fn main() {
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
         if which("wasm-ld") != none {
+            let offline = join(plugins.copy(), "offline-wasm")
+            build(dir, calx, "offline_records", OFFLINE_RECORDS, offline.copy(), true)
+            build(dir, calx, "offline_peer", OFFLINE_PEER, offline, true)
             build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-wasm-only"), true)
             build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-wasm"), true)
             if os() != "windows" {
@@ -1821,6 +1944,9 @@ pub fn main() {
                 build(dir, calx, "warm_wasm", WARM_CARRY, mixed, true)
             }
         }
+        let offline = join(plugins.copy(), "offline-native")
+        build(dir, calx, "offline_records", OFFLINE_RECORDS, offline.copy())
+        build(dir, calx, "offline_peer", OFFLINE_PEER, offline)
         build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-native"))
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
         build(dir, calx, "pending", PENDING, join(plugins.copy(), "pending-only"))
@@ -1836,10 +1962,16 @@ pub fn main() {
     var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     modes.push("io-lockstep-native")
     modes.push("io-cli-native")
+    modes.push("io-cli-held")
+    modes.push("offline-native-record")
+    modes.push("offline-native-replay")
+    modes.push("boot-settle-cli")
     if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
         assert(is_file(join(plugins.copy(), "io-lockstep-wasm/io_lockstep.wasm")), "missing WASM async replay fixture")
         modes.push("io-lockstep-wasm")
         modes.push("io-cli-wasm")
+        modes.push("offline-wasm-record")
+        modes.push("offline-wasm-replay")
     }
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
@@ -1881,12 +2013,12 @@ pub fn main() {
         }
         modes = picked
     }
-    let server = if modes.any(|mode| mode.starts_with("io-cli-")) { cli_server(dir.copy()) } else { none }
+    let server = if modes.any(|mode| cli_mode(mode)) { cli_server(dir.copy()) } else { none }
     // Every mode runs, so one run reports each failing one.
     var failed = List<String>()
     for mode in modes {
         var cmd = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode))
-        if mode.starts_with("io-cli-") {
+        if cli_mode(mode) {
             if let path = server.copy() { cmd = cmd.env("CALCITE_TEST_SERVER", path) }
         }
         let run = cmd.output()!
@@ -1894,7 +2026,7 @@ pub fn main() {
             failed.push("{mode}: {run.text()}{run.error_text()}")
         } else if mode.ends_with("-warm") {
             println("ok {mode}")
-        } else if mode.starts_with("io-lockstep-") or mode.starts_with("io-cli-") {
+        } else if mode.starts_with("io-lockstep-") or cli_mode(mode) or mode.starts_with("offline-") {
             print(run.text())
         }
     }

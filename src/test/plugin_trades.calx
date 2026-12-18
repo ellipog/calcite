@@ -1,0 +1,221 @@
+module test.plugin_trades
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundInteract, ServerboundSelectTrade}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build, mob_server, same_lines}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, packet, stopped}
+import world.menu.{QUICK_MOVE}
+
+pub const TRADE_FIXTURE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import std.bytes.{u32_le}
+
+fn wrapping(ctx: u64) -> bool {
+    var bytes = List<u8>()
+    if abi.plugin_id(ctx, mut bytes) < 0 { return false }
+    return String.from_utf8(bytes) == some(String("trade_wrap"))
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let mode = if wrapping(ctx) { PROVIDER_MODE_WRAP } else { PROVIDER_MODE_REPLACE }
+    if abi.provider_claim(ctx, PROVIDER_TRADES, String("*"), mode, 0, mut claim) != STATUS_UNSUPPORTED { return -50 }
+    for target in ["minecraft:villager", "minecraft:wandering_trader"] {
+        let s = abi.provider_claim(ctx, PROVIDER_TRADES, String(target), mode, 0, mut claim)
+        if s != STATUS_OK { return s }
+        let mask = abi.provider_claim_ops(ctx, claim, 1)
+        if mask != STATUS_OK { return mask }
+    }
+    return STATUS_OK
+}
+
+fn named(out: mut List<u8>, kind: u8, name: str) {
+    out.extend([kind, 0, u8.wrap(name.len())])
+    out.extend(String(name).to_bytes())
+}
+
+fn stack(out: mut List<u8>, key: str, item: str) {
+    named(mut out, 10, key)
+    named(mut out, 8, "id")
+    out.extend([0, u8.wrap(item.len())])
+    out.extend(String(item).to_bytes())
+    named(mut out, 3, "count")
+    out.extend([0, 0, 0, 1, 0])
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or len < 6 or u32_le(input, 0) != 0 or input[4] != 10 { return -51 }
+    let text = String.from_utf8(input[5..].copy()) ?? String()
+    var output = List<u8>()
+    if wrapping(ctx) {
+        let s = abi.provider_call_next(ctx, claim, input, mut output)
+        if s == STATUS_SERVICE_FAILED { return abi.log(ctx, LOG_LEVEL_INFO, "trade rejected answer") }
+        if s < 0 { return s }
+        var second = List<u8>()
+        if abi.provider_call_vanilla(ctx, claim, input, mut second) != STATUS_WRONG_PHASE { return -52 }
+        if abi.log(ctx, LOG_LEVEL_INFO, "trade wrapped") != STATUS_OK { return -53 }
+    } else if text.contains("minecraft:farmer") {
+        output = [9, 10, 0, 0, 0, 1]
+        stack(mut output, "buy", "minecraft:emerald")
+        stack(mut output, "sell", "minecraft:diamond")
+        named(mut output, 3, "xp")
+        output.extend([0, 0, 0, 3, 0])
+        if abi.log(ctx, LOG_LEVEL_INFO, "trade replaced") != STATUS_OK { return -54 }
+    } else if text.contains("minecraft:wandering_trader") {
+        output = [9, 10, 0, 0, 0, 1, 255]
+        if abi.log(ctx, LOG_LEVEL_INFO, "trade malformed") != STATUS_OK { return -55 }
+    } else {
+        let s = abi.provider_call_vanilla(ctx, claim, input, mut output)
+        if s < 0 { return s }
+        if abi.log(ctx, LOG_LEVEL_INFO, "trade vanilla") != STATUS_OK { return -56 }
+    }
+    return abi.invocation_output(ctx, output)
+}
+"#
+
+fn fixtures(dir: String, calx: String, wasm: bool) {
+    let mode = if wasm { "wasm" } else { "native" }
+    let dest = join(dir.copy(), String(mode))
+    build(dir, calx, if wasm { "wasm-src" } else { "native-src" }, "trade_test", String(TRADE_FIXTURE), dest.copy(), wasm: wasm)
+    let ext = if wasm { "wasm" } else { native_ext() }
+    copy(join(dest.copy(), "trade_test.{ext}"), join(dest.copy(), "trade_wrap.{ext}"))!
+    write_text(join(dest, "trade_wrap.toml"), "id = \"trade_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+}
+
+fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
+    let folder = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    var s = Settings {
+        dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
+        universe: join(dir, "universe-{name}"), trusted: ["trade_test", "trade_wrap"], replays: replaying,
+    }
+    s.budgets.tick_ms = 5000
+    if mode == "wasm" { s.wasm = some(WasmConfig { allow_download: true }) }
+    var h = PluginHost.start(s, [])
+    assert(h.plugins.len() == 2, "expected two {mode} trade plugins: {h.take_notices()}")
+    for p in h.plugins { assert(p.runtime == mode, "expected {mode}, got {p.runtime}") }
+    h.bind_registries(v.registries.copy())
+    _ = h.take_notices()
+    return h
+}
+
+fn traces(notices: List<Notice>) -> List<String> {
+    var lines = List<String>()
+    for n in notices {
+        if let Notice.Log(id, _, text) = n { lines.push("{id} {text}") }
+        if let Notice.Faulted(f) = n { lines.push("{f}") }
+    }
+    return lines
+}
+
+fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, List<u8>) {
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{mode}"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(v, dir, mode, mode, false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let a = rig.join(String("Trader"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Trader 0.5 -60 0.5 0 0"))
+    rig.accept_pending(a)
+    for profession in ["farmer", "cleric", "wandering_trader"] {
+        let species = if profession == "wandering_trader" { "wandering_trader" } else { "villager" }
+        rig.console("summon minecraft:{species} 0.5 -60 2.5 \{Tags:[\"trade_fixture\"],NoAI:1b,VillagerData:\{profession:\"minecraft:{profession}\",type:\"minecraft:plains\",level:1\}\}")
+        rig.tick()
+        let seen = rig.clients[a].seen.len()
+        let id = rig.clients[a].seen[seen - 1]
+        rig.clients[a].heard = []
+        rig.clients[a].listening = true
+        rig.send(a, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.tick()
+        assert(rig.clients[a].heard.contains(String("merchant_offers")), "missing offers for {profession}: {rig.clients[a].heard}")
+        if profession == "farmer" {
+            let offer = answer(mut rig, String("data get entity @e[tag=trade_fixture,limit=1] Offers.Recipes[0].sell.id"))
+            if not offer.contains("minecraft:diamond") {
+                let d = mut rig.server.driver.value else panic("missing trades host")
+                panic("the replacement was not installed: {offer}; {traces(d.host.take_notices())}")
+            }
+            rig.console(String("give Trader minecraft:emerald"))
+            rig.send(a, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+            rig.tick()
+            let menu = rig.clients[a].container
+            let state = rig.clients[a].state_id
+            rig.send(a, click_slot(menu, state, 2, 0, QUICK_MOVE))
+            rig.tick()
+            let paid = answer(mut rig, String("clear Trader minecraft:emerald 0"))
+            assert(paid.contains("No items were found"), "vanilla payment was not consumed: {paid}")
+            let sale = answer(mut rig, String("clear Trader minecraft:diamond 0"))
+            assert(sale.contains("Found 1 matching item"), "vanilla trade did not deliver the sale: {sale}")
+            let uses = answer(mut rig, String("data get entity @e[tag=trade_fixture,limit=1] Offers.Recipes[0].uses"))
+            let xp = answer(mut rig, String("data get entity @e[tag=trade_fixture,limit=1] Xp"))
+            assert(uses.ends_with(": 1") and xp.ends_with(": 3"), "vanilla uses or XP differs: {uses}, {xp}")
+        }
+        rig.console("kill @e[type=minecraft:{species}]")
+        rig.tick()
+    }
+    let logs = if let d = mut rig.server.driver.value { traces(d.host.take_notices()) } else { panic("missing trades host") }
+    let log = if record {
+        _ = rig.server.take_logs()
+        rig.server.take_log()
+    } else { [] }
+    stopped(mut rig)
+    return (logs, log)
+}
+
+fn exercise(dir: String) {
+    let original = unsafe { workers() }
+    set_workers(1)
+    let v = load_vanilla_data()
+    let (logs, log) = scene(v, dir.copy(), "native", true)
+    for line in ["trade_test trade replaced", "trade_test trade vanilla", "trade_test trade malformed", "trade_wrap trade wrapped", "trade_wrap trade rejected answer"] {
+        assert(logs.contains(String(line)), "missing {line}: {logs}")
+    }
+    set_workers(4)
+    var server = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-replay"))
+    server.install_plugins(host(v, dir.copy(), "replay", "native", true))
+    let result = server.replay_all()
+    assert(result.same(), "trade replay differs: {result.to_string()}")
+    let d = mut server.driver.value else panic("no host after replay")
+    same_lines(logs, traces(d.host.take_notices()), String("trades replayed on four workers"))
+    if is_dir(join(dir.copy(), "wasm")) {
+        let (wasm, _) = scene(v, dir, "wasm", false)
+        same_lines(logs, wasm, String("trades on Wasmtime"))
+        println("ok trades on native and Wasmtime, replay 1 to 4 workers")
+    } else {
+        assert(variable("CI") == none, "trades Wasmtime fixtures are required on CI")
+    }
+    set_workers(original)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TRADE_FIXTURES") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? which("calx") else panic("trade fixtures need calx")
+    make_dir_all(dir.copy())!
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    fixtures(dir.copy(), calx.copy(), false)
+    if which("wasm-ld") != none { fixtures(dir.copy(), calx, true) }
+    let child = Command.new(current_exe()).arg("plugin_trades").env("CALCITE_TRADE_FIXTURES", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    print("{child.text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -8,7 +8,7 @@ module test.plugin_directory_index
 import directory.key_lists.{DroppedKeys, Previous, SignedKeys, sign_keys}
 import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{DEPTH_MAX, canonical, parse_strict}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, published_keys, verify_text}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, KEYS_MAX, PublishedKeys, RELEASES_MAX, Release, Seen, Withdrawn, download_limit, index_document, key_list, official_directory, official_from_pins, published_keys, verify_text}
 import plugin.directory_review.{Decision, ReleaseVersion, Review}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, KEYS_LIFETIME_MAX, KeySet, TrustedKey, check_signature, sign, signed_bytes}
 import plugin.directory_store.{ReleasePin}
@@ -444,11 +444,7 @@ fn trust_chain() {
     check(idx.seen.index_key == hex(key(2).public_key().bytes()), "the key that signed the index: {idx.seen.index_key}")
     check(trusted_index(c, keys.copy(), good.copy(), idx.seen.copy()).sequence == 10, "the same documents again")
 
-    // Calcite pins no official root key yet, so the official directory is refused, as is any
-    // directory without root keys.
-    let official = official_directory()
-    check(official.id == "official" and official.roots.is_empty(), "an official root key is pinned before one exists")
-    no_roots(official, keys.copy(), good.copy())
+    no_roots(official_from_pins([]), keys.copy(), good.copy())
     no_roots(Directory { id: String(DIR), roots: List<TrustedKey>() }, keys.copy(), good.copy())
 
     key_lists(c, keys.copy(), good.copy(), idx.seen.copy())
@@ -458,6 +454,27 @@ fn trust_chain() {
     entries(c, keys.copy())
     bounds(c, keys.copy(), good.copy())
     schemas(keys, good)
+}
+
+fn official_pins() {
+    let official = official_directory()
+    check(official.id == "official", "the official directory ID is stable")
+    check(official.roots.len() == 1 and official.roots[0].key_id == "official-root-1", "the official directory names its offline root")
+    check(hex(official.roots[0].public.copy()) == "3a63d70abc381a6b50eb41e53743c8b7bdf93908fd35909b8b30535661fc8ba3", "the official directory pins its offline root")
+    let c = chain("official")
+    let keys = keys_doc(c, 3, NOW - DAY, NOW + DAY)
+    let idx = index_doc(c, 10, NOW + DAY, c.releases.copy(), [])
+    let pinned = official_from_pins([(String("root-1"), hex(c.root.public_key().bytes()))])
+    match verify_text(pinned, "{keys}", "{idx}", NOW, Seen {}) {
+        ok(i) => check(i.sequence == 10 and i.keys_sequence == 3 and i.release_count() == 3, "the pinned root trusts both signed documents"),
+        err(e) => panic("official pin: {e.describe()}"),
+    }
+    no_roots(official_from_pins([]), keys.copy(), idx.copy())
+    let wrong = official_from_pins([(String("root-1"), hex(key(9).public_key().bytes()))])
+    match verify_text(wrong, "{keys}", "{idx}", NOW, Seen {}) {
+        ok(_) => panic("trusted the official key list with a different public key under the same ID"),
+        err(e) => says(e.describe(), "keys.json: its signature by `root-1` doesn't match its contents", "wrong official root"),
+    }
 }
 
 fn key_lists(c: Chain, keys: Json, good: Json, seen: Seen) {
@@ -756,7 +773,7 @@ fn dropped_keys(c: Chain, keys: Json) {
     // The floor never goes down, and without --index-floor it's the last list's.
     let after = Previous { file: String("keys.json"), text: rotated.text.copy() }
     let file = DroppedKeys { file: String("dropped.txt"), text: rotated.record.copy() }
-    says(signing(5, some(after.copy()), file.copy(), some(10), [spec("online-2", key(3))]).text, String("refused: --index-floor 10 is below 11: a floor is at least 1, --previous's and the highest dropped.txt records"), "a lower floor")
+    says(signing(5, some(after.copy()), file.copy(), some(10), [spec("online-2", key(3))]).text, String("refused: --index-floor 10 is below 11: use at least the highest of 1, --previous's floor and the floors in dropped.txt"), "a lower floor")
     let kept = signing(5, some(after.copy()), file.copy(), none, [spec("online-2", key(3))])
     check(kept.record == "list 5 11\n" and published_of(trusting(c), kept.text).index_floor == 11, "the last list's floor")
     check(published_of(trusting(c), signing(5, some(after.copy()), file.copy(), some(11), [spec("online-2", key(3))]).text).index_floor == 11, "the same floor given")
@@ -801,17 +818,21 @@ fn recorded_lists(c: Chain, last: Previous, after: Previous, four: DroppedKeys) 
     check(published_of(trusting(c), signing(6, some(on_five), both, none, [spec("online-2", key(3))]).text).index_floor == 11, "list 6 on list 5")
 
     // The floor is never below the highest recorded, even where --previous has a lower one.
-    says(signing(5, some(after.copy()), record("list 4 20\n"), some(11), [spec("online-2", key(3))]).text, String("refused: --index-floor 11 is below 20: a floor is at least 1, --previous's and the highest dropped.txt records"), "a floor below the recorded one")
-    check(published_of(trusting(c), signing(5, some(after.copy()), record("list 4 20\n"), none, [spec("online-2", key(3))]).text).index_floor == 20, "the recorded floor")
+    says(signing(5, some(after.copy()), record("list 2 20\nlist 4 11\n"), some(11), [spec("online-2", key(3))]).text, String("refused: --index-floor 11 is below 20: use at least the highest of 1, --previous's floor and the floors in dropped.txt"), "a floor below the recorded one")
+    check(published_of(trusting(c), signing(5, some(after.copy()), record("list 2 20\nlist 4 11\n"), none, [spec("online-2", key(3))]).text).index_floor == 20, "the recorded floor")
     check(published_of(trusting(c), signing(4, some(last.copy()), record("list 2 5\r\n"), none, [spec("online-1", key(2))]).text).index_floor == 5, "an older recorded list's higher floor")
 
     // The highest sequence and floor count wherever their lines stand, not the last line.
-    says(signing(5, some(after.copy()), record("list 4 20\nlist 3 1\n"), some(11), [spec("online-2", key(3))]).text, String("refused: --index-floor 11 is below 20"), "a higher floor before a lower one")
+    says(signing(5, some(after.copy()), record("list 2 20\nlist 3 1\n"), some(11), [spec("online-2", key(3))]).text, String("refused: --index-floor 11 is below 20"), "a higher floor before a lower one")
+    says(signing(5, some(after.copy()), record("list 4 20\n"), none, [spec("online-2", key(3))]).text, String("refused: --previous keys.json has index floor 11 for list 4, but dropped.txt records 20"), "a recorded floor differs from the signed list")
+    says(signing(5, some(after.copy()), record("list 2 1\nlist 4 11\nlist 2 2\n"), none, [spec("online-2", key(3))]).text, String("refused: --dropped dropped.txt: line 3 gives list 2 index floor 2, but an earlier line gives it 1"), "conflicting floors for an older list")
+    check(published_of(trusting(c), signing(5, some(after.copy()), record("list 4 11\nlist 4 11\n"), none, [spec("online-2", key(3))]).text).index_floor == 11, "identical records for a list agree")
     says(signing(4, some(last.copy()), record("list 4 11\nlist 2 1\n"), none, [spec("online-1", key(2))]).text, String(stale), "a later list before an older one")
     says(signing(4, some(last.copy()), four.copy(), none, [spec("online-1", key(2))]).text, String("pass the last list the root signed, or if list 4 was never published, remove its `list` line from dropped.txt"), "how to undo a list never published")
 
     // The first list is recorded too, and once a list is, a first list is refused.
     check(signing(1, none, no_drops(), none, [spec("online-1", key(2))]).record == "list 1 1\n", "the first list recorded")
+    says(signing(1, none, no_drops(), some(0), [spec("online-1", key(2))]).text, String("refused: --index-floor 0 is below 1: the first list's floor is at least 1"), "an invalid first floor")
     says(signing(1, none, record("list 1 1\n"), none, [spec("online-1", key(2))]).text, String("refused: dropped.txt records key list 1, so this isn't the first"), "a second first list")
 
     for bad in ["list 4", "list 4 11 x", "list  4 11", "list 4 11 ", "list 04 11", "list 4 0", "list -4 11", "list 4 +11", "list 9007199254740992 11"] {
@@ -1306,6 +1327,7 @@ pub fn main() {
     strict()
     signatures()
     trust_chain()
+    official_pins()
     selection()
     release_list_is_private()
     limits()

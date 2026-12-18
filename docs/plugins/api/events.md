@@ -126,6 +126,7 @@ A player is about to teleport.
 | `from` | `vec3` | no | Where they are. |
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
+| `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
 
 ## player_change_world
 
@@ -168,6 +169,7 @@ A player sent a signed chat message. It can be cancelled or masked with vanilla'
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `str` | no | The message. |
 | `filter_mask` | `nbt` | yes | Vanilla's filter mask: `type`, and `mask` as a long array for a partial mask. Optional. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Player handles that must not receive this message. Absent or empty excludes nobody. Replacing the list replaces earlier exclusions. The sender can be excluded. Duplicate, stale and non-player handles have no effect. Optional. |
 
 ## command_preprocess
 
@@ -298,6 +300,7 @@ A player clicked in an open container or their inventory, a virtual container in
 | `slot` | `i32` | no | The slot, or -999 for outside the window. |
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
 
 ## container_open
 
@@ -745,7 +748,7 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 
 ## player_death
 
-A player died with `keepInventory` off, after Curse of Vanishing items are gone and before anything drops. Separate loot tables aren't in `drops`.
+A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

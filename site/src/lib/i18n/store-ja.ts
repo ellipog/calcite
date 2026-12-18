@@ -380,6 +380,7 @@ export const STORE_JA: StoreDict = {
 		chooseCategory: 'カテゴリを選択',
 		tagsPlaceholder: '{n} 個まで、カンマ区切り',
 		authors: '元の作者',
+		translations: '翻訳',
 		description: '説明',
 		createDraft: '下書きを作成',
 		saveDraft: '下書きを保存',

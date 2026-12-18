@@ -67,7 +67,9 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `path_malus_set(target, path_type, malus)` | Nada. Define o malus de um tipo de mob para um tipo de caminho, como diz [Custos de caminhos](#path-costs). | `missing_capability` sem `providers`. `unsupported` para um tipo que não seja um mob. `bad_argument` para `*` ou um alvo que não seja um ID com namespace, um tipo de caminho que não exista, ou um malus que não seja finito ou seja menor que -1. `conflict` para um malus que uma mudança anterior definiu. `wrong_phase` depois da carga. |
 | `path_block_type_set(state, path_type)` | Nada. Dá um tipo de caminho a um estado de bloco. | `missing_capability` sem `providers`. `bad_argument` para um estado que nenhum bloco tenha, ou um tipo de caminho que um bloco não possa ter por si mesmo. `conflict` para um estado a que uma mudança anterior deu tipo. `wrong_phase` depois da carga. |
 
-Um plugin com `providers` e `auth` pode reivindicar `auth` no modo de substituição com o alvo vazio. A operação `login` só é chamada em conexões diretas no modo offline, não na autenticação da Mojang nem no encaminhamento do Velocity. Chame `auth_complete` antes de retornar. Uma recusa envia o motivo fornecido; sem decisão ou em caso de falha do plugin, a entrada é negada. Um perfil aceito ainda passa pelas verificações de banimento, lista de permissões, lotação e duplicidade. Não é possível concluir a decisão depois.
+Um plugin com `providers` e `auth` pode reivindicar `auth` no modo de substituição com o alvo vazio. A operação `login` só é chamada em conexões diretas no modo offline, não na autenticação da Mojang nem no encaminhamento do Velocity. Chame `auth_complete` antes de retornar, ou retorne 1 e passe o `token` do login a `auth_complete` em um callback global posterior, como ao concluir uma operação HTTP ou SQLite. Uma recusa envia o motivo fornecido. Sem decisão, em caso de falha do plugin ou ao atingir o tempo limite, a entrada é negada. Um perfil aceito ainda passa pelas verificações de banimento, lista de permissões, lotação e duplicidade.
+
+`plugin-auth-timeout-ticks` em `calcite.properties` tem valor padrão de 100 ticks (cinco segundos a 20 TPS). Adiar a decisão não estende o prazo normal de login.
 
 ## Verificações de permissão {#permission-checks}
 
@@ -323,7 +325,7 @@ Um golpe pede três ops:
 - `damage`, a op 0, quando o golpe conta. Ela responde com o dano que sobra para a absorção e a vida, como um `f32` little-endian.
 - `knockback`, a op 3, cada vez que o golpe empurra a vítima: o empurrão do próprio ferimento, o empurrão extra de um ataque, o de uma varredura, o de um projétil pela arma dele, e o empurrão que um jogador leva de um golpe que o escudo dele bloqueia em parte. Uma explosão também a pede, para cada entidade viva que ela empurra. O `KnockbackIn` da entrada diz qual empurrão é, com que força, quanto a vítima resiste a ele e a direção dele, com qualquer direção que o vanilla sorteia já sorteada. Ela responde com a nova velocidade da vítima, como um `Vec3`.
 
-`attack_strength`, a op 1, pode ser reivindicada, mas ainda não é chamada. A [referência de provedores](../../../../../docs/plugins/api/providers.md#combat) mostra os bytes de entrada e saída de cada op.
+A operação 1, `attack_strength`, só roda em ataques corpo a corpo de jogadores, antes do processamento de dano do alvo. Ela usa a cadeia `minecraft:player` do atacante, não a do tipo da vítima. `damage` substitui o dano base calculado, que também é usado no cálculo do dano de varredura. A contribuição separada dos encantamentos continua igual à do jogo original. `sweep` e `critical` substituem as decisões de ativar a varredura e o acerto crítico. Ataques corpo a corpo de criaturas não chamam essa operação. A [referência de provedores](../../../../../docs/plugins/api/providers.md#combat) mostra os bytes de entrada e saída de cada op.
 
 Cada op roda a cadeia do tipo atingido: os encapsulamentos dele, no tipo e em `*`, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, uma reivindicação no próprio tipo onde alguma cubra a op e, se não, uma reivindicação `*`, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[combat]` em `plugins/overrides.toml` fixa a substituição para um tipo ou para `*`, como `"minecraft:zombie" = "tough"`. A fixação de um tipo escolhe entre as reivindicações `*` onde nenhum plugin reivindica o próprio tipo, e uma fixação `*` não vale para um tipo que o plugin dela reivindica à parte. Uma camada passa a op adiante uma vez, com `call_next` ou com `call_vanilla` da parte dela mas não com os dois, e com a entrada inteira da op, mudada ou não. Uma segunda chamada recebe `wrong_phase`. A resposta do vanilla é calculada só a partir dessa entrada, então um encapsulamento pode mudar um golpe mudando o que passa adiante. `ops:` em `@override`, ou `provider_claim_ops`, limita uma reivindicação a algumas ops, `1 << op` para cada uma. Para as outras, a cadeia roda como se a reivindicação não existisse.
 
@@ -363,9 +365,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `random_tick`, a op 1, recebe um `BlockTickCall` e devolve o mesmo `BlockRuleAnswer`. Só roda para estados que já recebem ticks aleatórios. Para um bloco personalizado, só `vanilla` roda o modelo e depois o callback `random_tick`. O fluido ainda recebe seu tick aleatório separado, com base no estado que recebeu o tick.
 
-`redstone_power`, a op 2, pode ser reivindicada, mas ainda não é chamada. A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
+`redstone_power`, a op 2, lê o sinal fraco ou direto de um bloco reivindicado. A entrada é um `BlockPowerCall`: `face` aponta de quem lê até o bloco, e `direct` é 0 para sinal fraco ou 1 para direto. Retorne um `i32` em little-endian de 0 a 15. Uma resposta inválida usa o vanilla, que lê o sinal sem entrar na cadeia novamente. A reivindicação não muda se o bloco é fonte ou condutor e não roda durante a geração do mundo. Para reivindicar apenas essa op, chame `provider_claim_ops` com a máscara 4.
 
-Cada op roda a cadeia do bloco: os encapsulamentos dele, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[block_rules]` em `plugins/overrides.toml` fixa a substituição para um bloco, como `"minecraft:redstone_lamp" = "steady"`. Uma camada pode chamar `call_next` e `call_vanilla` da parte dela no máximo uma vez cada. A resposta do vanilla é sempre `vanilla`, e o código do vanilla roda quando a cadeia retorna, então uma cadeia que passa todas as ops adiante não muda nada. Um tick roda as reivindicações dos plugins ativados quando ele começa.
+A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
+
+Cada op roda a cadeia do bloco: os encapsulamentos dele, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[block_rules]` em `plugins/overrides.toml` fixa a substituição para um bloco, como `"minecraft:redstone_lamp" = "steady"`. Uma camada pode chamar `call_next` e `call_vanilla` da parte dela no máximo uma vez cada. Para vizinhos, a resposta do vanilla é `vanilla`, e o código do vanilla roda quando a cadeia retorna, então uma cadeia que passa todas as ops adiante não muda nada. Um tick roda as reivindicações dos plugins ativados quando ele começa.
 
 As ops rodam na thread do servidor no meio da atualização, e só leem: funções que mudam algo retornam `wrong_phase`, e `service_call` e `event_fire` retornam `denied`. As leituras de blocos são ao vivo, como o mundo está na atualização. `random_u64` tira valores de um fluxo próprio do plugin, separado dos aleatórios do vanilla, então uma gravação é reproduzida igual.
 
@@ -379,6 +383,14 @@ Reivindique `minecraft:water` ou `minecraft:lava`, incluindo a água em blocos a
 
 Delegar ao vanilla retorna um marcador sem alterar o mundo. O servidor aplica a resposta final uma vez e usa o vanilla se a resposta falhar ou for inválida. Pós-processamento de chunks, colunas de bolhas, ticks aleatórios de lava e correntes de entidades não chamam este provedor.
 
+## Busca de caminhos {#pathfinding}
+
+`provider_call_vanilla` e `provider_call_next` após a última reivindicação retornam um único byte zero como marcador do vanilla, não um caminho. O plugin pode repassar ou substituir o marcador, mas não pode inspecionar nem modificar o caminho vanilla. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se a resposta final for o marcador, se a chamada falhar ou se a resposta for inválida. Uma substituição válida não executa a busca. `node_cost` só atua em buscas que `find_path` não intercepta.
+
+Reivindique `pathfinding` para um tipo de criatura no modo de substituição ou de envoltório. Use `provider_claim_ops` para escolher `find_path`, `node_cost` ou ambos. Buscas com vários objetivos mantêm o comportamento vanilla.
+
+`find_path` retorna pontos `BlockPos` em ordem ou uma resposta vazia se não houver caminho. `node_cost` substitui a penalidade vanilla de um candidato. Um valor negativo bloqueia o nó. Para delegar, chame `provider_call_next` ou `provider_call_vanilla` com a entrada original.
+
 ## Provedores {#providers}
 
 Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
@@ -389,9 +401,9 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps` | Spawners naturais e especiais. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
-| `"physics"` | `providers` | 0 `move` | Movimento de entidades, gravidade, arrasto e voo de projéteis. |
+| `"physics"` | `providers` | 0 `move` | Deslocamento antes da colisão das criaturas controladas pelo servidor e reivindicadas pelo provedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagação agendada de água e lava. Veja [Regras de fluidos](#fluid-rules). |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
@@ -403,10 +415,18 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` e `random_tick` são chamadas.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed`, `random_tick` e `redstone_power` são chamadas.
 
-Reivindique `spawning` para uma categoria com namespace, como `minecraft:monster`, em `natural`, ou para `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` em `special`. Somente categorias elegíveis e tentativas especiais no momento previsto são chamadas. Os limites são somente leitura. Ambas retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para o comportamento original. Delegar retorna o marcador sem gerar entidades na chamada. Blocos geradores, geradores de desafio, carrinhos, invasões e a geração inicial de criaturas de chunks ficam de fora.
+Reivindique uma categoria como `minecraft:monster` para `natural`, ou `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` para `special`. Ambas as operações retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para vanilla. Use `provider_claim_ops` para ativar `caps` e alterar os limites globais, regionais ou locais de uma categoria. Reivindique `minecraft:spawner` ou `minecraft:trial_spawner` para delegar, pular ou substituir SpawnData em um ciclo ou tentativa. Carrinhos, invasões e a geração inicial de criaturas de chunks ficam de fora.
 
 Em uma patrulha de reposição, o primeiro saqueador aceito lidera a patrulha e o servidor aplica aos saqueadores a configuração original da patrulha. Para cada vendedor ambulante aceito em uma reposição de vendedor, o servidor define sua casa, procura lugares para suas duas lhamas amarradas e redefine a chance de geração do vendedor.
+
+`"physics"` chama `move` antes da colisão no deslocamento próprio de uma criatura controlada pelo servidor cujo tipo foi reivindicado. Reivindique um tipo específico de criatura do vanilla. As camadas são executadas por prioridade e ordem de carregamento, seguidas pela substituição escolhida. A chamada somente para leitura recebe o estado atual da criatura e o deslocamento pretendido. Retorne um vetor finito de até 10 blocos por eixo ou delegue sem alterar o movimento original. Respostas inválidas usam o comportamento vanilla. Colisões, dano de queda, efeitos de blocos e movimento de jogadores, veículos e projéteis não mudam.
+
+## Comércio {#trades}
+
+O provedor 10, operação 0 (`offers`), só é chamado ao gerar novas ofertas. Reivindique `minecraft:villager` ou `minecraft:wandering_trader`. As camadas rodam em ordem decrescente de prioridade e, em caso de empate, na ordem de carregamento, antes da substituição escolhida. Delegue uma vez com a entrada original: `provider_call_next` chama a próxima camada ou retorna as ofertas vanilla; `provider_call_vanilla` retorna o mesmo lote sem sortear de novo.
+
+O ID `u32` em little-endian precede um composto NBT sem nome com `trader` e `profession` como texto e `level` como inteiro. O vendedor ambulante usa `minecraft:none` e nível 1. Retorne uma lista NBT sem nome de ofertas salvas (`buy`, `sell`, `buyB` opcional e os campos de preço, estoque e XP). A lista vazia suprime o lote; uma falha ou uma lista inválida mantém as ofertas vanilla. O servidor continua responsável por reposição, preços, pagamentos e XP.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha não altera nada, e o seguinte roda. Um parado por falta de tempo também não altera nada e, como depois do `budget_exceeded` de uma chamada de serviço, nenhum handler posterior roda nesse disparo; sua próxima chamada roda como antes. Um plugin não recebe os próprios eventos. O host confere os nomes dos campos de um disparo, não seus tipos, então um handler que lê um campo como outro tipo recebe none de `e.get`. Se nenhum handler definir um campo, quem dispara recebe de volta os bytes que enviou.
+Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha não altera nada, e o seguinte roda. Um parado por falta de tempo também não altera nada e, como quando uma chamada de serviço esgota o orçamento de roteamento, nenhum handler posterior roda nesse disparo; sua próxima chamada roda como antes. Um plugin não recebe os próprios eventos. O host confere os nomes e os tipos NBT conhecidos ao disparar um evento, mesmo sem assinantes, e confere os tipos conhecidos ao alterar um campo. Um tipo incorreto, inclusive em um elemento de lista, retorna `bad_argument`. Os nomes de tipos personalizados não descrevem sua estrutura NBT. Se nenhum handler definir um campo, quem dispara recebe de volta os bytes que enviou.
 
 Uma recarga ao vivo mantém o ID do evento e seus inscritos. A nova versão pode adicionar campos, mas uma que remove um campo ou muda seu tipo ou se ele é mutável não é recarregada.
 
@@ -192,7 +192,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_move"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sim | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | não | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`* |
+| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`* |
 | `"player_death"` | não | `player`, `pos`, `drops`*, `xp`* |
@@ -202,6 +202,8 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_interact_entity"` | sim | `player`, `entity`, `hand` |
 
 Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar de `"player_join"`, nunca os dois. `how` diz se ele continuou jogando, passou de novo pela configuração ou saiu por uma transferência e voltou. Ninguém é avisado de que ele entrou, então não há mensagem.
+
+Cada handler de `"player_join"`, `"player_quit"`, `"player_transfer"` e `"hot_restart_adopt"` recebe um orçamento de tick inteiro. O tempo só é debitado daquele jogador, e o handler não é pulado quando a cota do jogador acaba. Se o handler exceder seu próprio limite, isso ainda pode contar como uma falha do plugin.
 
 `"player_transfer"` dispara antes que `/transfer` ou uma chamada `player_transfer` de um plugin envie um jogador para outro servidor. Cancelar mantém o jogador aqui, e `/transfer` não o conta. Um handler pode mudar `host` e `port`; um host vazio, ou uma porta fora de 1 a 65535, mantém o anterior. As transferências do próprio hot restart não o disparam.
 
@@ -217,7 +219,7 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 
 `"player_respawn"` dispara antes que o servidor envie o pacote de renascimento, inclusive após os créditos do End. Um handler pode mudar `world` e `at` para esse renascimento sem mudar o ponto salvo. `"player_change_world"` dispara após o jogador entrar em outro mundo, inclusive ao renascer.
 
-`"player_death"` dispara quando um jogador morre com `keepInventory` desligado, depois que os itens com Maldição do Desaparecimento somem e antes que qualquer coisa caia. `drops` são as pilhas do inventário e do equipamento que vão cair, na ordem dos slots, e `xp` é a experiência que vai ser solta. Substituir `drops` muda o que cai no chão: uma lista vazia não derruba nada, o que um plugin de túmulos pode usar depois de guardar os itens. Itens de outras tabelas de saque não estão em `drops`.
+`"player_death"` dispara quando um jogador morre, depois que os itens com Maldição do Desaparecimento somem e antes que qualquer coisa caia. `drops` são as pilhas do inventário e do equipamento que vão cair, na ordem dos slots, e `xp` é a experiência que vai ser solta; com `keepInventory` ligado (ou para um espectador), `drops` fica vazio e `xp` é 0. Substituir `drops` muda o que cai no chão: uma lista vazia não derruba nada, o que um plugin de túmulos pode usar depois de guardar os itens. Itens de outras tabelas de saque não estão em `drops`.
 
 ### Blocos, itens e inventários {#blocks-items-and-inventories}
 
@@ -236,6 +238,8 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 Essas interações usam o orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade impede a ação normal. `"player_interact_entity"` fornece um identificador para criaturas e outras entidades que não são jogadores, mas `entity_snapshot` não pode consultá-las nesse manipulador. Cancelar `"inventory_click"` reenvia o menu e o item do cursor sem aplicar o clique. Seu inventário é uma cópia somente para leitura, na ordem dos espaços do menu, válida apenas durante o manipulador.
 
 Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha.
+
+`"block_place"` é disparado após as verificações de interação e colocação, antes de gravar o bloco ou consumir o item. `pos` é o destino e `against` é o bloco que o jogador clicou ou mirou na água. Cancelar impede que a colocação altere o mundo ou o item na mão. Um `state` de substituição válido é usado no lugar do estado do item; estados inválidos e alterações em colocações de vários blocos, como camas e portas, mantêm o estado original.
 
 ### Entidades {#entities}
 
@@ -263,7 +267,11 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks` |
 | `"weather_change"` | sim | `world`, `raining`*, `thundering`* |
 
+`"redstone_change"` usa o orçamento do tick na região do pó de redstone, antes que qualquer um dos dois avaliadores aplique uma mudança de potência. As alterações em `new_power` são limitadas a 0–15 e afetam o pó que recebe o sinal. Outros componentes de redstone não disparam esse evento.
+
 `"weather_change"` roda na instância global.
+
+O evento `"piston_move"` roda na região do pistão antes de ele estender ou retrair. `blocks` lista as posições originais dos blocos que o pistão empurraria ou puxaria, não dos que quebraria. Cancelar o evento impede o movimento.
 
 ### Servidor {#server}
 
@@ -280,6 +288,6 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
 
 O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O campo `inventory` é uma cópia somente para leitura, válida apenas durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Cancelar impede a abertura do menu e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

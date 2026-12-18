@@ -61,8 +61,8 @@ Buscas de caminhos e custos de nós para criaturas.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Busca um caminho. | ID da operação, identificador da criatura como `u64` little-endian e objetivo como `BlockPos`. | O caminho como registros `BlockPos`, ou nada se não houver. |
-| `node_cost` | 1 | Calcula o custo de um nó da busca. | ID da operação, identificador da criatura como `u64` little-endian e depois um `BlockPos`. | Custo como `f32` little-endian. Um valor negativo bloqueia o nó. |
+| `find_path` | 0 | Substitui uma busca com um único objetivo. Buscas com vários objetivos mantêm o comportamento vanilla. Delegar ao vanilla retorna um marcador, não um caminho que o plugin possa inspecionar ou modificar. Quando a cadeia retorna, o servidor executa uma única busca vanilla sem custos personalizados se houver um marcador, falha ou resposta inválida. Uma substituição válida dispensa a busca. | ID da operação, identificador da criatura como `u64` little-endian e objetivo como `BlockPos`. | Registros `BlockPos` em ordem, uma resposta vazia se não houver caminho ou um único byte zero para delegar ao vanilla. |
+| `node_cost` | 1 | Substitui a penalidade vanilla de um nó candidato na busca com um único objetivo de uma criatura reivindicada. Só atua se `find_path` não interceptar a busca. | ID da operação, identificador da criatura como `u64` little-endian e depois um `BlockPos`. | Custo finito como `f32` little-endian. Um valor negativo bloqueia o nó. |
 
 ## spawning
 
@@ -76,6 +76,9 @@ Geração natural e especial: o que surge, onde e quando.
 | --- | --- | --- | --- | --- |
 | `natural` | 0 | Escolhe o que surge naturalmente no chunk durante um tick. | ID da operação, seguido de um composto NBT com `world` (long), `chunk` (array int X/Z), `category` (string) e `caps` (inteiros `count`, `limit` e bytes `regional`, `local_eligible`). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
 | `special` | 1 | Executa um gerador especial. | ID da operação, seguido de um composto NBT com `world` (long), `spawner` (string com namespace) e `origin` opcional (lista double XYZ). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
+| `spawner_block` | 2 | Executa uma vez por ciclo do bloco gerador, não do carrinho. O servidor mantém os atrasos, os limites de proximidade e os efeitos. Pular equivale a tentativas malsucedidas. | ID da operação em little-endian, seguido de um composto NBT sem nome: `world` (long), `pos` (array int XYZ) e `spawn_data` (composto). | Byte `0` para vanilla, byte `1` para pular ou um composto SpawnData NBT sem nome de até 16384 bytes, apenas para este ciclo. |
+| `trial_spawner` | 3 | Executa uma vez por tentativa do gerador de desafio. O servidor mantém os efeitos, os atrasos e o rastreamento de UUID. Pular equivale a uma tentativa malsucedida. | Igual a `spawner_block`, com `ominous` (byte). | Byte `0` para vanilla, byte `1` para pular ou um composto SpawnData NBT sem nome de até 16384 bytes, apenas para esta tentativa. |
+| `caps` | 4 | Define os limites da categoria uma vez por tick do nível, antes de filtrar chunks. O limite regional só se aplica a níveis divididos. Selecione esta operação com `provider_claim_ops`. | ID da operação em little-endian, seguido de um composto NBT sem nome: `world` (long), `category` (string com namespace), `count`, `global`, `region` e `local` (int) e `regional` (byte). | Byte `0` para vanilla ou um composto NBT sem nome com limites int opcionais `global`, `region` e `local` de 0 a 1024. Limites omitidos mantêm o valor vanilla. |
 
 ## combat
 
@@ -88,13 +91,13 @@ Fórmulas de dano, armadura, encantamento, repulsão, varredura, escudo e invuln
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
 | `damage` | 0 | Calcula o dano após a armadura, a Resistência, os encantamentos e a resistência de bruxa, depois do desgaste da armadura. A absorção, a vida, o registro de combate e as estatísticas usam o resultado como no jogo vanilla. | O ID da operação como `u32` little-endian, o `EntitySnapshot` da vítima, o `DamageSource` e depois um `DamageIn`. | O dano restante para absorção e vida, como `f32` little-endian não negativo. O jogo vanilla reduz na ordem de `DamageIn`: armadura, Resistência, Proteção e resistência de bruxa. |
-| `attack_strength` | 1 | Calcula a força de um ataque corpo a corpo. | O ID da operação, seguido de um composto NBT com `attacker` e `weapon`. | Um composto NBT com `damage`, `sweep` e `critical`. |
+| `attack_strength` | 1 | Substitui o dano base e as decisões de varredura e acerto crítico de um ataque corpo a corpo de jogador. Não altera a contribuição separada dos encantamentos. O cálculo da varredura usa o dano base substituído. | ID da operação como `u32` little-endian, seguido de um composto NBT sem nome com `attacker` (handle Long), `weapon` (composto do item, vazio se a mão estiver vazia) e `vanilla` (composto com a resposta original). | Composto NBT sem nome de até 128 bytes: `damage` (Float finito e não negativo), `sweep` e `critical` (Byte 0 ou 1). |
 | `invulnerability` | 2 | Decide como o golpe é tratado durante a recarga de dano da vítima, antes de `damage`. Tanto `excess` como `full` definem `last_hurt` com o dano do golpe. A proteção de surgimento e outras formas de invulnerabilidade fora dessa recarga continuam como no jogo vanilla e são verificadas primeiro. | ID da operação como `u32` little-endian, `EntitySnapshot` da vítima, `DamageSource` e depois `CooldownIn`. | Um `CooldownOut`. No jogo vanilla, se o tipo de dano não ignora a recarga e restam mais de 10 ticks, retorna `ignore` se o dano não superar `last_hurt` ou `excess` se superar; nos demais casos, `full` com 20 ticks. Ficam fora do intervalo um resultado desconhecido, `full` com recarga fora de 0 a 1200 ticks ou `excess` se o dano não superar `last_hurt`. |
 | `knockback` | 3 | Calcula o empurrão de um golpe ou explosão sobre uma vítima viva onde o jogo vanilla a empurraria, mesmo que a resistência o reduza a zero. Se a explosão empurrar um jogador ou uma criatura controlada por ele, envia a mudança de velocidade produzida pela resposta para o cliente movê-los. Se um golpe empurrar o jogador, a resposta é enviada quando o dano informa seu movimento, como no jogo vanilla. A desaceleração do atacante após atacar e os suportes de armadura continuam a cargo do jogo vanilla. Um golpe não empurra um dragão do End pousado e, em um cubo de enxofre segurando um bloco, segue a direção em que se mirou; uma explosão empurra os dois e consulta o provedor, assim como uma flecha faz para o cubo. Nada empurra um rangente que não pode se mover. Explosões não empurram jogadores montados, espectadores ou voando no criativo. Empurrões que não são repulsão, como o golpe de maça que empurra quem está por perto, continuam a cargo do jogo vanilla. | ID da operação como `u32` little-endian, `EntitySnapshot` da vítima (velocidade e indicador de contato com o chão anteriores ao empurrão), `DamageSource` e depois `KnockbackIn`. | A nova velocidade da vítima como `Vec3`, com componentes finitos de valor absoluto de no máximo 10. No jogo vanilla, `p` é `strength` vezes (1 menos `resistance`). Para `hurt`, `attack`, `sweep` e `shield`, se `p` não passar de 0, a velocidade não muda; caso contrário, na horizontal vale metade da velocidade anterior menos a direção normalizada vezes `p`; no chão, a velocidade vertical é metade da anterior mais `p`, limitada a 0.4. Para `projectile`, com `p` no mínimo 0 e direção horizontal não nula, adiciona-se à velocidade a direção normalizada vezes `p` e 0.1 para cima. Para `explosion`, adiciona-se à velocidade a direção vezes `p`, se o resultado for finito. |
 
 ## physics
 
-Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projéteis.
+Deslocamento de criaturas reivindicadas e controladas pelo servidor. Gravidade, arrasto, empuxo de fluidos e voo de projéteis não têm pontos de extensão separados aqui.
 
 | ID | Desde | Escopo | Recurso | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -102,7 +105,7 @@ Movimento de entidades, gravidade, arrasto, empuxo de fluidos e voo de projétei
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Move uma entidade por um tick. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O movimento a aplicar, como `Vec3`. |
+| `move` | 0 | Executa antes da colisão durante o deslocamento próprio de uma criatura reivindicada. O vanilla retorna o movimento pretendido e o host mantém as colisões e os efeitos da queda. | ID da operação, seguido do `EntitySnapshot` da entidade e do movimento desejado como `Vec3`. | O deslocamento a tentar como um `Vec3` finito de até 10 blocos por eixo, salvo se não for alterado. |
 
 ## block_rules
 
@@ -116,7 +119,7 @@ Comportamento de blocos do jogo vanilla e personalizados. O alvo é o ID de um �
 | --- | --- | --- | --- | --- |
 | `neighbor_changed` | 0 | Um vizinho do bloco mudou: o `neighborChanged` do jogo vanilla, para cada atualização de vizinho. `set` define o bloco como `setBlock` com os sinalizadores 3. O modelo do bloco personalizado e depois seu callback `neighbor` só rodam com `vanilla`; com `keep` ou `set` nenhum dos dois roda. | O ID da operação como `u32` little-endian, seguido de um `BlockNeighborCall`. | Um `BlockRuleAnswer`. A resposta do jogo vanilla é `vanilla`. Uma ação desconhecida ou um `set` de um estado inexistente no servidor está fora do intervalo. |
 | `random_tick` | 1 | Um estado que já recebe ticks aleatórios recebeu um. A reivindicação não faz um estado receber ticks. `set` coloca o bloco com os indicadores 3. Em blocos personalizados, o modelo e o callback `random_tick` só rodam com `vanilla`. O fluido ainda recebe seu tick aleatório separado, com base no estado selecionado para o tick. | O ID da operação como `u32` little-endian, seguido de um `BlockTickCall`. | Um `BlockRuleAnswer`. A resposta vanilla é `vanilla`. Uma ação desconhecida ou um `set` para um estado que o servidor não tem fica fora do intervalo. |
-| `redstone_power` | 2 | A potência que o bloco emite em uma face. | O ID da operação, seguido de um composto NBT com `pos`, `state` e `face`. | A potência como `i32` little-endian. |
+| `redstone_power` | 2 | O sinal fraco ou direto que um bloco emite por uma face. A reivindicação não altera se o bloco é uma fonte de sinal ou se conduz redstone e nunca é executada durante a geração do mundo. | O ID da operação como `u32` em ordem little-endian, seguido de um `BlockPowerCall`. | Um `i32` em ordem little-endian de 0 a 15. A resposta do vanilla lê o sinal do próprio bloco sem entrar na cadeia novamente. |
 
 ## loot
 
@@ -152,7 +155,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Gera novas ofertas para um comerciante. | ID da operação, seguido de um composto NBT com `trader`, `profession` e `level`. | Lista NBT de ofertas. |
+| `offers` | 0 | Gera um lote quando o comerciante precisa de novas ofertas. Em caso de falha, usa as ofertas vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `trader` e `profession` são textos e `level` é um inteiro. | Uma lista NBT sem campo de nome de ofertas salvas. Uma lista vazia omite o lote. |
 
 ## auth
 
@@ -164,7 +167,7 @@ Identidade personalizada apenas para logins diretos no modo offline, com as capa
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` (long), `name` e `address` (strings). | Nada. Decida com `auth_complete` nesta chamada. |
+| `login` | 0 | Um cliente entra diretamente no modo offline. | ID da operação `u32` little-endian, seguido de um composto NBT sem nome: `connection` e `token` (long), `name` e `address` (strings). | Decida com `auth_complete` nesta chamada ou retorne 1 e conclua depois em um callback global usando o token. Retornar sem fazer nenhuma das duas coisas recusa o login. |
 
 ## permissions
 

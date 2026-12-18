@@ -6,14 +6,14 @@
 module test.update_wasmtime
 
 import plugin.abi_v1.{CAPS_GRANTED}
-import plugin.wasm.{WasmConfig, WasmLimits, WasmRuntime}
+import plugin.wasm.{PinnedSidecar, WasmConfig, WasmError, WasmLimits, WasmRuntime}
 import plugin.wasm_sidecar.{library_name, locate, this_target}
 import server.i18n.{Locale, updater_restart_busy}
-import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, rollback_binary, staging_binary_path, staging_library_path, swap_in_release}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.env.{os, script, variable}
-import std.fs.{current_dir, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{current_dir, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.path
@@ -113,6 +113,41 @@ fn serve_update(srv: mut Server, updater: mut Updater, tag: str, archive_file: S
     }
 }
 
+fn check_startup_pin(dir: String, wasmtime: List<u8>) {
+    make_dir_all(dir.copy())!
+    let exe = path.join(dir.copy(), if os() == "windows" { "calcite.exe" } else { "calcite" })
+    write_text(exe.copy(), String("A"))!
+    let a = unsafe { PinnedSidecar.at_start(dir.copy(), none) }
+
+    write_text(staging_binary_path(exe.copy()), String("B"))!
+    write(staging_library_path(exe.copy()), wasmtime)!
+    _ = swap_in_release(exe.copy(), true)!
+    let b = unsafe { PinnedSidecar.at_start(dir.copy(), none) }
+
+    write_text(staging_binary_path(exe.copy()), String("C"))!
+    write_text(staging_library_path(exe.copy()), String("not a usable library"))!
+    _ = swap_in_release(exe.copy(), true)!
+    match unsafe { WasmRuntime.open(WasmConfig { pinned: some(a) }) } {
+        err(WasmError.Sidecar(_)) => {},
+        err(e) => panic("unexpected pin error: {e.message(Locale.En)}"),
+        ok(_) => panic("A acquired another build's Wasmtime"),
+    }
+    write_text(staging_binary_path(exe.copy()), String("D"))!
+    write_text(staging_library_path(exe.copy()), String("another unusable library"))!
+    _ = swap_in_release(exe.copy(), true)!
+    for roll_back in [false, true] {
+        if roll_back {
+            _ = rollback_binary(exe.copy())!
+            check(text_of(exe.copy()) == "C", String("the rollback restored C"))
+        }
+        let runtime = unsafe { WasmRuntime.open(WasmConfig { pinned: some(b.copy()) }) }!
+        match runtime.load(String("pinned"), tiny_plugin(), CAPS_GRANTED, WasmLimits {}) {
+            ok(_) => {},
+            err(e) => panic("B's startup library stopped working after swaps: {e.message(Locale.En)}"),
+        }
+    }
+}
+
 pub fn main() {
     let root = repo_root()
     var notes = List<String>()
@@ -127,6 +162,7 @@ pub fn main() {
     }
     let wasmtime = read(real)!
     let dir = path.join(temp_dir()!, "calcite-update-wasmtime-{hex(random_bytes(6))}")
+    check_startup_pin(path.join(dir.copy(), "pin"), wasmtime)
     make_dir_all(dir.copy())!
     let exe = path.join(dir.copy(), if os() == "windows" { "calcite.exe" } else { "calcite" })
     let lib = path.join(dir.copy(), library_name())
@@ -203,6 +239,8 @@ pub fn main() {
     check(sha256(read(lib.copy())!) == sha256(wasmtime), String("rollback did not change Wasmtime during a restart"))
     updater.end_restart()
 
+    // The running build keeps its startup library while the rollback waits for a restart.
+    let running = unsafe { PinnedSidecar.at_start(dir.copy(), none) }
     // A rollback puts both back.
     updater.send(UpdateMsg.Rollback)
     let started = unsafe { Instant.now() }
@@ -221,6 +259,11 @@ pub fn main() {
     check(text_of(exe.copy()) == "OLD_PROGRAM", String("the rollback's program"))
     check(text_of(lib.copy()) == old_lib, String("the rollback's library"))
 
+    let before_restart = unsafe { WasmRuntime.open(WasmConfig { pinned: some(running) }) }!
+    match before_restart.load(String("before_rollback_restart"), tiny_plugin(), CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => {},
+        err(e) => panic("before the rollback restart, a WASM plugin doesn't load: {e.message(Locale.En)}"),
+    }
     updater.stop()
     srv.shutdown(1000)
     // Windows keeps the loaded library open, so the folder may not go yet.

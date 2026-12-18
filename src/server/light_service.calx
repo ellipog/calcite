@@ -32,7 +32,7 @@ import std.panic.{Panic, isolate_owned}
 import std.thread.{Task, set_name as thread_name}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatChunk}
-import world.light.{CompactLight, Layer, Light, LightChunks, LightPoolStats, SectionStates, SkySources, NO_CHUNK, light_sources, section_bytes, section_states}
+import world.light.{CompactLight, Layer, Light, LightChunks, LightPoolStats, LightStates, SectionStates, SkySources, NO_CHUNK, light_sources, section_bytes, section_states}
 import world.pos.{ChunkPos}
 
 /// The most asks a step takes.
@@ -92,6 +92,32 @@ pub enum LightAsk {
     /// time it changes, until it's released or goes.
     Watch(i64)
     Release(i64)
+    RegistryBarrier(Sender<bool>, Shared<Receiver<(BlockStates, LightStates, Sender<bool>)>>)
+}
+
+pub struct LightRegistryFence {
+    ready: Receiver<bool>
+    resume: Sender<(BlockStates, LightStates, Sender<bool>)>
+}
+
+impl LightRegistryFence {
+    pub fn new() -> (LightRegistryFence, LightAsk) {
+        let ready = Receiver<bool>()
+        let resume = Receiver<(BlockStates, LightStates, Sender<bool>)>()
+        let fence = LightRegistryFence { ready: ready.share(), resume: resume.sender() }
+        return (fence, LightAsk.RegistryBarrier(ready.sender(), Shared(resume)))
+    }
+
+    pub fn wait(mut self, timeout_ns: u64) -> bool {
+        return unsafe { self.ready.wait_for(timeout_ns) } == some(true)
+    }
+
+    pub fn install(own self, table: own BlockStates, states: own LightStates) -> bool {
+        var installed = Receiver<bool>()
+        var resume = self.resume
+        resume.send((table, states, installed.sender()))
+        return installed.wait() == some(true)
+    }
 }
 
 /// The light a chunk's saved with: the layers the engine has for its sections, and whether its
@@ -353,6 +379,11 @@ impl LightService {
         self.table = some(table)
     }
 
+    pub fn refresh_tables(mut self, table: own BlockStates, states: own LightStates) {
+        self.set_table(table)
+        self.columns.flat.states = states
+    }
+
     /// How many asks it's taken.
     pub fn covered(self) -> u64 {
         return self.taken
@@ -556,6 +587,7 @@ impl LightService {
                 self.watched.remove(k)
                 self.sending.remove(k)
             },
+            LightAsk.RegistryBarrier(_, _) => panic("registry barrier inside a light step"),
         }
     }
 
@@ -1089,8 +1121,30 @@ impl Task for LightThread {
                 quiet = false
                 continue
             }
-            let n = taken.len().min(LIGHT_ASKS)
-            let res = if taken.len() <= LIGHT_ASKS {
+            let limit = taken.len().min(LIGHT_ASKS)
+            var n: usize = 0
+            for ask in taken {
+                if n == limit { break }
+                if let LightAsk.RegistryBarrier(_, _) = ask { break }
+                n += 1
+            }
+            if n == 0 and not taken.is_empty() and not s.pending() {
+                if let LightAsk.RegistryBarrier(ready, resume) = taken.pop_first()! {
+                    var reached = ready
+                    var next = resume.value.share()
+                    reached.send(true)
+                    reached.close()
+                    if let (table, states, ack) = next.wait() {
+                        setup.table = table.copy()
+                        setup.flat.states = states.copy()
+                        s.refresh_tables(table, states)
+                        var reply = ack
+                        reply.send(true)
+                    }
+                }
+                continue
+            }
+            let res = if n == taken.len() {
                 let batch = taken
                 taken = Deque<LightAsk>()
                 try_step_owned(s, batch)

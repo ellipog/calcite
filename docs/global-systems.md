@@ -73,6 +73,7 @@ In a single region, every command is region-safe: there's nothing outside.
 | World clocks, day time and game time (`ServerClockManager`, new in 26.x) | Global. Game time is shared by every world, as in vanilla | None |
 | Time sync packets every 20 ticks | Global, fan-out | None |
 | Weather cycle (`WeatherData`) | Global | None |
+| Chunk random ticks and precipitation | WHOLE uses the dimension's original streams and chunk order. With `--live-region-actors` and multiple owners, eligible chunks use owner-local streams and publish staged edits in owner order; halo, unsupported, and failed work runs on the coordinator | Split only (D2486, D52): draws and terrain effects can differ. Worker count does not change a layout's result (D21) |
 | Rain, snow and lightning per chunk | Region (`tickChunk`, `tickThunder`) | Multi-region: random numbers come from the region's stream |
 | Sleeping (`SleepStatus`): counting sleepers, skipping to morning, waking everyone, clearing rain | Global, after the packet phase, so it sees players who got into or out of bed this tick as vanilla does. The global phase can wake players in any region directly | None |
 | Stopwatches (`/stopwatch`, new in 26.x), which read real time | Global, using the wall clock recorded at the start of the tick (D54) | None for players. Replays repeat the recorded times |
