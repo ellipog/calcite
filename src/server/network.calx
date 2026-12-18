@@ -3165,6 +3165,7 @@ struct TrackSeeState {
     dirty_seq: u64 = 0
     dirty_ring: List<DirtySee> = List<DirtySee>()
     ents: List<SeeEntHot> = List<SeeEntHot>()
+    ent_idx_by_id: List<u16> = List<u16>()
     p_hot: List<SeePlayerHot> = List<SeePlayerHot>()
     ents_valid: bool = false
     ents_seen_gen: u64 = 0
@@ -68001,7 +68002,17 @@ impl Network {
                                 dirty_id = true
                                 force_dirty = true
                             }
-                            tr.see_ent_idx = state_box.value.ents.len()
+                            let eidx = state_box.value.ents.len()
+                            tr.see_ent_idx = eidx
+                            if id >= 0 and id < 16384 and eidx < 65535usize {
+                                let uid = usize.wrap(id)
+                                if uid >= state_box.value.ent_idx_by_id.len() {
+                                    while state_box.value.ent_idx_by_id.len() <= uid {
+                                        state_box.value.ent_idx_by_id.push(u16.MAX)
+                                    }
+                                }
+                                state_box.value.ent_idx_by_id[uid] = u16.wrap(eidx)
+                            }
                             state_box.value.ents.push(SeeEntHot {
                                 id: id,
                                 reach_blocks: tr.reach() * 16,
@@ -68846,16 +68857,37 @@ impl Network {
                                                     var has_ek = false
                                                     var seen_now = false
                                                     var cur_eidx: usize = if has_e_idx { cache_box.value.watch_e_idx[r_e] } else { 0usize }
-                                                    if ents_ok and has_e_idx and cur_eidx < ents_len {
-                                                        let eh = state_box.value.ents[cur_eidx]
-                                                        if eh.id == id and eh.fast_seen {
-                                                            hit_hot = true
-                                                            ex = eh.x
-                                                            ez = eh.z
-                                                            ek = eh.ck
-                                                            has_ek = true
-                                                            range = f64(min(pct * eh.reach_blocks / 100, me_view_blocks))
-                                                            seen_now = if me_slot < 64usize { (eh.seen0 & me_bit0) != 0u64 } else { (eh.seen1 & me_bit1) != 0u64 }
+                                                    if ents_ok {
+                                                        if has_e_idx and cur_eidx < ents_len {
+                                                            let eh = state_box.value.ents[cur_eidx]
+                                                            if eh.id == id and eh.fast_seen {
+                                                                hit_hot = true
+                                                                ex = eh.x
+                                                                ez = eh.z
+                                                                ek = eh.ck
+                                                                has_ek = true
+                                                                range = f64(min(pct * eh.reach_blocks / 100, me_view_blocks))
+                                                                seen_now = if me_slot < 64usize { (eh.seen0 & me_bit0) != 0u64 } else { (eh.seen1 & me_bit1) != 0u64 }
+                                                            }
+                                                        }
+                                                        if not hit_hot and id >= 0 {
+                                                            let uid = usize.wrap(id)
+                                                            if uid < state_box.value.ent_idx_by_id.len() {
+                                                                let mapped_idx = usize(state_box.value.ent_idx_by_id[uid])
+                                                                if mapped_idx < ents_len {
+                                                                    let eh = state_box.value.ents[mapped_idx]
+                                                                    if eh.id == id and eh.fast_seen {
+                                                                        hit_hot = true
+                                                                        cur_eidx = mapped_idx
+                                                                        ex = eh.x
+                                                                        ez = eh.z
+                                                                        ek = eh.ck
+                                                                        has_ek = true
+                                                                        range = f64(min(pct * eh.reach_blocks / 100, me_view_blocks))
+                                                                        seen_now = if me_slot < 64usize { (eh.seen0 & me_bit0) != 0u64 } else { (eh.seen1 & me_bit1) != 0u64 }
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                     if not hit_hot {
@@ -69114,25 +69146,42 @@ impl Network {
                                                 }
                                             }
                                             if ok_cache and me_in_world and not cache_box.value.scratch_extra_e.is_empty() {
+                                                let extra_ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and me_slot < 128usize
+                                                let extra_ents_len = if extra_ents_ok { state_box.value.ents.len() } else { 0usize }
+                                                let extra_map_len = if extra_ents_ok { state_box.value.ent_idx_by_id.len() } else { 0usize }
+                                                let extra_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
+                                                let extra_bit1 = if me_slot >= 64usize and me_slot < 128usize { 1u64 << (me_slot - 64usize) } else { 0u64 }
                                                 for ei in 0..cache_box.value.scratch_extra_e.len() {
                                                     let id = cache_box.value.scratch_extra_e[ei]
-                                                    if not all_tracked_eq and not es_ref.tracked.contains(id) {
-                                                        if let pos = cache_box.value.watch_entities_set.get(id) {
-                                                            if pos < cache_box.value.watch_e_due.len() {
-                                                                cache_box.value.watch_e_due[pos] = 0.0
-                                                                if pos < cache_box.value.e_urg_len {
-                                                                    cache_box.value.e_urg_due = 0.0
-                                                                } else if pos < cache_box.value.e_hot_len {
-                                                                    cache_box.value.e_hot_due = 0.0
-                                                                } else {
-                                                                    cache_box.value.e_cold_due = 0.0
+                                                    var hit_eh = false
+                                                    var ex = 0.0
+                                                    var ez = 0.0
+                                                    var ek: i64 = 0
+                                                    var has_ek = false
+                                                    var range = 0.0
+                                                    var seen_now = false
+                                                    var mapped_eidx: usize = 0usize
+                                                    if extra_ents_ok and id >= 0 {
+                                                        let uid = usize.wrap(id)
+                                                        if uid < extra_map_len {
+                                                            let m_idx = usize(state_box.value.ent_idx_by_id[uid])
+                                                            if m_idx < extra_ents_len {
+                                                                let eh = state_box.value.ents[m_idx]
+                                                                if eh.id == id and eh.fast_seen {
+                                                                    hit_eh = true
+                                                                    mapped_eidx = m_idx
+                                                                    ex = eh.x
+                                                                    ez = eh.z
+                                                                    ek = eh.ck
+                                                                    has_ek = true
+                                                                    range = f64(min(pct * eh.reach_blocks / 100, me_view_blocks))
+                                                                    seen_now = if me_slot < 64usize { (eh.seen0 & extra_bit0) != 0u64 } else { (eh.seen1 & extra_bit1) != 0u64 }
                                                                 }
                                                             }
                                                         }
-                                                        continue
                                                     }
-                                                    let tr_ref = es_ref.trackers.find(id) else {
-                                                        if all_tracked_eq {
+                                                    if not hit_eh {
+                                                        if not all_tracked_eq and not es_ref.tracked.contains(id) {
                                                             if let pos = cache_box.value.watch_entities_set.get(id) {
                                                                 if pos < cache_box.value.watch_e_due.len() {
                                                                     cache_box.value.watch_e_due[pos] = 0.0
@@ -69147,34 +69196,58 @@ impl Network {
                                                             }
                                                             continue
                                                         }
-                                                        ok_cache = false
-                                                        break
-                                                    }
-                                                    let (ex, ez) = if tr_ref.see_snap_valid {
-                                                        (tr_ref.see_snap_x, tr_ref.see_snap_z)
-                                                    } else {
-                                                        let (tx, tz, _) = es_ref.list.track_place(id) else {
+                                                        let tr_ref = es_ref.trackers.find(id) else {
+                                                            if all_tracked_eq {
+                                                                if let pos = cache_box.value.watch_entities_set.get(id) {
+                                                                    if pos < cache_box.value.watch_e_due.len() {
+                                                                        cache_box.value.watch_e_due[pos] = 0.0
+                                                                        if pos < cache_box.value.e_urg_len {
+                                                                            cache_box.value.e_urg_due = 0.0
+                                                                        } else if pos < cache_box.value.e_hot_len {
+                                                                            cache_box.value.e_hot_due = 0.0
+                                                                        } else {
+                                                                            cache_box.value.e_cold_due = 0.0
+                                                                        }
+                                                                    }
+                                                                }
+                                                                continue
+                                                            }
                                                             ok_cache = false
                                                             break
                                                         }
-                                                        (tx, tz)
+                                                        mapped_eidx = tr_ref.see_ent_idx
+                                                        if tr_ref.see_snap_valid {
+                                                            ex = tr_ref.see_snap_x
+                                                            ez = tr_ref.see_snap_z
+                                                            ek = tr_ref.see_snap_ck
+                                                            has_ek = true
+                                                        } else {
+                                                            let (tx, tz, _) = es_ref.list.track_place(id) else {
+                                                                ok_cache = false
+                                                                break
+                                                            }
+                                                            ex = tx
+                                                            ez = tz
+                                                        }
+                                                        range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     }
-                                                    let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
                                                     let dx = me_x - ex
                                                     let dz = me_z - ez
                                                     let d2 = dx * dx + dz * dz
                                                     var vis = false
                                                     if d2 <= range * range {
-                                                        let ec = ChunkPos.containing(ex, ez)
-                                                        let ek = ec.pack()
+                                                        if not has_ek {
+                                                            ek = ChunkPos.containing(ex, ez).pack()
+                                                        }
                                                         if last_ck != some(ek) {
                                                             last_ck = some(ek)
+                                                            let ec = ChunkPos { x: i32.wrap(ek), z: i32.wrap(ek >> 32) }
                                                             let ct = if me_all_sent { in_view(me_scenter, me_sview, ec.x, ec.z) } else { self.chunk_tracked(con, ec) }
                                                             last_ok = ct and self.levels[d].accessible(ec)
                                                         }
                                                         vis = last_ok
                                                     }
-                                                    let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     if vis != seen_now {
                                                         cache_changed.push((id, false))
                                                     }
@@ -69312,7 +69385,7 @@ impl Network {
                                                             let new_pos = cache_box.value.watch_entities.len()
                                                             cache_box.value.watch_entities.push(id)
                                                             if keep_idx {
-                                                                cache_box.value.watch_e_idx.push(tr_ref.see_ent_idx)
+                                                                cache_box.value.watch_e_idx.push(mapped_eidx)
                                                             }
                                                             cache_box.value.watch_e_due.push(nd)
                                                             cache_box.value.watch_entities_set.insert(id, new_pos)

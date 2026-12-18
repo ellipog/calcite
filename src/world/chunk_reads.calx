@@ -65,9 +65,16 @@ const ROUND_AT: usize = 14
 const BIG_AT: usize = 15
 const WAIT_K_AT: usize = 16
 const WAIT_L_AT: usize = 20
+const R8_AT: usize = 24
+const SLOTS_ONLY_LEN: usize = 25
+// Direct-mapped 64x64 table of packed 8-bit round tags for `level == 33` tickets in
+// `[-32..32) x [-32..32)` (4 KB = 512 i64s, fully L1-resident), avoiding hash probes and
+// LRU shifts on repeated full-chunk reads.
+const GRID33_AT: usize = 25
+const GRID33_WORDS: usize = 512
 const SMALL_INDEX_SLOTS: usize = 2048
 const SMALL_MAX: usize = 1024
-const SMALL_INDEX_AT: usize = 24
+const SMALL_INDEX_AT: usize = GRID33_AT + GRID33_WORDS
 const PENDING_AT: usize = SMALL_INDEX_AT + SMALL_INDEX_SLOTS
 /// The tickets that can wait at once, each a chunk and level of its own: more chunks than any
 /// level reads in a tick. One past them is lost, which none's been (CAL-1058).
@@ -168,7 +175,7 @@ impl ChunkReads {
     /// Lookup slots for a region. Its tickets are recorded in the level's ordered queue.
     pub fn slots_only() -> ChunkReads {
         var buf = List<i64>()
-        for _ in 0..SMALL_INDEX_AT {
+        for _ in 0..SLOTS_ONLY_LEN {
             buf.push(0)
         }
         let out = unsafe { ChunkReads { p: buf.as_mut_ptr(), buf: buf } }
@@ -187,6 +194,7 @@ impl ChunkReads {
         out.clear()
         unsafe {
             out.p.add(ROUND_AT).write(1)
+            out.p.add(R8_AT).write(1)
             for i in 0..SLOTS {
                 out.p.add(WAIT_K_AT + i).write(NO_CHUNK)
                 out.p.add(WAIT_L_AT + i).write(EMPTY)
@@ -227,9 +235,6 @@ impl ChunkReads {
             if p.read() == k and p.add(STATUS_AT).read() == status and (p.add(THERE_AT).read() != 0 or not load) {
                 return true
             }
-            if p.add(ASIDE_AT).read() != 0 {
-                return true
-            }
             if p.add(1).read() == k and p.add(STATUS_AT + 1).read() == status and (p.add(THERE_AT + 1).read() != 0 or not load) {
                 return true
             }
@@ -237,6 +242,9 @@ impl ChunkReads {
                 return true
             }
             if p.add(3).read() == k and p.add(STATUS_AT + 3).read() == status and (p.add(THERE_AT + 3).read() != 0 or not load) {
+                return true
+            }
+            if p.add(ASIDE_AT).read() != 0 {
                 return true
             }
         }
@@ -383,8 +391,36 @@ impl ChunkReads {
     // other of its round, finds it, or the free slot it goes in, half of them at least being
     // free. Whether it waits.
     pub fn wait(self, k: i64, level: i32) -> bool {
-        if self.buf.len() == SMALL_INDEX_AT {
+        if self.buf.len() == SLOTS_ONLY_LEN {
             return false
+        }
+        if level == 33 {
+            let cx = i32.wrap(k) + 32
+            let cz = i32.wrap(k >> 32) + 32
+            if (cx | cz) >= 0 and cx < 64 and cz < 64 {
+                let slot = usize.wrap((cz << 6) | cx)
+                let word_at = GRID33_AT + (slot >> 3)
+                let shift = i64.wrap((slot & 7usize) << 3)
+                unsafe {
+                    let p = self.p
+                    let r8 = p.add(R8_AT).read()
+                    let w = p.add(word_at).read()
+                    if ((w >> shift) & 0xFF) == r8 {
+                        return true
+                    }
+                    let n = usize.wrap(p.add(COUNT_AT).read())
+                    if n == PENDING_MAX {
+                        return false
+                    }
+                    let at = PENDING_AT + 2 * n
+                    p.add(at).write(k)
+                    p.add(at + 1).write(33)
+                    p.add(COUNT_AT).write(i64.wrap(n + 1))
+                    let mask = ~(0xFFi64 << shift)
+                    p.add(word_at).write((w & mask) | (r8 << shift))
+                    return true
+                }
+            }
         }
         let lv = i64(level)
         unsafe {
@@ -501,7 +537,11 @@ impl ChunkReads {
             }
             self.p.add(BIG_AT).write(0)
             let round = self.p.add(ROUND_AT).read()
+            let r8 = self.p.add(R8_AT).read()
             if round >= ROUNDS {
+                for i in 0..GRID33_WORDS {
+                    self.p.add(GRID33_AT + i).write(0)
+                }
                 for i in 0..SMALL_INDEX_SLOTS {
                     self.p.add(SMALL_INDEX_AT + i).write(0)
                 }
@@ -509,8 +549,17 @@ impl ChunkReads {
                     self.p.add(INDEX_AT + i).write(0)
                 }
                 self.p.add(ROUND_AT).write(1)
+                self.p.add(R8_AT).write(1)
             } else {
                 self.p.add(ROUND_AT).write(round + 1)
+                if r8 >= 255 {
+                    for i in 0..GRID33_WORDS {
+                        self.p.add(GRID33_AT + i).write(0)
+                    }
+                    self.p.add(R8_AT).write(1)
+                } else {
+                    self.p.add(R8_AT).write(r8 + 1)
+                }
             }
         }
     }
@@ -537,10 +586,25 @@ impl ChunkReads {
         unsafe {
             self.p.add(COUNT_AT).write(i64.wrap(n))
             let round = self.p.add(ROUND_AT).read()
+            let r8 = self.p.add(R8_AT).read()
             if n <= SMALL_MAX {
                 for i in 0..n {
                     let at = PENDING_AT + 2 * i
-                    var h = small_index_of(self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read()))
+                    let pk = self.p.add(at).read()
+                    let plv = i32.wrap(self.p.add(at + 1).read())
+                    if plv == 33 {
+                        let cx = i32.wrap(pk) + 32
+                        let cz = i32.wrap(pk >> 32) + 32
+                        if (cx | cz) >= 0 and cx < 64 and cz < 64 {
+                            let slot = usize.wrap((cz << 6) | cx)
+                            let word_at = GRID33_AT + (slot >> 3)
+                            let shift = i64.wrap((slot & 7usize) << 3)
+                            let w = self.p.add(word_at).read()
+                            self.p.add(word_at).write((w & ~(0xFFi64 << shift)) | (r8 << shift))
+                            continue
+                        }
+                    }
+                    var h = small_index_of(pk, plv)
                     while (self.p.add(SMALL_INDEX_AT + h).read() >> 32) == round {
                         h = (h + 1) & (SMALL_INDEX_SLOTS - 1)
                     }
@@ -550,7 +614,21 @@ impl ChunkReads {
                 self.p.add(BIG_AT).write(1)
                 for i in 0..n {
                     let at = PENDING_AT + 2 * i
-                    var h = index_of(self.p.add(at).read(), i32.wrap(self.p.add(at + 1).read()))
+                    let pk = self.p.add(at).read()
+                    let plv = i32.wrap(self.p.add(at + 1).read())
+                    if plv == 33 {
+                        let cx = i32.wrap(pk) + 32
+                        let cz = i32.wrap(pk >> 32) + 32
+                        if (cx | cz) >= 0 and cx < 64 and cz < 64 {
+                            let slot = usize.wrap((cz << 6) | cx)
+                            let word_at = GRID33_AT + (slot >> 3)
+                            let shift = i64.wrap((slot & 7usize) << 3)
+                            let w = self.p.add(word_at).read()
+                            self.p.add(word_at).write((w & ~(0xFFi64 << shift)) | (r8 << shift))
+                            continue
+                        }
+                    }
+                    var h = index_of(pk, plv)
                     while (self.p.add(INDEX_AT + h).read() >> 32) == round {
                         h = (h + 1) & (INDEX_SLOTS - 1)
                     }
@@ -571,7 +649,7 @@ impl ChunkReads {
 
     /// None wait any more, once the level's added them: the index's next round.
     pub fn taken(self) {
-        if self.buf.len() == SMALL_INDEX_AT {
+        if self.buf.len() == SLOTS_ONLY_LEN {
             return
         }
         unsafe {

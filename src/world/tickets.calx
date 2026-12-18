@@ -18,6 +18,22 @@ import storage.chunk.{newest_first, no_key}
 import storage.saved.{parse_failed}
 import world.pos.{ChunkPos}
 
+fn shadow_slot(chunk: i64) -> i32 {
+    let cx = i32.wrap(chunk) + 32
+    let cz = i32.wrap(chunk >> 32) + 32
+    if (cx | cz) >= 0 and cx < 64 and cz < 64 {
+        return (cz << 6) | cx
+    }
+    return -1
+}
+
+fn shadow_chunk(slot: u16) -> i64 {
+    let s = i32(slot)
+    let cx = (s & 63) - 32
+    let cz = (s >> 6) - 32
+    return (i64(cz) << 32) | (i64(cx) & 0xFFFFFFFF)
+}
+
 /// The highest level a chunk can have, where it isn't loaded at all: 33, a full chunk's, and the
 /// 11 chunks around one that generating it needs, `ChunkLevel.MAX_LEVEL`.
 pub const MAX_LEVEL: i32 = 44
@@ -407,9 +423,14 @@ pub struct TicketStorage {
     // Fast-path lists for 1-tick `Unknown` tickets whose chunk is already loaded & simulated
     // at least 2 levels deeper (`cur <= level - 2`). `shadow_u1` holds ticks_left == 1 and
     // `shadow_u0` holds ticks_left == 0; materialized on demand whenever any nearby ticket is
-    // removed or inspected.
+    // removed or inspected. Chunks in [-32..32) x [-32..32) use L1-resident `u8` grids
+    // (`255u8` = empty) with dirty key lists to avoid hash probes on every chunk read.
     shadow_u1: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
     shadow_u0: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
+    shadow_g1: List<u8> = List<u8>()
+    shadow_g0: List<u8> = List<u8>()
+    shadow_g1_keys: List<u16> = List<u16>()
+    shadow_g0_keys: List<u16> = List<u16>()
     shadow_min_lv: i32 = NO_TICKET
     scratch_touched: List<usize> = List<usize>()
     scratch_keys: List<i64> = List<i64>()
@@ -428,9 +449,48 @@ impl TicketStorage {
         return TicketStorage { tickets: OpenHashMap<i64, TicketSlot>(4), deactivated: OpenHashMap<i64, List<Ticket>>(), forced: OpenHashSet<i64>() }
     }
 
+    fn has_any_shadow(self) -> bool {
+        return not self.shadow_g0_keys.is_empty() or not self.shadow_g1_keys.is_empty() or not self.shadow_u0.is_empty() or not self.shadow_u1.is_empty()
+    }
+
+    fn ensure_shadow_grids(mut self) {
+        if self.shadow_g0.is_empty() {
+            self.shadow_g0.reserve(4096)
+            self.shadow_g1.reserve(4096)
+            for _ in 0..4096 {
+                self.shadow_g0.push(255u8)
+                self.shadow_g1.push(255u8)
+            }
+        }
+    }
+
+    fn shadow_get0(self, chunk: i64) -> i32? {
+        let s = shadow_slot(chunk)
+        if s >= 0 {
+            if self.shadow_g0_keys.is_empty() {
+                return none
+            }
+            let v = self.shadow_g0[usize.wrap(s)]
+            return if v == 255u8 { none } else { some(i32(v)) }
+        }
+        return self.shadow_u0.get(chunk)
+    }
+
+    fn shadow_get1(self, chunk: i64) -> i32? {
+        let s = shadow_slot(chunk)
+        if s >= 0 {
+            if self.shadow_g1_keys.is_empty() {
+                return none
+            }
+            let v = self.shadow_g1[usize.wrap(s)]
+            return if v == 255u8 { none } else { some(i32(v)) }
+        }
+        return self.shadow_u1.get(chunk)
+    }
+
     /// Whether any chunk has a ticket in use.
     pub fn has_tickets(self) -> bool {
-        return not self.tickets.is_empty() or not self.shadow_u1.is_empty() or not self.shadow_u0.is_empty()
+        return not self.tickets.is_empty() or self.has_any_shadow()
     }
 
     /// Whether a ticket in use keeps the dimension ticking with no players in it.
@@ -453,9 +513,25 @@ impl TicketStorage {
         for (k, _) in self.tickets {
             out.push(k)
         }
+        for s in self.shadow_g0_keys {
+            if self.shadow_g0[usize(s)] != 255u8 {
+                let k = shadow_chunk(s)
+                if not self.tickets.contains(k) {
+                    out.push(k)
+                }
+            }
+        }
         for (k, _) in self.shadow_u0 {
             if not self.tickets.contains(k) {
                 out.push(k)
+            }
+        }
+        for s in self.shadow_g1_keys {
+            if self.shadow_g1[usize(s)] != 255u8 and self.shadow_g0[usize(s)] == 255u8 {
+                let k = shadow_chunk(s)
+                if not self.tickets.contains(k) {
+                    out.push(k)
+                }
             }
         }
         for (k, _) in self.shadow_u1 {
@@ -469,7 +545,7 @@ impl TicketStorage {
     /// The tickets in use at `chunk`, in the order they were added.
     pub fn tickets_at(self, chunk: i64) -> List<Ticket> {
         var out = if let slot = self.tickets.find(chunk) { slot.to_list() } else { List<Ticket>() }
-        if let lv = self.shadow_u0.get(chunk) {
+        if let lv = self.shadow_get0(chunk) {
             var matched = false
             for i in 0..out.len() {
                 if out[i].kind == TicketType.Unknown and out[i].level == lv {
@@ -482,7 +558,7 @@ impl TicketStorage {
                 out.push(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
             }
         }
-        if let lv = self.shadow_u1.get(chunk) {
+        if let lv = self.shadow_get1(chunk) {
             var matched = false
             for i in 0..out.len() {
                 if out[i].kind == TicketType.Unknown and out[i].level == lv {
@@ -550,12 +626,12 @@ impl TicketStorage {
     pub fn level_at(self, chunk: i64, simulation: bool) -> i32 {
         var best = if let slot = self.tickets.find(chunk) { lowest_slot(slot, simulation) } else { NO_TICKET }
         if not simulation and best > self.shadow_min_lv {
-            if let lv = self.shadow_u0.get(chunk) {
+            if let lv = self.shadow_get0(chunk) {
                 if lv < best {
                     best = lv
                 }
             }
-            if let lv = self.shadow_u1.get(chunk) {
+            if let lv = self.shadow_get1(chunk) {
                 if lv < best {
                     best = lv
                 }
@@ -577,13 +653,13 @@ impl TicketStorage {
             }
         }
         if not simulation {
-            if let lv = self.shadow_u0.get(chunk) {
+            if let lv = self.shadow_get0(chunk) {
                 if lv < best_lv {
                     best_lv = lv
                     best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 })
                 }
             }
-            if let lv = self.shadow_u1.get(chunk) {
+            if let lv = self.shadow_get1(chunk) {
                 if lv < best_lv {
                     best_lv = lv
                     best_t = some(Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 })
@@ -660,15 +736,31 @@ impl TicketStorage {
     }
 
     fn flush_shadow_all<L: TicketListener>(mut self, listener: mut L) {
-        if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
+        if not self.has_any_shadow() {
             return
         }
         var u0 = List<(i64, i32)>()
+        for s in self.shadow_g0_keys {
+            let lv = self.shadow_g0[usize(s)]
+            if lv != 255u8 {
+                self.shadow_g0[usize(s)] = 255u8
+                u0.push((shadow_chunk(s), i32(lv)))
+            }
+        }
+        self.shadow_g0_keys.clear()
         for (k, lv) in self.shadow_u0 {
             u0.push((k, lv))
         }
         self.shadow_u0.clear()
         var u1 = List<(i64, i32)>()
+        for s in self.shadow_g1_keys {
+            let lv = self.shadow_g1[usize(s)]
+            if lv != 255u8 {
+                self.shadow_g1[usize(s)] = 255u8
+                u1.push((shadow_chunk(s), i32(lv)))
+            }
+        }
+        self.shadow_g1_keys.clear()
         for (k, lv) in self.shadow_u1 {
             u1.push((k, lv))
         }
@@ -683,11 +775,41 @@ impl TicketStorage {
     }
 
     fn flush_shadow_near<L: TicketListener>(mut self, chunk: i64, removed_level: i32, radius: i32, listener: mut L) {
-        if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
+        if not self.has_any_shadow() {
             return
         }
         let rx = i32.wrap(chunk)
         let rz = i32.wrap(chunk >> 32)
+        if not self.shadow_g0_keys.is_empty() {
+            var hit0 = List<(i64, i32)>()
+            var w0: usize = 0
+            for i in 0..self.shadow_g0_keys.len() {
+                let s = self.shadow_g0_keys[i]
+                let su = usize(s)
+                let lv_u8 = self.shadow_g0[su]
+                if lv_u8 == 255u8 {
+                    continue
+                }
+                let kx = (i32(s) & 63) - 32
+                let kz = (i32(s) >> 6) - 32
+                let dist = (kx - rx).abs().max((kz - rz).abs())
+                let lv = i32(lv_u8)
+                if dist <= radius {
+                    let k = (i64(kz) << 32) | (i64(kx) & 0xFFFFFFFF)
+                    if not listener.loading_still_covered(k, removed_level + dist, lv) {
+                        self.shadow_g0[su] = 255u8
+                        hit0.push((k, lv))
+                        continue
+                    }
+                }
+                self.shadow_g0_keys[w0] = s
+                w0 += 1
+            }
+            self.shadow_g0_keys.truncate(w0)
+            for (k, lv) in hit0 {
+                _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 }, mut listener)
+            }
+        }
         if not self.shadow_u0.is_empty() {
             var hit0 = List<(i64, i32)>()
             for (k, lv) in self.shadow_u0 {
@@ -701,6 +823,36 @@ impl TicketStorage {
             for (k, lv) in hit0 {
                 _ = self.shadow_u0.remove(k)
                 _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 0 }, mut listener)
+            }
+        }
+        if not self.shadow_g1_keys.is_empty() {
+            var hit1 = List<(i64, i32)>()
+            var w1: usize = 0
+            for i in 0..self.shadow_g1_keys.len() {
+                let s = self.shadow_g1_keys[i]
+                let su = usize(s)
+                let lv_u8 = self.shadow_g1[su]
+                if lv_u8 == 255u8 {
+                    continue
+                }
+                let kx = (i32(s) & 63) - 32
+                let kz = (i32(s) >> 6) - 32
+                let dist = (kx - rx).abs().max((kz - rz).abs())
+                let lv = i32(lv_u8)
+                if dist <= radius {
+                    let k = (i64(kz) << 32) | (i64(kx) & 0xFFFFFFFF)
+                    if not listener.loading_still_covered(k, removed_level + dist, lv) {
+                        self.shadow_g1[su] = 255u8
+                        hit1.push((k, lv))
+                        continue
+                    }
+                }
+                self.shadow_g1_keys[w1] = s
+                w1 += 1
+            }
+            self.shadow_g1_keys.truncate(w1)
+            for (k, lv) in hit1 {
+                _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 }, mut listener)
             }
         }
         if not self.shadow_u1.is_empty() {
@@ -718,7 +870,7 @@ impl TicketStorage {
                 _ = self.add_direct(k, Ticket { kind: TicketType.Unknown, level: lv, ticks_left: 1 }, mut listener)
             }
         }
-        if self.shadow_u0.is_empty() and self.shadow_u1.is_empty() {
+        if not self.has_any_shadow() {
             self.shadow_min_lv = NO_TICKET
         }
     }
@@ -729,18 +881,64 @@ impl TicketStorage {
     /// `true`.
     pub fn add<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
         if ticket.kind == TicketType.Unknown and ticket.ticks_left == 1 and listener.is_graph_tracker() and listener.loading_add_is_noop(chunk, ticket.level) {
-            if let slot = mut self.tickets.find(chunk) {
-                if slot.timed > 0u16 {
-                    let n = slot.count()
-                    for i in 0..n {
-                        let t = slot.get(i)
-                        if t.kind == TicketType.Unknown and t.level == ticket.level {
-                            slot.set_ticks_left(i, ticket.ticks_left)
-                            self.dirty = true
-                            return false
+            if self.timed > 0 {
+                if let slot = mut self.tickets.find(chunk) {
+                    if slot.timed > 0u16 {
+                        let n = slot.count()
+                        for i in 0..n {
+                            let t = slot.get(i)
+                            if t.kind == TicketType.Unknown and t.level == ticket.level {
+                                slot.set_ticks_left(i, ticket.ticks_left)
+                                self.dirty = true
+                                return false
+                            }
                         }
                     }
                 }
+            }
+            let gs = shadow_slot(chunk)
+            if gs >= 0 and ticket.level >= 0 and ticket.level < 255 {
+                self.ensure_shadow_grids()
+                let su = usize.wrap(gs)
+                let lv8 = u8.wrap(ticket.level)
+                let ex0 = self.shadow_g0[su]
+                if ex0 == lv8 {
+                    self.shadow_g0[su] = 255u8
+                    let ex1 = self.shadow_g1[su]
+                    if ex1 == 255u8 {
+                        self.shadow_g1[su] = lv8
+                        self.shadow_g1_keys.push(u16.wrap(su))
+                        if ticket.level < self.shadow_min_lv {
+                            self.shadow_min_lv = ticket.level
+                        }
+                    } else if lv8 < ex1 {
+                        self.shadow_g1[su] = lv8
+                        if ticket.level < self.shadow_min_lv {
+                            self.shadow_min_lv = ticket.level
+                        }
+                    }
+                    self.dirty = true
+                    return false
+                }
+                let ex1 = self.shadow_g1[su]
+                if ex1 == lv8 {
+                    self.dirty = true
+                    return false
+                }
+                if ex1 == 255u8 {
+                    self.shadow_g1[su] = lv8
+                    self.shadow_g1_keys.push(u16.wrap(su))
+                    if ticket.level < self.shadow_min_lv {
+                        self.shadow_min_lv = ticket.level
+                    }
+                } else if lv8 < ex1 {
+                    self.shadow_g1[su] = lv8
+                    if ticket.level < self.shadow_min_lv {
+                        self.shadow_min_lv = ticket.level
+                    }
+                }
+                self.dirty = true
+                return true
             }
             if let ex0 = self.shadow_u0.get(chunk) {
                 if ex0 == ticket.level {
@@ -796,7 +994,7 @@ impl TicketStorage {
     /// the simulation tracker first, whether it changed or not. `false` if there's no such
     /// ticket.
     pub fn remove<L: TicketListener>(mut self, chunk: i64, ticket: Ticket, listener: mut L) -> bool {
-        if ticket.kind.loads() and (not self.shadow_u0.is_empty() or not self.shadow_u1.is_empty()) {
+        if ticket.kind.loads() and self.has_any_shadow() {
             let reach = (NO_TICKET - ticket.level).max(0)
             self.flush_shadow_near(chunk, ticket.level, reach, mut listener)
         }
@@ -904,18 +1102,43 @@ impl TicketStorage {
         if self.timed > 0 {
             notified = self.remove_if(true, holders, mut listener)
         }
-        if not self.shadow_u0.is_empty() or not self.shadow_u1.is_empty() {
-            self.shadow_u0.clear()
+        if self.has_any_shadow() {
             var next_min = NO_TICKET
-            for (k, lv) in self.shadow_u1 {
-                self.shadow_u0.insert(k, lv)
-                if lv < next_min {
-                    next_min = lv
+            if not self.shadow_g0_keys.is_empty() {
+                for s in self.shadow_g0_keys {
+                    self.shadow_g0[usize(s)] = 255u8
                 }
+                self.shadow_g0_keys.clear()
             }
-            self.shadow_u1.clear()
+            if not self.shadow_g1_keys.is_empty() {
+                for s in self.shadow_g1_keys {
+                    let su = usize(s)
+                    let lv = self.shadow_g1[su]
+                    if lv != 255u8 {
+                        self.shadow_g1[su] = 255u8
+                        self.shadow_g0[su] = lv
+                        self.shadow_g0_keys.push(s)
+                        if i32(lv) < next_min {
+                            next_min = i32(lv)
+                        }
+                    }
+                }
+                self.shadow_g1_keys.clear()
+            }
+            if not self.shadow_u0.is_empty() {
+                self.shadow_u0.clear()
+            }
+            if not self.shadow_u1.is_empty() {
+                for (k, lv) in self.shadow_u1 {
+                    self.shadow_u0.insert(k, lv)
+                    if lv < next_min {
+                        next_min = lv
+                    }
+                }
+                self.shadow_u1.clear()
+            }
             self.shadow_min_lv = next_min
-            if notified and not self.shadow_u0.is_empty() {
+            if notified and (not self.shadow_g0_keys.is_empty() or not self.shadow_u0.is_empty()) {
                 if self.scratch_flush_all_shadow {
                     self.flush_shadow_all(mut listener)
                 } else if not self.scratch_notified_load.is_empty() {
