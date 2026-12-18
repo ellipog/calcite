@@ -360,6 +360,13 @@ pub struct TicketStorage {
     // How many tickets in use have a timeout, the only ones a purge can run down. With none, a
     // purge does nothing, so it doesn't go through every chunk's tickets each tick.
     timed: usize = 0
+    scratch_touched: List<usize> = List<usize>()
+    scratch_keys: List<i64> = List<i64>()
+    scratch_lost: List<i32> = List<i32>()
+    scratch_emptied: List<bool> = List<bool>()
+    scratch_marks: List<bool> = List<bool>()
+    scratch_slot: List<u32> = List<u32>()
+    scratch_order: List<usize> = List<usize>()
 }
 
 impl TicketStorage {
@@ -724,7 +731,7 @@ impl TicketStorage {
         // Fast path when purging: inspect only chunks known to hold timed tickets first. If no
         // ticket expires (pure countdown), or at most one chunk notifies listeners and no chunk
         // empties, update only `timed_keys` with zero full-table scan and identical semantics.
-        if purging and self.timed_keys.len() * 8usize < self.tickets.len() {
+        if purging and self.timed_keys.len() * 2usize < self.tickets.len() {
             var any_expiring = false
             var any_emptying = false
             var notify_chunks = 0usize
@@ -862,10 +869,10 @@ impl TicketStorage {
         }
         // The chunks that lose a tick or a ticket, by their places in the loop: the kinds of
         // ticket each loses, and whether it has none left.
-        var touched = List<usize>()
-        var keys = List<i64>()
-        var lost = List<i32>()
-        var emptied = List<bool>()
+        self.scratch_touched.clear()
+        self.scratch_keys.clear()
+        self.scratch_lost.clear()
+        self.scratch_emptied.clear()
         var any_emptied = false
         // The timed tickets that go, every one of which a chunk's left loses.
         var timed_out: usize = 0
@@ -907,67 +914,76 @@ impl TicketStorage {
                 }
             }
             if hit {
-                touched.push(at)
-                keys.push(k)
-                lost.push(kinds)
+                self.scratch_touched.push(at)
+                self.scratch_keys.push(k)
+                self.scratch_lost.push(kinds)
                 let gone = kinds & (LOADING | SIMULATION) != 0 and not left
-                emptied.push(gone)
+                self.scratch_emptied.push(gone)
                 any_emptied = any_emptied or gone
             }
             at += 1
         }
-        if touched.is_empty() {
+        if self.scratch_touched.is_empty() {
             return
         }
         self.timed -= timed_out
         // The tickets of the chunks with none left, which deactivating keeps, before they go.
         var whole = List<List<Ticket>>()
         if any_emptied and not purging {
-            for j in 0..touched.len() {
-                if emptied[j] {
-                    whole.push(self.tickets[keys[j]].to_list())
+            for j in 0..self.scratch_touched.len() {
+                if self.scratch_emptied[j] {
+                    whole.push(self.tickets[self.scratch_keys[j]].to_list())
                 } else {
                     whole.push(List<Ticket>())
                 }
             }
         }
-        var order = List<usize>()
+        self.scratch_order.clear()
         if any_emptied {
-            var marks = List<bool>()
-            var slot = List<u32>()
-            for _ in 0..self.tickets.len() {
-                marks.push(false)
-                slot.push(u32.MAX)
+            let tlen = self.tickets.len()
+            self.scratch_marks.clear()
+            self.scratch_slot.clear()
+            self.scratch_marks.reserve(tlen)
+            self.scratch_slot.reserve(tlen)
+            for _ in 0..tlen {
+                self.scratch_marks.push(false)
+                self.scratch_slot.push(u32.MAX)
             }
-            for j in 0..touched.len() {
-                marks[touched[j]] = emptied[j]
-                slot[touched[j]] = u32.wrap(j)
+            for j in 0..self.scratch_touched.len() {
+                let idx = self.scratch_touched[j]
+                self.scratch_marks[idx] = self.scratch_emptied[j]
+                self.scratch_slot[idx] = u32.wrap(j)
             }
-            for i in self.tickets.remove_marked(marks) {
-                if slot[i] != u32.MAX {
-                    order.push(usize(slot[i]))
+            for i in self.tickets.remove_marked(self.scratch_marks) {
+                if self.scratch_slot[i] != u32.MAX {
+                    self.scratch_order.push(usize(self.scratch_slot[i]))
                 }
             }
         } else {
-            for j in 0..touched.len() {
-                order.push(j)
+            for j in 0..self.scratch_touched.len() {
+                self.scratch_order.push(j)
             }
         }
-        for j in order {
-            let k = keys[j]
+        var order_i: usize = 0
+        while order_i < self.scratch_order.len() {
+            let j = self.scratch_order[order_i]
+            order_i += 1
+            let k = self.scratch_keys[j]
+            let is_emptied = self.scratch_emptied[j]
+            let lost_j = self.scratch_lost[j]
             var has_loading = false
             var has_simulation = false
             var loading = NO_TICKET
             var simulation = NO_TICKET
-            if emptied[j] {
+            if is_emptied {
                 self.timed_keys.remove(k)
                 if not purging {
                     self.keep_deactivated(k, whole[j])
                 }
-                if lost[j] & LOST_NON_PLAYER_TICKING != 0 {
+                if lost_j & LOST_NON_PLAYER_TICKING != 0 {
                     _ = self.non_player_ticking.remove(k)
                 }
-            } else if purging and lost[j] == 0 {
+            } else if purging and lost_j == 0 {
                 // Fast path: timed tickets only counted down without expiring; update in place
                 // with zero list allocations or map overwrites.
                 if let slot = mut self.tickets.find(k) {
@@ -1024,23 +1040,23 @@ impl TicketStorage {
                 if not purging {
                     self.keep_deactivated(k, removed)
                 }
-                if lost[j] & LOST_NON_PLAYER_TICKING != 0 {
+                if lost_j & LOST_NON_PLAYER_TICKING != 0 {
                     self.refresh_non_player_ticking(k)
                 }
             }
-            if lost[j] & (LOADING | SIMULATION) != 0 {
-                if lost[j] & LOADING != 0 {
+            if lost_j & (LOADING | SIMULATION) != 0 {
+                if lost_j & LOADING != 0 {
                     listener.loading(k, loading, false)
                 }
-                if lost[j] & SIMULATION != 0 {
+                if lost_j & SIMULATION != 0 {
                     listener.simulation(k, simulation, false)
                 }
                 self.dirty = true
             }
         }
         var forced_gone = false
-        for j in 0..touched.len() {
-            forced_gone = forced_gone or lost[j] & LOST_FORCED != 0
+        for j in 0..self.scratch_touched.len() {
+            forced_gone = forced_gone or self.scratch_lost[j] & LOST_FORCED != 0
         }
         if forced_gone {
             self.update_forced_chunks()
