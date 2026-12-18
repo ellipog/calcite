@@ -93,7 +93,7 @@ import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BlockAsk, NO_ORIENTATION}
 import world.level_queue.{LevelQueue, QueueEntry}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
-import world.collision.{Aabb, CollisionBlocks, CollisionStates, ReadStamp, TravelCalls, facing_steps, lid_grown}
+import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
 import world.entities.{Entities, EntityTicking}
@@ -2073,6 +2073,7 @@ pub struct Level {
     // reads; and the chunks that came before the block facts, whose points are looked for once
     // they're here.
     poi_jobs: EntityJobs? = none
+    poi_checkpointed: bool = false
     poi_reads: bool = false
     poi_evict: bool = false
     poi_loader_set: bool = false
@@ -2267,6 +2268,7 @@ pub struct Level {
     // changed first (CAL-1040). Chunks that unload while still queued keep their latest unload
     // snapshot in `journal_unloaded` until snapshotted or confirmed pre-flushed (CAL-1761).
     journaling: bool = false
+    chunks_checkpointed: bool = false
     journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     journal_order: Deque<i64> = Deque<i64>()
     journal_unloaded: Map<i64, Whole> = Map<i64, Whole>()
@@ -2903,6 +2905,8 @@ pub struct Level {
     pub plugin_combat: dyn CombatCalls? = none
     pub physics_types: Shared<Map<u32, List<(usize, u64)>>>? = none
     pub plugin_physics: dyn TravelCalls? = none
+    pub pathfinding_types: Shared<Map<u32, [List<(usize, u64)>; 2]>>? = none
+    pub plugin_paths: dyn PathCalls? = none
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view and a dry run's have the live level's (CAL-2201).
     pub rule_claims: BlockRules = BlockRules {}
@@ -15826,9 +15830,26 @@ impl Level {
         self.give_back_pois(pois)
     }
 
+    pub fn checkpoint_pois(mut self) {
+        self.poi_checkpointed = true
+    }
+
+    pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
+        var out = List<(ChunkPos, Tag)>()
+        if let format = self.poi_format.copy() {
+            if let pois = mut self.pois {
+                for pos in pois.take_dirty() {
+                    out.push((pos, pois.chunk(pos).write(format)))
+                }
+            }
+        }
+        return out
+    }
+
     /// `PoiManager.tick`'s saving, and `flushAll`'s: each chunk whose points of interest changed
     /// written, in the order they did.
     pub fn save_pois(mut self) {
+        if self.poi_checkpointed { return }
         let dirty = match self.pois {
             some(p) => p.has_dirty(),
             none => false,
@@ -15863,6 +15884,7 @@ impl Level {
     /// unloads: its points of interest written where they changed since they last were, and no
     /// longer to be written with the rest (CAL-960).
     fn flush_pois(mut self, k: i64) {
+        if self.poi_checkpointed { return }
         let held = self.poi_jobs.take() else return
         var jobs = held
         if let format = self.poi_format.copy() {
@@ -19122,6 +19144,15 @@ impl Level {
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
+        if self.chunks_checkpointed {
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
+            if not self.saves_whole(k) {
+                self.journal_unloaded.insert(k, whole.copy())
+            }
+        }
         if let held = self.jobs.take() {
             var jobs = held
             var w = whole
@@ -19129,7 +19160,7 @@ impl Level {
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901).
             let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k)
-            jobs.save_chunk(unpacked(k), w, light)
+            if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE)
             }
@@ -19819,6 +19850,11 @@ impl Level {
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
     pub fn journal_chunks(mut self) {
         self.journaling = true
+    }
+
+    pub fn checkpoint_chunks(mut self) {
+        self.journaling = true
+        self.chunks_checkpointed = true
     }
 
     pub fn chunk_save_point(mut self) {
@@ -27931,6 +27967,10 @@ pub enum Push {
 }
 
 impl CollisionBlocks for Level {
+    fn path_calls(self) -> dyn PathCalls? {
+        return self.plugin_paths.copy()
+    }
+
     fn claims_travel(self, kind: u32) -> bool {
         return self.plugin_physics != none and self.serial_travel(kind)
     }
@@ -28505,6 +28545,11 @@ impl PortalLevel for Level {
 }
 
 impl EntityTicking for Level {
+    fn serial_paths(self, kind: u32) -> bool {
+        let types = self.pathfinding_types else return false
+        return types.value.contains(kind)
+    }
+
     fn serial_travel(self, kind: u32) -> bool {
         let types = self.physics_types else return false
         return types.value.contains(kind)

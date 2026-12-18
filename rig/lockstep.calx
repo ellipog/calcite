@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --fluid-rules | --spawning | --trades]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --trades]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -213,6 +213,42 @@ const HIT: str = " handed a hit on: "
 const ATTACK_STRENGTH: str = " handed attack strength on: "
 
 const PHYSICS_ID: str = "lockstep_physics"
+const PATHFINDING_ID: str = "lockstep_pathfinding"
+const PATH_FOUND: str = "pathfinding op 0"
+const PATH_PRICED: str = "pathfinding op 1"
+const PATHFINDING: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_WRAP, PROVIDER_PATHFINDING, STATUS_BAD_LAYOUT}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let zombie = abi.provider_claim(ctx, PROVIDER_PATHFINDING, String("minecraft:zombie"), PROVIDER_MODE_WRAP, 0, mut claim)
+    if zombie < 0 { return zombie }
+    let husk = abi.provider_claim(ctx, PROVIDER_PATHFINDING, String("minecraft:husk"), PROVIDER_MODE_WRAP, 0, mut claim)
+    if husk < 0 { return husk }
+    return abi.provider_claim_ops(ctx, claim, 2)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or len != 24 or abi.invocation_input(ctx, mut input) < 0 or input.len() != 24 { return STATUS_BAD_LAYOUT }
+    let op = u32_le(input, 0)
+    var out = List<u8>()
+    let status = abi.provider_call_next(ctx, claim, input, mut out)
+    if status < 0 { return status }
+    if op == 0 and out == [0] {
+        _ = abi.log(ctx, LOG_LEVEL_INFO, "pathfinding op 0")
+    } else if op == 1 and out.len() == 4 {
+        _ = abi.log(ctx, LOG_LEVEL_INFO, "pathfinding op 1")
+    } else {
+        return STATUS_BAD_LAYOUT
+    }
+    return abi.invocation_output(ctx, out)
+}
+"#
 const MOVED: str = "lockstep_physics changed a mob's travel"
 const PHYSICS: str = #"
 import calcite.abi
@@ -957,7 +993,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -986,6 +1022,7 @@ fn keep(lines: mut List<String>, line: own String) {
         }
     }
     marks.push(String(MOVED))
+    marks.extend([String(PATH_FOUND), String(PATH_PRICED)])
     marks.extend([String(FLUID_TICK), String(FLUID_SPREAD)])
     for mark in marks {
         if line.contains(mark) {
@@ -1051,7 +1088,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var lines: List<String> = []
     var srv_cmd = Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
     if args.raw {
-        srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics or args.trades { 1 } else { args.pool })
+        srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", if args.physics or args.trades or args.pathfinding { 1 } else { args.pool })
     }
     if args.actors {
         srv_cmd = srv_cmd.args(["--live-region-actors"])
@@ -1085,8 +1122,12 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     if args.redstone_power {
         p.write_text("forceload add 8 8\n")!
     }
+    if args.pathfinding {
+        p.write_text("gamerule spawn_mobs false\ngamerule advance_time false\ntime set 18000\ndifficulty normal\ndefaultgamemode creative\nforceload add -16 -16 15 15\n")!
+    }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
-    var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed=4", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
+    let speed = if args.pathfinding { 0 } else { 4 }
+    var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed={speed}", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
     if args.combat { flock = flock.arg("--melee") }
     if ci_role {
         flock = flock.env(String("CALCITE_CI_ROLE"), String("swarm"))
@@ -1105,6 +1146,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var mob_ready = false
     var trade_setup = false
     var combat_setup = false
+    var path_setup = false
     loop {
         if let _ = b.try_wait() {
             break
@@ -1170,6 +1212,18 @@ attribute @e[tag=lockstep_trader,limit=1] minecraft:movement_speed base set 0
                     die("lockstep: creating the trader: {e}")
                 }
                 trade_setup = true
+            }
+            if args.pathfinding and not path_setup and line.contains("bot0[/") and line.contains(JOINED) {
+                let setup = #"
+gamemode survival bot0
+tp bot0 8.5 -60 4.5
+effect give bot0 minecraft:resistance infinite 4 true
+summon minecraft:zombie 1.5 -60 4.5 {PersistenceRequired:1b,Tags:["path_fixture"]}
+summon minecraft:husk 1.5 -60 3.5 {PersistenceRequired:1b,Tags:["path_fixture"]}
+execute as @e[tag=path_fixture] run damage @s 1 minecraft:player_attack by bot0
+"#
+                p.write_text("{setup}\n")!
+                path_setup = true
             }
             if args.split and not spread and line.contains("bot1[/") and line.contains(JOINED) {
                 if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
@@ -1378,6 +1432,8 @@ struct Args {
     spawning: bool = false
     /// Runs a session with a physics provider replacing claimed mobs' travel.
     physics: bool = false
+    /// Runs a pathfinding chain on single-goal searches and candidate node costs.
+    pathfinding: bool = false
     /// Runs a scheduled water source and its spread through a plugin on the tick thread.
     fluid_rules: bool = false
     /// Runs a trade wrapper over a working villager's offer generation.
@@ -1431,16 +1487,23 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.fluid_rules, args.spawning, args.trades] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.trades] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --fluid-rules, --spawning and --trades are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning and --trades are separate checks; run them one at a time")
     }
     if args.physics {
         fresh(world.copy(), args)
         let loaded = Loaded { calx: find_calx(), ids: [String(PHYSICS_ID)], terrain: false }
         plugin_world(world.copy(), args.bots, loaded.ids, PHYSICS)
+        check(server, swarm, world, args, 1, args.workers, VIEW, ci_role, some(loaded))
+        return
+    }
+    if args.pathfinding {
+        fresh(world.copy(), args)
+        let loaded = Loaded { calx: find_calx(), ids: [String(PATHFINDING_ID)], terrain: false }
+        plugin_world(world.copy(), args.bots, loaded.ids, PATHFINDING)
         check(server, swarm, world, args, 1, args.workers, VIEW, ci_role, some(loaded))
         return
     }
@@ -1617,7 +1680,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         hooks = l.hooks
         virtual = l.virtual
         block_rules = l.block_rules
-        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.trades { layers = l.ids.copy() }
+        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.trades and not args.pathfinding { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1626,10 +1689,17 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades or args.combat or args.spawning)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.pathfinding or args.combat or args.spawning)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
+    if args.pathfinding {
+        let found = server_lines.any(|line| line.contains(PATHFINDING_ID) and line.contains(PATH_FOUND))
+        let priced = server_lines.any(|line| line.contains(PATHFINDING_ID) and line.contains(PATH_PRICED))
+        if not found or not priced or server_lines.any(|line| line.contains(DISABLED)) {
+            die("lockstep: pathfinding did not run both ops successfully:\n{last(server_lines, 40)}")
+        }
+    }
     if args.trades {
         if not server_lines.any(|line| line.contains("trade offers drawn")) or server_lines.any(|line| line.contains(DISABLED)) {
             die("lockstep: trade provider did not run successfully:\n{last(server_lines, 40)}")
@@ -1818,7 +1888,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         println("  {recorded_logs.len()} mob AI plugin lines matched")
     }
     if args.raw {
-        check_topology(server_lines, if args.physics or args.trades { 1 } else { args.pool }, args.split, args.actors)
+        check_topology(server_lines, if args.physics or args.trades or args.pathfinding { 1 } else { args.pool }, args.split, args.actors)
         check_topology(tail, 1, args.split, args.actors)
         let many_pool = if args.spawning { 4i64 } else { args.pool }
         let (matched, many, _, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)
