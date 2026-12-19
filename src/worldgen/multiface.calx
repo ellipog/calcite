@@ -3,6 +3,297 @@
 /// with the sculk vein's own rules for what it may replace.
 module worldgen.multiface
 
+import std.hint.{likely}
+
+struct MfCtx {
+    states_ptrs: usize
+    non_air_masks: usize
+    fast_sp: usize
+    fast_mask: u64
+    cx: i32
+    cz: i32
+    min_y: i32
+    height: i32
+    air_state: u32
+    void_air_state: u32
+    flag_bits: usize
+    facts: usize
+    blocks_of: usize
+    fluids: usize
+    mf_faces: usize
+    fire_words: usize
+    fire_nwords: usize
+    block: u32
+    water_id: u32
+    sculk_id: u32
+    catalyst_id: u32
+    piston_id: u32
+    is_vein: bool
+    sx: i32
+    sy: i32
+    sz: i32
+}
+
+const MF_SX: [i32; 6] = [0, 0, 0, 0, -1, 1]
+const MF_SY: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+const MF_SZ: [i32; 6] = [0, 0, -1, 1, 0, 0]
+
+@inline
+unsafe fn mf_rstate(mc: MfCtx, x: i32, y: i32, z: i32) -> u32? {
+    unsafe {
+        if likely(mc.fast_sp != 0usize) {
+            let ry = y - mc.min_y
+            let sec = u32.wrap(ry >> 4)
+            if sec < 64u32 and (mc.fast_mask & (1u64 << u64(sec))) == 0u64 {
+                return some(mc.air_state)
+            }
+            let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
+            return some(u32(mc.fast_sp.to_ptr<u16>().read_at(idx)))
+        }
+        let dx = u32.wrap((x >> 4) - mc.cx + 1)
+        let dz = u32.wrap((z >> 4) - mc.cz + 1)
+        if dx >= 3u32 or dz >= 3u32 { return none }
+        let ry = y - mc.min_y
+        if u32.wrap(ry) >= u32.wrap(mc.height) {
+            return some(mc.void_air_state)
+        }
+        let c = usize(dz * 3u32 + dx)
+        let sec = u32.wrap(ry >> 4)
+        if sec < 64u32 and (mc.non_air_masks.to_ptr<u64>().read_at(c) & (1u64 << u64(sec))) == 0u64 {
+            return some(mc.air_state)
+        }
+        let sp = mc.states_ptrs.to_ptr<usize>().read_at(c).to_ptr<u16>()
+        let idx = usize.wrap((ry << 8) | ((z & 15) << 4) | (x & 15))
+        return some(u32(sp.read_at(idx)))
+    }
+}
+
+@inline
+unsafe fn mf_base_replaceable(mc: MfCtx, existing: u32) -> bool {
+    if existing == 0u32 and mc.air_state == 0u32 { return true }
+    unsafe {
+        let eu = usize(existing)
+        if (mc.flag_bits.to_ptr<u32>().read_at(eu) & 1u32) != 0u32 { return true }
+        let ex_block = u32(mc.blocks_of.to_ptr<u16>().read_at(eu))
+        let fl_byte = u32(mc.fluids.to_ptr<u8>().read_at(eu))
+        if not mc.is_vein {
+            if ex_block == mc.block { return true }
+            if ex_block == mc.water_id { return (fl_byte & 128u32) != 0u32 }
+            return false
+        }
+        let replaceable = ex_block == mc.block or (ex_block == mc.water_id and (fl_byte & 128u32) != 0u32) or (mc.facts.to_ptr<u32>().read_at(eu) & 2u32) != 0u32
+        if not replaceable { return false }
+        let fl = (fl_byte >> 4) & 7u32
+        if fl != 0u32 and not (fl == 1u32 and (fl_byte & 128u32) != 0u32) { return false }
+        let fw = usize(ex_block >> 6)
+        if fw < mc.fire_nwords and ((mc.fire_words.to_ptr<u64>().read_at(fw) >> (ex_block & 63u32)) & 1u64) != 0u64 { return false }
+        return true
+    }
+}
+
+@inline
+unsafe fn mf_check_face(mc: MfCtx, existing: u32, x: i32, y: i32, z: i32, face: i32, is_manhattan2: bool) -> i32 {
+    unsafe {
+        let eu = usize(existing)
+        if not (existing == 0u32 and mc.air_state == 0u32) {
+            if u32(mc.blocks_of.to_ptr<u16>().read_at(eu)) == mc.block and ((u32(mc.mf_faces.to_ptr<u8>().read_at(eu)) >> u32.wrap(face)) & 1u32) != 0u32 {
+                return 0
+            }
+        }
+        let fu = usize.wrap(face)
+        let against = mf_rstate(mc, x + MF_SX[fu], y + MF_SY[fu], z + MF_SZ[fu]) else return -1
+        let au = usize(against)
+        let ab = u32(mc.blocks_of.to_ptr<u16>().read_at(au))
+        if ab == mc.piston_id or (mc.flag_bits.to_ptr<u32>().read_at(au) & 2048u32) != 0u32 { return -1 }
+        if mc.is_vein {
+            if ab == mc.sculk_id or ab == mc.catalyst_id { return 0 }
+            if is_manhattan2 {
+                let back = usize.wrap(face ^ 1)
+                let nst = mf_rstate(mc, mc.sx + MF_SX[back], mc.sy + MF_SY[back], mc.sz + MF_SZ[back]) else return -1
+                let nu = usize(nst)
+                if u32(mc.blocks_of.to_ptr<u16>().read_at(nu)) == mc.piston_id or (mc.flag_bits.to_ptr<u32>().read_at(nu) & 2048u32) != 0u32 { return -1 }
+                if (mc.facts.to_ptr<u32>().read_at(nu) & (1u32 << (7u32 + u32.wrap(face)))) != 0u32 { return 0 }
+            }
+        }
+        let opp = u32.wrap(face ^ 1)
+        let af = mc.facts.to_ptr<u32>().read_at(au)
+        return if (((af >> (7u32 + opp)) | (af >> (25u32 + opp))) & 1u32) != 0u32 { 1 } else { 0 }
+    }
+}
+
+unsafe fn multiface_next_spread(
+    states_ptrs: *const usize, non_air_masks: *const u64,
+    cx: i32, cz: i32, min_y: i32, height: i32,
+    air_state: u32, void_air_state: u32,
+    flag_bits: *const u32, facts: *const u32, blocks_of: *const u16,
+    fluids: *const u8, mf_faces: *const u8,
+    fire_words: *const u64, fire_nwords: usize,
+    block: u32, water_id: u32, sculk_id: u32, catalyst_id: u32, piston_id: u32,
+    is_vein: i32, other: i32, state_faces: i32, same_only: i32, center_ok: i32,
+    x: i32, y: i32, z: i32,
+    start_from: i32, start_d: i32,
+    out_res: *i32
+) -> i32 {
+    unsafe {
+        var fast_sp = 0usize
+        var fast_mask = 0u64
+        let lx = x & 15
+        let lz = z & 15
+        let ry = y - min_y
+        let cdx = u32.wrap((x >> 4) - cx + 1)
+        let cdz = u32.wrap((z >> 4) - cz + 1)
+        if cdx < 3u32 and cdz < 3u32 and lx >= 2 and lx <= 13 and lz >= 2 and lz <= 13 and ry >= 2 and ry <= height - 3 {
+            let c = usize(cdz * 3u32 + cdx)
+            fast_sp = states_ptrs.read_at(c)
+            fast_mask = non_air_masks.read_at(c)
+        }
+        let mc = MfCtx {
+            states_ptrs: states_ptrs.addr(), non_air_masks: non_air_masks.addr(),
+            fast_sp: fast_sp, fast_mask: fast_mask,
+            cx: cx, cz: cz, min_y: min_y, height: height,
+            air_state: air_state, void_air_state: void_air_state,
+            flag_bits: flag_bits.addr(), facts: facts.addr(), blocks_of: blocks_of.addr(),
+            fluids: fluids.addr(), mf_faces: mf_faces.addr(),
+            fire_words: fire_words.addr(), fire_nwords: fire_nwords,
+            block: block, water_id: water_id, sculk_id: sculk_id, catalyst_id: catalyst_id, piston_id: piston_id,
+            is_vein: is_vein != 0, sx: x, sy: y, sz: z,
+        }
+        var c_rep: i8 = -2i8
+        var c_st = 0u32
+        var card_rep: [i8; 6] = [-2i8; 6]
+        var card_st: [u32; 6] = [0u32; 6]
+        var edge_rep: [i8; 36] = [-2i8; 36]
+        var edge_st: [u32; 36] = [0u32; 36]
+        var from = start_from
+        while from < 6 {
+            if other == 0 and ((state_faces >> from) & 1) == 0 {
+                from += 1
+                continue
+            }
+            let fax = from >> 1
+            let fu = usize.wrap(from)
+            let f_sx = MF_SX[fu]
+            let f_sy = MF_SY[fu]
+            let f_sz = MF_SZ[fu]
+            var d = if from == start_from { start_d } else { 0 }
+            while d < 6 {
+                if (d >> 1) == fax {
+                    d += 1
+                    continue
+                }
+                if other == 0 and ((state_faces >> d) & 1) != 0 {
+                    d += 1
+                    continue
+                }
+                var px = x
+                var py = y
+                var pz = z
+                var face = d
+                var old = 0u32
+                var ok0 = 0
+                if center_ok != 0 {
+                    if c_rep == -2i8 {
+                        let cst = mf_rstate(mc, x, y, z) else {
+                            out_res.write_at(4usize, from)
+                            out_res.write_at(5usize, d)
+                            return -1
+                        }
+                        c_st = cst
+                        c_rep = if mf_base_replaceable(mc, c_st) { 1i8 } else { 0i8 }
+                    }
+                    if c_rep == 1i8 {
+                        ok0 = mf_check_face(mc, c_st, x, y, z, d, false)
+                        if ok0 < 0 {
+                            out_res.write_at(4usize, from)
+                            out_res.write_at(5usize, d)
+                            return -1
+                        }
+                        if ok0 != 0 { old = c_st }
+                    }
+                }
+                if ok0 == 0 {
+                    if same_only != 0 {
+                        d += 1
+                        continue
+                    }
+                    let du = usize.wrap(d)
+                    let dx = MF_SX[du]
+                    let dy = MF_SY[du]
+                    let dz = MF_SZ[du]
+                    if card_rep[du] == -2i8 {
+                        let nst = mf_rstate(mc, x + dx, y + dy, z + dz) else {
+                            out_res.write_at(4usize, from)
+                            out_res.write_at(5usize, d)
+                            return -1
+                        }
+                        card_st[du] = nst
+                        card_rep[du] = if mf_base_replaceable(mc, nst) { 1i8 } else { 0i8 }
+                    }
+                    var ok1 = 0
+                    if card_rep[du] == 1i8 {
+                        ok1 = mf_check_face(mc, card_st[du], x + dx, y + dy, z + dz, from, false)
+                        if ok1 < 0 {
+                            out_res.write_at(4usize, from)
+                            out_res.write_at(5usize, d)
+                            return -1
+                        }
+                    }
+                    if ok1 != 0 {
+                        px = x + dx
+                        py = y + dy
+                        pz = z + dz
+                        face = from
+                        old = card_st[du]
+                    } else {
+                        let ekey = usize.wrap(if d < from { d * 6 + from } else { from * 6 + d })
+                        let wx = x + dx + f_sx
+                        let wy = y + dy + f_sy
+                        let wz = z + dz + f_sz
+                        if edge_rep[ekey] == -2i8 {
+                            let est = mf_rstate(mc, wx, wy, wz) else {
+                                out_res.write_at(4usize, from)
+                                out_res.write_at(5usize, d)
+                                return -1
+                            }
+                            edge_st[ekey] = est
+                            edge_rep[ekey] = if mf_base_replaceable(mc, est) { 1i8 } else { 0i8 }
+                        }
+                        if edge_rep[ekey] == 0i8 {
+                            d += 1
+                            continue
+                        }
+                        let ok2 = mf_check_face(mc, edge_st[ekey], wx, wy, wz, d ^ 1, true)
+                        if ok2 < 0 {
+                            out_res.write_at(4usize, from)
+                            out_res.write_at(5usize, d)
+                            return -1
+                        }
+                        if ok2 == 0 {
+                            d += 1
+                            continue
+                        }
+                        px = wx
+                        py = wy
+                        pz = wz
+                        face = d ^ 1
+                        old = edge_st[ekey]
+                    }
+                }
+                out_res.write_at(0usize, px)
+                out_res.write_at(1usize, py)
+                out_res.write_at(2usize, pz)
+                out_res.write_at(3usize, face)
+                out_res.write_at(4usize, if d + 1 < 6 { from } else { from + 1 })
+                out_res.write_at(5usize, if d + 1 < 6 { d + 1 } else { 0 })
+                out_res.write_at(6usize, i32.wrap(old))
+                return 1
+            }
+            from += 1
+        }
+        return 0
+    }
+}
+
 import random.source.{RandomSource}
 import world.block_facts.{REPLACEABLE}
 import world.block_flags.{AIR}
@@ -381,7 +672,66 @@ pub fn spread_all_region(f: Facts, r: mut Region, block: u32, state: u32, x: i32
     if same_only and not center_ok {
         return 0
     }
-    for from in 0..6 {
+    var cur_from = 0
+    var cur_d = 0
+    if r.c_fast9 and r.shulker_lids.is_empty() and r.moving_pistons.is_empty() {
+        let is_vein_i = if is_vein { 1 } else { 0 }
+        let other_i = if other { 1 } else { 0 }
+        let same_i = if same_only { 1 } else { 0 }
+        let cok_i = if center_ok { 1 } else { 0 }
+        let sfaces = unsafe { i32(f.multiface_faces_ptr().add(usize(state)).read()) }
+        let fw_len = f.fire_tag_words_len()
+        let dummy_u64: [u64; 1] = [0u64]
+        var res: [i32; 7] = [0; 7]
+        loop {
+            let st = unsafe {
+                let fw_ptr = if fw_len > 0usize { f.fire_tag_words_ptr() } else { dummy_u64.as_ptr() }
+                multiface_next_spread(
+                    r.c_states_ptrs.as_ptr(), r.c_non_air_masks.as_ptr(),
+                    r.cx, r.cz, r.min_y, r.height,
+                    f.ids.air_state, f.ids.void_air_state,
+                    f.flag_bits_ptr(), f.facts_ptr(), f.blocks_of_ptr(),
+                    f.fluids_ptr(), f.multiface_faces_ptr(),
+                    fw_ptr, fw_len,
+                    block, f.ids.water, f.ids.sculk, f.ids.sculk_catalyst, f.ids.moving_piston,
+                    is_vein_i, other_i, sfaces, same_i, cok_i,
+                    x, y, z, cur_from, cur_d, res.as_mut_ptr()
+                )
+            }
+            if st == 0 {
+                return n
+            }
+            if st < 0 {
+                cur_from = res[4]
+                cur_d = res[5]
+                break
+            }
+            let px = res[0]
+            let py = res[1]
+            let pz = res[2]
+            let face = res[3]
+            let old = u32.wrap(res[6])
+            cur_from = res[4]
+            cur_d = res[5]
+            var s = f.default_state(block)
+            if f.is(old, block) {
+                s = old
+            } else if ((unsafe { u32(f.fluids_ptr().add(usize(old)).read()) } >> 4) & 7u32) == WATER_FLUID {
+                s = f.multiface_set_wl(s, true)
+            }
+            s = f.multiface_set_dir(s, face, true)
+            if post_process {
+                r.feature_mark(px, py, pz)
+            }
+            if r.set_block(f, px, py, pz, s, 2) {
+                n += 1
+            }
+            if cur_from >= 6 {
+                return n
+            }
+        }
+    }
+    for from in cur_from..6 {
         if not (other or f.multiface_get_dir(state, from)) {
             continue
         }
@@ -389,7 +739,8 @@ pub fn spread_all_region(f: Facts, r: mut Region, block: u32, state: u32, x: i32
         let f_sx = step_x(from)
         let f_sy = step_y(from)
         let f_sz = step_z(from)
-        for d in 0..6 {
+        let d0 = if from == cur_from { cur_d } else { 0 }
+        for d in d0..6 {
             if face_axis(d) == fax {
                 continue
             }
