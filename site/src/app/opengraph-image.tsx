@@ -18,8 +18,8 @@ export const contentType = 'image/png';
 
 const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 
-export default async function Image({ params }: { params: Promise<{ locale?: string }> }) {
-	const locale = openGraphLocale((await params)?.locale ?? 'en');
+export default async function Image(props?: { params?: Promise<{ locale?: string }> }) {
+	const locale = openGraphLocale((await props?.params)?.locale ?? 'en');
 	// The wordmark above the tagline already gives the site name.
 	const tagline = getServerDict(locale).site.title.replace(/^calcite · /, '');
 	const fonts = join(process.cwd(), 'src/app/fonts');
