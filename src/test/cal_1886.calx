@@ -426,10 +426,13 @@ fn now() -> Instant {
     return unsafe { Instant.now() }
 }
 
-// The entity store's read of the chunk at the origin, on a thread of its own, made once
-// `BEHIND_NS` has passed, and sent back with what it read, its lines and how long it took.
+// The entity store's read of the chunk at the origin, on a thread of its own, made once `go`
+// signals that the slow chunk load has entered the store, and sent back with what it read, its
+// lines and how long it took.
 struct Behind {
     store: RecordStore
+    ready: Sender<bool>
+    go: Receiver<Instant>
     out: Sender<Waited>
 }
 
@@ -443,8 +446,11 @@ struct Waited {
 impl Task for Behind {
     fn run(own self) {
         var store = self.store
+        var ready = self.ready
+        var go = self.go
         var out = self.out
-        unsafe { sleep(BEHIND_NS) }
+        ready.send(true)
+        _ = go.wait()
         var lines = List<Entry>()
         let began = now()
         let got = store.read_chunk(origin(), mut lines)
@@ -457,6 +463,7 @@ impl Task for Behind {
 // back as `Behind`'s is.
 struct AtOnce {
     store: RecordStore
+    ready: Sender<bool>
     go: Receiver<bool>
     out: Sender<Waited>
 }
@@ -464,8 +471,10 @@ struct AtOnce {
 impl Task for AtOnce {
     fn run(own self) {
         var store = self.store
+        var ready = self.ready
         var go = self.go
         var out = self.out
+        ready.send(true)
         _ = go.wait()
         var lines = List<Entry>()
         let began = now()
@@ -497,12 +506,17 @@ fn unit(dir: String) {
     tell(case.copy(), "load region")
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+    let load_started = Receiver<Instant>()
+    var inst = slow(case.copy(), false)
+    inst.started = some(load_started.sender())
+    var stores = owners.open_instance(overworld(), inst)!
     var chunk = stores.take(RecordKind.Chunk) ?? panic("cal_1886: unit: no chunk store")
     let entities = stores.take(RecordKind.Entities) ?? panic("cal_1886: unit: no entity store")
     var poi = stores.take(RecordKind.Poi) ?? panic("cal_1886: unit: no POI store")
     let waited = Receiver<Waited>()
-    _ = unsafe { Thread.spawn(Behind { store: entities, out: waited.sender() }) }
+    var behind_ready = Receiver<bool>()
+    _ = unsafe { Thread.spawn(Behind { store: entities, ready: behind_ready.sender(), go: load_started, out: waited.sender() }) }
+    _ = behind_ready.wait() ?? panic("cal_1886: unit: behind thread never started")
     // The load past the bound.
     let why = late(RecordKind.Chunk, "load")
     check(why.contains("`load`") and why.contains("{BOUND_WORDS} s") and why.contains("region store of minecraft:overworld in world"), "unit: the line is {why}")
@@ -618,9 +632,13 @@ fn losers(dir: String) {
         var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
         let waited = Receiver<Waited>()
         let go = Receiver<bool>()
+        var ready = Receiver<bool>()
         for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
             let store = stores.take(kind) ?? panic("cal_1886: losers: no {kind.folder()} store")
-            _ = unsafe { Thread.spawn(AtOnce { store: store, go: go.share(), out: waited.sender() }) }
+            _ = unsafe { Thread.spawn(AtOnce { store: store, ready: ready.sender(), go: go.share(), out: waited.sender() }) }
+        }
+        for _ in 0..3 {
+            _ = ready.wait() ?? panic("cal_1886: losers: round {round}: a thread never started")
         }
         var start = go.sender()
         for _ in 0..3 {
