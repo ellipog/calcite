@@ -175,8 +175,11 @@ pub struct Tracker {
     never: bool = false
     // Whether it sends its motion as that changes, `trackDelta`, as all but a player's do.
     pub deltas: bool = true
+    pub is_player: bool = false
     pub see_snap_x: f64 = 0.0
     pub see_snap_z: f64 = 0.0
+    pub see_anchor_x: f64 = 0.0
+    pub see_anchor_z: f64 = 0.0
     pub see_snap_ck: i64 = 0
     pub see_snap_riders: i32 = 0
     pub see_snap_valid: bool = false
@@ -235,8 +238,14 @@ pub struct Tracker {
     pub seen_set: OpenHashSet<i32> = OpenHashSet<i32>()
     /// Connection slot indices mirroring `seen_by` for zero-HashMap broadcast dispatch.
     pub seen_slots: List<usize> = List<usize>()
-    /// Bitset of connection slot indices mirroring `seen_slots` for O(1) visibility checks.
-    pub seen_bits: List<u64> = List<u64>()
+    /// Inline bitset for connection slots 0..127 (zero heap chase in `sees_slot`).
+    pub seen_bits0: u64 = 0u64
+    pub seen_bits1: u64 = 0u64
+    /// Overflow bitset for connection slots >= 128.
+    seen_bits: List<u64> = List<u64>()
+    /// Cached dense indices into `Entities.hot` and `TrackSeeState.ents`.
+    pub see_hot_idx: usize = 0
+    pub see_ent_idx: usize = 0
     /// Connection slot if this tracker belongs to a player (`-1` for non-player entities).
     pub player_slot: i32 = -1
     /// Monotonic insertion order matching `LevelEntities.tracked`.
@@ -271,11 +280,17 @@ impl Tracker {
     }
 
     pub fn sees_slot(self, slot: usize) -> bool {
-        let word = slot >> 6
+        if slot < 64usize {
+            return (self.seen_bits0 & (1u64 << slot)) != 0u64
+        }
+        if slot < 128usize {
+            return (self.seen_bits1 & (1u64 << (slot - 64usize))) != 0u64
+        }
+        let word = (slot >> 6) - 2usize
         if word >= self.seen_bits.len() {
             return false
         }
-        return (self.seen_bits[word] & (1u64 << (slot & 63))) != 0
+        return (self.seen_bits[word] & (1u64 << (slot & 63))) != 0u64
     }
 
     pub fn add_viewer(mut self, pid: i32, slot: usize) {
@@ -283,11 +298,17 @@ impl Tracker {
         self.seen_by.push(pid)
         self.seen_set.insert(pid)
         self.seen_slots.push(slot)
-        let word = slot >> 6
-        while self.seen_bits.len() <= word {
-            self.seen_bits.push(0u64)
+        if slot < 64usize {
+            self.seen_bits0 |= 1u64 << slot
+        } else if slot < 128usize {
+            self.seen_bits1 |= 1u64 << (slot - 64usize)
+        } else {
+            let word = (slot >> 6) - 2usize
+            while self.seen_bits.len() <= word {
+                self.seen_bits.push(0u64)
+            }
+            self.seen_bits[word] |= 1u64 << (slot & 63)
         }
-        self.seen_bits[word] |= 1u64 << (slot & 63)
     }
 
     // Disconnects keep the remaining viewers in order; leaving sight swaps in the last.
@@ -299,12 +320,20 @@ impl Tracker {
             if self.seen_by[i] == pid {
                 if synced {
                     let slot = self.seen_slots[i]
-                    let word = slot >> 6
-                    if word < self.seen_bits.len() {
-                        self.seen_bits[word] &= ~(1u64 << (slot & 63))
+                    if slot < 64usize {
+                        self.seen_bits0 &= ~(1u64 << slot)
+                    } else if slot < 128usize {
+                        self.seen_bits1 &= ~(1u64 << (slot - 64usize))
+                    } else {
+                        let word = (slot >> 6) - 2usize
+                        if word < self.seen_bits.len() {
+                            self.seen_bits[word] &= ~(1u64 << (slot & 63))
+                        }
                     }
                 } else {
                     self.seen_slots.clear()
+                    self.seen_bits0 = 0u64
+                    self.seen_bits1 = 0u64
                     self.seen_bits.clear()
                 }
                 var at = i
@@ -330,13 +359,21 @@ impl Tracker {
         self.see_vis_gen += 1
         self.seen_by = seen_by
         self.seen_set = seen_set
+        self.seen_bits0 = 0u64
+        self.seen_bits1 = 0u64
         self.seen_bits.clear()
         for slot in seen_slots {
-            let word = slot >> 6
-            while self.seen_bits.len() <= word {
-                self.seen_bits.push(0u64)
+            if slot < 64usize {
+                self.seen_bits0 |= 1u64 << slot
+            } else if slot < 128usize {
+                self.seen_bits1 |= 1u64 << (slot - 64usize)
+            } else {
+                let word = (slot >> 6) - 2usize
+                while self.seen_bits.len() <= word {
+                    self.seen_bits.push(0u64)
+                }
+                self.seen_bits[word] |= 1u64 << (slot & 63)
             }
-            self.seen_bits[word] |= 1u64 << (slot & 63)
         }
         self.seen_slots = seen_slots
     }
@@ -537,6 +574,7 @@ impl Tracker {
         t.interval = PLAYER_UPDATE_INTERVAL
         t.range = PLAYER_TRACKING_RANGE
         t.deltas = false
+        t.is_player = true
         return t
     }
 
@@ -639,6 +677,16 @@ impl Tracker {
     /// `sync_velocity == false`, `predicted == (0, 0, 0)`, and `data.is_dirty() == false`).
     /// Produces the exact same `Tracker` state transitions and `Sent` list without moving a 4 KB
     /// `Mob` out of `Entities.all`.
+    pub fn apply_predicted(mut self, px: f64, py: f64, pz: f64) {
+        if self.living and not self.no_steps and px * px + py * py + pz * pz > f64(1.0e-5f32) {
+            for i in 0..self.steps.len() {
+                self.steps[i].x += px
+                self.steps[i].y += py
+                self.steps[i].z += pz
+            }
+        }
+    }
+
     pub fn send_living_state(mut self, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, y_rot_f: f32, x_rot_f: f32, y_head_rot: f32, on_ground: bool, precise: bool, fall_flying: bool, vehicle: i32?, passengers: List<i32>, out: mut List<Sent>) {
         if (not passengers.is_empty() or not self.passengers.is_empty()) and passengers != self.passengers {
             out.push(Sent.Passengers(passengers.copy()))

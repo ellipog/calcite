@@ -14,6 +14,7 @@ import resources.identifier.{Identifier}
 import std.java.math.{pow}
 import world.block_facts.{block_items}
 import world.entity_facts.{LUCK_ATTR_ID as EF_LUCK_ATTR_ID, WAYPOINT_RECEIVE_RANGE_ID as EF_WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID as EF_WAYPOINT_TRANSMIT_RANGE_ID, attribute_default, attribute_max, attribute_min, attribute_names, is_synced_attribute, living_supplied, living_type_index, player_supplied}
+import world.living_attr_table.{LIVING_ATTR_BASES, LIVING_ATTR_MASKS, LIVING_ATTR_VALS}
 import world.menu.{same_stack}
 import world.strict_stack.{strict_error}
 
@@ -25,6 +26,9 @@ pub const ADD_MULTIPLIED_TOTAL: i32 = 2
 /// Generated attribute IDs re-exported from `world.entity_facts`.
 pub const LUCK_ATTR_ID: u32 = EF_LUCK_ATTR_ID
 pub const WAYPOINT_TRANSMIT_RANGE_ID: u32 = EF_WAYPOINT_TRANSMIT_RANGE_ID
+const BLOCK_INTERACTION_RANGE_ID: u32 = 8u32
+const ENTITY_INTERACTION_RANGE_ID: u32 = 13u32
+const MOVEMENT_SPEED_ID: u32 = 26u32
 pub const WAYPOINT_RECEIVE_RANGE_ID: u32 = EF_WAYPOINT_RECEIVE_RANGE_ID
 
 /// The operations' names, as `AttributeModifier.CODEC` writes them, in ID order.
@@ -609,9 +613,44 @@ pub struct Snapshot {
 // Same-TU copy-on-write list backing for `Attributes` (`CAL-1866`). Keeping it in this module
 // lets clang inline `view`/`take_own`/`put_own` into hot getters (`value`, `find`, `base`)
 // while still preventing direct indexing on `Attributes.instances`.
+struct SharedInstances {
+    list: List<Instance>
+    val40: [f64; 40]
+    base40: [f64; 40]
+    slot40: [u8; 40]
+    mask40: u64
+}
+
+impl SharedInstances {
+    fn from_list(xs: own List<Instance>) -> SharedInstances {
+        var val40 = [0.0; 40]
+        var base40 = [0.0; 40]
+        var slot40 = [255u8; 40]
+        var mask40 = 0u64
+        let n = xs.len()
+        for i in 0..n {
+            let a = xs[i].attribute
+            if a < 40u32 {
+                let ai = usize(a)
+                let bit = 1u64 << a
+                if (mask40 & bit) == 0u64 {
+                    mask40 |= bit
+                    val40[ai] = xs[i].value()
+                    base40[ai] = xs[i].base
+                    if i < 255usize {
+                        slot40[ai] = u8.wrap(i)
+                    }
+                }
+            }
+        }
+        return SharedInstances { list: xs, val40: val40, base40: base40, slot40: slot40, mask40: mask40 }
+    }
+}
+
 struct CowInstances {
     owned: List<Instance>? = some(List<Instance>())
-    shared: Shared<List<Instance>>? = none
+    shared: Shared<SharedInstances>? = none
+    present_mask: u64 = 0u64
 }
 
 impl CowInstances {
@@ -623,7 +662,7 @@ impl CowInstances {
             if xs.is_empty() {
                 self.owned = some(xs)
             } else {
-                self.shared = some(Shared(xs))
+                self.shared = some(Shared(SharedInstances.from_list(xs)))
             }
         }
     }
@@ -640,7 +679,7 @@ impl CowInstances {
             return xs.len()
         }
         if let s = self.shared {
-            return s.value.len()
+            return s.value.list.len()
         }
         return 0
     }
@@ -650,7 +689,7 @@ impl CowInstances {
             return xs.copy()
         }
         if let s = self.shared {
-            return s.value.copy()
+            return s.value.list.copy()
         }
         return List<Instance>()
     }
@@ -660,9 +699,109 @@ impl CowInstances {
             return f(xs)
         }
         if let s = self.shared {
-            return f(s.value)
+            return f(s.value.list)
         }
         return f(List<Instance>())
+    }
+
+    fn find_attr(self, a: u32) -> usize? {
+        let bit = if a < 63u32 { 1u64 << a } else { 1u64 << 63 }
+        if (self.present_mask & bit) == 0u64 {
+            return none
+        }
+        if let xs = self.owned {
+            let n = xs.len()
+            for i in 0..n {
+                if xs[i].attribute == a {
+                    return some(i)
+                }
+            }
+            return none
+        }
+        if let s = self.shared {
+            if a < 40u32 {
+                let sl = s.value.slot40[usize(a)]
+                if sl != 255u8 {
+                    return some(usize(sl))
+                }
+                if (s.value.mask40 & bit) == 0u64 {
+                    return none
+                }
+            }
+            let n = s.value.list.len()
+            for i in 0..n {
+                if s.value.list[i].attribute == a {
+                    return some(i)
+                }
+            }
+        }
+        return none
+    }
+
+    fn value_of(self, a: u32) -> f64? {
+        let bit = if a < 63u32 { 1u64 << a } else { 1u64 << 63 }
+        if (self.present_mask & bit) == 0u64 {
+            return none
+        }
+        if let xs = self.owned {
+            let n = xs.len()
+            for i in 0..n {
+                if xs[i].attribute == a {
+                    return some(xs[i].value())
+                }
+            }
+            return none
+        }
+        if let s = self.shared {
+            if a < 40u32 and (s.value.mask40 & bit) != 0u64 {
+                return some(s.value.val40[usize(a)])
+            }
+            let n = s.value.list.len()
+            for i in 0..n {
+                if s.value.list[i].attribute == a {
+                    return some(s.value.list[i].value())
+                }
+            }
+        }
+        return none
+    }
+
+    fn base_of(self, a: u32) -> f64? {
+        let bit = if a < 63u32 { 1u64 << a } else { 1u64 << 63 }
+        if (self.present_mask & bit) == 0u64 {
+            return none
+        }
+        if let xs = self.owned {
+            let n = xs.len()
+            for i in 0..n {
+                if xs[i].attribute == a {
+                    return some(xs[i].base)
+                }
+            }
+            return none
+        }
+        if let s = self.shared {
+            if a < 40u32 and (s.value.mask40 & bit) != 0u64 {
+                return some(s.value.base40[usize(a)])
+            }
+            let n = s.value.list.len()
+            for i in 0..n {
+                if s.value.list[i].attribute == a {
+                    return some(s.value.list[i].base)
+                }
+            }
+        }
+        return none
+    }
+
+    fn has_modifier_at(self, at: usize, id: Identifier) -> bool {
+        if let xs = self.owned {
+            return at < xs.len() and not xs[at].modifiers.is_empty() and place_of(xs[at].modifiers, id) != none
+        }
+        if let s = self.shared {
+            return at < s.value.list.len() and not s.value.list[at].modifiers.is_empty() and place_of(s.value.list[at].modifiers, id) != none
+        }
+        return false
     }
 
     fn take_own(mut self) -> List<Instance> {
@@ -670,12 +809,18 @@ impl CowInstances {
             return xs
         }
         if let s = self.shared.take() {
-            return s.value.copy()
+            return s.value.list.copy()
         }
         return List<Instance>()
     }
 
     fn put_own(mut self, xs: own List<Instance>) {
+        var mask = 0u64
+        for i in 0..xs.len() {
+            let a = xs[i].attribute
+            mask = mask | (if a < 63u32 { 1u64 << a } else { 1u64 << 63 })
+        }
+        self.present_mask = mask
         self.shared = none
         self.owned = some(xs)
     }
@@ -695,7 +840,19 @@ pub struct Attributes {
     to_update: List<u32> = List<u32>()
     supplied_type: i32 = -1
     mod_count: u64 = 1
+    inst_mask: u64 = 0u64
+    mod_mask: u64 = 0u64
+    custom_base_mask: u64 = 0u64
 }
+
+// Direct 40-entry table matching `PLAYER_ATTRIBUTES` / `PLAYER_ATTRIBUTE_BASES` (0..40 except 15, 16, 32, 36).
+const PLAYER_ATTR_MASK: u64 = 0xEF_FFFE_7FFFu64
+const PLAYER_ATTR_BASES_40: [f64; 40] = [
+    1.0, 0.0, 0.0, 1.0, 0.0, 4.0, 10.0, 1.0, 4.5, 0.0,
+    1.0, 4.0, 0.0, 3.0, 1.0, 0.0, 0.0, 1.0, 0.08, 0.41999998688697815,
+    0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.10000000149011612, 64.0, 0.0, 3.0,
+    1.0, 0.3, 0.0, 0.6, 0.2, 0.0, 0.0, 0.0, 60000000.0, 60000000.0,
+]
 
 impl Attributes {
     /// Trims unused doubling slack in the instance list.
@@ -752,22 +909,27 @@ impl Attributes {
     }
 
     fn find(self, a: u32) -> usize? {
-        return self.instances.view(|xs: List<Instance>| {
-            var found: usize? = none
-            for i in 0..xs.len() {
-                if xs[i].attribute == a {
-                    found = some(i)
-                    break
-                }
-            }
-            found
-        })
+        return self.instances.find_attr(a)
     }
 
     // Its type's base for `a`, from `DefaultAttributes`, or none where its type hasn't it.
     fn supplied(self, a: u32) -> f64? {
         if self.supplied_type >= 0 {
-            return living_supplied(usize.wrap(self.supplied_type), a)
+            let ti = usize.wrap(self.supplied_type)
+            if a < 40u32 and ti < 94usize {
+                if (LIVING_ATTR_MASKS[ti] & (1u64 << a)) != 0u64 {
+                    return some(LIVING_ATTR_BASES[ti * 40usize + usize(a)])
+                }
+                return none
+            }
+            return living_supplied(ti, a)
+        }
+        if a < 40u32 {
+            let bit = 1u64 << a
+            if (PLAYER_ATTR_MASK & bit) != 0u64 {
+                return some(PLAYER_ATTR_BASES_40[usize(a)])
+            }
+            return none
         }
         return player_supplied(a)
     }
@@ -783,6 +945,9 @@ impl Attributes {
         xs.push(Instance.made(a, base))
         let idx = xs.len() - 1
         self.instances.put_own(xs)
+        if a < 64u32 {
+            self.inst_mask = self.inst_mask | (1u64 << a)
+        }
         self.changed(a)
         return some(idx)
     }
@@ -807,8 +972,22 @@ impl Attributes {
     /// `getValue`: `a`'s value, from its instance, or its type's base where none's made yet, or
     /// its default for one its type hasn't, which vanilla throws for.
     pub fn value(self, a: u32) -> f64 {
-        if let at = self.find(a) {
-            return self.instances.view(|xs: List<Instance>| xs[at].value())
+        if a < 40u32 and ((self.mod_mask | self.custom_base_mask) & (1u64 << a)) == 0u64 {
+            if self.supplied_type >= 0 {
+                let ti = usize.wrap(self.supplied_type)
+                if ti < 94usize {
+                    return LIVING_ATTR_VALS[ti * 40usize + usize(a)]
+                }
+            } else {
+                let bit = 1u64 << a
+                if (PLAYER_ATTR_MASK & bit) != 0u64 {
+                    return PLAYER_ATTR_BASES_40[usize(a)]
+                }
+                return attribute_default(a)
+            }
+        }
+        if let v = self.instances.value_of(a) {
+            return v
         }
         let base = self.supplied(a) ?? attribute_default(a)
         return sanitize(a, base)
@@ -817,8 +996,8 @@ impl Attributes {
     /// `getBaseValue`: `a`'s base, from its instance, or its type's where none's made yet, or its
     /// default for one its type hasn't, which vanilla throws for.
     pub fn base(self, a: u32) -> f64 {
-        if let at = self.find(a) {
-            return self.instances.view(|xs: List<Instance>| xs[at].base)
+        if let v = self.instances.base_of(a) {
+            return v
         }
         return self.supplied(a) ?? attribute_default(a)
     }
@@ -838,6 +1017,9 @@ impl Attributes {
             xs[at].base = base
             xs[at].recompute()
             self.instances.put_own(xs)
+            if a < 64u32 {
+                self.custom_base_mask = self.custom_base_mask | (1u64 << a)
+            }
             self.changed(a)
         }
     }
@@ -849,7 +1031,15 @@ impl Attributes {
         var xs = self.instances.take_own()
         _ = xs[at].remove(m.id)
         let added = xs[at].add(m)
+        let has_mods = not xs[at].modifiers.is_empty()
         self.instances.put_own(xs)
+        if a < 64u32 {
+            if has_mods {
+                self.mod_mask = self.mod_mask | (1u64 << a)
+            } else {
+                self.mod_mask = self.mod_mask & ~(1u64 << a)
+            }
+        }
         if added {
             self.changed(a)
         }
@@ -860,7 +1050,15 @@ impl Attributes {
         let at = self.instance(a) else return
         var xs = self.instances.take_own()
         let updated = xs[at].add_or_update(m)
+        let has_mods = not xs[at].modifiers.is_empty()
         self.instances.put_own(xs)
+        if a < 64u32 {
+            if has_mods {
+                self.mod_mask = self.mod_mask | (1u64 << a)
+            } else {
+                self.mod_mask = self.mod_mask & ~(1u64 << a)
+            }
+        }
         if updated {
             self.changed(a)
         }
@@ -875,7 +1073,11 @@ impl Attributes {
         if added {
             put_in(mut xs[at].permanent, m)
         }
+        let has_mods = not xs[at].modifiers.is_empty()
         self.instances.put_own(xs)
+        if a < 64u32 and has_mods {
+            self.mod_mask = self.mod_mask | (1u64 << a)
+        }
         if added {
             self.changed(a)
         }
@@ -902,13 +1104,20 @@ impl Attributes {
 
     /// `removeModifier` on `a`'s instance, made where it isn't; returns whether one was removed.
     pub fn remove_modifier(mut self, a: u32, id: Identifier) -> bool {
+        if a < 64u32 and (self.inst_mask & (1u64 << a)) != 0u64 and (self.mod_mask & (1u64 << a)) == 0u64 {
+            return false
+        }
         let at = self.instance(a) else return false
-        if not self.has_modifier(a, id) {
+        if not self.instances.has_modifier_at(at, id) {
             return false
         }
         var xs = self.instances.take_own()
         let removed = xs[at].remove(id)
+        let has_mods = not xs[at].modifiers.is_empty()
         self.instances.put_own(xs)
+        if a < 64u32 and not has_mods {
+            self.mod_mask = self.mod_mask & ~(1u64 << a)
+        }
         if removed {
             self.changed(a)
         }
@@ -921,6 +1130,9 @@ impl Attributes {
     }
 
     pub fn take_off_minecraft(mut self, a: u32, path: str) {
+        if a < 64u32 and (self.inst_mask & (1u64 << a)) != 0u64 and (self.mod_mask & (1u64 << a)) == 0u64 {
+            return
+        }
         let at = self.instance(a) else return
         let present = self.instances.view(|xs: List<Instance>| {
             var found = false
@@ -937,7 +1149,11 @@ impl Attributes {
         }
         var xs = self.instances.take_own()
         let removed = xs[at].remove_minecraft(path)
+        let has_mods = not xs[at].modifiers.is_empty()
         self.instances.put_own(xs)
+        if a < 64u32 and not has_mods {
+            self.mod_mask = self.mod_mask & ~(1u64 << a)
+        }
         if removed {
             self.changed(a)
         }
@@ -945,6 +1161,10 @@ impl Attributes {
 
     /// The attributes changed or made since they were last looked at, `getAttributesToUpdate`,
     /// which are then forgotten, as `refreshDirtyAttributes` clears them (CAL-174).
+    pub fn has_updated(self) -> bool {
+        return not self.to_update.is_empty()
+    }
+
     pub fn take_updated(mut self) -> List<u32> {
         let out = self.to_update.copy()
         self.to_update.clear()
@@ -1002,6 +1222,11 @@ impl Attributes {
         })
     }
 
+    /// Shares the instance list copy-on-write so read-only snapshots copy by refcount bump.
+    pub fn share_instances(mut self) {
+        self.instances.share()
+    }
+
     /// `pack`, as `LivingEntity.addAdditionalSaveData` writes it under `attributes`: each
     /// instance made.
     pub fn pack(self) -> Tag {
@@ -1046,7 +1271,16 @@ impl Attributes {
             let at = self.instance(attribute) else continue
             var xs = self.instances.take_own()
             xs[at].apply(base, modifiers)
+            let has_mods = not xs[at].modifiers.is_empty()
             self.instances.put_own(xs)
+            if attribute < 64u32 {
+                self.custom_base_mask = self.custom_base_mask | (1u64 << attribute)
+                if has_mods {
+                    self.mod_mask = self.mod_mask | (1u64 << attribute)
+                } else {
+                    self.mod_mask = self.mod_mask & ~(1u64 << attribute)
+                }
+            }
             self.changed(attribute)
         }
     }
@@ -1397,31 +1631,27 @@ pub fn equip<W: Wearing>(attributes: mut Attributes, worn: mut List<Tag?>, now: 
 /// range a player transmits from, `waypoint_transmit_range_crouch`, all of it taken off while
 /// they're crouching (CAL-141), and given back after.
 pub fn update_player(attributes: mut Attributes, creative: bool, crouching: bool) {
-    let block = attribute_id_str("block_interaction_range") ?? 0
-    let entity = attribute_id_str("entity_interaction_range") ?? 0
-    let waypoint = WAYPOINT_TRANSMIT_RANGE_ID
     if creative {
-        attributes.update(block, Modifier.named("creative_mode_block_range", 0.5, ADD_VALUE))
-        attributes.update(entity, Modifier.named("creative_mode_entity_range", 2.0, ADD_VALUE))
+        attributes.update(BLOCK_INTERACTION_RANGE_ID, Modifier.named("creative_mode_block_range", 0.5, ADD_VALUE))
+        attributes.update(ENTITY_INTERACTION_RANGE_ID, Modifier.named("creative_mode_entity_range", 2.0, ADD_VALUE))
     } else {
-        attributes.take_off_minecraft(block, "creative_mode_block_range")
-        attributes.take_off_minecraft(entity, "creative_mode_entity_range")
+        attributes.take_off_minecraft(BLOCK_INTERACTION_RANGE_ID, "creative_mode_block_range")
+        attributes.take_off_minecraft(ENTITY_INTERACTION_RANGE_ID, "creative_mode_entity_range")
     }
     if crouching {
-        attributes.update(waypoint, Modifier.named("waypoint_transmit_range_crouch", -1.0, ADD_MULTIPLIED_TOTAL))
+        attributes.update(WAYPOINT_TRANSMIT_RANGE_ID, Modifier.named("waypoint_transmit_range_crouch", -1.0, ADD_MULTIPLIED_TOTAL))
     } else {
-        attributes.take_off_minecraft(waypoint, "waypoint_transmit_range_crouch")
+        attributes.take_off_minecraft(WAYPOINT_TRANSMIT_RANGE_ID, "waypoint_transmit_range_crouch")
     }
 }
 
 /// `LivingEntity.setSprinting`: the sprinting speed modifier, `sprinting`, taken off, and on
 /// again while sprinting.
 pub fn sprint(attributes: mut Attributes, sprinting: bool) {
-    let speed = attribute_id_str("movement_speed") ?? 0
     if sprinting {
-        attributes.replace(speed, Modifier.named("sprinting", f64(0.3f32), ADD_MULTIPLIED_TOTAL))
+        attributes.replace(MOVEMENT_SPEED_ID, Modifier.named("sprinting", f64(0.3f32), ADD_MULTIPLIED_TOTAL))
     } else {
-        attributes.take_off_minecraft(speed, "sprinting")
+        attributes.take_off_minecraft(MOVEMENT_SPEED_ID, "sprinting")
     }
 }
 
