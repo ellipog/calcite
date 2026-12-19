@@ -95,13 +95,8 @@ fn place_of(kind: u32, x: i32, y: i32, z: i32) -> Place {
 
 /// A chunk's ticks of one kind, block or fluid, vanilla's `LevelChunkTicks`.
 pub struct ChunkTicks {
-    // Those scheduled out-of-order or with non-zero priority, least first in `DRAIN_ORDER`.
+    // Those scheduled, least first in `DRAIN_ORDER`.
     queue: PriorityQueue<ScheduledTick> = PriorityQueue<ScheduledTick>()
-    // Monotonic FIFO fast buffer for priority-0 ticks appended in non-decreasing `(trigger, sub)` order.
-    fast: List<ScheduledTick> = List<ScheduledTick>()
-    fast_head: usize = 0
-    fast_last_trigger: i64 = i64.MIN
-    fast_last_sub: i64 = i64.MIN
     // Those it was saved with, until it ticks, `pendingTicks`.
     pending: List<SavedTick>? = none
     // The place and kind of each, those saved too, `ticksPerPosition`.
@@ -150,63 +145,21 @@ impl ChunkTicks {
 
     /// Its first tick, `peek`.
     pub fn peek(self) -> ScheduledTick? {
-        let has_fast = self.fast_head < self.fast.len()
-        if not has_fast {
-            return self.queue.peek()
-        }
-        let ft = self.fast[self.fast_head]
-        let qt = self.queue.peek() else return some(ft)
-        return some(if ft.cmp(qt) == Ordering.Greater { qt } else { ft })
+        return self.queue.peek()
     }
 
     /// Takes its first tick out, `poll`, and frees its place.
     pub fn poll(mut self) -> ScheduledTick? {
-        let has_fast = self.fast_head < self.fast.len()
-        var t_opt: ScheduledTick? = none
-        if has_fast {
-            let ft = self.fast[self.fast_head]
-            if let qt = self.queue.peek() {
-                if ft.cmp(qt) == Ordering.Greater {
-                    t_opt = self.queue.pop()
-                } else {
-                    self.fast_head += 1
-                    t_opt = some(ft)
-                }
-            } else {
-                self.fast_head += 1
-                t_opt = some(ft)
-            }
-            if self.fast_head == self.fast.len() {
-                self.fast.clear()
-                self.fast_head = 0
-                self.fast_last_trigger = i64.MIN
-                self.fast_last_sub = i64.MIN
-            } else if self.fast_head >= 512 and self.fast_head * 2 >= self.fast.len() {
-                var kept = List<ScheduledTick>()
-                kept.reserve(self.fast.len() - self.fast_head)
-                for i in self.fast_head..self.fast.len() {
-                    kept.push(self.fast[i])
-                }
-                self.fast = kept
-                self.fast_head = 0
-            }
-        } else {
-            t_opt = self.queue.pop()
-        }
-        let t = t_opt else return none
+        let t = self.queue.pop() else return none
         if t.kind == self.dom_kind and (t.x >> 4) == self.dom_cx and (t.z >> 4) == self.dom_cz {
             self.dom_remove(t.x, t.y, t.z)
         } else {
             self.places.remove(place_of(t.kind, t.x, t.y, t.z))
         }
-        if self.fast_head == self.fast.len() and self.queue.is_empty() and self.pending == none {
+        if self.queue.is_empty() and self.pending == none {
             if not self.places.is_empty() {
                 self.places = OpenHashSet<Place>()
             }
-            self.fast.clear()
-            self.fast_head = 0
-            self.fast_last_trigger = i64.MIN
-            self.fast_last_sub = i64.MIN
             if self.dom_sec_y.len() > 16usize {
                 self.dom_kind = u32.MAX
                 self.dom_cx = i32.MIN
@@ -218,57 +171,6 @@ impl ChunkTicks {
             }
         }
         return some(t)
-    }
-
-    /// Drains due ticks from the FIFO fast buffer when `queue` is empty, avoiding per-tick
-    /// `peek`+`poll` duplication and per-tick compaction checks.
-    fn drain_fast_due<T>(mut self, k: i64, time: i64, max: usize, has_limit: bool, lim_prio: i32, lim_sub: i64, run: mut List<T>, emit: Fn(i64, ScheduledTick) -> T) -> bool {
-        if not self.queue.is_empty() {
-            return false
-        }
-        var head = self.fast_head
-        let total = self.fast.len()
-        while run.len() < max and head < total {
-            let t = self.fast[head]
-            if t.trigger > time {
-                break
-            }
-            if has_limit and (t.priority > lim_prio or (t.priority == lim_prio and t.sub > lim_sub)) {
-                break
-            }
-            head += 1
-            if t.kind == self.dom_kind and (t.x >> 4) == self.dom_cx and (t.z >> 4) == self.dom_cz {
-                self.dom_remove(t.x, t.y, t.z)
-            } else {
-                self.places.remove(place_of(t.kind, t.x, t.y, t.z))
-            }
-            run.push(emit(k, t))
-        }
-        self.fast_head = head
-        if self.fast_head == total {
-            self.fast.clear()
-            self.fast_head = 0
-            self.fast_last_trigger = i64.MIN
-            self.fast_last_sub = i64.MIN
-            if self.pending == none and self.dom_sec_y.len() > 16usize {
-                self.dom_kind = u32.MAX
-                self.dom_cx = i32.MIN
-                self.dom_cz = i32.MIN
-                self.dom_sec_y.clear()
-                self.dom_sec_bits.clear()
-                self.dom_last_sec_y = i32.MIN
-                self.dom_last_slot = 0
-            }
-        } else if self.fast_head >= 512 and self.fast_head * 2 >= total {
-            var kept = List<ScheduledTick>()
-            kept.reserve(total - self.fast_head)
-            for i in self.fast_head..total {
-                kept.push(self.fast[i])
-            }
-            self.fast = kept
-            self.fast_head = 0
-        }
-        return true
     }
 
     fn dom_has(self, x: i32, y: i32, z: i32) -> bool {
@@ -367,7 +269,7 @@ impl ChunkTicks {
 
     /// How many ticks it has, scheduled and saved, `count`.
     pub fn count(self) -> usize {
-        var n = self.queue.len() + (self.fast.len() - self.fast_head)
+        var n = self.queue.len()
         if let p = self.pending {
             n += p.len()
         }
@@ -387,11 +289,6 @@ impl ChunkTicks {
         var ticks = List<ScheduledTick>()
         var order = List<(i64, usize)>()
         for t in self.queue {
-            order.push((t.sub, ticks.len()))
-            ticks.push(t)
-        }
-        for i in self.fast_head..self.fast.len() {
-            let t = self.fast[i]
             order.push((t.sub, ticks.len()))
             ticks.push(t)
         }
@@ -424,21 +321,8 @@ impl ChunkTicks {
             }
             self.places.insert(place)
         }
-        let fast_empty = self.fast_head == self.fast.len()
-        if tick.priority == 0 and (fast_empty or tick.trigger > self.fast_last_trigger or (tick.trigger == self.fast_last_trigger and tick.sub > self.fast_last_sub)) {
-            self.fast.push(tick)
-            self.fast_last_trigger = tick.trigger
-            self.fast_last_sub = tick.sub
-            if not fast_empty {
-                return false
-            }
-            if let qt = self.queue.peek() {
-                return tick.cmp(qt) == Ordering.Less
-            }
-            return true
-        }
         self.queue.push(tick)
-        return self.peek() == some(tick)
+        return self.queue.peek() == some(tick)
     }
 }
 
@@ -741,12 +625,6 @@ impl LevelTicks {
                 out.push(t)
             }
         }
-        for i in self.ct_list[slot].fast_head..self.ct_list[slot].fast.len() {
-            let t = self.ct_list[slot].fast[i]
-            if t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2 {
-                out.push(t)
-            }
-        }
     }
 
     /// Takes out the ticks scheduled inside the box from `min` to `max`, `clearArea` (CAL-365):
@@ -765,7 +643,7 @@ impl LevelTicks {
 
     pub fn clear_area_in_chunk(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) {
         let slot = self.ct_slot(k) else return
-        let before = self.ct_list[slot].peek()
+        let before = self.ct_list[slot].queue.peek()
         var marks = List<bool>()
         var gone = List<ScheduledTick>()
         for t in self.ct_list[slot].queue {
@@ -773,32 +651,6 @@ impl LevelTicks {
             marks.push(inside)
             if inside {
                 gone.push(t)
-            }
-        }
-        var fast_changed = false
-        if self.ct_list[slot].fast_head < self.ct_list[slot].fast.len() {
-            var kept_fast = List<ScheduledTick>()
-            for i in self.ct_list[slot].fast_head..self.ct_list[slot].fast.len() {
-                let t = self.ct_list[slot].fast[i]
-                let inside = t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2
-                if inside {
-                    gone.push(t)
-                    fast_changed = true
-                } else {
-                    kept_fast.push(t)
-                }
-            }
-            if fast_changed {
-                self.ct_list[slot].fast = kept_fast
-                self.ct_list[slot].fast_head = 0
-                if self.ct_list[slot].fast.is_empty() {
-                    self.ct_list[slot].fast_last_trigger = i64.MIN
-                    self.ct_list[slot].fast_last_sub = i64.MIN
-                } else {
-                    let last = self.ct_list[slot].fast[self.ct_list[slot].fast.len() - 1]
-                    self.ct_list[slot].fast_last_trigger = last.trigger
-                    self.ct_list[slot].fast_last_sub = last.sub
-                }
             }
         }
         if gone.is_empty() {
@@ -812,7 +664,7 @@ impl LevelTicks {
                 self.ct_list[slot].places.remove(place_of(t.kind, t.x, t.y, t.z))
             }
         }
-        let after = self.ct_list[slot].peek()
+        let after = self.ct_list[slot].queue.peek()
         if after != before {
             match after {
                 some(t) => self.note_next(k, t.trigger),
@@ -875,9 +727,6 @@ impl LevelTicks {
         if let slot = self.ct_slot(chunk) {
             for t in self.ct_list[slot].queue {
                 out.push(t)
-            }
-            for i in self.ct_list[slot].fast_head..self.ct_list[slot].fast.len() {
-                out.push(self.ct_list[slot].fast[i])
             }
         }
         return out
@@ -1009,56 +858,44 @@ impl LevelTicks {
         if queue.is_empty() {
             return run
         }
-        var idx_queue = PriorityQueue<Due>()
-        while let d = queue.pop() {
-            let slot = self.ct_slot(d.chunk) else continue
-            idx_queue.push(Due { priority: d.priority, sub: d.sub, chunk: i64.wrap(slot) })
-        }
         // `drainContainers`.
-        var next_updates = List<ScheduledTick>()
         while run.len() < max {
-            let due = idx_queue.pop() else break
-            let slot = usize.wrap(due.chunk)
-            let k = self.ct_keys[slot]
+            let due = queue.pop() else break
+            let k = due.chunk
+            let slot = self.ct_slot(k) else continue
             let first = self.ct_list[slot].poll() else continue
             run.push(emit(k, first))
             // `drainFromCurrentContainer`: its ticks due, until one comes after the next
             // chunk's first.
-            let other = idx_queue.peek()
-            let (has_lim, lim_prio, lim_sub) = match other {
-                some(o) => (true, o.priority, o.sub),
-                none => (false, 0, 0i64),
-            }
-            if not self.ct_list[slot].drain_fast_due(k, time, max, has_lim, lim_prio, lim_sub, mut run, emit) {
-                while run.len() < max {
-                    let next = self.ct_list[slot].peek() else break
-                    if next.trigger > time {
-                        break
-                    }
-                    if has_lim and (next.priority > lim_prio or (next.priority == lim_prio and next.sub > lim_sub)) {
-                        break
-                    }
-                    _ = self.ct_list[slot].poll()
-                    run.push(emit(k, next))
+            let other = queue.peek()
+            while run.len() < max {
+                let next = self.ct_list[slot].peek() else break
+                if next.trigger > time {
+                    break
                 }
+                if let o = other {
+                    if next.priority > o.priority or (next.priority == o.priority and next.sub > o.sub) {
+                        break
+                    }
+                }
+                _ = self.ct_list[slot].poll()
+                run.push(emit(k, next))
             }
             if let next = self.ct_list[slot].peek() {
                 if next.trigger <= time and run.len() < max {
-                    idx_queue.push(Due { priority: next.priority, sub: next.sub, chunk: due.chunk })
+                    queue.push(Due { priority: next.priority, sub: next.sub, chunk: k })
                 } else {
-                    next_updates.push(next)
+                    self.note_tick_next(next)
                 }
             }
         }
         // `rescheduleLeftoverContainers`, in the queue's order.
-        for due in idx_queue {
-            let slot = usize.wrap(due.chunk)
-            if let first = self.ct_list[slot].peek() {
-                next_updates.push(first)
+        for due in queue {
+            if let slot = self.ct_slot(due.chunk) {
+                if let first = self.ct_list[slot].peek() {
+                    self.note_tick_next(first)
+                }
             }
-        }
-        for next in next_updates {
-            self.note_tick_next(next)
         }
         return run
     }
