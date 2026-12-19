@@ -37,7 +37,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `/` | `src/app/(site)/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, which phases have passed from `docs/PLAN.md` and the top-level `README.md`, the count of differences from `rig/differences/`, the protocol bot's scenarios, each by name, from `known_scenario()` in `src/rig/session.calx`, the count of cases for each step of world generation from `cases/<probe>/*.json` and the homes sample |
 | `/benchmarks` | `src/lib/data.ts` |
 | `/docs` and `/docs/*` | `docs/guide/*.md`, `docs/pregen.md`, `docs/hosting.md` and `plugins/api/HOST_API.md`, in the order `docs/guide/README.md` lists them |
-| `/plugins` | Sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
+| `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
 | `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
 
 ### Benchmark numbers
