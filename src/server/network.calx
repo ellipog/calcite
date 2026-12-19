@@ -100,7 +100,7 @@ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
-import world.entities.{IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem}
+import world.entities.{IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
 import plugin.abi_v1.{Abilities as PluginAbilities, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, EventEntity, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, RegionEntity, auth_decision, collect_effects, frame_event}
@@ -4702,6 +4702,8 @@ struct LevelEntities {
     regions: Box<EntityRegions>? = none
     tracked: OpenHashMap<i32, bool> = OpenHashMap<i32, bool>()
     tracked_gen: u64 = 1
+    deferred_falling: bool = false
+    has_tracked_falling: bool = false
     see_state: Box<TrackSeeState>? = none
     recording_adds: bool = false
     recorded_adds: List<(i32, bool)> = List<(i32, bool)>()
@@ -4765,6 +4767,24 @@ fn entity_chunk_needs_read(es: LevelEntities, k: i64) -> ChunkPos? {
 }
 
 impl LevelEntities {
+    fn materialize_deferred_falling(mut self) {
+        if not self.deferred_falling {
+            return
+        }
+        let added = self.list.materialize_falling_trackers(mut self.trackers, mut self.tracked)
+        if not added.is_empty() {
+            self.tracked_gen += 1
+            self.has_tracked_falling = true
+            self.list.sec_moved_all = true
+            if self.recording_adds {
+                for aid in added {
+                    self.recorded_adds.push((aid, false))
+                }
+            }
+        }
+        self.deferred_falling = false
+    }
+
     fn track_add(mut self, id: i32, player: bool) {
         let existed = self.tracked.contains(id)
         self.tracked.insert(id, player)
@@ -8320,6 +8340,7 @@ pub struct Network {
     player_hot: List<PlayerHot> = List<PlayerHot>()
     map_loans_active: usize = 0
     cached_tnt_block: (u32, Tag)? = none
+    cached_falling_block: (u32, Shared<Tag>)? = none
     item_facts: BodyFacts? = none
     living_facts: LivingFacts? = none
     // The living facts as they were made, never lent out, which an enchantment's mob effect is
@@ -14055,6 +14076,7 @@ impl Network {
                 }
             }
         }
+        self.ensure_falling_materialized(d, false)
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
             for k in es.list.take_journal_moved() {
@@ -16029,7 +16051,8 @@ impl Network {
             let mbx = es.list.lend_mob_box(id) else continue
             self.levels[d].debug_views.register_entity(DEBUG_ENTITY_PATHS, u, id)
             self.levels[d].debug_views.register_entity(DEBUG_GOAL_SELECTORS, u, id)
-            if let Entity.Mob(m) = mbx.value {
+            if let Entity.Mob(__mb1) = mbx.value {
+                let m = __mb1.value else panic("empty mob")
                 if m.brain_alive() {
                     self.levels[d].debug_views.register_entity(DEBUG_BRAINS, u, id)
                 }
@@ -16392,7 +16415,8 @@ impl Network {
         var ghosts = List<(i32, (i64, i64))>()
         for id in brains {
             let lent = es.list.lend_mob_box(id) else continue
-            if let Entity.Mob(m) = lent.value {
+            if let Entity.Mob(__mb2) = lent.value {
+                let m = __mb2.value else panic("empty mob")
                 for h in held_ids(m) {
                     held.insert(h)
                 }
@@ -17992,6 +18016,19 @@ impl Network {
             }
         }
         let dim_inactive_empty = d > 0 and self.levels[d].empty_time >= EMPTY_TICKS and not self.levels[d].dm.tickets.keeps_dimension_active() and self.levels[d].dm.entity_ticking_chunk_count() == 0 and dim_empty_entities and not dim_has_players
+        if dim_has_players {
+            self.ensure_falling_materialized(d, true)
+        }
+        var dim_has_mobs = false
+        if d < self.entities.len() {
+            if let cx_eb_dm = self.entities[d] {
+                if let es_dm = cx_eb_dm.value {
+                    dim_has_mobs = es_dm.list.has_mobs()
+                }
+            }
+        }
+        self.levels[d].track_broadcasts = dim_has_players or self.levels[d].has_xray() or self.dry != none or self.link.recording()
+        self.levels[d].track_sent = dim_has_mobs or self.dry != none
         // What the level's block ticks read of it this tick, random and scheduled (D338, D339).
         if not dim_inactive_empty {
             self.levels[d].place = self.tick_place(d)
@@ -18057,7 +18094,7 @@ impl Network {
                     self.levels[d].hopper_world = some(es.list.hopper_world_near(drop_pos))
                     self.put_entities(d, es)
                 }
-                let crafting = self.levels[d].ticks_any_of(["minecraft:crafter"])
+                let crafting = self.levels[d].has_crafters_running()
                 self.lend_crafter_maps(d, crafting)
                 // The world's maps, for loot a block's tick rolls, a comparator's or a broken container's
                 // (CAL-899).
@@ -18066,10 +18103,18 @@ impl Network {
                 // Keep the navigation hook live across consecutive block ticks.
                 // Hand the entities back before any network work or callback.
                 var navigation = self.begin_block_navigation(d)
+                var drops_checked: usize = self.levels[d].dropped_len()
                 loop {
-                    let (ran, stop) = self.levels[d].step_block_tick()
-                    if ran and stop == none and not self.levels[d].has_drops() and not self.levels[d].has_events() and not self.levels[d].queue.waiting() {
-                        continue
+                    let can_defer_batch = not lends and self.levels[d].carts_unpacked.is_empty() and not self.levels[d].has_finders_ahead()
+                    let (ran, stop) = self.levels[d].step_block_ticks_batch(can_defer_batch)
+                    if ran and stop == none and not self.levels[d].has_events() and not self.levels[d].queue.waiting() {
+                        if not self.levels[d].has_drops() {
+                            continue
+                        }
+                        if can_defer_batch and self.levels[d].only_deferrable_drops_from(drops_checked) {
+                            drops_checked = self.levels[d].dropped_len()
+                            continue
+                        }
                     }
                     _ = self.end_block_navigation(d, navigation)
                     if not ran {
@@ -18104,6 +18149,7 @@ impl Network {
                                 self.send_level_events(d)
                             },
                         }
+                        drops_checked = self.levels[d].dropped_len()
                         self.refind(d)
                         self.relend_world()
                         if lends {
@@ -18123,6 +18169,7 @@ impl Network {
                             self.hopper_world_back(d)
                         }
                         self.make_drops(d)
+                        drops_checked = self.levels[d].dropped_len()
                         self.send_level_events(d)
                         self.refind(d)
                         self.relend_world()
@@ -18140,6 +18187,7 @@ impl Network {
                     }
                     // What the block's tick queued, called back before the next ticks (CAL-2160, D2371).
                     self.drain_queue(d)
+                    drops_checked = self.levels[d].dropped_len()
                     navigation = self.begin_block_navigation(d)
                 }
                 if lends {
@@ -18520,6 +18568,8 @@ impl Network {
         if self.levels[d].taping() {
             self.levels[d].set_random_site(String("between"))
         }
+        self.levels[d].track_broadcasts = true
+        self.levels[d].track_sent = true
         self.dispense_success = self.levels[d].dispense_said
     }
 
@@ -18545,13 +18595,15 @@ impl Network {
                 if let lent_bx = es.list.lend_mob_box(id) {
                     var mbx = lent_bx
                     var do_hear = true
-                    if let Entity.Mob(mob) = mbx.value {
+                    if let Entity.Mob(__mb3) = mbx.value {
+                        let mob = __mb3.value else panic("empty mob")
                         if mob.species == WARDEN and self.warden_deaf_to(es, d, mob.allegiance(), heard) {
                             do_hear = false
                         }
                     }
                     if do_hear {
-                        if let Entity.Mob(mob) = mut mbx.value {
+                        if let Entity.Mob(__mb4) = mut mbx.value {
+                            let mob = mut __mb4.value else panic("empty mob")
                             mob.hear(heard.copy())
                         }
                     }
@@ -18611,9 +18663,11 @@ impl Network {
 
     // The listeners of the level `d`'s entities, where they are now, for `post` (CAL-275).
     fn refresh_listeners(mut self, d: usize) {
-        let es = self.take_entities(d)
-        self.levels[d].listening = es.list.listeners()
-        self.put_entities(d, es)
+        let es_bx = self.take_entities_box(d)
+        if let es = es_bx.value {
+            self.levels[d].listening = es.list.listeners()
+        }
+        self.put_entities_box_inner(d, es_bx, false)
         self.debug_listeners_moved(d)
     }
 
@@ -20131,6 +20185,17 @@ impl Network {
             }
             self.connections[slot] = some(con_box)
         }
+        var tp_has_players = false
+        for cx_cb_tp0 in self.connections {
+            if let cb = cx_cb_tp0 {
+                if let c = cb.value {
+                    if in_world(c) and c.player.dim == d {
+                        tp_has_players = true
+                        break
+                    }
+                }
+            }
+        }
         var es_bx = self.take_entities_box(d)
         // What rides the groups read since is in the level now (CAL-742).
         self.group_ranges.clear()
@@ -20143,6 +20208,7 @@ impl Network {
             if es.trackers.len() == es.tracked.len() {
                 if not es.list.sec_moved_all {
                     var cand_ids = List<(u64, i32, bool)>()
+                    var cand_seen = OpenHashSet<i32>()
                     for slot in self.level_slots(d) {
                         if slot < self.player_hot.len() {
                             let h = self.player_hot[slot]
@@ -20151,7 +20217,10 @@ impl Network {
                                 if let tr_ref = es.trackers.find(id) {
                                     let (ox, oy, oz) = tr_ref.section
                                     if section(h.x) != ox or section(h.y) != oy or section(h.z) != oz {
-                                        cand_ids.push((tr_ref.order, id, true))
+                                        if not cand_seen.contains(id) {
+                                            cand_seen.insert(id)
+                                            cand_ids.push((tr_ref.order, id, true))
+                                        }
                                     }
                                 }
                                 continue
@@ -20164,14 +20233,17 @@ impl Network {
                                 if let tr_ref = es.trackers.find(id) {
                                     let (ox, oy, oz) = tr_ref.section
                                     if section(c.player.x) != ox or section(c.player.y) != oy or section(c.player.z) != oz {
-                                        cand_ids.push((tr_ref.order, id, true))
+                                        if not cand_seen.contains(id) {
+                                            cand_seen.insert(id)
+                                            cand_ids.push((tr_ref.order, id, true))
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                     for raw_id in es.list.sec_moved_ids {
-                        if es.list.non_player_hidden(raw_id) {
+                        if cand_seen.contains(raw_id) or es.list.non_player_hidden(raw_id) {
                             continue
                         }
                         let tr_ref = es.trackers.find(raw_id) else continue
@@ -20186,16 +20258,8 @@ impl Network {
                             }
                         }
                         if not same_section {
-                            var dup = false
-                            for (_, cid, _) in cand_ids {
-                                if cid == raw_id {
-                                    dup = true
-                                    break
-                                }
-                            }
-                            if not dup {
-                                cand_ids.push((tr_ref.order, raw_id, false))
-                            }
+                            cand_seen.insert(raw_id)
+                            cand_ids.push((tr_ref.order, raw_id, false))
                         }
                     }
                     es.list.sec_moved_ids.clear()
@@ -20313,6 +20377,22 @@ impl Network {
                         slow_order.push((id, false))
                     }
                 }
+            }
+            if not tp_has_players and not slow_order.is_empty() {
+                for (sid, is_p) in slow_order {
+                    if not is_p {
+                        if let (sx, sy, sz, _) = es.list.track_state(sid) {
+                            if let tr_mut = mut es.trackers.find(sid) {
+                                let (ox, oy, oz) = tr_mut.section
+                                if sx != ox or sy != oy or sz != oz {
+                                    tr_mut.section = (sx, sy, sz)
+                                    tr_mut.section_changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+                slow_order.clear()
             }
         }
         self.put_entities_box_inner(d, es_bx, false)
@@ -20614,24 +20694,10 @@ impl Network {
         }
         if let cx_eb_17546 = self.entities[d] {
             let es_ref = cx_eb_17546.value else panic("empty es")
-            if es_ref.tracked.is_empty() {
+            if es_ref.tracked.is_empty() and not es_ref.deferred_falling {
                 return
             }
         }
-        var es_opt: Box<LevelEntities?>? = some(self.take_entities_box(d))
-        var order = List<(i32, bool)>()
-        if let es_bx = es_opt {
-            if let es = es_bx.value {
-                order.reserve(es.tracked.len())
-                for (id, player) in es.tracked {
-                    if not player and es.list.non_player_hidden(id) {
-                        continue
-                    }
-                    order.push((id, player))
-                }
-            }
-        }
-        var lf_opt = self.living_facts.take()
         var has_players = false
         for cx_cb_hp in self.connections {
             if let cb = cx_cb_hp {
@@ -20643,6 +20709,48 @@ impl Network {
                 }
             }
         }
+        if not has_players {
+            if let cx_eb_hp0 = self.entities[d] {
+                let es_ref = cx_eb_hp0.value else panic("empty es")
+                if es_ref.tracked.is_empty() {
+                    return
+                }
+            }
+            var es_bx = self.take_entities_box(d)
+            var lf_opt = self.living_facts.take()
+            var fallback = List<i32>()
+            if let es = mut es_bx.value {
+                fallback = es.list.track_non_players_silent(mut es.trackers, es.tracked, lf_opt, |cx: i32, cz: i32| self.levels[d].entity_ticking(ChunkPos { x: cx, z: cz }))
+            }
+            if let lf = lf_opt.take() {
+                self.living_facts = some(lf)
+            }
+            self.put_entities_box_inner(d, es_bx, false)
+            for fid in fallback {
+                self.track_item(d, fid, true)
+            }
+            return
+        }
+        var es_opt: Box<LevelEntities?>? = some(self.take_entities_box(d))
+        var order = List<(i32, bool)>()
+        if let es_bx = mut es_opt {
+            if let es = mut es_bx.value {
+                if es.list.has_compact_falling() {
+                    self.materialize_compact_falling(d, mut es)
+                }
+                if es.deferred_falling {
+                    es.materialize_deferred_falling()
+                }
+                order.reserve(es.tracked.len())
+                for (id, player) in es.tracked {
+                    if not player and es.list.non_player_hidden(id) {
+                        continue
+                    }
+                    order.push((id, player))
+                }
+            }
+        }
+        var lf_opt = self.living_facts.take()
         let fast_ent_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
         let fast_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         var fast_valid0 = 0u64
@@ -21670,6 +21778,7 @@ impl Network {
             }
         }
         if d < self.entities.len() {
+            self.ensure_falling_materialized(d, true)
             var can_fast = false
             var rcv_count: usize = 0
             if let cx_eb_18378 = self.entities[d] {
@@ -22059,13 +22168,13 @@ impl Network {
             1u8 => {},
             _ => return,
         }
-        var es = self.take_entities(d)
+        var es = self.take_entities_keep_compact(d)
         let lent = es.list.lend(id)
         let kept = es.trackers.remove(id)
         self.put_entities(d, es)
         var e = lent else {
             if let t = kept {
-                var back = self.take_entities(d)
+                var back = self.take_entities_keep_compact(d)
                 back.trackers.insert(id, t)
                 self.put_entities(d, back)
             }
@@ -22881,7 +22990,8 @@ impl Network {
                             return
                         }
                         if let e = mut bx.value {
-                            if let Entity.Mob(mb) = mut e {
+                            if let Entity.Mob(__mb5) = mut e {
+                                let mb = mut __mb5.value else panic("empty mob")
                                 self.track_living(d, id, mut tr, mut mb.living, send_only)
                             }
                         }
@@ -22965,7 +23075,8 @@ impl Network {
                 }
                 var tr = tr_in
                 if let e = mut bx.value {
-                    if let Entity.Mob(mb) = mut e {
+                    if let Entity.Mob(__mb6) = mut e {
+                        let mb = mut __mb6.value else panic("empty mob")
                         self.track_living(d, id, mut tr, mut mb.living, send_only)
                     }
                 }
@@ -23077,7 +23188,7 @@ impl Network {
 
     // Puts an item `track_item` took out back, with its tracker.
     fn give_item_back(mut self, d: usize, e: own ItemEntity, tr: own Tracker?) {
-        var es = self.take_entities(d)
+        var es = self.take_entities_keep_compact(d)
         if let t = tr {
             es.trackers.insert(e.body.id, t)
         }
@@ -33728,6 +33839,7 @@ impl Network {
         self.envs_lent.clear()
         self.cached_watery = none
         self.cached_tnt_block = none
+        self.cached_falling_block = none
         self.living_facts = none
         self.kept_living_facts = none
         self.shared_moving = none
@@ -43205,11 +43317,24 @@ impl Network {
         var drops = self.levels[d].drop_stack_heard()
         let heard = self.levels[d].take_heard()
         var sent = 0usize
-        var held_es: LevelEntities? = none
+        var held_es: Box<LevelEntities?>? = none
+        var has_dim_players = false
+        for cx_cb_md in self.connections {
+            if let cb = cx_cb_md {
+                if let c = cb.value {
+                    if in_world(c) and c.player.dim == d {
+                        has_dim_players = true
+                        break
+                    }
+                }
+            }
+        }
+        var last_brush_state: u32? = none
+        var last_brush_val = false
         while let (dropped, before) = drops.pop() {
             if sent < before and sent < heard.len() {
-                if let es = held_es.take() {
-                    self.put_entities(d, es)
+                if let bx = held_es.take() {
+                    self.put_entities_box(d, bx)
                 }
                 while sent < before and sent < heard.len() {
                     self.send_heard(d, [heard[sent].copy()])
@@ -43239,24 +43364,89 @@ impl Network {
                                 t.set_fuse(fuse)
                             }
                             if held_es == none {
-                                held_es = some(self.take_entities(d))
+                                held_es = some(self.take_entities_box(d))
                             }
-                            var es = held_es.take()!
-                            let uuid = t.body.uuid
-                            if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
-                                self.warn_duplicate_uuid("PrimedTnt", t.body)
-                            } else {
-                                self.register_tnt(mut es, d, t, none)
+                            if let bx = mut held_es {
+                                if let es = mut bx.value {
+                                    let uuid = t.body.uuid
+                                    if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
+                                        self.warn_duplicate_uuid("PrimedTnt", t.body)
+                                    } else {
+                                        self.register_tnt(mut es, d, t, none)
+                                    }
+                                }
                             }
-                            held_es = some(es)
                         }
                         continue
                     }
-                    if let es = held_es.take() {
-                        self.put_entities(d, es)
+                    if let bx = held_es.take() {
+                        self.put_entities_box(d, bx)
                     }
                     _ = self.make_drop(d, Dropped.Tnt(p), none)
                     self.send_level_events(d)
+                },
+                Dropped.ReserveFalling => {
+                    self.reserved_falling.push(self.take_entity_id())
+                },
+                Dropped.Falling(x, y, z, state, hurts) => {
+                    let reserved = self.reserved_falling.pop()
+                    if self.items != none {
+                        let id = match reserved {
+                            some(r) => r,
+                            none => self.take_entity_id(),
+                        }
+                        let seed = self.entity_seed(id)
+                        let is_brush = if last_brush_state == some(state) {
+                            last_brush_val
+                        } else {
+                            var bv = false
+                            if let env = self.levels[d].shared_env() {
+                                let Env { facts: bf, .. } = env.value
+                                bv = bf.is_brushable(bf.block(state))
+                            }
+                            last_brush_state = some(state)
+                            last_brush_val = bv
+                            bv
+                        }
+                        if held_es == none {
+                            held_es = some(self.take_entities_box(d))
+                        }
+                        var used_compact = false
+                        if not has_dim_players and not is_brush and hurts == none and self.given_seeds.is_empty() and not self.link.recording() and not self.link.replaying() and not self.world.settings.rig_gate {
+                            if let bx = mut held_es {
+                                if let es = mut bx.value {
+                                    if es.list.can_use_compact_falling() {
+                                        self.entries += 1
+                                        es.list.add_compact_falling(id, seed, x, y, z, state, self.entries)
+                                        used_compact = true
+                                    }
+                                }
+                            }
+                        }
+                        if not used_compact {
+                            if let block = self.falling_block_tag(state) {
+                                var p = FallingBlock.fall_shared(id, seed, x, y, z, state, block)
+                                if is_brush {
+                                    p.cancel_drop = true
+                                }
+                                if let (amount, most) = hurts {
+                                    p.hurt_entities = true
+                                    p.fall_hurt_amount = amount
+                                    p.fall_hurt_max = most
+                                }
+                                if let bx = mut held_es {
+                                    if let es = mut bx.value {
+                                        let uuid = p.body.uuid
+                                        if es.list.id_with_uuid(uuid) != none or (has_dim_players and self.player_uuid_loaded(d, uuid)) {
+                                            self.warn_duplicate_uuid("FallingBlockEntity", p.body)
+                                        } else {
+                                            self.register_falling(mut es, d, p, none, has_dim_players)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 Dropped.Item(x, y, z, stack) => {
                     var is_broken = false
@@ -43271,21 +43461,23 @@ impl Network {
                         var e = ItemEntity.new(id, seed, x, y, z, stack)
                         e.pickup_delay = 10
                         if held_es == none {
-                            held_es = some(self.take_entities(d))
+                            held_es = some(self.take_entities_box(d))
                         }
-                        var es = held_es.take()!
-                        let uuid = e.body.uuid
-                        if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
-                            self.warn_duplicate_uuid("ItemEntity", e.body)
-                        } else {
-                            self.register_item(mut es, d, e, none)
+                        if let bx = mut held_es {
+                            if let es = mut bx.value {
+                                let uuid = e.body.uuid
+                                if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
+                                    self.warn_duplicate_uuid("ItemEntity", e.body)
+                                } else {
+                                    self.register_item(mut es, d, e, none)
+                                }
+                            }
                         }
-                        held_es = some(es)
                     }
                 },
                 other => {
-                    if let es = held_es.take() {
-                        self.put_entities(d, es)
+                    if let bx = held_es.take() {
+                        self.put_entities_box(d, bx)
                     }
                     let immediate = heard_at_once(other)
                     let spill = is_spill(other)
@@ -43303,8 +43495,8 @@ impl Network {
                 },
             }
         }
-        if let es = held_es.take() {
-            self.put_entities(d, es)
+        if let bx = held_es.take() {
+            self.put_entities_box(d, bx)
         }
         var rest = List<Heard>()
         while sent < heard.len() {
@@ -43580,7 +43772,7 @@ impl Network {
                 // `FallingBlockEntity.fall` (CAL-243, CAL-1421): the entity's ID was reserved
                 // ahead of `setBlockAndUpdate`, and it's added once that's done.
                 let reserved = self.reserved_falling.pop()
-                let block = if let codecs = self.items { codecs.state_tag(state) ?? Tag.End } else { return none }
+                let block = self.falling_block_tag(state) else return none
                 let id = match reserved {
                     some(r) => r,
                     none => {
@@ -43588,7 +43780,7 @@ impl Network {
                     },
                 }
                 let seed = self.entity_seed(id)
-                var p = FallingBlock.fall(id, seed, x, y, z, state, block)
+                var p = FallingBlock.fall_shared(id, seed, x, y, z, state, block)
                 // A brushable block breaks where it lands, never placed, `disableDrop` (CAL-435).
                 if let env = self.levels[d].shared_env() {
                     let Env { facts: bf, .. } = env.value
@@ -43788,6 +43980,33 @@ impl Network {
         m.insert(String("Name"), Tag.Str(String("minecraft:tnt")))
         m.insert(String("Properties"), Tag.Compound(props))
         return some((state, Tag.Compound(m)))
+    }
+
+    fn falling_block_tag_with(mut self, codecs: ItemCodecs, state: u32) -> Shared<Tag> {
+        if let (cached_state, cached_tag) = self.cached_falling_block {
+            if cached_state == state {
+                return cached_tag.copy()
+            }
+        }
+        let shared = Shared(codecs.state_tag(state) ?? Tag.End)
+        self.cached_falling_block = some((state, shared.copy()))
+        return shared
+    }
+
+    fn falling_block_tag(mut self, state: u32) -> Shared<Tag>? {
+        if let (cached_state, cached_tag) = self.cached_falling_block {
+            if cached_state == state {
+                return some(cached_tag.copy())
+            }
+        }
+        let tag = if let codecs = self.items {
+            codecs.state_tag(state) ?? Tag.End
+        } else {
+            return none
+        }
+        let shared = Shared(tag)
+        self.cached_falling_block = some((state, shared.copy()))
+        return some(shared)
     }
 
     // The same, after a packet of `con`'s, who's out of the connections and sees them as the
@@ -46904,11 +47123,16 @@ impl Network {
             let es = cx_eb_41463.value else panic("empty es")
             if let regions = es.regions {
                 for k in 0..regions.value.ids.len() {
-                    senders.push((regions.value.ids[k], d, k))
+                    if es.list.has_mail(k) {
+                        senders.push((regions.value.ids[k], d, k))
+                    }
                 }
-            } else {
+            } else if es.list.has_mail(0) {
                 senders.push((self.regions.entity_owners.sole(d) ?? GLOBAL, d, 0))
             }
+        }
+        if senders.is_empty() {
+            return
         }
         senders.sort()
         for (_, d, k) in senders {
@@ -47025,6 +47249,9 @@ impl Network {
             es.list.combat_level = d
             self.levels[d].let_go_of_idle_terrain()
             es.list.dependency_rows = 0
+            if es.regions != none and es.list.has_compact_falling() {
+                self.materialize_compact_falling(d, mut es)
+            }
             if let regions = mut es.regions {
                 regions.value.reconcile(d, self.regions.entity_owners, mut es.list)
                 let resistance = attribute_id(String("explosion_knockback_resistance")) ?? 0u32
@@ -48135,7 +48362,94 @@ impl Network {
                 }
             }
             var last_read_ck: i64? = none
+            let falling_streak_ok = not goals_here and not combat_here and not physics_here and not paths_here and self.levels[d].listening.is_empty()
+            let can_fast_land_base = falling_streak_ok and self.dry == none and not self.plugins_listen(EVENT_FALLING_BLOCK_LAND) and not self.levels[d].has_frames()
+            if not falling_streak_ok and fast_es.list.has_compact_falling() {
+                self.materialize_compact_falling_with(codecs, mut fast_es)
+            }
             loop {
+                if falling_streak_ok {
+                    let can_fast_land = can_fast_land_base and not self.levels[d].has_drops() and not self.levels[d].has_events() and self.levels[d].queue.is_empty()
+                    let cf_limit = fast_es.list.peek_next_reg_entered(before)
+                    if fast_es.list.has_compact_before(cf_limit) {
+                        let p_cf_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
+                        let (cf_ran, cf_ekind, cf_cx, cf_cz, cf_dirty, cf_promoted, cf_expired) = fast_es.list.tick_compact_falling_streak(cf_limit, f, m, mut self.levels[d], min_y, can_fast_land)
+                        if cf_ran > 0usize and self.profiler.active and cf_ekind >= 0 {
+                            let dt = self.profiler.clock_ns() - p_cf_0
+                            self.profiler.record_actor(false, d, cf_ekind, cf_cx, cf_cz, dt)
+                        }
+                        if let cf = cf_promoted {
+                            let tag = self.falling_block_tag_with(codecs, cf.state)
+                            let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag)
+                            fast_es.deferred_falling = true
+                            if cf_expired {
+                                fast_es.list.add_falling_promoted(p, cf.arrival_seq, true, cf.bx, i32.saturate(cf.y.floor()), cf.bz)
+                                pending_ticking = some(cf.id)
+                                pending_ghast_sync = none
+                                break
+                            }
+                            fast_es.list.add_falling_promoted(p, cf.arrival_seq, false, 0, 0, 0)
+                            let p_prom_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
+                            pending_sounds.clear()
+                            let prom_row = fast_es.list.tick_promoted_falling(cf.id, f, m, t, self.levels[d], min_y, mut pending_sounds)
+                            if self.profiler.active {
+                                let dt = self.profiler.clock_ns() - p_prom_0
+                                self.profiler.record_actor(false, d, cf_ekind, cf.bx >> 4, cf.bz >> 4, dt)
+                            }
+                            let (prom_ghast, prom_quiet) = fast_es.list.post_tick_fast(prom_row, cf.id, pending_sounds.len())
+                            if not prom_quiet or prom_ghast != none or not pending_sounds.is_empty() or self.levels[d].has_events() or not self.levels[d].entity_hearings.is_empty() or not fast_es.list.entity_asks.is_empty() or not self.levels[d].queue.is_empty() {
+                                pending_ticking = some(cf.id)
+                                pending_ghast_sync = prom_ghast
+                                break
+                            }
+                            last_read_ck = none
+                            continue
+                        }
+                        if cf_ran > 0usize {
+                            if cf_dirty or not fast_es.list.is_quiet_after_tick(none) {
+                                pending_ticking = none
+                                pending_ghast_sync = none
+                                break
+                            }
+                            last_read_ck = none
+                            continue
+                        }
+                    }
+                    if fast_es.list.next_is_falling(before) {
+                        let p_fs_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
+                        let (fs_ran, fs_ekind, fs_cx, fs_cz, fs_dirty) = fast_es.list.tick_quiet_falling_streak(before, f, m, mut self.levels[d], min_y, can_fast_land, fast_es.has_tracked_falling, mut fast_es.trackers, mut fast_es.tracked)
+                        if fs_ran > 0usize {
+                            if self.profiler.active and fs_ekind >= 0 {
+                                let dt = self.profiler.clock_ns() - p_fs_0
+                                self.profiler.record_actor(false, d, fs_ekind, fs_cx, fs_cz, dt)
+                            }
+                            if fs_dirty or not fast_es.list.is_quiet_after_tick(none) {
+                                pending_ticking = none
+                                pending_ghast_sync = none
+                                break
+                            }
+                            last_read_ck = none
+                            continue
+                        }
+                    }
+                    if self.portal_known_of.is_empty() and fast_es.list.next_is_item(before) {
+                        let p_is_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
+                        let (is_ran, is_ekind, is_cx, is_cz, item_stop) = fast_es.list.tick_item_streak(before, f, m, t, fast_lf.damage, codecs, mut self.levels[d], min_y, fast, mut pending_sounds)
+                        if is_ran > 0usize {
+                            if self.profiler.active and is_ekind >= 0 {
+                                let dt = self.profiler.clock_ns() - p_is_0
+                                self.profiler.record_actor(false, d, is_ekind, is_cx, is_cz, dt)
+                            }
+                            if let stop_id = item_stop {
+                                pending_ticking = some(stop_id)
+                                pending_ghast_sync = none
+                                break
+                            }
+                            last_read_ck = none
+                            continue
+                        }
+                    }
+                }
                 let resuming = fast_es.list.resuming_id()
                 if resuming != none {
                     yielded_for_slow = true
@@ -48206,6 +48520,9 @@ impl Network {
                     }
                 }
                 if not going {
+                    if fast_es.list.has_compact_before(before) {
+                        continue
+                    }
                     done_all = true
                     break
                 }
@@ -48487,10 +48804,28 @@ impl Network {
     // and putting `LevelEntities` back into `self` (CAL-589).
     fn finish_tick_one(mut self, d: usize, ticking: i32?, f: Facts, players: List<Follower>, sounds: mut List<EntitySound>, ghast_syncs_in: own List<GhastSync>, pushed: mut List<i32>) -> bool {
         var invalidate_followers = self.levels[d].has_events()
-        var es = self.take_entities(d)
+        var es = self.take_entities_keep_compact(d)
         var ghast_syncs = ghast_syncs_in
         // A player's ride, ticked once the entities are back (CAL-179).
         let ride = es.list.player_ride.take()
+        if es.list.has_compact_falling() {
+            var compact_safe = ride == none
+            if compact_safe {
+                for w_chk in es.list.shown {
+                    let is_safe = match w_chk {
+                        Shown.Fell(_) | Shown.GameEvent(_) => true,
+                        _ => false,
+                    }
+                    if not is_safe {
+                        compact_safe = false
+                        break
+                    }
+                }
+            }
+            if not compact_safe {
+                self.materialize_compact_falling(d, mut es)
+            }
+        }
         // The points of interest an entity's lodestone compass wanted, asked for (D607).
         let wanted = if es.list.poi_asks.is_empty() { List<ChunkPos>() } else { es.list.poi_asks.copy() }
         if not es.list.poi_asks.is_empty() {
@@ -48840,8 +49175,7 @@ impl Network {
             es.list.give_back_falling(p)
             return es
         }
-        let e = shared.value.copy()
-        let Env { facts: f, .. } = e
+        let Env { facts: f, .. } = shared.value
         // The block it was as its tick began, `tick`'s `block`, which it breaks and drops as, an
         // anvil whole that its landing's hurt chipped (CAL-1137); it lands as it is, `p.state`.
         let block = f.block(p.tick_state ?? p.state)
@@ -48856,7 +49190,7 @@ impl Network {
         }
         let (x, y, z) = fell.at
         let current = self.block_at(d, f, x, y, z) ?? f.default_state(f.ids.air)
-        if f.codec.blocks.name(f.block(current)) == "minecraft:moving_piston" {
+        if current != 0u32 and f.codec.blocks.name(f.block(current)) == "minecraft:moving_piston" {
             es.list.give_back_falling(p)
             return es
         }
@@ -48875,17 +49209,26 @@ impl Network {
         let concrete = f.is_a(block, String("ConcretePowderBlock"))
         var may_replace = false
         var would_survive = false
-        if let places = self.placing.copy() {
-            let c = Placement { x: x, y: y, z: z, clicked_x: x, clicked_y: y, clicked_z: z, face: UP, at_x: f64(x) + 0.5, at_y: f64(y) + 0.5, at_z: f64(z) + 0.5, inside: false, replace_clicked: true, max_y: es.list.max_y }
-            may_replace = match can_be_replaced(e, places, self.levels[d], current, c) { ok(v) => v, err(_) => false }
-            let below = self.block_at(d, f, x, y - 1, z) ?? f.default_state(f.ids.air)
-            let continues = falling_free(f, below) and not (concrete and fell.stuck)
-            would_survive = (match can_survive(e, self.levels[d], p.state, x, y, z) { ok(v) => v, err(_) => false }) and not continues
+        if let places = self.placing.take() {
+            if current == 0u32 {
+                may_replace = true
+            } else {
+                let c = Placement { x: x, y: y, z: z, clicked_x: x, clicked_y: y, clicked_z: z, face: UP, at_x: f64(x) + 0.5, at_y: f64(y) + 0.5, at_z: f64(z) + 0.5, inside: false, replace_clicked: true, max_y: es.list.max_y }
+                may_replace = match can_be_replaced(shared.value, places, self.levels[d], current, c) { ok(v) => v, err(_) => false }
+            }
+            self.placing = some(places)
+            if may_replace {
+                let below = self.block_at(d, f, x, y - 1, z) ?? f.default_state(f.ids.air)
+                let continues = falling_free(f, below) and not (concrete and fell.stuck)
+                if not continues {
+                    would_survive = match can_survive(shared.value, self.levels[d], p.state, x, y, z) { ok(v) => v, err(_) => false }
+                }
+            }
         }
         if may_replace and would_survive {
             var placed = state
             // Only in water that's a source, `getFluidState(pos).isSourceOfType(Fluids.WATER)` (CAL-1137).
-            if f.has(state, String("waterlogged")) and f.is_source_of(current, WATER_FLUID) {
+            if current != 0u32 and f.has(state, String("waterlogged")) and f.is_source_of(current, WATER_FLUID) {
                 placed = f.try_bool(state, String("waterlogged"), true)
             }
             let lent_maps = self.maps_acquire(d)
@@ -48899,23 +49242,27 @@ impl Network {
                 // Drain drops and events from neighbour updates during `setBlockAndUpdate`
                 // synchronously before sending the block update, removing the falling block, and
                 // running `onLand` (CAL-1421).
-                self.put_entities(d, es)
-                self.make_drops(d)
-                self.send_level_events(d)
-                es = self.take_entities(d)
-                let now = self.block_at(d, f, x, y, z) ?? placed
-                if es.trackers.contains(id) {
-                    let seen = es.trackers[id].seen_by.copy()
-                    self.send_to_seen(seen.copy(), encode_play(ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }))
-                    self.send_to_seen(seen, encode_play(ClientboundAddTransientBlock { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }))
-                }
-                es = self.falling_gone(es, d, id)
-                self.on_land(d, e, block, (x, y, z), current, silent)
                 if self.levels[d].has_drops() or self.levels[d].has_events() {
                     self.put_entities(d, es)
                     self.make_drops(d)
                     self.send_level_events(d)
-                    es = self.take_entities(d)
+                    es = self.take_entities_keep_compact(d)
+                }
+                if let tr = es.trackers.find(id) {
+                    if not tr.seen_by.is_empty() {
+                        let now = self.block_at(d, f, x, y, z) ?? placed
+                        let seen = tr.seen_by.copy()
+                        self.send_to_seen(seen.copy(), encode_play(ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }))
+                        self.send_to_seen(seen, encode_play(ClientboundAddTransientBlock { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(now) }))
+                    }
+                }
+                es = self.falling_gone(es, d, id)
+                self.on_land(d, shared.value, block, (x, y, z), current, silent)
+                if self.levels[d].has_drops() or self.levels[d].has_events() {
+                    self.put_entities(d, es)
+                    self.make_drops(d)
+                    self.send_level_events(d)
+                    es = self.take_entities_keep_compact(d)
                 }
                 if let Tag.Compound(tile) = data ?? Tag.End {
                     if f.has_block_entity(placed) {
@@ -48926,7 +49273,9 @@ impl Network {
                         es = self.take_entities(d)
                     }
                 }
-                self.send_level_events(d)
+                if self.levels[d].has_events() {
+                    self.send_level_events(d)
+                }
                 return es
             }
             // Not placed: gone and dropped where it drops; else it stays and goes on ticking, as
@@ -49032,7 +49381,7 @@ impl Network {
         var p = lent
         if hurt.chipped {
             if let codecs = self.items.copy() {
-                p.block = codecs.state_tag(p.state) ?? Tag.End
+                p.block = Shared(codecs.state_tag(p.state) ?? Tag.End)
             }
         }
         // Use the pre-gateway landing box and position recorded during `move`/`fallOn` (CAL-1421).
@@ -49136,16 +49485,43 @@ impl Network {
 
     // `spawnAtLocation(level, block)` of a falling block of `block` at `at` (CAL-243): one of its
     // item there, where it has one, its pickup delay the default.
-    fn falling_drop(mut self, es: own LevelEntities, d: usize, block: u32, at: (f64, f64, f64)) -> LevelEntities {
+    fn falling_drop(mut self, given: own LevelEntities, d: usize, block: u32, at: (f64, f64, f64)) -> LevelEntities {
+        var es = given
         _ = self.place_ready()
-        let places = self.placing.copy() else return es
-        let item = places.item_of(block)
+        var item = 0
+        if let places = self.placing {
+            item = places.item_of(block)
+        }
         if item <= 0 {
             return es
         }
-        let items = self.items.copy() else return es
-        let name = items.builtin_name("item", item) else return es
+        var name_opt: String? = none
+        var is_broken = false
+        if let items = self.items {
+            if let nm = items.builtin_name("item", item) {
+                let st_chk = item_stack(nm.copy())
+                is_broken = broken(st_chk, items)
+                name_opt = some(nm)
+            }
+        }
+        let name = name_opt else return es
+        if is_broken {
+            return es
+        }
         let (x, y, z) = at
+        if self.dry == none {
+            let id = self.take_entity_id()
+            let seed = self.entity_seed(id)
+            var e = ItemEntity.new(id, seed, x, y, z, item_stack(name))
+            e.pickup_delay = 10
+            let uuid = e.body.uuid
+            if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
+                self.warn_duplicate_uuid("ItemEntity", e.body)
+            } else {
+                self.register_item(mut es, d, e, none)
+            }
+            return es
+        }
         self.put_entities(d, es)
         _ = self.make_drop(d, Dropped.Item(x, y, z, item_stack(name)), none)
         return self.take_entities(d)
@@ -59693,30 +60069,32 @@ impl Network {
         if hit.is_empty() and gone.is_empty() and not ringing {
             return
         }
-        var es = self.take_entities(d)
-        var g = 0usize
-        for i in 0usize..hit.len() {
-            while g < gone.len() and gone[g].1 <= i {
+        var es_bx = self.take_entities_box(d)
+        if let es = mut es_bx.value {
+            var g = 0usize
+            for i in 0usize..hit.len() {
+                while g < gone.len() and gone[g].1 <= i {
+                    let (key, _) = gone[g]
+                    es.list.forget_bell(key)
+                    self.levels[d].ringing_bells.remove(key)
+                    g += 1
+                }
+                let (x, y, z) = hit[i]
+                es.list.hit_bell(x, y, z)
+                // One whose turn is still to come ticks in it (CAL-1157).
+                self.levels[d].ringing_bells.insert(BlockPos { x: x, y: y, z: z }.pack())
+            }
+            while g < gone.len() {
                 let (key, _) = gone[g]
                 es.list.forget_bell(key)
                 self.levels[d].ringing_bells.remove(key)
                 g += 1
             }
-            let (x, y, z) = hit[i]
-            es.list.hit_bell(x, y, z)
-            // One whose turn is still to come ticks in it (CAL-1157).
-            self.levels[d].ringing_bells.insert(BlockPos { x: x, y: y, z: z }.pack())
+            if ringing {
+                self.levels[d].ringing_bells = es.list.ringing_bells()
+            }
         }
-        while g < gone.len() {
-            let (key, _) = gone[g]
-            es.list.forget_bell(key)
-            self.levels[d].ringing_bells.remove(key)
-            g += 1
-        }
-        if ringing {
-            self.levels[d].ringing_bells = es.list.ringing_bells()
-        }
-        self.put_entities(d, es)
+        self.put_entities_box_inner(d, es_bx, not hit.is_empty() or not gone.is_empty())
     }
 
     // `hit_bells` as the block entities' tick of the level `d` begins (CAL-1157).
@@ -66018,31 +66396,56 @@ impl Network {
                 // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
                 var lent_this = false
                 if e.source != none and need_this {
-                    let scan_places = pending.positions()
                     let id = e.source!
                     var tables = List<Tag>()
                     var seen_states = List<u32>()
                     let moving_piston = f.ids.moving_piston
-                    for p in scan_places {
-                        let state = if cache_intact and not edited {
-                            self.levels[d].explosion_cached_state(p.x, p.y, p.z) ?? 0
-                        } else {
-                            self.levels[d].state_here(p.x, p.y, p.z) ?? 0
-                        }
-                        if f.is_air(state) {
-                            continue
-                        }
-                        let has_be = f.has_block_entity(state)
-                        let is_mp = f.block(state) == moving_piston
-                        if not has_be and not is_mp {
-                            if seen_states.contains(state) {
+                    var scan_k: i64 = 0
+                    var scan_li: usize = 0
+                    var scan_has = false
+                    if not pending.compact {
+                        for p in pending.places {
+                            let state = self.levels[d].state_here_fast(p.x, p.y, p.z, mut scan_k, mut scan_li, mut scan_has)
+                            if state == 0u32 or f.is_air(state) {
                                 continue
                             }
-                            seen_states.push(state)
+                            let has_be = f.has_block_entity(state)
+                            let is_mp = f.block(state) == moving_piston
+                            if not has_be and not is_mp {
+                                if seen_states.contains(state) {
+                                    continue
+                                }
+                                seen_states.push(state)
+                            }
+                            for t in self.drop_tables(d, state, p.x, p.y, p.z) {
+                                if not tables.contains(t) {
+                                    tables.push(t.copy())
+                                }
+                            }
                         }
-                        for t in self.drop_tables(d, state, p.x, p.y, p.z) {
-                            if not tables.contains(t) {
-                                tables.push(t.copy())
+                    } else {
+                        let scan_places = pending.positions()
+                        for p in scan_places {
+                            let state = if cache_intact and not edited {
+                                self.levels[d].explosion_cached_state(p.x, p.y, p.z) ?? 0
+                            } else {
+                                self.levels[d].state_here_fast(p.x, p.y, p.z, mut scan_k, mut scan_li, mut scan_has)
+                            }
+                            if state == 0u32 or f.is_air(state) {
+                                continue
+                            }
+                            let has_be = f.has_block_entity(state)
+                            let is_mp = f.block(state) == moving_piston
+                            if not has_be and not is_mp {
+                                if seen_states.contains(state) {
+                                    continue
+                                }
+                                seen_states.push(state)
+                            }
+                            for t in self.drop_tables(d, state, p.x, p.y, p.z) {
+                                if not tables.contains(t) {
+                                    tables.push(t.copy())
+                                }
                             }
                         }
                     }
@@ -66060,12 +66463,32 @@ impl Network {
                         self.blow_with_maps(d, f, blasted, p, state, mut b, watery)
                     }
                 } else {
+                    var loan_acquired = false
                     for p in pending.places {
                         let state = self.levels[d].explosion_live_state(p.x, p.y, p.z, mut last_ci)
                         if f.is_air(state) {
                             continue
                         }
-                        self.blow_with_maps(d, f, blasted, p, state, mut b, watery)
+                        if not loan_acquired and self.levels[d].map_loan == none {
+                            self.maps_to(d, watery)
+                            loan_acquired = true
+                        }
+                        let nav_batch = self.begin_block_navigation(d)
+                        let broke = blow_block_state(f, mut self.levels[d], blasted, p, state, mut b)
+                        let had_nav = not nav_batch.is_empty()
+                        _ = self.end_block_navigation(d, nav_batch)
+                        if broke or had_nav or self.levels[d].has_structure_reads() {
+                            self.maps_release(d, loan_acquired)
+                            loan_acquired = false
+                            if broke {
+                                self.make_drops(d)
+                                self.anger_bees_about(d, p.x, p.y, p.z, none)
+                            }
+                            self.renavigate(d)
+                        }
+                    }
+                    if loan_acquired {
+                        self.maps_release(d, true)
                     }
                 }
                 if lent_this {
@@ -70841,6 +71264,13 @@ impl Network {
         if self.dry != none or d >= self.entities.len() or self.entities[d] == none {
             return scope
         }
+        if let cx_eb_bn = self.entities[d] {
+            if let es_bn = cx_eb_bn.value {
+                if not es_bn.list.has_mobs() {
+                    return scope
+                }
+            }
+        }
         if self.movement == none { return scope }
         // The level has the entities until this write ends. Lend it their navigation
         // tables too. A caller already holding the living facts gets them back itself.
@@ -70904,8 +71334,12 @@ impl Network {
         self.levels[d].drop_frame(id)
         _ = es.track_remove(id)
         if let tr = es.trackers.remove(id) {
-            self.bar_gone(tr.seen_by, tr.bar)
-            self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+            if not tr.seen_by.is_empty() or tr.bar != none {
+                self.bar_gone(tr.seen_by, tr.bar)
+                if not tr.seen_by.is_empty() {
+                    self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+                }
+            }
         }
         // Then its waypoint, `onRemoval` (CAL-490).
         self.waypoint_gone(mut es, id)
@@ -71404,6 +71838,7 @@ impl Network {
         // Zero-take fast check: when no entity has passengers and no tracker's sight or section
         // changed (99.9% of sub-block moves), return without taking `entities[d]` or allocating.
         if d < self.entities.len() {
+            self.ensure_falling_materialized(d, true)
             var can_fast = false
             var has_riders = false
             if let cx_eb_65439 = self.entities[d] {
@@ -74236,7 +74671,8 @@ impl Network {
             },
             4u8 => {
                 if let bx = es.list.lend_mob_box(id) {
-                    if let Entity.Mob(mb) = bx.value {
+                    if let Entity.Mob(__mb7) = bx.value {
+                        let mb = __mb7.value else panic("empty mob")
                         self.living_seen(mut tr, mb.living, mut con)
                     }
                     es.list.give_back_mob_box(bx)
@@ -74756,6 +75192,10 @@ impl Network {
     // `updatePlayer` of a falling block's tracker for the player `con` (CAL-243).
     fn falling_seen(mut self, tr: mut Tracker, p: FallingBlock, con: mut Connection) {
         if self.comes_to_see(mut tr, p.body, mut con) {
+            if tr.values_stale {
+                tr.values = p.data.pack_non_default()
+                tr.values_stale = false
+            }
             self.pair_falling(mut con, tr, p)
         }
     }
@@ -75009,7 +75449,7 @@ impl Network {
         // none, darkening the screen.
         if let bar = l.body.bar {
             let name = match l.body.bar_name {
-                some(n) => n.copy(),
+                some(n) => n.value.copy(),
                 none => living_display_name(l, String("minecraft:wither")),
             }
             let shown = BossShown { name: name, progress: l.body.bar_progress, color: 5, overlay: 0, flags: 1u8 }
@@ -76096,8 +76536,16 @@ impl Network {
     }
 
     // The level `d`'s items and trackers, taken out to be worked on, for `put_entities` to put
-    // back.
+    // back. Auto-materializes any compact falling blocks so all general callers see full entities.
     fn take_entities(mut self, d: usize) -> LevelEntities {
+        var out = self.take_entities_keep_compact(d)
+        if out.list.has_compact_falling() {
+            self.materialize_compact_falling(d, mut out)
+        }
+        return out
+    }
+
+    fn take_entities_keep_compact(mut self, d: usize) -> LevelEntities {
         while self.entities.len() <= d {
             self.entities.push(some(Box(some(LevelEntities()))))
         }
@@ -76106,6 +76554,90 @@ impl Network {
         // one `Items.CROSSBOW` keeps them, lent to each level's entities as they're out (CAL-1278).
         out.list.crossbow_sounds = self.crossbow_sounds
         return out
+    }
+
+    fn ensure_falling_materialized(mut self, d: usize, with_trackers: bool) {
+        if d >= self.entities.len() {
+            return
+        }
+        var need_compact = false
+        var need_deferred = false
+        if let cx_eb = self.entities[d] {
+            if let es = cx_eb.value {
+                need_compact = es.list.has_compact_falling()
+                need_deferred = with_trackers and (es.deferred_falling or need_compact)
+            }
+        }
+        if not need_compact and not need_deferred {
+            return
+        }
+        var es_bx = self.take_entities_box(d)
+        if let es = mut es_bx.value {
+            if need_compact {
+                self.materialize_compact_falling(d, mut es)
+            }
+            if with_trackers and es.deferred_falling {
+                es.materialize_deferred_falling()
+            }
+        }
+        self.put_entities_box_inner(d, es_bx, false)
+    }
+
+    fn materialize_compact_falling(mut self, d: usize, es: mut LevelEntities) {
+        if not es.list.has_compact_falling() {
+            return
+        }
+        let (cfs, old_cursor, old_end) = es.list.take_all_compact_falling()
+        var pre_ids = List<(u64, i32)>()
+        var mid_ids = List<(u64, i32)>()
+        var post_ids = List<(u64, i32)>()
+        var idx: usize = 0usize
+        for cf in cfs {
+            if cf.alive {
+                let tag = self.falling_block_tag(cf.state) ?? Shared(Tag.End)
+                let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag)
+                es.list.add_falling_no_tick_list(p, cf.arrival_seq)
+                if idx < old_cursor {
+                    pre_ids.push((cf.entered, cf.id))
+                } else if idx < old_end {
+                    mid_ids.push((cf.entered, cf.id))
+                } else {
+                    post_ids.push((cf.entered, cf.id))
+                }
+            }
+            idx += 1usize
+        }
+        es.list.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
+        es.deferred_falling = true
+        _ = d
+    }
+
+    fn materialize_compact_falling_with(mut self, codecs: ItemCodecs, es: mut LevelEntities) {
+        if not es.list.has_compact_falling() {
+            return
+        }
+        let (cfs, old_cursor, old_end) = es.list.take_all_compact_falling()
+        var pre_ids = List<(u64, i32)>()
+        var mid_ids = List<(u64, i32)>()
+        var post_ids = List<(u64, i32)>()
+        var idx: usize = 0usize
+        for cf in cfs {
+            if cf.alive {
+                let tag = self.falling_block_tag_with(codecs, cf.state)
+                let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag)
+                es.list.add_falling_no_tick_list(p, cf.arrival_seq)
+                if idx < old_cursor {
+                    pre_ids.push((cf.entered, cf.id))
+                } else if idx < old_end {
+                    mid_ids.push((cf.entered, cf.id))
+                } else {
+                    post_ids.push((cf.entered, cf.id))
+                }
+            }
+            idx += 1usize
+        }
+        es.list.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
+        es.deferred_falling = true
     }
 
     fn put_entities(mut self, d: usize, es: own LevelEntities) {
@@ -78049,7 +78581,7 @@ impl Network {
     // (CAL-1138): `bar_named`'s name in its team's colour, prefix and suffix.
     fn wither_bar_in_team(self, mb: mut Mob) {
         let plain = mb.bar_named_name() else return
-        mb.living.body.bar_name = some(self.shown_in_own_team(plain, mb.living.body.uuid))
+        mb.living.body.bar_name = some(Box(self.shown_in_own_team(plain, mb.living.body.uuid)))
     }
 
     // `mob_after_load`, the level `d`'s entities `list`.
@@ -78361,7 +78893,7 @@ impl Network {
         if let lent = es.list.lend_mob(id) {
             var t = lent
             let uuid = t.living.body.uuid
-            let bar_before = t.living.body.bar_name.copy()
+            let bar_before = bar_name_copy(t.living.body.bar_name)
             let shown_before = t.living.shown.len()
             // An owner given as text converted as `load` converts it (CAL-1149).
             let owned = self.owner_converted(String(type_name(t.species)), m.copy())
@@ -78410,7 +78942,7 @@ impl Network {
             // A wither read with a name, its bar's name, in its team (CAL-1138), sent at once to
             // those shown it where that changed it, `readAdditionalSaveData`'s `setName` (CAL-694).
             self.wither_bar_in_team(mut t)
-            if t.living.body.bar_name != bar_before {
+            if bar_name_changed(t.living.body.bar_name, bar_before) {
                 if let op = bar_rename(t.living.body) {
                     if es.trackers.contains(id) {
                         let packet = encode_play_with(op, self.world.registries)
@@ -79903,7 +80435,8 @@ impl Network {
             if let lent = es.list.lend_mob_box(id) {
                 var bx = lent
                 if let e = mut bx.value {
-                    if let Entity.Mob(mob) = mut e {
+                    if let Entity.Mob(__mb8) = mut e {
+                        let mob = mut __mb8.value else panic("empty mob")
                         mob.living.listener_removed()
                     }
                 }
@@ -79938,7 +80471,8 @@ impl Network {
         if let lent = es.list.lend_mob_box(id) {
             var bx = lent
             if let e = mut bx.value {
-                if let Entity.Mob(mob) = mut e {
+                if let Entity.Mob(__mb9) = mut e {
+                    let mob = mut __mb9.value else panic("empty mob")
                     mob.living.listener_removed()
                 }
             }
@@ -79984,7 +80518,8 @@ impl Network {
         }
         if let bx = es.list.lend_mob_box(id) {
             var out: Tracker? = none
-            if let Entity.Mob(mb) = bx.value {
+            if let Entity.Mob(__mb10) = bx.value {
+                let mb = __mb10.value else panic("empty mob")
                 var tr = Tracker.of_stand(mb.living.body, mb.living.y_head_rot, mb.living.data.pack_non_default())
                 tr.range = mb.tracking_range()
                 tr.interval = mb.update_interval()
@@ -80230,6 +80765,17 @@ impl Network {
     // that see it, and the rest kept to save again, with a place in their sections; then it's
     // read. The chunks that came in.
     fn take_in_entities(mut self, d: usize) -> List<i64> {
+        if d >= self.entities.len() {
+            return List<i64>()
+        }
+        if let cx_eb_ti = self.entities[d] {
+            let es_ref = cx_eb_ti.value else panic("empty es")
+            if es_ref.inbox.is_empty() {
+                return List<i64>()
+            }
+        } else {
+            return List<i64>()
+        }
         var es = self.take_entities(d)
         if es.inbox.is_empty() {
             self.put_entities(d, es)
@@ -81548,10 +82094,24 @@ impl Network {
         if self.uuid_refused(d, "FallingBlockEntity", p.body) {
             return
         }
+        var es = self.take_entities(d)
+        self.register_falling(mut es, d, p, except, true)
+        self.put_entities(d, es)
+    }
+
+    fn register_falling(mut self, es: mut LevelEntities, d: usize, p: own FallingBlock, except: i32?, check_players: bool) {
         self.entries += 1
         var falling = p
         falling.body.entered = self.entries
         let id = falling.body.id
+        if not check_players {
+            es.deferred_falling = true
+            if falling.data.lazy_falling {
+                falling.data.clear_dirty()
+            }
+            es.list.add_falling_fast(falling)
+            return
+        }
         var tr = Tracker.of_falling(falling.body, falling.data.pack_non_default())
         for slot in self.level_slots(d) {
             var con = self.take_conn(slot) else continue
@@ -81560,11 +82120,10 @@ impl Network {
             }
             self.put_conn(slot, con)
         }
-        var es = self.take_entities(d)
         es.track_add(id, false)
         es.trackers.insert(id, tr)
-        es.list.add_falling(falling)
-        self.put_entities(d, es)
+        es.has_tracked_falling = true
+        es.list.add_falling_fast(falling)
     }
 
     // `addFreshEntity` of the boat `b` in the level `d`, as `add_falling` adds a falling block
@@ -85524,6 +86083,9 @@ impl Network {
     }
 
     fn add_mob(mut self, d: usize, m: own Mob) {
+        if d < self.levels.len() {
+            self.levels[d].track_sent = true
+        }
         // A dry run can't take an entity back (CAL-1685).
         if self.dry_stop(DryStop.OtherEntity) {
             return
@@ -86352,7 +86914,8 @@ impl Network {
         if let all = mut all_bx.value {
             if let back_bx = all.list.lend_mob_box(id) {
                 var mb = back_bx
-                if let Entity.Mob(slime) = mut mb.value {
+                if let Entity.Mob(__mb11) = mut mb.value {
+                    let slime = mut __mb11.value else panic("empty mob")
                     slime.cube_attacked(mut sounds)
                 }
                 all.list.give_back_mob_box(mb)
@@ -106535,7 +107098,7 @@ impl Network {
                 }
             }
         }
-        let bar_before = mob.living.body.bar_name.copy()
+        let bar_before = bar_name_copy(mob.living.body.bar_name)
         // Whether `Entity.interact` took the use, its leashes or its shearing (CAL-708).
         let by_entity = leash_done != none or sheared_off != none
         // What an allay holds swings as it's taken back, `getInteractAnimation` (CAL-1207).
@@ -107052,10 +107615,10 @@ impl Network {
         mob.living.shown_after.clear()
         // A wither's bar named again by a name tag, `setCustomName` (CAL-694), in its team
         // (CAL-1138).
-        if mob.living.body.bar_name != bar_before {
+        if bar_name_changed(mob.living.body.bar_name, bar_before) {
             self.wither_bar_in_team(mut mob)
         }
-        let renamed = if mob.living.body.bar_name != bar_before { bar_rename(mob.living.body) } else { none }
+        let renamed = if bar_name_changed(mob.living.body.bar_name, bar_before) { bar_rename(mob.living.body) } else { none }
         es.list.give_back_mob(mob)
         if let (prev_body, cur_body) = sulfur_swapped {
             es = self.sulfur_location_swap(es, d, id, prev_body, cur_body)
@@ -111024,6 +111587,7 @@ impl Network {
         self.envs_lent.clear()
         self.cached_watery = none
         self.cached_tnt_block = none
+        self.cached_falling_block = none
         if self.items != none {
             let items = codecs_of(registries.copy(), self.lang)
             self.install_item_codecs(items)
@@ -114279,7 +114843,60 @@ impl Network {
                 return if try self.block_matches(d, test, x, y, z) { 1 } else { 0 }
             },
             Condition.Blocks(start, end, to, masked) => return try self.blocks_matching(s, start, end, to, masked),
-            Condition.Entity(who) => return i32.wrap((try self.entities_picked(s, who)).len()),
+            Condition.Entity(who) => {
+                if self.dry == none and who.entities and not who.current and who.player == none and who.uuid == none and who.distance == none and who.dx == none and who.dy == none and who.dz == none {
+                    if let only = who.only {
+                        let only_name = only.to_string()
+                        if only_name == "minecraft:falling_block" or only_name == "minecraft:item" {
+                            var plain_tests = true
+                            for tst in who.tests {
+                                let ok_t = match tst {
+                                    Test.Alive => true,
+                                    Test.Type(_, inv) => not inv,
+                                    _ => false,
+                                }
+                                if not ok_t {
+                                    plain_tests = false
+                                    break
+                                }
+                            }
+                            if plain_tests {
+                                try may_select(s, who)
+                                let is_fb = only_name == "minecraft:falling_block"
+                                let kind_bit = if is_fb { FALLING } else { 1 }
+                                var total: usize = 0usize
+                                let lim = usize.wrap(who.most)
+                                var lvls = List<usize>()
+                                if who.world_limited {
+                                    lvls.push(s.dim)
+                                } else {
+                                    for ld in self.all_levels() {
+                                        lvls.push(ld)
+                                    }
+                                }
+                                for ld in lvls {
+                                    if ld < self.entities.len() {
+                                        if let cx_eb = self.entities[ld] {
+                                            if let es_ref = cx_eb.value {
+                                                total += es_ref.list.count_accessible_kind(kind_bit)
+                                                if is_fb {
+                                                    total += es_ref.list.compact_falling_live_accessible()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if total >= lim {
+                                        total = lim
+                                        break
+                                    }
+                                }
+                                return i32.wrap(total)
+                            }
+                        }
+                    }
+                }
+                return i32.wrap((try self.entities_picked(s, who)).len())
+            },
             Condition.Score(target, objective, op, other, other_objective) => {
                 let a = try self.single_holder(s, target)
                 let ao = try self.objective_arg(objective.copy())
@@ -131957,7 +132574,8 @@ impl Network {
         var worn = List<Tag?>()
         var seen = List<Tag?>()
         if let e = mut bx.value {
-            if let Entity.Mob(mob) = mut e {
+            if let Entity.Mob(__mb12) = mut e {
+                let mob = mut __mb12.value else panic("empty mob")
                 species = mob.species
                 worn = mob.living.equipment.copy()
                 seen = mob.located_worn.copy()
@@ -137615,7 +138233,12 @@ impl Network {
     // links the one out can't be told; the tick's end forgets them (CAL-1363).
     fn settle_hooks_alone(mut self, whole: bool) {
         for k in 0..self.entities.len() {
-            if self.entities[k] == none {
+            if let cx_eb_sh = self.entities[k] {
+                let es_ref = cx_eb_sh.value else continue
+                if es_ref.list.hooks_gone.is_empty() {
+                    continue
+                }
+            } else {
                 continue
             }
             var others = self.take_entities(k)
@@ -151349,10 +151972,27 @@ pub fn named_weapon(held: own Tag?, items: ItemCodecs) -> Component? {
 
 // The packet a wither's bar sends those shown it as its name changes, `createUpdateNamePacket`,
 // with the name `body` holds now (CAL-694); none where it has no bar or name.
+fn bar_name_copy(name: Box<Component>?) -> Component? {
+    return match name {
+        some(n) => some(n.value.copy()),
+        none => none,
+    }
+}
+
+fn bar_name_changed(now: Box<Component>?, before: Component?) -> bool {
+    if let a = now {
+        if let b = before {
+            return a.value != b
+        }
+        return true
+    }
+    return before != none
+}
+
 fn bar_rename(body: Body) -> ClientboundBossEvent? {
     let bar = body.bar else return none
     let name = body.bar_name else return none
-    return some(ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Name(name.copy()) })
+    return some(ClientboundBossEvent { bar: Uuid.new(bar.0, bar.1), operation: BossOperation.Name(name.value.copy()) })
 }
 
 // The living entity `living`'s name as vanilla shows it, of the type `kind`, its custom name as

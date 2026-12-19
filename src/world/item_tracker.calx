@@ -541,6 +541,10 @@ impl Tracker {
         return t
     }
 
+    pub fn set_tick_count(mut self, tc: i32) {
+        self.tick_count = tc
+    }
+
     /// The tracker of the boat `e`, its values `values`, packed (CAL-315): run every 3 ticks and
     /// seen 10 chunks off, `EntityType.OAK_BOAT`'s and the rest's, its motion sent.
     pub fn of_boat(e: Body, values: own List<u8>?) -> Tracker {
@@ -815,7 +819,115 @@ impl Tracker {
     /// `sendChanges` of a thrown potion, as of an arrow, `dirty` whether its values changed (D527);
     /// and of a cloud (D529).
     pub fn send_thrown_changes(mut self, e: mut Body, dirty: bool, out: mut List<Sent>) {
+        if e.passengers.is_empty() and self.passengers.is_empty() and not e.sync_position and not e.needs_sync and not e.sync_velocity and not dirty and not self.never and self.tick_count % self.interval != 0 {
+            e.predicted = (0.0, 0.0, 0.0)
+            self.tick_count += 1
+            return
+        }
         self.run(mut e, dirty, Changed {}, 0.0f32, mut out)
+    }
+
+    /// Fast O(1) skip for a clean falling/thrown tracker when no players are watching and no
+    /// periodic update is due this tick.
+    pub fn try_skip_clean_thrown(mut self) -> bool {
+        if not self.section_changed and self.passengers.is_empty() and not self.never and self.tick_count % self.interval != 0 {
+            self.tick_count += 1
+            return true
+        }
+        return false
+    }
+
+    /// Silent tracker state update for a falling block / thrown entity when no players can observe
+    /// packets in the dimension, keeping exact tracker state for any player who later pairs.
+    /// Returns whether `Sent.Dirty` would have been emitted.
+    pub fn send_thrown_changes_silent(mut self, e: mut Body, dirty: bool) -> bool {
+        if e.passengers.is_empty() and self.passengers.is_empty() and not e.sync_position and not e.needs_sync and not e.sync_velocity and not dirty and not self.never and self.tick_count % self.interval != 0 {
+            e.predicted = (0.0, 0.0, 0.0)
+            self.tick_count += 1
+            return false
+        }
+        if (not e.passengers.is_empty() or not self.passengers.is_empty()) and e.passengers != self.passengers {
+            self.passengers = e.passengers.copy()
+        }
+        e.predicted = (0.0, 0.0, 0.0)
+        if e.sync_position {
+            self.tick_count = if self.never { 0 } else { self.tick_count / self.interval * self.interval + self.interval }
+            e.sync_position = false
+        }
+        let due = not self.never and self.tick_count % self.interval == 0
+        var has_dirty = false
+        if (e.needs_sync or due or dirty) and e.vehicle != none {
+            let y_rot = pack_degrees(e.y_rot)
+            let x_rot = pack_degrees(e.x_rot)
+            if (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1 {
+                self.sent_y_rot = y_rot
+                self.sent_x_rot = x_rot
+            }
+            self.steps.clear()
+            self.since_step = 0
+            self.base_x = e.x
+            self.base_y = e.y
+            self.base_z = e.z
+            has_dirty = true
+            self.was_riding = true
+            e.needs_sync = false
+        } else if e.needs_sync or due or dirty {
+            let y_rot = pack_degrees(e.y_rot)
+            let x_rot = pack_degrees(e.x_rot)
+            let turned = (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            self.teleport_delay += 1
+            let dx = e.x - self.base_x
+            let dy = e.y - self.base_y
+            let dz = e.z - self.base_z
+            let changed = dx * dx + dy * dy + dz * dz >= f64(7.6293945e-6f32)
+            let send_position = changed or self.tick_count % 60 == 0
+            let mx = e.vx - self.sent_vx
+            let my = e.vy - self.sent_vy
+            let mz = e.vz - self.sent_vz
+            let diff = mx * mx + my * my + mz * mz
+            let still = e.vx * e.vx + e.vy * e.vy + e.vz * e.vz == 0.0
+            var has_position = false
+            var has_rotation = false
+            if e.precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != e.on_ground {
+                self.was_on_ground = e.on_ground
+                self.teleport_delay = 0
+                has_position = true
+                has_rotation = true
+            } else if send_position {
+                let xa = round(e.x * 4096.0) - round(self.base_x * 4096.0)
+                let ya = round(e.y * 4096.0) - round(self.base_y * 4096.0)
+                let za = round(e.z * 4096.0) - round(self.base_z * 4096.0)
+                let big = xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767
+                if big or turned {
+                    has_rotation = true
+                }
+                has_position = true
+            } else if turned {
+                has_rotation = true
+            }
+            if (self.deltas or e.needs_sync or e.fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
+                self.sent_vx = e.vx
+                self.sent_vy = e.vy
+                self.sent_vz = e.vz
+            }
+            has_dirty = true
+            if has_position {
+                self.base_x = e.x
+                self.base_y = e.y
+                self.base_z = e.z
+            }
+            if has_rotation {
+                self.sent_y_rot = y_rot
+                self.sent_x_rot = x_rot
+            }
+            self.was_riding = false
+            e.needs_sync = false
+        }
+        self.tick_count += 1
+        if e.sync_velocity {
+            e.sync_velocity = false
+        }
+        return has_dirty
     }
 
     /// `ServerEntity.sendChanges` for the minecart `e` where it moves as `NewMinecartBehavior` has

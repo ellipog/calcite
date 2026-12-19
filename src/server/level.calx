@@ -65,7 +65,7 @@ import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
-import server.light_service.{LIGHT_ASKS, LightAsk, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
+import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
@@ -158,7 +158,7 @@ import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
-import world.block_updates.{after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
+import world.block_updates.{after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
@@ -194,7 +194,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
@@ -1016,6 +1016,22 @@ impl Columns {
                     self.rtick_flat_light = false
                 }
             }
+        }
+    }
+
+    fn refresh_rtick_live_no_hopper(mut self, k: i64, idx: usize) {
+        self.read_key = k
+        self.read_idx = idx
+        self.read_ok = true
+        if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
+            let n = self.live_chunks[idx].section_count()
+            self.rtick_live_idx = idx
+            self.rtick_mask = if n <= 64usize { self.live_chunks[idx].ticking_mask() } else { 0u64 }
+            self.rtick_single_biome = self.live_chunks[idx].single_biome()
+            self.rtick_flat_around = false
+            self.rtick_flat_light = false
+        } else {
+            self.invalidate_rtick_at(k)
         }
     }
 
@@ -2704,6 +2720,7 @@ pub struct Level {
     light_pending: LightThread? = none
     light_here: LightService? = none
     light_asks: Deque<LightAsk>? = none
+    light_blocks: List<LightBlock>? = none
     urgent_chunk_wait: List<i64> = List<i64>()
     forward_chunks: List<i64> = List<i64>()
     urgent_gen_wait: List<i64> = List<i64>()
@@ -3116,6 +3133,9 @@ pub struct Level {
     // until its level drops past `ENTITY_TICKING`, at once, as `demoteFullChunk` tells it; and
     // those come to it that wait for that pass (D452).
     entity_listed: OpenHashSet<i64> = OpenHashSet<i64>()
+    etick_cache_tick: i64 = i64.MIN
+    etick_cache_k: [i64; 256] = [i64.MIN; 256]
+    etick_cache_v: [u8; 256] = [0u8; 256]
     to_entity_list: LinkedSet<i64> = LinkedSet<i64>()
     // The chunks listed since the network last took them, whose entities go to the tick list's
     // end (CAL-184).
@@ -3365,6 +3385,12 @@ pub struct Level {
     // list for the level (CAL-116).
     running: List<ScheduledTick> = List<ScheduledTick>()
     running_at: usize = 0
+    running_dispensers: usize = 0
+    running_crafters: usize = 0
+    running_touchers: usize = 0
+    running_arrows: usize = 0
+    running_carts: usize = 0
+    running_cats: usize = 0
     fluid_running: List<ScheduledTick> = List<ScheduledTick>()
     fluid_running_at: usize = 0
     block_events_later: List<BlockEvent> = List<BlockEvent>()
@@ -3556,6 +3582,10 @@ pub struct Level {
     last_max_stack_limit: i32 = 0
     touched_tick: i64 = -1
     touched_last_k: i64 = 0
+    touched_tick_set: OpenHashSet<i64> = OpenHashSet<i64>()
+    touched_fast_k: [i64; 256] = [i64.MIN; 256]
+    pub track_broadcasts: bool = true
+    pub track_sent: bool = true
     active_tickers: List<usize> = List<usize>()
     active_tickers_valid: bool = false
     current_ticker_pos: usize = 0
@@ -9598,10 +9628,11 @@ impl Level {
     /// `unloaded_tick`, or if the block has one of its kind already (D322).
     pub fn schedule_block_tick(mut self, kind: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
         let tick = self.new_tick(kind, x, y, z, delay, priority)
-        if not self.block_ticks.schedule(tick) {
+        let chunk = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if not self.block_ticks.schedule_in_chunk(chunk, tick) {
             self.unloaded_tick(x, y, z)
         } else {
-            self.mark_post_settled_dirty(ChunkPos { x: x >> 4, z: z >> 4 }.pack())
+            self.mark_post_settled_dirty(chunk)
         }
     }
 
@@ -9737,7 +9768,7 @@ impl Level {
         }
         let cf = self.columns.cf_get(k)
         if (cf & CF_LIVE) != 0u8 {
-            if let idx = self.columns.live_idx.get(k) {
+            if let idx = self.columns.live_idx_get(k) {
                 let min_y = self.columns.live_chunks[idx].min_y()
                 let n = self.columns.live_chunks[idx].section_count()
                 let mask = if n <= 64usize { self.columns.live_chunks[idx].ticking_mask() } else { 0u64 }
@@ -10600,6 +10631,9 @@ impl Level {
     /// spatially-scoped `Entities.hopper_world_near` queries.
     pub fn dropper_positions(self) -> List<BlockPos> {
         var out = List<BlockPos>()
+        if self.running_dispensers == 0 and self.running_crafters == 0 {
+            return out
+        }
         let shared = self.env.copy() else return out
         let Env { facts: f, .. } = shared.value
         for i in self.running_at..self.running.len() {
@@ -10617,25 +10651,67 @@ impl Level {
     /// whose behaviors look in front of it (CAL-1397); a pressure plate's or a tripwire's, a
     /// button's and a detector rail's (CAL-1399).
     pub fn finders_ahead(self) -> Finders {
-        var out = Finders {}
-        let shared = self.env.copy() else return out
-        let Env { facts: f, .. } = shared.value
-        for i in self.running_at..self.running.len() {
-            let kind = f.tick_class(self.running[i].kind)
-            if kind == "DispenserBlock" {
-                out.dispensers = true
-            } else if kind == "BasePressurePlateBlock" or kind == "TripWireBlock" {
-                out.touchers = true
-            } else if kind == "ButtonBlock" {
-                out.arrows = true
-            } else if kind == "DetectorRailBlock" {
-                out.carts = true
-            } else if kind == "ComparatorBlock" {
-                out.carts = true
-                out.cats = true
+        return Finders {
+            dispensers: self.running_dispensers > 0,
+            touchers: self.running_touchers > 0,
+            arrows: self.running_arrows > 0,
+            carts: self.running_carts > 0,
+            cats: self.running_cats > 0,
+        }
+    }
+
+    pub fn has_crafters_running(self) -> bool {
+        return self.running_crafters > 0
+    }
+
+    pub fn has_xray(self) -> bool {
+        return self.xray != none
+    }
+
+    pub fn has_frames(self) -> bool {
+        return not self.frames.is_empty()
+    }
+
+    pub fn has_finders_ahead(self) -> bool {
+        return self.running_dispensers > 0 or self.running_touchers > 0 or self.running_arrows > 0 or self.running_carts > 0 or self.running_cats > 0
+    }
+
+    pub fn dropped_len(self) -> usize {
+        return self.dropped.len()
+    }
+
+    pub fn only_deferrable_drops_from(self, from: usize) -> bool {
+        for i in from..self.dropped.len() {
+            let deferrable = match self.dropped[i] {
+                Dropped.ReserveFalling => true,
+                Dropped.Falling(_, _, _, _, _) => true,
+                Dropped.Item(_, _, _, _) => true,
+                _ => false,
+            }
+            if not deferrable {
+                return false
             }
         }
-        return out
+        return true
+    }
+
+    fn note_finder_popped(mut self, f: Facts, kind_id: u32) {
+        if not self.has_finders_ahead() {
+            return
+        }
+        let kind = f.tick_class(kind_id)
+        if kind == "DispenserBlock" {
+            if self.running_dispensers > 0 { self.running_dispensers -= 1 }
+        } else if kind == "BasePressurePlateBlock" or kind == "TripWireBlock" {
+            if self.running_touchers > 0 { self.running_touchers -= 1 }
+        } else if kind == "ButtonBlock" {
+            if self.running_arrows > 0 { self.running_arrows -= 1 }
+        } else if kind == "DetectorRailBlock" {
+            if self.running_carts > 0 { self.running_carts -= 1 }
+        } else if kind == "ComparatorBlock" {
+            if self.running_carts > 0 { self.running_carts -= 1 }
+            if self.running_cats > 0 { self.running_cats -= 1 }
+        }
     }
 
     // Whether what the level dropped from `from` on holds what a dispenser's tick finds: what
@@ -10665,10 +10741,63 @@ impl Level {
         let ticks = self.take_block_ticks()
         self.running = ticks
         self.running_at = 0
+        self.running_dispensers = 0
+        self.running_crafters = 0
+        self.running_touchers = 0
+        self.running_arrows = 0
+        self.running_carts = 0
+        self.running_cats = 0
         self.to_run.clear()
         self.command_due = none
         self.egg_due = false
-        if self.env == none {
+        if let shared = self.env.copy() {
+            let Env { facts: f, .. } = shared.value
+            var last_k: u32 = u32.MAX
+            var last_cat: u8 = 0u8
+            for t in self.running {
+                let cat = if t.kind == last_k {
+                    last_cat
+                } else {
+                    let c: u8 = if f.tick_kind(t.kind) == TICK_FALLING {
+                        0u8
+                    } else {
+                        let kind = f.tick_class(t.kind)
+                        if kind == "DispenserBlock" {
+                            1u8
+                        } else if kind == "CrafterBlock" {
+                            6u8
+                        } else if kind == "BasePressurePlateBlock" or kind == "TripWireBlock" {
+                            2u8
+                        } else if kind == "ButtonBlock" {
+                            3u8
+                        } else if kind == "DetectorRailBlock" {
+                            4u8
+                        } else if kind == "ComparatorBlock" {
+                            5u8
+                        } else {
+                            0u8
+                        }
+                    }
+                    last_k = t.kind
+                    last_cat = c
+                    c
+                }
+                if cat == 1u8 {
+                    self.running_dispensers += 1
+                } else if cat == 6u8 {
+                    self.running_crafters += 1
+                } else if cat == 2u8 {
+                    self.running_touchers += 1
+                } else if cat == 3u8 {
+                    self.running_arrows += 1
+                } else if cat == 4u8 {
+                    self.running_carts += 1
+                } else if cat == 5u8 {
+                    self.running_carts += 1
+                    self.running_cats += 1
+                }
+            }
+        } else {
             self.running.clear()
         }
     }
@@ -10721,6 +10850,133 @@ impl Level {
         return out
     }
 
+    /// Runs consecutive deferrable `TICK_FALLING` block ticks in one tight batch inside `Level`
+    /// without per-tick `Shared<Env>` refcount bumps, `push_context_values` list allocations, or
+    /// `Network` round-trips; falls back to `step_block_tick` for any other tick or stop condition.
+    pub fn step_block_ticks_batch(mut self, can_defer: bool) -> (bool, TickStop?) {
+        if not can_defer or not self.quarantined.is_empty() or self.has_events() or self.queue.waiting() or self.has_finders_ahead() or not self.carts_unpacked.is_empty() or self.running_at >= self.running.len() {
+            return self.step_block_tick()
+        }
+        let some_env = self.env.copy()
+        let shared = some_env else return self.step_block_tick()
+        let Env { facts: f, .. } = shared.value
+        let first_kind = self.running[self.running_at].kind
+        if f.tick_kind(first_kind) != TICK_FALLING or f.block_callbacks(first_kind) != 0 {
+            return self.step_block_tick()
+        }
+        let min_y = self.min_section * 16
+        let max_y = (self.min_section + self.sections) * 16
+        let fast_blocks = self.region == none and self.terrain == none and self.post_center == none and self.opened
+        let fast_write_env = not self.exp_cache.valid and self.xray == none and self.columns.hopper_batch == none
+        let air_poi = f.poi(AIR_STATE)
+        var ran_any = false
+        var last_k: i64 = 0
+        var last_li: usize = 0
+        var last_full = false
+        var has_last_k = false
+        var last_kind: u32 = u32.MAX
+        var last_plain_rem = false
+        var last_waterlog = false
+        var last_anvil = false
+        var last_st: u32 = u32.MAX
+        var last_st_blk: u32 = u32.MAX
+        var last_st_no_be = false
+        var last_st_poi_air = false
+        push_context_values("block_tick", [0i64])
+        while self.running_at < self.running.len() {
+            let t = self.running[self.running_at]
+            if t.kind != last_kind {
+                if f.tick_kind(t.kind) != TICK_FALLING or f.block_callbacks(t.kind) != 0 {
+                    break
+                }
+                last_kind = t.kind
+                last_plain_rem = f.is_plain_removal(t.kind)
+                last_waterlog = f.waterloggable(t.kind)
+                last_anvil = f.is_anvil(t.kind)
+            }
+            self.running_at += 1
+            ran_any = true
+            if not self.to_run.is_empty() {
+                let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
+                self.to_run.remove((p, t.kind))
+            }
+            let cx = t.x >> 4
+            let cz = t.z >> 4
+            let k = pack_chunk(cx, cz)
+            var state = AIR_STATE
+            var below = AIR_STATE
+            var got_fast = false
+            var fast_li: usize = 0usize
+            if fast_blocks and t.y > min_y and t.y < max_y {
+                if not has_last_k or k != last_k {
+                    has_last_k = true
+                    last_k = k
+                    if let li = self.columns.live_idx_get(k) {
+                        if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                            last_li = li
+                            last_full = true
+                            self.touch_full_chunk(k)
+                        } else {
+                            last_full = false
+                        }
+                    } else {
+                        last_full = false
+                    }
+                }
+                if last_full {
+                    let lx = t.x & 15
+                    let lz = t.z & 15
+                    state = self.columns.live_chunks[last_li].block(lx, t.y, lz)
+                    if state != last_st {
+                        last_st = state
+                        last_st_blk = f.block(state)
+                        last_st_no_be = not f.has_block_entity(state)
+                        last_st_poi_air = f.poi(state) == air_poi
+                    }
+                    if last_st_blk == t.kind {
+                        below = self.columns.live_chunks[last_li].block(lx, t.y - 1, lz)
+                    }
+                    fast_li = last_li
+                    got_fast = true
+                }
+            }
+            if not got_fast {
+                self.cache_chunk_for_reads(k)
+                self.prime_read_cache(t.x, t.z)
+                state = self.block_state(t.x, t.y, t.z) ?? AIR_STATE
+                if state != last_st {
+                    last_st = state
+                    last_st_blk = f.block(state)
+                    last_st_no_be = not f.has_block_entity(state)
+                    last_st_poi_air = f.poi(state) == air_poi
+                }
+                if last_st_blk == t.kind {
+                    below = self.block_state(t.x, t.y - 1, t.z) ?? AIR_STATE
+                }
+            }
+            if last_st_blk == t.kind and (below == AIR_STATE or falling_free(f, below)) and t.y >= min_y {
+                let falls = if last_waterlog { f.try_bool(state, String("waterlogged"), false) } else { state }
+                let left = if last_waterlog and f.is_water(state) { f.default_state(f.ids.water) } else { AIR_STATE }
+                self.begin_fall()
+                if got_fast and left == AIR_STATE and fast_write_env and last_plain_rem and last_st_no_be and last_st_poi_air {
+                    _ = self.set_plain_falling_block_fast(f, t.x, t.y, t.z, fast_li, k, AIR_STATE, 0)
+                } else {
+                    _ = self.set_block_limited(t.x, t.y, t.z, left, 3, UPDATE_LIMIT)
+                }
+                let hurts: (f32, i32)? = if last_anvil { some((2.0f32, 40)) } else { none }
+                self.fall_block(t.x, t.y, t.z, falls, hurts)
+                if self.has_events() or self.queue.waiting() {
+                    break
+                }
+            }
+        }
+        pop_context()
+        if ran_any {
+            return (true, none)
+        }
+        return self.step_block_tick()
+    }
+
     /// Runs the next scheduled block tick taken by `start_block_ticks` (CAL-1421): returns
     /// `(true, stop)` when a tick ran, or `(false, none)` once all taken ticks have run.
     pub fn step_block_tick(mut self) -> (bool, TickStop?) {
@@ -10730,6 +10986,7 @@ impl Level {
             if self.running_at < self.running.len() {
                 let t = self.running[self.running_at]
                 self.running_at += 1
+                self.note_finder_popped(shared.value.facts, t.kind)
                 let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
                 if not self.to_run.is_empty() {
                     self.to_run.remove((p, t.kind))
@@ -10762,6 +11019,12 @@ impl Level {
         }
         self.running.clear()
         self.running_at = 0
+        self.running_dispensers = 0
+        self.running_crafters = 0
+        self.running_touchers = 0
+        self.running_arrows = 0
+        self.running_carts = 0
+        self.running_cats = 0
         self.to_run.clear()
         return (false, none)
     }
@@ -10775,6 +11038,7 @@ impl Level {
             while self.running_at < self.running.len() {
                 let t = self.running[self.running_at]
                 self.running_at += 1
+                self.note_finder_popped(shared.value.facts, t.kind)
                 let p = BlockPos { x: t.x, y: t.y, z: t.z }.pack()
                 if not self.to_run.is_empty() {
                     self.to_run.remove((p, t.kind))
@@ -10801,6 +11065,12 @@ impl Level {
         }
         self.running.clear()
         self.running_at = 0
+        self.running_dispensers = 0
+        self.running_crafters = 0
+        self.running_touchers = 0
+        self.running_arrows = 0
+        self.running_carts = 0
+        self.running_cats = 0
         self.to_run.clear()
         return none
     }
@@ -16433,10 +16703,18 @@ impl Level {
         if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
             let lx = x & 15
             let lz = z & 15
-            let same_chunk = lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true)
+            let y_in = y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.opened
+            let same_chunk = lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y_in and self.read_cache_hit(k, READ_FULL, true)
+            var got_6 = false
+            var sw = AIR_STATE
+            var se = AIR_STATE
+            var sd = AIR_STATE
+            var su = AIR_STATE
+            var sn = AIR_STATE
+            var ss = AIR_STATE
             if same_chunk {
                 let ly = y & 15
-                let (sw, se, sd, su, sn, ss) = if ly >= 1 and ly <= 14 {
+                let (w0, e0, d0, u0, n0, s0) = if ly >= 1 and ly <= 14 {
                     self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
                 } else {
                     (
@@ -16448,6 +16726,67 @@ impl Level {
                         self.columns.live_chunks[li].block(lx, y, lz + 1),
                     )
                 }
+                sw = w0; se = e0; sd = d0; su = u0; sn = n0; ss = s0
+                got_6 = true
+            } else if y_in and not self.rule_claims.on {
+                let cx = x >> 4
+                let cz = z >> 4
+                var ok_edge = true
+                if lx > 0 {
+                    sw = self.columns.live_chunks[li].block(lx - 1, y, lz)
+                } else {
+                    let kw = pack_chunk(cx - 1, cz)
+                    if let liw = self.columns.live_idx_get(kw) {
+                        if (self.columns.cf_get(kw) & CF_FULL) != 0u8 {
+                            self.read_block_chunk_k(kw, x - 1, y, z)
+                            sw = self.columns.live_chunks[liw].block(15, y, lz)
+                        } else { ok_edge = false }
+                    } else { ok_edge = false }
+                }
+                if ok_edge {
+                    if lx < 15 {
+                        se = self.columns.live_chunks[li].block(lx + 1, y, lz)
+                    } else {
+                        let ke = pack_chunk(cx + 1, cz)
+                        if let lie = self.columns.live_idx_get(ke) {
+                            if (self.columns.cf_get(ke) & CF_FULL) != 0u8 {
+                                self.read_block_chunk_k(ke, x + 1, y, z)
+                                se = self.columns.live_chunks[lie].block(0, y, lz)
+                            } else { ok_edge = false }
+                        } else { ok_edge = false }
+                    }
+                }
+                if ok_edge {
+                    sd = self.columns.live_chunks[li].block(lx, y - 1, lz)
+                    su = self.columns.live_chunks[li].block(lx, y + 1, lz)
+                    if lz > 0 {
+                        sn = self.columns.live_chunks[li].block(lx, y, lz - 1)
+                    } else {
+                        let kn = pack_chunk(cx, cz - 1)
+                        if let lin = self.columns.live_idx_get(kn) {
+                            if (self.columns.cf_get(kn) & CF_FULL) != 0u8 {
+                                self.read_block_chunk_k(kn, x, y, z - 1)
+                                sn = self.columns.live_chunks[lin].block(lx, y, 15)
+                            } else { ok_edge = false }
+                        } else { ok_edge = false }
+                    }
+                }
+                if ok_edge {
+                    if lz < 15 {
+                        ss = self.columns.live_chunks[li].block(lx, y, lz + 1)
+                    } else {
+                        let ks = pack_chunk(cx, cz + 1)
+                        if let lis = self.columns.live_idx_get(ks) {
+                            if (self.columns.cf_get(ks) & CF_FULL) != 0u8 {
+                                self.read_block_chunk_k(ks, x, y, z + 1)
+                                ss = self.columns.live_chunks[lis].block(lx, y, 0)
+                            } else { ok_edge = false }
+                        } else { ok_edge = false }
+                    }
+                }
+                got_6 = ok_edge
+            }
+            if got_6 {
                 let bw = f.block(sw)
                 let be = f.block(se)
                 let bd = f.block(sd)
@@ -16460,6 +16799,9 @@ impl Level {
                     }
                     let skip_wire = shape_flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0
                     let wire = f.ids.redstone_wire
+                    let fast_fall_shape = self.max_chained < 0 or self.max_chained >= 6
+                    var fall_buf: [ScheduledTick; 7] = [ScheduledTick { kind: 0, x: 0, y: 0, z: 0, trigger: 0, priority: 0, sub: 0 }; 7]
+                    var fall_n: usize = 0
                     var changed = false
                     var i = 0
                     while i < 6 {
@@ -16475,11 +16817,45 @@ impl Level {
                         if let ns = ns_opt {
                             let nb = f.block(ns)
                             if not f.is_plain_shape(nb) and not (skip_wire and nb == wire) {
-                                changed = true
-                                self.add_and_run_with_notice(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: shape_flags, limit: shape_limit }, notify)
+                                if fast_fall_shape and f.is_falling_shape(nb) and f.block_callbacks(nb) == 0 {
+                                    let nt = self.new_tick(nb, nx, ny, nz, if nb == f.ids.dragon_egg { 5 } else { 2 }, 0)
+                                    let nk = pack_chunk(nx >> 4, nz >> 4)
+                                    if nk == k {
+                                        fall_buf[fall_n] = nt
+                                        fall_n += 1
+                                    } else {
+                                        if not self.block_ticks.schedule_in_chunk(nk, nt) {
+                                            self.unloaded_tick(nx, ny, nz)
+                                        } else {
+                                            self.mark_post_settled_dirty(nk)
+                                        }
+                                    }
+                                } else {
+                                    if fall_n > 0 {
+                                        if not self.block_ticks.schedule_same_chunk(k, fall_buf, fall_n) {
+                                            for fi in 0..fall_n {
+                                                self.unloaded_tick(fall_buf[fi].x, fall_buf[fi].y, fall_buf[fi].z)
+                                            }
+                                        } else {
+                                            self.mark_post_settled_dirty(k)
+                                        }
+                                        fall_n = 0
+                                    }
+                                    changed = true
+                                    self.add_and_run_with_notice(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: shape_flags, limit: shape_limit }, notify)
+                                }
                             }
                         }
                         i += 1
+                    }
+                    if fall_n > 0 {
+                        if not self.block_ticks.schedule_same_chunk(k, fall_buf, fall_n) {
+                            for fi in 0..fall_n {
+                                self.unloaded_tick(fall_buf[fi].x, fall_buf[fi].y, fall_buf[fi].z)
+                            }
+                        } else {
+                            self.mark_post_settled_dirty(k)
+                        }
                     }
                     return
                 }
@@ -16659,6 +17035,7 @@ impl Level {
     /// `tick_tickets`, the stale tickets purged only where `purge`, as a frozen game's aren't,
     /// `runsNormally` (CAL-360).
     pub fn tick_tickets_with(mut self, purge: bool) {
+        self.etick_cache_tick = i64.MIN
         self.take_reads()
         if purge {
             // The holders whose ticking or entity-ticking chunk is still to come, whose save
@@ -21544,6 +21921,7 @@ impl Level {
             if self.entity_listed.contains(k) {
                 self.newly_unlisted.push(k)
                 self.entity_listed.remove(k)
+                self.etick_cache_tick = i64.MIN
             }
             if not self.to_entity_list.is_empty() {
                 self.to_entity_list.remove(k)
@@ -22584,10 +22962,25 @@ impl Level {
     // unsaved, as `markUnsaved` marks it, and to be saved soon, as its `UnsavedListener` has
     // `saveChunksEagerly` save it (CAL-145).
     fn touched(mut self, k: i64) {
-        self.mark_terrain_dirty(k)
-        if not self.journaling and self.touched_tick == self.game_time and self.touched_last_k == k {
-            return
+        if not self.journaling and self.touched_tick == self.game_time {
+            if self.touched_last_k == k {
+                self.terrain_revision += 1
+                return
+            }
+            let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
+            if self.touched_fast_k[slot] == k {
+                self.touched_last_k = k
+                self.terrain_revision += 1
+                return
+            }
+            if self.touched_tick_set.contains(k) {
+                self.touched_fast_k[slot] = k
+                self.touched_last_k = k
+                self.terrain_revision += 1
+                return
+            }
         }
+        self.mark_terrain_dirty(k)
         if not self.saves_whole(k) {
             return
         }
@@ -22605,8 +22998,15 @@ impl Level {
                 self.journal_order.push_last(k)
             }
         } else {
-            self.touched_tick = self.game_time
+            if self.touched_tick != self.game_time {
+                self.touched_tick_set.clear()
+                self.touched_fast_k = [i64.MIN; 256]
+                self.touched_tick = self.game_time
+            }
             self.touched_last_k = k
+            self.touched_tick_set.insert(k)
+            let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
+            self.touched_fast_k[slot] = k
         }
     }
 
@@ -23368,7 +23768,7 @@ impl Level {
         }
         self.sight_block(x, y, z, old, state)
         if self.lighting {
-            self.send_light(LightAsk.Block { k: k, x: x, y: y, z: z, state: state })
+            self.send_light_block(k, x, y, z, state)
         }
         let Env { facts: f, .. } = shared
         let block = f.block(state)
@@ -23402,7 +23802,7 @@ impl Level {
             }
         }
         if flags & UPDATE_SKIP_ON_PLACE == 0 { self.ask_block(f, BLOCK_PLACE, state, x, y, z, old, moved) }
-        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else { state }) == block {
+        if f.has_block_entity(state) and f.block(if hooks_ran or (state != AIR_STATE and f.is_air(state)) { self.block_state(x, y, z) ?? state } else { state }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
             hooks_ran = true
         }
@@ -23595,9 +23995,19 @@ impl Level {
             for ask in q {
                 match ask {
                     LightAsk.Block { k: k, x: x, y: y, z: z, state: state } => out.push_str("B({k},{x},{y},{z},{state});"),
+                    LightAsk.Blocks(blocks) => {
+                        for b in blocks {
+                            out.push_str("B({b.k},{b.x},{b.y},{b.z},{b.state});")
+                        }
+                    },
                     LightAsk.Full { k: k, full: full } => out.push_str("F({k},{full});"),
                     _ => out.push_str("O;"),
                 }
+            }
+        }
+        if let lb = self.light_blocks {
+            for b in lb {
+                out.push_str("B({b.k},{b.x},{b.y},{b.z},{b.state});")
             }
         }
         out.push_str("|unsaved=")
@@ -23998,8 +24408,44 @@ impl Level {
         }
     }
 
+    fn flush_light_blocks(mut self) {
+        let batch = self.light_blocks.take() else return
+        if batch.is_empty() {
+            return
+        }
+        if let q = mut self.light_asks {
+            q.push_last(LightAsk.Blocks(batch))
+        } else {
+            var q = Deque<LightAsk>()
+            q.push_last(LightAsk.Blocks(batch))
+            self.light_asks = some(q)
+        }
+        self.light_sent += 1
+    }
+
+    fn send_light_block(mut self, k: i64, x: i32, y: i32, z: i32, state: u32) {
+        if self.light_here != none {
+            self.send_light(LightAsk.Block { k: k, x: x, y: y, z: z, state: state })
+            return
+        }
+        var should_flush = false
+        if let lb = mut self.light_blocks {
+            lb.push(LightBlock { k: k, x: x, y: y, z: z, state: state })
+            should_flush = lb.len() >= 1024usize
+        } else {
+            var lb = List<LightBlock>()
+            lb.reserve(64usize)
+            lb.push(LightBlock { k: k, x: x, y: y, z: z, state: state })
+            self.light_blocks = some(lb)
+        }
+        if should_flush {
+            self.flush_light_blocks()
+        }
+    }
+
     // Tells light `ask`, once it's handed over.
     fn send_light(mut self, ask: own LightAsk) {
+        self.flush_light_blocks()
         if let q = mut self.light_asks {
             q.push_last(ask)
         } else {
@@ -24056,6 +24502,7 @@ impl Level {
     /// The main thread wakes: what light's been told goes to its thread, if it has one, as
     /// `tryScheduleUpdate` schedules light's work (CAL-183).
     pub fn wake_light(mut self) {
+        self.flush_light_blocks()
         // Every ask there's been is handed on now, as a replay counts it too (CAL-240).
         self.light_handed = self.light_sent
         if self.light_asks == none {
@@ -24116,6 +24563,7 @@ impl Level {
             if self.light_eager { _ = self.step_here() }
             return none
         }
+        self.flush_light_blocks()
         let (fence, ask) = LightRegistryFence.new()
         var asks = self.light_asks.take() ?? Deque<LightAsk>()
         asks.push_last(ask)
@@ -24298,6 +24746,7 @@ impl Level {
             return
         }
         // The asks kept here: from the first not handed on, or, replaying, not taken.
+        self.flush_light_blocks()
         let base = if replaying { self.light_covered } else { self.light_handed }
         let from = usize.wrap(w - base - 1)
         let to = usize.wrap(self.light_handed - base)
@@ -24641,6 +25090,7 @@ impl Level {
     // Runs light here, a step at a time, over the asks it's been told, until it has nothing left
     // to do, taking each step in. Whether it did anything.
     fn step_here(mut self) -> bool {
+        self.flush_light_blocks()
         var any = false
         loop {
             var s = self.light_here.take() else return any
@@ -25131,6 +25581,7 @@ impl Level {
             }
             if ready and not self.entity_listed.contains(k) {
                 self.entity_listed.insert(k)
+                self.etick_cache_tick = i64.MIN
                 self.newly_listed.push(k)
                 // Its promotion's confirmation, where it's what a hidden chunk waits for
                 // (CAL-1193).
@@ -28369,6 +28820,47 @@ impl BlockLevel for Level {
         return self.set_block_limited_with_notice(x, y, z, state, flags, limit, |_: Level| {})
     }
 
+    fn set_block_explosion_air(mut self, f: Facts, x: i32, y: i32, z: i32, state: u32) -> bool {
+        let block = f.block(state)
+        if state != AIR_STATE and not self.exp_cache.valid and self.xray == none and self.columns.hopper_batch == none and self.table != none and self.opened and self.region == none and not self.peeking and self.post_center == none and y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 and f.is_plain_removal(block) and not f.has_block_entity(state) and f.poi(state) == f.poi(AIR_STATE) and f.block_callbacks(block) == 0 and block != f.ids.redstone_wire and not f.has_analog_output(block) {
+            let k = pack_chunk(x >> 4, z >> 4)
+            var li_opt: usize? = none
+            if self.columns.read_ok and self.columns.read_key == k {
+                li_opt = some(self.columns.read_idx)
+            } else if let idx = self.columns.live_idx_get(k) {
+                if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                    li_opt = some(idx)
+                }
+            }
+            if let li = li_opt {
+                self.touch_full_chunk(k)
+                if self.columns.live_chunks[li].block(x & 15, y, z & 15) == state {
+                    return self.set_plain_falling_block_fast(f, x, y, z, li, k, AIR_STATE, 0)
+                }
+            }
+        }
+        return self.set_block_limited(x, y, z, AIR_STATE, 3, UPDATE_LIMIT)
+    }
+
+    fn ray_block_fast(self, x: i32, y: i32, z: i32, last_k: mut i64, last_li: mut usize, has_last: mut bool) -> u32? {
+        if self.region != none or self.peeking or self.terrain != none or self.post_center != none or not self.opened {
+            return none
+        }
+        let k = pack_chunk(x >> 4, z >> 4)
+        if has_last and k == last_k {
+            return some(self.columns.live_chunks[last_li].block(x & 15, y, z & 15))
+        }
+        let li = self.columns.live_idx_get(k) else return none
+        if (self.columns.cf_get(k) & CF_FULL) == 0u8 {
+            return none
+        }
+        self.touch_full_chunk(k)
+        last_k = k
+        last_li = li
+        has_last = true
+        return some(self.columns.live_chunks[li].block(x & 15, y, z & 15))
+    }
+
     // `ServerLevel.levelEvent`, kept for the network to send.
     fn level_event(mut self, kind: i32, x: i32, y: i32, z: i32, data: i32) {
         self.events.push(Heard.Event(LevelEvent { kind: kind, x: x, y: y, z: z, data: data }))
@@ -30537,6 +31029,9 @@ impl Level {
             }
             return
         }
+        if not self.track_broadcasts and not self.track_sent and self.navigation_notice == none and self.xray == none {
+            return
+        }
         var exp_ci: usize = 99
         var already_sent = false
         if self.exp_cache.valid {
@@ -30549,28 +31044,34 @@ impl Level {
         }
         if not already_sent and not self.sendable(pos) {
             // Sent only to the players who have the chunk though it doesn't tick (D2490).
-            self.note_held(pos, x, y, z)
+            if self.track_broadcasts {
+                self.note_held(pos, x, y, z)
+            }
             if self.xray != none {
                 self.uncovered(x, y, z, old, now)
             }
             return
         }
-        self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: now })
-        let key = section_key(pos.x, y >> 4, pos.z)
-        let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
-        if let set = mut self.changed_blocks.find(key) {
-            set.insert(packed)
-        } else {
-            var set = OpenHashSet<i16>()
-            set.insert(packed)
-            self.changed_blocks.insert(key, set)
+        if self.track_sent or self.navigation_notice != none {
+            self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: now })
         }
-        if not already_sent {
-            let k = pos.pack()
-            self.to_broadcast.insert(k)
-            self.broadcast_order.insert(k)
-            if exp_ci < 9 {
-                self.exp_cache.sent_mask = self.exp_cache.sent_mask | (1u32 << u32.wrap(exp_ci))
+        if self.track_broadcasts {
+            let key = section_key(pos.x, y >> 4, pos.z)
+            let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+            if let set = mut self.changed_blocks.find(key) {
+                set.insert(packed)
+            } else {
+                var set = OpenHashSet<i16>()
+                set.insert(packed)
+                self.changed_blocks.insert(key, set)
+            }
+            if not already_sent {
+                let k = pos.pack()
+                self.to_broadcast.insert(k)
+                self.broadcast_order.insert(k)
+                if exp_ci < 9 {
+                    self.exp_cache.sent_mask = self.exp_cache.sent_mask | (1u32 << u32.wrap(exp_ci))
+                }
             }
         }
         if self.xray != none {
@@ -30725,6 +31226,242 @@ fn mask_set(bits: mut List<u8>, i: i32) {
 }
 
 impl Level {
+    fn set_plain_falling_block_fast(mut self, f: Facts, x: i32, y: i32, z: i32, li: usize, k: i64, state: u32, self_delay: i32) -> bool {
+        if not self.idle_tickers.is_empty() or not self.furnace_cooking_valid.is_empty() or not self.hopper_cool_until.is_empty() {
+            self.note_pos_mutated(BlockPos { x: x, y: y, z: z }.pack())
+        }
+        let t = self.table.take() else return false
+        let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
+        self.table = some(t)
+        let old = set else return false
+        self.block_edits += 1
+        self.columns.refresh_rtick_live_no_hopper(k, li)
+        self.touched(k)
+        if not self.packets.is_empty() {
+            _ = self.packets.remove(k)
+        }
+        if self.lighting {
+            self.send_light_block(k, x, y, z, state)
+        }
+        if self.track_broadcasts or self.track_sent or self.navigation_notice != none {
+            self.sent_block(ChunkPos { x: x >> 4, z: z >> 4 }, x, y, z, old, state, 3)
+        }
+        let block = f.block(state)
+        let old_block = f.block(old)
+        if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 and not self.rule_claims.on {
+            let lx = x & 15
+            let lz = z & 15
+            let y_in = y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.opened
+            var got_6 = false
+            var sw = AIR_STATE
+            var se = AIR_STATE
+            var sd = AIR_STATE
+            var su = AIR_STATE
+            var sn = AIR_STATE
+            var ss = AIR_STATE
+            if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y_in and self.read_cache_hit(k, READ_FULL, true) {
+                let ly = y & 15
+                if ly >= 1 and ly <= 14 {
+                    let (w0, e0, d0, u0, n0, s0) = self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
+                    sw = w0; se = e0; sd = d0; su = u0; sn = n0; ss = s0
+                } else {
+                    sw = self.columns.live_chunks[li].block(lx - 1, y, lz)
+                    se = self.columns.live_chunks[li].block(lx + 1, y, lz)
+                    sd = self.columns.live_chunks[li].block(lx, y - 1, lz)
+                    su = self.columns.live_chunks[li].block(lx, y + 1, lz)
+                    sn = self.columns.live_chunks[li].block(lx, y, lz - 1)
+                    ss = self.columns.live_chunks[li].block(lx, y, lz + 1)
+                }
+                got_6 = true
+            } else if y_in {
+                let cx = x >> 4
+                let cz = z >> 4
+                var ok_edge = true
+                if lx > 0 {
+                    sw = self.columns.live_chunks[li].block(lx - 1, y, lz)
+                } else {
+                    let kw = pack_chunk(cx - 1, cz)
+                    if let liw = self.columns.live_idx_get(kw) {
+                        if (self.columns.cf_get(kw) & CF_FULL) != 0u8 {
+                            self.read_block_chunk_k(kw, x - 1, y, z)
+                            sw = self.columns.live_chunks[liw].block(15, y, lz)
+                        } else { ok_edge = false }
+                    } else { ok_edge = false }
+                }
+                if ok_edge {
+                    if lx < 15 {
+                        se = self.columns.live_chunks[li].block(lx + 1, y, lz)
+                    } else {
+                        let ke = pack_chunk(cx + 1, cz)
+                        if let lie = self.columns.live_idx_get(ke) {
+                            if (self.columns.cf_get(ke) & CF_FULL) != 0u8 {
+                                self.read_block_chunk_k(ke, x + 1, y, z)
+                                se = self.columns.live_chunks[lie].block(0, y, lz)
+                            } else { ok_edge = false }
+                        } else { ok_edge = false }
+                    }
+                }
+                if ok_edge {
+                    sd = self.columns.live_chunks[li].block(lx, y - 1, lz)
+                    su = self.columns.live_chunks[li].block(lx, y + 1, lz)
+                    if lz > 0 {
+                        sn = self.columns.live_chunks[li].block(lx, y, lz - 1)
+                    } else {
+                        let kn = pack_chunk(cx, cz - 1)
+                        if let lin = self.columns.live_idx_get(kn) {
+                            if (self.columns.cf_get(kn) & CF_FULL) != 0u8 {
+                                self.read_block_chunk_k(kn, x, y, z - 1)
+                                sn = self.columns.live_chunks[lin].block(lx, y, 15)
+                            } else { ok_edge = false }
+                        } else { ok_edge = false }
+                    }
+                }
+                if ok_edge {
+                    if lz < 15 {
+                        ss = self.columns.live_chunks[li].block(lx, y, lz + 1)
+                    } else {
+                        let ks = pack_chunk(cx, cz + 1)
+                        if let lis = self.columns.live_idx_get(ks) {
+                            if (self.columns.cf_get(ks) & CF_FULL) != 0u8 {
+                                self.read_block_chunk_k(ks, x, y, z + 1)
+                                ss = self.columns.live_chunks[lis].block(lx, y, 0)
+                            } else { ok_edge = false }
+                        } else { ok_edge = false }
+                    }
+                }
+                got_6 = ok_edge
+            }
+            if got_6 {
+                let inner_xz = lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14
+                var all_plain_nb = true
+                var any_non_plain_sh = false
+                var c_st: u32 = u32.MAX
+                var c_blk: u32 = 0u32
+                var c_plain_nb = true
+                var c_plain_sh = true
+                var c_fall_sh = false
+                let n6: [u32; 6] = [sw, se, sn, ss, sd, su]
+                var ni = 0usize
+                while ni < 6usize {
+                    let s0 = n6[ni]
+                    if s0 != AIR_STATE {
+                        if s0 == c_st {
+                            if not c_plain_nb {
+                                all_plain_nb = false
+                                break
+                            }
+                            if not c_plain_sh {
+                                any_non_plain_sh = true
+                            }
+                        } else {
+                            let b0 = f.block(s0)
+                            let pnb = f.is_plain_neighbour(b0)
+                            if not pnb {
+                                all_plain_nb = false
+                                break
+                            }
+                            let psh = f.is_plain_shape(b0)
+                            if not psh {
+                                any_non_plain_sh = true
+                            }
+                            c_st = s0
+                            c_blk = b0
+                            c_plain_nb = pnb
+                            c_plain_sh = psh
+                            c_fall_sh = not psh and f.is_falling_shape(b0) and f.block_callbacks(b0) == 0
+                        }
+                    }
+                    ni += 1usize
+                }
+                if all_plain_nb {
+                    var fall_buf: [ScheduledTick; 7] = [ScheduledTick { kind: 0, x: 0, y: 0, z: 0, trigger: 0, priority: 0, sub: 0 }; 7]
+                    var fall_n: usize = 0
+                    if self_delay > 0 {
+                        fall_buf[0] = self.new_tick(block, x, y, z, self_delay, 0)
+                        fall_n = 1
+                    }
+                    let fast_fall_shape = self.max_chained < 0 or self.max_chained >= 6
+                    if any_non_plain_sh {
+                        var changed = false
+                        var i = 0
+                        while i < 6 {
+                            let d = shape_order(i)
+                            let nx = x + step_x(d)
+                            let ny = y + step_y(d)
+                            let nz = z + step_z(d)
+                            let ns_opt: u32? = if not changed {
+                                some(n6[usize.wrap(i)])
+                            } else {
+                                self.state_or_report(f, nx, ny, nz)
+                            }
+                            if let ns = ns_opt {
+                                if ns != AIR_STATE {
+                                    let (nb, is_psh, is_fsh) = if ns == c_st {
+                                        (c_blk, c_plain_sh, c_fall_sh)
+                                    } else {
+                                        let b1 = f.block(ns)
+                                        let psh1 = f.is_plain_shape(b1)
+                                        (b1, psh1, not psh1 and f.is_falling_shape(b1) and f.block_callbacks(b1) == 0)
+                                    }
+                                    if not is_psh {
+                                        if fast_fall_shape and is_fsh {
+                                            let nt = self.new_tick(nb, nx, ny, nz, if nb == f.ids.dragon_egg { 5 } else { 2 }, 0)
+                                            if inner_xz or i >= 4 {
+                                                fall_buf[fall_n] = nt
+                                                fall_n += 1
+                                            } else {
+                                                let nk = pack_chunk(nx >> 4, nz >> 4)
+                                                if nk == k {
+                                                    fall_buf[fall_n] = nt
+                                                    fall_n += 1
+                                                } else {
+                                                    if not self.block_ticks.schedule_in_chunk(nk, nt) {
+                                                        self.unloaded_tick(nx, ny, nz)
+                                                    } else {
+                                                        self.mark_post_settled_dirty(nk)
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            if fall_n > 0 {
+                                                if not self.block_ticks.schedule_same_chunk(k, fall_buf, fall_n) {
+                                                    for fi in 0..fall_n {
+                                                        self.unloaded_tick(fall_buf[fi].x, fall_buf[fi].y, fall_buf[fi].z)
+                                                    }
+                                                } else {
+                                                    self.mark_post_settled_dirty(k)
+                                                }
+                                                fall_n = 0
+                                            }
+                                            changed = true
+                                            self.add_and_run_with_notice(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: 3, limit: UPDATE_LIMIT - 1 }, |_: Level| {})
+                                        }
+                                    }
+                                }
+                            }
+                            i += 1
+                        }
+                    }
+                    if fall_n > 0 {
+                        if not self.block_ticks.schedule_same_chunk(k, fall_buf, fall_n) {
+                            for fi in 0..fall_n {
+                                self.unloaded_tick(fall_buf[fi].x, fall_buf[fi].y, fall_buf[fi].z)
+                            }
+                        } else {
+                            self.mark_post_settled_dirty(k)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+        if self_delay > 0 {
+            self.schedule_block_tick(block, x, y, z, self_delay, 0)
+        }
+        self.update_neighbours_and_shapes_fast_with_notice(f, state, x, y, z, old_block, 3, UPDATE_LIMIT - 1, li, k, |_: Level| {})
+        return true
+    }
+
     fn set_block_limited_with_notice<F: FnMut(Level)>(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32, notify: F) -> bool {
         self.note_pos_mutated(BlockPos { x: x, y: y, z: z }.pack())
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
@@ -30752,6 +31489,17 @@ impl Level {
         if not fast_live and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.table != none and self.read_cache_hit(k, READ_FULL, true) {
             li = self.columns.rtick_live_idx
             fast_live = true
+        }
+        if not fast_live and self.table != none and self.opened and self.region == none and not self.peeking {
+            if let idx = self.columns.live_idx_get(k) {
+                if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                    if not self.read_cache_hit(k, READ_FULL, true) {
+                        self.read_cache_miss(k, READ_FULL, true, true)
+                    }
+                    li = idx
+                    fast_live = true
+                }
+            }
         }
         if not fast_live {
             // `getChunkAt` on the server's thread: where the chunk isn't one of the 4 it last asked
@@ -30814,10 +31562,14 @@ impl Level {
                 }
             }
         }
-        if self.refresh_rtick_live(k, li) {
-            self.mark_terrain_dirty(k)
+        if self.columns.hopper_batch == none {
+            self.columns.refresh_rtick_live_no_hopper(k, li)
+        } else {
+            if self.refresh_rtick_live(k, li) {
+                self.mark_terrain_dirty(k)
+            }
+            self.prime_read_cache(x, z)
         }
-        self.prime_read_cache(x, z)
         if exp_ci < 9 {
             let tbit = 1u32 << u32.wrap(exp_ci)
             if (self.exp_cache.touched_mask & tbit) == 0u32 {
@@ -30869,32 +31621,30 @@ impl Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
-        if hooks_ran {
+        if hooks_ran or (state != AIR_STATE and f.is_air(state)) {
             let here = self.block_state(x, y, z) ?? state
-            if f.block(here) != block {
-                self.uncovered_since(x, y, z, old)
-                return false
-            }
-        } else if state != AIR_STATE {
-            let here = self.columns.live_chunks[li].block(x & 15, y, z & 15)
             if f.block(here) != block {
                 self.uncovered_since(x, y, z, old)
                 return false
             }
         }
         if flags & UPDATE_SKIP_ON_PLACE == 0 and not f.is_plain_place(block) and not (old_block == block and f.place_ignores_same_block(block)) {
-            hooks_ran = true
-            match on_place(shared.value, mut self, state, x, y, z, old, moved, notify) {
-                ok => {},
-                err(thrown) => self.report(thrown.message),
+            if f.is_falling_place(block) {
+                self.schedule_block_tick(block, x, y, z, if block == f.ids.dragon_egg { 5 } else { 2 }, 0)
+            } else {
+                hooks_ran = true
+                match on_place(shared.value, mut self, state, x, y, z, old, moved, notify) {
+                    ok => {},
+                    err(thrown) => self.report(thrown.message),
+                }
             }
         }
         if flags & UPDATE_SKIP_ON_PLACE == 0 { self.ask_block(f, BLOCK_PLACE, state, x, y, z, old, moved) }
-        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }) == block {
+        if f.has_block_entity(state) and f.block(if hooks_ran or (state != AIR_STATE and f.is_air(state)) { self.block_state(x, y, z) ?? state } else { state }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
             hooks_ran = true
         }
-        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }
+        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else { state }
         if now != state {
             self.uncovered_since(x, y, z, old)
             return true
@@ -31623,6 +32373,16 @@ impl CollisionBlocks for Level {
         let cx = x >> 4
         let cz = z >> 4
         let k = pack_chunk(cx, cz)
+        if self.post_center == none and self.terrain == none and self.region == none and self.columns.read_ok and self.columns.read_key == k {
+            if y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
+                if not self.peeking and self.sections != 0 and not self.read_cache_hit(k, READ_FULL, true) {
+                    if in_valid_across(x, z) {
+                        self.read_cache_miss(k, READ_FULL, true, true)
+                    }
+                }
+                return some(self.columns.live_chunks[self.columns.read_idx].block(x & 15, y, z & 15))
+            }
+        }
         if let center = self.post_center {
             if center == k {
                 return self.own_state(k, x, y, z)
@@ -32301,6 +33061,107 @@ impl EntityTicking for Level {
 
     fn prime_chunk(mut self, chunk_x: i32, chunk_z: i32) {
         self.cache_chunk_for_reads(pack_chunk(chunk_x, chunk_z))
+    }
+
+    fn prime_ticking_entity_chunk(mut self, chunk_x: i32, chunk_z: i32) -> bool {
+        let k = pack_chunk(chunk_x, chunk_z)
+        if self.etick_cache_tick != self.game_time {
+            self.etick_cache_tick = self.game_time
+            self.etick_cache_v = [0u8; 256]
+        }
+        let slot = usize.wrap(((chunk_x * 31) ^ chunk_z) & 255)
+        var ticks = false
+        if self.etick_cache_v[slot] != 0u8 and self.etick_cache_k[slot] == k {
+            ticks = self.etick_cache_v[slot] == 2u8
+        } else {
+            ticks = self.entity_listed.contains(k) and self.dm.in_entity_ticking_range(k)
+            self.etick_cache_k[slot] = k
+            self.etick_cache_v[slot] = if ticks { 2u8 } else { 1u8 }
+        }
+        if not ticks {
+            return false
+        }
+        if self.terrain == none and self.columns.read_ok and self.columns.read_key == k {
+            return true
+        }
+        if self.terrain == none and self.opened {
+            if let li = self.columns.live_idx_get(k) {
+                if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                    self.columns.read_key = k
+                    self.columns.read_idx = li
+                    self.columns.read_ok = true
+                    return true
+                }
+            }
+        }
+        self.cache_chunk_for_reads(k)
+        return true
+    }
+
+    fn fast_land_block(mut self, f: Facts, x: i32, y: i32, z: i32, state: u32) -> (bool, bool) {
+        var placed = false
+        let block = f.block(state)
+        if state != AIR_STATE and not self.exp_cache.valid and self.xray == none and self.columns.hopper_batch == none and self.table != none and self.opened and self.region == none and not self.peeking and self.post_center == none and y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 and f.is_falling_place(block) and not f.is_plain_place(block) and not f.has_block_entity(state) and f.poi(state) == f.poi(AIR_STATE) and f.block_callbacks(block) == 0 and block != f.ids.redstone_wire and not f.has_analog_output(block) {
+            let k = pack_chunk(x >> 4, z >> 4)
+            var li_opt: usize? = none
+            if self.columns.read_ok and self.columns.read_key == k {
+                li_opt = some(self.columns.read_idx)
+            } else if let idx = self.columns.live_idx_get(k) {
+                if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                    li_opt = some(idx)
+                }
+            }
+            if let li = li_opt {
+                if not self.read_cache_hit(k, READ_FULL, true) {
+                    self.read_cache_miss(k, READ_FULL, true, true)
+                }
+                if self.columns.live_chunks[li].block(x & 15, y, z & 15) == AIR_STATE {
+                    let delay = if block == f.ids.dragon_egg { 5 } else { 2 }
+                    placed = self.set_plain_falling_block_fast(f, x, y, z, li, k, state, delay)
+                } else {
+                    placed = self.set_block_limited(x, y, z, state, 3, UPDATE_LIMIT)
+                }
+            } else {
+                placed = self.set_block_limited(x, y, z, state, 3, UPDATE_LIMIT)
+            }
+        } else {
+            placed = self.set_block_limited(x, y, z, state, 3, UPDATE_LIMIT)
+        }
+        if not placed {
+            return (false, false)
+        }
+        let dirty = self.has_drops() or self.has_events() or not self.queue.is_empty()
+        return (true, dirty)
+    }
+
+    fn collision_column_fast(self, bx: i32, bz: i32, y_hi: i32, y_lo: i32) -> (i32, u32) {
+        if self.terrain != none or self.post_center != none or self.region != none or not self.opened {
+            return (i32.MAX, 0u32)
+        }
+        let cx = bx >> 4
+        let cz = bz >> 4
+        let k = pack_chunk(cx, cz)
+        var li: usize? = none
+        if self.columns.read_ok and self.columns.read_key == k {
+            li = some(self.columns.read_idx)
+        } else if self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k {
+            li = some(self.columns.rtick_live_idx)
+        } else if let idx = self.columns.live_idx_get(k) {
+            if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                li = some(idx)
+            }
+        }
+        let idx = li else return (i32.MAX, 0u32)
+        if not self.peeking and self.sections != 0 and not self.read_cache_hit(k, READ_FULL, true) {
+            if y_hi >= self.min_section * 16 and y_hi < (self.min_section + self.sections) * 16 and in_valid_across(bx, bz) {
+                self.read_cache_miss(k, READ_FULL, true, true)
+            }
+        }
+        return self.columns.live_chunks[idx].column_first_non_air(bx & 15, bz & 15, y_hi, y_lo)
+    }
+
+    fn item_streak_clean(self) -> bool {
+        return not self.has_events() and self.entity_hearings.is_empty() and self.queue.is_empty()
     }
 }
 
@@ -35375,8 +36236,42 @@ impl Level {
         return self.state_here(x, y, z)
     }
 
+    pub fn state_here_fast(self, x: i32, y: i32, z: i32, last_k: mut i64, last_li: mut usize, has_last: mut bool) -> u32 {
+        if self.region == none and not self.peeking and self.terrain == none and self.post_center == none and self.opened and y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
+            let k = pack_chunk(x >> 4, z >> 4)
+            if has_last and k == last_k {
+                return self.columns.live_chunks[last_li].block(x & 15, y, z & 15)
+            }
+            if let li = self.columns.live_idx_get(k) {
+                if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                    last_k = k
+                    last_li = li
+                    has_last = true
+                    return self.columns.live_chunks[li].block(x & 15, y, z & 15)
+                }
+            }
+        }
+        return self.state_here(x, y, z) ?? 0
+    }
+
     pub fn explosion_live_state(mut self, x: i32, y: i32, z: i32, last_ci: mut usize) -> u32 {
         if not self.exp_cache.valid {
+            if self.region == none and not self.peeking and self.terrain == none and self.post_center == none and self.opened and y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
+                let k = pack_chunk(x >> 4, z >> 4)
+                if self.columns.read_ok and self.columns.read_key == k {
+                    self.touch_full_chunk(k)
+                    return self.columns.live_chunks[self.columns.read_idx].block(x & 15, y, z & 15)
+                }
+                if let li = self.columns.live_idx_get(k) {
+                    if (self.columns.cf_get(k) & CF_FULL) != 0u8 {
+                        self.columns.read_key = k
+                        self.columns.read_idx = li
+                        self.columns.read_ok = true
+                        self.touch_full_chunk(k)
+                        return self.columns.live_chunks[li].block(x & 15, y, z & 15)
+                    }
+                }
+            }
             return match self.state(self.env!.value.facts, x, y, z) {
                 ok(s) => s,
                 err(thrown) => {

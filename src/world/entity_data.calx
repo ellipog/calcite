@@ -343,6 +343,8 @@ pub struct EntityData {
     touched: u64 = 0u64
     fast_mask: u16 = 0u16
     dirty: bool = false
+    pub lazy_falling: bool = false
+    c_place8_dirty: bool = false
     c_byte0: i8 = 0i8
     c_bool4: bool = false
     c_bool5: bool = false
@@ -378,6 +380,16 @@ impl EntityData {
     pub fn equals_for_check(self, other: EntityData) -> bool {
         if self.dirty != other.dirty {
             return false
+        }
+        if self.lazy_falling or other.lazy_falling {
+            if self.lazy_falling and other.lazy_falling {
+                return self.c_place8_dirty == other.c_place8_dirty and self.c_num12 == other.c_num12 and self.c_num13 == other.c_num13 and self.c_num16 == other.c_num16
+            }
+            var a = self.copy()
+            var b = other.copy()
+            a.materialize_falling()
+            b.materialize_falling()
+            return a.equals_for_check(b)
         }
         return self.items.view(|a: List<Item>| other.items.view(|b: List<Item>| {
             var eq = a.len() == b.len()
@@ -501,8 +513,36 @@ impl EntityData {
         }
     }
 
+    fn materialize_falling(mut self) {
+        if not self.lazy_falling {
+            return
+        }
+        let px = self.c_num12
+        let py = self.c_num13
+        let pz = self.c_num16
+        let p_dirty = self.c_place8_dirty
+        self.lazy_falling = false
+        self.c_place8_dirty = false
+        self.c_num12 = 0
+        self.c_num13 = 0
+        self.c_num16 = 0
+        var xs = List<Item>()
+        xs.reserve(9usize)
+        xs.push(Item { serializer: BYTE, value: Value.Byte(0i8), initial: Value.Byte(0i8) })
+        xs.push(Item { serializer: INT, value: Value.Number(300), initial: Value.Number(300) })
+        xs.push(Item { serializer: OPTIONAL_COMPONENT, value: Value.Empty, initial: Value.Empty })
+        xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+        xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+        xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+        xs.push(Item { serializer: POSE, value: Value.Number(STANDING), initial: Value.Number(STANDING) })
+        xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+        xs.push(Item { serializer: BLOCK_POS, value: Value.Place(px, py, pz), initial: Value.Place(0, 0, 0), dirty: p_dirty })
+        self.items.put_own(xs)
+    }
+
     /// `define`: the next value, its ID the count before it, as it starts, not changed.
     pub fn define(mut self, serializer: i32, value: own Value) {
+        self.materialize_falling()
         var xs = self.items.take_own()
         let id = xs.len()
         self.cache_fast(id, value)
@@ -513,6 +553,7 @@ impl EntityData {
     /// The value `id` defined again as `value`, what it was defined as too and not changed, as a
     /// type whose value is drawn as it's defined defines it, a zombie villager its villager data.
     pub fn redefine(mut self, id: usize, value: own Value) {
+        self.materialize_falling()
         self.cache_fast(id, value)
         var xs = self.items.take_own()
         xs[id].value = value.copy()
@@ -523,8 +564,15 @@ impl EntityData {
     /// The first `n` of `from`'s values taken as they are, each as `from` had it, dirty or not
     /// (CAL-200), as a trident read as an arrow keeps what an arrow and a trident share.
     pub fn take_first(mut self, from: EntityData, n: usize) {
+        self.materialize_falling()
         var xs = self.items.take_own()
-        let src = from.items.copy_list()
+        let src = if from.lazy_falling {
+            var fc = from.copy()
+            fc.materialize_falling()
+            fc.items.copy_list()
+        } else {
+            from.items.copy_list()
+        }
         for i in 0..n {
             self.cache_fast(i, src[i].value)
             xs[i].value = src[i].value.copy()
@@ -538,7 +586,14 @@ impl EntityData {
     /// Each of `to`'s values `set` on it, those of an entity of the same type, so only those that
     /// differ are changed, as a plugin's fake entity changed shows them (CAL-2075).
     pub fn set_all(mut self, to: EntityData) {
-        let src = to.items.copy_list()
+        self.materialize_falling()
+        let src = if to.lazy_falling {
+            var tc = to.copy()
+            tc.materialize_falling()
+            tc.items.copy_list()
+        } else {
+            to.items.copy_list()
+        }
         let n = self.items.len().min(src.len())
         for i in 0..n { self.set(i, src[i].value.copy()) }
     }
@@ -624,6 +679,23 @@ impl EntityData {
                 }
             }
         }
+        if self.lazy_falling {
+            if id == FALLING_START {
+                if let Value.Place(x, y, z) = value {
+                    if x == self.c_num12 and y == self.c_num13 and z == self.c_num16 {
+                        return
+                    }
+                    self.c_num12 = x
+                    self.c_num13 = y
+                    self.c_num16 = z
+                    self.c_place8_dirty = true
+                    self.touched |= touched_bit(FALLING_START)
+                    self.dirty = true
+                    return
+                }
+            }
+            self.materialize_falling()
+        }
         let unchanged = self.items.view(|xs: List<Item>| same(xs[id].value, value))
         if unchanged {
             return
@@ -640,6 +712,12 @@ impl EntityData {
     /// The values changed since they were last sent but back as they were defined, by ID: what
     /// the entity's data, saved and read again, wouldn't have as changed (CAL-575).
     pub fn changed_as_defined(self) -> List<i32> {
+        if self.lazy_falling {
+            if self.c_place8_dirty and self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0 {
+                return [i32.wrap(FALLING_START)]
+            }
+            return List<i32>()
+        }
         return self.items.view(|xs: List<Item>| {
             var out = List<i32>()
             for i in 0..xs.len() {
@@ -653,6 +731,14 @@ impl EntityData {
 
     /// The value `id` marked changed as it is, as one `changed_as_defined` gave (CAL-575).
     pub fn mark_changed(mut self, id: usize) {
+        if self.lazy_falling {
+            if id == FALLING_START {
+                self.c_place8_dirty = true
+                self.dirty = true
+                return
+            }
+            self.materialize_falling()
+        }
         if id < self.items.len() {
             var xs = self.items.take_own()
             xs[id].dirty = true
@@ -664,6 +750,7 @@ impl EntityData {
     /// `set(id, value, true)`, forced (CAL-484): the value `id` made `value` and changed whether
     /// or not that's what it was, as a display's interpolation delay is set.
     pub fn force(mut self, id: usize, value: own Value) {
+        self.materialize_falling()
         self.cache_fast(id, value)
         var xs = self.items.take_own()
         xs[id].value = value
@@ -913,6 +1000,12 @@ impl EntityData {
 
     /// Whether the value `id` is what it was defined as, `isSetToDefault`.
     pub fn is_default(self, id: usize) -> bool {
+        if self.lazy_falling {
+            if id == FALLING_START {
+                return self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0
+            }
+            return true
+        }
         return self.items.view(|xs: List<Item>| same(xs[id].value, xs[id].initial))
     }
 
@@ -923,6 +1016,11 @@ impl EntityData {
 
     pub fn clear_dirty(mut self) {
         if not self.dirty {
+            return
+        }
+        if self.lazy_falling {
+            self.c_place8_dirty = false
+            self.dirty = false
             return
         }
         var xs = self.items.take_own()
@@ -959,6 +1057,16 @@ impl EntityData {
     pub fn pack_dirty(mut self) -> List<u8>? {
         if not self.dirty {
             return none
+        }
+        if self.lazy_falling {
+            self.c_place8_dirty = false
+            self.dirty = false
+            var w = Writer.new()
+            w.u8(u8.wrap(FALLING_START))
+            w.varint(BLOCK_POS)
+            w.i64(((i64(self.c_num12) & 67108863i64) << 38) | ((i64(self.c_num16) & 67108863i64) << 12) | (i64(self.c_num13) & 4095i64))
+            w.u8(255u8)
+            return some(w.into_bytes())
         }
         var xs = self.items.take_own()
         var w = Writer.new()
@@ -1008,6 +1116,17 @@ impl EntityData {
     /// writes them, in ID order, which an entity's pairing sends; none where they all are. They
     /// stay as changed as they were.
     pub fn pack_non_default(self) -> List<u8>? {
+        if self.lazy_falling {
+            if self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0 {
+                return none
+            }
+            var w = Writer.new()
+            w.u8(u8.wrap(FALLING_START))
+            w.varint(BLOCK_POS)
+            w.i64(((i64(self.c_num12) & 67108863i64) << 38) | ((i64(self.c_num16) & 67108863i64) << 12) | (i64(self.c_num13) & 4095i64))
+            w.u8(255u8)
+            return some(w.into_bytes())
+        }
         let touched = self.touched
         return self.items.view(|xs: List<Item>| {
             var w = Writer.new()
@@ -2028,10 +2147,24 @@ pub fn tnt_data(state: u32) -> EntityData {
 /// A falling block's values (CAL-243): `Entity`'s, then where it began, the world's origin until
 /// it's set, `DATA_START_POS`.
 pub fn falling_block_data() -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    d.define(BLOCK_POS, Value.Place(0, 0, 0))
-    return d
+    return falling_block_data_at(0, 0, 0)
+}
+
+/// A falling block's values initialized directly at `(x, y, z)` without allocating the 9-item
+/// table unless another synced field is written.
+pub fn falling_block_data_at(x: i32, y: i32, z: i32) -> EntityData {
+    let changed = x != 0 or y != 0 or z != 0
+    return EntityData {
+        touched: if changed { touched_bit(FALLING_START) } else { 0u64 },
+        fast_mask: 1u16 | 2u16 | 4u16 | 128u16 | 256u16 | 512u16,
+        dirty: changed,
+        lazy_falling: true,
+        c_place8_dirty: changed,
+        c_num1: 300,
+        c_num12: x,
+        c_num13: y,
+        c_num16: z,
+    }
 }
 
 /// A boat's values (CAL-315): `Entity`'s, then `VehicleEntity`'s, how long it's shown hurt, the
