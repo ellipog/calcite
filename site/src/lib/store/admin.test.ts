@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
+import { STORE_NB } from '@/lib/i18n/store-nb';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
@@ -16,6 +17,22 @@ import type { Shelf, StoreEvent } from './listing';
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
 test('sign-in carries the localized Studio path', () => {
 	assert.equal(signInTo('/ja/store/studio/performance'), '/api/v1/sign-in?return_to=%2Fja%2Fstore%2Fstudio%2Fperformance');
+});
+
+test('directory requests use the selected page language for error messages', async () => {
+	const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	Object.defineProperty(globalThis, 'document', { configurable: true, value: { documentElement: { lang: 'nb-NO' } } });
+	try {
+		globalThis.fetch = (async (_url: string, init: RequestInit) => {
+			assert.equal(new Headers(init.headers).get('Accept-Language'), 'nb-NO');
+			return Response.json({ error: 'denied', message: 'Ingen tilgang.' }, { status: 403 });
+		}) as typeof fetch;
+		await assert.rejects(api('GET', '/admin/pending'), { message: 'Ingen tilgang.' });
+		await assert.rejects(api('POST', '/admin/reviews/abc', 'tok'), { message: 'Ingen tilgang.' });
+	} finally {
+		if (original) Object.defineProperty(globalThis, 'document', original);
+		else Reflect.deleteProperty(globalThis, 'document');
+	}
 });
 
 test('pending media pages and review decisions use the admin API', async () => {
@@ -44,7 +61,7 @@ test('event labels come from the dictionary, unknown types show as sent', () => 
 });
 
 test('every dictionary labels every event type', () => {
-	for (const d of [STORE_EN, STORE_ZH, STORE_JA, STORE_ES, STORE_PT] as StoreDict[]) {
+	for (const d of [STORE_EN, STORE_ZH, STORE_JA, STORE_ES, STORE_PT, STORE_NB] as StoreDict[]) {
 		for (const t of EVENT_TYPES) assert.ok(d.admin.types[t], t);
 	}
 });
@@ -58,6 +75,7 @@ test('a delivery reads as a failed connection, its status, or queued', () => {
 
 test('times show in UTC', () => {
 	assert.equal(utc('en-US', 0), 'Jan 1, 1970, 00:00 UTC');
+	assert.match(utc('nb-NO', 1797238800), /^14\. des\. 2026.*09:00 UTC$/);
 	assert.match(utc('en-US', 1797238800), /^Dec 14, 2026, 09:00 UTC$/);
 });
 
@@ -72,6 +90,7 @@ test('shelf checks catch each limit', () => {
 	assert.deepEqual(shelfProblems([shelf({ items: [] })]), [{ kind: 'items', shelf: 0, max: 24 }]);
 	for (const id of ['', '1top', 'Top', 'top_x', 'a'.repeat(41), 'top x']) assert.deepEqual(shelfProblems([shelf({ id })]), [{ kind: 'id', shelf: 0 }], id);
 	assert.deepEqual(shelfProblems([shelf(), shelf()]), [{ kind: 'duplicateId', shelf: 1, id: 'plugins-top' }]);
+	assert.deepEqual(shelfProblems([shelf({ title: { ...title('Top'), nb: 'x'.repeat(81) } })]), [{ kind: 'title', shelf: 0, locale: 'nb' }]);
 	assert.deepEqual(shelfProblems([shelf({ title: { ...title('Top'), ja: '' } })]), [{ kind: 'title', shelf: 0, locale: 'ja' }]);
 	assert.deepEqual(shelfProblems([shelf({ title: { ...title('Top'), es: 'x'.repeat(81) } })]), [{ kind: 'title', shelf: 0, locale: 'es' }]);
 	assert.deepEqual(shelfProblems([shelf({ title: { ...title('Top'), zh: '字'.repeat(80) } })]), [], 'characters, not bytes');
@@ -100,6 +119,7 @@ test('event checks catch each limit', () => {
 	assert.deepEqual(eventProblems(jam({ art: 'http://media.example.invalid/x.webp' })), [{ kind: 'art' }]);
 	assert.deepEqual(eventProblems(jam({ entries: [] })), [{ kind: 'items', max: 24 }]);
 	assert.deepEqual(eventProblems(jam({ entries: ['a', 'a'] })), [{ kind: 'duplicateItem', item: 'a' }]);
+	assert.deepEqual(eventProblems(jam({ title: { ...title('Jam'), nb: '' } })), [{ kind: 'title', locale: 'nb' }]);
 	assert.deepEqual(eventProblems(jam({ title: { ...title('Jam'), pt: '' } })), [{ kind: 'title', locale: 'pt' }]);
 	assert.deepEqual(eventLines(STORE_EN, eventProblems(jam({ ends: '2026-11-30', entries: [] }))), ['Event: give a start and an end on or after it', 'Event: 1 to 24 plugins']);
 });
