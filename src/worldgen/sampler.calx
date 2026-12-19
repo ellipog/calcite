@@ -301,6 +301,7 @@ pub struct Program {
     grid_deps_must: List<u64> = List<u64>()
     grid_id_of: List<i16> = List<i16>()
     grid_count: usize = 0usize
+    cache_count: usize = 0usize
     // Flat immutable cubic spline tables synced from `curves` for zero-dispatch C evaluation.
     flat_c_coord: List<i32> = List<i32>()
     flat_c_sampler: List<u32> = List<u32>()
@@ -1085,6 +1086,9 @@ impl Program {
             fl = fl | FLAG_CHOICE_CONST_HIGH
         }
         if let Sampler.Caching { id, .. } = s {
+            if id + 1usize > self.cache_count {
+                self.cache_count = id + 1usize
+            }
             if (fl & (FLAG_XZ_ONLY | FLAG_CAN_THROW | FLAG_POINT_DIFFERS)) == FLAG_XZ_ONLY {
                 if id < 64usize {
                     cdeps = cdeps | (1u64 << u64(id))
@@ -1773,6 +1777,9 @@ struct Cell {
     filled: bool
     xz_only: bool = false
     volume: Volume
+    orig_min_y: i32 = 0
+    orig_size_y: i32 = 0
+    orig_step_y: i32 = 1
     buffer: List<f32>
     key: i64
     value: f32
@@ -1899,6 +1906,8 @@ pub struct Context {
     pt2d_ver: u32 = 1u32
     c_cell_ptrs: List<usize> = List<usize>()
     c_cell_vols: List<i32> = List<i32>()
+    c_cell_keys: List<i64> = List<i64>()
+    c_cell_vals: List<f32> = List<f32>()
     c_grid_meta: List<i32> = List<i32>()
     c_grid_ptrs: List<usize> = List<usize>()
     c_grid_cval: List<f32> = List<f32>()
@@ -1974,6 +1983,8 @@ impl Context {
         self.transient_3d_cache = false
         self.c_cell_ptrs.clear()
         self.c_cell_vols.clear()
+        self.c_cell_keys.clear()
+        self.c_cell_vals.clear()
         self.c_grid_meta.clear()
         self.c_grid_ptrs.clear()
         self.c_grid_cval.clear()
@@ -2042,13 +2053,19 @@ impl Context {
         self.c_grid_cval.push(self.grids[gi].const_val)
     }
 
-    fn update_c_cell(mut self, id: usize) {
-        while self.c_cell_ptrs.len() <= id {
+    fn ensure_c_cells(mut self, count: usize) {
+        while self.c_cell_ptrs.len() < count {
             self.c_cell_ptrs.push(0usize)
-            for _ in 0..20 {
+            self.c_cell_keys.push(0i64)
+            self.c_cell_vals.push(f32.NAN)
+            for _ in 0..24 {
                 self.c_cell_vols.push(0)
             }
         }
+    }
+
+    fn update_c_cell(mut self, id: usize) {
+        self.ensure_c_cells(id + 1usize)
         let has_w = self.cells[id].whole != none
         if has_w {
             self.any_cell_whole = true
@@ -2056,7 +2073,7 @@ impl Context {
         let xz = self.cells[id].xz_only
         let filled = self.cells[id].filled
         let cflags = (if xz { 1 } else { 0 }) | (if has_w { 2 } else { 0 })
-        let base = id * 20usize
+        let base = id * 24usize
         if filled {
             self.c_cell_ptrs[id] = unsafe { (self.cells[id].buffer.as_ptr()).addr() }
             let cv = self.cells[id].volume
@@ -2070,6 +2087,9 @@ impl Context {
             self.c_cell_vols[base + 7usize] = cv.step_y
             self.c_cell_vols[base + 8usize] = cv.step_z
             self.c_cell_vols[base + 9usize] = cflags
+            self.c_cell_vols[base + 19usize] = self.cells[id].orig_min_y
+            self.c_cell_vols[base + 20usize] = self.cells[id].orig_size_y
+            self.c_cell_vols[base + 21usize] = self.cells[id].orig_step_y
         } else {
             self.c_cell_ptrs[id] = 0usize
             self.c_cell_vols[base + 9usize] = cflags
@@ -2240,6 +2260,7 @@ impl Context {
                 whole: none,
             })
         }
+        self.ensure_c_cells(id + 1usize)
     }
 }
 
@@ -3195,7 +3216,10 @@ fn ensure_c_prog(p: Program, ctx: mut Context) {
 pub fn prep_pt_for_aquifer(p: Program, ctx: mut Context, s: usize) -> (bool, u32) {
     let fl = p.flags[s]
     if not ctx.in_pt_bail and (fl & FLAG_C_PT) != 0 and ctx_dep_ok(ctx, fl) {
-        let need_cells = ctx.cached and (fl & FLAG_HAS_CACHE) != 0 and ctx.any_cell_vol
+        let need_cells = ctx.cached and (fl & FLAG_HAS_CACHE) != 0
+        if need_cells {
+            ctx.ensure_c_cells(p.cache_count)
+        }
         ensure_c_prog(p, mut ctx)
         let n_cells = if need_cells { u32.wrap(ctx.c_cell_ptrs.len()) } else { 0u32 }
         return (true, n_cells)
@@ -3208,15 +3232,19 @@ pub fn prep_pt_for_aquifer(p: Program, ctx: mut Context, s: usize) -> (bool, u32
 pub fn sample_pt_aquifer(ctx: mut Context, barrier_s: u32, n_cells: u32, bx: i32, by: i32, bz: i32) -> (bool, f32) {
     let empty_ptr: [usize; 1] = [0usize]
     let empty_vol: [i32; 1] = [0]
+    var empty_key: [i64; 1] = [0i64]
+    var empty_val: [f32; 1] = [f32.NAN]
     var bailed = [0]
     let val = unsafe {
         let cptr = if n_cells > 0u32 { ctx.c_cell_ptrs.as_ptr() } else { empty_ptr.as_ptr() }
         let cvol = if n_cells > 0u32 { ctx.c_cell_vols.as_ptr() } else { empty_vol.as_ptr() }
+        let ckey = if n_cells > 0u32 { ctx.c_cell_keys.as_mut_ptr() } else { empty_key.as_mut_ptr() }
+        let cval = if n_cells > 0u32 { ctx.c_cell_vals.as_mut_ptr() } else { empty_val.as_mut_ptr() }
         sample_pt_fast(
             ctx.prog_handle, mut ctx.eval_scratch,
             ctx.pt2d_slots.as_mut_ptr(), ctx.dag_gen, ctx.pt2d_ver,
             ctx.pt2d_sh_gen.as_mut_ptr(), ctx.pt2d_sh_x.as_mut_ptr(), ctx.pt2d_sh_z.as_mut_ptr(), ctx.pt2d_sh_val.as_mut_ptr(),
-            cptr, cvol, n_cells,
+            cptr, cvol, ckey, cval, n_cells,
             if ctx.exact_zero_sign { 1 } else { 0 }, if ctx.cached { 1 } else { 0 },
             barrier_s, bx, by, bz, bailed.as_mut_ptr()
         )
@@ -3234,20 +3262,27 @@ pub fn sample5_2d(p: Program, ctx: mut Context, s0: usize, s1: usize, s2: usize,
     let all_fl = fl0 & fl1 & fl2 & fl3 & fl4
     let any_fl = fl0 | fl1 | fl2 | fl3 | fl4
     if not ctx.in_pt_bail and (all_fl & FLAG_C_PT) != 0 and ctx_dep_ok(ctx, any_fl) {
-        let need_cells = ctx.cached and (any_fl & FLAG_HAS_CACHE) != 0 and ctx.any_cell_vol
+        let need_cells = ctx.cached and (any_fl & FLAG_HAS_CACHE) != 0
+        if need_cells {
+            ctx.ensure_c_cells(p.cache_count)
+        }
         ensure_c_prog(p, mut ctx)
         let empty_ptr: [usize; 1] = [0usize]
         let empty_vol: [i32; 1] = [0]
+        var empty_key: [i64; 1] = [0i64]
+        var empty_val: [f32; 1] = [f32.NAN]
         var out5: [f32; 5] = [0.0f32; 5]
         let n_cells = if need_cells { u32.wrap(ctx.c_cell_ptrs.len()) } else { 0u32 }
         let bailed = unsafe {
             let cptr = if n_cells > 0u32 { ctx.c_cell_ptrs.as_ptr() } else { empty_ptr.as_ptr() }
             let cvol = if n_cells > 0u32 { ctx.c_cell_vols.as_ptr() } else { empty_vol.as_ptr() }
+            let ckey = if n_cells > 0u32 { ctx.c_cell_keys.as_mut_ptr() } else { empty_key.as_mut_ptr() }
+            let cval = if n_cells > 0u32 { ctx.c_cell_vals.as_mut_ptr() } else { empty_val.as_mut_ptr() }
             sample_pt5_2d_fast(
                 ctx.prog_handle, mut ctx.eval_scratch,
                 ctx.pt2d_slots.as_mut_ptr(), ctx.dag_gen, ctx.pt2d_ver,
                 ctx.pt2d_sh_gen.as_mut_ptr(), ctx.pt2d_sh_x.as_mut_ptr(), ctx.pt2d_sh_z.as_mut_ptr(), ctx.pt2d_sh_val.as_mut_ptr(),
-                cptr, cvol, n_cells,
+                cptr, cvol, ckey, cval, n_cells,
                 if ctx.exact_zero_sign { 1 } else { 0 },
                 if ctx.cached { 1 } else { 0 },
                 u32.wrap(s0), u32.wrap(s1), u32.wrap(s2), u32.wrap(s3), u32.wrap(s4),
@@ -3271,20 +3306,27 @@ pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32)
     let fl = p.flags[s]
     let ctx_ok = ctx_dep_ok(ctx, fl)
     if not ctx.in_pt_bail and (fl & FLAG_C_PT) != 0 and ctx_ok {
-        let need_cells = ctx.cached and (fl & FLAG_HAS_CACHE) != 0 and ctx.any_cell_vol
+        let need_cells = ctx.cached and (fl & FLAG_HAS_CACHE) != 0
+        if need_cells {
+            ctx.ensure_c_cells(p.cache_count)
+        }
         ensure_c_prog(p, mut ctx)
         let empty_ptr: [usize; 1] = [0usize]
         let empty_vol: [i32; 1] = [0]
+        var empty_key: [i64; 1] = [0i64]
+        var empty_val: [f32; 1] = [f32.NAN]
         var bailed: [i32; 1] = [0]
         let n_cells = if need_cells { u32.wrap(ctx.c_cell_ptrs.len()) } else { 0u32 }
         let res = unsafe {
             let cptr = if n_cells > 0u32 { ctx.c_cell_ptrs.as_ptr() } else { empty_ptr.as_ptr() }
             let cvol = if n_cells > 0u32 { ctx.c_cell_vols.as_ptr() } else { empty_vol.as_ptr() }
+            let ckey = if n_cells > 0u32 { ctx.c_cell_keys.as_mut_ptr() } else { empty_key.as_mut_ptr() }
+            let cval = if n_cells > 0u32 { ctx.c_cell_vals.as_mut_ptr() } else { empty_val.as_mut_ptr() }
             sample_pt_fast(
                 ctx.prog_handle, mut ctx.eval_scratch,
                 ctx.pt2d_slots.as_mut_ptr(), ctx.dag_gen, ctx.pt2d_ver,
                 ctx.pt2d_sh_gen.as_mut_ptr(), ctx.pt2d_sh_x.as_mut_ptr(), ctx.pt2d_sh_z.as_mut_ptr(), ctx.pt2d_sh_val.as_mut_ptr(),
-                cptr, cvol, n_cells,
+                cptr, cvol, ckey, cval, n_cells,
                 if ctx.exact_zero_sign { 1 } else { 0 },
                 if ctx.cached { 1 } else { 0 },
                 u32.wrap(s), bx, by, bz,
@@ -3306,7 +3348,7 @@ pub fn sample(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32)
             },
         }
     }
-    let allow_pt2d = (fl & (FLAG_XZ_ONLY | FLAG_CAN_THROW)) == FLAG_XZ_ONLY and ctx_ok and ((fl & FLAG_HAS_CACHE) == 0 or not ctx.cached or not ctx.any_cell_vol or (fl & FLAG_POINT_DIFFERS) == 0)
+    let allow_pt2d = (fl & (FLAG_XZ_ONLY | FLAG_CAN_THROW)) == FLAG_XZ_ONLY and ctx_ok and ((fl & FLAG_HAS_CACHE) == 0 or not ctx.cached)
     if allow_pt2d and ctx.q2d_base != 0usize and ((bx | bz) & 3) == 0 and (fl & FLAG_POINT_DIFFERS) == 0 {
         var qtid = -1
         if let q = ctx.q2d {
@@ -3577,15 +3619,20 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                 return try sample(p, mut ctx, input, bx, by, bz)
             }
             ctx.cell(id)
-            let xz_only_key = (p.flags[s] & FLAG_XZ_ONLY) != 0 and not ctx.cells[id].filled and ctx.cells[id].whole == none
-            let key = if xz_only_key { block_key(bx, 0, bz) } else { block_key(bx, by, bz) }
-            let held = ctx.cells[id].value
-            if ctx.cells[id].key == key and not held.is_nan() {
+            let key = block_key(bx, by, bz)
+            let held = ctx.c_cell_vals[id]
+            if ctx.c_cell_keys[id] == key and not held.is_nan() {
                 return held
             }
             if ctx.cells[id].filled {
                 let i = if ctx.cells[id].xz_only {
-                    ctx.cells[id].volume.index_of_block(bx, 0, bz)
+                    let dy = i64(by) - i64(ctx.cells[id].orig_min_y)
+                    let sy = i64(ctx.cells[id].orig_step_y)
+                    if dy >= 0i64 and (dy % sy) == 0i64 and (dy / sy) < i64(ctx.cells[id].orig_size_y) {
+                        ctx.cells[id].volume.index_of_block(bx, 0, bz)
+                    } else {
+                        -1
+                    }
                 } else {
                     ctx.cells[id].volume.index_of_block(bx, by, bz)
                 }
@@ -3606,6 +3653,10 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                     var buf = ctx.take_f32(need)
                     try fill(p, mut ctx, input, mut buf, w)
                     ctx.cells[id].volume = w
+                    ctx.cells[id].orig_min_y = w.min_y
+                    ctx.cells[id].orig_size_y = w.size_y
+                    ctx.cells[id].orig_step_y = w.step_y
+                    ctx.cells[id].xz_only = false
                     resize_f32(mut ctx.cells[id].buffer, need)
                     copy_run(mut ctx.cells[id].buffer, 0, buf, 0, need)
                     ctx.put_f32(buf)
@@ -3617,8 +3668,8 @@ fn sample_body(p: Program, ctx: mut Context, s: usize, bx: i32, by: i32, bz: i32
                 }
             }
             let v = try sample(p, mut ctx, input, bx, by, bz)
-            ctx.cells[id].key = key
-            ctx.cells[id].value = v
+            ctx.c_cell_keys[id] = key
+            ctx.c_cell_vals[id] = v
             return v
         },
         Interpolated { input, xz, ys, xz_inv: _, y_inv: _ } => {
@@ -3668,21 +3719,28 @@ fn find_top(p: Program, ctx: mut Context, density: usize, lower: i32, cell: i32,
     }
     let dfl = p.flags[density]
     let d_ctx_ok = ctx_dep_ok(ctx, dfl)
-    if (dfl & FLAG_C_PT) != 0 and d_ctx_ok and cell > 0 {
-        let need_cells = ctx.cached and (dfl & FLAG_HAS_CACHE) != 0 and ctx.any_cell_vol
+    if (dfl & FLAG_C_PT) != 0 and d_ctx_ok and cell > 0 and (not ctx.cached or not ctx.exact_zero_sign or (dfl & FLAG_HAS_CACHE) == 0) {
+        let need_cells = ctx.cached and (dfl & FLAG_HAS_CACHE) != 0
+        if need_cells {
+            ctx.ensure_c_cells(p.cache_count)
+        }
         ensure_c_prog(p, mut ctx)
         let empty_ptr: [usize; 1] = [0usize]
         let empty_vol: [i32; 1] = [0]
+        var empty_key: [i64; 1] = [0i64]
+        var empty_val: [f32; 1] = [f32.NAN]
         var one_io: [f32; 1] = [upper]
         let n_cells = if need_cells { u32.wrap(ctx.c_cell_ptrs.len()) } else { 0u32 }
         let st = unsafe {
             let cptr = if n_cells > 0u32 { ctx.c_cell_ptrs.as_ptr() } else { empty_ptr.as_ptr() }
             let cvol = if n_cells > 0u32 { ctx.c_cell_vols.as_ptr() } else { empty_vol.as_ptr() }
+            let ckey = if n_cells > 0u32 { ctx.c_cell_keys.as_mut_ptr() } else { empty_key.as_mut_ptr() }
+            let cval = if n_cells > 0u32 { ctx.c_cell_vals.as_mut_ptr() } else { empty_val.as_mut_ptr() }
             find_top_vol_fast(
                 ctx.prog_handle, mut ctx.eval_scratch,
                 ctx.pt2d_slots.as_mut_ptr(), ctx.dag_gen, ctx.pt2d_ver,
                 ctx.pt2d_sh_gen.as_mut_ptr(), ctx.pt2d_sh_x.as_mut_ptr(), ctx.pt2d_sh_z.as_mut_ptr(), ctx.pt2d_sh_val.as_mut_ptr(),
-                cptr, cvol, n_cells,
+                cptr, cvol, ckey, cval, n_cells,
                 if ctx.exact_zero_sign { 1 } else { 0 },
                 if ctx.cached { 1 } else { 0 },
                 u32.wrap(density), lower, cell,
@@ -4133,7 +4191,7 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
         return
     }
     let fl = p.flags[s]
-    let dag_cache_ok = (fl & FLAG_HAS_CACHE) == 0 or ((fl & (FLAG_XZ_ONLY | FLAG_POINT_DIFFERS)) == FLAG_XZ_ONLY)
+    let dag_cache_ok = (fl & FLAG_HAS_CACHE) == 0 or not ctx.cached
     let ctx_no_dep = ctx_dep_ok(ctx, fl)
     let use_dag = ctx.cached and not ctx.xz_memo_on and not ctx.point_scale and p.uses[s] >= 2u16 and p.cost[s] >= 1u32 and dag_cache_ok and (fl & FLAG_CAN_THROW) == 0 and ctx_no_dep and out.len() <= 8192usize
     if use_dag {
@@ -4178,7 +4236,7 @@ pub fn fill(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volum
         }
         return
     }
-    if v.size_y > 1 and (fl & (FLAG_XZ_ONLY | FLAG_CAN_THROW)) == FLAG_XZ_ONLY and p.cost[s] >= 1u32 and ((fl & FLAG_HAS_CACHE) == 0 or (fl & FLAG_POINT_DIFFERS) == 0) {
+    if v.size_y > 1 and (fl & (FLAG_XZ_ONLY | FLAG_CAN_THROW)) == FLAG_XZ_ONLY and p.cost[s] >= 1u32 and ((fl & FLAG_HAS_CACHE) == 0 or not ctx.cached) {
         let cols = usize.wrap(v.size_x * v.size_z)
         let iv = try volume(v.size_x, 1, v.size_z, v.min_x, 0, v.min_z, v.step_x, 1, v.step_z)
         var buf2d = ctx.take_f32(cols)
@@ -5849,19 +5907,30 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                 if ctx.cells[id].filled and ctx.cells[id].xz_only {
                     let cv = ctx.cells[id].volume
                     if cv == v2d {
+                        if ctx.cells[id].orig_min_y != v.min_y or ctx.cells[id].orig_size_y != v.size_y or ctx.cells[id].orig_step_y != v.step_y {
+                            ctx.cells[id].orig_min_y = v.min_y
+                            ctx.cells[id].orig_size_y = v.size_y
+                            ctx.cells[id].orig_step_y = v.step_y
+                            ctx.update_c_cell(id)
+                        }
                         broadcast_xz(ctx.cells[id].buffer, mut out, cols, ny_u)
                         return
                     }
                     if covers(cv, v2d) {
                         let ox = (v2d.min_x - cv.min_x) / cv.step_x
                         let oz = (v2d.min_z - cv.min_z) / cv.step_z
+                        var buf2d = ctx.take_f32(cols)
                         var c_i: usize = 0
                         unsafe {
                             let dp = out.as_mut_ptr()
+                            let b2p = buf2d.as_mut_ptr()
                             let sp = ctx.cells[id].buffer.as_ptr()
+                            var bi: usize = 0
                             for z in 0..v.size_z {
                                 for x in 0..v.size_x {
                                     let val = sp.add(usize.wrap(cv.index(x + ox, 0, z + oz))).read()
+                                    b2p.add(bi).write(val)
+                                    bi += 1usize
                                     if ny_u == 1usize {
                                         dp.add(c_i).write(val)
                                         c_i += 1usize
@@ -5874,6 +5943,14 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                                 }
                             }
                         }
+                        ctx.cells[id].volume = v2d
+                        ctx.cells[id].orig_min_y = v.min_y
+                        ctx.cells[id].orig_size_y = v.size_y
+                        ctx.cells[id].orig_step_y = v.step_y
+                        resize_f32(mut ctx.cells[id].buffer, cols)
+                        copy_run(mut ctx.cells[id].buffer, 0, buf2d, 0, cols)
+                        ctx.put_f32(buf2d)
+                        ctx.update_c_cell(id)
                         return
                     }
                 }
@@ -5891,6 +5968,9 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                     broadcast_xz(buf2d, mut out, cols, ny_u)
                     ctx.put_f32(buf2d)
                 }
+                ctx.cells[id].orig_min_y = v.min_y
+                ctx.cells[id].orig_size_y = v.size_y
+                ctx.cells[id].orig_step_y = v.step_y
                 ctx.cells[id].filled = true
                 ctx.cells[id].xz_only = true
                 ctx.cells[id].whole = none
@@ -5934,6 +6014,9 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
                         return
                     }
                     ctx.cells[id].volume = v
+                    ctx.cells[id].orig_min_y = v.min_y
+                    ctx.cells[id].orig_size_y = v.size_y
+                    ctx.cells[id].orig_step_y = v.step_y
                     resize_f32(mut ctx.cells[id].buffer, out.len())
                     copy_run(mut ctx.cells[id].buffer, 0, out, 0, out.len())
                     ctx.cells[id].whole = keep
@@ -5943,6 +6026,9 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             }
             if not ctx.cells[id].filled or ctx.cells[id].volume != v {
                 ctx.cells[id].volume = v
+                ctx.cells[id].orig_min_y = v.min_y
+                ctx.cells[id].orig_size_y = v.size_y
+                ctx.cells[id].orig_step_y = v.step_y
                 let sz = v.size()
                 if sz < 0 {
                     fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
@@ -6063,20 +6149,27 @@ fn fill_body(p: Program, ctx: mut Context, s: usize, out: mut List<f32>, v: Volu
             let n = out.len()
             let dfl = p.flags[density]
             let d_ctx_ok = ctx_dep_ok(ctx, dfl)
-            if n >= 1usize and cell > 0 and (dfl & FLAG_C_PT) != 0 and d_ctx_ok {
-                let need_cells = ctx.cached and (dfl & FLAG_HAS_CACHE) != 0 and ctx.any_cell_vol
+            if n >= 1usize and cell > 0 and (dfl & FLAG_C_PT) != 0 and d_ctx_ok and (not ctx.cached or not ctx.exact_zero_sign or (dfl & FLAG_HAS_CACHE) == 0) {
+                let need_cells = ctx.cached and (dfl & FLAG_HAS_CACHE) != 0
+                if need_cells {
+                    ctx.ensure_c_cells(p.cache_count)
+                }
                 ensure_c_prog(p, mut ctx)
                 let empty_ptr: [usize; 1] = [0usize]
                 let empty_vol: [i32; 1] = [0]
+                var empty_key: [i64; 1] = [0i64]
+                var empty_val: [f32; 1] = [f32.NAN]
                 let n_cells = if need_cells { u32.wrap(ctx.c_cell_ptrs.len()) } else { 0u32 }
                 let st = unsafe {
                     let cptr = if n_cells > 0u32 { ctx.c_cell_ptrs.as_ptr() } else { empty_ptr.as_ptr() }
                     let cvol = if n_cells > 0u32 { ctx.c_cell_vols.as_ptr() } else { empty_vol.as_ptr() }
+                    let ckey = if n_cells > 0u32 { ctx.c_cell_keys.as_mut_ptr() } else { empty_key.as_mut_ptr() }
+                    let cval = if n_cells > 0u32 { ctx.c_cell_vals.as_mut_ptr() } else { empty_val.as_mut_ptr() }
                     find_top_vol_fast(
                         ctx.prog_handle, mut ctx.eval_scratch,
                         ctx.pt2d_slots.as_mut_ptr(), ctx.dag_gen, ctx.pt2d_ver,
                         ctx.pt2d_sh_gen.as_mut_ptr(), ctx.pt2d_sh_x.as_mut_ptr(), ctx.pt2d_sh_z.as_mut_ptr(), ctx.pt2d_sh_val.as_mut_ptr(),
-                        cptr, cvol, n_cells,
+                        cptr, cvol, ckey, cval, n_cells,
                         if ctx.exact_zero_sign { 1 } else { 0 },
                         if ctx.cached { 1 } else { 0 },
                         u32.wrap(density), lower, cell,
