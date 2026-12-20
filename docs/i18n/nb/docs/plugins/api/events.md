@@ -229,6 +229,7 @@ En spiller ødela en blokk. Avbryter du, settes blokken tilbake. Du kan ikke avb
 | `state` | `u32` | nei | Blokktilstandens kjøretids-ID. |
 | `drops` | `list:item` | ja | Hva blokken slipper. |
 | `xp` | `i32` | ja | Hvor mye erfaring blokken gir. |
+| `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte ved blokkbruddet. Hopp 16, snik 32, sprint 64. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 
 ## block_place
 
@@ -842,6 +843,7 @@ En spiller er i ferd med å ødelegge en blokk. Hvis du avbryter, stoppes handli
 | `op` | `i64` | nei | Operasjonsnummeret i denne serverøkten. |
 | `origin` | `i64` | nei | Operasjonsnummeret fra blokkbruddet spilleren utførte selv. Det er lik `op` når spilleren selv ødelegger blokken. |
 | `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
+| `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte ved blokkbruddet. Hopp 16, snik 32, sprint 64. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 
 ## player_mined
 
@@ -862,6 +864,7 @@ En spiller i overlevelsesmodus har utvunnet en blokk. Bare en blokk spilleren ø
 | `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
 | `xp` | `i32` | nei | Direkte erfaringspoeng som står i kø etter at belønningen er endret. Null hvis de er utilgjengelige. |
 | `instant_xp` | `bool` | ja | Sett til true for å be om å motta disse poengene med en gang. Standardverdien er false. Serveren reparerer egnet utstyr først og gir spilleren resten. |
+| `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte ved blokkbruddet. Hopp 16, snik 32, sprint 64. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 
 ## player_break_result
 
@@ -939,3 +942,16 @@ Etter at en spiller plukker opp gjenstander og inventaret endres, også ved delv
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+
+## player_item_wear
+
+Faktisk slitasje etter at fortryllelser er tatt med, samlet per spiller i neste tikk. Bare siste resultat per plass beholdes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `changes` | `nbt` | nei | Liste med sammensatte tagger med slot (plass i menyen), item (stabel før siste endring), max og left (holdbarhet etter slitasje). |

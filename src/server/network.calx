@@ -73,7 +73,7 @@ import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_FALLING_BLOCK_LAND, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
@@ -814,6 +814,7 @@ struct PluginPackUpdate {
 }
 
 struct Connection {
+    pending_wear: List<Wear> = []
     // Outlives a respawn, which resets the player's window counter.
     virtual_state: i32 = 0
     // Local only. A plugin callback can open enough menus to reuse the wire ID.
@@ -34317,6 +34318,7 @@ impl Network {
                 fields.insert(String("player"), Tag.Long(i64.wrap(p.info.player)))
                 fields.insert(String("pos"), Tag.IntArray([x, y, z]))
                 fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+                fields.insert(String("input_flags"), Tag.Int(i32(con.player.input_flags)))
                 if event == EVENT_BLOCK_BREAK {
                     fields.insert(String("drops"), Tag.List(rewards.items.copy()))
                     fields.insert(String("xp"), Tag.Int(rewards.xp))
@@ -47423,6 +47425,37 @@ impl Network {
         }
     }
 
+    // Keep the actual rolled damage with its original item even if the player changes
+    // hands before the tick. A whole vein overwrites one slot rather than firing N events.
+    fn record_wear(self, con: mut Connection, wear: Wear) {
+        if not self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { return }
+        for i in 0..con.pending_wear.len() {
+            if con.pending_wear[i].slot == wear.slot {
+                con.pending_wear[i] = wear.copy()
+                return
+            }
+        }
+        if wear.delta < 0 { con.pending_wear.push(wear.copy()) }
+    }
+
+    fn flush_wear(mut self, con: mut Connection) {
+        var changes = List<Tag>()
+        for w in con.pending_wear {
+            if w.delta >= 0 { continue }
+            var entry = JavaHashMap<String, Tag>()
+            entry.insert(String("slot"), Tag.Int(i32.wrap(w.slot)))
+            entry.insert(String("item"), w.stack.copy())
+            entry.insert(String("max"), Tag.Int(w.damage + w.left))
+            entry.insert(String("left"), Tag.Int(if w.left < 0 { 0 } else { w.left }))
+            changes.push(Tag.Compound(entry))
+        }
+        con.pending_wear.clear()
+        if changes.is_empty() { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("changes"), Tag.List(changes))
+        _ = self.client_player_event(mut con, EVENT_PLAYER_ITEM_WEAR, fields)
+    }
+
     // A player's tick at `now`, as the play listener's `tick`: their block changes acked, up to
     // the last they asked to be (D376); then, as `tickPlayer` runs it, where they are kept,
     // `resetPosition`, their own tick, `doTick`, the listener's tick counted after it, so a
@@ -47432,6 +47465,7 @@ impl Network {
     // Whether they're alive by the keep-alive, for the rest of the tick, `tick_play_end`; none
     // where it ended early.
     fn tick_play(mut self, con: mut Connection, now: u64) -> bool? {
+        if not con.pending_wear.is_empty() { self.flush_wear(mut con) }
         if con.player.ack > -1 {
             let sequence = con.player.ack
             self.send(mut con, ClientboundBlockChangedAck { sequence: sequence }, State.Play)
@@ -103333,6 +103367,7 @@ impl Network {
     }
 
     fn apply_wear(mut self, con: mut Connection, wear: Wear, worn: usize, notify: bool) {
+        self.record_wear(mut con, wear)
         let Wear { slot: slot, stack: stack, damage: damage, .. } = wear
         let items = self.items.take() else return
         let damaged = with_damage(stack, damage, items)

@@ -229,6 +229,7 @@ A player broke a block. Cancelling restores it. A break can't be cancelled when 
 | `state` | `u32` | no | Its runtime block-state ID. |
 | `drops` | `list:item` | yes | What it drops. |
 | `xp` | `i32` | yes | The experience it drops. |
+| `input_flags` | `i32` | no | Last movement controls reported by the client at break time. Jump 16, sneak 32, sprint 64. These are inputs, not physical key codes or proof of movement. Optional. |
 
 ## block_place
 
@@ -842,6 +843,7 @@ A player is about to mine a block. Cancelling prevents the break before the bloc
 | `op` | `i64` | no | The operation number in this server session. |
 | `origin` | `i64` | no | The direct break's operation number, equal to `op` for direct breaks. |
 | `secondary` | `bool` | no | Whether a plugin requested this break. |
+| `input_flags` | `i32` | no | Last movement controls reported by the client at break time. Jump 16, sneak 32, sprint 64. These are inputs, not physical key codes or proof of movement. Optional. |
 
 ## player_mined
 
@@ -862,6 +864,7 @@ A survival player successfully harvested a block. Only a direct break can start 
 | `secondary` | `bool` | no | Whether a plugin requested this break. |
 | `xp` | `i32` | no | Final direct experience still queued for this harvest after drop edits. Zero if unavailable. |
 | `instant_xp` | `bool` | yes | Set to true to request immediate collection for this harvest. Defaults to false. The server repairs eligible equipment before giving the miner the remainder. |
+| `input_flags` | `i32` | no | Last movement controls reported by the client at break time. Jump 16, sneak 32, sprint 64. These are inputs, not physical key codes or proof of movement. Optional. |
 
 ## player_break_result
 
@@ -939,3 +942,16 @@ After a dropped item changes a player's inventory, including a partial pickup. R
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `record` | `nbt` | no | The immutable action record. See the events guide for its fields. |
+
+## player_item_wear
+
+Actual equipment wear after enchantments, grouped by player at the next play tick. Only the last result per menu slot is kept.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 65 | 1.5 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `changes` | `nbt` | no | List of compounds with slot (menu index), item (stack before the last change), max and left (durability after wear). |
