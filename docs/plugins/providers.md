@@ -79,7 +79,7 @@ Call [`auth_complete`](api/net.md#auth_complete) with `connection` before return
 
 `plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
 
-Only an authenticated local bridge without a Java chat session can send nonblank literal UTF-8 text on `calcite:local_chat_v1` (1–256 UTF-16 code units). It cannot supply a command, sender or signature. The usual chat refusal, filtering, `player_chat` and spam checks apply. Translated chat carries the `[Bridge]` label and no Java player signature.
+Only an authenticated local bridge without a Java chat session can send nonblank literal UTF-8 text on `calcite:local_chat_v1` (1–256 UTF-16 code units). It cannot supply a command, sender or signature. The usual chat refusal, filtering, `player_chat` and spam checks apply. Translated chat carries the `[Bridge]` label by default (set `local-identity-chat-tag=false` in `calcite.properties` to hide it) and has no Java player signature.
 
 ## Permission checks
 

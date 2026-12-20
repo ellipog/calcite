@@ -79,7 +79,7 @@ permissions = "ranks"
 
 `calcite.properties` 中的 `plugin-auth-timeout-ticks` 默认为 100 个刻（20 TPS 时为五秒）。延期不会延长正常的登录期限。
 
-只有已通过验证且没有 Java 聊天会话的本地桥接程序才能通过 `calcite:local_chat_v1` 发送非空白的 UTF-8 纯文本（1–256 个 UTF-16 代码单元）。它不能指定命令、发送者或签名。消息仍会经过常规的聊天拒绝检查、过滤、`player_chat` 和反垃圾消息检查。转发的聊天带有 `[桥接]` 标记，不附带 Java 玩家签名。
+只有已通过验证且没有 Java 聊天会话的本地桥接程序才能通过 `calcite:local_chat_v1` 发送非空白的 UTF-8 纯文本（1–256 个 UTF-16 代码单元）。它不能指定命令、发送者或签名。消息仍会经过常规的聊天拒绝检查、过滤、`player_chat` 和反垃圾消息检查。转发的聊天默认带有 `[桥接]` 标记（在 `calcite.properties` 中设置 `local-identity-chat-tag=false` 可隐藏），不附带 Java 玩家签名。
 
 ## 权限检查 {#permission-checks}
 

@@ -79,7 +79,7 @@ Chame [`auth_complete`](api/net.md#auth_complete) com `connection` antes de reto
 
 `plugin-auth-timeout-ticks` em `calcite.properties` tem valor padrão de 100 ticks (cinco segundos a 20 TPS). Adiar a decisão não estende o prazo normal de login.
 
-Só uma ponte local autenticada sem sessão de chat do Java pode enviar texto literal em UTF-8 que não esteja em branco por `calcite:local_chat_v1` (1–256 unidades de código UTF-16). Ela não pode fornecer um comando, remetente ou assinatura. Valem as verificações usuais de recusa de mensagens, filtragem, `player_chat` e prevenção de spam. O chat traduzido traz a marca `[Ponte]` e não leva assinatura de jogador do Java.
+Só uma ponte local autenticada sem sessão de chat do Java pode enviar texto literal em UTF-8 que não esteja em branco por `calcite:local_chat_v1` (1–256 unidades de código UTF-16). Ela não pode fornecer um comando, remetente ou assinatura. Valem as verificações usuais de recusa de mensagens, filtragem, `player_chat` e prevenção de spam. O chat traduzido traz a marca `[Ponte]` por padrão (defina `local-identity-chat-tag=false` em `calcite.properties` para ocultá-la) e não leva assinatura de jogador do Java.
 
 ## Verificações de permissão {#permission-checks}
 
