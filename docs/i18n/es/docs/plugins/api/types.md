@@ -241,6 +241,16 @@ En qué dirección viaja un paquete.
 | `serverbound` | 0 | Del cliente al servidor. |
 | `clientbound` | 1 | Del servidor al cliente. |
 
+### FrameDirection
+
+Valores de dirección empaquetados en `(target >> 8) & 0xFF` para llamadas `CallKind.frame`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `serverbound` | 0 | Del cliente al servidor. |
+| `clientbound` | 1 | Del servidor al cliente. |
+| `closed` | 2 | La conexión se cerró. La invocación es de solo lectura; las llamadas net mutables devuelven `wrong_phase`. |
+
 ### CallKind
 
 Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se lee con `invocation_input`.
@@ -261,6 +271,15 @@ Por qué el host llama a `calcite_v1_on_call` de un plugin. Si hay entrada, se l
 | `callback` | 11 | Una función de retorno de un bloque o tipo de entidad personalizados, según `callbacks`. Se invoca en el plugin que registró el tipo. El objetivo es el identificador de la entrada del registro del tipo. La entrada es el bit `BlockCallback` o `EntityCallback` en un u32 en orden de bytes de menor a mayor, seguido de la disposición que indique la función. Se ejecuta en el hilo del tick, en la región del bloque o la entidad y dentro del presupuesto del tick. `use`, `break` e `interact` se ejecutan al actuar el jugador, el `tick` de una entidad al acabar su turno, y `neighbor`, `place`, `tick` y `random_tick` de un bloque al concluir el paso que los provocó, en el orden en que se produjeron. Puede leer los bloques de su región con `block_get`, `blocks_read` y `world_top_y`. La respuesta puede estar vacía. Para `use` e `interact` puede devolver un byte: 1 indica que el plugin se ocupó de la acción y no se ejecuta el código de la plantilla. Para `neighbor`, `tick`, `random_tick` y `place` puede devolver un u32 en orden de bytes de menor a mayor con un retraso de 1 a 72000 ticks, para programar un tick en esa posición si el bloque sigue en el mismo estado. Cualquier otra respuesta se considera un fallo. Una llamada fallida no hace nada más. |
 | `dialog` | 12 | La primera respuesta válida del jugador a un diálogo virtual se envía solo al plugin propietario y se procesa con el presupuesto de cliente. El objetivo es el identificador del objeto virtual. La entrada es un compuesto NBT con `player` (un Long con el identificador del jugador), `button` (un Int, con índice desde cero) y `fields` (un compuesto de Strings no confiables). Devuelve un estado, no un paquete. |
 | `service_undo` | 13 | Se deshizo una llamada a un servicio que solicitó el aviso. Se entrega al terminar la llamada exterior, en el ámbito de la llamada original, con su identificador de servicio y su entrada. |
+| `frame` | 14 | Una trama de protocolo en bruto en una conexión reclamada por este plugin con `connection_translate`, o su aviso de cierre. `target` empaqueta el estado del protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 hacia el servidor, 1 hacia el cliente, 2 cerrada) y el ID de paquete en red (`target >> 16`, o 0 al cerrar). La entrada (`packet_read` o `invocation_input`) es el cuerpo del paquete sin longitud ni ID, o vacío al cerrar. Usa `packet_cancel` para descartar, `packet_replace` para mantener el mismo ID con otro cuerpo, `frame_replace` para cambiar ID y cuerpo, y `frame_emit` para emitir tramas extra en cualquier dirección. En `closed`, la llamada es de solo lectura. Si una llamada `frame` falla, Calcite falla en modo cerrado y desconecta al cliente. |
+
+### TranslateFlag
+
+Opciones pasadas a `connection_translate` al reclamar una conexión para traducción de tramas en bruto. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `own_login` | 1 | El plugin controla el intercambio de inicio de sesión en lugar del flujo X25519 de 26.4.1 de Calcite. Calcite reenvía todas las tramas entrantes de login a llamadas `frame` y espera `connection_login_complete` o `connection_disconnect`. |
 
 ### BlockCallback
 
