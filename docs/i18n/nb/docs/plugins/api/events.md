@@ -24,7 +24,7 @@ En klient pinget serveren fra serverlisten. Endrer du feltene, endres svaret.
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen som sendte pinget. |
-| `protocol` | `u32` | nei | Protokollversjonen klienten oppga. |
+| `protocol` | `u32` | ja | Protokollversjonen klienten oppga. |
 | `motd` | `text` | ja | Dagens melding. |
 | `online` | `i32` | ja | Antall spillere som vises. |
 | `max_players` | `i32` | ja | Maksimalt antall som vises. |

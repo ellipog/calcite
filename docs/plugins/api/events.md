@@ -24,7 +24,7 @@ A client pinged the server list. Changing the fields changes the reply.
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | no | The pinging connection. |
-| `protocol` | `u32` | no | The protocol version the client said it speaks. |
+| `protocol` | `u32` | yes | The protocol version the client said it speaks; changing it sets the protocol number in the status reply. |
 | `motd` | `text` | yes | The message of the day. |
 | `online` | `i32` | yes | The player count shown. |
 | `max_players` | `i32` | yes | The maximum shown. |
