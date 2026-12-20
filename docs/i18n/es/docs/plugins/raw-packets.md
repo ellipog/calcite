@@ -83,13 +83,13 @@ Ninguna de las dos capacidades se concede al solicitarla. Una llamada sin su cap
 
 ## IDs de paquete y versiones del protocolo {#packet-ids-and-protocol-versions}
 
-Un ID de paquete es el número del paquete en la lista de paquetes de su estado del protocolo, y los números cambian entre versiones de Minecraft: el mismo ID indica otro paquete en otra versión. Calcite habla el protocolo 778, Minecraft 26.4. Un plugin que lee, reemplaza o construye paquetes enumera los protocolos que maneja:
+Un ID de paquete es el número del paquete en la lista de paquetes de su estado del protocolo, y los números cambian entre versiones de Minecraft: el mismo ID indica otro paquete en otra versión. Calcite habla el protocolo 779, Minecraft 26.4.1. Un plugin que lee, reemplaza o construye paquetes enumera los protocolos que maneja:
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-El host comprueba esa lista al cargar: un plugin cuya lista no incluye 778 se rechaza y no se carga. Un plugin sin lista se carga, pero sin la característica `raw_packets`. Los canales, las tareas de configuración y la reasignación de registros nombran las cosas por su ID con espacio de nombres, así que no necesitan una lista `protocol` y siguen funcionando entre versiones.
+El host comprueba esa lista al cargar: un plugin cuya lista no incluye 779 se rechaza y no se carga. Un plugin sin lista se carga, pero sin la característica `raw_packets`. Los canales, las tareas de configuración y la reasignación de registros nombran las cosas por su ID con espacio de nombres, así que no necesitan una lista `protocol` y siguen funcionando entre versiones.
 
 ## Interceptar paquetes {#intercepting-packets}
 
@@ -214,5 +214,17 @@ Un cliente cuyos mods añaden entradas de registro puede numerarlas de forma dis
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Reasigna los IDs de red de un registro para una conexión. Funciona en cualquier llamada net salvo en una llamada de paquete. | `bad_argument` para un registro desconocido, una longitud que no es múltiplo de 8, un ID del servidor que aparece dos veces, dos IDs del servidor asignados a un mismo ID del cliente, un ID del cliente fuera de rango, o un registro basado en datos cuyos pares no intercambian IDs entre sí. Para bloques, también `bad_argument` para un ID que no es un bloque, un bloque distinto del aire asignado al aire (0), o un bloque asignado a uno con un número distinto de estados, salvo que los bloques intercambien IDs en un ciclo. `wrong_phase` en una llamada de paquete. `stale_handle` para otra conexión. |
+| `registry_remap_fallback(connection, registry, mapping)` | Configura una reasignación saliente de muchos a uno para una conexión (por ejemplo, asignar estados de bloques más nuevos a piedra). Requiere `raw_packets`. Para `block`, los pares son `(server_block_state_id, client_block_state_id)`; para otros registros, `(server_id, client_id)`. Un valor vacío la elimina. | `bad_argument` para un registro desconocido, una longitud no divisible por 8, un ID del servidor duplicado o un ID del cliente fuera de rango. `stale_handle` para otra conexión. |
+
+## Traducción de protocolo y estado de conexión {#protocol-translation-and-connection-state}
+
+Un plugin traductor de protocolo puede reclamar una conexión durante la llamada de paquete de handshake con `connection_translate(connection, client_protocol, flags)` (requiere `raw_packets`). Una vez reclamada:
+
+- Cada trama entrante en status, login, configuration y play llega como una llamada `CALL_KIND_FRAME` antes de que Calcite la decodifique, y cada trama saliente que envía Calcite llega como `CALL_KIND_FRAME` tras codificarse (incluidos los paquetes solo de observación y de transición de estado).
+- `target` empaqueta `state = target & 0xFF`, `direction = (target >> 8) & 0xFF` (`FrameDirection`: 0 serverbound, 1 clientbound, 2 cerrada; las llamadas `closed` son de solo lectura) y `packet_id = target >> 16`. Si falla una llamada `CALL_KIND_FRAME`, Calcite falla en modo cerrado y desconecta al cliente.
+- `packet_read()` devuelve el cuerpo del paquete; `packet_cancel()` descarta la trama; `packet_replace(data)` sustituye el cuerpo manteniendo el ID; `frame_replace(packet, data)` sustituye ID y cuerpo; `frame_emit(connection, direction, packet, data)` emite tramas adicionales en cualquier dirección (también desde el ámbito global).
+- La derivación de claves de sesión X25519 en modo online usa el protocolo original del handshake del cliente (o el valor fijado con `connection_translate` / `connection_protocol_set`), de modo que los clientes 26.4 (778) pueden entrar en modo online tras reescribir el handshake.
+- Durante las llamadas `CALL_KIND_FRAME` de login (salvo `closed`), un plugin traductor puede iniciar operaciones `async_http` y `async_sql`. Pasar `TRANSLATE_FLAG_OWN_LOGIN` entrega todo el intercambio de red del login al plugin: Calcite reenvía las tramas de login a `CALL_KIND_FRAME` y deja que el plugin controle `connection_set_encryption`, `connection_set_compression` (aplicadas en el orden exacto de llamada junto con `frame_emit`) y `connection_login_complete`.
+- `connection_state_read` y `connection_state_write` guardan hasta 256 KiB de estado privado del plugin por conexión entre llamadas (liberado al desconectar), `connection_info` devuelve metadatos de la conexión y del protocolo del servidor (incluido el handle activo de conexión), `connection_disconnect` envía un paquete de desconexión adecuado al estado (incluidos rechazos personalizados en el handshake), `config_read` funciona en el ámbito net y `status_ping` puede modificar su campo `protocol`.
 
 Referencia (en inglés): [red](../../../../../docs/plugins/api/net.md).

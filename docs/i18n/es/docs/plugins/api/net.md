@@ -266,3 +266,233 @@ int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uin
 | `on` | `bool` | Si se interceptan sus paquetes. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## connection_translate
+
+Reclama la traducción exclusiva de tramas en bruto para la conexión actual durante su llamada de paquete de handshake. Una vez reclamada, cada trama entrante en status, login, configuration y play llega a este plugin como llamada `frame` antes de decodificarla, y cada trama saliente de Calcite pasa por `frame` tras codificarla (incluidos paquetes solo observables y de cambio de estado). Devuelve `denied` en `PRIORITY_OBSERVE`, `wrong_phase` fuera de un handshake, `bad_argument` si el protocolo no es positivo o hay bits de bandera desconocidos, `conflict` si otro plugin ya la reclamó y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 206 | 1.3 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_translate(uint64_t ctx, uint64_t connection, int32_t client_protocol, uint32_t flags);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual. |
+| `client_protocol` | `i32` | La versión de protocolo que habla el cliente (positiva). |
+| `flags` | [`enum:TranslateFlag`](types.md#translateflag) | Máscara de bits de `TranslateFlag` (0 para traducción estándar). |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## frame_replace
+
+Reemplaza el ID de paquete y el cuerpo del paquete de la llamada `frame` actual. Los reemplazos entrantes se decodifican en Calcite con el nuevo ID; los salientes se envían directos al cliente sin restricciones de solo observación ni tabla de IDs del servidor. Devuelve `wrong_phase` fuera de una llamada `frame` entrante o saliente, `bad_argument` si el ID supera `0x7FFFFFFF` o el cuerpo supera 2 MiB, y `budget_exceeded` al superar el límite de 8 MiB.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 207 | 1.3 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `packet` | `u32` | El ID de paquete de reemplazo en red. |
+| `data` | `bytes` | El cuerpo del paquete de reemplazo, sin longitud ni ID. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## frame_emit
+
+Emite una trama en bruto en una conexión reclamada por este plugin con `connection_translate`. Las tramas `clientbound` van directo al cliente en orden de llamada con `connection_set_encryption` y `connection_set_compression`; las `serverbound` entran directo al manejador de paquetes de Calcite sin volver a llamar a `frame`. Desde el ámbito `global`, la trama se aplica en el hilo de red. Devuelve `denied` si este plugin no reclamó la conexión o en `PRIORITY_OBSERVE`, `wrong_phase` en `closed` o llamadas de proveedor de autenticación, `bad_argument` si la dirección, el ID o el cuerpo superan los límites, `stale_handle` si la conexión se cerró y `budget_exceeded` al superar 8 MiB.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 208 | 1.3 | net, global | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión reclamada. |
+| `direction` | [`enum:Direction`](types.md#direction) | Si se inyecta hacia el servidor en Calcite o se envía hacia el cliente. |
+| `packet` | `u32` | El ID de paquete en red. |
+| `data` | `bytes` | El cuerpo del paquete, sin longitud ni ID. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_state_read
+
+Lee el búfer privado de bytes por conexión de este plugin guardado en `connection`, o devuelve bytes vacíos si no hay estado. El estado está aislado por plugin y se libera automáticamente al cerrar la conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 209 | 1.3 | net, region, global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+
+Resultado: `bytes`. Los bytes guardados, o vacío si no se ha definido.
+
+## connection_state_write
+
+Guarda el búfer privado de bytes por conexión de este plugin en `connection` (hasta 256 KiB; vacío lo borra). Visible de inmediato para lecturas posteriores en la misma llamada y persiste entre llamadas hasta la desconexión. Devuelve `wrong_phase` en `closed` o llamadas de proveedor de autenticación.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 210 | 1.3 | net, region, global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+| `data` | `bytes` | Los bytes a guardar (máximo 256 KiB; vacío lo borra). |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_protocol_set
+
+Establece la versión de protocolo del cliente registrada en la conexión actual, usada por `connection_info` y por la derivación de claves X25519 en modo online. Devuelve `denied` en `PRIORITY_OBSERVE` o si otro plugin reclamó la conexión con `connection_translate`, `bad_argument` si el protocolo no es positivo, `wrong_phase` en `closed`, llamadas de proveedor de autenticación, tras iniciar cifrado o en configuration/play, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 211 | 1.3 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, int32_t protocol);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual. |
+| `protocol` | `i32` | La versión de protocolo del cliente (positiva). |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_info
+
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String), `port` (Int), `peer_ip` (String) y `peer_port` (Int).
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 212 | 1.3 | net, region, global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+
+Resultado: `bytes`. Un compuesto NBT binario sin nombre con los metadatos de la conexión y el servidor.
+
+## connection_disconnect
+
+Desconecta limpiamente `connection` con `reason`, enviando el paquete de desconexión adecuado al estado (`login_disconnect` en handshake login/transfer o login, `disconnect` en configuration o play, o cierre limpio en status o antes de recibir handshake). Permite reemplazar el rechazo de versión incompatible por defecto. Devuelve `denied` en `PRIORITY_OBSERVE` y `wrong_phase` en `closed`, llamadas de proveedor de autenticación o mientras ya se traduce un paquete de desconexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 213 | 1.3 | net, global | `raw_packets` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión a desconectar. |
+| `reason` | `bytes` | El motivo como componente de texto NBT, o vacío para el mensaje predeterminado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_set_encryption
+
+Activa el cifrado de transporte AES-128-CFB8 en una conexión reclamada con `connection_translate`, en el orden exacto de llamada respecto a `frame_emit`. Pasa 16 bytes para cifrado simétrico pre-26.4 (`in_key = in_iv = out_key = out_iv = secret`) o 64 bytes (`in_key`, `in_iv`, `out_key`, `out_iv`) para claves separadas 26.4+. Devuelve `denied` si el plugin no reclamó la conexión, `bad_argument` para otra longitud y `wrong_phase` fuera de login o si el cifrado ya está activo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 214 | 1.3 | net, global | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión reclamada. |
+| `keys` | `bytes` | 16 bytes (secreto simétrico) o 64 bytes (`in_key`, `in_iv`, `out_key`, `out_iv`). |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_set_compression
+
+Configura la compresión zlib en una conexión reclamada con `connection_translate`, en el orden exacto de llamada respecto a `frame_emit`. Pasa un umbral no negativo en bytes para activarla o -1 para desactivarla. Devuelve `denied` si el plugin no reclamó la conexión y `bad_argument` si el umbral es menor que -1.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 215 | 1.3 | net, global | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión reclamada. |
+| `threshold` | `i32` | Umbral de compresión en bytes, o -1 para desactivarla. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## connection_login_complete
+
+Completa el inicio de sesión de una conexión reclamada con `connection_translate` y `TRANSLATE_FLAG_OWN_LOGIN`. Ejecuta las comprobaciones normales de acceso de Calcite (`pre_auth`, baneos, lista blanca, límite de jugadores, evento `player_login` y sesión duplicada) sin enviar paquetes de login 26.4.1, y entra en configuration inmediatamente (por defecto) o espera `login_acknowledged` si `enter_configuration` es 0. Devuelve `denied` si el plugin no reclamó con `own_login` o en `PRIORITY_OBSERVE`, `wrong_phase` fuera de login, en `closed` o si ya se inició, y `bad_argument` si el perfil no es válido.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 216 | 1.3 | net, global | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión reclamada. |
+| `profile` | `bytes` | Compuesto NBT binario sin nombre con `name` (String, obligatorio), `uuid` opcional (String con o sin guiones o IntArray de 4 elementos), `properties` opcional (lista de hasta 16 `{name, value, signature?}`) y `enter_configuration` opcional (Byte o Int, por defecto 1). |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## registry_remap_fallback
+
+Define un mapeo saliente de respaldo varios-a-uno para un registro en la conexión actual, permitiendo que varios IDs del servidor apunten al mismo ID del cliente (por ejemplo bloques nuevos a piedra). Reemplaza cualquier mapeo biyectivo o de respaldo previo en ese registro. Para `block`, los pares son `(server_block_state_id, client_block_state_id)`; para los demás registros, `(server_id, client_id)`. Un mapeo vacío borra un respaldo activo sin tocar un `registry_remap` biyectivo. Devuelve `denied` en `PRIORITY_OBSERVE`, `wrong_phase` en hooks de paquete fuera del handshake, `closed` o proveedor de autenticación, `bad_argument` si los datos no son válidos y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 217 | 1.3 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual. |
+| `registry` | [`enum:Registry`](types.md#registry) | El registro. |
+| `mapping` | `bytes` | Pares `u32` en little-endian: ID del servidor (o estado de bloque para `block`) y luego ID de respaldo del cliente. |
+
+Devuelve 0 si la operación se completa correctamente.

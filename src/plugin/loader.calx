@@ -28,7 +28,7 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
@@ -77,7 +77,7 @@ import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainReg
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
-import plugin.net_hooks.{NetActions, NetPlugins, OutCall}
+import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
@@ -7364,9 +7364,9 @@ impl PluginHost {
     // Why the new version `r` can't take plugin `i`'s place live whatever versions the other
     // plugins run, or none: all of `reload_problem` but the dependencies.
     fn own_problem(self, i: usize, r: Readied) -> Problem? {
-        // Never swap the owner of the live identity channel. Other plugins
-        // with process-scoped resources can opt out in either manifest.
-        let pinned = self.bindings.local_identity_claimed and self.bindings.auth_owner == some(u32.wrap(i))
+        // Never swap the owner of the live identity channel or any plugin actively translating
+        // live connections. Other plugins with process-scoped resources can opt out in either manifest.
+        let pinned = (self.bindings.local_identity_claimed and self.bindings.auth_owner == some(u32.wrap(i))) or self.bindings.active_translators.contains(u32.wrap(i))
         if pinned or not self.plugins[i].manifest.reloadable { return some(Problem.ReloadRestart) }
         let m = r.manifest.copy() else return some(Problem.Gone)
         if not m.reloadable { return some(Problem.ReloadRestart) }
@@ -7500,6 +7500,7 @@ pub struct Driver {
     // The packet the server sends that the calls are for, or none for what a client sends
     // (CAL-2072).
     out: OutCall? = none
+    observe: bool = false
     /// How many `block_rules` calls were made at the game time `rule_time`, which seeds each
     /// (CAL-2203). Kept with the driver, which a mob's turn borrows, so a call counts the same
     /// wherever the driver is.
@@ -7542,15 +7543,37 @@ impl NetPlugins for Driver {
         }
     }
 
+    fn sync_conn(mut self, con: ConnHooks) {
+        if let info = mut self.host.bindings.net_info {
+            info.handle = con.handle
+            info.protocol = con.client_protocol
+            info.translator = con.translator
+            info.translate_flags = con.translate_flags
+            info.disconnecting = con.disconnecting
+            info.plugin_state = if con.plugin_state.is_empty() { Map<u32, List<u8>>() } else { con.plugin_state.copy() }
+        }
+    }
+
+    fn set_observe(mut self, observe: bool) {
+        self.observe = observe
+    }
+
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
         let outbound = self.out != none
         let (no_cancel, no_replace) = if let o = self.out { (o.no_cancel, o.no_replace) } else { (false, false) }
-        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace }
+        if let info = mut self.host.bindings.net_info {
+            info.handle = connection
+            info.state = self.state
+        }
+        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace, observe: self.observe }
         // A net call is for the connection the network set as the host's client, and always
         // starts: a skipped one would refuse the client or lose what it sent (CAL-2019). One for a
         // packet the server sends is on the plugin's budget for those, which a skip leaves the
-        // packet as it is on (CAL-2072).
-        let budget = if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        // packet as it is on (CAL-2072). Server-initiated translator `CALL_KIND_FRAME` calls
+        // (clientbound and close notices) run on `Budget.Frame` so outbound bursts never skip and
+        // never stall the client's inbound packets in `waiting_clients`.
+        let server_frame = kind == CALL_KIND_FRAME and ((target >> 8) & 0xFF) != u64(DIRECTION_SERVERBOUND)
+        let budget = if server_frame { Budget.Frame } else if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {
