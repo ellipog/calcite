@@ -1,0 +1,420 @@
+module test.cal_1817
+
+// CAL-1817: the registries' entries are read, their built-in tags loaded and their loot checked
+// on `std.pool`'s threads, each taken in turn once read, so a load must come out the same on any
+// number of them. Vanilla's data pack is loaded with a pack over it each time, on 1, 3 and 8
+// workers, and each load's registries, entries, IDs, tags, contents and log lines must be the
+// same byte for byte: entries that don't read in synchronized, reloadable and trade registries,
+// a mob variant whose spawn conditions are wrong, tags that name what never
+// came, files whose names can't be paths, built-in tags that can't be read or name what isn't
+// there, loot warned of in many tables and providers, loot that names itself, a provider that
+// names itself till it overflows, a plugin's registries, and each again on `/reload`.
+
+import chat.language.{Language}
+import pack.resources.{Pack, Resources}
+import pack.vanilla.{core, vanilla_jar}
+import plugin.abi_v1.{REGISTRY_ENCHANTMENT}
+import plugin.registries.{PluginRegistries}
+import registry.load.{load_with_plugins, reload_registries}
+import registry.registries.{Registries}
+import rig.nbt.{load_language}
+import server.log.{Entry, Level}
+import std.fs.{list as list_dir, make_dir_all, remove_dir_all, separator, set_mode, temp_dir, write}
+import std.pool.{set_workers, workers}
+import std.zip.{Zip}
+import test.support.registry_digest.{load_digest}
+
+// The worker counts each load is run on.
+fn worker_counts() -> List<usize> {
+    return [1, 3, 8]
+}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The lines, each its level's letter and its message, then `|`.
+fn lines_of(logs: List<Entry>) -> String {
+    var out = String()
+    for e in logs {
+        let mark = match e.level {
+            Level.Info => "I",
+            Level.Warn => "W",
+            Level.Error => "E",
+        }
+        out.push_str("{mark} {e.message}|")
+    }
+    return out
+}
+
+// How many times `part` is in `text`.
+fn count(text: String, part: str) -> usize {
+    var n: usize = 0
+    var rest = text.copy()
+    while let at = rest.find(part) {
+        n += 1
+        rest = rest[at + part.len()..]
+    }
+    return n
+}
+
+// The pack at `root`: each of `files`, a path in it and its text.
+fn pack_at(root: String, files: List<(str, str)>) {
+    for (name, text) in files {
+        let path = "{root}/{name}"
+        let slash = path.find_last("/") ?? panic("no folder in {path}")
+        make_dir_all(path[..slash])!
+        write(path.copy(), String(text).to_bytes())!
+    }
+}
+
+// Vanilla's pack, with the folder at `root` over it.
+fn resources_with(jar: Zip, root: String) -> Resources {
+    let archives: List<Zip> = [jar.copy()]
+    let packs: List<Pack> = [
+        Pack.builtin(String("vanilla"), some(core()), 0, jar),
+        Pack.folder(String("file/cal1817"), [root.copy()], none, []),
+    ]
+    var logs = List<Entry>()
+    return Resources.new(archives, packs, mut logs)
+}
+
+// What came of loading the registries: what loaded, if anything, the lines logged, and whether
+// every file could be read, as the boot cache needs.
+struct Outcome {
+    loaded: Registries?
+    lines: String
+    read_all: bool = true
+}
+
+// The registries loaded from `resources` on each worker count, or loaded again on `/reload` over
+// `old`, and the same each time, or it panics; with `custom`, a plugin's registries are loaded
+// with them. What's printed is the same on every run, with the folder `root` the packs are in
+// written `ROOT`, to compare with another build's.
+fn on_each(root: String, what: String, resources: Resources, lang: Language, old: Registries?, custom: Shared<PluginRegistries>?) -> Outcome {
+    var first: String? = none
+    var outcome = Outcome { loaded: none, lines: String() }
+    for n in worker_counts() {
+        set_workers(n)
+        check(unsafe { workers() } == n, "{what}: the pool has {unsafe { workers() }} workers, not {n}")
+        var logs = List<Entry>()
+        var packs = resources.copy()
+        let got = match old {
+            some(o) => reload_registries(packs, o, some(lang.copy()), mut logs),
+            none => load_with_plugins(mut packs, some(lang.copy()), mut logs, custom.copy()),
+        }
+        var portable = List<Entry>()
+        for e in logs {
+            var p = e.copy()
+            p.message = e.message.replace(root, "ROOT")
+            portable.push(p)
+        }
+        let digest = "{load_digest(got, portable)} {packs.snapshot_ok}"
+        match first {
+            some(d) => check(d == digest, "{what}: {n} workers gave {digest}, 1 gave {d}\n{lines_of(logs)}"),
+            none => {
+                first = some(digest.copy())
+                outcome = Outcome { loaded: got, lines: lines_of(logs), read_all: packs.snapshot_ok }
+            },
+        }
+    }
+    println("{what} {first ?? String()}")
+    return outcome
+}
+
+// A dimension type whose infiniburn tag and timelines never come.
+fn dimension() -> str {
+    return "\{\"has_skylight\":true,\"has_ceiling\":false,\"has_ender_dragon_fight\":false,\"coordinate_scale\":1,\"min_y\":0,\"height\":256,\"logical_height\":256,\"infiniburn\":\"#minecraft:absent\",\"ambient_light\":0,\"monster_spawn_light_level\":0,\"monster_spawn_block_light_limit\":0,\"timelines\":\"#minecraft:missing\"\}"
+}
+
+// Synchronized entries that don't read, in many registries and two namespaces, a mob variant
+// whose spawn conditions are wrong, tags naming what never came, and a file whose name can't be
+// a path.
+fn synced() -> List<(str, str)> {
+    return [
+        ("data/minecraft/dimension_type/a.json", "not json"),
+        ("data/minecraft/dimension_type/b.json", dimension()),
+        ("data/minecraft/painting_variant/b.json", "\{\"asset_id\":\"a\",\"width\":1\}"),
+        ("data/minecraft/painting_variant/c.json", "\{\"asset_id\":\"a\",\"width\":1,\"height\":\"x\"\}"),
+        ("data/minecraft/painting_variant/Upper.json", "\{\"asset_id\":\"a\",\"width\":1,\"height\":1\}"),
+        ("data/rig/painting_variant/b.json", "\{\"asset_id\":\"a\"\}"),
+        ("data/minecraft/cat_variant/spawns.json", "\{\"asset_id\":\"a\",\"spawn_conditions\":5\}"),
+        ("data/minecraft/damage_type/bad.json", "\{\"message_id\":5\}"),
+        ("data/minecraft/worldgen/biome/bad.json", "\{\}"),
+        ("data/minecraft/enchantment/bad.json", "\{\}"),
+        ("data/minecraft/banner_pattern/bad.json", "[]"),
+        ("data/minecraft/trim_material/bad.json", "\{\}"),
+        ("data/minecraft/chat_type/bad.json", "\{\}"),
+        ("data/minecraft/jukebox_song/bad.json", "\{\}"),
+        ("data/minecraft/instrument/bad.json", "\{\}"),
+        ("data/rig/wolf_variant/bad.json", "\{\}"),
+        ("data/minecraft/tags/dimension_type/all.json", "\{\"values\":[\"minecraft:gone\"]\}"),
+        ("data/minecraft/tags/painting_variant/p.json", "\{\"values\":[\"minecraft:b\"]\}"),
+        ("data/minecraft/tags/painting_variant/q.json", "\{\"values\":[\{\"id\":\"minecraft:b\",\"required\":false\}]\}"),
+    ]
+}
+
+// Reloadable entries that don't read, in every reloadable registry, tags naming what never came,
+// and a file whose name can't be a path.
+fn reloadables() -> List<(str, str)> {
+    return [
+        ("data/minecraft/loot_table/bad1.json", "not json"),
+        ("data/minecraft/loot_table/bad2.json", "\{\"pools\":5\}"),
+        ("data/rig/loot_table/bad1.json", "\{\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:nope\"\}]\}]\}"),
+        ("data/rig/predicate/bad.json", "\{\"type\":\"minecraft:random_chance\"\}"),
+        ("data/rig/item_modifier/bad.json", "\{\"function\":\"minecraft:nope\"\}"),
+        ("data/rig/recipe/bad.json", "\{\"type\":\"minecraft:crafting_shapeless\"\}"),
+        ("data/rig/recipe/Upper.json", "\{\}"),
+        ("data/rig/advancement/bad.json", "\{\"criteria\":5\}"),
+        ("data/rig/context_int_provider/bad.json", "\{\"type\":\"minecraft:nope\"\}"),
+        ("data/rig/context_float_provider/bad.json", "[]"),
+        ("data/rig/slot_source/bad.json", "\{\}"),
+        ("data/rig/tags/loot_table/t.json", "\{\"values\":[\"rig:missing\"]\}"),
+        ("data/rig/tags/recipe/r.json", "\{\"values\":[\"#rig:absent\"]\}"),
+    ]
+}
+
+// Trades, trade sets, enchantment providers and trial spawners that don't read.
+fn trades() -> List<(str, str)> {
+    return [
+        ("data/rig/villager_trade/bad.json", "\{\}"),
+        ("data/rig/villager_trade/worse.json", "not json"),
+        ("data/rig/trade_set/bad.json", "\{\}"),
+        ("data/rig/enchantment_provider/bad.json", "\{\}"),
+        ("data/rig/trial_spawner/bad.json", "not json"),
+    ]
+}
+
+// Built-in tags that don't build, in several registries.
+fn builtin_tags() -> List<(str, str)> {
+    return [
+        ("data/minecraft/tags/block/t9.json", "\{\"values\":[\"minecraft:nope\"]\}"),
+        ("data/minecraft/tags/item/t9.json", "\{\"values\":[\"minecraft:nope\"]\}"),
+        ("data/minecraft/tags/entity_type/t9.json", "\{\"values\":[\"minecraft:nope\"]\}"),
+        ("data/minecraft/tags/block/fine.json", "\{\"values\":[\"minecraft:stone\"]\}"),
+        ("data/minecraft/tags/fluid/broken.json", "not json"),
+        ("data/minecraft/tags/game_event/broken.json", "\{\"values\":5\}"),
+    ]
+}
+
+// Loot warned of, in tables and providers of three namespaces, with the rest of vanilla's; and an
+// enchantment whose scores keep their order, which the server reads again for its own copy.
+fn warned() -> List<(str, str)> {
+    let chesty = "\{\"type\":\"minecraft:chest\",\"pools\":[\{\"rolls\":1,\"condition\":\{\"type\":\"minecraft:killed_by_player\"\},\"entries\":[\{\"type\":\"minecraft:alternatives\",\"children\":[]\},\{\"type\":\"minecraft:alternatives\",\"children\":[\{\"type\":\"minecraft:item\",\"name\":\"minecraft:stick\"\},\{\"type\":\"minecraft:item\",\"name\":\"minecraft:stick\"\}]\}]\}]\}"
+    let none_added = "\{\"type\":\"minecraft:add\",\"inputs\":[]\}"
+    return [
+        ("data/rig/enchantment/score.json", #"{"description":"Score","supported_items":"minecraft:stick","weight":1,"max_level":1,"min_cost":{"base":1,"per_level_above_first":0},"max_cost":{"base":5,"per_level_above_first":0},"anvil_cost":1,"slots":["mainhand"],"effects":{"minecraft:damage":[{"effect":{"type":"minecraft:add","value":1},"requirements":{"type":"minecraft:entity_scores","entity":"this","scores":{"TraversalBuffer":{"min":1},"a":2}}}]}}"#),
+        ("data/rig/loot_table/a.json", chesty),
+        ("data/rig/loot_table/m.json", chesty),
+        ("data/rig/loot_table/z.json", chesty),
+        ("data/minecraft/loot_table/chests/rig_extra.json", chesty),
+        ("data/aaa/loot_table/first.json", chesty),
+        ("data/rig/context_int_provider/none.json", none_added),
+        ("data/aaa/context_int_provider/none.json", none_added),
+    ]
+}
+
+// Loot that names itself, among loot warned of: nothing loads.
+fn recursive() -> List<(str, str)> {
+    var out = warned()
+    out.push(("data/rig/loot_table/self.json", "\{\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:self\"\}]\}]\}"))
+    out.push(("data/rig/loot_table/inner.json", "\{\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"#rig:loop\"\}]\}]\}"))
+    out.push(("data/rig/loot_table/outer.json", "\{\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"#rig:loop\"\}]\}]\}"))
+    out.push(("data/rig/tags/loot_table/loop.json", "\{\"values\":[\"rig:inner\"]\}"))
+    return out
+}
+
+// A weighted list of providers naming its own, among loot warned of: nothing warned of, and
+// nothing loads.
+fn spinning() -> List<(str, str)> {
+    var out = warned()
+    out.push(("data/rig/context_int_provider/spin.json", "\{\"type\":\"minecraft:weighted_list\",\"distribution\":[\{\"weight\":1,\"data\":\"rig:spin\"\}]\}"))
+    return out
+}
+
+// Tags that load on `/reload`, one naming what isn't there, and a predicate that's new.
+fn retagged() -> List<(str, str)> {
+    return [
+        ("data/minecraft/tags/block/t3.json", "\{\"values\":[\"dirt\"]\}"),
+        ("data/minecraft/tags/block/t9.json", "\{\"values\":[\"minecraft:nope\"]\}"),
+        ("data/minecraft/tags/item/t9.json", "\{\"values\":[\"minecraft:nope\"]\}"),
+        ("data/minecraft/tags/painting_variant/t9.json", "\{\"values\":[\"minecraft:nope\"]\}"),
+        ("data/rig/predicate/new.json", "\{\"type\":\"minecraft:inverted\",\"term\":\{\"type\":\"minecraft:random_chance\",\"chance\":1\}\}"),
+    ]
+}
+
+// A plugin's enchantment, named by a recipe and a dialog, and a recipe naming one it hasn't.
+fn plugin_named() -> List<(str, str)> {
+    return [
+        ("data/rig/recipe/glow.json", #"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"minecraft:diamond_sword","components":{"minecraft:enchantments":{"rig:glow":2}}}}"#),
+        ("data/rig/dialog/glow.json", #"{"type":"minecraft:notice","title":"Glow","body":[{"type":"minecraft:item","item":{"id":"minecraft:diamond_sword","components":{"minecraft:enchantments":{"rig:glow":2}}}}]}"#),
+    ]
+}
+
+fn plugin_broken() -> List<(str, str)> {
+    var out = plugin_named()
+    out.push(("data/rig/recipe/dim.json", #"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"minecraft:diamond_sword","components":{"minecraft:enchantments":{"rig:dim":2}}}}"#))
+    return out
+}
+
+fn plus(a: List<(str, str)>, b: List<(str, str)>) -> List<(str, str)> {
+    var out = a.copy()
+    for f in b {
+        out.push(f)
+    }
+    return out
+}
+
+// Whether the system denies this user a folder it may not list, as it doesn't root, or Windows.
+fn denies(root: String) -> bool {
+    if separator() == "\\" {
+        return false
+    }
+    let probe = "{root}/probe"
+    make_dir_all(probe.copy())!
+    set_mode(probe.copy(), 0o000u32)!
+    let denied = match list_dir(probe.copy()) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    set_mode(probe, 0o755u32)!
+    return denied
+}
+
+// The pack `name` of `files`, with the folders and files of `shut` there but not to be listed or
+// read, loaded and loaded again on `/reload` over `base` on each worker count; then each of `shut`
+// opened again.
+fn with_shut(root: String, name: str, files: List<(str, str)>, shut: List<str>, jar: Zip, lang: Language, base: Registries) -> (Outcome, Outcome) {
+    let dir = "{root}/{name}"
+    pack_at(dir, files)
+    for s in shut {
+        let path = "{dir}/{s}"
+        if s.ends_with(".json") {
+            pack_at(dir, [(s, "\{\}")])
+        } else {
+            make_dir_all(path.copy())!
+        }
+        set_mode(path, 0o000u32)!
+    }
+    let resources = resources_with(jar, dir)
+    let cold = on_each(root, String(name), resources, lang, none, none)
+    let warm = on_each(root, "{name} reload", resources, lang, some(base.copy()), none)
+    for s in shut {
+        set_mode("{dir}/{s}", if s.ends_with(".json") { 0o644u32 } else { 0o755u32 })!
+    }
+    return (cold, warm)
+}
+
+pub fn main() {
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    let lang = load_language()!
+    let root = temp_dir()!
+    let before = unsafe { workers() }
+
+    // Vanilla's alone, the registries each `/reload` below loads again over.
+    let empty = "{root}/empty"
+    make_dir_all("{empty}/data")!
+    let vanilla = on_each(root, String("vanilla"), resources_with(jar, empty), lang, none, none)
+    let base = vanilla.loaded.copy() ?? panic("vanilla didn't load: {vanilla.lines}")
+    check(vanilla.lines.is_empty(), "vanilla logged {vanilla.lines}")
+
+    let scenarios: List<(str, List<(str, str)>)> = [
+        ("synced", synced()),
+        ("reloadable", reloadables()),
+        ("trades", trades()),
+        ("builtin_tags", builtin_tags()),
+        ("warned", warned()),
+        ("recursive", recursive()),
+        ("spinning", spinning()),
+        ("retagged", retagged()),
+        ("everything", plus(plus(synced(), reloadables()), trades())),
+    ]
+    var loaded = List<Outcome>()
+    var reloaded = List<Outcome>()
+    for (name, files) in scenarios {
+        let dir = "{root}/{name}"
+        pack_at(dir, files)
+        let resources = resources_with(jar, dir)
+        loaded.push(on_each(root, String(name), resources, lang, none, none))
+        reloaded.push(on_each(root, "{name} reload", resources, lang, some(base.copy()), none))
+    }
+
+    // Each did what it's here to: the problems of every registry told at once, sorted, and
+    // listed with the warnings for names that can't be paths.
+    let failed = "Registry loading errors:"
+    let s = loaded[0].lines.copy()
+    check(loaded[0].loaded == none and count(s, failed) == 1, "synced: {s}")
+    check(s.contains("E Invalid path in pack: minecraft:painting_variant/Upper.json, ignoring|"), "synced: {s}")
+    check(count(s, ">> Errors in element") >= 16, "synced: {s}")
+    check(s.contains(">> Errors in element minecraft:spawns:\njava.lang.IllegalStateException: Failed to parse minecraft:spawns from pack file/cal1817"), "synced: {s}")
+    check(s.find("> Errors in registry minecraft:banner_pattern:")! < s.find("> Errors in registry minecraft:dimension_type:")!, "synced: {s}")
+    check(s.find("> Errors in registry minecraft:dimension_type:")! < s.find("> Errors in registry minecraft:root:")!, "synced: {s}")
+    let r = loaded[1].lines.copy()
+    check(loaded[1].loaded == none and count(r, failed) == 1, "reloadable: {r}")
+    check(r.contains("E Invalid path in pack: rig:recipe/Upper.json, ignoring|"), "reloadable: {r}")
+    for registry in ["loot_table", "predicate", "item_modifier", "recipe", "advancement", "context_int_provider", "context_float_provider", "slot_source"] {
+        check(r.contains("> Errors in registry minecraft:{registry}:"), "reloadable {registry}: {r}")
+    }
+    // The trades are read with the world registries, which `/reload` keeps.
+    let t = loaded[2].lines.copy()
+    check(loaded[2].loaded == none and reloaded[2].loaded != none, "trades: {t}")
+    for registry in ["villager_trade", "trade_set", "enchantment_provider", "trial_spawner"] {
+        check(t.contains("> Errors in registry minecraft:{registry}:"), "trades {registry}: {t}")
+    }
+    // A built-in tag that can't be read or names what isn't there is logged and left out.
+    let b = loaded[3].lines.copy()
+    check(loaded[3].loaded != none and count(b, "Couldn't load tag") == 3 and count(b, "Couldn't read tag list") == 2, "builtin tags: {b}")
+    // Loot is warned of table by table in the registry's order, then provider by provider.
+    let w = loaded[4].lines.copy()
+    check(loaded[4].loaded != none and count(w, "W Found loot table element validation problem") == 12, "warned: {w}")
+    var last: usize = 0
+    for table in ["\{rig:a@", "\{minecraft:chests/rig_extra@", "\{aaa:first@", "\{rig:m@", "\{rig:z@", "\{aaa:none@", "\{rig:none@"] {
+        let at = w.find(table) ?? panic("warned: no {table} in {w}")
+        check(at >= last, "warned: {table} out of order in {w}")
+        last = at
+    }
+    check(loaded[5].loaded == none and loaded[5].lines.contains("rig:self of type minecraft:loot_table is recursively called"), "recursive: {loaded[5].lines}")
+    check(loaded[6].loaded == none and loaded[6].lines.is_empty(), "spinning: {loaded[6].lines}")
+    check(loaded[7].loaded == none and count(loaded[7].lines, "Couldn't load tag") == 2, "retagged: {loaded[7].lines}")
+    check(reloaded[7].loaded != none and count(reloaded[7].lines, "Couldn't load tag") == 3, "retagged reload: {reloaded[7].lines}")
+    check(loaded[8].loaded == none and reloaded[8].loaded == none, "everything")
+    check(reloaded[4].lines == loaded[4].lines and reloaded[5].lines == loaded[5].lines, "loot on /reload: {reloaded[4].lines}")
+
+    // Folders that can't be listed part way through the built-in tags, the trades and the
+    // reloadable registries, which stop the load at that registry's turn, and files that can't be
+    // read, which are problems and keep the boot cache from being written (CAL-1195).
+    if denies(root) {
+        let (tags, _) = with_shut(root, "shut_tags", builtin_tags(), ["data/minecraft/tags/item/shut", "data/minecraft/tags/entity_type/shut"], jar, lang, base)
+        check(tags.loaded == none, "shut tags: {tags.lines}")
+        let (traded, retraded) = with_shut(root, "shut_trades", trades(), ["data/rig/trade_set/shut", "data/rig/trial_spawner/shut"], jar, lang, base)
+        check(traded.loaded == none and retraded.loaded != none, "shut trades: {traded.lines}")
+        let (read, reread) = with_shut(root, "shut_reloadables", reloadables(), ["data/rig/advancement/shut", "data/rig/recipe/shut"], jar, lang, base)
+        check(read.loaded == none and reread.loaded == none, "shut reloadables: {read.lines}")
+        let unread_files: List<str> = ["data/minecraft/painting_variant/shut.json", "data/minecraft/tags/block/shut.json", "data/rig/loot_table/shut.json", "data/rig/recipe/shut.json"]
+        let (unread, _) = with_shut(root, "unreadable", List<(str, str)>(), unread_files, jar, lang, base)
+        check(unread.loaded == none and not unread.read_all, "unreadable: {unread.lines}")
+    }
+
+    // A plugin's registries, loaded with the packs, and an entry naming what it hasn't.
+    var plugins = PluginRegistries.new([], 0)
+    let (status, _) = plugins.register(1, String("rig"), REGISTRY_ENCHANTMENT, String("glow"), [10, 0])
+    check(status == 0, "the plugin's enchantment: {status}")
+    let custom = some(Shared(plugins))
+    for (name, files) in [("plugin", plugin_named()), ("plugin_broken", plugin_broken())] {
+        let dir = "{root}/{name}"
+        pack_at(dir, files)
+        let resources = resources_with(jar, dir)
+        let got = on_each(root, String(name), resources, lang, none, custom.copy())
+        check((got.loaded != none) == (name == "plugin"), "{name}: {got.lines}")
+        if let cold = got.loaded {
+            let again = on_each(root, "{name} reload", resources, lang, some(cold.copy()), none)
+            check(again.loaded != none, "{name} reload: {again.lines}")
+        }
+    }
+
+    set_workers(before)
+    remove_dir_all(root)!
+    println("ok")
+}

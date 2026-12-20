@@ -102,10 +102,17 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
             return none
         }
     }
-    for i in 0..registries.builtin.len() {
-        match load_tags_checked(resources, mut registries.builtin[i], mut logs, mut read_ok) {
-            ok(_) => {},
-            err(_) => return none,
+    // Each loads at once on `std.pool`'s threads (CAL-1817), changing only its own registry, and
+    // what each logged is logged in turn, up to one that fails, as loading them in turn does.
+    for t in tag_each(resources, mut registries.builtin) {
+        for e in t.logs {
+            logs.push(e.copy())
+        }
+        if not t.read_ok {
+            read_ok = false
+        }
+        if t.failed {
+            return none
         }
     }
     registries.world = match world_registries(resources, mut logs) {
@@ -384,8 +391,13 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
     var refs = Refs.new()
     var read = List<Registry>()
     var unbound = List<List<Identifier>>()
+    // Each registry's entries are read before any registry's tags: reading one names the others
+    // only in `refs`, and loading a registry's tags changes only that registry.
+    let lists = list_each(resources, names)
+    var got = read_each(codecs, codecs_of, lists, registries, resources)
+    var at: usize = 0
     for k in 0..names.len() {
-        var r = try read_reloadable(codecs, names[k], codecs_of[k], registries, resources, mut refs, mut problems, mut logs, mut read_ok)
+        var r = try take_listed(names[k], lists[k], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
         // Each loads its tags once its entries are in, `TagLoader.loadTagsForRegistry` with
         // `ElementLookup.fromGetters`, which makes a placeholder for an entry a tag needs that
         // never came, as a synchronized registry's are made (CAL-497).
@@ -409,19 +421,25 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
 // tags, which the boot cache doesn't keep.
 fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
     var refs = Refs.new()
+    // Made in this order, as reading makes none, so reading them all at once reads what reading
+    // each in turn would.
     let trade = villager_trade(mut codecs)
     let set = trade_set(mut codecs)
     let provider = enchantment_provider(mut codecs)
-    let trades = try read_reloadable(codecs, String("villager_trade"), trade, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
-    var sets = try read_reloadable(codecs, String("trade_set"), set, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
+    let trial = trial_spawner_config(mut codecs)
+    let names: List<String> = [String("villager_trade"), String("trade_set"), String("enchantment_provider"), String("trial_spawner")]
+    let lists = list_each(resources, names)
+    var got = read_each(codecs, [trade, set, provider, trial], lists, registries, resources)
+    var at: usize = 0
+    let trades = try take_listed(names[0], lists[0], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
+    var sets = try take_listed(names[1], lists[1], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
     if let w = registries.find_world(String("minecraft:villager_trade")) {
         for k in 0..sets.contents.len() {
             sets.contents[k] = listed_trades(sets.contents[k], registries.world[w])
         }
     }
-    let providers = try read_reloadable(codecs, String("enchantment_provider"), provider, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
-    let trial = trial_spawner_config(mut codecs)
-    let configs = try read_reloadable(codecs, String("trial_spawner"), trial, registries, resources, mut refs, mut problems, mut logs, mut read_ok)
+    let providers = try take_listed(names[2], lists[2], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
+    let configs = try take_listed(names[3], lists[3], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
     return [trades, sets, providers, configs]
 }
 
@@ -607,28 +625,155 @@ fn listed_trades(bytes: List<u8>, trades: Registry) -> List<u8> {
     return out
 }
 
-// The reloadable registry `name`'s entries from `resources`, each read with `codec`, in the order
-// of their files' identifiers, as `RegistryDataLoader.load` registers them, the entries of the
-// reloadable registries they name in `refs`. An entry that can't be read is a problem, and isn't
-// there.
-fn read_reloadable(codecs: Codecs, name: String, codec: usize, registries: Registries, resources: Resources, refs: mut Refs, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> Registry ! String {
+// A registry's tags loaded, as `load_tags_checked` loads them: what it logged, held to be logged
+// in the registry's turn, whether it failed and whether every file could be read.
+struct Tagged {
+    logs: List<Entry>
+    failed: bool = false
+    read_ok: bool = true
+}
+
+// The tags of each of `regs` loaded into it, at once on `std.pool`'s threads, each loading changing
+// only its own registry.
+fn tag_each(resources: Resources, regs: mut List<Registry>) -> List<Tagged> {
+    var out = List<Tagged>()
+    out.reserve(regs.len())
+    for _ in 0..regs.len() {
+        out.push(Tagged { logs: List<Entry>() })
+    }
+    parallel for i in 0usize..regs.len() {
+        out[i] = tag_one(resources, mut regs[i])
+    }
+    return out
+}
+
+fn tag_one(resources: Resources, r: mut Registry) -> Tagged {
+    var t = Tagged { logs: List<Entry>() }
+    match load_tags_checked(resources, mut r, mut t.logs, mut t.read_ok) {
+        ok(_) => {},
+        err(_) => t.failed = true,
+    }
+    return t
+}
+
+// A registry's files, listed as `resources.list` lists them, with what listing them logged, held
+// to be logged in the registry's turn; or, where the listing failed, why.
+struct Listed {
+    files: List<Resource>
+    logs: List<Entry>
+    failed: String? = none
+}
+
+// Each registry of `names` listed in turn, up to the first whose listing fails, as reading each in
+// turn would list them: the registries after that one aren't listed.
+fn list_each(resources: Resources, names: List<String>) -> List<Listed> {
+    var out = List<Listed>()
+    for name in names {
+        var logs = List<Entry>()
+        match resources.list(name, String(".json"), mut logs) {
+            ok(files) => out.push(Listed { files: files, logs: logs }),
+            err(e) => {
+                out.push(Listed { files: List<Resource>(), logs: logs, failed: some(e) })
+                return out
+            },
+        }
+    }
+    return out
+}
+
+// One file read with a codec, as `read_entry` reads it: its contents, or the exception that
+// stopped it, with what it named in `refs` and whether its file could be read.
+struct Got {
+    bytes: List<u8>? = none
+    cause: String = String()
+    refs: Refs
+    read_ok: bool = true
+}
+
+impl Got {
+    fn new() -> Got {
+        return Got { refs: Refs.new() }
+    }
+}
+
+fn read_got(codecs: Codecs, codec: usize, resources: Resources, file: Resource, registries: Registries) -> Got {
+    var got = Got.new()
+    match read_entry(codecs, codec, resources, file, registries, mut got.refs, mut got.read_ok) {
+        ok(bytes) => got.bytes = some(bytes),
+        err(cause) => got.cause = cause,
+    }
+    return got
+}
+
+// Every file `lists` lists, the `k`th registry's each read with `codecs_of[k]`, by registry and
+// then file, read at once on `std.pool`'s threads (CAL-1817). A read changes only its own `Got`,
+// and the codecs, the registries and the packs are only read, so what each gives is what reading
+// them in turn gives.
+fn read_each(codecs: Codecs, codecs_of: List<usize>, lists: List<Listed>, registries: Registries, resources: Resources) -> List<Got> {
+    var jobs = List<(usize, usize)>()
+    for k in 0..lists.len() {
+        for f in 0..lists[k].files.len() {
+            jobs.push((k, f))
+        }
+    }
+    var got = List<Got>()
+    got.reserve(jobs.len())
+    for _ in 0..jobs.len() {
+        got.push(Got.new())
+    }
+    parallel for j in 0usize..jobs.len() {
+        let (k, f) = jobs[j]
+        got[j] = read_got(codecs, codecs_of[k], resources, lists[k].files[f], registries)
+    }
+    return got
+}
+
+// The reloadable registry `name`'s entries, its files in `list` as `read_each` read them from
+// `got[at]` on, in the order of their identifiers, as `RegistryDataLoader.load` registers them,
+// what they name in `refs`. An entry that can't be read is a problem, and isn't there. What the
+// listing logged is logged first; a listing that failed fails here, as it failed reading each
+// registry in turn.
+fn take_listed(name: String, list: Listed, got: mut List<Got>, at: mut usize, resources: Resources, refs: mut Refs, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> Registry ! String {
+    for e in list.logs {
+        logs.push(e.copy())
+    }
+    if let e = list.failed {
+        fail e.copy()
+    }
     let id = Identifier { namespace: "minecraft", path: name.copy() }
     var r = Registry.new(id.copy(), false)
     let prefix_len = name.len() + 1
-    for f in try resources.list(name, String(".json"), mut logs) {
+    for f in list.files {
         let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
-        match read_entry(codecs, codec, resources, f, registries, mut refs, mut read_ok) {
-            ok(bytes) => {
+        let j = at
+        at += 1
+        take_refs(mut refs, mut got[j].refs)
+        if not got[j].read_ok {
+            read_ok = false
+        }
+        match got[j].bytes.take() {
+            some(bytes) => {
                 r.add(entry, some(f.pack))
                 r.contents.push(bytes)
             },
-            err(cause) => {
+            none => {
                 let pack = resources.pack_id(f.pack)
-                add(mut problems, Problem { registry: id.copy(), element: entry.copy(), exception: "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: {cause}" })
+                add(mut problems, Problem { registry: id.copy(), element: entry.copy(), exception: "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: {got[j].cause}" })
             },
         }
     }
     return r
+}
+
+// What one read named and logged, after what those before it did, as one `Refs` reading them in
+// turn has them.
+fn take_refs(into: mut Refs, from: mut Refs) {
+    into.values.extend(from.values)
+    into.tags.extend(from.tags)
+    into.logged.extend(from.logged)
+    from.values.clear()
+    from.tags.clear()
+    from.logged.clear()
 }
 
 // `MappedRegistry.freeze` of `r`, the registry `refs` know as `at`: the entries its tags or
@@ -660,43 +805,62 @@ fn freeze(r: Registry, at: usize, unbound: List<Identifier>, refs: Refs, problem
 // go in `fulls`, by registry and then entry, each read again with that codec; the other registries
 // have none.
 fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Resource>>, resources: Resources, refs: mut Refs, problems: mut List<Problem>, fulls: mut List<List<List<u8>>>, read_ok: mut bool) -> List<List<List<u8>?>> {
+    // Each registry's codecs, made in turn before any entry is read, as reading makes none.
+    var codec_of = List<usize>()
+    var full_of = List<usize?>()
+    for i in 0..registries.synced.len() {
+        let found = network_codec(mut codecs, registries.synced[i].name.path)
+        let codec = found else panic("no network codec for {registries.synced[i].name.to_string()}")
+        codec_of.push(codec)
+        full_of.push(full_codec(codecs, registries.synced[i].name.path) ?? variant_full(codecs, registries.synced[i].name.path))
+    }
+    // Every entry of every registry, read at once on `std.pool`'s threads (CAL-1817), each
+    // changing only its own `SyncedGot`, then taken in order, by registry and then entry.
+    var jobs = List<(usize, usize)>()
+    for i in 0..files.len() {
+        for k in 0..files[i].len() {
+            jobs.push((i, k))
+        }
+    }
+    var got = List<SyncedGot>()
+    got.reserve(jobs.len())
+    for _ in 0..jobs.len() {
+        got.push(SyncedGot.new())
+    }
+    parallel for j in 0usize..jobs.len() {
+        let (i, k) = jobs[j]
+        got[j] = read_synced(codecs, codec_of[i], full_of[i], resources, files[i][k], registries)
+    }
     var out = List<List<List<u8>?>>()
+    var at: usize = 0
     for i in 0..registries.synced.len() {
         var mine = List<List<u8>?>()
         var full = List<List<u8>>()
-        let found = network_codec(mut codecs, registries.synced[i].name.path)
-        let codec = found else panic("no network codec for {registries.synced[i].name.to_string()}")
-        let full_with = full_codec(codecs, registries.synced[i].name.path) ?? variant_full(codecs, registries.synced[i].name.path)
         for k in 0..files[i].len() {
-            let file = files[i][k].copy()
-            let logged_before = refs.logged.len()
-            match read_entry(codecs, codec, resources, file, registries, mut refs, mut read_ok, true) {
-                ok(bytes) => {
+            let j = at
+            at += 1
+            take_refs(mut refs, mut got[j].refs)
+            if not got[j].read_ok {
+                read_ok = false
+            }
+            match got[j].network.take() {
+                some(bytes) => {
                     mine.push(some(bytes))
-                    // Only entries with ordered maps need a separate server copy when the
-                    // same codec otherwise serves both sides (entity_scores, CAL-1758).
-                    if full_with != none or refs.needs_order {
-                        let f = full_with ?? codec
+                    if let f = got[j].full.take() {
                         while full.len() < k {
                             full.push(List<u8>())
                         }
-                        // What `promotePartial` logged once, as vanilla reads the entry with its
-                        // full codec alone: the full read's (CAL-1101).
-                        refs.logged.truncate(logged_before)
-                        full.push(match read_entry(codecs, f, resources, file, registries, mut refs, mut read_ok) {
-                            ok(b) => b,
-                            err(cause) => {
-                                entry_problem(mut problems, registries.synced[i], k, resources.pack_id(file.pack), cause)
-                                mine[k] = none
-                                List<u8>()
-                            },
-                        })
+                        full.push(f)
+                    }
+                    if let cause = got[j].cause.take() {
+                        entry_problem(mut problems, registries.synced[i], k, resources.pack_id(files[i][k].pack), cause)
+                        mine[k] = none
                     }
                 },
-                err(cause) => {
-                    entry_problem(mut problems, registries.synced[i], k, resources.pack_id(file.pack), cause)
+                none => {
+                    entry_problem(mut problems, registries.synced[i], k, resources.pack_id(files[i][k].pack), got[j].cause.take() ?? String())
                     mine.push(none)
-                    if full_with != none {
+                    if full_of[i] != none {
                         full.push(List<u8>())
                     }
                 },
@@ -706,6 +870,50 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
         fulls.push(full)
     }
     return out
+}
+
+// One synchronized entry, read with its network codec and, where the server keeps its contents
+// in full, again with its full codec: the network read's contents, or `none` where it failed; the
+// full read's, empty where it failed, or `none` where it didn't run; the exception of the read
+// that failed; what the reads named and logged; and whether the file could be read.
+struct SyncedGot {
+    network: List<u8>? = none
+    full: List<u8>? = none
+    cause: String? = none
+    refs: Refs
+    read_ok: bool = true
+}
+
+impl SyncedGot {
+    fn new() -> SyncedGot {
+        return SyncedGot { refs: Refs.new() }
+    }
+}
+
+fn read_synced(codecs: Codecs, codec: usize, full_with: usize?, resources: Resources, file: Resource, registries: Registries) -> SyncedGot {
+    var got = SyncedGot.new()
+    match read_entry(codecs, codec, resources, file, registries, mut got.refs, mut got.read_ok, true) {
+        ok(bytes) => {
+            got.network = some(bytes)
+            // Only entries with ordered maps need a separate server copy when the same codec
+            // otherwise serves both sides (entity_scores, CAL-1758).
+            if full_with != none or got.refs.needs_order {
+                let f = full_with ?? codec
+                // What `promotePartial` logged once, as vanilla reads the entry with its full
+                // codec alone: the full read's (CAL-1101).
+                got.refs.logged.clear()
+                match read_entry(codecs, f, resources, file, registries, mut got.refs, mut got.read_ok) {
+                    ok(b) => got.full = some(b),
+                    err(cause) => {
+                        got.full = some(List<u8>())
+                        got.cause = some(cause)
+                    },
+                }
+            }
+        },
+        err(cause) => got.cause = some(cause),
+    }
+    return got
 }
 
 fn entry_problem(problems: mut List<Problem>, r: Registry, at: usize, pack: String, cause: String) {
