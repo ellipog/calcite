@@ -66,7 +66,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -1759,7 +1759,7 @@ fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
         w.i64(v.fuel)
         w.u8(if v.query != none { v.end | ROUTE_QUERY } else { v.end })
         w.i64(v.clock.ms)
-        let stopped = (v.clock.fault == CLOCK_OVER or v.clock.fault == CLOCK_EPOCH or v.clock.fault == CLOCK_FUEL) and v.clock.fuel != -1
+        let stopped = v.clock.fault <= CLOCK_CUTOFF and v.clock.fuel != -1 and valid_clock_stop(v.clock.fault, v.clock.fuel)
         w.u8(if stopped { v.clock.fault | ROUTE_STOP_POINT } else { v.clock.fault })
         if stopped { w.varlong(v.clock.fuel) }
         w.bool(v.own_cap)
@@ -1788,7 +1788,7 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
         let flags = try r.u8()
         let fault = flags & ~ROUTE_STOP_POINT
         let stopped = if flags & ROUTE_STOP_POINT != 0 { try r.varlong() } else { -1 }
-        if flags & ROUTE_STOP_POINT != 0 and (stopped == -1 or not (fault == CLOCK_EPOCH or (fault == CLOCK_FUEL and stopped >= 0) or (fault == CLOCK_OVER and stopped != 0))) {
+        if flags & ROUTE_STOP_POINT != 0 and (stopped == -1 or fault > CLOCK_CUTOFF or not valid_clock_stop(fault, stopped)) {
             fail DecodeError { message: "invalid route stop point {stopped}" }
         }
         let own_cap = try r.bool()
@@ -2179,7 +2179,7 @@ impl Router {
             let held_up = wall_ns > backstop
             let cpu_inside = clock_ns(cpu_clock).saturating_sub(cpu_held)
             let spent = if run_ns <= cap_ns { run_ns } else { timer.charge(called, run_ns, read: true, excluded_cpu: cpu_inside) }
-            let end = if forced { verdict.end } else if out.outer and (wasm or not held_up) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
+            let end = if forced { verdict.end } else if clocked.fault == CLOCK_CUTOFF or (out.outer and (wasm or not held_up)) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
                 failed = some(if held_up and spent <= cap_ns + grace_ns { lent.value.guard.held_up(lending.handler, wall_ns, backstop) } else { lent.value.guard.overran(lending.handler, spent, cap_ns) })
@@ -2194,7 +2194,7 @@ impl Router {
                 if ready {
                     if let Backend.Wasm(w, _) = mut lent.value.backend { _ = w.replace_global(saved) }
                 }
-            } else if end == ROUTE_CAPPED {
+            } else if end == ROUTE_CAPPED and clocked.fault != CLOCK_CUTOFF {
                 if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the call's time too.
@@ -6630,10 +6630,12 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let forced = p.guard.forced_clock()
             wasm.limits.tick_cutoff_ns = p.guard.call_cutoff_ns(budget)
             wasm.limits.trace_timing = p.guard.trace_wasm
-            wasm.limits.replay_import = if let f = forced { if f.fault == CLOCK_EPOCH and f.fuel < -1 { f.fuel } else { -1 } } else { -1 }
+            let forced_cutoff = if let f = forced { f.fault == CLOCK_CUTOFF } else { false }
+            wasm.limits.replay_cutoff = forced_cutoff
+            wasm.limits.replay_import = if let f = forced { if (f.fault == CLOCK_EPOCH or forced_cutoff) and f.fuel < -1 { f.fuel } else { -1 } } else { -1 }
             wasm.limits.untimed = forced != none or p.guard.call_clock_is_set()
             wasm.limits.fuel = match forced {
-                some(f) => if f.fault == CLOCK_FUEL or (f.fault == CLOCK_EPOCH and f.fuel >= 0) { f.fuel } else { -1 },
+                some(f) => if f.fault == CLOCK_FUEL or ((f.fault == CLOCK_EPOCH or forced_cutoff) and f.fuel >= 0) { f.fuel } else { -1 },
                 none => -1,
             }
             wasm.limits.fuel_cell = caller_fuel_cell(bindings.service_clock)
@@ -6655,6 +6657,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.backstop_ns = 0
             wasm.limits.tick_cutoff_ns = 0
             wasm.limits.replay_import = -1
+            wasm.limits.replay_cutoff = false
             wasm.limits.trace_timing = false
             wasm.limits.clock = 0
             wasm.limits.fault_cpu_clock = 0
@@ -6669,9 +6672,10 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             pop_context()
             // Stopped on its cap, below its own budget: no fault, as a native service.
             let forced_epoch = if let f = forced { f.fault == CLOCK_EPOCH } else { false }
+            let cutoff = epoch and wasm.global_tick_timed_out() and (forced == none or forced_cutoff)
             let fuel_stop = if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }
             let import_stop = wasm.global_import_stop()
-            if replay_cap or (capped and not wasm.global_tick_timed_out() and not forced_epoch and (epoch or fuel_stop)) {
+            if (replay_cap and not forced_cutoff) or (capped and not cutoff and not forced_epoch and not forced_cutoff and (epoch or fuel_stop)) {
                 host.end(false)
                 let clocked = if replay_cap { forced! } else { Clocked { ms: ms, fault: if epoch { CLOCK_EPOCH } else { CLOCK_FUEL } } }
                 var stopped = p.guard.stopped_outer(budget, ns, clocked)
@@ -6685,7 +6689,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 return stopped
             }
             let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
-            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: excluded_cpu)
+            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: excluded_cpu, cutoff: cutoff)
             if import_stop < -1 {
                 p.guard.stopped_at_import(import_stop)
             } else if epoch or fuel_stop {
