@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## チェストを開き直さずにタイトルを変更する
+
+追跡中の仮想チェストでページを切り替えるには、同じコールバック内で `inventory_edit_virtual` が返した編集ハンドルを `inventory_set_virtual_title` に渡します。スロットも同じハンドルで更新します。書き込みに失敗すると編集全体が破棄されます。
+
+## キットをまとめて配布する
+
+プレイヤーのリージョンでキットを配布するコマンドでは、`player_grant_sequence` を読み、次の番号を `player_grant_items` に渡します。全量が入らない場合は何も配布されません。後のコマンドで番号を再確認してから受け取り済みとして記録します。
+
 リファレンス（英語）：[インベントリ](../../../../../docs/plugins/api/inventory.md)。

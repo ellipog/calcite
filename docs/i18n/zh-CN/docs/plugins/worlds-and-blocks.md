@@ -100,4 +100,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
+## 镜像和旋转选区
+
+用 `blocks_transform` 对长方体区域中的方块状态先做镜像变换，再做旋转。检查返回的缓冲区后再写入世界。方块实体数据需要单独处理。
+
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

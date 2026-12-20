@@ -71,4 +71,12 @@ let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 ```
 
+## 不重新打开箱子就能更改标题
+
+为已跟踪的虚拟箱子翻页时，在同一次回调中把 `inventory_edit_virtual` 返回的编辑句柄传给 `inventory_set_virtual_title`，并用同一句柄更新槽位。任何一次写入失败都会放弃整次编辑。
+
+## 发放完整礼包
+
+在玩家所在区域执行领取礼包的命令时，先读取 `player_grant_sequence`，再把下一个序号传给 `player_grant_items`。背包放不下整个礼包时不会发放任何物品。等下次执行命令时再次核对序号，再将礼包标记为已领取。
+
 参考文档（英文）：[inventory](../../../../../docs/plugins/api/inventory.md)。

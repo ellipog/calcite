@@ -100,4 +100,8 @@ So neither the call nor the handlers after it in the same step read its writes: 
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller’s region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
 
+## Mirror and rotate a selection
+
+Use `blocks_transform` to mirror a box of block states and then rotate it. Inspect the resulting buffer before writing it to the world. Handle block entity data separately.
+
 Reference: [world](api/world.md), [block](api/block.md).

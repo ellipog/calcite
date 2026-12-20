@@ -100,4 +100,8 @@ Así que ni la llamada ni los manejadores que vienen después en el mismo paso l
 
 Las llamadas de datos de entidades de bloque y chunks requieren una llamada normal de región y un chunk completo en ella. Las escrituras se aplican si la llamada termina bien; las lecturas ven los datos confirmados. El identificador devuelto por `chunk_at` se puede conservar entre llamadas. El de un evento de chunk solo es válido durante su callback. Cada lectura comprueba que el chunk siga completamente cargado en la región de quien llama. Lee el NBT de Anvil sin comprimir con `scratch_read` y libéralo con `scratch_free`.
 
+## Reflejar y girar una selección
+
+Usa `blocks_transform` para reflejar un volumen de estados de bloque y luego girarlo. Revisa el búfer resultante antes de escribirlo en el mundo. Procesa los datos de las entidades de bloque por separado.
+
 Referencia (en inglés): [mundo](../../../../../docs/plugins/api/world.md), [bloque](../../../../../docs/plugins/api/block.md).
