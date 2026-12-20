@@ -148,7 +148,7 @@ Ordrer som utføres når kallet returnerer, kjøres i rekkefølgen de sist ble k
 
 Når ingen plugin lenger erstatter en type, eller en annen plugin overtar den, slipper mobene angrepsmålet pluginen ga dem ved starten av neste tick. Inntil da beholder en plugin som deaktiveres i løpet av ticken, registreringen uten å gi ordrer. En endring bare i lagene til typen fjerner ingenting, siden målene fortsatt kjører. Effekter en plugin har gitt, blir værende slik `/effect give` etterlater dem.
 
-`sense` og `act` kan kalle [tjenester som bare leser](services.md). Vanlige tjenester returnerer `denied`.
+`sense` kan kalle [tjenester som bare leser](services.md). `act` kan også kalle tjenester som er oppført i `act_services`. Endringer i pluginens poster og ordrer til moben som handler, lagres midlertidig og trer først i kraft når `act` lykkes.
 
 ### Lag {#wraps}
 

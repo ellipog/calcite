@@ -69,6 +69,7 @@ import world.states.{StateCodec}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
+import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode as encode_act_journal}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.rpc_methods.{RpcMethod}
@@ -1740,6 +1741,8 @@ struct ServiceFrame {
     room_ns: u64
     // Whether a call routed in this invocation came back `budget_exceeded`, so no other runs.
     exhausted: bool = false
+    act_service: bool = false
+    act_failed: bool = false
     // The address of the loader's `RouteTape`, 0 for none.
     tape: u64 = 0
     // The plugins subscribed to each plugin event, by load-order slot (CAL-2085).
@@ -1814,12 +1817,14 @@ const ROUTE_LATE: u8 = 2
 const ROUTE_OVERRAN: u8 = 3
 const ROUTE_STOP_POINT: u8 = 128
 const ROUTE_QUERY: u8 = 64
+const ROUTE_ACT_SERVICE: u8 = 32
 
 struct QueryAnswer {
     key: List<u8>
     status: i32 = STATUS_BUDGET_EXCEEDED
     output: List<u8> = []
     exhausted: bool = true
+    journal: List<u8>? = none
 }
 
 /// What the clock decided of a routed call: whether its caller's time refused it, the fuel it was
@@ -1890,7 +1895,7 @@ fn tape_end(at: u64, slot: usize, end: u8, clock: Clocked, billed: u64) {
     unsafe { _ = tape.into_ptr() }
 }
 
-fn tape_query(at: u64, slot: usize, routed: Routed, exhausted: bool) {
+fn tape_query(at: u64, slot: usize, routed: Routed, exhausted: bool, journal: List<u8>?) {
     if at == 0 { return }
     let cell: [u64; 1] = [at]
     var tape = unsafe { cell.as_ptr().cast<*RouteTape>().read().to_box() }
@@ -1899,6 +1904,7 @@ fn tape_query(at: u64, slot: usize, routed: Routed, exhausted: bool) {
             q.status = routed.status
             q.output = routed.output.copy()
             q.exhausted = exhausted
+            q.journal = journal.copy()
         }
     }
     unsafe { _ = tape.into_ptr() }
@@ -1925,7 +1931,12 @@ fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
     for v in verdicts {
         w.bool(v.refused)
         w.i64(v.fuel)
-        w.u8(if v.query != none { v.end | ROUTE_QUERY } else { v.end })
+        var marked = v.end
+        if let q = v.query {
+            marked |= ROUTE_QUERY
+            if q.journal != none { marked |= ROUTE_ACT_SERVICE }
+        }
+        w.u8(marked)
         w.i64(v.clock.ms)
         let stopped = v.clock.fault <= CLOCK_CUTOFF and v.clock.fuel != -1 and valid_clock_stop(v.clock.fault, v.clock.fuel)
         w.u8(if stopped { v.clock.fault | ROUTE_STOP_POINT } else { v.clock.fault })
@@ -1938,6 +1949,10 @@ fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
             w.bool(q.exhausted)
             w.count(q.output.len())
             w.raw(q.output)
+            if let journal = q.journal {
+                w.count(journal.len())
+                w.raw(journal)
+            }
         }
     }
     return w.into_bytes()
@@ -1950,8 +1965,11 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
         let refused = try r.bool()
         let fuel = try r.i64()
         let marked = try r.u8()
-        let end = marked & ~ROUTE_QUERY
+        let end = marked & ~(ROUTE_QUERY | ROUTE_ACT_SERVICE)
         if end > ROUTE_OVERRAN { fail DecodeError { message: "invalid routed call outcome" } }
+        if marked & ROUTE_ACT_SERVICE != 0 and marked & ROUTE_QUERY == 0 {
+            fail DecodeError { message: "act service without a routed outcome" }
+        }
         let ms = try r.i64()
         let flags = try r.u8()
         let fault = flags & ~ROUTE_STOP_POINT
@@ -1968,7 +1986,11 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
             let exhausted = try r.bool()
             let size = try r.count(MAX_SERVICE_BYTES)
             let output = try r.bytes(size)
-            query = some(QueryAnswer { key: key, status: status, exhausted: exhausted, output: output })
+            let journal = if marked & ROUTE_ACT_SERVICE != 0 {
+                let length = try r.count(MAX_ACT_JOURNAL)
+                some(try r.bytes(length))
+            } else { none }
+            query = some(QueryAnswer { key: key, status: status, exhausted: exhausted, output: output, journal: journal })
         }
         out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault, fuel: stopped }, own_cap: own_cap, charged_ns: u64.wrap(charged), query: query })
     }
@@ -1977,6 +1999,24 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
 
 struct Router {
     at: u64
+}
+
+fn restore_act_service(at: u64, parent: CtxToken, owner: String, input: List<u8>, bytes: own List<u8>, effects: mut Effects) -> bool {
+    let (records, orders, reserved) = match decode_act_journal(owner, bytes) {
+        ok(journal) => journal,
+        err(_) => return false,
+    }
+    var services = unsafe { services_at(at) }
+    let mark = services.value.service_mark(parent)
+    let token = services.value.begin_service(parent, owner, input, act_service: true)
+    if let t = token {
+        services.value.restore_service_records(t, records)
+        services.value.end_service(t, mark, true)
+        effects.orders = orders
+        effects.reserved = reserved
+    }
+    unsafe { _ = services.into_ptr() }
+    return token != none
 }
 
 // What a call through the service frame is (CAL-1800): a service's or a plugin event handler's, on
@@ -1992,6 +2032,7 @@ struct Lending {
     mob: MobCall? = none
     query: List<u8>? = none
     undo: bool = false
+    act_service: bool = false
 }
 
 // The plugin lent at `k` of `frame`, if it may run a call: none, and the frame handed back, with
@@ -2013,11 +2054,12 @@ fn may_lend(frame: ServiceFrame, found: usize?) -> i32? {
 impl ServiceRouter for Router {
     fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
         let cell: [u64; 1] = [self.at]
-        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         let found = frame.value.find(owner)
         let bindings = unsafe { frame.value.bindings() }
         let mob = bindings.value.mob != none
         let sense_or_act = if let m = bindings.value.mob { not m.goal and m.provider == PROVIDER_MOB_AI } else { false }
+        let acting = if let m = bindings.value.mob { sense_or_act and m.acting } else { false }
         let service_host = bindings.value.services
         unsafe { _ = bindings.into_ptr() }
         if let status = may_lend(frame.value, if mob and not sense_or_act { none } else { found }) {
@@ -2031,6 +2073,7 @@ impl ServiceRouter for Router {
         given.extend(input)
         var query: List<u8>? = none
         var undo = false
+        var act_service = false
         {
             let services = unsafe { services_at(service_host) }
             let name = services.value.service_name(owner, service)
@@ -2041,20 +2084,23 @@ impl ServiceRouter for Router {
                 _ => false,
             }
             let allowed = supported and (if let n = name { p.value.manifest.query_services.contains(n) } else { false })
+            act_service = acting and supported and not allowed and (if let n = name { p.value.manifest.act_services.contains(n) } else { false })
             undo = not mob and (if let n = name { p.value.manifest.service_undo.contains(n) } else { false })
             unsafe { _ = p.into_ptr() }
-            if mob and not allowed {
+            if mob and not allowed and not act_service {
                 unsafe { _ = frame.into_ptr() }
                 return Routed { status: STATUS_DENIED }
             }
             if mob {
                 var key = Writer.new()
                 key.i64(i64.wrap(service.raw))
+                if act_service { key.bool(true) }
                 key.raw(given)
                 query = some(sha256(key.into_bytes()))
             }
         }
-        let lending = Lending { handler: String("service"), budget: Budget.Service, kind: CALL_KIND_SERVICE, subject: service.raw, stat: SLOT_SERVICE, query: query, undo: undo }
+        if act_service { frame.value.act_service = true }
+        let lending = Lending { handler: String("service"), budget: Budget.Service, kind: CALL_KIND_SERVICE, subject: service.raw, stat: SLOT_SERVICE, query: query, undo: undo, act_service: act_service }
         return self.run_lent(frame, found!, scope, lending, given, parent, owner)
     }
 
@@ -2163,6 +2209,22 @@ impl ServiceRouter for Router {
 
 extern "C" fn calcite_deadline_routes_expired() -> i32
 
+fn frame_exhausted(at: u64) -> bool {
+    let cell: [u64; 1] = [at]
+    let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+    let exhausted = frame.value.exhausted
+    unsafe { _ = frame.into_ptr() }
+    return exhausted
+}
+
+fn frame_act_failed(at: u64) -> bool {
+    let cell: [u64; 1] = [at]
+    let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+    let failed = frame.value.act_failed
+    unsafe { _ = frame.into_ptr() }
+    return failed
+}
+
 impl Router {
     // Runs `lending`, the call of the plugin lent at `k` of `frame`, `owner`, handed `given`, from
     // the call whose token with the services is `parent`: what it came to (CAL-1760, CAL-1800).
@@ -2170,6 +2232,7 @@ impl Router {
         let cell: [u64; 1] = [self.at]
         // A layer's time is its own, on its own tick budget, never its caller's (CAL-1800).
         let layer = lending.mob != none
+        let parent_act_failed = frame.value.act_failed
         // The call's cap: its own budget, but no more than the caller has left past the reserve it
         // keeps to go on with, in time and in fuel. With nothing past the reserve, nothing runs. A
         // recording keeps what the clock decided here and a replay forces it.
@@ -2205,7 +2268,9 @@ impl Router {
         if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
         // The cap is the call's own budget when its caller has more left, in time and fuel.
         let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
-        let query = if let key = lending.query { some(QueryAnswer { key: key.copy() }) } else { none }
+        let query = if let key = lending.query {
+            some(QueryAnswer { key: key.copy(), journal: if lending.act_service { some([]) } else { none } })
+        } else { none }
         let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0 or room_left == 0 or unsafe { calcite_deadline_routes_expired() } != 0, fuel: live_fuel, own_cap: own_cap, query: query.copy() }
         let tape = frame.value.tape
         let (verdict, forced, slot) = tape_begin(tape, live)
@@ -2213,14 +2278,29 @@ impl Router {
             var answer = Routed { status: STATUS_SERVICE_FAILED }
             if forced {
                 if let q = verdict.query {
-                    if lending.query == some(q.key.copy()) {
+                    if lending.query == some(q.key.copy()) and lending.act_service == (q.journal != none) {
                         answer = Routed { status: q.status, output: q.output.copy() }
                         if q.exhausted { frame.value.exhausted = true }
+                        if let bytes = q.journal {
+                            if q.status < 0 {
+                                frame.value.act_failed = true
+                                if not bytes.is_empty() { tape_mismatch(tape) }
+                            } else {
+                                let bindings = unsafe { frame.value.bindings() }
+                                let at = bindings.value.services
+                                unsafe { _ = bindings.into_ptr() }
+                                if not restore_act_service(at, parent, owner, given, bytes.copy(), mut answer.effects) {
+                                    answer = Routed { status: STATUS_SERVICE_FAILED }
+                                    tape_mismatch(tape)
+                                }
+                            }
+                        }
                     } else { tape_mismatch(tape) }
                 } else {
                     tape_mismatch(tape)
                 }
             }
+            if lending.act_service and answer.status < 0 { frame.value.act_failed = true }
             unsafe { _ = lent.into_ptr() }
             unsafe { _ = frame.into_ptr() }
             return answer
@@ -2256,23 +2336,26 @@ impl Router {
         // of the whole milliseconds its budget gives (CAL-1800).
         b.service_own = layer and verdict.own_cap
         b.serving = not layer
-        b.query_service = query != none
-        if b.query_service { b.voter = none }
+        b.query_service = query != none and not lending.act_service
+        b.act_service = lending.act_service
+        if query != none { b.voter = none }
         b.lent = true
         b.menu_owner = none
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
+        if layer { frame.value.act_failed = false }
         // Release the frame before the call runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
         var services = unsafe { services_at(b.services) }
         let mark = services.value.service_mark(parent)
-        let begun = services.value.begin_service(parent, owner, given)
+        let begun = services.value.begin_service(parent, owner, given, act_service: lending.act_service)
         unsafe { _ = services.into_ptr() }
         var routed = Routed { status: STATUS_STALE_CONTEXT }
         var exhausted = false
         var fault: Fault? = none
         var ran: Outcome? = none
+        var journal: List<u8>? = if lending.act_service { some([]) } else { none }
         if let token = begun {
             b.plugin = u32.wrap(k)
             b.event = lending.event.copy()
@@ -2407,9 +2490,11 @@ impl Router {
             // `service_failed`, so the caller can tell it from its own time running out. A layer
             // that returned a negative status hands it on.
             let dropped = end != ROUTE_RAN or out.outer
-            exhausted = (dropped or over) and not (over and verdict.own_cap)
-            var kept = not dropped and failed == none and out.status != none and out.code() >= 0
-            routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if exhausted { STATUS_BUDGET_EXCEEDED } else if negative and out.status != none { out.code() } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
+            let act_exhausted = lending.act_service and (out.status == some(STATUS_BUDGET_EXCEEDED) or frame_exhausted(self.at))
+            let layer_act_failed = layer and frame_act_failed(self.at)
+            exhausted = act_exhausted or ((dropped or over) and not (over and verdict.own_cap))
+            var kept = not act_exhausted and not layer_act_failed and not dropped and failed == none and out.status != none and out.code() >= 0
+            routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if exhausted { STATUS_BUDGET_EXCEEDED } else if negative and out.status != none { out.code() } else if layer_act_failed or failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
                 let result = plugin_output(lent.value)
                 if result.len() > MAX_SERVICE_BYTES {
@@ -2421,6 +2506,16 @@ impl Router {
                 }
             }
             var resumed = unsafe { services_at(b.services) }
+            if kept and lending.act_service {
+                let encoded = encode_act_journal(resumed.value.service_records(token), out.effects.orders, out.effects.reserved)
+                if encoded.len() > MAX_ACT_JOURNAL {
+                    kept = false
+                    exhausted = true
+                    routed = Routed { status: STATUS_BUDGET_EXCEEDED }
+                } else {
+                    journal = some(encoded)
+                }
+            }
             resumed.value.end_service(token, mark, kept, if lending.undo and out.ran { some(lending.subject) } else { none })
             unsafe { _ = resumed.into_ptr() }
             fault = failed
@@ -2435,6 +2530,8 @@ impl Router {
         // import wrote, which this one took (CAL-2085).
         if lending.event != none and stored > 0 { set_clock(fuel_cell, stored) }
         if exhausted { back.value.exhausted = true }
+        if layer { back.value.act_failed = parent_act_failed }
+        if lending.act_service and ran == none { back.value.act_failed = true }
         if let f = fault { back.value.faults.push((k, f)) }
         if let out = ran {
             routed.players = ordered_players(out.effects, k)
@@ -2443,7 +2540,7 @@ impl Router {
             routed.effects.service_players = []
         }
         if begun != none { back.value.mark_called(k) }
-        if query != none { tape_query(tape, slot, routed, exhausted) }
+        if query != none { tape_query(tape, slot, routed, exhausted, journal) }
         unsafe { _ = back.into_ptr() }
         return routed
     }
@@ -5864,7 +5961,13 @@ impl PluginHost {
             })
         }
         self.bindings.router = some(Router { at: lent_at })
-        let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
+        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
+        if frame.act_service and (frame.act_failed or frame.exhausted) {
+            out.effects = Effects()
+            if out.fault == none and out.code() >= 0 {
+                out.status = some(if frame.exhausted { STATUS_BUDGET_EXCEEDED } else { STATUS_SERVICE_FAILED })
+            }
+        }
         self.bindings.router = none
         self.bindings.voter = none
         self.bindings.service_clock = 0

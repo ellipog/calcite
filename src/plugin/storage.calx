@@ -27,6 +27,7 @@ import plugin.abi_v1.{
     STATUS_OK,
 }
 import plugin.manifest.{id_problem}
+import protocol.wire.{DecodeError, Reader, Writer}
 import std.fs.{FsError, read}
 import std.nbt.{NbtFile, Tag, decode_any, encode_any}
 import std.path
@@ -168,6 +169,54 @@ impl Pending {
     /// Whether it holds nothing.
     pub fn is_empty(self) -> bool {
         return self.changes.is_empty()
+    }
+
+    pub fn write_journal(self, w: mut Writer) {
+        w.count(self.changes.len())
+        for (_, (_, owner, lifetime, name, change)) in self.changes {
+            match owner {
+                Owner.Global => w.u8(0),
+                Owner.Player(id) => { w.u8(1); w.i64(id.most); w.i64(id.least) },
+                Owner.Entity(id) => { w.u8(2); w.i64(id.most); w.i64(id.least) },
+                Owner.Chunk(world, x, z) => { w.u8(3); w.string(world, i32.MAX); w.i32(x); w.i32(z) },
+                Owner.World(world) => { w.u8(4); w.string(world, i32.MAX) },
+            }
+            w.i32(i32.wrap(lifetime))
+            w.string(name, i32.MAX)
+            let bytes = match change { Change.Write(tag) => to_bytes(tag), Change.Remove => [] }
+            w.count(bytes.len())
+            w.raw(bytes)
+        }
+    }
+
+    pub fn read_journal(plugin: String, r: mut Reader) -> Pending ! DecodeError {
+        var out = Pending.new()
+        let remaining = r.left()
+        let count = try r.count(remaining)
+        for _ in 0..count {
+            let owner = match try r.u8() {
+                0 => Owner.Global,
+                1 => Owner.Player(Uuid.new(try r.i64(), try r.i64())),
+                2 => Owner.Entity(Uuid.new(try r.i64(), try r.i64())),
+                3 => Owner.Chunk(try r.string(i32.MAX), try r.i32(), try r.i32()),
+                4 => Owner.World(try r.string(i32.MAX)),
+                _ => fail DecodeError { message: "invalid act service record owner" },
+            }
+            let lifetime = u32.wrap(try r.i32())
+            if lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION {
+                fail DecodeError { message: "invalid act service record lifetime" }
+            }
+            let name = try r.string(i32.MAX)
+            let size = try r.count(MAX_RECORD)
+            let bytes = try r.bytes(size)
+            var change = Change.Remove
+            if size != 0 {
+                let tag = compound_of(bytes) else fail DecodeError { message: "invalid act service record" }
+                change = Change.Write(tag)
+            }
+            out.changes.insert(record_key(plugin, owner, lifetime, name), (plugin.copy(), owner, lifetime, name, change))
+        }
+        return out
     }
 
     pub fn lookup(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {

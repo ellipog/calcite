@@ -148,7 +148,7 @@ As ordens aplicadas quando a chamada retorna seguem a ordem das últimas chamada
 
 Quando nenhum plugin substitui mais um tipo, ou outro plugin o assume, os mobs dele largam o alvo que o plugin deu a eles no início do próximo tick; até lá, um plugin desativado durante o tick mantém sua reivindicação, sem ordens. Uma mudança só nos encapsulamentos de um tipo não larga nada, porque as metas dele continuam rodando. Os efeitos que um plugin deu persistem, como `/effect give` os deixa.
 
-`sense` e `act` podem chamar [serviços de consulta](services.md). Serviços comuns retornam `denied`.
+`sense` pode chamar [serviços de consulta](services.md). `act` também pode chamar os serviços de `act_services`, cujos registros e ordens ficam pendentes até `act` terminar com sucesso.
 
 ### Encapsulamentos {#wraps}
 

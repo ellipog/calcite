@@ -148,7 +148,7 @@ Orders that apply as the call returns go in the order of their last calls, and o
 
 When no plugin replaces a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. A change in a type's wraps alone drops nothing, as its goals still run. Effects a plugin gave persist, as `/effect give` leaves them.
 
-`sense` and `act` can call [query-only services](services.md). Ordinary services return `denied`.
+`sense` can call [query-only services](services.md). `act` can also call services listed in `act_services`, with records and acting-mob orders staged until `act` succeeds.
 
 ### Wraps
 
