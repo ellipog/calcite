@@ -216,7 +216,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 
 ## block_break
 
-En spiller ødela en blokk. Avbryter du, settes blokken tilbake. Du kan ikke avbryte hvis en belønning fra en advancement har utløst noe serveren ikke kan angre, som en pluginkommando eller en endring hos en annen spiller. Da er blokken allerede borte, belønningsfunksjonen har kjørt og `event_cancel` gir `denied`. Du kan fortsatt endre `drops` og `xp`, med mindre noe av den aktuelle typen allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn. Da gir `event_set_field` verdien `denied` for den typen.
+En spiller ødela en blokk. Avbryter du, settes blokken tilbake. Du kan ikke avbryte hvis en belønning fra en advancement har utløst noe serveren ikke kan angre, som en pluginkommando eller en endring hos en annen spiller eller entitet. Da er blokken allerede borte, belønningsfunksjonen har kjørt og `event_cancel` gir `denied`. Du kan fortsatt endre `drops` og `xp`, med mindre noe av den aktuelle typen allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn. Da gir `event_set_field` verdien `denied` for den typen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

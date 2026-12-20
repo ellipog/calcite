@@ -131,6 +131,8 @@ Cada pacote vai para toda interceptação do tipo dele que está ligada para a c
 
 Os blocos falsos dos plugins são aplicados sobre um pacote primeiro, depois as interceptações rodam, e então o [remapeamento de registros](#registry-remapping) da conexão coloca os IDs do cliente, então uma interceptação lê e escreve os IDs do servidor. Uma substituição sai como foi dada, até 1 MiB. O Calcite não a lê, então um corpo que o cliente não consegue ler desconecta esse cliente, como com `packet_send`. Em uma conexão com remapeamento de registros, no lugar de uma substituição que o remapeamento não consegue ler sai o pacote como estava antes dela, e o log do servidor registra isso na primeira vez que cada interceptação faz isso.
 
+Há três exceções que já usam os IDs do cliente quando a interceptação roda: as partículas e o som em `explode`, o estado do bloco em queda em `add_entity` e os IDs de encantamentos e efeitos do sinalizador em `container_set_data`. Use os IDs do cliente ao substituir esses campos.
+
 Toda interceptação de um pacote que o servidor envia começa ligada para todas as conexões. `packet_intercept_for` a desliga ou liga para todas as conexões ou para uma, então um plugin pode interceptar só as conexões de que precisa. Em uma chamada net, a mudança vale para os pacotes enviados depois que a chamada retorna, e em uma região ou na instância global, a partir do início do próximo tick. Um recarregamento recomeça cada interceptação como o carregamento da nova versão a define, para todas as conexões.
 
 O Calcite prepara os chunks em outras threads com antecedência, mas uma conexão com uma interceptação de `level_chunk_with_light` ligada tem os chunks preparados na thread de rede à medida que são enviados, então eles custam mais para enviar.
