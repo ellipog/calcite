@@ -371,6 +371,34 @@ fn call(ctx: u64, kind: u32, claim: u64, _len: u32) -> i32 {
 }
 "#
 
+const BRAIN_ORDERS: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, EntitySnapshot, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_OK}
+import std.bytes.{u32_le}
+import std.registration
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    if abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:goat"), PROVIDER_MODE_REPLACE, 0, mut h) != STATUS_OK { return -1 }
+    if not registration.set(1, i64.wrap(h)) { return -2 }
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:happy_ghast"), PROVIDER_MODE_WRAP, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() < 4 { return -1 }
+    if claim == u64.wrap(registration.get(1) ?? 0) {
+        if u32_le(input, 0) != PROVIDER_MOB_AI_OP_ACT { return STATUS_OK }
+        let me = EntitySnapshot.read(input, 4)
+        return abi.mob_set_target(ctx, me.entity, me.entity + 1)
+    }
+    var out = List<u8>()
+    return abi.provider_call_next(ctx, claim, input, mut out)
+}
+"#
+
 // Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
 // state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
 // zombie to 9.5, 2.5 and fails.
@@ -1043,6 +1071,7 @@ fn manifest(id: String, events: bool) -> String {
 }
 
 fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
+    build(dir.copy(), calx.copy(), "brain-orders", "brain_orders", String(BRAIN_ORDERS), join(plugins.copy(), "brain-orders"), wasm: wasm)
     let herd = source(HERD, [("@DRAWS@", "16")])
     build(dir.copy(), calx.copy(), "herd", "herd", herd, join(plugins.copy(), "herd"), wasm: wasm)
     let calm = source(HERD, [("@DRAWS@", "0")])
@@ -1349,7 +1378,7 @@ pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_
     let folder = join(dir.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(plugins, folder.copy())!
-    var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states", "fallback"]
+    var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states", "fallback", "brain_orders"]
     for id in LAYER_IDS {
         trusted.push(String(id))
     }
@@ -3145,8 +3174,57 @@ fn endings(v: Vanilla, dir: String, plugins: String, runtimes: List<bool>) {
     }
 }
 
+fn brain_orders_scene(v: Vanilla, dir: String, plugins: String?, name: str, wasm: bool) -> (List<(f64, f64, f64)>, bool) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    if let folder = plugins {
+        var host = mob_host(dir, folder, name, 5000, 1000, false, false, wasm)
+        host.bind_registries(v.registries.copy())
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 { rig.tick() }
+    rig.console(String(#"summon happy_ghast 8.5 -54 8.5 {Age:0,PersistenceRequired:1b,Tags:["ghast"]}"#))
+    rig.console(String(#"summon goat 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["goat"]}"#))
+    rig.console(String(#"summon pig 4.5 -60 2.5 {NoAI:1b,Tags:["pig"]}"#))
+    let goat = tagged_id(rig.server, "goat")
+    let pig = tagged_id(rig.server, "pig")
+    assert(goat > 0 and pig == goat + 1, "goat and pig must be consecutive, got {goat} and {pig}")
+    var motion = List<(f64, f64, f64)>()
+    for _ in 0..50 {
+        rig.tick()
+        for (p, _, _, _, _) in rig.server.entity_turns(0) {
+            if p.tags.contains(String("ghast")) { motion.push((p.x, p.y, p.z)) }
+        }
+    }
+    rig.console(String("execute as @e[tag=goat,limit=1] on target run tag @s add goat_target"))
+    var targeted = false
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.id == pig { targeted = p.tags.contains(String("goat_target")) }
+    }
+    if let d = mut rig.server.driver.value {
+        let notices = d.host.take_notices()
+        let faults = faults_of(notices, "brain_orders")
+        assert(faults.is_empty(), "Brain order plugin faulted: {faults}")
+    }
+    stopped(mut rig)
+    return (motion, targeted)
+}
+
+fn brain_orders(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let (plain, untargeted) = brain_orders_scene(v, dir.copy(), none, "brain-plain", wasm)
+    let (wrapped, targeted) = brain_orders_scene(v, dir, some(join(plugins, "brain-orders")), "brain-wrapped", wasm)
+    assert(plain.len() == 50 and plain.any(|p| p != plain[0]), "unwrapped adult happy ghast never wandered")
+    assert(not untargeted, "unclaimed goat targeted the pig")
+    assert(wrapped == plain and targeted, "adult happy ghast matched vanilla: {wrapped == plain}; goat's execute on target found the pig: {targeted}")
+}
+
 fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     make_dir_all(dir.copy())!
+    brain_orders(v, dir.copy(), plugins.copy(), wasm)
     conflicts(dir.copy(), plugins.copy(), wasm)
     randoms(v, dir.copy(), plugins.copy(), wasm)
     handover(v, dir.copy(), plugins.copy(), wasm)
