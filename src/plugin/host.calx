@@ -40,7 +40,7 @@ import plugin.abi_v1.{PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH}
 import plugin.pathfinding.{PATH_OPS, path_answer_valid, vanilla_path}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
-import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
+import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, FN_HAS_FEATURE, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_OPEN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
@@ -567,6 +567,7 @@ pub struct EventCall {
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
     pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
+    pub inventory_writable: bool = false
     pub entity: EventEntity? = none
 }
 
@@ -897,6 +898,7 @@ pub struct Effects {
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
+    pub container_slots: List<(usize, Tag?)> = []
     pub virtual_inventories: List<VirtualInventoryOpen> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
@@ -1543,6 +1545,10 @@ pub fn disarm_native_deadline(state: u64) -> i64 {
 
 fn check_native_deadline(at: u64) -> bool {
     var s = unsafe { state_at(at) }
+    if s.value.native_deadline.stopped >= 0 {
+        unsafe { _ = s.into_ptr() }
+        return true
+    }
     let interrupt = s.value.native_deadline.interrupt
     let replay = s.value.native_deadline.replay_entry
     if interrupt == 0 and replay < 0 {
@@ -1555,6 +1561,20 @@ fn check_native_deadline(at: u64) -> bool {
     if expired { s.value.native_deadline.stopped = entry }
     unsafe { _ = s.into_ptr() }
     return expired
+}
+
+@test
+fn native_deadline_keeps_refusing_after_trip() {
+    var native = HostBox.new(String("deadline-test"), 0, 1u64 | (1u64 << FEATURE_PLUGIN_EVENTS))
+    let state = native.state_addr()
+    let host = native.addr()
+    let ctx = native.begin(SCOPE_GLOBAL, false, []).raw
+    arm_native_deadline(state, NativeDeadline { replay_entry: 2 })
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == 1)
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == STATUS_BUDGET_EXCEEDED)
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == STATUS_BUDGET_EXCEEDED, "host call accepted after the watchdog tripped")
+    assert(disarm_native_deadline(state) == 2)
+    assert(route(host, FN_HAS_FEATURE, ctx, [u64(FEATURE_PLUGIN_EVENTS)]) == 1)
 }
 
 impl CoreState {
@@ -3480,7 +3500,17 @@ impl HostV1 for CoreHost {
     fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
         let stack = if let slots = self.inventory_snapshot(inventory) {
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
-            slots.value[usize(slot)].copy()
+            var item = slots.value[usize(slot)].copy()
+            var s = unsafe { state_at(self.state) }
+            if s.value.effects != 0 {
+                let e = s.value.changes()
+                for (at, value) in e.value.container_slots {
+                    if at == usize(slot) { item = value.copy() }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+            unsafe { _ = s.into_ptr() }
+            item
         } else if let slots = self.virtual_inventory(inventory) {
             if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
             slots[usize(slot)].copy()
@@ -3503,7 +3533,22 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
-        if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
+        if let slots = self.inventory_snapshot(inventory) {
+            let state = unsafe { state_at(self.state) }
+            let writable = if let b = state.value.bindings {
+                if let event = b.event { event.inventory_writable } else { false }
+            } else { false }
+            unsafe { _ = state.into_ptr() }
+            if not writable { return STATUS_DENIED }
+            if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
+            let (read, stack) = read_stack(item, self.item_codecs())
+            if read != STATUS_OK { return read }
+            var s = unsafe { state_at(self.state) }
+            if not s.value.reserve(item.len() + 8) { return exhausted(s) }
+            var e = s.value.changes()
+            e.value.container_slots.push((usize(slot), stack))
+            return leave(s, e, STATUS_OK)
+        }
         if let slots = self.virtual_inventory(inventory) {
             if usize(slot) >= slots.len() { return STATUS_BAD_ARGUMENT }
             let (read, stack) = read_stack(item, self.item_codecs())
