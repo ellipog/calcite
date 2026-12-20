@@ -1999,6 +1999,40 @@ fn weather_level_revisions_follow_chunk_lifecycle() {
     assert(level.weather_revisions() != before_bounds)
 }
 
+@test
+fn weather_revision_does_not_return_after_unloaded_read() {
+    for outcome in ["read", "withdrawn", "unavailable"] {
+        var level = Level.new(0, 0)
+        level.track_weather_chunks()
+        level.opened = true
+        level.set_bounds(0, 16, 0)
+        let pos = ChunkPos { x: 0, z: 0 }
+        let k = pos.pack()
+        let ticket = Ticket.new(TicketType.Pregen, FULL)
+        assert(level.dm.add_ticket(k, ticket))
+        _ = level.dm.run_all_updates()
+        assert(level.held(k))
+        level.changed(k)
+        assert(level.reading.chunks.contains(k) and level.columns.slots.contains(k))
+        assert(level.weather_chunk_revision(k) != 0)
+        assert(level.dm.remove_ticket(k, ticket))
+        _ = level.dm.run_all_updates()
+        level.tick_unload()
+        assert(not level.held(k))
+        assert(level.reading.chunks.contains(k) and level.columns.slots.contains(k))
+        assert(level.weather_chunk_revision(k) == 0)
+        let before = level.weather_revisions()
+        let handled = match outcome {
+            "read" => level.read_chunk(pos, [], Loaded.Generate, []),
+            "withdrawn" => level.withdrawn(pos, [], []),
+            _ => level.unavailable(pos, [], []),
+        }
+        assert(handled and not level.columns.slots.contains(k) and not level.reading.chunks.contains(k), outcome)
+        assert(level.weather_revisions() != before, outcome)
+        assert(level.weather_chunk_revision(k) == 0, outcome)
+    }
+}
+
 /// An event at a block, `levelEvent`, for the players within 64 blocks of it (D326), but the
 /// player whose entity's `except`, -1 for none, whose own client shows it (D376).
 pub struct LevelEvent {
@@ -21380,6 +21414,14 @@ impl Level {
         return self.read_chunk_opt(pos, io, loaded, made, false)
     }
 
+    fn discard_unheld_read(mut self, k: i64) {
+        if self.columns.take(k) != none {
+            self.mark_terrain_dirty(k)
+        }
+        if let revisions = mut self.weather_chunk_revisions { _ = revisions.remove(k) }
+        self.stale(k)
+    }
+
     fn read_chunk_opt(mut self, pos: ChunkPos, io: List<Entry>, loaded: own Loaded, made: List<Entry>, do_pump: bool) -> bool {
         let k = pos.pack()
         let n = self.asked.get(k) ?? 0
@@ -21438,10 +21480,7 @@ impl Level {
                     self.pump()
                 }
             } else {
-                if self.columns.take(k) != none {
-                    self.mark_terrain_dirty(k)
-                }
-                self.stale(k)
+                self.discard_unheld_read(k)
                 self.let_go(k, loaded)
             }
             return true
@@ -21857,10 +21896,7 @@ impl Level {
             } else {
                 self.reading.chunks.remove(k)
                 if not self.far.contains(k) { _ = self.terrain_retried.remove(k) }
-                if self.columns.take(k) != none {
-                    self.mark_terrain_dirty(k)
-                }
-                self.stale(k)
+                self.discard_unheld_read(k)
             }
             if not failed { return true }
         }
