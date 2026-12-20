@@ -24,7 +24,7 @@ import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, Stre
 import server.log.{Entry, Level as LogLevel}
 import server.play.{block_states}
 import server.world_opens.{WorldOpens}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
@@ -2853,6 +2853,59 @@ fn legacy_init_fault(world: World, dir: String, builds: Builds) {
     host.shutdown()
 }
 
+const CACHE_WRAPPER: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.worldgen_claim(ctx, "*", 0, 0, 4, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    var out = List<u8>()
+    let status = abi.provider_call_next(ctx, target, input, mut out)
+    if status < 0 { return status }
+    var section = List<u8>()
+    if abi.worldgen_section_read(ctx, 19, mut section) != 16648 or section[0] != 3 { return -1 }
+    section[4] = 4
+    return abi.worldgen_section_write(ctx, 19, section)
+}
+"#
+
+fn wrapper_init_budget(world: World, dir: String, builds: Builds) {
+    let slow = String(WORKER_CACHE).replace("_ = abi.log(ctx, 1, \"worker init\")", #"
+        var work = u32_le(input, 4)
+        for _ in 0..50000000 {
+            work = (work ^ (work >> 13)).wrapping_mul(1664525) + 1013904223
+        }
+        if work == 0 { return -1 }
+        _ = abi.log(ctx, 1, "worker init {work}")
+    "#)
+    let set = "wrapper-init-budget"
+    plugins("{dir}/{set}", [("ridge", slow), ("valley", String(CACHE_WRAPPER))])
+    write_text("{dir}/{set}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\nworldgen-budget-ms = 3000\n[plugins.valley]\ngrant = [\"providers\"]\nworldgen-budget-ms = 10\n")!
+    var host = open_host(world, dir, builds, set, "live", ["ridge", "valley"], 40, false, terrain_inputs: false)
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)!
+    let table = world.ctx.table.copy()
+    let source = Chunk.new(table, -64, 24, 0)
+    let before = host.plugins[0].guard.metrics().busy_ns
+    worker_cache.begin()
+    var chunk = source.copy()
+    var vanilla = true
+    let TerrainResult.Replaced(id) = hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, 0, 0, table, source, mut chunk, mut vanilla, none, none) else panic("slow downstream init lost wrapper output")
+    assert(id == "valley" and not vanilla and chunk.block(0, 304, 0) == 3 and chunk.block(1, 304, 0) == 4)
+    worker_cache.end(false)
+    host.collect_terrain()
+    let elapsed = host.plugins[0].guard.metrics().busy_ns - before
+    assert(elapsed > 10000000, "fixture init did not exceed the wrapper's 10 ms budget")
+    assert(host.plugins[1].guard.faults == 0)
+    host.shutdown()
+}
+
 pub fn run_replay_core() {
     if not in_child() {
         run_child("plugin_terrain_replay")
@@ -2874,6 +2927,7 @@ pub fn run_replay_lifecycle() {
     }
     if let (dir, builds) = child_builds(lifecycle_sources()) {
         legacy_init_fault(make_world_only(), dir, builds)
+        wrapper_init_budget(make_world_only(), dir, builds)
         for legacy in [false, true] { density_chunks(make_world_only(), dir, builds, none, legacy) }
         exercise_lifecycle(make_world_only(), dir, builds, none)
         exercise_slow_open(make_world_only(), dir, builds, none)
