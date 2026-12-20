@@ -1,0 +1,207 @@
+/// Regression tests for CAL-2525 worldgen and storage optimizations:
+/// - `storage.region.empty_stream` fast-path parity across compressions and trailing bytes;
+/// - `RegionFile` lazy `.mcc` external-files bitmap cleanup of pre-existing external files;
+/// - `Scheduler.restore_held` completing queued `PEEK` nodes for neighboring restored chunks;
+/// - `Scheduler.evict_cold` evicting cold protos outside the hot halo while preserving parity.
+module test.cal_2525
+
+import server.log.{Entry}
+import std.fs.{is_file, remove_dir_all, temp_dir, write}
+import std.zlib.{Format, compress_into as zlib_compress}
+import storage.region.{Compression, RegionFile, empty_stream, encode, file_name}
+import test.support.refs_saved.{blocks_hash, load_overworld}
+import world.pos.{ChunkPos}
+import worldgen.generator.{BLOCK_SHIFT, Made, Parked, Worker, parked_data, started_data}
+import worldgen.pieces.{Start}
+import worldgen.references.{StartMap, chunk_key, create_references}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+
+fn put_u32_be(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v >> 24))
+    out.push(u8.wrap(v >> 16))
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v))
+}
+
+fn frame_chunk(comp_id: u8, payload: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    put_u32_be(mut out, u32.wrap(payload.len() + 1usize))
+    out.push(comp_id)
+    for b in payload {
+        out.push(b)
+    }
+    return out
+}
+
+fn test_empty_stream() {
+    let empty: List<u8> = []
+    let non_empty: List<u8> = [10u8, 0u8, 0u8]
+    for comp in [Compression.Deflate, Compression.Gzip, Compression.Lz4, Compression.Stored] {
+        assert(empty_stream(encode(empty.copy(), comp)), "empty stream should be true")
+        assert(not empty_stream(encode(non_empty.copy(), comp)), "non-empty stream should be false")
+    }
+
+    // Valid empty zlib stream followed by trailing bytes counted in `declared`.
+    var z_empty = List<u8>()
+    zlib_compress(empty, 0, empty.len(), Format.Zlib, 6, mut z_empty)
+    z_empty.push(0xAAu8)
+    z_empty.push(0xBBu8)
+    z_empty.push(0xCCu8)
+    z_empty.push(0xDDu8)
+    assert(empty_stream(frame_chunk(2u8, z_empty)), "empty deflate with trailing bytes")
+
+    // Valid empty deflate stored block with non-zero RFC 1951 padding bits + trailing bytes.
+    let z_stored_pad: List<u8> = [0x78u8, 0x9Cu8, 0xF9u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x55u8, 0x66u8]
+    assert(empty_stream(frame_chunk(2u8, z_stored_pad)), "empty stored deflate with non-zero pad + trailing bytes")
+
+    // Valid empty gzip stream with FNAME flag + trailing bytes.
+    var g_empty = List<u8>()
+    zlib_compress(empty, 0, empty.len(), Format.Gzip, 6, mut g_empty)
+    var g_fname = List<u8>()
+    for i in 0..10usize {
+        g_fname.push(if i == 3usize { g_empty[i] | 0x08u8 } else { g_empty[i] })
+    }
+    g_fname.push(97u8)
+    g_fname.push(0u8)
+    for i in 10usize..g_empty.len() {
+        g_fname.push(g_empty[i])
+    }
+    g_fname.push(0x11u8)
+    g_fname.push(0x22u8)
+    assert(empty_stream(frame_chunk(1u8, g_fname)), "empty gzip with FNAME + trailing bytes")
+}
+
+fn test_external_bitmap_cleanup() {
+    let dir = temp_dir()!
+    let pos = ChunkPos { x: -33, z: 2 }
+    let rpath = "{dir}/{file_name(pos)}"
+    let mcc = "{dir}/c.{pos.x}.{pos.z}.mcc"
+    // Pre-existing external file before `RegionFile` opens must be detected and removed on overwrite.
+    write(mcc.copy(), [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    var region = RegionFile.open(rpath, dir.copy(), mut lines)!
+    assert(is_file(mcc.copy()), "pre-existing mcc should exist before overwrite")
+    let payload: List<u8> = [10u8, 0u8, 0u8]
+    region.write_owned([(pos, encode(payload, Compression.Deflate))], 100, false, mut lines)!
+    assert(not is_file(mcc.copy()), "pre-existing mcc must be deleted when overwritten with in-file chunk")
+    region.close()!
+    remove_dir_all(dir)!
+}
+
+fn drive_scheduler(s: mut Scheduler, w: mut Worker, saved: Map<i64, Saved>, starts_out: mut Map<i64, List<Start>>) -> Map<i64, u64> {
+    var hashes = Map<i64, u64>()
+    let side = 1 << BLOCK_SHIFT
+    loop {
+        while let (px, pz) = s.next_peek() {
+            let pk = chunk_key(px, pz)
+            let sv = if let found = saved.find(pk) { found.copy() } else { Saved.Nothing }
+            s.peeked(px, pz, sv)
+        }
+        let job = s.next() else break
+        let made = w.run(job)
+        match made {
+            Made.Starts(bx, bz, lists, _, _) => {
+                let x0 = bx << BLOCK_SHIFT
+                let z0 = bz << BLOCK_SHIFT
+                var idx: usize = 0
+                for dz in 0..side {
+                    for dx in 0..side {
+                        starts_out.insert(chunk_key(x0 + dx, z0 + dz), lists[idx].copy())
+                        idx += 1
+                    }
+                }
+            },
+            _ => {},
+        }
+        s.take(made)
+        while let (fx, fz, chunk, _) = s.take_finished() {
+            hashes.insert(chunk_key(fx, fz), blocks_hash(chunk))
+        }
+    }
+    return hashes
+}
+
+fn test_restore_held_and_evict_cold() {
+    let env = load_overworld()
+    var w = Worker.new(env.zip.copy(), env.setup.copy())!
+    var s1 = scheduler_for(env.zip.copy(), env.setup.copy())!
+    // Generate 3 neighboring chunks decorated (init_held) so restoring them exercises
+    // completing already-queued `PEEK` nodes created by earlier neighbors.
+    for (x, z) in [(0, 0), (0, 1), (1, 0)] {
+        s1.want_decorated(x, z, true)
+    }
+    var raw_starts = Map<i64, List<Start>>()
+    _ = drive_scheduler(mut s1, mut w, Map<i64, Saved>(), mut raw_starts)
+    var parked = s1.parked()
+    var held = List<Parked>()
+    var saved_disk = Map<i64, Saved>()
+    let saved_biomes = s1.parked_biomes()
+    for (bx, bz, _, _) in saved_biomes {
+        saved_disk.insert(chunk_key(bx, bz), Saved.Nothing)
+    }
+    let saved_starts = s1.parked_starts()
+    for (sx, sz, st) in saved_starts {
+        _ = started_data(env.format, env.setup.table, sx, sz, -4, 24, st)
+    }
+    while let p = parked.pop() {
+        let k = chunk_key(p.x, p.z)
+        if p.decorated and (k == chunk_key(0, 0) or k == chunk_key(0, 1) or k == chunk_key(1, 0)) {
+            held.push(p)
+        } else {
+            let d = parked_data(env.format, env.setup.table, p)
+            saved_disk.insert(k, if p.decorated { Saved.Decorated(d) } else { Saved.Terrain(d) })
+        }
+    }
+    assert(held.len() == 3usize, "expected 3 held decorated chunks")
+
+    var s2 = s1.renewed()
+    while let p = held.pop() {
+        s2.restore_held(p)
+    }
+    for (x, z) in [(0, 0), (0, 1), (1, 0)] {
+        s2.want(x, z)
+    }
+    var unused_starts = Map<i64, List<Start>>()
+    let got = drive_scheduler(mut s2, mut w, saved_disk, mut unused_starts)
+    assert(got.len() == 3usize, "restore_held must finish all 3 neighboring chunks without stranding PEEK nodes")
+
+    // Verify `evict_cold` evicts cold entries outside an empty hot set cleanly.
+    let hot = Map<i64, u32>()
+    let empty_b = Map<i64, bool>()
+    let empty_s = OpenHashSet<i64>()
+    let evicted = s2.evict_cold(hot, 4, empty_b, empty_b, empty_s, empty_b, 64usize).count
+    assert(evicted > 0usize, "evict_cold should evict cold chunks when hot set is empty")
+
+    // Verify `StartMap.new_indexed()` matches unindexed `create_references` on real Overworld starts.
+    let structures = w.structures()
+    var unindexed = StartMap.new()
+    var indexed = StartMap.new_indexed()
+    var non_empty_count: usize = 0
+    for (k, st_list) in raw_starts {
+        if not st_list.is_empty() {
+            non_empty_count += 1
+        }
+        let sh = Shared(st_list.copy())
+        unindexed.chunks.insert(k, sh.copy())
+        indexed.put(structures, k, sh)
+    }
+    assert(non_empty_count > 0usize, "expected non-empty structure starts around origin")
+    for cz in -2..3 {
+        for cx in -2..3 {
+            let r_plain = create_references(structures, unindexed, cx, cz)
+            let r_idx = create_references(structures, indexed, cx, cz)
+            assert(r_plain.len() == r_idx.len(), "indexed refs len mismatch at {cx},{cz}")
+            for i in 0..r_plain.len() {
+                assert(r_plain[i].structure == r_idx[i].structure, "indexed refs structure mismatch")
+                assert(r_plain[i].chunks.len() == r_idx[i].chunks.len(), "indexed refs chunks len mismatch")
+            }
+        }
+    }
+}
+
+pub fn main() {
+    test_empty_stream()
+    test_external_bitmap_cleanup()
+    test_restore_held_and_evict_cold()
+    println("ok")
+}

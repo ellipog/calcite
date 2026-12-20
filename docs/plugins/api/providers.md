@@ -22,6 +22,8 @@ Chunk generation for a dimension, whole or by stage, on chunk worker threads. A 
 | `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | For `structure_starts`, return an NBT list of saved-format start compounds with `invocation_output`. Invalid starts reject the entire result. Other stages return nothing: write sections, heightmaps, entities and block entities with the worldgen functions. |
 | `spawn_position` | 1 | Picks the world's spawn position. | The op ID, then the world handle as a little-endian `u64`. | A `BlockPos`. |
 | `locate_structure` | 2 | Finds the nearest structure for `/locate`. | The op ID, then an NBT compound: `structure` and `from` as a block position. | A `BlockPos`, or nothing if there's none in range. |
+| `init` | 3 | Opt in with `provider_claim_ops`. Runs on first use of the claim in a generation worker copy. For opted-in claims, stage input appends the cache bytes after the op ID. | The op ID, then the raw seed as an `i64`, minimum Y and height as `i32`s, all little-endian, then the UTF-8 world ID. | Up to 64 KiB of immutable cache bytes through `invocation_output`. |
+| `shutdown` | 4 | Opt in alongside `init`. Runs when a successfully initialized generation worker copy retires, unless the provider has been disabled. | The op ID followed by the cache bytes. | Nothing. |
 
 ## chunk_storage
 

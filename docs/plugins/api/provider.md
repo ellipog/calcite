@@ -188,7 +188,7 @@ Returns 0 on success.
 
 ## provider_claim_ops
 
-Limits one of this plugin's `combat`, `block_rules` or `fluid_rules` claims to some of the provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it weren't there. Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this plugin's returns `stale_handle`.
+Limits a supported claim to the named ops. Unclaimed ops run the rest of the chain. A worldgen chunk claim defaults to `stage` only; include `stage` when opting into `init`, and include `init` to opt into `shutdown`. Worldgen spawn and locate are selected separately by the stage mask. Other supported claim kinds default to all their ops. An unsupported provider returns `unsupported`, and a claim not owned by this plugin returns `stale_handle`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

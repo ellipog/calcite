@@ -3,13 +3,13 @@
 module worldgen.sampler_eval
 
 import std.memory.{uninit}
-import worldgen.noise_simd.{floor_i32, smoothstep_f32, stack_get, stack_get_y0, stack_get_smeared, stack_shifted_2d}
+import worldgen.noise_simd.{floor_i32, smoothstep_f32, stack_get, stack_get_y0, stack_get_smeared, stack_pts_3d, stack_shifted_2d}
 import worldgen.noise_vol.{stack_vol}
 import worldgen.sampler_ops.{
     choose_blend, choose_scan_layers, corner_bounds, eval_spline_vol, f32_add, f32_scan_gt,
-    f32_squeeze, fb_choice_side, fb_dmax, fb_dmin, fb_lerp_pair_val, fb_prod_pair_val,
-    fb_unary_pair_val, fb_widen_pair_val, interpolate_from, q2d_get_bits, q2d_probe_vol,
-    q2d_put_inline, q2d_store_vol, spline_qnan
+    f32_squeeze, fb_binop_simd, fb_choice_side, fb_const_simd, fb_dmax, fb_dmin, fb_lerp_pair_val,
+    fb_prod_pair_val, fb_unary_pair_val, fb_unary_simd, fb_widen_pair_val, interpolate_from,
+    q2d_get_bits, q2d_probe_vol, q2d_put_inline, q2d_store_vol, spline_qnan
 }
 
 // ============================================================================
@@ -59,10 +59,11 @@ pub struct FtOp {
 const FT_MAX_OPS: usize = 64usize
 const FT_MAX_C2D: usize = 32usize
 const PT2D_HT_SIZE: usize = 4096usize
-const FB_MAX_SAMPLERS: usize = 2048usize
-const FB_MAX_ITEMS: usize = 1024usize
-const FB_MAX_DATA: usize = 131072usize
-const FB_MAX_SIDES: usize = 16384usize
+const DAG_HT_SIZE: usize = 256usize
+const DAG_HT_MASK: usize = 255usize
+const FB_INIT_ITEMS: usize = 256usize
+const FB_INIT_DATA: usize = 4096usize
+const FB_INIT_SIDES: usize = 1024usize
 
 pub struct FindTopPlan {
     pub prog_key: usize = 0usize
@@ -102,7 +103,9 @@ pub struct EvalScratch {
     pub fb_data: List<f64> = List<f64>()
     pub fb_sides: List<u8> = List<u8>()
     pub fb_gen: u32 = 0u32
-    // Reusable volume-evaluator DAG & transient-3D tables (avoids 9 KiB stack zeroing per call).
+    // Reusable volume-evaluator DAG & transient-3D tables (avoids stack zeroing per call).
+    pub vc_dag_gen: List<u32> = List<u32>()
+    pub vc_dag_cur_gen: u32 = 0u32
     pub vc_dag_s: List<u32> = List<u32>()
     pub vc_dag_v: List<i32> = List<i32>()
     pub vc_dag_ptr: List<usize> = List<usize>()
@@ -162,6 +165,7 @@ pub struct ProgHandle {
     pub nl_y0_ry: usize = 0usize
     pub nl_y0_ry1: usize = 0usize
     pub nl_y0_ay: usize = 0usize
+    pub grid_id_of: usize = 0usize
 }
 
 struct ProgView {
@@ -213,6 +217,7 @@ struct ProgView {
     nl_y0_ry: *const f32
     nl_y0_ry1: *const f32
     nl_y0_ay: *const f32
+    grid_id_of: *const i16
     s_op_addr: usize
 }
 
@@ -268,6 +273,7 @@ unsafe fn prog_view(h: ProgHandle) -> ProgView {
             nl_y0_ry: h.nl_y0_ry.to_ptr<f32>(),
             nl_y0_ry1: h.nl_y0_ry1.to_ptr<f32>(),
             nl_y0_ay: h.nl_y0_ay.to_ptr<f32>(),
+            grid_id_of: h.grid_id_of.to_ptr<i16>(),
             s_op_addr: h.s_op
         }
     }
@@ -373,6 +379,7 @@ pub unsafe fn pack_prog(
     c_coord: *const i32, c_sampler: *const u32, c_off: *const u32, c_len: *const u32,
     c_locs: *const f32, c_derivs: *const f32, c_consts: *const f32, c_kids: *const u32,
     q2d_map: *const i16, q2d_base: usize,
+    grid_id_of: *const i16,
     pt_nodes: *PtNode,
     nl_y0_fy: *i32, nl_y0_ry: *f32, nl_y0_ry1: *f32, nl_y0_ay: *f32
 ) -> ProgHandle {
@@ -467,7 +474,8 @@ pub unsafe fn pack_prog(
             q2d_map: q2d_map.addr(), q2d_base: q2d_base,
             prog_fp: fp, n_samplers: n_samplers,
             pt_nodes: pt_nodes.addr(),
-            nl_y0_fy: nl_y0_fy.addr(), nl_y0_ry: nl_y0_ry.addr(), nl_y0_ry1: nl_y0_ry1.addr(), nl_y0_ay: nl_y0_ay.addr()
+            nl_y0_fy: nl_y0_fy.addr(), nl_y0_ry: nl_y0_ry.addr(), nl_y0_ry1: nl_y0_ry1.addr(), nl_y0_ay: nl_y0_ay.addr(),
+            grid_id_of: grid_id_of.addr()
         }
     }
 }
@@ -1854,6 +1862,386 @@ unsafe fn vol_mul(dst: *f32, src: *const f32, n: usize) {
     }
 }
 
+unsafe fn vol_div(dst: *f32, src: *const f32, mask: *const u8, has_mask: bool, point_scale: bool, n: usize) {
+    unsafe {
+        let vz = f32x8.zero()
+        var i = 0usize
+        if not has_mask {
+            if point_scale {
+                while i + 8usize <= n {
+                    let va = f32x8.load(dst.add(i))
+                    let vr = f32x8.load(src.add(i))
+                    va.eq(vz).select(vz, va / vr).store(dst.add(i))
+                    i += 8usize
+                }
+                while i < n {
+                    let av = dst.read_at(i)
+                    dst.write_at(i, if av == 0.0f32 { 0.0f32 } else { av / src.read_at(i) })
+                    i += 1usize
+                }
+            } else {
+                while i + 8usize <= n {
+                    (f32x8.load(dst.add(i)) / f32x8.load(src.add(i))).store(dst.add(i))
+                    i += 8usize
+                }
+                while i < n {
+                    dst.write_at(i, dst.read_at(i) / src.read_at(i))
+                    i += 1usize
+                }
+            }
+        } else {
+            let vzi = i32x8.zero()
+            if point_scale {
+                while i + 8usize <= n {
+                    let mm = i32x8.load_u8(mask.add(i)).gt(vzi)
+                    let va = f32x8.load(dst.add(i))
+                    let vr = f32x8.load(src.add(i))
+                    let q = va.eq(vz).select(vz, va / vr)
+                    mm.select(q, va).store(dst.add(i))
+                    i += 8usize
+                }
+                while i < n {
+                    if mask.read_at(i) != 0u8 {
+                        let av = dst.read_at(i)
+                        dst.write_at(i, if av == 0.0f32 { 0.0f32 } else { av / src.read_at(i) })
+                    }
+                    i += 1usize
+                }
+            } else {
+                while i + 8usize <= n {
+                    let mm = i32x8.load_u8(mask.add(i)).gt(vzi)
+                    let va = f32x8.load(dst.add(i))
+                    let vr = f32x8.load(src.add(i))
+                    mm.select(va / vr, va).store(dst.add(i))
+                    i += 8usize
+                }
+                while i < n {
+                    if mask.read_at(i) != 0u8 { dst.write_at(i, dst.read_at(i) / src.read_at(i)) }
+                    i += 1usize
+                }
+            }
+        }
+    }
+}
+
+@inline
+fn round_int8(rop: u32, x: f32x8) -> f32x8 {
+    let v_two23 = f32x8.splat(8388608.0f32)
+    let v_one = f32x8.splat(1.0f32)
+    let v_zero = f32x8.zero()
+    let v_sign_mask = i32x8.splat(i32.MIN)
+    let v_abs_mask = i32x8.splat(0x7FFFFFFF)
+    let xi = x.bitcast<i32x8>()
+    let x_sign = xi & v_sign_mask
+    let abs_x = (xi & v_abs_mask).bitcast<f32x8>()
+    let is_small = abs_x.lt(v_two23)
+    let smagic = (v_two23.bitcast<i32x8>() | x_sign).bitcast<f32x8>()
+    let r = (x + smagic) - smagic
+    let signed_zero = x_sign.bitcast<f32x8>()
+    if rop == 0u32 {
+        let fl = r.gt(x).select(r - v_one, r)
+        let flz = fl.eq(v_zero).select(signed_zero, fl)
+        return is_small.select(flz, x)
+    }
+    if rop == 2u32 {
+        let cl = r.lt(x).select(r + v_one, r)
+        let clz = cl.eq(v_zero).select(signed_zero, cl)
+        return is_small.select(clz, x)
+    }
+    let fl = r.gt(x).select(r - v_one, r)
+    let cl = r.lt(x).select(r + v_one, r)
+    let tr = x.gt(v_zero).select(fl, cl)
+    let trz = tr.eq(v_zero).select(signed_zero, tr)
+    return is_small.select(trz, x)
+}
+
+unsafe fn vol_round_int(dst: *f32, mask: *const u8, has_mask: bool, rop: u32, n: usize) {
+    unsafe {
+        var i = 0usize
+        if not has_mask {
+            while i + 8usize <= n {
+                round_int8(rop, f32x8.load(dst.add(i))).store(dst.add(i))
+                i += 8usize
+            }
+            while i < n {
+                dst.write_at(i, round_int(rop, dst.read_at(i)))
+                i += 1usize
+            }
+        } else {
+            let vzi = i32x8.zero()
+            while i + 8usize <= n {
+                let mm = i32x8.load_u8(mask.add(i)).gt(vzi)
+                let vx = f32x8.load(dst.add(i))
+                mm.select(round_int8(rop, vx), vx).store(dst.add(i))
+                i += 8usize
+            }
+            while i < n {
+                if mask.read_at(i) != 0u8 { dst.write_at(i, round_int(rop, dst.read_at(i))) }
+                i += 1usize
+            }
+        }
+    }
+}
+
+unsafe fn vol_round_mul(dst: *f32, mul_p: *const f32, mask: *const u8, has_mask: bool, rop: u32, n: usize) {
+    unsafe {
+        let vz = f32x8.zero()
+        var i = 0usize
+        if not has_mask {
+            while i + 8usize <= n {
+                let va = f32x8.load(dst.add(i))
+                let vm = f32x8.load(mul_p.add(i))
+                let res = round_int8(rop, va / vm) * vm
+                vm.ne(vz).select(res, va).store(dst.add(i))
+                i += 8usize
+            }
+            while i < n {
+                let mv = mul_p.read_at(i)
+                if mv != 0.0f32 { dst.write_at(i, round_int(rop, dst.read_at(i) / mv) * mv) }
+                i += 1usize
+            }
+        } else {
+            let vzi = i32x8.zero()
+            while i + 8usize <= n {
+                let mm = i32x8.load_u8(mask.add(i)).gt(vzi)
+                let va = f32x8.load(dst.add(i))
+                let vm = f32x8.load(mul_p.add(i))
+                let res = round_int8(rop, va / vm) * vm
+                (mm & vm.ne(vz)).select(res, va).store(dst.add(i))
+                i += 8usize
+            }
+            while i < n {
+                if mask.read_at(i) != 0u8 {
+                    let mv = mul_p.read_at(i)
+                    if mv != 0.0f32 { dst.write_at(i, round_int(rop, dst.read_at(i) / mv) * mv) }
+                }
+                i += 1usize
+            }
+        }
+    }
+}
+
+@noinline
+unsafe fn eval_shifted_xz_3d_batch(
+    p: ProgView, ni: u32, xz: f64, ys: f64,
+    out: *f32, zs: *const f32, mask: *const u8, has_mask: bool,
+    vx0: i32, vy0: i32, vz0: i32, sx: i32, sy: i32, sz: i32,
+    nx: i32, ny: i32, nz: i32
+) {
+    unsafe {
+        let niu = usize(ni)
+        let n_layers = i32.wrap(p.n_len.read_at(niu))
+        let off = usize(p.n_off.read_at(niu))
+        let perms = p.nl_perms.add(off * 256usize)
+        let lx = p.nl_lx.add(off)
+        let ly = p.nl_ly.add(off)
+        let lz = p.nl_lz.add(off)
+        let freq = p.nl_freq.add(off)
+        let amp = p.nl_amp.add(off)
+        var xbuf: [f64; 256] = uninit()
+        var ybuf: [f64; 256] = uninit()
+        var zbuf: [f64; 256] = uninit()
+        var idxs: [usize; 256] = uninit()
+        var tmp_out: [f32; 256] = uninit()
+        var bn = 0usize
+        var bstart = 0usize
+        var idx = 0usize
+        var z = 0
+        while z < nz {
+            let bz = f64(vz0 + z * sz) * xz
+            var x = 0
+            while x < nx {
+                let bx = f64(vx0 + x * sx) * xz
+                var y = 0
+                while y < ny {
+                    if not has_mask or mask.read_at(idx) != 0u8 {
+                        if bn == 0usize { bstart = idx }
+                        xbuf[bn] = bx + f64(out.read_at(idx))
+                        ybuf[bn] = f64(vy0 + y * sy) * ys
+                        zbuf[bn] = bz + f64(zs.read_at(idx))
+                        if has_mask { idxs[bn] = idx }
+                        bn += 1usize
+                        if bn == 256usize {
+                            if has_mask {
+                                if ys == 0.0 {
+                                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), 256, tmp_out.as_mut_ptr())
+                                } else {
+                                    stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, tmp_out.as_mut_ptr())
+                                }
+                                var k = 0usize
+                                while k < 256usize { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
+                            } else {
+                                if ys == 0.0 {
+                                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), 256, out.add(bstart))
+                                } else {
+                                    stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, out.add(bstart))
+                                }
+                            }
+                            bn = 0usize
+                        }
+                    }
+                    idx += 1usize
+                    y += 1
+                }
+                x += 1
+            }
+            z += 1
+        }
+        if bn > 0usize {
+            if has_mask {
+                if ys == 0.0 {
+                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), i32.wrap(bn), tmp_out.as_mut_ptr())
+                } else {
+                    stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, tmp_out.as_mut_ptr())
+                }
+                var k = 0usize
+                while k < bn { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
+            } else {
+                if ys == 0.0 {
+                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), i32.wrap(bn), out.add(bstart))
+                } else {
+                    stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, out.add(bstart))
+                }
+            }
+        }
+    }
+}
+
+@noinline
+unsafe fn eval_shifted_xz_2d_y_batch(
+    p: ProgView, ni: u32, ys: f64,
+    nxb: *const f64, nzb: *const f64, cols: usize,
+    out: *f32, mask: *const u8, has_mask: bool,
+    vy0: i32, sy: i32, ny: i32
+) {
+    unsafe {
+        let niu = usize(ni)
+        let n_layers = i32.wrap(p.n_len.read_at(niu))
+        let off = usize(p.n_off.read_at(niu))
+        let perms = p.nl_perms.add(off * 256usize)
+        let lx = p.nl_lx.add(off)
+        let ly = p.nl_ly.add(off)
+        let lz = p.nl_lz.add(off)
+        let freq = p.nl_freq.add(off)
+        let amp = p.nl_amp.add(off)
+        let ny_u = usize.wrap(ny)
+        var xbuf: [f64; 256] = uninit()
+        var ybuf: [f64; 256] = uninit()
+        var zbuf: [f64; 256] = uninit()
+        var idxs: [usize; 256] = uninit()
+        var tmp_out: [f32; 256] = uninit()
+        var bn = 0usize
+        var ci = 0usize
+        while ci < cols {
+            let nxv = nxb.read_at(ci)
+            let nzv = nzb.read_at(ci)
+            let base = ci * ny_u
+            var y = 0
+            while y < ny {
+                let idx = base + usize.wrap(y)
+                if not has_mask or mask.read_at(idx) != 0u8 {
+                    xbuf[bn] = nxv
+                    ybuf[bn] = f64(vy0 + y * sy) * ys
+                    zbuf[bn] = nzv
+                    idxs[bn] = idx
+                    bn += 1usize
+                    if bn == 256usize {
+                        stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, tmp_out.as_mut_ptr())
+                        if has_mask {
+                            var k = 0usize
+                            while k < 256usize { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
+                        } else {
+                            out.add(idxs[0]).copy_from(tmp_out.as_ptr(), 256usize)
+                        }
+                        bn = 0usize
+                    }
+                }
+                y += 1
+            }
+            ci += 1usize
+        }
+        if bn > 0usize {
+            stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, tmp_out.as_mut_ptr())
+            if has_mask {
+                var k = 0usize
+                while k < bn { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
+            } else {
+                out.add(idxs[0]).copy_from(tmp_out.as_ptr(), bn)
+            }
+        }
+    }
+}
+
+@noinline
+unsafe fn eval_shifted_xyz_batch(
+    p: ProgView, ni: u32, xz: f64, ys: f64,
+    out: *f32, yb: *const f32, zb: *const f32, mask: *const u8, has_mask: bool,
+    vx0: i32, vy0: i32, vz0: i32, sx: i32, sy: i32, sz: i32,
+    nx: i32, ny: i32, nz: i32
+) {
+    unsafe {
+        let niu = usize(ni)
+        let n_layers = i32.wrap(p.n_len.read_at(niu))
+        let off = usize(p.n_off.read_at(niu))
+        let perms = p.nl_perms.add(off * 256usize)
+        let lx = p.nl_lx.add(off)
+        let ly = p.nl_ly.add(off)
+        let lz = p.nl_lz.add(off)
+        let freq = p.nl_freq.add(off)
+        let amp = p.nl_amp.add(off)
+        var xbuf: [f64; 256] = uninit()
+        var ybuf: [f64; 256] = uninit()
+        var zbuf: [f64; 256] = uninit()
+        var idxs: [usize; 256] = uninit()
+        var tmp_out: [f32; 256] = uninit()
+        var bn = 0usize
+        var bstart = 0usize
+        var idx = 0usize
+        var z = 0
+        while z < nz {
+            let bz = f64(vz0 + z * sz) * xz
+            var x = 0
+            while x < nx {
+                let bx = f64(vx0 + x * sx) * xz
+                var y = 0
+                while y < ny {
+                    if not has_mask or mask.read_at(idx) != 0u8 {
+                        if bn == 0usize { bstart = idx }
+                        xbuf[bn] = bx + f64(out.read_at(idx))
+                        ybuf[bn] = f64(vy0 + y * sy) * ys + f64(yb.read_at(idx))
+                        zbuf[bn] = bz + f64(zb.read_at(idx))
+                        if has_mask { idxs[bn] = idx }
+                        bn += 1usize
+                        if bn == 256usize {
+                            if has_mask {
+                                stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, tmp_out.as_mut_ptr())
+                                var k = 0usize
+                                while k < 256usize { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
+                            } else {
+                                stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, out.add(bstart))
+                            }
+                            bn = 0usize
+                        }
+                    }
+                    idx += 1usize
+                    y += 1
+                }
+                x += 1
+            }
+            z += 1
+        }
+        if bn > 0usize {
+            if has_mask {
+                stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, tmp_out.as_mut_ptr())
+                var k = 0usize
+                while k < bn { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
+            } else {
+                stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, out.add(bstart))
+            }
+        }
+    }
+}
+
 unsafe fn vol_min(dst: *f32, src: *const f32, n: usize) {
     unsafe {
         var i = 0usize
@@ -2420,6 +2808,8 @@ struct VolCtx {
     grid_meta: *const i32
     grid_ptrs: *const usize
     grid_cval: *const f32
+    grid_by_id: *const i32
+    n_grid_ids: u32
     n_grids: u32
     exact_zero_sign: bool
     cached: bool
@@ -2429,10 +2819,12 @@ struct VolCtx {
     has_whole: bool
     cell_h: i32
     bailed: bool
+    arena_full: bool
+    dag_gen_buf: *u32
+    dag_gen: u32
     dag_s: *u32
     dag_v: *i32
     dag_ptr: *usize
-    dag_count: u32
     c3d_id: *u32
     c3d_v: *i32
     c3d_ptr: *usize
@@ -2443,10 +2835,12 @@ struct VolCtx {
 
 @inline
 fn ensure_vc_tables(scratch: mut EvalScratch) {
-    if scratch.vc_dag_s.len() < 128usize {
-        scratch.vc_dag_s = [0u32; 128usize]
-        scratch.vc_dag_v = [0; 1152usize]
-        scratch.vc_dag_ptr = [0usize; 128usize]
+    if scratch.vc_dag_gen.len() < DAG_HT_SIZE {
+        scratch.vc_dag_gen = [0u32; DAG_HT_SIZE]
+        scratch.vc_dag_s = [0u32; DAG_HT_SIZE]
+        scratch.vc_dag_v = [0; DAG_HT_SIZE * 9usize]
+        scratch.vc_dag_ptr = [0usize; DAG_HT_SIZE]
+        scratch.vc_dag_cur_gen = 0u32
         scratch.vc_c3d_id = [0u32; 64usize]
         scratch.vc_c3d_v = [0; 576usize]
         scratch.vc_c3d_ptr = [0usize; 64usize]
@@ -2455,8 +2849,27 @@ fn ensure_vc_tables(scratch: mut EvalScratch) {
 }
 
 @inline
-unsafe fn vc_find_grid(vc: VolCtx, s: u32) -> i32 {
+fn vc_dag_hash(s: u32, vx0: i32, vy0: i32, vz0: i32, nx: i32, ny: i32, nz: i32, sx: i32, sy: i32, sz: i32) -> usize {
+    var h = s.wrapping_mul(0x9E3779B1u32)
+    h ^= u32.wrap(vx0).wrapping_mul(0x85EBCA77u32)
+    h ^= u32.wrap(vy0).wrapping_mul(0xC2B2AE3Du32)
+    h ^= u32.wrap(vz0).wrapping_mul(0x27D4EB2Fu32)
+    h ^= u32.wrap((nx << 16) ^ (ny << 8) ^ nz).wrapping_mul(0x165667B1u32)
+    h ^= u32.wrap((sx << 12) ^ (sy << 6) ^ sz)
+    h ^= h >> 15u32
+    return usize(h) & DAG_HT_MASK
+}
+
+@inline
+unsafe fn vc_find_grid(p: ProgView, vc: VolCtx, s: u32) -> i32 {
+    if vc.n_grids == 0u32 { return -1 }
     unsafe {
+        if p.grid_id_of.addr() != 0usize {
+            let gid = i32(p.grid_id_of.read_at(usize(s)))
+            if gid >= 0 {
+                return if u32.wrap(gid) < vc.n_grid_ids { vc.grid_by_id.read_at(usize.wrap(gid)) } else { -1 }
+            }
+        }
         let target = i32.wrap(s)
         var gi = 0u32
         while gi < vc.n_grids {
@@ -2488,10 +2901,12 @@ unsafe fn vc_grid_covers(
 @inline
 unsafe fn vc_alloc_f32(vc: mut VolCtx, n: usize) -> *f32 {
     unsafe {
+        if vc.bailed { return 0usize.to_ptr<f32>() }
         var aligned = (n + 7usize) & (~7usize)
         if aligned == 0usize { aligned = 8usize }
         if vc.f32_top + aligned > vc.f32_dag_lo {
             vc.bailed = true
+            vc.arena_full = true
             return 0usize.to_ptr<f32>()
         }
         let r = vc.f32_buf.add(vc.f32_top)
@@ -2516,10 +2931,12 @@ unsafe fn vc_alloc_dag_f32(vc: mut VolCtx, n: usize) -> *f32 {
 @inline
 unsafe fn vc_alloc_u8(vc: mut VolCtx, n: usize) -> *u8 {
     unsafe {
+        if vc.bailed { return 0usize.to_ptr<u8>() }
         var aligned = (n + 7usize) & (~7usize)
         if aligned == 0usize { aligned = 8usize }
         if vc.u8_top + aligned > vc.u8_cap {
             vc.bailed = true
+            vc.arena_full = true
             return 0usize.to_ptr<u8>()
         }
         let r = vc.u8_buf.add(vc.u8_top)
@@ -2531,10 +2948,12 @@ unsafe fn vc_alloc_u8(vc: mut VolCtx, n: usize) -> *u8 {
 @inline
 unsafe fn vc_alloc_f64(vc: mut VolCtx, n: usize) -> *f64 {
     unsafe {
+        if vc.bailed { return 0usize.to_ptr<f64>() }
         var aligned = (n + 3usize) & (~3usize)
         if aligned == 0usize { aligned = 4usize }
         if vc.f64_top + aligned > vc.f64_cap {
             vc.bailed = true
+            vc.arena_full = true
             return 0usize.to_ptr<f64>()
         }
         let r = vc.f64_buf.add(vc.f64_top)
@@ -2720,6 +3139,8 @@ unsafe fn eval_vol_body(
                             }
                             vol_broadcast_xz(out2, out, cols, ny_u)
                         }
+                    } else if p.n_kind.read_at(niu) == 1u8 and p.n_len.read_at(niu) > 0u32 {
+                        eval_shifted_xz_2d_y_batch(p, ni, ys, nxb, nzb, cols, out, mask, has_mask, vy0, sy, ny)
                     } else {
                         var ci = 0usize
                         while ci < cols {
@@ -2745,36 +3166,8 @@ unsafe fn eval_vol_body(
                     eval_vol(p, mut vc, sz_s, zs, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
                 }
                 if not vc.bailed {
-                    if ys == 0.0 and not has_mask and p.n_kind.read_at(niu) == 1u8 and p.n_len.read_at(niu) > 0u32 {
-                        let nxb = vc_alloc_f64(mut vc, n)
-                        let nzb = vc_alloc_f64(mut vc, n)
-                        if not vc.bailed {
-                            var idx = 0usize
-                            var z = 0
-                            while z < nz {
-                                let bz = f64(vz0 + z * sz) * xz
-                                var x = 0
-                                while x < nx {
-                                    let bx = f64(vx0 + x * sx) * xz
-                                    var y = 0
-                                    while y < ny {
-                                        nxb.write_at(idx, bx + f64(out.read_at(idx)))
-                                        nzb.write_at(idx, bz + f64(zs.read_at(idx)))
-                                        idx += 1usize
-                                        y += 1
-                                    }
-                                    x += 1
-                                }
-                                z += 1
-                            }
-                            let off = usize(p.n_off.read_at(niu))
-                            stack_shifted_2d(
-                                i32.wrap(p.n_len.read_at(niu)), p.nl_perms.add(off * 256usize),
-                                p.nl_lx.add(off), p.nl_ly.add(off), p.nl_lz.add(off),
-                                p.nl_freq.add(off), p.nl_amp.add(off),
-                                nxb, nzb, i32.wrap(n), out
-                            )
-                        }
+                    if p.n_kind.read_at(niu) == 1u8 and p.n_len.read_at(niu) > 0u32 {
+                        eval_shifted_xz_3d_batch(p, ni, xz, ys, out, zs, mask, has_mask, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz)
                     } else {
                         var idx = 0usize
                         var z = 0
@@ -2803,6 +3196,7 @@ unsafe fn eval_vol_body(
             let sy_s = p.s_b.read_at(su)
             let sz_s = p.s_c.read_at(su)
             let ni = p.s_aux.read_at(su)
+            let niu = usize(ni)
             let xz = p.s_d0.read_at(su)
             let ys = p.s_d1.read_at(su)
             eval_vol(p, mut vc, sx_s, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
@@ -2813,24 +3207,28 @@ unsafe fn eval_vol_body(
                 eval_vol(p, mut vc, sz_s, zb, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
             }
             if not vc.bailed {
-                var idx = 0usize
-                var z = 0
-                while z < nz {
-                    let bz = f64(vz0 + z * sz) * xz
-                    var x = 0
-                    while x < nx {
-                        let bx = f64(vx0 + x * sx) * xz
-                        var y = 0
-                        while y < ny {
-                            if not has_mask or mask.read_at(idx) != 0u8 {
-                                out.write_at(idx, eval_noise_pt(p, ni, bx + f64(out.read_at(idx)), f64(vy0 + y * sy) * ys + f64(yb.read_at(idx)), bz + f64(zb.read_at(idx))))
+                if p.n_kind.read_at(niu) == 1u8 and p.n_len.read_at(niu) > 0u32 {
+                    eval_shifted_xyz_batch(p, ni, xz, ys, out, yb, zb, mask, has_mask, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz)
+                } else {
+                    var idx = 0usize
+                    var z = 0
+                    while z < nz {
+                        let bz = f64(vz0 + z * sz) * xz
+                        var x = 0
+                        while x < nx {
+                            let bx = f64(vx0 + x * sx) * xz
+                            var y = 0
+                            while y < ny {
+                                if not has_mask or mask.read_at(idx) != 0u8 {
+                                    out.write_at(idx, eval_noise_pt(p, ni, bx + f64(out.read_at(idx)), f64(vy0 + y * sy) * ys + f64(yb.read_at(idx)), bz + f64(zb.read_at(idx))))
+                                }
+                                idx += 1usize
+                                y += 1
                             }
-                            idx += 1usize
-                            y += 1
+                            x += 1
                         }
-                        x += 1
+                        z += 1
                     }
-                    z += 1
                 }
             }
         } else if op == 5u8 {
@@ -2948,7 +3346,7 @@ unsafe fn eval_vol_body(
                 done = true
             }
             if not done and not vc.exact_zero_sign and not has_mask and vc.n_grids > 0u32 and sx == 1 and sy == 1 and sz == 1 and nx > 1 and ny > 1 and nz > 1 and p.s_op.read_at(usize(right)) == 15u8 and p.s_b.read_at(usize(right)) == 4u32 {
-                let gi = vc_find_grid(vc, right)
+                let gi = vc_find_grid(p, vc, right)
                 if gi >= 0 and vc.grid_meta.read_at(usize.wrap(gi) * 11usize + 10usize) != 0 {
                     let cval = vc.grid_cval.read_at(usize.wrap(gi))
                     if cval != 0.0f32 { vol_const_op(out, n, 0u32, cval) }
@@ -3032,22 +3430,7 @@ unsafe fn eval_vol_body(
             if not vc.bailed {
                 eval_vol(p, mut vc, p.s_b.read_at(su), r, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
                 if not vc.bailed {
-                    if vc.point_scale {
-                        var i = 0usize
-                        while i < n {
-                            if not has_mask or mask.read_at(i) != 0u8 {
-                                let av = out.read_at(i)
-                                out.write_at(i, if av == 0.0f32 { 0.0f32 } else { av / r.read_at(i) })
-                            }
-                            i += 1usize
-                        }
-                    } else {
-                        var i = 0usize
-                        while i < n {
-                            if not has_mask or mask.read_at(i) != 0u8 { out.write_at(i, out.read_at(i) / r.read_at(i)) }
-                            i += 1usize
-                        }
-                    }
+                    vol_div(out, r, mask, has_mask, vc.point_scale, n)
                 }
             }
         } else if op == 13u8 or op == 14u8 {
@@ -3138,7 +3521,7 @@ unsafe fn eval_vol_body(
             let c = p.s_f0.read_at(su)
             var done = false
             if cop == 4u32 and vc.n_grids > 0u32 and sx == 1 and sy == 1 and sz == 1 and nx > 1 and ny > 1 and nz > 1 {
-                let gi = vc_find_grid(vc, s)
+                let gi = vc_find_grid(p, vc, s)
                 if gi >= 0 {
                     let giu = usize.wrap(gi)
                     let gm = vc.grid_meta.add(giu * 11usize)
@@ -3206,12 +3589,7 @@ unsafe fn eval_vol_body(
         } else if op == 16u8 {
             eval_vol(p, mut vc, p.s_a.read_at(su), out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
             if not vc.bailed {
-                let rop = p.s_b.read_at(su)
-                var i = 0usize
-                while i < n {
-                    if not has_mask or mask.read_at(i) != 0u8 { out.write_at(i, round_int(rop, out.read_at(i))) }
-                    i += 1usize
-                }
+                vol_round_int(out, mask, has_mask, p.s_b.read_at(su), n)
             }
         } else if op == 17u8 {
             eval_vol(p, mut vc, p.s_a.read_at(su), out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
@@ -3219,15 +3597,7 @@ unsafe fn eval_vol_body(
             if not vc.bailed {
                 eval_vol(p, mut vc, p.s_b.read_at(su), m, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
                 if not vc.bailed {
-                    let rop = p.s_c.read_at(su)
-                    var i = 0usize
-                    while i < n {
-                        if not has_mask or mask.read_at(i) != 0u8 {
-                            let mv = m.read_at(i)
-                            if mv != 0.0f32 { out.write_at(i, round_int(rop, out.read_at(i) / mv) * mv) }
-                        }
-                        i += 1usize
-                    }
+                    vol_round_mul(out, m, mask, has_mask, p.s_c.read_at(su), n)
                 }
             }
         } else if op == 18u8 or op == 19u8 or op == 20u8 {
@@ -3391,13 +3761,14 @@ unsafe fn eval_vol_body(
         } else if op == 22u8 {
             eval_vol(p, mut vc, p.s_a.read_at(su), out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
             if not vc.bailed { vol_choice_const(out, n, p.s_f0.read_at(su), p.s_f1.read_at(su), p.s_f2.read_at(su), p.s_f3.read_at(su)) }
-        } else if op == 23u8 {
+        } else if op == 23u8 or op == 24u8 {
+            let is_sel1 = op == 24u8
             let in_s = p.s_a.read_at(su)
             let inside = p.s_b.read_at(su)
             let outside = p.s_c.read_at(su)
-            let lo = p.s_f0.read_at(su)
-            let hi = p.s_f1.read_at(su)
-            let is_cch = (p.s_flags.read_at(su) & 2048u16) != 0u16
+            let lo = if is_sel1 { -f32.INFINITY } else { p.s_f0.read_at(su) }
+            let hi = if is_sel1 { p.s_f0.read_at(su) } else { p.s_f1.read_at(su) }
+            let is_cch = (not is_sel1) and (p.s_flags.read_at(su) & 2048u16) != 0u16
             var done = false
             if not has_mask and not is_cch and ny >= 16 and (p.s_flags.read_at(usize(in_s)) & (8u16 | 4u16 | 32u16)) == 8u16 {
                 let iy = vc_alloc_f32(mut vc, ny_u)
@@ -3439,7 +3810,7 @@ unsafe fn eval_vol_body(
             if not done and not has_mask and not is_cch and sx == 1 and sy == 1 and sz == 1 and vc.n_grids > 0u32 {
                 let interp_s = if p.s_op.read_at(usize(in_s)) == 27u8 { p.s_a.read_at(usize(in_s)) } else { in_s }
                 if p.s_op.read_at(usize(interp_s)) == 37u8 {
-                    let gi = vc_find_grid(vc, interp_s)
+                    let gi = vc_find_grid(p, vc, interp_s)
                     if gi >= 0 {
                         let giu = usize.wrap(gi)
                         let gm = vc.grid_meta.add(giu * 11usize)
@@ -3685,25 +4056,87 @@ unsafe fn eval_vol_body(
                                 let bm = vc_alloc_u8(mut vc, n)
                                 let tmp = vc_alloc_f32(mut vc, n)
                                 if not vc.bailed {
+                                    let vlo = f32x8.splat(lo)
+                                    let vhi = f32x8.splat(hi)
                                     var j = 0usize
-                                    while j < n {
-                                        let v = ins.read_at(j)
-                                        bm.write_at(j, if (not has_mask or mask.read_at(j) != 0u8) and v >= lo and v < hi { 1u8 } else { 0u8 })
-                                        j += 1usize
+                                    if not has_mask {
+                                        while j + 16usize <= n {
+                                            let v0 = f32x8.load(ins.add(j))
+                                            let v1 = f32x8.load(ins.add(j + 8usize))
+                                            let m0 = (v0.ge(vlo) & v0.lt(vhi)).movemask()
+                                            let m1 = (v1.ge(vlo) & v1.lt(vhi)).movemask()
+                                            u64x2.load_array([spread8_to_u64(m0), spread8_to_u64(m1)]).bitcast<u8x16>().store(bm.add(j))
+                                            j += 16usize
+                                        }
+                                        while j < n {
+                                            let v = ins.read_at(j)
+                                            bm.write_at(j, if v >= lo and v < hi { 1u8 } else { 0u8 })
+                                            j += 1usize
+                                        }
+                                    } else {
+                                        let vz8 = u8x16.zero()
+                                        while j + 16usize <= n {
+                                            let v0 = f32x8.load(ins.add(j))
+                                            let v1 = f32x8.load(ins.add(j + 8usize))
+                                            let m0 = (v0.ge(vlo) & v0.lt(vhi)).movemask()
+                                            let m1 = (v1.ge(vlo) & v1.lt(vhi)).movemask()
+                                            let bv = u64x2.load_array([spread8_to_u64(m0), spread8_to_u64(m1)]).bitcast<u8x16>()
+                                            let mm = u8x16.load(mask.add(j)).ne(vz8)
+                                            (bv & mm.bitcast<u8x16>()).store(bm.add(j))
+                                            j += 16usize
+                                        }
+                                        while j < n {
+                                            let v = ins.read_at(j)
+                                            bm.write_at(j, if mask.read_at(j) != 0u8 and v >= lo and v < hi { 1u8 } else { 0u8 })
+                                            j += 1usize
+                                        }
                                     }
                                     let use_bm_in = not ((p.s_flags.read_at(usize(inside)) & 4u16) != 0u16 and vc.cached)
                                     eval_vol(p, mut vc, inside, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, bm, use_bm_in)
                                     if not vc.bailed {
                                         var j2 = 0usize
-                                        while j2 < n {
-                                            let v = ins.read_at(j2)
-                                            bm.write_at(j2, if (not has_mask or mask.read_at(j2) != 0u8) and not (v >= lo and v < hi) { 1u8 } else { 0u8 })
-                                            j2 += 1usize
+                                        if not has_mask {
+                                            while j2 + 16usize <= n {
+                                                let v0 = f32x8.load(ins.add(j2))
+                                                let v1 = f32x8.load(ins.add(j2 + 8usize))
+                                                let m0 = (v0.ge(vlo) & v0.lt(vhi)).movemask() ^ 0xFFu32
+                                                let m1 = (v1.ge(vlo) & v1.lt(vhi)).movemask() ^ 0xFFu32
+                                                u64x2.load_array([spread8_to_u64(m0), spread8_to_u64(m1)]).bitcast<u8x16>().store(bm.add(j2))
+                                                j2 += 16usize
+                                            }
+                                            while j2 < n {
+                                                let v = ins.read_at(j2)
+                                                bm.write_at(j2, if not (v >= lo and v < hi) { 1u8 } else { 0u8 })
+                                                j2 += 1usize
+                                            }
+                                        } else {
+                                            let vz8 = u8x16.zero()
+                                            while j2 + 16usize <= n {
+                                                let v0 = f32x8.load(ins.add(j2))
+                                                let v1 = f32x8.load(ins.add(j2 + 8usize))
+                                                let m0 = (v0.ge(vlo) & v0.lt(vhi)).movemask() ^ 0xFFu32
+                                                let m1 = (v1.ge(vlo) & v1.lt(vhi)).movemask() ^ 0xFFu32
+                                                let bv = u64x2.load_array([spread8_to_u64(m0), spread8_to_u64(m1)]).bitcast<u8x16>()
+                                                let mm = u8x16.load(mask.add(j2)).ne(vz8)
+                                                (bv & mm.bitcast<u8x16>()).store(bm.add(j2))
+                                                j2 += 16usize
+                                            }
+                                            while j2 < n {
+                                                let v = ins.read_at(j2)
+                                                bm.write_at(j2, if mask.read_at(j2) != 0u8 and not (v >= lo and v < hi) { 1u8 } else { 0u8 })
+                                                j2 += 1usize
+                                            }
                                         }
                                         let use_bm_out = not ((p.s_flags.read_at(usize(outside)) & 4u16) != 0u16 and vc.cached)
                                         eval_vol(p, mut vc, outside, tmp, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, bm, use_bm_out)
                                         if not vc.bailed {
+                                            let vzi = i32x8.zero()
                                             var j3 = 0usize
+                                            while j3 + 8usize <= n {
+                                                let active = i32x8.load_u8(bm.add(j3)).gt(vzi)
+                                                active.select(f32x8.load(tmp.add(j3)), f32x8.load(out.add(j3))).store(out.add(j3))
+                                                j3 += 8usize
+                                            }
                                             while j3 < n {
                                                 if bm.read_at(j3) != 0u8 { out.write_at(j3, tmp.read_at(j3)) }
                                                 j3 += 1usize
@@ -3715,51 +4148,6 @@ unsafe fn eval_vol_body(
                         }
                     }
                     if pruned_cid >= 0 { vc_c3d_invalidate(mut vc, u32.wrap(pruned_cid)) }
-                }
-            }
-        } else if op == 24u8 {
-            let in_s = p.s_a.read_at(su)
-            let below = p.s_b.read_at(su)
-            let above = p.s_c.read_at(su)
-            let thr = p.s_f0.read_at(su)
-            let ins = vc_alloc_f32(mut vc, n)
-            if not vc.bailed {
-                eval_vol(p, mut vc, in_s, ins, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
-                if not vc.bailed {
-                    var any_lo = false
-                    var any_hi = false
-                    var i = 0usize
-                    while i < n {
-                        if not has_mask or mask.read_at(i) != 0u8 {
-                            if ins.read_at(i) < thr { any_lo = true } else { any_hi = true }
-                            if any_lo and any_hi { break }
-                        }
-                        i += 1usize
-                    }
-                    if not any_hi {
-                        eval_vol(p, mut vc, below, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
-                    } else if not any_lo {
-                        eval_vol(p, mut vc, above, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
-                    } else {
-                        let bm = vc_alloc_u8(mut vc, n)
-                        let tmp = vc_alloc_f32(mut vc, n)
-                        if not vc.bailed {
-                            var j = 0usize
-                            while j < n { bm.write_at(j, if (not has_mask or mask.read_at(j) != 0u8) and ins.read_at(j) < thr { 1u8 } else { 0u8 }); j += 1usize }
-                            let use_lo = not ((p.s_flags.read_at(usize(below)) & 4u16) != 0u16 and vc.cached)
-                            eval_vol(p, mut vc, below, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, bm, use_lo)
-                            if not vc.bailed {
-                                var j2 = 0usize
-                                while j2 < n { bm.write_at(j2, if (not has_mask or mask.read_at(j2) != 0u8) and not (ins.read_at(j2) < thr) { 1u8 } else { 0u8 }); j2 += 1usize }
-                                let use_hi = not ((p.s_flags.read_at(usize(above)) & 4u16) != 0u16 and vc.cached)
-                                eval_vol(p, mut vc, above, tmp, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, bm, use_hi)
-                                if not vc.bailed {
-                                    var j3 = 0usize
-                                    while j3 < n { if bm.read_at(j3) != 0u8 { out.write_at(j3, tmp.read_at(j3)) }; j3 += 1usize }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         } else if op == 25u8 {
@@ -4231,6 +4619,98 @@ unsafe fn eval_vol_body(
                     }
                 }
             }
+        } else if op == 32u8 {
+            let inp = p.s_a.read_at(su)
+            let cx = p.s_i0.read_at(su)
+            let cy = p.s_i1.read_at(su)
+            let cz = p.s_i2.read_at(su)
+            if cx <= 0 or cy <= 0 or cz <= 0 or sx <= 0 or sy <= 0 or sz <= 0 or nx <= 0 or ny <= 0 or nz <= 0 {
+                vc.bailed = true
+            } else if (nx == 1 or floor_mod_i32(sx, cx) == 0) and (ny == 1 or floor_mod_i32(sy, cy) == 0) and (nz == 1 or floor_mod_i32(sz, cz) == 0) and floor_mod_i32(vx0, cx) == 0 and floor_mod_i32(vy0, cy) == 0 and floor_mod_i32(vz0, cz) == 0 {
+                eval_vol(p, mut vc, inp, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
+            } else {
+                let min_cx = floor_div_i32(vx0, cx)
+                let min_cy = floor_div_i32(vy0, cy)
+                let min_cz = floor_div_i32(vz0, cz)
+                let max_cx = floor_div_i32(vx0 + (nx - 1) * sx, cx)
+                let max_cy = floor_div_i32(vy0 + (ny - 1) * sy, cy)
+                let max_cz = floor_div_i32(vz0 + (nz - 1) * sz, cz)
+                let cv_nx = max_cx - min_cx + 1
+                let cv_ny = max_cy - min_cy + 1
+                let cv_nz = max_cz - min_cz + 1
+                let cv_n = usize.wrap(cv_nx) * usize.wrap(cv_ny) * usize.wrap(cv_nz)
+                let cells = vc_alloc_f32(mut vc, cv_n)
+                if not vc.bailed {
+                    eval_vol(p, mut vc, inp, cells, min_cx * cx, min_cy * cy, min_cz * cz, cx, cy, cz, cv_nx, cv_ny, cv_nz, 0usize.to_ptr<u8>(), false)
+                    if not vc.bailed {
+                        let first_x = floor_mod_i32(vx0, cx)
+                        let first_y = floor_mod_i32(vy0, cy)
+                        let first_z = floor_mod_i32(vz0, cz)
+                        let cv_nx_u = usize.wrap(cv_nx)
+                        let cv_ny_u = usize.wrap(cv_ny)
+                        let nx_u = usize.wrap(nx)
+                        var cell_z = 0
+                        var z_in = first_z
+                        var iz = 0
+                        while iz < nz {
+                            var cell_x = 0
+                            var x_in = first_x
+                            let cz_off = usize.wrap(cell_z) * cv_nx_u
+                            let oz_off = usize.wrap(iz) * nx_u
+                            var ix = 0
+                            while ix < nx {
+                                let c_base = (cz_off + usize.wrap(cell_x)) * cv_ny_u
+                                let o_base = (oz_off + usize.wrap(ix)) * ny_u
+                                var y_in = first_y
+                                var cell_y = 0
+                                var val = cells.read_at(c_base)
+                                var iy = 0
+                                if not has_mask {
+                                    while iy < ny {
+                                        if y_in >= cy {
+                                            let step = y_in / cy
+                                            cell_y += step
+                                            y_in -= step * cy
+                                            val = cells.read_at(c_base + usize.wrap(cell_y))
+                                        }
+                                        out.write_at(o_base + usize.wrap(iy), val)
+                                        y_in += sy
+                                        iy += 1
+                                    }
+                                } else {
+                                    while iy < ny {
+                                        if y_in >= cy {
+                                            let step = y_in / cy
+                                            cell_y += step
+                                            y_in -= step * cy
+                                            val = cells.read_at(c_base + usize.wrap(cell_y))
+                                        }
+                                        if mask.read_at(o_base + usize.wrap(iy)) != 0u8 {
+                                            out.write_at(o_base + usize.wrap(iy), val)
+                                        }
+                                        y_in += sy
+                                        iy += 1
+                                    }
+                                }
+                                x_in += sx
+                                if x_in >= cx {
+                                    let step = x_in / cx
+                                    cell_x += step
+                                    x_in -= step * cx
+                                }
+                                ix += 1
+                            }
+                            z_in += sz
+                            if z_in >= cz {
+                                let step = z_in / cz
+                                cell_z += step
+                                z_in -= step * cz
+                            }
+                            iz += 1
+                        }
+                    }
+                }
+            }
         } else if op == 33u8 {
             eval_vol(p, mut vc, p.s_a.read_at(su), out, vx0 + p.s_i0.read_at(su), vy0 + p.s_i1.read_at(su), vz0 + p.s_i2.read_at(su), sx, sy, sz, nx, ny, nz, mask, has_mask)
         } else if op == 37u8 {
@@ -4281,7 +4761,7 @@ unsafe fn eval_vol_body(
                 let cv_my = min_cy * ys
                 let cv_mz = min_cz * xz
                 if vc.n_grids > 0u32 {
-                    let gi = vc_find_grid(vc, s)
+                    let gi = vc_find_grid(p, vc, s)
                     if gi >= 0 {
                         let giu = usize.wrap(gi)
                         let gm = vc.grid_meta.add(giu * 11usize)
@@ -4408,20 +4888,17 @@ unsafe fn eval_vol(
             return
         }
 
-        // Per-call DAG cache
+        // Per-call DAG cache (direct-mapped generation-stamped hash table)
         let dag_ok = not has_mask and vc.cached and not vc.point_scale and p.s_uses.read_at(su) >= 2u16 and p.s_cost.read_at(su) >= 1u32 and ((fl & 4u16) == 0u16 or (vc.transient_3d_cache and (fl & (16u16 | 128u16)) == 16u16)) and (fl & 32u16) == 0u16 and n <= 8192usize
+        var dslot = 0usize
         if dag_ok {
-            var i = 0u32
-            while i < vc.dag_count {
-                let iu = usize(i)
-                if vc.dag_s.read_at(iu) == s {
-                    let dv = vc.dag_v.add(iu * 9usize)
-                    if dv.read_at(0usize) == vx0 and dv.read_at(1usize) == vy0 and dv.read_at(2usize) == vz0 and dv.read_at(3usize) == nx and dv.read_at(4usize) == ny and dv.read_at(5usize) == nz and dv.read_at(6usize) == sx and dv.read_at(7usize) == sy and dv.read_at(8usize) == sz {
-                        out.copy_from(vc.dag_ptr.read_at(iu).to_ptr<f32>(), n)
-                        return
-                    }
+            dslot = vc_dag_hash(s, vx0, vy0, vz0, nx, ny, nz, sx, sy, sz)
+            if vc.dag_gen_buf.read_at(dslot) == vc.dag_gen and vc.dag_s.read_at(dslot) == s {
+                let dv = vc.dag_v.add(dslot * 9usize)
+                if dv.read_at(0usize) == vx0 and dv.read_at(1usize) == vy0 and dv.read_at(2usize) == vz0 and dv.read_at(3usize) == nx and dv.read_at(4usize) == ny and dv.read_at(5usize) == nz and dv.read_at(6usize) == sx and dv.read_at(7usize) == sy and dv.read_at(8usize) == sz {
+                    out.copy_from(vc.dag_ptr.read_at(dslot).to_ptr<f32>(), n)
+                    return
                 }
-                i += 1u32
             }
         }
 
@@ -4479,18 +4956,17 @@ unsafe fn eval_vol(
         if not filled_by_q2d {
             eval_vol_body(p, mut vc, s, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, has_mask)
         }
-        if not vc.bailed and dag_ok and vc.dag_count < 128u32 {
+        if not vc.bailed and dag_ok {
             let dp = vc_alloc_dag_f32(mut vc, n)
             if dp.addr() != 0usize {
                 dp.copy_from(out, n)
-                let idx = usize(vc.dag_count)
-                vc.dag_count += 1u32
-                vc.dag_s.write_at(idx, s)
-                let dv = vc.dag_v.add(idx * 9usize)
+                vc.dag_gen_buf.write_at(dslot, vc.dag_gen)
+                vc.dag_s.write_at(dslot, s)
+                let dv = vc.dag_v.add(dslot * 9usize)
                 dv.write_at(0usize, vx0); dv.write_at(1usize, vy0); dv.write_at(2usize, vz0)
                 dv.write_at(3usize, nx); dv.write_at(4usize, ny); dv.write_at(5usize, nz)
                 dv.write_at(6usize, sx); dv.write_at(7usize, sy); dv.write_at(8usize, sz)
-                vc.dag_ptr.write_at(idx, dp.addr())
+                vc.dag_ptr.write_at(dslot, dp.addr())
             }
         }
     }
@@ -4502,7 +4978,8 @@ pub unsafe fn eval_vol_fast(
     u8_arena: *u8, u8_cap: usize,
     f64_arena: *f64, f64_cap: usize,
     cell_ptrs: *const usize, cell_vols: *const i32, n_cells: u32,
-    grid_meta: *const i32, grid_ptrs: *const usize, grid_cval: *const f32, n_grids: u32,
+    grid_meta: *const i32, grid_ptrs: *const usize, grid_cval: *const f32,
+    grid_by_id: *const i32, n_grid_ids: u32, n_grids: u32,
     exact_zero_sign: i32, cached: i32, point_scale: i32, find_top_read_cells: i32,
     transient_3d_cache: i32, cell_h: i32,
     root_s: u32, out: *f32,
@@ -4514,12 +4991,18 @@ pub unsafe fn eval_vol_fast(
     unsafe {
         let p = prog_view(h)
         ensure_vc_tables(mut scratch)
+        scratch.vc_dag_cur_gen = scratch.vc_dag_cur_gen.wrapping_add(1u32)
+        if scratch.vc_dag_cur_gen == 0u32 {
+            scratch.vc_dag_gen.as_mut_ptr().zero(DAG_HT_SIZE)
+            scratch.vc_dag_cur_gen = 1u32
+        }
         var vc = VolCtx {
             f32_buf: f32_arena, f32_top: 0usize, f32_dag_lo: f32_cap, f32_cap: f32_cap,
             u8_buf: u8_arena, u8_top: 0usize, u8_cap: u8_cap,
             f64_buf: f64_arena, f64_top: 0usize, f64_cap: f64_cap,
             cell_ptrs: cell_ptrs, cell_vols: cell_vols, n_cells: n_cells,
-            grid_meta: grid_meta, grid_ptrs: grid_ptrs, grid_cval: grid_cval, n_grids: n_grids,
+            grid_meta: grid_meta, grid_ptrs: grid_ptrs, grid_cval: grid_cval,
+            grid_by_id: grid_by_id, n_grid_ids: n_grid_ids, n_grids: n_grids,
             exact_zero_sign: exact_zero_sign != 0,
             cached: cached != 0,
             point_scale: point_scale != 0,
@@ -4528,10 +5011,12 @@ pub unsafe fn eval_vol_fast(
             has_whole: (transient_3d_cache & 2) != 0,
             cell_h: if cell_h > 0 { cell_h } else { 1 },
             bailed: false,
+            arena_full: false,
+            dag_gen_buf: scratch.vc_dag_gen.as_mut_ptr(),
+            dag_gen: scratch.vc_dag_cur_gen,
             dag_s: scratch.vc_dag_s.as_mut_ptr(),
             dag_v: scratch.vc_dag_v.as_mut_ptr(),
             dag_ptr: scratch.vc_dag_ptr.as_mut_ptr(),
-            dag_count: 0u32,
             c3d_id: scratch.vc_c3d_id.as_mut_ptr(),
             c3d_v: scratch.vc_c3d_v.as_mut_ptr(),
             c3d_ptr: scratch.vc_c3d_ptr.as_mut_ptr(),
@@ -4540,7 +5025,8 @@ pub unsafe fn eval_vol_fast(
             c3d_active_mask: 0u64
         }
         eval_vol(p, mut vc, root_s, out, vx0, vy0, vz0, sx, sy, sz, nx, ny, nz, mask, masked != 0)
-        return if vc.bailed { 1 } else { 0 }
+        if not vc.bailed { return 0 }
+        return if vc.arena_full { 2 } else { 1 }
     }
 }
 
@@ -4601,6 +5087,11 @@ pub unsafe fn find_top_vol_fast(
                     scratch.ft_f64 = [0.0; 1024usize]
                 }
                 ensure_vc_tables(mut scratch)
+                scratch.vc_dag_cur_gen = scratch.vc_dag_cur_gen.wrapping_add(1u32)
+                if scratch.vc_dag_cur_gen == 0u32 {
+                    scratch.vc_dag_gen.as_mut_ptr().zero(DAG_HT_SIZE)
+                    scratch.vc_dag_cur_gen = 1u32
+                }
                 let c2d_grids = scratch.ft_f32.as_mut_ptr()
                 var vc = VolCtx {
                     f32_buf: c2d_grids.add(grid_floats), f32_top: 0usize,
@@ -4608,7 +5099,8 @@ pub unsafe fn find_top_vol_fast(
                     u8_buf: scratch.ft_u8.as_mut_ptr(), u8_top: 0usize, u8_cap: 4096usize,
                     f64_buf: scratch.ft_f64.as_mut_ptr(), f64_top: 0usize, f64_cap: 1024usize,
                     cell_ptrs: cell_ptrs, cell_vols: cell_vols, n_cells: n_cells,
-                    grid_meta: 0usize.to_ptr<i32>(), grid_ptrs: 0usize.to_ptr<usize>(), grid_cval: 0usize.to_ptr<f32>(), n_grids: 0u32,
+                    grid_meta: 0usize.to_ptr<i32>(), grid_ptrs: 0usize.to_ptr<usize>(), grid_cval: 0usize.to_ptr<f32>(),
+                    grid_by_id: 0usize.to_ptr<i32>(), n_grid_ids: 0u32, n_grids: 0u32,
                     exact_zero_sign: exact_zero_sign != 0,
                     cached: cached != 0,
                     point_scale: true,
@@ -4617,10 +5109,12 @@ pub unsafe fn find_top_vol_fast(
                     has_whole: false,
                     cell_h: cell,
                     bailed: false,
+                    arena_full: false,
+                    dag_gen_buf: scratch.vc_dag_gen.as_mut_ptr(),
+                    dag_gen: scratch.vc_dag_cur_gen,
                     dag_s: scratch.vc_dag_s.as_mut_ptr(),
                     dag_v: scratch.vc_dag_v.as_mut_ptr(),
                     dag_ptr: scratch.vc_dag_ptr.as_mut_ptr(),
-                    dag_count: 0u32,
                     c3d_id: scratch.vc_c3d_id.as_mut_ptr(),
                     c3d_v: scratch.vc_c3d_v.as_mut_ptr(),
                     c3d_ptr: scratch.vc_c3d_ptr.as_mut_ptr(),
@@ -4705,6 +5199,9 @@ struct FbArenaView {
     items: *FbItem
     data: *f64
     sides: *u8
+    items_cap: usize
+    data_cap: usize
+    sides_cap: usize
     gen: u32
     n_items: u32
     n_data: u32
@@ -4717,6 +5214,8 @@ struct FbCtx {
     g_meta: *const i32
     g_ptrs: *const usize
     g_cval: *const f32
+    g_by_id: *const i32
+    n_grid_ids: u32
     n_grids: u32
     bx: *const i32
     by: *const i32
@@ -4727,20 +5226,79 @@ struct FbCtx {
     n: usize
 }
 
-@inline
-unsafe fn fb_push_scalar(a: mut FbArenaView, lo: f64, hi: f64) -> i32 {
+const FB_MAX_GROW: usize = 4194304usize
+
+unsafe fn fb_grow_items(scratch: mut EvalScratch, a: mut FbArenaView, need_total: usize) -> bool {
+    if need_total > FB_MAX_GROW { a.bail = true; return false }
     unsafe {
-        if usize(a.n_items) >= FB_MAX_ITEMS { a.bail = true; return 0 }
+        var new_cap = if a.items_cap == 0usize { FB_INIT_ITEMS } else { a.items_cap }
+        while new_cap < need_total { new_cap = new_cap * 2usize }
+        var next: List<FbItem> = [FbItem {}; new_cap]
+        let used = usize(a.n_items)
+        var i = 0usize
+        let np = next.as_mut_ptr()
+        while i < used {
+            np.write_at(i, a.items.read_at(i))
+            i += 1usize
+        }
+        scratch.fb_items = next
+        a.items = scratch.fb_items.as_mut_ptr()
+        a.items_cap = new_cap
+        return true
+    }
+}
+
+unsafe fn fb_grow_data(scratch: mut EvalScratch, a: mut FbArenaView, need_total: usize) -> bool {
+    if need_total > FB_MAX_GROW { a.bail = true; return false }
+    unsafe {
+        var new_cap = if a.data_cap == 0usize { FB_INIT_DATA } else { a.data_cap }
+        while new_cap < need_total { new_cap = new_cap * 2usize }
+        var next: List<f64> = [0.0; new_cap]
+        let used = usize(a.n_data)
+        if used > 0usize {
+            next.as_mut_ptr().copy_from(a.data, used)
+        }
+        scratch.fb_data = next
+        a.data = scratch.fb_data.as_mut_ptr()
+        a.data_cap = new_cap
+        return true
+    }
+}
+
+unsafe fn fb_grow_sides(scratch: mut EvalScratch, a: mut FbArenaView, need_total: usize) -> bool {
+    if need_total > FB_MAX_GROW { a.bail = true; return false }
+    unsafe {
+        var new_cap = if a.sides_cap == 0usize { FB_INIT_SIDES } else { a.sides_cap }
+        while new_cap < need_total { new_cap = new_cap * 2usize }
+        var next: List<u8> = [0u8; new_cap]
+        let used = usize(a.n_sides)
+        if used > 0usize {
+            next.as_mut_ptr().copy_from(a.sides, used)
+        }
+        scratch.fb_sides = next
+        a.sides = scratch.fb_sides.as_mut_ptr()
+        a.sides_cap = new_cap
+        return true
+    }
+}
+
+@inline
+unsafe fn fb_push_scalar(scratch: mut EvalScratch, a: mut FbArenaView, lo: f64, hi: f64) -> i32 {
+    unsafe {
         let idx = a.n_items
-        a.n_items += 1u32
+        let need_items = usize(idx) + 1usize
+        if need_items > a.items_cap {
+            if not fb_grow_items(mut scratch, mut a, need_items) { return 0 }
+        }
+        a.n_items = idx + 1u32
         a.items.write_at(usize(idx), FbItem { scalar: true, lo_off: 0u32, hi_off: 0u32, s_lo: lo, s_hi: hi })
         return i32.wrap(idx)
     }
 }
 
 @inline
-unsafe fn fb_push_unbounded(a: mut FbArenaView) -> i32 {
-    unsafe { return fb_push_scalar(mut a, -f64.INFINITY, f64.INFINITY) }
+unsafe fn fb_push_unbounded(scratch: mut EvalScratch, a: mut FbArenaView) -> i32 {
+    unsafe { return fb_push_scalar(mut scratch, mut a, -f64.INFINITY, f64.INFINITY) }
 }
 
 @inline
@@ -4749,18 +5307,21 @@ fn fb_is_unbounded(it: FbItem) -> bool {
 }
 
 @inline
-unsafe fn fb_alloc_vec(a: mut FbArenaView, n: usize) -> (i32, usize, usize) {
+unsafe fn fb_alloc_vec(scratch: mut EvalScratch, a: mut FbArenaView, n: usize) -> (i32, usize, usize) {
     unsafe {
-        let need = u32.wrap(n * 2usize)
-        if usize(a.n_items) >= FB_MAX_ITEMS or usize(a.n_data) + usize(need) > FB_MAX_DATA {
-            a.bail = true
-            return (-1, 0usize, 0usize)
+        let idx = a.n_items
+        let need_items = usize(idx) + 1usize
+        if need_items > a.items_cap {
+            if not fb_grow_items(mut scratch, mut a, need_items) { return (-1, 0usize, 0usize) }
+        }
+        let need_data = usize(a.n_data) + n * 2usize
+        if need_data > a.data_cap {
+            if not fb_grow_data(mut scratch, mut a, need_data) { return (-1, 0usize, 0usize) }
         }
         let lo = a.n_data
         let hi = lo + u32.wrap(n)
         a.n_data = hi + u32.wrap(n)
-        let idx = a.n_items
-        a.n_items += 1u32
+        a.n_items = idx + 1u32
         a.items.write_at(usize(idx), FbItem { scalar: false, lo_off: lo, hi_off: hi, s_lo: 0.0, s_hi: 0.0 })
         return (i32.wrap(idx), usize(lo), usize(hi))
     }
@@ -4768,7 +5329,14 @@ unsafe fn fb_alloc_vec(a: mut FbArenaView, n: usize) -> (i32, usize, usize) {
 
 @inline
 unsafe fn fb_find_grid(c: FbCtx, s: u32) -> i32 {
+    if c.n_grids == 0u32 { return -1 }
     unsafe {
+        if c.p.grid_id_of.addr() != 0usize {
+            let gid = i32(c.p.grid_id_of.read_at(usize(s)))
+            if gid >= 0 {
+                return if u32.wrap(gid) < c.n_grid_ids { c.g_by_id.read_at(usize.wrap(gid)) } else { -1 }
+            }
+        }
         let target = i32.wrap(s)
         var i = 0u32
         while i < c.n_grids {
@@ -4779,15 +5347,15 @@ unsafe fn fb_find_grid(c: FbCtx, s: u32) -> i32 {
     }
 }
 
-unsafe fn fb_corner_grid(c: FbCtx, a: mut FbArenaView, gi: i32, xz: i32, ys: i32) -> i32 {
+unsafe fn fb_corner_grid(c: FbCtx, scratch: mut EvalScratch, a: mut FbArenaView, gi: i32, xz: i32, ys: i32) -> i32 {
     unsafe {
-        if gi < 0 { return fb_push_unbounded(mut a) }
+        if gi < 0 { return fb_push_unbounded(mut scratch, mut a) }
         let giu = usize.wrap(gi)
         let gm = c.g_meta.add(giu * 11usize)
         if gm.read_at(4usize) != xz or gm.read_at(5usize) != ys or gm.read_at(6usize) != xz {
-            return fb_push_unbounded(mut a)
+            return fb_push_unbounded(mut scratch, mut a)
         }
-        let (idx, lo_off, hi_off) = fb_alloc_vec(mut a, c.n)
+        let (idx, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, c.n)
         if idx < 0 { return 0 }
         let vp = c.g_ptrs.read_at(giu).to_ptr<f32>()
         corner_bounds(
@@ -4800,7 +5368,7 @@ unsafe fn fb_corner_grid(c: FbCtx, a: mut FbArenaView, gi: i32, xz: i32, ys: i32
     }
 }
 
-unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
+unsafe fn fb_eval(c: FbCtx, scratch: mut EvalScratch, a: mut FbArenaView, s: u32) -> i32 {
     if a.bail { return 0 }
     unsafe {
         let su = usize(s)
@@ -4813,137 +5381,95 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
         if op == 1u8 {
             let fv = f64(p.s_f0.read_at(su))
             let (lo, hi) = fb_widen_pair_val(fv, fv)
-            idx = fb_push_scalar(mut a, lo, hi)
+            idx = fb_push_scalar(mut scratch, mut a, lo, hi)
         } else if op == 42u8 or op == 27u8 {
-            idx = fb_eval(c, mut a, p.s_a.read_at(su))
+            idx = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             a.slots.write_at(su, u32.wrap(idx))
             a.slot_gen.write_at(su, a.gen)
             return idx
         } else if op == 37u8 {
             let gi = fb_find_grid(c, s)
-            idx = fb_corner_grid(c, mut a, gi, p.s_i0.read_at(su), p.s_i1.read_at(su))
+            idx = fb_corner_grid(c, mut scratch, mut a, gi, p.s_i0.read_at(su), p.s_i1.read_at(su))
         } else if op == 9u8 {
-            let li = fb_eval(c, mut a, p.s_a.read_at(su))
+            let li = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
-            let ri = fb_eval(c, mut a, p.s_b.read_at(su))
+            let ri = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
             if a.bail { return 0 }
             let ia = a.items.read_at(usize.wrap(li))
             let ib = a.items.read_at(usize.wrap(ri))
             if ia.scalar and ib.scalar {
                 let (lo, hi) = fb_widen_pair_val(ia.s_lo + ib.s_lo, ia.s_hi + ib.s_hi)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else if fb_is_unbounded(ia) or fb_is_unbounded(ib) {
-                idx = fb_push_unbounded(mut a)
+                idx = fb_push_unbounded(mut scratch, mut a)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
-                let lp = a.data.add(lo_off)
-                let hp = a.data.add(hi_off)
-                if ia.scalar {
-                    let blp = a.data.add(usize(ib.lo_off))
-                    let bhp = a.data.add(usize(ib.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_widen_pair_val(ia.s_lo + blp.read_at(i), ia.s_hi + bhp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                } else if ib.scalar {
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_widen_pair_val(alp.read_at(i) + ib.s_lo, ahp.read_at(i) + ib.s_hi); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                } else {
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    let blp = a.data.add(usize(ib.lo_off))
-                    let bhp = a.data.add(usize(ib.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_widen_pair_val(alp.read_at(i) + blp.read_at(i), ahp.read_at(i) + bhp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                }
+                let mode = if ia.scalar { 1 } else if ib.scalar { 2 } else { 0 }
+                let alp = if ia.scalar { a.data } else { a.data.add(usize(ia.lo_off)) }
+                let ahp = if ia.scalar { a.data } else { a.data.add(usize(ia.hi_off)) }
+                let blp = if ib.scalar { a.data } else { a.data.add(usize(ib.lo_off)) }
+                let bhp = if ib.scalar { a.data } else { a.data.add(usize(ib.hi_off)) }
+                fb_binop_simd(0, mode, ia.s_lo, ia.s_hi, alp, ahp, ib.s_lo, ib.s_hi, blp, bhp, a.data.add(lo_off), a.data.add(hi_off), n)
             }
         } else if op == 10u8 {
-            let li = fb_eval(c, mut a, p.s_a.read_at(su))
+            let li = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
-            let ri = fb_eval(c, mut a, p.s_b.read_at(su))
+            let ri = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
             if a.bail { return 0 }
             let ia = a.items.read_at(usize.wrap(li))
             let ib = a.items.read_at(usize.wrap(ri))
             if ia.scalar and ib.scalar {
                 let (lo, hi) = fb_widen_pair_val(ia.s_lo - ib.s_hi, ia.s_hi - ib.s_lo)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else if fb_is_unbounded(ia) or fb_is_unbounded(ib) {
-                idx = fb_push_unbounded(mut a)
+                idx = fb_push_unbounded(mut scratch, mut a)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
-                let lp = a.data.add(lo_off)
-                let hp = a.data.add(hi_off)
-                if ia.scalar {
-                    let blp = a.data.add(usize(ib.lo_off))
-                    let bhp = a.data.add(usize(ib.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_widen_pair_val(ia.s_lo - bhp.read_at(i), ia.s_hi - blp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                } else if ib.scalar {
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_widen_pair_val(alp.read_at(i) - ib.s_hi, ahp.read_at(i) - ib.s_lo); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                } else {
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    let blp = a.data.add(usize(ib.lo_off))
-                    let bhp = a.data.add(usize(ib.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_widen_pair_val(alp.read_at(i) - bhp.read_at(i), ahp.read_at(i) - blp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                }
+                let mode = if ia.scalar { 1 } else if ib.scalar { 2 } else { 0 }
+                let alp = if ia.scalar { a.data } else { a.data.add(usize(ia.lo_off)) }
+                let ahp = if ia.scalar { a.data } else { a.data.add(usize(ia.hi_off)) }
+                let blp = if ib.scalar { a.data } else { a.data.add(usize(ib.lo_off)) }
+                let bhp = if ib.scalar { a.data } else { a.data.add(usize(ib.hi_off)) }
+                fb_binop_simd(1, mode, ia.s_lo, ia.s_hi, alp, ahp, ib.s_lo, ib.s_hi, blp, bhp, a.data.add(lo_off), a.data.add(hi_off), n)
             }
         } else if op == 11u8 {
-            let li = fb_eval(c, mut a, p.s_a.read_at(su))
+            let li = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
-            let ri = fb_eval(c, mut a, p.s_b.read_at(su))
+            let ri = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
             if a.bail { return 0 }
             let ia = a.items.read_at(usize.wrap(li))
             let ib = a.items.read_at(usize.wrap(ri))
             if ia.scalar and ib.scalar {
                 let (lo, hi) = fb_prod_pair_val(ia.s_lo, ia.s_hi, ib.s_lo, ib.s_hi)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else if fb_is_unbounded(ia) or fb_is_unbounded(ib) {
-                idx = fb_push_unbounded(mut a)
+                idx = fb_push_unbounded(mut scratch, mut a)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
-                let lp = a.data.add(lo_off)
-                let hp = a.data.add(hi_off)
-                if ia.scalar {
-                    let blp = a.data.add(usize(ib.lo_off))
-                    let bhp = a.data.add(usize(ib.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_prod_pair_val(ia.s_lo, ia.s_hi, blp.read_at(i), bhp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                } else if ib.scalar {
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_prod_pair_val(alp.read_at(i), ahp.read_at(i), ib.s_lo, ib.s_hi); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                } else {
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    let blp = a.data.add(usize(ib.lo_off))
-                    let bhp = a.data.add(usize(ib.hi_off))
-                    var i = 0usize
-                    while i < n { let (wl, wh) = fb_prod_pair_val(alp.read_at(i), ahp.read_at(i), blp.read_at(i), bhp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                }
+                let mode = if ia.scalar { 1 } else if ib.scalar { 2 } else { 0 }
+                let alp = if ia.scalar { a.data } else { a.data.add(usize(ia.lo_off)) }
+                let ahp = if ia.scalar { a.data } else { a.data.add(usize(ia.hi_off)) }
+                let blp = if ib.scalar { a.data } else { a.data.add(usize(ib.lo_off)) }
+                let bhp = if ib.scalar { a.data } else { a.data.add(usize(ib.hi_off)) }
+                fb_binop_simd(2, mode, ia.s_lo, ia.s_hi, alp, ahp, ib.s_lo, ib.s_hi, blp, bhp, a.data.add(lo_off), a.data.add(hi_off), n)
             }
         } else if op == 13u8 {
-            let li = fb_eval(c, mut a, p.s_a.read_at(su))
+            let li = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
-            let ri = fb_eval(c, mut a, p.s_b.read_at(su))
+            let ri = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
             if a.bail { return 0 }
             let ia = a.items.read_at(usize.wrap(li))
             let ib = a.items.read_at(usize.wrap(ri))
             if ia.scalar and ib.scalar {
-                idx = fb_push_scalar(mut a, fb_dmin(ia.s_lo, ib.s_lo), fb_dmin(ia.s_hi, ib.s_hi))
+                idx = fb_push_scalar(mut scratch, mut a, fb_dmin(ia.s_lo, ib.s_lo), fb_dmin(ia.s_hi, ib.s_hi))
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -4968,16 +5494,16 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 }
             }
         } else if op == 14u8 {
-            let li = fb_eval(c, mut a, p.s_a.read_at(su))
+            let li = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
-            let ri = fb_eval(c, mut a, p.s_b.read_at(su))
+            let ri = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
             if a.bail { return 0 }
             let ia = a.items.read_at(usize.wrap(li))
             let ib = a.items.read_at(usize.wrap(ri))
             if ia.scalar and ib.scalar {
-                idx = fb_push_scalar(mut a, fb_dmax(ia.s_lo, ib.s_lo), fb_dmax(ia.s_hi, ib.s_hi))
+                idx = fb_push_scalar(mut scratch, mut a, fb_dmax(ia.s_lo, ib.s_lo), fb_dmax(ia.s_hi, ib.s_hi))
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5014,17 +5540,17 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                     if gm.read_at(10usize) != 0 {
                         let cv = f64(c.g_cval.read_at(giu))
                         let (lo, hi) = fb_widen_pair_val(cv, cv)
-                        idx = fb_push_scalar(mut a, lo, hi)
+                        idx = fb_push_scalar(mut scratch, mut a, lo, hi)
                         early = true
                     } else {
-                        ii = fb_corner_grid(c, mut a, gi, gm.read_at(4usize), gm.read_at(5usize))
+                        ii = fb_corner_grid(c, mut scratch, mut a, gi, gm.read_at(4usize), gm.read_at(5usize))
                         if a.bail { return 0 }
                     }
                 }
             }
             if not early {
                 if ii < 0 {
-                    ii = fb_eval(c, mut a, p.s_a.read_at(su))
+                    ii = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
                     if a.bail { return 0 }
                 }
                 let ia = a.items.read_at(usize.wrap(ii))
@@ -5042,62 +5568,33 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                     } else {
                         (-f64.INFINITY, f64.INFINITY)
                     }
-                    idx = fb_push_scalar(mut a, lo, hi)
+                    idx = fb_push_scalar(mut scratch, mut a, lo, hi)
                 } else if cc == 3u32 {
-                    idx = fb_push_unbounded(mut a)
+                    idx = fb_push_unbounded(mut scratch, mut a)
                 } else {
-                    let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                    let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                     if vi < 0 { return 0 }
                     idx = vi
-                    let lp = a.data.add(lo_off)
-                    let hp = a.data.add(hi_off)
-                    let alp = a.data.add(usize(ia.lo_off))
-                    let ahp = a.data.add(usize(ia.hi_off))
-                    if cc == 0u32 {
-                        var i = 0usize
-                        while i < n { let (wl, wh) = fb_widen_pair_val(alp.read_at(i) + v, ahp.read_at(i) + v); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                    } else if cc == 1u32 {
-                        var i = 0usize
-                        while i < n { let (wl, wh) = fb_widen_pair_val(v - ahp.read_at(i), v - alp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
-                    } else if cc == 2u32 {
-                        var i = 0usize
-                        while i < n {
-                            let pv = alp.read_at(i) * v
-                            let rv = ahp.read_at(i) * v
-                            let (wl, wh) = fb_widen_pair_val(fb_dmin(pv, rv), fb_dmax(pv, rv))
-                            lp.write_at(i, wl); hp.write_at(i, wh)
-                            i += 1usize
-                        }
-                    } else if cc == 4u32 {
-                        var i = 0usize
-                        while i < n { lp.write_at(i, fb_dmin(alp.read_at(i), v)); hp.write_at(i, fb_dmin(ahp.read_at(i), v)); i += 1usize }
-                    } else if cc == 5u32 {
-                        var i = 0usize
-                        while i < n { lp.write_at(i, fb_dmax(alp.read_at(i), v)); hp.write_at(i, fb_dmax(ahp.read_at(i), v)); i += 1usize }
-                    }
+                    let op_i = if cc == 0u32 { 0 } else if cc == 1u32 { 1 } else if cc == 2u32 { 2 } else if cc == 4u32 { 3 } else { 4 }
+                    fb_const_simd(op_i, a.data.add(usize(ia.lo_off)), a.data.add(usize(ia.hi_off)), v, a.data.add(lo_off), a.data.add(hi_off), n)
                 }
             }
         } else if op == 8u8 {
-            let ii = fb_eval(c, mut a, p.s_a.read_at(su))
+            let ii = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
             let uc = p.s_b.read_at(su)
             let ia = a.items.read_at(usize.wrap(ii))
             if ia.scalar {
                 let (lo, hi) = fb_unary_pair_val(uc, ia.s_lo, ia.s_hi)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
-                let lp = a.data.add(lo_off)
-                let hp = a.data.add(hi_off)
-                let alp = a.data.add(usize(ia.lo_off))
-                let ahp = a.data.add(usize(ia.hi_off))
-                var i = 0usize
-                while i < n { let (wl, wh) = fb_unary_pair_val(uc, alp.read_at(i), ahp.read_at(i)); lp.write_at(i, wl); hp.write_at(i, wh); i += 1usize }
+                fb_unary_simd(i32.wrap(uc), a.data.add(usize(ia.lo_off)), a.data.add(usize(ia.hi_off)), a.data.add(lo_off), a.data.add(hi_off), n)
             }
         } else if op == 21u8 {
-            let ii = fb_eval(c, mut a, p.s_a.read_at(su))
+            let ii = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
             let dl = f64(p.s_f0.read_at(su))
             let dh = f64(p.s_f1.read_at(su))
@@ -5105,9 +5602,9 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
             if ia.scalar {
                 let lo = if ia.s_lo < dl { dl } else { fb_dmin(ia.s_lo, dh) }
                 let hi = if ia.s_hi < dl { dl } else { fb_dmin(ia.s_hi, dh) }
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5124,7 +5621,7 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 }
             }
         } else if op == 22u8 {
-            let ii = fb_eval(c, mut a, p.s_a.read_at(su))
+            let ii = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
             let vlo = f64(p.s_f0.read_at(su))
             let vhi = f64(p.s_f1.read_at(su))
@@ -5133,11 +5630,11 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
             let ia = a.items.read_at(usize.wrap(ii))
             if ia.scalar {
                 let side = fb_choice_side(ia.s_lo, ia.s_hi, vlo, vhi)
-                if side == 1 { idx = fb_push_scalar(mut a, iv, iv) }
-                else if side == 2 { idx = fb_push_scalar(mut a, ov, ov) }
-                else { idx = fb_push_scalar(mut a, fb_dmin(iv, ov), fb_dmax(iv, ov)) }
+                if side == 1 { idx = fb_push_scalar(mut scratch, mut a, iv, iv) }
+                else if side == 2 { idx = fb_push_scalar(mut scratch, mut a, ov, ov) }
+                else { idx = fb_push_scalar(mut scratch, mut a, fb_dmin(iv, ov), fb_dmax(iv, ov)) }
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5156,7 +5653,7 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 }
             }
         } else if op == 23u8 {
-            let ii = fb_eval(c, mut a, p.s_a.read_at(su))
+            let ii = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su))
             if a.bail { return 0 }
             let vlo = f64(p.s_f0.read_at(su))
             let vhi = f64(p.s_f1.read_at(su))
@@ -5164,25 +5661,25 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
             if ia.scalar {
                 let side = fb_choice_side(ia.s_lo, ia.s_hi, vlo, vhi)
                 if side == 1 {
-                    idx = fb_eval(c, mut a, p.s_b.read_at(su))
+                    idx = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
                     a.slots.write_at(su, u32.wrap(idx)); a.slot_gen.write_at(su, a.gen)
                     return idx
                 }
                 if side == 2 {
-                    idx = fb_eval(c, mut a, p.s_c.read_at(su))
+                    idx = fb_eval(c, mut scratch, mut a, p.s_c.read_at(su))
                     a.slots.write_at(su, u32.wrap(idx)); a.slot_gen.write_at(su, a.gen)
                     return idx
                 }
-                let ini = fb_eval(c, mut a, p.s_b.read_at(su))
+                let ini = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su))
                 if a.bail { return 0 }
-                let outi = fb_eval(c, mut a, p.s_c.read_at(su))
+                let outi = fb_eval(c, mut scratch, mut a, p.s_c.read_at(su))
                 if a.bail { return 0 }
                 let bi = a.items.read_at(usize.wrap(ini))
                 let bo = a.items.read_at(usize.wrap(outi))
                 if bi.scalar and bo.scalar {
-                    idx = fb_push_scalar(mut a, fb_dmin(bi.s_lo, bo.s_lo), fb_dmax(bi.s_hi, bo.s_hi))
+                    idx = fb_push_scalar(mut scratch, mut a, fb_dmin(bi.s_lo, bo.s_lo), fb_dmax(bi.s_hi, bo.s_hi))
                 } else {
-                    let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                    let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                     if vi < 0 { return 0 }
                     idx = vi
                     let lp = a.data.add(lo_off)
@@ -5199,10 +5696,13 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                     }
                 }
             } else {
-                if usize(a.n_sides) + n > FB_MAX_SIDES { a.bail = true; return 0 }
                 let s_base = a.n_sides
-                a.n_sides += u32.wrap(n)
-                let sp = a.sides.add(usize(s_base))
+                let need_sides = usize(s_base) + n
+                if need_sides > a.sides_cap {
+                    if not fb_grow_sides(mut scratch, mut a, need_sides) { return 0 }
+                }
+                a.n_sides = u32.wrap(need_sides)
+                let sp_w = a.sides.add(usize(s_base))
                 let ilp = a.data.add(usize(ia.lo_off))
                 let ihp = a.data.add(usize(ia.hi_off))
                 var any_in = 0
@@ -5210,26 +5710,27 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 var i = 0usize
                 while i < n {
                     let side = fb_choice_side(ilp.read_at(i), ihp.read_at(i), vlo, vhi)
-                    sp.write_at(i, u8.wrap(side))
+                    sp_w.write_at(i, u8.wrap(side))
                     any_in |= (side & 1)
                     any_out |= (side & 2)
                     i += 1usize
                 }
-                let ini = if any_in != 0 { fb_eval(c, mut a, p.s_b.read_at(su)) } else { 0 }
+                let ini = if any_in != 0 { fb_eval(c, mut scratch, mut a, p.s_b.read_at(su)) } else { 0 }
                 if a.bail { a.n_sides = s_base; return 0 }
-                let outi = if any_out != 0 { fb_eval(c, mut a, p.s_c.read_at(su)) } else { 0 }
+                let outi = if any_out != 0 { fb_eval(c, mut scratch, mut a, p.s_c.read_at(su)) } else { 0 }
                 if a.bail { a.n_sides = s_base; return 0 }
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { a.n_sides = s_base; return 0 }
                 idx = vi
                 let unb = FbItem { scalar: true, lo_off: 0u32, hi_off: 0u32, s_lo: -f64.INFINITY, s_hi: f64.INFINITY }
                 let bi = if any_in != 0 { a.items.read_at(usize.wrap(ini)) } else { unb }
                 let bo = if any_out != 0 { a.items.read_at(usize.wrap(outi)) } else { unb }
+                let sp_r = a.sides.add(usize(s_base))
                 let lp = a.data.add(lo_off)
                 let hp = a.data.add(hi_off)
                 var j = 0usize
                 while j < n {
-                    let side = sp.read_at(j)
+                    let side = sp_r.read_at(j)
                     if side == 1u8 {
                         lp.write_at(j, if bi.scalar { bi.s_lo } else { a.data.read_at(usize(bi.lo_off) + j) })
                         hp.write_at(j, if bi.scalar { bi.s_hi } else { a.data.read_at(usize(bi.hi_off) + j) })
@@ -5249,17 +5750,17 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 a.n_sides = s_base
             }
         } else if op == 18u8 {
-            let ai = fb_eval(c, mut a, p.s_a.read_at(su)); if a.bail { return 0 }
-            let fi = fb_eval(c, mut a, p.s_b.read_at(su)); if a.bail { return 0 }
-            let si = fb_eval(c, mut a, p.s_c.read_at(su)); if a.bail { return 0 }
+            let ai = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su)); if a.bail { return 0 }
+            let fi = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su)); if a.bail { return 0 }
+            let si = fb_eval(c, mut scratch, mut a, p.s_c.read_at(su)); if a.bail { return 0 }
             let ba = a.items.read_at(usize.wrap(ai))
             let bf = a.items.read_at(usize.wrap(fi))
             let bs = a.items.read_at(usize.wrap(si))
             if ba.scalar and bf.scalar and bs.scalar {
                 let (lo, hi) = fb_lerp_pair_val(fb_dmin(bf.s_lo, bs.s_lo), fb_dmax(bf.s_hi, bs.s_hi), ba.s_lo, ba.s_hi)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5278,16 +5779,16 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 }
             }
         } else if op == 19u8 {
-            let ai = fb_eval(c, mut a, p.s_a.read_at(su)); if a.bail { return 0 }
-            let si = fb_eval(c, mut a, p.s_b.read_at(su)); if a.bail { return 0 }
+            let ai = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su)); if a.bail { return 0 }
+            let si = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su)); if a.bail { return 0 }
             let fv = f64(p.s_f0.read_at(su))
             let ba = a.items.read_at(usize.wrap(ai))
             let bs = a.items.read_at(usize.wrap(si))
             if ba.scalar and bs.scalar {
                 let (lo, hi) = fb_lerp_pair_val(fb_dmin(bs.s_lo, fv), fb_dmax(bs.s_hi, fv), ba.s_lo, ba.s_hi)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5304,16 +5805,16 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 }
             }
         } else if op == 20u8 {
-            let ai = fb_eval(c, mut a, p.s_a.read_at(su)); if a.bail { return 0 }
-            let fi = fb_eval(c, mut a, p.s_b.read_at(su)); if a.bail { return 0 }
+            let ai = fb_eval(c, mut scratch, mut a, p.s_a.read_at(su)); if a.bail { return 0 }
+            let fi = fb_eval(c, mut scratch, mut a, p.s_b.read_at(su)); if a.bail { return 0 }
             let sv = f64(p.s_f0.read_at(su))
             let ba = a.items.read_at(usize.wrap(ai))
             let bf = a.items.read_at(usize.wrap(fi))
             if ba.scalar and bf.scalar {
                 let (lo, hi) = fb_lerp_pair_val(fb_dmin(bf.s_lo, sv), fb_dmax(bf.s_hi, sv), ba.s_lo, ba.s_hi)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else {
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5332,7 +5833,7 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
         } else if op == 7u8 {
             let til = p.s_a.read_at(su) >> 2u32
             if til != 0u32 {
-                idx = fb_push_unbounded(mut a)
+                idx = fb_push_unbounded(mut scratch, mut a)
             } else {
                 let ax = p.s_a.read_at(su) & 3u32
                 let from = p.s_i0.read_at(su)
@@ -5340,7 +5841,7 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 let high = p.s_i2.read_at(su)
                 let fv = p.s_f0.read_at(su)
                 let fac = p.s_f1.read_at(su)
-                let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                 if vi < 0 { return 0 }
                 idx = vi
                 let lp = a.data.add(lo_off)
@@ -5366,7 +5867,7 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
             if p.c_coord.read_at(cv) < 0 {
                 let v = f64(p.c_consts.read_at(usize(p.c_off.read_at(cv))))
                 let (lo, hi) = fb_widen_pair_val(v, v)
-                idx = fb_push_scalar(mut a, lo, hi)
+                idx = fb_push_scalar(mut scratch, mut a, lo, hi)
             } else {
                 let off = usize(p.c_off.read_at(cv))
                 let last = usize(p.c_len.read_at(cv) - 1u32)
@@ -5375,9 +5876,9 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                 let first_const = p.c_derivs.read_at(off) == 0.0f32 and c0 == c0
                 let last_const = p.c_derivs.read_at(off + last) == 0.0f32 and clast == clast
                 if not first_const and not last_const {
-                    idx = fb_push_unbounded(mut a)
+                    idx = fb_push_unbounded(mut scratch, mut a)
                 } else {
-                    let ci = fb_eval(c, mut a, p.c_sampler.read_at(cv))
+                    let ci = fb_eval(c, mut scratch, mut a, p.c_sampler.read_at(cv))
                     if a.bail { return 0 }
                     let l0 = f64(p.c_locs.read_at(off))
                     let llast = f64(p.c_locs.read_at(off + last))
@@ -5385,15 +5886,15 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
                     if bc.scalar {
                         if first_const and bc.s_hi < l0 {
                             let (lo, hi) = fb_widen_pair_val(f64(c0), f64(c0))
-                            idx = fb_push_scalar(mut a, lo, hi)
+                            idx = fb_push_scalar(mut scratch, mut a, lo, hi)
                         } else if last_const and bc.s_lo >= llast {
                             let (lo, hi) = fb_widen_pair_val(f64(clast), f64(clast))
-                            idx = fb_push_scalar(mut a, lo, hi)
+                            idx = fb_push_scalar(mut scratch, mut a, lo, hi)
                         } else {
-                            idx = fb_push_unbounded(mut a)
+                            idx = fb_push_unbounded(mut scratch, mut a)
                         }
                     } else {
-                        let (vi, lo_off, hi_off) = fb_alloc_vec(mut a, n)
+                        let (vi, lo_off, hi_off) = fb_alloc_vec(mut scratch, mut a, n)
                         if vi < 0 { return 0 }
                         idx = vi
                         let (f_lo, f_hi) = if first_const { fb_widen_pair_val(f64(c0), f64(c0)) } else { (-f64.INFINITY, f64.INFINITY) }
@@ -5415,7 +5916,7 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
         } else if op == 28u8 or op == 30u8 or op == 31u8 {
             let inp = p.s_a.read_at(su)
             if (p.s_flags.read_at(usize(inp)) & 32u16) != 0u16 {
-                idx = fb_eval(c, mut a, inp)
+                idx = fb_eval(c, mut scratch, mut a, inp)
                 a.slots.write_at(su, u32.wrap(idx)); a.slot_gen.write_at(su, a.gen)
                 return idx
             }
@@ -5424,14 +5925,14 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
         } else if op == 29u8 {
             let inp = p.s_a.read_at(su)
             if (p.s_flags.read_at(usize(inp)) & 16u16) != 0u16 {
-                idx = fb_eval(c, mut a, inp)
+                idx = fb_eval(c, mut scratch, mut a, inp)
                 a.slots.write_at(su, u32.wrap(idx)); a.slot_gen.write_at(su, a.gen)
                 return idx
             }
             a.bail = true
             return 0
         } else {
-            idx = fb_push_unbounded(mut a)
+            idx = fb_push_unbounded(mut scratch, mut a)
         }
 
         a.slots.write_at(su, u32.wrap(idx))
@@ -5442,26 +5943,37 @@ unsafe fn fb_eval(c: FbCtx, a: mut FbArenaView, s: u32) -> i32 {
 
 pub unsafe fn bounds_over(
     h: ProgHandle, scratch: mut EvalScratch, root_s: u32,
-    g_meta: *const i32, g_ptrs: *const usize, g_cval: *const f32, n_grids: u32,
+    g_meta: *const i32, g_ptrs: *const usize, g_cval: *const f32,
+    g_by_id: *const i32, n_grid_ids: u32, n_grids: u32,
     bx: *const i32, by: *const i32, bz: *const i32, bsy: *const i32,
     bsx: i32, bsz: i32, n: usize,
     out_lo: *f64, out_hi: *f64
 ) -> i32 {
-    if h.s_op == 0usize or usize(h.n_samplers) > FB_MAX_SAMPLERS or n == 0usize or n * 2usize > FB_MAX_DATA {
+    if h.s_op == 0usize or n == 0usize {
         return 0
     }
     unsafe {
-        if scratch.fb_slot_gen.len() < FB_MAX_SAMPLERS {
-            scratch.fb_slot_gen = [0u32; FB_MAX_SAMPLERS]
-            scratch.fb_slots = [0u32; FB_MAX_SAMPLERS]
-            scratch.fb_items = [FbItem {}; FB_MAX_ITEMS]
-            scratch.fb_data = [0.0; FB_MAX_DATA]
-            scratch.fb_sides = [0u8; FB_MAX_SIDES]
+        let ns = usize(h.n_samplers)
+        if scratch.fb_slot_gen.len() < ns {
+            scratch.fb_slot_gen = [0u32; ns]
+            scratch.fb_slots = [0u32; ns]
             scratch.fb_gen = 0u32
+        }
+        if scratch.fb_items.len() < FB_INIT_ITEMS {
+            scratch.fb_items = [FbItem {}; FB_INIT_ITEMS]
+        }
+        let min_data = if n * 2usize > FB_INIT_DATA { n * 2usize } else { FB_INIT_DATA }
+        if scratch.fb_data.len() < min_data {
+            var new_cap = if scratch.fb_data.len() == 0usize { FB_INIT_DATA } else { scratch.fb_data.len() }
+            while new_cap < min_data { new_cap = new_cap * 2usize }
+            scratch.fb_data = [0.0; new_cap]
+        }
+        if scratch.fb_sides.len() < FB_INIT_SIDES {
+            scratch.fb_sides = [0u8; FB_INIT_SIDES]
         }
         scratch.fb_gen = scratch.fb_gen.wrapping_add(1u32)
         if scratch.fb_gen == 0u32 {
-            scratch.fb_slot_gen.as_mut_ptr().zero(FB_MAX_SAMPLERS)
+            scratch.fb_slot_gen.as_mut_ptr().zero(scratch.fb_slot_gen.len())
             scratch.fb_gen = 1u32
         }
         var arena = FbArenaView {
@@ -5470,14 +5982,18 @@ pub unsafe fn bounds_over(
             items: scratch.fb_items.as_mut_ptr(),
             data: scratch.fb_data.as_mut_ptr(),
             sides: scratch.fb_sides.as_mut_ptr(),
+            items_cap: scratch.fb_items.len(),
+            data_cap: scratch.fb_data.len(),
+            sides_cap: scratch.fb_sides.len(),
             gen: scratch.fb_gen,
             n_items: 0u32, n_data: 0u32, n_sides: 0u32, bail: false
         }
         let ctx = FbCtx {
-            p: prog_view(h), g_meta: g_meta, g_ptrs: g_ptrs, g_cval: g_cval, n_grids: n_grids,
+            p: prog_view(h), g_meta: g_meta, g_ptrs: g_ptrs, g_cval: g_cval,
+            g_by_id: g_by_id, n_grid_ids: n_grid_ids, n_grids: n_grids,
             bx: bx, by: by, bz: bz, bsy: bsy, bsx: bsx, bsz: bsz, n: n
         }
-        let idx = fb_eval(ctx, mut arena, root_s)
+        let idx = fb_eval(ctx, mut scratch, mut arena, root_s)
         if arena.bail { return 0 }
         let res = arena.items.read_at(usize.wrap(idx))
         if res.scalar {

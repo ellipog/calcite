@@ -22,6 +22,8 @@ Genererer chunker for en dimensjon på egne arbeidstråder, enten samlet eller t
 | `stage` | 0 | Kjører ett `WorldgenStage` for en chunk. | Operasjons-ID-en. Les chunken med `worldgen_stage` og seksjonene med `worldgen_section_read`. | For `structure_starts` returnerer du en NBT-liste med startcompounder i lagringsformatet via `invocation_output`. Ugyldige startpunkter gjør at hele resultatet avvises. Andre trinn returnerer ingenting. Skriv seksjoner, høydekart, entiteter og blokkentiteter med funksjonene for verdensgenerering. |
 | `spawn_position` | 1 | Velger verdenens spawnpunkt. | Operasjons-ID-en, deretter verdenens handle som en `u64` i little-endian-format. | En `BlockPos`. |
 | `locate_structure` | 2 | Finner nærmeste struktur for `/locate`. | Operasjons-ID-en, deretter en NBT-compound med `structure` og `from` som blokkposisjon. | En `BlockPos`, eller ingenting hvis ingen er innenfor rekkevidde. |
+| `init` | 3 | Velges med `provider_claim_ops`. Kjører første gang en kopi hos en genereringsarbeider bruker registreringen. Inndata for trinnet får bufferdataene etter operasjons-ID-en. | Operasjons-ID-en, rå seed som `i64`, minste Y og høyde som `i32`, alt i little-endian, etterfulgt av verdens-ID-en i UTF-8. | Opptil 64 KiB med uforanderlige bufferdata via `invocation_output`. |
+| `shutdown` | 4 | Velges sammen med `init`. Kjører når en ferdig initialisert arbeiderkopi tas ut av bruk, med mindre leverandøren er slått av. | Operasjons-ID-en etterfulgt av bufferdataene. | Ingenting. |
 
 ## chunk_storage
 
