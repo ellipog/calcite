@@ -60,6 +60,8 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 
 Abre menús de cofre (`minecraft:generic_9x1` a `minecraft:generic_9x6`), `minecraft:anvil` y `minecraft:hopper`. Usa el identificador devuelto para llenar las ranuras durante la llamada de apertura. `inventory_click` proporciona una instantánea de solo lectura. Los clics no mueven objetos del menú ni del jugador; al cerrar se restaura el cursor.
 
+En un menú virtual, `inventory_click` requiere la ventana y el estado actuales. Si llega un segundo clic con el estado anterior al primer clic, Calcite vuelve a enviar el contenido y el objeto del cursor sin volver a llamar al controlador.
+
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
 let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")

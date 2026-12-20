@@ -8,6 +8,7 @@ import { useSearchParams } from 'next/navigation';
 import { fill } from '@/lib/i18n/store-en';
 import { utc } from '@/lib/store/admin';
 import { projectPath, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
+import { listedCapabilities } from '@/lib/store/directory';
 import { size } from '@/lib/store/format';
 import { directoryText } from '@/lib/store/safe';
 import { emptyDraft, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
@@ -114,7 +115,7 @@ function Overview({ p }: { p: StudioProject }) {
 							<dt>Calcite</dt>
 							<dd>{[...new Set((shown.entry.compatibility ?? []).map((r) => r.server.calcite_version))].join(', ') || s.none}</dd>
 							<dt>{d.admin.capabilities}</dt>
-							<dd>{(shown.entry.capabilities ?? []).length}</dd>
+							<dd>{listedCapabilities(shown.entry).length}</dd>
 						</dl>
 					</section>
 				)}

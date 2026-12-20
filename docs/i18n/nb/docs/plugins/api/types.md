@@ -517,6 +517,17 @@ Hva en blokk gjør i stedet for å kjøre sin egen kode, angitt med `action` i e
 | `keep` | 1 | Ingenting kjører, og blokken forblir uendret. |
 | `set` | 2 | Blokken får tilstanden fra svaret, og ingenting annet kjører. |
 
+### VirtualMenuPhase
+
+Hva som skjedde med en virtuell meny som følges.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `opened` | 0 | Menyen ble åpnet. |
+| `click` | 1 | Den gjeldende menyen mottok et klikk som ikke ble avbrutt. |
+| `closed` | 2 | Visningen ble lukket og er ikke lenger gyldig. |
+| `rejected` | 3 | Den forespurte menyen ble ikke åpnet. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
