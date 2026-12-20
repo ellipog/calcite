@@ -613,6 +613,10 @@ The server finished starting and listens for players.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | no | `core` |
 
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | no | The Java TCP port at startup. Present only when the port is known and the configured local identity provider is active. Optional. |
+
 ## server_stopping
 
 The server is stopping, before it saves.

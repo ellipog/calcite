@@ -229,7 +229,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## auth_complete
 
-Decide un inicio de sesión sin conexión. En la llamada al proveedor, usa el identificador de conexión. En un callback global posterior, usa el token de inicio de sesión de la llamada al proveedor. La decisión solo se aplica si el callback tiene éxito.
+Decide un inicio de sesión gestionado por un proveedor de autenticación. En la llamada al proveedor, usa el identificador de conexión. En un callback global posterior, usa el token de inicio de sesión de la llamada al proveedor. La decisión solo se aplica si el callback tiene éxito.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

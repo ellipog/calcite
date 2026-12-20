@@ -613,6 +613,10 @@ O servidor terminou de iniciar e já aceita conexões de jogadores.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | não | `core` |
 
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | não | A porta TCP do Java na inicialização. Só aparece quando a porta é conhecida e o provedor de identidade local configurado está ativo. Opcional. |
+
 ## server_stopping
 
 O servidor está parando, antes de salvar.

@@ -67,9 +67,19 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
-一个拥有 `providers` 和 `auth` 权限的插件可以在替换模式下以空目标声明 `auth`。`login` 操作只处理离线模式的直连登录，不处理 Mojang 验证或 Velocity 转发。可以在返回前调用 `auth_complete`，也可以返回 1，在之后的全局回调中（例如 HTTP 或 SQLite 操作完成时）将登录的 `token` 传给 `auth_complete`。拒绝时会发送给定的原因。没有决定、插件出错或超时都会拒绝登录。通过验证的档案仍需经过封禁、白名单、人数上限和重复登录检查。
+## 身份验证 {#authentication}
+
+只有一个具备 `providers` 和 `auth` 权限的插件可以用替换模式声明 `auth`。空目标或 `*` 只处理离线模式的直连登录。在同一台机器上验证玩家身份的桥接程序应使用 `local:identity`。
+
+要启用此功能，请在 `calcite.properties` 中将插件 ID 加入 `trusted-plugins`，并将 `local-identity-provider` 设为同一 ID。留空即禁用。在 `calcite.properties` 中保留 `velocity-forwarding=false`，在 `server.properties` 中设置 `online-mode=true`。将 `server-ip` 留空或设为 `127.0.0.1` 或 `0.0.0.0`。Calcite 必须直接监听端口，不能经过代理或网关，也不能接管已有的监听套接字。提供者已启用且 Java 的 TCP 端口已知时，`server_started` 通过 `game_port` 提供端口号。
+
+只有名称以句点（`.`）开头、来源为 `127.0.0.1` 或其映射到 IPv6 的地址且源端口非零的连接才走这条路径。普通 Java 登录仍由 Mojang 验证。本地登录时，`login` 会增加 `bridge=1`、`bridge_id` 和 `peer_port`。请根据桥接程序已验证的会话核对一次性的 `bridge_id`、名称和源端口。仅凭回环地址无法确认身份。
+
+返回前用 `connection` 调用 [`auth_complete`](api/net.md#auth_complete)，或返回 1，在后续全局回调中使用 `token`。接受登录时，传入包含 `name`、`uuid`（四个整数）和 `properties` 列表的无名 NBT 复合标签。本地档案的名称必须与登录名完全一致，UUID 的高 64 位必须为零，低 64 位必须非零。拒绝时会发送指定的 `reason`。没有决定、出错或超时都会导致这两种登录被拒绝。提供者不可用时，本地登录也会被拒绝。封禁、白名单、人数上限和重复登录检查仍然生效。
 
 `calcite.properties` 中的 `plugin-auth-timeout-ticks` 默认为 100 个刻（20 TPS 时为五秒）。延期不会延长正常的登录期限。
+
+只有已通过验证且没有 Java 聊天会话的本地桥接程序才能通过 `calcite:local_chat_v1` 发送非空白的 UTF-8 纯文本（1–256 个 UTF-16 代码单元）。它不能指定命令、发送者或签名。消息仍会经过常规的聊天拒绝检查、过滤、`player_chat` 和反垃圾消息检查。转发的聊天带有 `[桥接]` 标记，不附带 Java 玩家签名。
 
 ## 权限检查 {#permission-checks}
 
@@ -411,7 +421,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
-| `"auth"` | `providers`, `auth` | 0 `login` | 离线模式直连登录的自定义身份。 |
+| `"auth"` | `providers`, `auth` | 0 `login` | [离线模式直连登录和受信任的本地身份](#authentication)。 |
 | `"permissions"` | `providers` | 0 `check` | 权限检查。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
 

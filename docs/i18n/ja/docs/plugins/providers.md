@@ -67,9 +67,19 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | なし。[経路のコスト](#path-costs)のとおり、モブの種類の経路タイプに対するマルスを設定します。 | `providers` がなければ `missing_capability`。モブでない種類は `unsupported`。`*` や名前空間付き ID でない対象、存在しない経路タイプ、有限でないか -1 より小さいマルスは `bad_argument`。以前の変更が設定したマルスは `conflict`。読み込み後は `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | なし。ブロックステートに経路タイプを与えます。 | `providers` がなければ `missing_capability`。どのブロックにもないステートや、ブロックがそれ自体では持てない経路タイプは `bad_argument`。以前の変更がタイプを与えたステートは `conflict`。読み込み後は `wrong_phase`。 |
 
-`providers` と `auth` を持つプラグインは、対象を空にして置き換えモードで `auth` を取得できます。`login` はオフラインモードの直接接続にのみ適用され、Mojang 認証や Velocity 転送には適用されません。戻る前に `auth_complete` を呼ぶか、1 を返し、HTTP や SQLite の完了時など、後のグローバルコールバックで `token` を `auth_complete` に渡します。拒否時には指定した理由が送られます。判定がない場合、プラグインが異常終了した場合、または時間切れの場合も拒否されます。承認されたプロフィールも、BAN、ホワイトリスト、定員、重複ログインのチェックを通ります。
+## 認証 {#authentication}
+
+`providers` と `auth` を持つプラグインのうち、1 つだけが置き換えモードで `auth` を取得できます。対象が空か `*` の場合は、オフラインモードでの直接ログインだけを扱います。同じマシンでプレイヤーを認証するブリッジには `local:identity` を指定します。
+
+有効にするには、`calcite.properties` でプラグイン ID を `trusted-plugins` に追加し、`local-identity-provider` に同じ ID を指定します。空欄にするとブリッジは無効です。`calcite.properties` では `velocity-forwarding=false` のまま、`server.properties` で `online-mode=true` にします。`server-ip` は空欄にするか、`127.0.0.1` または `0.0.0.0` を指定します。プロキシやゲートを介したり、待ち受けソケットを引き継いだりせず、Calcite が直接ポートを開く必要があります。プロバイダーが有効で Java の TCP ポートが判明していれば、`server_started` の `game_port` にその番号が入ります。
+
+この経路を使うのは、名前がピリオド (`.`) で始まり、接続元が `127.0.0.1` またはその IPv4 射影 IPv6 アドレスで、送信元ポートが 0 以外の場合だけです。通常の Java ログインでは引き続き Mojang が認証します。ローカルログインでは `login` に `bridge=1`、`bridge_id`、`peer_port` が加わります。一度だけ使える `bridge_id`、名前、送信元ポートを、ブリッジが認証したセッションと照合してください。ループバックアドレスだけでは本人確認はできません。
+
+戻る前に `connection` を渡して [`auth_complete`](api/net.md#auth_complete) を呼ぶか、1 を返して後のグローバルコールバックで `token` を使います。承認するには `name`、`uuid` (整数 4 個)、`properties` リストを含む無名の NBT コンパウンドを渡します。ローカルプロフィールの名前はログイン名と完全に一致し、UUID の上位 64 ビットは 0、下位 64 ビットは 0 以外である必要があります。拒否時には指定した `reason` が送られます。判定がない場合や、障害やタイムアウトが起きた場合はどちらのログインも拒否します。ローカルログインではプロバイダーが利用できない場合も拒否します。BAN、ホワイトリスト、定員、重複ログインのチェックも行われます。
 
 `calcite.properties` の `plugin-auth-timeout-ticks` の既定値は 100 ティック (20 TPS で 5 秒) です。判定を延期しても通常のログイン期限は延びません。
+
+Java のチャットセッションを持たない認証済みローカルブリッジだけが `calcite:local_chat_v1` に 空白だけではない UTF-8 のプレーンテキスト (UTF-16 で 1～256 コード単位) を送れます。コマンド、送信者、署名は指定できません。通常のチャットと同じ拒否判定、フィルタリング、`player_chat`、スパムチェックが適用されます。変換したチャットには `[ブリッジ]` が付き、Java プレイヤーの署名は付きません。
 
 ## パーミッションチェック {#permission-checks}
 
@@ -411,7 +421,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。 |
 | `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。 |
 | `"trades"` | `providers` | 0 `offers` | 村人と行商人の取引内容。 |
-| `"auth"` | `providers`, `auth` | 0 `login` | オフラインモードの直接接続用のカスタム認証。 |
+| `"auth"` | `providers`, `auth` | 0 `login` | [オフラインでの直接ログインと信頼されたローカル認証](#authentication)。 |
 | `"permissions"` | `providers` | 0 `check` | パーミッションチェック。 |
 | `"view"` | `providers` | 0 `chunk`、1 `entity` | 各プレイヤーに送る内容。プレイヤーごとのブロックや変装に使います。 |
 
