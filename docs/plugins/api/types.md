@@ -517,6 +517,17 @@ What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
 | `keep` | 1 | Nothing runs, and the block stays as it is. |
 | `set` | 2 | The block becomes the answer's state, and nothing else runs. |
 
+### VirtualMenuPhase
+
+What happened to a tracked virtual menu.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `opened` | 0 | The menu opened. |
+| `click` | 1 | The current menu received a click that was not cancelled. |
+| `closed` | 2 | The view closed and is no longer valid. |
+| `rejected` | 3 | The requested menu did not open. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

@@ -10,7 +10,7 @@ import { fill } from '@/lib/i18n/store-en';
 import { bundleUrl, type Project, type ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
-import { loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
+import { listedCapabilities, loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
 import { count, date, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { Banner, Emblem } from './art';
@@ -24,6 +24,7 @@ import { arrivedFrom, countView } from '@/lib/store/visits';
 
 // Capabilities a WASM build gets only when the server owner grants them.
 const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
+const OWNER_GRANTED: ReadonlySet<Capability> = new Set(['session_op', 'management_rpc']);
 
 /** An outside link from publisher text: https only, else just the text. */
 function Out({ href, children }: { href: string | undefined; children: ReactNode }) {
@@ -225,10 +226,10 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 			<section>
 				<h2>{d.page.capabilities}</h2>
 				<ul>
-					{entry.capabilities.map((c) => (
+					{listedCapabilities(entry).map((c) => (
 						<li key={c}>
 							{d.capabilities[c]}
-							{GRANTED.has(c) ? ` ${d.page.grant}` : ''}
+							{OWNER_GRANTED.has(c) ? ` ${d.page.ownerGrant}` : GRANTED.has(c) ? ` ${d.page.grant}` : ''}
 						</li>
 					))}
 				</ul>

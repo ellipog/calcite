@@ -60,6 +60,8 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 
 Du kan åpne kistemenyer (`minecraft:generic_9x1` til `minecraft:generic_9x6`), `minecraft:anvil` og `minecraft:hopper`. Bruk handlet du får tilbake til å fylle plassene i tilbakekallet som åpner menyen. `inventory_click` gir et skrivebeskyttet øyeblikksbilde. Klikk flytter aldri items i menyen eller hos spilleren. Når menyen lukkes, får markøren tilbake det den holdt.
 
+I en virtuell meny krever `inventory_click` at både vinduet og menytilstanden er gjeldende. Hvis et nytt klikk kommer med tilstanden fra før det første klikket, sender Calcite innholdet og det markøren holder på nytt uten å kalle opp hendelsesbehandleren igjen.
+
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
 let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")

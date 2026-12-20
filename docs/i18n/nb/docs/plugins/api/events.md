@@ -216,7 +216,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 
 ## block_break
 
-En spiller ødela en blokk. Avbryter du, settes blokken tilbake. Du kan ikke avbryte hvis en belønning fra en advancement har utløst noe serveren ikke kan angre, som en pluginkommando eller en endring hos en annen spiller. Da er blokken allerede borte, belønningsfunksjonen har kjørt og `event_cancel` gir `denied`. Du kan fortsatt endre `drops` og `xp`, med mindre noe av den aktuelle typen allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn. Da gir `event_set_field` verdien `denied` for den typen.
+En spiller ødela en blokk. Avbryter du, settes blokken tilbake. Du kan ikke avbryte hvis en belønning fra en advancement har utløst noe serveren ikke kan angre, som en pluginkommando eller en endring hos en annen spiller eller entitet. Da er blokken allerede borte, belønningsfunksjonen har kjørt og `event_cancel` gir `denied`. Du kan fortsatt endre `drops` og `xp`, med mindre noe av den aktuelle typen allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn. Da gir `event_set_field` verdien `denied` for den typen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -860,6 +860,8 @@ En spiller i overlevelsesmodus har utvunnet en blokk. Bare en blokk spilleren ø
 | `op` | `i64` | nei | Operasjonsnummeret i denne serverøkten. |
 | `origin` | `i64` | nei | Operasjonsnummeret fra blokkbruddet spilleren utførte selv. Det er lik `op` når spilleren selv ødelegger blokken. |
 | `secondary` | `bool` | nei | Om en plugin ba om å få ødelagt blokken. |
+| `xp` | `i32` | nei | Direkte erfaringspoeng som står i kø etter at belønningen er endret. Null hvis de er utilgjengelige. |
+| `instant_xp` | `bool` | ja | Sett til true for å be om å motta disse poengene med en gang. Standardverdien er false. Serveren reparerer egnet utstyr først og gir spilleren resten. |
 
 ## player_break_result
 
@@ -876,3 +878,64 @@ Resultatet av `try_break_as_player`. Bare pluginen som sendte forespørselen, f�
 | `op` | `i64` | nei | Operasjonsnummeret for forsøket, eller null hvis forsøket ble avvist før kontrollen. |
 | `pos` | `block_pos` | nei | Blokken forespørselen gjelder. |
 | `reason` | `str` | nei | `mined` ved suksess. Ellers `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` eller `not_harvestable`. |
+
+## virtual_menu
+
+Et skrivebeskyttet varsel til eieren av en meny som følges. De vanlige behandlerne for `container_open` og `inventory_click` kan fortsatt avbryte handlingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | nei | `virtual` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `uuid` | `str` | nei | Spillerens UUID med små bokstaver og bindestreker, også etter frakobling. |
+| `view` | `i64` | nei | Visningsnummeret som `inventory_track_virtual` returnerte. |
+| `key` | `i64` | nei | Nummeret programtillegget oppga da det begynte å følge menyen. |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | nei | Hva som skjedde med denne visningen. |
+| `size` | `i32` | nei | Antall visningsplasser over spillerens inventar. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, bare så lenge vedkommende er tilkoblet. Valgfritt. |
+| `slot` | `i32` | nei | Plassen, eller -999 for klikk utenfor vinduet. Valgfritt. |
+| `button` | `i32` | nei | Museknappen eller tasten for hotbaren. Valgfritt. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. Valgfritt. |
+| `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde i samme rekkefølge som plassene i menyen. Det er bare gyldig under dette tilbakekallet. Valgfritt. |
+
+## block_break_check
+
+Før spillerens blokkbrudd simuleres, med data fra blokkenheten. Krever `action_audit`. Et veto kan ikke oppheves. Bare lesing, logging og avbryting er tillatt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+
+## block_break_committed
+
+Etter at en spiller fjerner en blokk. Krever `action_audit`. Oppføringen beskriver blokken og gjenstander som kan spores til beholderen, og dekker ikke hele tikket.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |
+
+## item_pickup_committed
+
+Etter at en spiller plukker opp gjenstander og inventaret endres, også ved delvis opptak. Krever `action_audit`. Samme UUID utelukker ikke at stabler har blitt slått sammen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `record` | `nbt` | nei | En skrivebeskyttet oppføring for handlingen. Feltene er beskrevet i hendelsesveiledningen. |

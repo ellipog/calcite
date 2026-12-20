@@ -26,7 +26,9 @@ export type Capability =
 	| 'sockets'
 	| 'raw_packets'
 	| 'auth'
-	| 'modded_clients';
+	| 'modded_clients'
+	| 'session_op'
+	| 'management_rpc';
 
 export interface ClientMod {
 	mod: string;
@@ -77,9 +79,14 @@ export interface Entry {
 	api_version: string;
 	targets: { 'plugin.wasm'?: 'WASM Sandboxed' } & Partial<Record<Exclude<Target, 'plugin.wasm'>, NativeBadge>>;
 	capabilities: Capability[];
+	owner_granted_capabilities?: Capability[];
 	compatibility: CompatibilityRow[];
 	port?: PortInfo;
 	signature: Signature;
+}
+
+export function listedCapabilities(entry: Pick<Entry, 'capabilities' | 'owner_granted_capabilities'>): Capability[] {
+	return [...(entry.capabilities ?? []), ...(entry.owner_granted_capabilities ?? [])];
 }
 
 export interface DirectoryIndex {

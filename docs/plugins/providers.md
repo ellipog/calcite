@@ -79,6 +79,10 @@ Call [`auth_complete`](api/net.md#auth_complete) with `connection` before return
 
 `plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
 
+If the whitelist blocks a verified local login, Calcite can suggest `/whitelist add .Guest#0123456789abcdef` in the console and to players allowed to add names. Click to fill in the command, check the name, then send it. The usual permissions and `command_preprocess` still apply. Ask the player to reconnect after approval.
+
+Requests require `.` followed by 1–15 ASCII letters, digits, underscores or hyphens. Up to 64 requests stay in memory for five minutes each. The suffix identifies one request. `/whitelist add .Guest` also accepts a unique current request or a connected, verified guest. A cached name alone is insufficient. `/whitelist remove .Guest` matches one full listed name, ignoring case and treating punctuation literally. Ambiguous matches fail.
+
 Only an authenticated local bridge without a Java chat session can send nonblank literal UTF-8 text on `calcite:local_chat_v1` (1–256 UTF-16 code units). It cannot supply a command, sender or signature. The usual chat refusal, filtering, `player_chat` and spam checks apply. Translated chat carries the `[Bridge]` label by default (set `local-identity-chat-tag=false` in `calcite.properties` to hide it) and has no Java player signature.
 
 ## Permission checks
@@ -408,7 +412,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | Provider | Feature | Ops | What it covers |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | Chunk generation for a dimension, whole or by stage. See [World generation](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Where a world's chunks are kept. See [chunk storage](STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Where a world's chunks are kept. Store files support `storage_file_read_at`, `storage_file_write_at`, and `storage_file_size`. See [chunk storage](STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natural and special spawners. |

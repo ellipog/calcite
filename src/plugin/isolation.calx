@@ -627,6 +627,8 @@ pub struct Guard {
     pub budgets: Budgets
     /// Whether too many faults disabled it.
     pub disabled: bool = false
+    /// Whether time or fuel, instead of a panic or failed status, tripped the window.
+    pub budget_trip: bool = false
     /// Calls made, faults, and the time spent in its calls, in microseconds.
     pub calls: u64 = 0
     pub faults: u64 = 0
@@ -670,6 +672,9 @@ pub struct Guard {
     client_spent_ns: u64 = 0
     clients: Map<u64, u64> = Map<u64, u64>()
     owed: List<(u64, u64)> = List<(u64, u64)>()
+    client_turn: u64? = none
+    client_waiters: List<u64> = List<u64>()
+    client_rotation: List<u64> = List<u64>()
     // The tick's calls are charged in groups: calls that begin within `CPU_READ_NS` of the last
     // reading of the CPU clock join the open one, which starts from that reading, and which the
     // next reading after its last call ends closes, charging the CPU time since it started, never
@@ -1213,8 +1218,26 @@ impl Guard {
         self.outbound_spent_ns = 0
         self.outbound_wall_ns = 0
         self.client_spent_ns = 0
-        if self.clients.is_empty() { return }
+        self.client_turn = none
         let part = self.client_part_ns()
+        var rotation = List<u64>()
+        for client in self.client_rotation {
+            if self.client_waiters.contains(client) { rotation.push(client) }
+        }
+        for client in self.client_waiters {
+            if not rotation.contains(client) { rotation.push(client) }
+        }
+        self.client_rotation.clear()
+        for client in rotation {
+            if self.client_turn == none and (self.clients.get(client) ?? 0) < part * 2 {
+                self.client_turn = some(client)
+            } else {
+                self.client_rotation.push(client)
+            }
+        }
+        if let turn = self.client_turn { self.client_rotation.push(turn) }
+        self.client_waiters.clear()
+        if self.clients.is_empty() { return }
         self.owed.clear()
         for (client, ns) in self.clients {
             if ns > part { self.owed.push((client, ns - part)) }
@@ -1371,11 +1394,19 @@ impl Guard {
                 let all = u64.wrap(self.budgets.tick_ms) * 1000000
                 let theirs = self.clients.get(self.client) ?? 0
                 let first = theirs == 0 and self.client & CLIENT_ADDRESS == 0
-                if theirs >= self.client_part_ns() or (self.client_spent_ns >= all and not first) { 0 } else { i64(self.budgets.tick_ms) }
+                if theirs >= self.client_part_ns() or (self.client_pool_spent(all) and not first) { 0 } else { i64(self.budgets.tick_ms) }
             },
             Budget.Packet => i64(self.budgets.tick_ms),
             Budget.Frame => i64(self.budgets.tick_ms),
         }
+    }
+
+    fn client_pool_spent(self, all: u64) -> bool {
+        if self.client_turn == some(self.client) { return false }
+        if self.client_spent_ns >= all { return true }
+        let turn = self.client_turn else return false
+        // Leave the unspent part of the next waiting client's share, but never skip a first call.
+        return self.client_spent_ns > all - self.client_part_ns().saturating_sub(self.clients.get(turn) ?? 0)
     }
 
     /// The wall time a call on `budget` may take now before it's past the backstop, its own
@@ -1450,6 +1481,14 @@ impl Guard {
             },
         }
         if ms <= 0 {
+            if budget == Budget.Client {
+                let all = u64.wrap(self.budgets.tick_ms) * 1000000
+                let theirs = self.clients.get(self.client) ?? 0
+                let first = theirs == 0 and self.client & CLIENT_ADDRESS == 0
+                if not first and theirs < self.client_part_ns() and self.client_pool_spent(all) and not self.client_waiters.contains(self.client) {
+                    self.client_waiters.push(self.client)
+                }
+            }
             self.forced = none
         }
         return ms
@@ -1841,6 +1880,7 @@ impl Guard {
             if hold { self.stages!.latch_trip() }
             (n, crossed, hold)
         }
+        if trip { self.budget_trip = kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel }
         let disabled = trip and not deferred
         if disabled and (self.stages == none or not self.worker) {
             let start = if self.native_timing != none { unsafe { cx_clock_ns() } } else { 0u64 }
@@ -1861,6 +1901,68 @@ impl Guard {
         if deferred { self.deferred_notice = some(fault.copy()) }
         return fault
     }
+}
+
+@test
+fn shared_client_pool_rotates_after_contention() {
+    var g = Guard.new(String("rotation"), Budgets { tick_ms: 40 }, 5, 60, native: false)!
+    g.client_spent_ns = 40000000
+    for client in [1u64, 2u64, 3u64] {
+        g.client = client
+        assert(g.call_ms(Budget.Client) == 40, "a player's first call is guaranteed even after exhaustion")
+        g.clients.insert(client, 1000000)
+        assert(g.call_ms(Budget.Client) == 0)
+    }
+    g.new_tick()
+    assert(g.client_turn == some(1u64))
+    g.client_spent_ns = 32000000
+    g.clients.insert(1, 1000000)
+    g.clients.insert(2, 1000000)
+    g.clients.insert(3, 1000000)
+    g.client = 2
+    assert(g.call_ms(Budget.Client) == 0, "the later client lost its reserved turn")
+    g.client = 1
+    assert(g.call_ms(Budget.Client) == 40)
+    g.client = 3
+    assert(g.call_ms(Budget.Client) == 0)
+    g.new_tick()
+    assert(g.client_turn == some(2u64), "the contested share did not rotate")
+    g.client_spent_ns = 32000000
+    g.clients.insert(1, 1000000)
+    g.clients.insert(2, 1000000)
+    g.clients.insert(3, 1000000)
+    g.client = 1
+    assert(g.call_ms(Budget.Client) == 0)
+    g.client = 2
+    assert(g.call_ms(Budget.Client) == 40)
+    g.client = 3
+    assert(g.call_ms(Budget.Client) == 0)
+    g.new_tick()
+    assert(g.client_turn == some(3u64), "a third contender never got its turn")
+}
+
+@test
+fn reserved_client_keeps_its_share_after_first_calls_exhaust_the_pool() {
+    var g = Guard.new(String("rotation"), Budgets { tick_ms: 40 }, 5, 60, native: false)!
+    g.client = 1
+    g.clients.insert(1, 1000000)
+    g.client_spent_ns = 40000000
+    assert(g.call_ms(Budget.Client) == 0)
+    g.new_tick()
+    assert(g.client_turn == some(1u64))
+    for client in [2u64, 3u64, 4u64, 5u64, 6u64] {
+        g.client = client
+        assert(g.call_ms(Budget.Client) == 40, "a reservation cannot block a player's first call")
+        g.clients.insert(client, 8000000)
+        g.client_spent_ns += 8000000
+    }
+    assert(g.call_ms(Budget.Client) == 0, "the shared pool still blocks clients without a reservation")
+    g.client = 1
+    assert(g.call_ms(Budget.Client) == 40)
+    g.clients.insert(1, 1000000)
+    assert(g.call_ms(Budget.Client) == 40, "earlier first calls exhausted the reserved share")
+    g.clients.insert(1, g.client_part_ns())
+    assert(g.call_ms(Budget.Client) == 0, "the reserved client still has a per-client limit")
 }
 
 pub struct WorkerScope {

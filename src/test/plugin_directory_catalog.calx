@@ -6,11 +6,11 @@ module test.plugin_directory_catalog
 
 import directory.key_lists.{signed_list}
 import directory.online_key.{OnlineKey}
-import plugin.directory_canonical.{parse_strict}
+import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_sign.{INDEX_LIFETIME_MAX}
+import plugin.directory_sign.{DocType, INDEX_LIFETIME_MAX}
 import plugin.directory_store.{ACTIVITY_DAYS, CiSource, DAY_COUNT_MAX, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
 import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
@@ -242,6 +242,52 @@ fn signing() {
     remove_dir_all(dir)!
 }
 
+fn legacy_grants(doc: Json) -> Json {
+    let Json.Object(fields) = doc else panic("expected entry object")
+    var old = fields.copy()
+    _ = old.remove(String("owner_granted_capabilities"))
+    old.insert(String("capabilities"), Json.Array([Json.Str(String("commands")), Json.Str(String("management_rpc")), Json.Str(String("session_op"))].to_list()))
+    return Json.Object(old)
+}
+
+fn saved_owner_grants() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys, 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let capabilities = #"["commands", "management_rpc", "session_op"]"#
+    let published = staged(store, upload("sample", "1.0.0", "published", capabilities), alice())
+    let pending = staged(store, upload("sample", "1.1.0", "pending", capabilities), alice())
+    check(approve(store, published) and store.publish(published.sha256, signer, NOW)!, "publish the first release")
+    check(approve(store, pending), "approve the second release")
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    let draft = catalog.query_one("SELECT draft FROM reviews WHERE sha256=?", [Value.Text(pending.sha256.copy())])!![0].as_text()!
+    let signed = signer.sign(legacy_grants(store.listing("sample")![0].entry), DocType.Entry)!
+    check(catalog.execute("UPDATE reviews SET entry=? WHERE sha256=?", [Value.Text(canonical(signed)!), Value.Text(published.sha256.copy())])! == 1, "save an old-layout signed entry")
+    check(catalog.execute("UPDATE reviews SET draft=? WHERE sha256=?", [Value.Text(canonical(legacy_grants(parse_strict(draft)!))!), Value.Text(pending.sha256.copy())])! == 1, "save an old-layout draft")
+    catalog.close()!
+
+    let published_draft = match store.publish(pending.sha256, signer, NOW + 1) {
+        ok(true) => String(),
+        ok(false) => String("refused"),
+        err(e) => "{e}",
+    }
+    let index = match verify_text(trusting(1), list, store.sign_index(signer, NOW + 2, 3600)!, NOW + 2, Seen()) {
+        ok(i) => i,
+        err(e) => panic("old-layout entry rejected by index: {e.describe()}; old-layout draft publication: {published_draft}"),
+    }
+    check(published_draft.is_empty(), "old-layout draft publication: {published_draft}")
+    check(index.release_count() == 2, "both old-layout releases are in the index")
+    for release in index.releases() {
+        check(release.entry.get(String("capabilities")) == some(Json.Array([Json.Str(String("commands"))].to_list())), "ordinary capabilities stay in the legacy field")
+        check(release.entry.get(String("owner_granted_capabilities")) == some(Json.Array([Json.Str(String("management_rpc")), Json.Str(String("session_op"))].to_list())), "both owner grants survive")
+    }
+    store.close()!
+    remove_dir_all(dir)!
+}
+
 // Signing needs a time a signed document holds and a key that still signs then.
 fn signing_times() {
     let dir = temp_dir()!
@@ -435,6 +481,7 @@ pub fn main() {
     ci_uploads()
     queue()
     signing()
+    saved_owner_grants()
     signing_times()
     entry_members_checked()
     issue_times()

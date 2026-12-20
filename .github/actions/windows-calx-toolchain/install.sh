@@ -17,6 +17,7 @@ if [[ ! "$file" =~ ^calx-toolchain-[a-zA-Z0-9._-]+-windows-x64\.tar\.xz$ ||
 fi
 
 work="$(mktemp -d "${RUNNER_TEMP:?}/calx-llvm.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
 archive="$work/$file"
 url="https://github.com/ellipog/calx/releases/download/$CALX_RELEASE/$file"
 for attempt in {1..10}; do

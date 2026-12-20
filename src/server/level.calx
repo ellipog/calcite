@@ -71,7 +71,7 @@ import server.lent.{Sequences}
 import server.log.{Entry}
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
-import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
+import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
@@ -1913,45 +1913,51 @@ fn weather_terrain_block(f: Facts, block: u32) -> bool {
         f.is_plain_place(block) and f.is_plain_removal(block) and f.block_callbacks(block) == 0
 }
 
-fn weather_chunk_states(chunk: Chunk, f: Facts) -> bool {
-    if chunk.section_count() > 64 { return false }
-    for i in 0..chunk.section_count() {
-        if not chunk.section_ticks(i) { continue }
-        for (state, _) in chunk.section_blocks(i).counts() {
-            let flags = f.flags(state)
-            if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
-            if flags & RANDOMLY_TICKING == 0 { continue }
-            let block = f.block(state)
-            if f.block_callbacks(block) != 0 { return false }
-            let class = f.random_tick_class(block)
-            if class != "BlockBehaviour" and class != "SpreadingSnowyBlock" { return false }
-        }
-    }
-    return true
+pub struct DeferredWeatherHit {
+    pub pos: BlockPos
+    pub state: u32
+    pub draw: i32
+    pub next_section: usize
+    pub next_roll: i32
+}
+
+fn weather_hit_supported(f: Facts, state: u32, flags: u32) -> bool {
+    if flags & FLUID_RANDOMLY_TICKING != 0 { return false }
+    let block = f.block(state)
+    if f.block_callbacks(block) != 0 { return false }
+    let class = f.random_tick_class(block)
+    return class == "BlockBehaviour" or class == "SpreadingSnowyBlock"
 }
 
 @test
 fn weather_level_revisions_follow_chunk_lifecycle() {
     var level = Level.new(0, 0)
+    level.track_weather_chunks()
     level.opened = true
     level.set_bounds(0, 16, 0)
     let p = ChunkPos { x: 0, z: 0 }
     let k = p.pack()
+    let unrelated = ChunkPos { x: 40, z: 0 }.pack()
     let empty = level.weather_revisions()
     level.accept(k, Loaded.Generate)
     assert(level.weather_revisions() != empty)
+    assert(level.weather_chunk_revision(k) != 0)
     assert(not level.weather_chunk_ready(p))
     level.lit.insert(k)
     level.sync_loaded(k)
     let loaded = level.weather_revisions()
+    let loaded_revision = level.weather_chunk_revision(k)
     level.confirm_at(k, FULL)
     assert(level.weather_revisions() != loaded)
+    assert(level.weather_chunk_revision(k) != loaded_revision)
     assert(level.weather_chunk_ready(p))
     let table = BlockStates.new([1], [1], 1)
     let loaded_body = level.weather_revisions()
+    let body_revision = level.weather_chunk_revision(k)
     let saved = SavedChunk { chunk: Chunk.new(table, 0, 1, 0).into_shared(), sources: none, sky: [], block: [], lighted: true }
     level.accept(k, Loaded.Saved(saved))
     assert(level.weather_revisions() != loaded_body)
+    assert(level.weather_chunk_revision(k) != body_revision)
     if let replacement = level.columns.slots.find(k) {
         assert(match replacement { Body.Saved(_) => true, _ => false })
     } else {
@@ -1963,15 +1969,19 @@ fn weather_level_revisions_follow_chunk_lifecycle() {
     level.take_in(LightDone { covered: 1, data: [(k, dark)] })
     assert(level.light_data[k].value.sky_mask.is_empty())
     let unlit = level.weather_revisions()
+    let light_revision = level.weather_chunk_revision(k)
     let light = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [1u8], empty_block_mask: [], sky: [], block: [] }
     level.take_in(LightDone { covered: 2, data: [(k, light)] })
     assert(not level.light_data[k].value.empty_sky_mask.is_empty())
     assert(level.weather_revisions() != unlit)
+    assert(level.weather_chunk_revision(k) != light_revision)
     level.columns.put_live(k, Chunk.new(table, 0, 1, 0))
     level.table = some(table)
     let unedited = level.weather_revisions()
+    let edit_revision = level.weather_chunk_revision(k)
     level.set_section_block(k, 0, 0, 0, 1)
     assert(level.weather_revisions() != unedited)
+    assert(level.weather_chunk_revision(k) != edit_revision)
     assert(level.columns.live_chunks[level.columns.live_idx[k]].block(0, 0, 0) == 1)
     let promoted = level.weather_revisions()
     level.confirm_at(k, FULL + 1)
@@ -1983,8 +1993,44 @@ fn weather_level_revisions_follow_chunk_lifecycle() {
     assert(level.weather_revisions() != before_unload)
     assert(not level.weather_chunk_ready(p))
     let before_bounds = level.weather_revisions()
+    assert(level.weather_chunk_revision(k) == 0)
+    assert(level.weather_chunk_revision(unrelated) == 0)
     level.set_bounds(-64, 384, 0)
     assert(level.weather_revisions() != before_bounds)
+}
+
+@test
+fn weather_revision_does_not_return_after_unloaded_read() {
+    for outcome in ["read", "withdrawn", "unavailable"] {
+        var level = Level.new(0, 0)
+        level.track_weather_chunks()
+        level.opened = true
+        level.set_bounds(0, 16, 0)
+        let pos = ChunkPos { x: 0, z: 0 }
+        let k = pos.pack()
+        let ticket = Ticket.new(TicketType.Pregen, FULL)
+        assert(level.dm.add_ticket(k, ticket))
+        _ = level.dm.run_all_updates()
+        assert(level.held(k))
+        level.changed(k)
+        assert(level.reading.chunks.contains(k) and level.columns.slots.contains(k))
+        assert(level.weather_chunk_revision(k) != 0)
+        assert(level.dm.remove_ticket(k, ticket))
+        _ = level.dm.run_all_updates()
+        level.tick_unload()
+        assert(not level.held(k))
+        assert(level.reading.chunks.contains(k) and level.columns.slots.contains(k))
+        assert(level.weather_chunk_revision(k) == 0)
+        let before = level.weather_revisions()
+        let handled = match outcome {
+            "read" => level.read_chunk(pos, [], Loaded.Generate, []),
+            "withdrawn" => level.withdrawn(pos, [], []),
+            _ => level.unavailable(pos, [], []),
+        }
+        assert(handled and not level.columns.slots.contains(k) and not level.reading.chunks.contains(k), outcome)
+        assert(level.weather_revisions() != before, outcome)
+        assert(level.weather_chunk_revision(k) == 0, outcome)
+    }
 }
 
 /// An event at a block, `levelEvent`, for the players within 64 blocks of it (D326), but the
@@ -2553,6 +2599,8 @@ pub struct Level {
     terrain_trial_failed: bool = false
     weather_full_revision: u64 = 0
     weather_config_revision: u64 = 0
+    weather_chunk_revisions: OpenHashMap<i64, u64>? = none
+    weather_sequence: u64 = 0
     region_reads: RegionReadCaches? = none
     spawn_inputs: Shared<SpawnInputs>? = none
     spawn_ordinal: usize = 0
@@ -2696,6 +2744,8 @@ pub struct Level {
     // they're here.
     poi_jobs: EntityJobs? = none
     poi_checkpointed: bool = false
+    poi_unflushed: Set<i64> = Set<i64>()
+    poi_evict_probe: Receiver<bool>? = none
     poi_reads: bool = false
     poi_evict: bool = false
     poi_loader_set: bool = false
@@ -3280,6 +3330,12 @@ pub struct Level {
     /// Whether `spawn_wardens` is on, as the network sets it (CAL-275).
     pub spawn_wardens: bool = true
     pub dropped: List<Dropped> = List<Dropped>()
+    // Harvest operation, first and past-last queue indices, and the final XP.
+    mining_xp: (i64, usize, usize, i32)? = none
+    // A player break may request the exact range appended by this container.
+    // The slot list lives only across the synchronous removal, never on an item.
+    pub spill_target: BlockPos? = none
+    pub spill_origin: (usize, List<i32>)? = none
     // A mining view has no generator or map allocator. Its searches are answered in order from
     // those the network ran on the live level, `mined_searches`; the first it has no answer
     // for is `mined_ask`, and `mining_search` marks one it can't be answered for (CAL-1687).
@@ -3942,6 +3998,31 @@ impl Level {
         return (self.terrain_revision, self.weather_full_revision, self.block_edits, self.weather_config_revision)
     }
 
+    pub fn track_weather_chunks(mut self) {
+        if self.weather_chunk_revisions == none {
+            var revisions = OpenHashMap<i64, u64>()
+            self.weather_sequence += 1
+            for k in self.full_chunks {
+                revisions.insert(k, self.weather_sequence)
+            }
+            self.weather_chunk_revisions = some(revisions)
+        }
+    }
+
+    pub fn weather_chunk_revision(self, k: i64) -> u64 {
+        if let revisions = self.weather_chunk_revisions {
+            return revisions.get(k) ?? 0u64
+        }
+        return 0
+    }
+
+    fn mark_weather_chunk(mut self, k: i64) {
+        if let revisions = mut self.weather_chunk_revisions {
+            self.weather_sequence += 1
+            revisions.insert(k, self.weather_sequence)
+        }
+    }
+
     pub fn refresh_weather_loan(mut self, worker: mut Level, keys: OpenHashSet<i64>) {
         worker.opened = true
         worker.min_section = self.min_section
@@ -4004,26 +4085,7 @@ impl Level {
         }
     }
 
-    pub fn weather_chunk_supported(self, pos: ChunkPos, f: Facts, flat_supported: mut bool?) -> bool {
-        let k = pos.pack()
-        if let idx = self.columns.live_idx.get(k) {
-            return weather_chunk_states(self.columns.live_chunks[idx], f)
-        }
-        let slot = self.columns.slots.find(k) else return false
-        match slot {
-            Body.Saved(saved) => return weather_chunk_states(saved.chunk.value, f),
-            Body.Flat => {
-                if let supported = flat_supported { return supported }
-                let flat = self.columns.flat else return false
-                let supported = weather_chunk_states(flat.chunk, f)
-                flat_supported = some(supported)
-                return supported
-            },
-            Body.Loading => return false,
-        }
-    }
-
-    pub fn trial_chunk_weather(mut self, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, random: mut BlockRandom) -> bool {
+    pub fn trial_chunk_weather(mut self, pos: ChunkPos, speed: i32, precipitation: Precipitation?, ticks: RandomTicks?, env: Shared<Env>?, climate: Shared<Temperatures>?, random: mut BlockRandom, deferred: mut DeferredWeatherHit?) -> bool {
         let k = pos.pack()
         for _ in 0..speed {
             if self.roll_precip_48() {
@@ -4035,8 +4097,8 @@ impl Level {
                 }
             }
         }
-        let (_, _, stopped, tall) = self.tick_chunk_random_step(ticks, env, pos, k, speed, mut random, 0, 0)
-        return not stopped and not tall and not self.terrain_trial_failed and self.lines.is_empty()
+        let (_, _, stopped, tall) = self.tick_chunk_random_step(ticks, env, pos, k, speed, mut random, 0, 0, mut deferred)
+        return (not stopped or deferred != none) and not tall and not self.terrain_trial_failed and self.lines.is_empty()
     }
 
     pub fn take_terrain_trial(mut self) -> TerrainLoan {
@@ -4300,6 +4362,7 @@ impl Level {
 
     fn mark_terrain_dirty(mut self, k: i64) {
         self.terrain_revision += 1
+        self.mark_weather_chunk(k)
         if not self.columns.terrain_dirty_all {
             if self.columns.terrain_dirty_last_ok and self.columns.terrain_dirty_last_k == k {
                 return
@@ -4316,6 +4379,7 @@ impl Level {
 
     fn mark_terrain_all(mut self) {
         self.terrain_revision += 1
+        self.weather_config_revision += 1
         self.columns.terrain_dirty_all = true
         self.columns.terrain_dirty.clear()
         self.columns.terrain_dirty_last_ok = false
@@ -8172,7 +8236,10 @@ impl Level {
     // its new status at once, so what it waited for no longer counts (CAL-1193).
     fn confirm_at(mut self, k: i64, level: i32) {
         let was_full = self.full_level.contains(k)
-        if was_full != (level <= FULL) { self.weather_full_revision += 1 }
+        if was_full != (level <= FULL) {
+            self.weather_full_revision += 1
+            self.mark_weather_chunk(k)
+        }
         if level <= FULL {
             self.columns.invalidate_rtick_at(k)
             self.full_level.insert(k)
@@ -10183,12 +10250,6 @@ impl Level {
         return (cur, 0usize, -1, 0, 0, 0, AIR_STATE, 0u32)
     }
 
-    /// Scans and runs random ticks for chunk `(pos, k)` starting at `(start_sec, start_roll)`.
-    /// Returns `(next_sec, next_roll, needs_flush, tall_fallback)`:
-    /// - `tall_fallback == true`: chunk has >64 sections; caller falls back to `ticking_section`.
-    /// - `needs_flush == true`: an active tick produced drops, events, or a portal spawn that
-    ///   the caller must flush before resuming at `(next_sec, next_roll)`.
-    /// - `needs_flush == false`: chunk random ticks are finished.
     /// Fast combined precipitation + random-tick roll for untouched flat chunks when untaped.
     /// Returns `true` iff all `speed` precip rolls missed and all `speed` random-tick rolls either
     /// missed or were proven interior grass no-ops (advancing `random_slot[0]`, `block_random`, and
@@ -10287,7 +10348,13 @@ impl Level {
         return true
     }
 
-    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, known_full: bool = false) -> (usize, i32, bool, bool) {
+    /// Scans and runs random ticks for chunk `(pos, k)` starting at `(start_sec, start_roll)`.
+    /// Returns `(next_sec, next_roll, needs_flush, tall_fallback)`:
+    /// - `tall_fallback == true`: chunk has >64 sections; caller falls back to `ticking_section`.
+    /// - `needs_flush == true`: an active tick produced drops, events, or a portal spawn that
+    ///   the caller must flush before resuming at `(next_sec, next_roll)`.
+    /// - `needs_flush == false`: chunk random ticks are finished.
+    pub fn tick_chunk_random_step(mut self, ticks: RandomTicks?, env: Shared<Env>?, pos: ChunkPos, k: i64, speed: i32, block_random: mut BlockRandom, start_sec: usize, start_roll: i32, deferred: mut DeferredWeatherHit?, known_full: bool = false) -> (usize, i32, bool, bool) {
         let min_x = pos.x * 16
         let min_z = pos.z * 16
         var cur_sec = start_sec
@@ -10571,6 +10638,10 @@ impl Level {
             }
             if let t = ticks {
                 if let shared = env {
+                    if self.terrain_trial != none and not weather_hit_supported(shared.value.facts, state, flags) {
+                        deferred = some(DeferredWeatherHit { pos: BlockPos { x: wx, y: wy, z: wz }, state: state, draw: next_rv, next_section: next_sec, next_roll: next_roll })
+                        return (next_sec, next_roll, true, false)
+                    }
                     self.random_tick_hit(t, shared.value, state, flags, wx, wy, wz, p)
                 }
             }
@@ -13678,6 +13749,7 @@ impl Level {
     /// The items and orbs dropped since this was last asked, in the order they were popped
     /// (CAL-153, CAL-154).
     pub fn take_dropped(mut self) -> List<Dropped> {
+        self.mining_xp = none
         var out = List<Dropped>()
         out.reserve(self.dropped.len())
         while let drop = self.dropped.pop() {
@@ -13702,6 +13774,7 @@ impl Level {
     /// Pop to replay in order. Move each drop with its event offset so a container's
     /// stacks need no deep copies on the way to the entities (CAL-167, CAL-1656).
     pub fn drop_stack_heard(mut self) -> List<(Dropped, usize)> {
+        self.mining_xp = none
         var out = List<(Dropped, usize)>()
         out.reserve(self.dropped.len())
         while let drop = self.dropped.pop() {
@@ -13710,9 +13783,47 @@ impl Level {
         return out
     }
 
+    // A player can accept only the orbs queued by this block's direct reward,
+    // after the last drop edit. A drain or rewrite retires the observation before
+    // an equal-looking batch can reuse the same indices.
+    pub fn mark_mining_xp(mut self, op: i64, first: usize, x: i32, y: i32, z: i32) {
+        self.mining_xp = none
+        let end = self.dropped.len()
+        if op <= 0 or first >= end or self.dropped_heard.len() != end { return }
+        var amount = 0
+        for i in first..end {
+            if let Dropped.Orb(a, b, c, value, _) = self.dropped[i] {
+                if a != f64(x) + 0.5 or b != f64(y) + 0.5 or c != f64(z) + 0.5 { return }
+                if value <= 0 or value > i32.MAX - amount { return }
+                amount += value
+            }
+        }
+        if amount > 0 { self.mining_xp = some((op, first, end, amount)) }
+    }
+
+    pub fn pending_mining_xp(self, op: i64) -> i32 {
+        let (owner, _, end, amount) = self.mining_xp else return 0
+        if owner != op or end != self.dropped.len() or end != self.dropped_heard.len() { return 0 }
+        return amount
+    }
+
+    // Keep the original split and order. Repairing with one combined award
+    // would change rounding and the random selection of damaged equipment.
+    pub fn take_mining_xp(mut self, op: i64, expected: i32) -> List<i32> {
+        var values = List<i32>()
+        if expected <= 0 or self.pending_mining_xp(op) != expected { return values }
+        let (_, first, end, _) = self.mining_xp.take() else return values
+        for i in first..end {
+            if let Dropped.Orb(_, _, _, value, _) = self.dropped[i] { values.push(value) }
+        }
+        self.omit_mining_rewards(first, false, true)
+        return values
+    }
+
     // Remove only the edited reward kinds from this phase. Non-rewards (e.g.
     // silverfish), earlier drops and the ordering of level events stay intact.
     pub fn omit_mining_rewards(mut self, first: usize, items: bool, xp: bool) {
+        self.mining_xp = none
         var keep = List<(Dropped, usize)>()
         while self.dropped.len() > first {
             let drop = self.dropped.pop()!
@@ -18351,9 +18462,24 @@ impl Level {
                 }
             }
         }
+        let collecting = self.spill_target == some(pos)
+        let start = self.dropped.len()
+        var origin = List<i32>()
         for i in 0..n {
             let stack: Tag? = if by_slot.contains(i) { some(by_slot[i].copy()) } else { none }
             spill_stack(mut self, pos.x, pos.y, pos.z, stack)
+            if collecting {
+                while origin.len() < self.dropped.len() - start { origin.push(i) }
+            }
+        }
+        if collecting {
+            if self.spill_origin == none {
+                self.spill_origin = some((start, origin))
+            } else {
+                // There is no single removal to attribute these to.
+                self.spill_origin = none
+                self.spill_target = none
+            }
         }
         if kind == "minecraft:furnace" or kind == "minecraft:blast_furnace" or kind == "minecraft:smoker" {
             self.furnace_experience(tags, pos)
@@ -19141,6 +19267,17 @@ impl Level {
     /// `PoiManager.tick`, each tick, its saving then its distances to villages run,
     /// `runAllUpdates`.
     pub fn tick_pois(mut self) {
+        let flushed = if let probe = mut self.poi_evict_probe { probe.next() } else { none }
+        if let did_flush = flushed {
+            self.poi_evict_probe = none
+            if did_flush {
+                let ready = self.poi_unflushed.copy()
+                self.poi_unflushed.clear()
+                for k in ready {
+                    if self.dm.holder(k) == none { self.evict_poi(k) }
+                }
+            }
+        }
         if not self.poi_previous.is_empty() or not self.poi_search.is_empty() {
             let expired = self.poi_previous.copy()
             self.poi_previous = self.poi_search.copy()
@@ -19196,6 +19333,7 @@ impl Level {
         if not self.poi_evict or self.poi_jobs == none or self.starts_from_log {
             return
         }
+        if self.poi_unflushed.contains(k) { return }
         if self.poi_search.contains(k) or self.poi_previous.contains(k) {
             return
         }
@@ -19210,6 +19348,29 @@ impl Level {
 
     pub fn checkpoint_pois(mut self) {
         self.poi_checkpointed = true
+    }
+
+    pub fn poi_gate(mut self) -> EntityGate? {
+        let jobs = mut self.poi_jobs else return none
+        return some(jobs.gate())
+    }
+
+    pub fn journal_anvil_pois(mut self, tick: u64, seq: u64) -> List<(ChunkPos, Tag)> {
+        let snapshots = self.journal_pois()
+        let probe_eviction = self.poi_evict and not snapshots.is_empty()
+        if let jobs = mut self.poi_jobs {
+            for (pos, tag) in snapshots {
+                jobs.write_gated(pos, some(tag.copy()), tick, seq)
+                if probe_eviction { self.poi_unflushed.insert(pos.pack()) }
+            }
+            if probe_eviction { self.poi_evict_probe = jobs.flush_probe_at(seq) }
+        }
+        return snapshots
+    }
+
+    pub fn poi_flush_probe_at(mut self, seq: u64) -> Receiver<bool>? {
+        let jobs = mut self.poi_jobs else return none
+        return jobs.flush_probe_at(seq)
     }
 
     pub fn journal_pois(mut self) -> List<(ChunkPos, Tag)> {
@@ -21351,6 +21512,14 @@ impl Level {
         return self.read_chunk_opt(pos, io, loaded, made, false)
     }
 
+    fn discard_unheld_read(mut self, k: i64) {
+        if self.columns.take(k) != none {
+            self.mark_terrain_dirty(k)
+        }
+        if let revisions = mut self.weather_chunk_revisions { _ = revisions.remove(k) }
+        self.stale(k)
+    }
+
     fn read_chunk_opt(mut self, pos: ChunkPos, io: List<Entry>, loaded: own Loaded, made: List<Entry>, do_pump: bool) -> bool {
         let k = pos.pack()
         let n = self.asked.get(k) ?? 0
@@ -21409,10 +21578,7 @@ impl Level {
                     self.pump()
                 }
             } else {
-                if self.columns.take(k) != none {
-                    self.mark_terrain_dirty(k)
-                }
-                self.stale(k)
+                self.discard_unheld_read(k)
                 self.let_go(k, loaded)
             }
             return true
@@ -21828,10 +21994,7 @@ impl Level {
             } else {
                 self.reading.chunks.remove(k)
                 if not self.far.contains(k) { _ = self.terrain_retried.remove(k) }
-                if self.columns.take(k) != none {
-                    self.mark_terrain_dirty(k)
-                }
-                self.stale(k)
+                self.discard_unheld_read(k)
             }
             if not failed { return true }
         }
@@ -22345,6 +22508,7 @@ impl Level {
                 self.dropping.insert(k)
                 self.asks.push(Ask.Drop(unpacked(k)))
             }
+            if let revisions = mut self.weather_chunk_revisions { _ = revisions.remove(k) }
             return
         }
         // What it saved of the starts maps referenced stays known (CAL-451).
@@ -22412,6 +22576,7 @@ impl Level {
         self.evict_poi(k)
         _ = self.spawn_due.remove(k)
         self.sync_loaded(k)
+        if let revisions = mut self.weather_chunk_revisions { _ = revisions.remove(k) }
         self.spawn_next.remove(k)
         self.spawn_watch.remove(k)
         self.inhabited_remove_k(k)
@@ -23759,6 +23924,7 @@ impl Level {
         self.table = some(t)
         let old = set else return false
         self.block_edits += 1
+        self.mark_weather_chunk(k)
         _ = self.refresh_rtick_live(k, li)
         // Only the mob_terrain snapshot reads terrain_revision, so bumping once per row is enough.
         if not row.touched {
@@ -24955,6 +25121,7 @@ impl Level {
             if self.current(k, covered) and from <= covered and not self.relighting.contains(k) {
                 self.note_light_flag(k, light)
                 self.light_data.insert(k, Shared(light))
+                self.mark_weather_chunk(k)
                 if not self.columns.terrain_dirty_all {
                     self.columns.terrain_dirty.insert(k)
                 }
@@ -25741,6 +25908,47 @@ impl Level {
             _ => {},
         }
     }
+}
+
+@test
+fn mining_xp_only_uses_the_committed_split() {
+    var level = Level.new(0, 0)
+    level.add_orb(1.5, 2.5, 3.5, 19, 1)
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    level.dropped.push(Dropped.Fresh(1.5, 2.5, 3.5, Tag.End))
+    level.dropped_heard.push(9)
+    level.add_orb(1.5, 2.5, 3.5, 3, 3)
+    level.add_orb(1.5, 2.5, 3.5, 1, 4)
+    level.mark_mining_xp(41, 1, 1, 2, 3)
+    assert(level.pending_mining_xp(41) == 11)
+    assert(level.take_mining_xp(42, 11).is_empty())
+    assert(level.take_mining_xp(41, 10).is_empty())
+    assert(level.take_mining_xp(41, 11) == [7, 3, 1])
+    assert(level.take_mining_xp(41, 11).is_empty())
+    assert(level.dropped.len() == 2 and level.dropped_heard == [0usize, 9usize])
+    let Dropped.Orb(_, _, _, value, pick) = level.dropped[0] else panic("lost existing orb")
+    assert(value == 19 and pick == 1)
+    let Dropped.Fresh(_, _, _, _) = level.dropped[1] else panic("lost direct item")
+}
+
+@test
+fn mining_xp_rejects_a_replaced_or_ambiguous_batch() {
+    var level = Level.new(0, 0)
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    level.mark_mining_xp(41, 0, 1, 2, 3)
+    _ = level.drop_stack_heard()
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    assert(level.take_mining_xp(41, 7).is_empty())
+    level.mark_mining_xp(42, 0, 1, 2, 3)
+    level.omit_mining_rewards(0, false, true)
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    assert(level.take_mining_xp(42, 7).is_empty())
+    level.mark_mining_xp(43, 0, 1, 2, 3)
+    level.add_orb(0.5, 2.5, 3.5, 1, 3)
+    assert(level.take_mining_xp(43, 7).is_empty())
+    level.mark_mining_xp(44, 0, 1, 2, 3)
+    assert(level.pending_mining_xp(44) == 0)
+    assert(level.take_dropped().len() == 2)
 }
 
 @test
@@ -31533,6 +31741,7 @@ impl Level {
         self.table = some(t)
         let old = set else return false
         self.block_edits += 1
+        self.mark_weather_chunk(k)
         if self.exp_cache.valid {
             let ex = x - self.exp_cache.min_x
             let ey = y - self.exp_cache.min_y

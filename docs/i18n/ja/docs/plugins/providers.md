@@ -79,6 +79,10 @@ permissions = "ranks"
 
 `calcite.properties` の `plugin-auth-timeout-ticks` の既定値は 100 ティック (20 TPS で 5 秒) です。判定を延期しても通常のログイン期限は延びません。
 
+ホワイトリストが原因で認証済みのローカルプレイヤーが参加できない場合、Calcite はコンソールと追加権限を持つプレイヤーに `/whitelist add .Guest#0123456789abcdef` を提案できます。クリックするとコマンドが入力されるので、名前を確認してから送信してください。通常の権限と `command_preprocess` が適用されます。承認後、プレイヤーに再接続を依頼してください。
+
+申請できる名前は `.` の後に ASCII の英数字、アンダースコア、ハイフンを 1～15 文字続けたものです。申請は最大 64 件まで、それぞれ 5 分間メモリに保持されます。末尾のコードは 1 件の申請を識別します。`/whitelist add .Guest` では、一意に特定できる有効な申請または接続中の認証済みゲストを指定できます。キャッシュされた名前だけでは追加できません。`/whitelist remove .Guest` は記号を含む登録名全体を大文字と小文字を区別せずに照合します。複数の候補に一致すると失敗します。
+
 Java のチャットセッションを持たない認証済みローカルブリッジだけが `calcite:local_chat_v1` に 空白だけではない UTF-8 のプレーンテキスト (UTF-16 で 1～256 コード単位) を送れます。コマンド、送信者、署名は指定できません。通常のチャットと同じ拒否判定、フィルタリング、`player_chat`、スパムチェックが適用されます。変換したチャットには既定で `[ブリッジ]` が付き (`calcite.properties` で `local-identity-chat-tag=false` にすると非表示)、Java プレイヤーの署名は付きません。
 
 ## パーミッションチェック {#permission-checks}
@@ -410,7 +414,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | プロバイダー | 機能 | 操作 | 対象範囲 |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。ストア内のファイルには `storage_file_read_at`、`storage_file_write_at`、`storage_file_size` を使えます。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然スポーンと特殊スポーン。 |
