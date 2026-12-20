@@ -1,0 +1,322 @@
+module test.cal_2305
+
+// CAL-2305: a split tick keeps no cut copy of a lent mob whose owner no other owner can read.
+// Two regions 720 blocks apart are sealed while nothing names or reaches across them. Phase by
+// phase, each with nothing but the quiet mobs left from the one before: a wolf angry at, an arrow
+// shot by and a lead held by a mob of the other region each unseal the owner they name; a golem
+// following 2048 blocks, a creeper of radius 127, a fireball accelerating 800 a tick, a zombie
+// with a knockback 255 sword and a pig of speed 100 each unseal the other owner; a command block
+// minecart, an arrow by an end gateway and an owned ender pearl seal nothing; a wolf sitting
+// in one region and owned by the player of the other unseals that player's owner. The skipping
+// run sends the same raw play bytes and keeps the same entity state as a run that keeps every
+// cut copy, the eager deep-copy reference and the 4-worker run. With the census or the per-row
+// reach off, a read of a mob with no cut copy stops the server, and with CALCITE_FREEZE_ALL set
+// nothing is sealed.
+
+import nbt.tag.{Tag}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.refs.{EntityRefs}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn check_refs() {
+    var r = EntityRefs()
+    r.id(-1)
+    r.id(7)
+    r.some_id(none)
+    r.some_id(some(9))
+    r.uuid(none)
+    r.uuid(some((1i64, 2i64)))
+    check(r.ids == [7, 9], "EntityRefs ids {r.ids}")
+    check(r.uuids == [(1i64, 2i64)], "EntityRefs uuids {r.uuids}")
+    // A 4-int array anywhere in a tag reads as a UUID, most significant pair first.
+    var leash = JavaHashMap<String, Tag>()
+    leash.insert(String("UUID"), Tag.IntArray([0, 5, 0, 6]))
+    var outer = JavaHashMap<String, Tag>()
+    outer.insert(String("Leash"), Tag.Compound(leash))
+    outer.insert(String("Other"), Tag.List([Tag.IntArray([0, 0, 0, 1]), Tag.IntArray([1, 2, 3])]))
+    r.clear()
+    r.tag(Tag.Compound(outer))
+    check(r.uuids.len() == 2 and r.uuids.contains((5i64, 6i64)) and r.uuids.contains((0i64, 1i64)), "EntityRefs tag uuids {r.uuids}")
+    check(r.ids.is_empty() and not r.any, "EntityRefs tag kept ids or any")
+    r.any = true
+    r.clear()
+    check(not r.any and r.uuids.is_empty(), "EntityRefs clear kept refs")
+}
+
+struct Run {
+    west: List<(i32, List<u8>)>
+    east: List<(i32, List<u8>)>
+    state: String
+    skips: u64
+    // Each phase's name, then for each of its ticks whether the owners the West and East players
+    // are homed in were sealed: "W" or "-", then "E" or "-".
+    marks: List<String>
+    // How many play packets each player had been sent by each phase's end.
+    west_ends: List<usize>
+    east_ends: List<usize>
+}
+
+// The players' IDs and places in the rig, and what the phases saw so far, as `Run` keeps it.
+struct Seen {
+    west: i32
+    east: i32
+    west_at: usize
+    east_at: usize
+    marks: List<String> = List<String>()
+    west_ends: List<usize> = List<usize>()
+    east_ends: List<usize> = List<usize>()
+}
+
+fn sent(rig: Rig, at: usize) -> usize {
+    if let bytes = rig.clients[at].play_bytes {
+        return bytes.len()
+    }
+    return 0
+}
+
+// The phases, in the order `run_split` runs them, by their place in `Run.marks`.
+const QUIET: usize = 0
+const REFS: usize = 1
+const LEASH: usize = 2
+const FOLLOW: usize = 3
+const CREEPER: usize = 4
+const FIREBALL: usize = 5
+const KNOCKBACK: usize = 6
+const SPEED: usize = 7
+const CART: usize = 8
+const GATEWAY: usize = 9
+const PEARL: usize = 10
+const CONDUIT: usize = 11
+
+// Runs `commands` at once, then `ticks` ticks, marking after each which players' owners were
+// sealed; then kills what it tagged "p" and lets them go.
+fn phase(rig: mut Rig, seen: mut Seen, name: str, commands: List<String>, ticks: i32) {
+    for c in commands {
+        rig.console(c.copy())
+    }
+    var line = String(name)
+    for _ in 0..ticks {
+        rig.tick_n(1)
+        let w = if rig.server.mob_home_sealed(0, seen.west) { "W" } else { "-" }
+        let e = if rig.server.mob_home_sealed(0, seen.east) { "E" } else { "-" }
+        line = "{line} {w}{e}"
+    }
+    seen.marks.push(line)
+    rig.console(String("kill @e[tag=p]"))
+    rig.tick_n(25)
+    seen.west_ends.push(sent(rig, seen.west_at))
+    seen.east_ends.push(sent(rig, seen.east_at))
+}
+
+// Two creative players 720 blocks apart at night, each with quiet mobs around them, then the
+// phases. `upto` stops after that phase.
+fn run_split(v: Vanilla, rsa: RsaKey, threads: usize, mode: str, upto: usize) -> Run {
+    set_workers(threads)
+    let (made, west_at) = one_player(v, rsa, "cal2305-{mode}-{threads}", "West", true, some(100))
+    var rig = made
+    let east_at = rig.join("East", some(200))
+    rig.console(String("tp East 720 -60 0"))
+    rig.accept_pending(east_at)
+    rig.console(String("gamemode creative West"))
+    rig.console(String("gamemode creative East"))
+    rig.console(String("time set 18000"))
+    // The end gateway the gateway phase shoots by, placed before anything is compared: the light it
+    // gives may reach the players a tick apart from run to run (CAL-2550).
+    rig.console(String("setblock 36 -55 36 minecraft:end_gateway"))
+    rig.tick_n(40)
+    let west = rig.clients[west_at].id
+    let east = rig.clients[east_at].id
+    let reply = answer(mut rig, String("data get entity West UUID"))
+    let west_uuid = "[{reply.split("[")[1].split("]")[0].copy()}]"
+    rig.server.set_eager_cut(mode == "eager")
+    // "env" leaves the switches as the environment set them.
+    if mode != "env" {
+        rig.server.set_mob_skips(mode == "freeze_all", mode == "census_off", mode == "reach_off")
+    }
+    rig.server.check_entities(true)
+    rig.clients[west_at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[east_at].play_bytes = some(List<(i32, List<u8>)>())
+    var seen = Seen { west: west, east: east, west_at: west_at, east_at: east_at }
+
+    let base: List<String> = ["summon pig 2 -60 2 \{Tags:[\"w_pig\"]\}", "summon cow 4 -60 6 \{Tags:[\"w_cow\"]\}", "summon sheep 6 -60 2", "summon pig 722 -60 2 \{Tags:[\"e_pig\"]\}", "summon cow 712 -60 6 \{Tags:[\"e_cow\"]\}", "summon sheep 726 -60 2"]
+    phase(mut rig, mut seen, "quiet", base, 6)
+    if upto > QUIET {
+        phase(mut rig, mut seen, "refs", ["summon pig 728 -60 10 \{UUID:[I;0,1,0,2],Tags:[\"e_named\",\"p\"]\}", "summon wolf 10 -60 10 \{anger_end_time:100000L,angry_at:[I;0,1,0,2],Tags:[\"p\"]\}", "summon arrow 3 -58 12 \{Motion:[0.4,0.0,0.0],Owner:[I;0,1,0,2],Tags:[\"p\"]\}"], 6)
+    }
+    if upto > REFS {
+        phase(mut rig, mut seen, "leash", ["summon cow 14 -60 14 \{UUID:[I;0,3,0,4],Tags:[\"p\"]\}", "summon pig 730 -60 14 \{leash:\{UUID:[I;0,3,0,4]\},Tags:[\"p\"]\}"], 4)
+    }
+    // The East cow back where the reach of each phase below, but not the gap alone, meets it.
+    let cow_back = String("tp @e[tag=e_cow] 712 -60 6")
+    if upto > LEASH {
+        phase(mut rig, mut seen, "follow", [cow_back.copy(), "summon iron_golem 10 -60 -10 \{attributes:[\{id:\"minecraft:follow_range\",base:2048.0\}],Tags:[\"p\"]\}"], 20)
+    }
+    if upto > FOLLOW {
+        phase(mut rig, mut seen, "creeper", [cow_back.copy(), "summon creeper 10 -60 -6 \{ExplosionRadius:127b,Tags:[\"p\"]\}"], 4)
+    }
+    if upto > CREEPER {
+        // Flying east, its second move sweeps past the East mobs, so its hit search reads them.
+        phase(mut rig, mut seen, "fireball", [cow_back.copy(), "summon fireball 34 -59 2 \{acceleration_power:800.0d,Motion:[0.5,0.0,0.0],Tags:[\"p\"]\}"], 4)
+    }
+    if upto > FIREBALL {
+        phase(mut rig, mut seen, "knockback", [cow_back.copy(), "summon zombie 20 -60 -4 \{equipment:\{mainhand:\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:knockback\":255\}\}\}\},Tags:[\"p\"]\}"], 4)
+    }
+    if upto > KNOCKBACK {
+        phase(mut rig, mut seen, "speed", [cow_back.copy(), "summon pig 8 -60 -8 \{attributes:[\{id:\"minecraft:movement_speed\",base:100.0\}],Tags:[\"p\"]\}"], 4)
+    }
+    if upto > SPEED {
+        phase(mut rig, mut seen, "cart", ["summon command_block_minecart 8 -60 -12 \{Tags:[\"p\"]\}"], 4)
+    }
+    if upto > CART {
+        phase(mut rig, mut seen, "gateway", ["summon arrow 34 -58 40 \{Motion:[0.5,0.0,0.0],Tags:[\"p\"]\}"], 4)
+    }
+    if upto > GATEWAY {
+        phase(mut rig, mut seen, "pearl", ["summon pig 12 -60 -16 \{UUID:[I;0,5,0,6],Tags:[\"p\"]\}", "summon ender_pearl 12 -55 -14 \{Owner:[I;0,5,0,6],Tags:[\"p\"]\}"], 4)
+    }
+    if upto > PEARL {
+        phase(mut rig, mut seen, "conduit", ["summon wolf 724 -60 -4 \{Owner:{west_uuid},Sitting:1b,Tags:[\"p\"]\}"], 6)
+    }
+    if upto > CONDUIT {
+        phase(mut rig, mut seen, "blast", ["summon tnt 16 -60 2 \{fuse:4,Tags:[\"p\"]\}", "summon creeper 18 -60 4 \{Fuse:6,ignited:1b,Tags:[\"p\"]\}"], 10)
+    }
+
+    check(rig.server.mob_turn_width(0) == 2, String("CAL-2305 test never split into two mob waves"))
+    let state = "{answer(mut rig, "data get entity @e[tag=w_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=w_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_cow,limit=1] Pos")}\n{answer(mut rig, "data get entity @e[tag=e_pig,limit=1] Health")}"
+    let skips = rig.server.mob_skips(0).0
+    let w_bytes = rig.clients[west_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let e_bytes = rig.clients[east_at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { west: w_bytes, east: e_bytes, state: state, skips: skips, marks: seen.marks, west_ends: seen.west_ends, east_ends: seen.east_ends }
+}
+
+// Phase `at`'s marks, without its name.
+fn ticks_of(r: Run, at: usize) -> List<String> {
+    var out = List<String>()
+    let parts = r.marks[at].split(" ")
+    for j in 1..parts.len() {
+        out.push(parts[j].copy())
+    }
+    return out
+}
+
+fn every_tick(r: Run, at: usize, want: str, what: str) {
+    for m in ticks_of(r, at) {
+        check(m == want, "{what}: {r.marks[at]}, want {want} each tick")
+    }
+}
+
+fn first_tick(r: Run, at: usize, want: str, what: str) {
+    let marks = ticks_of(r, at)
+    check(marks[0] == want, "{what}: {r.marks[at]}, want {want} first")
+}
+
+// Where two clients' play packets first differ: its place, each one's ID and size, and the phase
+// it was sent in, by the packet counts `ends` gives at each phase's end.
+fn first_diff(a: List<(i32, List<u8>)>, b: List<(i32, List<u8>)>, ends: List<usize>, marks: List<String>) -> String {
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    var during = String("after the phases")
+    for p in 0..ends.len() {
+        if i < ends[p] {
+            during = marks[p].split(" ")[0].copy()
+            break
+        }
+    }
+    let left = if i < a.len() { "ID {a[i].0}, {a[i].1.len()} bytes" } else { String("none") }
+    let right = if i < b.len() { "ID {b[i].0}, {b[i].1.len()} bytes" } else { String("none") }
+    return "first at packet {i} ({left} vs {right}) in phase {during}"
+}
+
+fn check_same(a: Run, b: Run, what: str) {
+    check(a.west == b.west, "{what} differed on West raw play packet bytes ({a.west.len()} vs {b.west.len()} packets), {first_diff(a.west, b.west, a.west_ends, a.marks)}")
+    check(a.east == b.east, "{what} differed on East raw play packet bytes ({a.east.len()} vs {b.east.len()} packets), {first_diff(a.east, b.east, a.east_ends, a.marks)}")
+    check(a.state == b.state, "{what} differed on entity state:\n{a.state}\n----\n{b.state}")
+}
+
+fn check_child(mode: str, freeze_all: bool, fails: bool, expected: str) {
+    var command = Command.new(current_exe()).arg("cal_2305").env("CALCITE_CAL2305_NEG", String(mode))
+    if freeze_all {
+        command = command.env("CALCITE_FREEZE_ALL", "1")
+    }
+    let child = command.output()!
+    let combined = "{child.text()}\n{child.error_text()}"
+    check(child.status.success() != fails, "child {mode} exited {child.status.success()}, want failure {fails}:\n{combined}")
+    check(combined.contains(expected), "child {mode} gave unexpected output:\n{combined}")
+}
+
+pub fn main() {
+    if let mode = variable("CALCITE_CAL2305_NEG") {
+        let v = load_vanilla_data()
+        if mode == "census_off" {
+            _ = run_split(v, RsaKey.generate(1024), 1usize, "census_off", REFS)
+        } else if mode == "reach_off" {
+            _ = run_split(v, RsaKey.generate(1024), 1usize, "reach_off", FIREBALL)
+        } else if mode == "freeze_env" {
+            let r = run_split(v, RsaKey.generate(1024), 1usize, "env", REFS)
+            var sealed: usize = 0
+            for at in 0..r.marks.len() {
+                for m in ticks_of(r, at) {
+                    if m != "--" {
+                        sealed += 1
+                    }
+                }
+            }
+            println("cal_2305 freeze env skips {r.skips} sealed {sealed} of {r.marks.len()} phases")
+        }
+        return
+    }
+
+    check_refs()
+    let v = load_vanilla_data()
+    let original = unsafe { workers() }
+    let rsa = RsaKey.generate(1024)
+    let all = CONDUIT + 1
+    let skip1 = run_split(v, rsa, 1usize, "skip", all)
+    let skip4 = run_split(v, rsa, 4usize, "skip", all)
+    let full1 = run_split(v, rsa, 1usize, "freeze_all", all)
+    let eager = run_split(v, rsa, 1usize, "eager", all)
+    set_workers(original)
+
+    check(not skip1.west.is_empty() and not skip1.east.is_empty(), String("clients received no play packets"))
+    check(skip1.skips > 0u64 and skip4.skips == skip1.skips, "skipping runs kept every cut copy or differed: {skip1.skips} vs {skip4.skips}")
+    check(full1.skips == 0u64 and eager.skips == 0u64, "CALCITE_FREEZE_ALL or the eager cut skipped: {full1.skips}, {eager.skips}")
+    every_tick(skip1, QUIET, "WE", "the quiet regions weren't both sealed")
+    every_tick(skip1, REFS, "W-", "a wolf angry at and an arrow shot by an East pig")
+    let leashed = ticks_of(skip1, LEASH)
+    check(leashed[0].starts_with("-"), "a West cow holding an East pig's lead left West sealed: {skip1.marks[LEASH]}")
+    every_tick(skip1, FOLLOW, "W-", "a West golem following 2048 blocks")
+    every_tick(skip1, CREEPER, "W-", "a West creeper of radius 127")
+    first_tick(skip1, FIREBALL, "W-", "a West fireball accelerating 800 a tick")
+    first_tick(skip1, KNOCKBACK, "W-", "a West zombie with a knockback 255 sword")
+    first_tick(skip1, SPEED, "W-", "a West pig of speed 100")
+    first_tick(skip1, CART, "--", "a West command block minecart")
+    first_tick(skip1, GATEWAY, "--", "a moving arrow by an end gateway")
+    first_tick(skip1, PEARL, "--", "an owned ender pearl")
+    every_tick(skip1, CONDUIT, "-E", "an East wolf owned by the West player")
+    check(skip1.marks == skip4.marks, "1 and 4 workers sealed differently: {skip1.marks} vs {skip4.marks}")
+    for i in 0..full1.marks.len() {
+        every_tick(full1, i, "--", "CALCITE_FREEZE_ALL sealed an owner")
+        every_tick(eager, i, "--", "the eager cut sealed an owner")
+    }
+    check_same(skip1, full1, "skip vs CALCITE_FREEZE_ALL (1 worker)")
+    check_same(skip1, eager, "skip vs eager reference (1 worker)")
+    check_same(skip1, skip4, "skip 1 worker vs 4 workers")
+
+    let stop = "kept no cut copy, as no other owner could read it, but one did"
+    check_child("census_off", false, true, stop)
+    check_child("reach_off", false, true, stop)
+    check_child("freeze_env", true, false, "cal_2305 freeze env skips 0 sealed 0 of 2 phases")
+    println("cal_2305: {skip1.skips} lent mobs kept no cut copy; marks {skip1.marks}; West {skip1.west.len()} and East {skip1.east.len()} packets identical (skip 1w vs 4w vs freeze-all vs eager); census-off and reach-off controls stopped; CALCITE_FREEZE_ALL sealed nothing")
+    println("ok")
+}
