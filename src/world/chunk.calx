@@ -46,6 +46,7 @@ struct BlockStatesData {
     // Each state's flags, with a bit for each heightmap that counts it from HEIGHTMAP_SHIFT up.
     entries: List<u32>
     firsts: List<u32>
+    state_blocks: List<u32>
     biomes: u32
     // Canonical shared all-air single-biome sections (1 per biome ID), shared across all sky
     // sections of all loaded chunks so ~50,000 identical sky sections at view-distance 32 take
@@ -112,7 +113,19 @@ impl BlockStates {
         for b in 0u32..biomes {
             empty_sections.push(Shared(Section.from_counted(strategy, PalettedContainer.new(AIR_STATE, strategy), BiomeContainer.new(b, biomes), 0, 0, 0, 0, 0, 0, 0)))
         }
-        return BlockStates { data: Shared(BlockStatesData { entries: flags, firsts: firsts, biomes: biomes, empty_sections: empty_sections }) }
+        let n_states = flags.len()
+        var state_blocks: List<u32> = [0u32; n_states]
+        for b in 0..firsts.len() {
+            let start = usize(firsts[b])
+            let stop = if b + 1 < firsts.len() { usize(firsts[b + 1]) } else { n_states }
+            let bid = u32.wrap(b)
+            var si = start
+            while si < stop {
+                state_blocks[si] = bid
+                si += 1
+            }
+        }
+        return BlockStates { data: Shared(BlockStatesData { entries: flags, firsts: firsts, state_blocks: state_blocks, biomes: biomes, empty_sections: empty_sections }) }
     }
 
     /// The table with custom blocks' states after vanilla's (CAL-1565): `firsts` each block's
@@ -143,6 +156,7 @@ impl BlockStates {
             if last < firsts[b] {
                 panic("custom block {b}'s states start at {firsts[b]}, after the next's {last}")
             }
+            let bid = u32.wrap(d.firsts.len())
             for s in firsts[b]..last {
                 let idx = usize(s - firsts[0])
                 let f = flags[idx]
@@ -157,6 +171,7 @@ impl BlockStates {
                     e |= blocking
                 }
                 d.entries.push(e)
+                d.state_blocks.push(bid)
             }
             d.firsts.push(firsts[b])
         }
@@ -293,18 +308,13 @@ impl BlockStates {
         if state >= self.len() {
             panic("{state} isn't one of the {self.len()} block states")
         }
-        // The last block whose first state isn't past `state`.
-        var low: usize = 0
-        var high = self.data.value.firsts.len()
-        while high - low > 1 {
-            let mid = (low + high) / 2
-            if self.data.value.firsts[mid] <= state {
-                low = mid
-            } else {
-                high = mid
-            }
+        return self.data.value.state_blocks[usize(state)]
+    }
+
+    pub unsafe fn state_blocks_ptr(self) -> *const u32 {
+        unsafe {
+            return self.data.value.state_blocks.as_ptr()
         }
-        return u32.wrap(low)
     }
 
     /// How a section holds its block states and its 4 × 4 × 4 ProtoChunk noise biomes, and how
@@ -405,6 +415,11 @@ impl Section {
     /// A section of the given containers with precomputed counts.
     pub fn from_counted(strategy: Strategy, states: own PalettedContainer, biomes: own BiomeContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32, comparators: i32) -> Section {
         return Section { block_container: BlockContainer.from_paletted(states, strategy), block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
+    }
+
+    /// A section from a pre-built `BlockContainer` and precomputed counts (zero redundant repack).
+    pub fn from_counted_container(strategy: Strategy, states: own BlockContainer, biomes: own BiomeContainer, non_empty: i32, ticking: i32, fluid: i32, ticking_fluid: i32, light: i32, poi: i32, comparators: i32) -> Section {
+        return Section { block_container: states, block_registry_size: strategy.registry_size(), biome_container: biomes, non_empty_count: non_empty, ticking_count: ticking, fluid_count: fluid, ticking_fluid_count: ticking_fluid, light_count: light, poi_count: poi, comparator_count: comparators, y_mask: if non_empty == 0 { 0u16 } else { 0xFFFFu16 } }
     }
 
     /// The state at `x`, `y`, `z`, each from 0 to 15.
@@ -945,6 +960,7 @@ pub struct Chunk {
     // Empty once `share()` moves the heightmaps into `shared_heightmaps` for copy-on-write sharing.
     heightmaps: List<BitStorage>
     shared_heightmaps: Shared<List<BitStorage>>? = none
+    uniform_heights: [i32; 6] = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
     // The `_WG` heightmaps it holds as a chunk in the world, a bit each as `heightmap_bit` gives
     // it: those a height query primed, or its save held (CAL-912).
     held_wg: u32 = 0
@@ -957,6 +973,8 @@ pub struct Chunk {
     section_hashes: Shared<List<(u64, u64)>>? = none
     // Cached bitmask of sections `0..min(section_count, 64)` with any random-ticking block or fluid.
     tick_mask: u64 = 0u64
+    // Cached uniform biome ID (`>= 0` if every section has 0-bit biomes with that ID, `-1` if mixed).
+    single_biome_cached: i32 = -1
     // Whether anything in it may have changed since `take_changed` last asked, as each method
     // that changes it marks it: what copies a level's chunks for its mob waves copies only these
     // again (CAL-1748).
@@ -997,6 +1015,7 @@ impl Chunk {
     }
 
     fn own_heightmaps(mut self) {
+        self.uniform_heights = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
         if self.shared_heightmaps != none {
             let hm = match self.shared_heightmaps {
                 some(sh) => sh.value.copy(),
@@ -1015,6 +1034,109 @@ impl Chunk {
         }
         for i in 0..self.place.len() {
             if not self.section(i).same_as(other.section(i)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn same_blocks_and_heights(self, other: Chunk) -> bool {
+        if self.bottom != other.bottom or self.place.len() != other.place.len() or self.tick_mask != other.tick_mask {
+            return false
+        }
+        if let sa = self.shared_heightmaps {
+            if let sb = other.shared_heightmaps {
+                if sa.value.len() < 4usize or sb.value.len() < 4usize {
+                    return false
+                }
+                for i in 0..4usize {
+                    if sa.value[i] != sb.value[i] {
+                        return false
+                    }
+                }
+            } else {
+                if sa.value.len() < 4usize or other.heightmaps.len() < 4usize {
+                    return false
+                }
+                for i in 0..4usize {
+                    if sa.value[i] != other.heightmaps[i] {
+                        return false
+                    }
+                }
+            }
+        } else if let sb = other.shared_heightmaps {
+            if self.heightmaps.len() < 4usize or sb.value.len() < 4usize {
+                return false
+            }
+            for i in 0..4usize {
+                if self.heightmaps[i] != sb.value[i] {
+                    return false
+                }
+            }
+        } else {
+            if self.heightmaps.len() < 4usize or other.heightmaps.len() < 4usize {
+                return false
+            }
+            for i in 0..4usize {
+                if self.heightmaps[i] != other.heightmaps[i] {
+                    return false
+                }
+            }
+        }
+        for i in 0..self.place.len() {
+            let sa = self.section(i)
+            let sb = other.section(i)
+            if not sa.block_container.same_as(sb.block_container) or sa.biome_container != sb.biome_container {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn has_packed(self) -> bool {
+        return self.packed != none
+    }
+
+    pub fn matches_flat_template(self, layers: List<u32>, min_y: i32, uniform_heights: List<i32>, single_biome: i32, tick_mask: u64) -> bool {
+        if self.bottom != min_y or self.place.len() * 16usize != layers.len() or single_biome < 0 {
+            return false
+        }
+        if self.place.len() <= 64usize and self.tick_mask != tick_mask {
+            return false
+        }
+        let kinds = usize.wrap(HEIGHTMAP_KINDS)
+        if uniform_heights.len() < kinds {
+            return false
+        }
+        let hm_len = if let sh = self.shared_heightmaps { sh.value.len() } else { self.heightmaps.len() }
+        if hm_len < kinds {
+            return false
+        }
+        let live_kinds: [usize; 4] = [usize.wrap(WORLD_SURFACE), usize.wrap(OCEAN_FLOOR), usize.wrap(MOTION_BLOCKING), usize.wrap(MOTION_BLOCKING_NO_LEAVES)]
+        for hi in live_kinds {
+            let expected = uniform_heights[hi]
+            if expected == i32.MIN {
+                return false
+            }
+            let u = self.uniform_heights[hi]
+            if u != i32.MIN {
+                if u != expected {
+                    return false
+                }
+            } else {
+                let rel = u32.wrap(expected - self.bottom)
+                for col in 0usize..256usize {
+                    if self.heightmap_get(hi, col) != rel {
+                        return false
+                    }
+                }
+            }
+        }
+        if self.single_biome() != single_biome {
+            return false
+        }
+        for i in 0usize..self.place.len() {
+            if not self.section(i).block_container.matches_y_layers(layers, i * 16usize) {
                 return false
             }
         }
@@ -1091,14 +1213,30 @@ impl Chunk {
         var place = List<u8>()
         var kept = List<Shared<Section>?>()
         var tick_mask = 0u64
+        var sbiome = -1
+        var sbiome_ok = true
         for i in 0..sections.len() {
             place.push(u8.wrap(i))
             kept.push(none)
             if i < 64usize and (sections[i].ticking() > 0 or sections[i].ticking_fluids() > 0) {
                 tick_mask |= 1u64 << u64(i)
             }
+            if sbiome_ok {
+                if sections[i].biomes_bits() != 0 {
+                    sbiome_ok = false
+                    sbiome = -1
+                } else {
+                    let bi = i32.wrap(sections[i].biome_at_0())
+                    if sbiome < 0 {
+                        sbiome = bi
+                    } else if sbiome != bi {
+                        sbiome_ok = false
+                        sbiome = -1
+                    }
+                }
+            }
         }
-        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask }
+        return Chunk { bottom: min_y, place: place, mine: sections, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
     }
 
     /// A chunk constructed from owned sections (`some`) and canonical shared all-air single-biome
@@ -1157,22 +1295,57 @@ impl Chunk {
             heightmaps.push(BitStorage.new(bits, 256))
         }
         var tick_mask = 0u64
-        let mask_n = place.len().min(64usize)
-        for i in 0..mask_n {
+        var sbiome = -1
+        var sbiome_ok = true
+        for i in 0..place.len() {
             let p = place[i]
-            let ticks = if p != SHARED {
-                mine[usize(p)].ticking() > 0 or mine[usize(p)].ticking_fluids() > 0
+            if p != SHARED {
+                if i < 64usize and (mine[usize(p)].ticking() > 0 or mine[usize(p)].ticking_fluids() > 0) {
+                    tick_mask |= 1u64 << u64(i)
+                }
+                if sbiome_ok {
+                    if mine[usize(p)].biomes_bits() != 0 {
+                        sbiome_ok = false
+                        sbiome = -1
+                    } else {
+                        let bi = i32.wrap(mine[usize(p)].biome_at_0())
+                        if sbiome < 0 {
+                            sbiome = bi
+                        } else if sbiome != bi {
+                            sbiome_ok = false
+                            sbiome = -1
+                        }
+                    }
+                }
             } else {
                 match kept[i] {
-                    some(s) => s.value.ticking() > 0 or s.value.ticking_fluids() > 0,
-                    none => false,
+                    some(s) => {
+                        if i < 64usize and (s.value.ticking() > 0 or s.value.ticking_fluids() > 0) {
+                            tick_mask |= 1u64 << u64(i)
+                        }
+                        if sbiome_ok {
+                            if s.value.biomes_bits() != 0 {
+                                sbiome_ok = false
+                                sbiome = -1
+                            } else {
+                                let bi = i32.wrap(s.value.biome_at_0())
+                                if sbiome < 0 {
+                                    sbiome = bi
+                                } else if sbiome != bi {
+                                    sbiome_ok = false
+                                    sbiome = -1
+                                }
+                            }
+                        }
+                    },
+                    none => {
+                        sbiome_ok = false
+                        sbiome = -1
+                    },
                 }
             }
-            if ticks {
-                tick_mask |= 1u64 << u64(i)
-            }
         }
-        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask }
+        return Chunk { bottom: min_y, place: place, mine: mine, kept: kept, heightmaps: heightmaps, tick_mask: tick_mask, single_biome_cached: sbiome }
     }
 
     /// Shares every section the chunk owns, so its copies, and theirs, hold each section once
@@ -1198,6 +1371,21 @@ impl Chunk {
             while let h = rev.pop() {
                 hm.push(h)
             }
+            var uh = [i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN, i32.MIN]
+            for hi in 0usize..hm.len().min(6usize) {
+                let first = hm[hi].get(0usize)
+                var all_same = true
+                for col in 1usize..256usize {
+                    if hm[hi].get(col) != first {
+                        all_same = false
+                        break
+                    }
+                }
+                if all_same {
+                    uh[hi] = i32.wrap(first) + self.bottom
+                }
+            }
+            self.uniform_heights = uh
             self.heightmaps = List<BitStorage>()
             self.shared_heightmaps = some(Shared(hm))
         }
@@ -1265,7 +1453,42 @@ impl Chunk {
             }
             self.mine[o].biome_container = BiomeContainer.from_values(first, old.registry_size().max(registry_size), values)
         }
+        self.single_biome_cached = self.compute_single_biome()
         return changed
+    }
+
+    fn compute_single_biome(self) -> i32 {
+        if self.place.is_empty() {
+            return -1
+        }
+        var first = -1
+        for i in 0usize..self.place.len() {
+            let p = self.place[i]
+            let (bits, b0) = if p != SHARED {
+                (self.mine[usize(p)].biomes_bits(), self.mine[usize(p)].biome_at_0())
+            } else {
+                match self.kept[i] {
+                    some(s) => (s.value.biomes_bits(), s.value.biome_at_0()),
+                    none => return -1,
+                }
+            }
+            if bits != 0 {
+                return -1
+            }
+            let bi = i32.wrap(b0)
+            if first < 0 {
+                first = bi
+            } else if first != bi {
+                return -1
+            }
+        }
+        return first
+    }
+
+    /// Returns the single uniform biome ID if every section in the chunk has a 0-bit biome
+    /// container with the same biome, otherwise `-1`.
+    pub fn single_biome(self) -> i32 {
+        return self.single_biome_cached
     }
 
     pub fn replace_section_biomes(mut self, index: usize, biomes: List<u32>, registry_size: u32) {
@@ -1282,6 +1505,7 @@ impl Chunk {
             }
         }
         self.mine[o].biome_container = BiomeContainer.from_values(first, registry_size, values)
+        self.single_biome_cached = self.compute_single_biome()
     }
 
     /// The biome at block `(x, y, z)` (`x` and `z` in `0..15`, `y` clamped to the chunk's height),
@@ -1399,7 +1623,7 @@ impl Chunk {
 
     /// Shallow copy of this chunk (ref-bumping all shared sections and heightmaps) with `packed` cleared.
     pub fn without_packed(self) -> Chunk {
-        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask }
+        return Chunk { bottom: self.bottom, place: self.place.copy(), mine: self.mine.copy(), kept: self.kept.copy(), heightmaps: self.heightmaps.copy(), shared_heightmaps: self.shared_heightmaps.copy(), uniform_heights: self.uniform_heights, held_wg: self.held_wg, packed: none, section_hashes: none, tick_mask: self.tick_mask, single_biome_cached: self.single_biome_cached }
     }
 
     pub fn section_packed_blocks(self, index: usize) -> Shared<Packed>? {
@@ -1901,9 +2125,12 @@ impl Chunk {
         self.section_hashes = none
         let state_entry = table.entry(state)
         let hm_all: u32 = (1u32 << (HEIGHTMAP_SHIFT + WORLD_SURFACE)) | (1u32 << (HEIGHTMAP_SHIFT + OCEAN_FLOOR)) | (1u32 << (HEIGHTMAP_SHIFT + MOTION_BLOCKING)) | (1u32 << (HEIGHTMAP_SHIFT + MOTION_BLOCKING_NO_LEAVES))
-        if (table.entry(old) & hm_all) != (state_entry & hm_all) {
-            if (state_entry & hm_all) == 0u32 {
+        let new_hm = state_entry & hm_all
+        if (table.entry(old) & hm_all) != new_hm {
+            if new_hm == 0u32 {
                 self.update_heightmaps_uncounted(table, x, y, z)
+            } else if new_hm == hm_all {
+                self.update_heightmaps_all_counted(x, y, z)
             } else {
                 _ = self.update_heightmap(table, MOTION_BLOCKING, x, y, z, state)
                 _ = self.update_heightmap(table, MOTION_BLOCKING_NO_LEAVES, x, y, z, state)
@@ -1912,6 +2139,61 @@ impl Chunk {
             }
         }
         return some(old)
+    }
+
+    fn update_heightmaps_all_counted(mut self, x: i32, y: i32, z: i32) {
+        let col = column(x, z)
+        let target = u32.wrap(y - self.bottom + 1)
+        let h4 = self.heightmap_get(4, col)
+        let h5 = self.heightmap_get(5, col)
+        let h3 = self.heightmap_get(3, col)
+        let h1 = self.heightmap_get(1, col)
+        if target <= h4 and target <= h5 and target <= h3 and target <= h1 {
+            return
+        }
+        self.own_heightmaps()
+        self.changed = true
+        if target > h4 { self.heightmaps[4].set(col, target) }
+        if target > h5 { self.heightmaps[5].set(col, target) }
+        if target > h3 { self.heightmaps[3].set(col, target) }
+        if target > h1 { self.heightmaps[1].set(col, target) }
+    }
+
+    /// Scans downward from `y_hi` down to `y_lo` at local `(lx, lz)` and returns `(hit_y, state)`
+    /// for the first non-air block, or `(i32.MIN, AIR_STATE)` if all air, skipping air-only sections.
+    pub fn column_first_non_air(self, lx: i32, lz: i32, y_hi: i32, y_lo: i32) -> (i32, u32) {
+        let top = self.bottom + i32.wrap(self.place.len()) * 16 - 1
+        var iy = if y_hi > top { top } else { y_hi }
+        let lo = if y_lo < self.bottom { self.bottom } else { y_lo }
+        while iy >= lo {
+            let si = self.section_index(iy)
+            let p = self.place[si]
+            if p != SHARED {
+                let o = usize(p)
+                if self.mine[o].only_air() {
+                    iy = ((iy >> 4) << 4) - 1
+                    continue
+                }
+                let sec_lo = (iy >> 4) << 4
+                let stop_y = if lo > sec_lo { lo } else { sec_lo }
+                let (hit_ly, hit_st) = self.mine[o].block_container.column_first_non_air(lx, lz, iy & 15, stop_y & 15)
+                if hit_ly != i32.MIN {
+                    return (sec_lo + hit_ly, hit_st)
+                }
+                iy = sec_lo - 1
+                continue
+            }
+            if self.section_only_air(si) {
+                iy = ((iy >> 4) << 4) - 1
+                continue
+            }
+            let st = self.section_block(si, lx, iy & 15, lz)
+            if st != AIR_STATE {
+                return (iy, st)
+            }
+            iy -= 1
+        }
+        return (i32.MIN, AIR_STATE)
     }
 
     pub fn neighbours_6_inner(self, x: i32, y: i32, z: i32) -> (u32, u32, u32, u32, u32, u32) {
@@ -2023,6 +2305,10 @@ impl Chunk {
         }
         if ((x | z) & ~15) != 0 {
             panic("({x}, {z}) is outside a chunk")
+        }
+        let u = self.uniform_heights[usize.wrap(kind)]
+        if u != i32.MIN {
+            return u
         }
         let col = usize.wrap(x + (z << 4))
         return i32.wrap(self.heightmap_get(usize.wrap(kind), col)) + self.bottom

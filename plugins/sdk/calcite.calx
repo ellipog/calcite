@@ -14,15 +14,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 1
+pub const ABI_MINOR: u32 = 2
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10001
+pub const ABI_VERSION: u32 = 0x10002
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 205
+pub const FN_COUNT: u32 = 206
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 58
+pub const EVENT_COUNT: u32 = 61
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 15
 
@@ -194,6 +194,12 @@ pub const CAP_SESSION_OP: u32 = 18
 pub const CAP_MANAGEMENT_RPC: u32 = 19
 /// The `moderation` capability's bit. Read, create and conditionally remove player bans.
 pub const CAP_MODERATION: u32 = 20
+/// The `mine_as_player` capability's bit. Request additional survival mining actions after a player
+/// mines a block.
+pub const CAP_MINE_AS_PLAYER: u32 = 21
+/// The `protect_mining` capability's bit. Veto player mining before a block is removed. Requires an
+/// explicit operator grant, even for trusted plugins.
+pub const CAP_PROTECT_MINING: u32 = 22
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -900,6 +906,15 @@ pub const EVENT_FALLING_BLOCK_LAND: u32 = 56
 /// replies use net scope, and play replies use region scope. This does not change required pack
 /// handling.
 pub const EVENT_RESOURCE_PACK_STATUS: u32 = 57
+/// The `player_break_check` event. A player is about to mine a block. Cancelling prevents the break
+/// before the block, tool, drops or advancement rewards change.
+pub const EVENT_PLAYER_BREAK_CHECK: u32 = 58
+/// The `player_mined` event. A survival player successfully harvested a block. Only a direct break
+/// can start a new series of requests. Requires `mine_as_player`.
+pub const EVENT_PLAYER_MINED: u32 = 59
+/// The `player_break_result` event. The result of `try_break_as_player`, delivered only to the
+/// requesting plugin while it remains enabled. Requires `mine_as_player`.
+pub const EVENT_PLAYER_BREAK_RESULT: u32 = 60
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -1108,12 +1123,15 @@ pub const PROVIDER_TRADES: u32 = 10
 /// The `trades` provider's `offers` op. Generates a batch when the trader needs new offers. On
 /// failure the host uses vanilla.
 pub const PROVIDER_TRADES_OP_OFFERS: u32 = 0
-/// The `auth` provider. Custom identity for direct offline-mode logins only, with both the
-/// providers and auth capabilities. One plugin may claim the whole provider in replace mode; a
-/// second claim conflicts. Mojang authentication and Velocity forwarding never call it. The
-/// resulting profile goes through the normal server admission checks.
+/// The `auth` provider. One plugin with `providers` and `auth` can claim this provider in replace
+/// mode. An empty target or `*` handles only direct offline logins. For local identities, claim
+/// `local:identity`. The server must run in online mode without Velocity forwarding, trust the
+/// plugin and name it in `local-identity-provider`. Ordinary Java logins still use Mojang
+/// authentication in online mode. Normal admission checks apply.
 pub const PROVIDER_AUTH: u32 = 11
-/// The `auth` provider's `login` op. A direct offline-mode client is logging in.
+/// The `auth` provider's `login` op. A direct offline login or a local identity request. The latter
+/// requires a name starting with a period and a connection from `127.0.0.1` or its IPv4-mapped
+/// form.
 pub const PROVIDER_AUTH_OP_LOGIN: u32 = 0
 /// The `permissions` provider. Where permission checks are answered, cached per region for the
 /// tick.
@@ -5625,6 +5643,15 @@ fn do_player_ban_pardon(token: u64, uuid: Uuid, entry: String) ! AbiError {
     }
 }
 
+fn do_try_break_as_player(token: u64, player: Player, world: World, pos: BlockPos, expected: u32, origin: i64) -> i64 ! AbiError {
+    var out: i64 = 0
+    let status = abi.try_break_as_player(token, player.raw, world.raw, pos.encode(), expected, origin, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -6062,7 +6089,8 @@ impl RegionCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` cannot
+    /// be revoked.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -6199,8 +6227,8 @@ impl RegionCtx {
         try do_virtual_destroy(self.token, object)
     }
 
-    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
-    /// login callback may start one.
+    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
+    /// callback may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -6211,7 +6239,7 @@ impl RegionCtx {
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
-    /// offline auth provider's login callback may start one.
+    /// auth provider's login callback may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -6487,6 +6515,14 @@ impl RegionCtx {
     pub fn player_selected_slot(self, player: Player) -> u32 ! AbiError {
         return try do_player_selected_slot(self.token, player)
     }
+
+    /// Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result`
+    /// first. The last successful direct survival break authorizes requests for up to 200 ticks.
+    /// The server checks the live player, world, region, reach, block and tool again before mining.
+    /// A rejected request never mines the block.
+    pub fn try_break_as_player(self, player: Player, world: World, pos: BlockPos, expected: u32, origin: i64) -> i64 ! AbiError {
+        return try do_try_break_as_player(self.token, player, world, pos, expected, origin)
+    }
 }
 
 impl GlobalCtx {
@@ -6692,7 +6728,8 @@ impl GlobalCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` cannot
+    /// be revoked.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -6871,8 +6908,8 @@ impl GlobalCtx {
         try do_virtual_destroy(self.token, object)
     }
 
-    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
-    /// login callback may start one.
+    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
+    /// callback may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
@@ -6883,7 +6920,7 @@ impl GlobalCtx {
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
-    /// offline auth provider's login callback may start one.
+    /// auth provider's login callback may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -6941,9 +6978,9 @@ impl GlobalCtx {
         return try do_config_task_register(self.token, name)
     }
 
-    /// Decides an offline login. In the provider call, use the connection handle. In a later global
-    /// callback, use the login token from the provider call. A decision only applies if the
-    /// callback succeeds.
+    /// Decides a login handled by an auth provider. In the provider call, use the connection
+    /// handle. In a later global callback, use the login token from the provider call. A decision
+    /// only applies if the callback succeeds.
     pub fn auth_complete(self, connection: Connection, accept: bool, profile: List<u8>) ! AbiError {
         try do_auth_complete(self.token, connection, accept, profile)
     }
@@ -7621,7 +7658,8 @@ impl NetCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` cannot
+    /// be revoked.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -7676,14 +7714,14 @@ impl NetCtx {
         return try do_provider_call_vanilla(self.token, provider, input)
     }
 
-    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
-    /// login callback may start one.
+    /// Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
+    /// callback may start one.
     pub fn async_http(self, request: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_http(self.token, request, callback)
     }
 
     /// Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
-    /// offline auth provider's login callback may start one.
+    /// auth provider's login callback may start one.
     pub fn async_sql(self, sql: String, params: List<u8>, callback: u32) -> AsyncOp ! AbiError {
         return try do_async_sql(self.token, sql, params, callback)
     }
@@ -7742,9 +7780,9 @@ impl NetCtx {
         try do_registry_remap(self.token, connection, registry, mapping)
     }
 
-    /// Decides an offline login. In the provider call, use the connection handle. In a later global
-    /// callback, use the login token from the provider call. A decision only applies if the
-    /// callback succeeds.
+    /// Decides a login handled by an auth provider. In the provider call, use the connection
+    /// handle. In a later global callback, use the login token from the provider call. A decision
+    /// only applies if the callback succeeds.
     pub fn auth_complete(self, connection: Connection, accept: bool, profile: List<u8>) ! AbiError {
         try do_auth_complete(self.token, connection, accept, profile)
     }

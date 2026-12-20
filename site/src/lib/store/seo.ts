@@ -5,14 +5,16 @@ import type { Project } from './catalogue';
 import { projectPath, STORE_BASE, tabPath, type Tab } from './config';
 import { CREATORS, creatorPath, creatorsOf } from './creators';
 
-/** The Store's launch switch. While it's false, every Store page says noindex, nofollow and the
- *  sitemap leaves the Store out. Set it to true when the Store launches. */
-export const STORE_INDEXED: boolean = false;
+/** Whether search engines may index the Store: only when the deployment sets STORE_PRIVATE=0, as it
+ *  does at launch. Otherwise every Store page says noindex, nofollow and the sitemap leaves it out. */
+export const indexed = (storePrivate: string | undefined) => storePrivate === '0';
+
+export const STORE_INDEXED: boolean = indexed(process.env.STORE_PRIVATE);
 
 /** For pages that are never indexed: Creator Studio and the admin pages. */
 export const PRIVATE = { index: false, follow: false } satisfies Metadata['robots'];
 
-export const storeRobots = (indexed = STORE_INDEXED): Metadata['robots'] => (indexed ? { index: true, follow: true } : PRIVATE);
+export const storeRobots = (on = STORE_INDEXED): Metadata['robots'] => (on ? { index: true, follow: true } : PRIVATE);
 
 const newest = (projects: Project[]) =>
 	projects

@@ -1,5 +1,9 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
+import { profileText, profileNumbers } from './i18n/profile';
+import type { Locale } from './i18n/config';
+import { t as tpl } from './i18n/client-en';
+
 export const PHASE_ORDER = [
 	'entities',
 	'block_entities',
@@ -569,23 +573,30 @@ export function shortId(id: string): string {
 	return id.startsWith('minecraft:') ? id.slice('minecraft:'.length) : id;
 }
 
-export function fmtMs(ns: number): string {
+export function fmtMs(ns: number, locale: Locale = 'en'): string {
+	const { fixed } = profileNumbers(locale);
 	const ms = ns / 1e6;
-	if (ms >= 100) return `${ms.toFixed(1)} ms`;
-	if (ms >= 1) return `${ms.toFixed(2)} ms`;
-	if (ms >= 0.01) return `${ms.toFixed(3)} ms`;
-	return `${(ns / 1e3).toFixed(1)} us`;
+	if (ms >= 100) return `${fixed(ms, 1)} ms`;
+	if (ms >= 1) return `${fixed(ms, 2)} ms`;
+	if (ms >= 0.01) return `${fixed(ms, 3)} ms`;
+	return `${fixed(ns / 1e3, 1)} ${locale === 'nb' ? 'µs' : 'us'}`;
 }
 
-export function fmtRam(bytes: number): string {
+export function fmtRam(bytes: number, locale: Locale = 'en'): string {
 	if (!bytes) return '0 MB';
 	const mib = bytes / (1024 * 1024);
 	if (mib < 1024) return `${Math.round(mib)} MB`;
-	return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+	return `${profileNumbers(locale).fixed(bytes / (1024 * 1024 * 1024), 2)} GB`;
 }
 
-export function fmtDuration(ms: number): string {
+export function fmtDuration(ms: number, locale: Locale = 'en'): string {
 	const s = Math.floor(ms / 1000);
+	if (locale === 'nb') {
+		if (s < 60) return `${s} s`;
+		if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+		if (s < 86400) return `${Math.floor(s / 3600)} t ${Math.floor((s % 3600) / 60)} min`;
+		return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} t`;
+	}
 	if (s < 60) return `${s}s`;
 	if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
 	if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
@@ -600,7 +611,9 @@ export interface DiagnosticFinding {
 }
 
 /** Extracts factual bottleneck findings directly from measured profile numbers. */
-export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
+export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases: Record<PhaseId, { label: string }> = PHASE_META): DiagnosticFinding[] {
+	const ui = profileText(locale);
+	const { fixed } = profileNumbers(locale);
 	const findings: DiagnosticFinding[] = [];
 	const ticks = Math.max(1, p.kept_ticks || p.tick_count || 1);
 	const budgetMs = 1000 / Math.max(1, p.server.tick_rate || 20);
@@ -615,8 +628,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 		if (share >= 35 && perTickMs >= 2) {
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.5 ? 'high' : 'medium',
-				title: `${top.label}: ${share.toFixed(0)}% of tick work`,
-				detail: `${perTickMs.toFixed(2)} ms/tick average (peak ${(top.max_ns / 1e6).toFixed(2)} ms).`,
+				title: tpl(ui.phaseShare, { phase: phases[top.id as PhaseId]?.label ?? top.label, pct: fixed(share) }),
+				detail: tpl(ui.phaseTime, { avg: fixed(perTickMs, 2), max: fixed(top.max_ns / 1e6, 2) }),
 			});
 		}
 	}
@@ -630,8 +643,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 			const usPerCall = top.calls > 0 ? top.total_ns / 1e3 / top.calls : 0;
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.35 ? 'high' : 'medium',
-				title: `${shortId(top.type)} takes ${perTickMs.toFixed(2)} ms/tick`,
-				detail: `${share.toFixed(1)}% of tick work across ${top.count || Math.round(top.calls / ticks)} entities in ${shortId(top.dim)} (${usPerCall.toFixed(1)} us/tick each).`,
+				title: tpl(ui.entityTime, { type: shortId(top.type), avg: fixed(perTickMs, 2) }),
+				detail: tpl(ui.entityShare, { pct: fixed(share, 1), count: top.count || Math.round(top.calls / ticks), dim: shortId(top.dim), us: fixed(usPerCall, 1) }),
 			});
 		}
 	}
@@ -644,8 +657,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 		if (share >= 15 && perTickMs >= 1) {
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.3 ? 'high' : 'medium',
-				title: `${shortId(top.type)} takes ${perTickMs.toFixed(2)} ms/tick`,
-				detail: `${share.toFixed(1)}% of tick work across ${top.count} active tickers in ${shortId(top.dim)}.`,
+				title: tpl(ui.entityTime, { type: shortId(top.type), avg: fixed(perTickMs, 2) }),
+				detail: tpl(ui.blockShare, { pct: fixed(share, 1), count: top.count, dim: shortId(top.dim) }),
 			});
 		}
 	}
@@ -660,8 +673,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 			const bz = hot.z * 16 + 8;
 			findings.push({
 				severity: chunkShare >= 35 ? 'high' : 'medium',
-				title: `Hot chunk (${hot.x}, ${hot.z}) in ${shortId(hot.dim)}`,
-				detail: `${chunkShare.toFixed(1)}% of tick work (${perTickMs.toFixed(2)} ms/tick), ${hot.entities} entities, ${hot.block_entities} block entities.`,
+				title: tpl(ui.hot, { x: hot.x, z: hot.z, dim: shortId(hot.dim) }),
+				detail: tpl(ui.hotDetail, { pct: fixed(chunkShare, 1), avg: fixed(perTickMs, 2), entities: hot.entities, blocks: hot.block_entities }),
 				actionCmd: `/execute in ${hot.dim} run tp @s ${bx} 100 ${bz}`,
 			});
 		}
@@ -672,19 +685,19 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 	if (overBudget.length > 0) {
 		const worst = overBudget.reduce((a, b) => (b.ns > a.ns ? b : a), overBudget[0]);
 		const autosaves = overBudget.filter((t) => (t.flags & FLAG_AUTOSAVE) !== 0).length;
-		const extra = autosaves > 0 ? ` (${autosaves} coincided with autosave)` : '';
+		const extra = autosaves > 0 ? tpl(ui.saved, { count: autosaves }) : '';
 		findings.push({
 			severity: worst.ns / 1e6 >= budgetMs * 2 ? 'high' : 'medium',
-			title: `${overBudget.length} tick${overBudget.length === 1 ? '' : 's'} exceeded ${budgetMs.toFixed(0)} ms`,
-			detail: `Worst tick #${worst.t} took ${(worst.ns / 1e6).toFixed(1)} ms${extra}.`,
+			title: tpl(ui.exceeded, { count: overBudget.length, unit: overBudget.length === 1 ? 'tick' : ui.ticks, ms: fixed(budgetMs) }),
+			detail: tpl(ui.worst, { id: worst.t, ms: fixed(worst.ns / 1e6, 1), extra }),
 		});
 	}
 
 	if (findings.length === 0) {
 		findings.push({
 			severity: 'info',
-			title: `Healthy tick budget (${p.summary.mspt_mean.toFixed(2)} ms avg)`,
-			detail: `Using ${((p.summary.mspt_mean / budgetMs) * 100).toFixed(1)}% of the ${budgetMs.toFixed(0)} ms tick budget with p99 at ${p.summary.mspt_p99.toFixed(2)} ms.`,
+			title: tpl(ui.healthy, { mean: fixed(p.summary.mspt_mean, 2) }),
+			detail: tpl(ui.margin, { pct: fixed(p.summary.mspt_mean / budgetMs * 100, 1), budget: fixed(budgetMs), p99: fixed(p.summary.mspt_p99, 2) }),
 		});
 	}
 
@@ -770,14 +783,15 @@ export function diffProfiles(base: CalciteProfile, head: CalciteProfile): Profil
 }
 
 /** Browser-side file loader supporting both `.calcite-profile.json` and `/perf` `.zip` archives. */
-export async function parseUploadedFile(file: File): Promise<CalciteProfile> {
+export async function parseUploadedFile(file: File, locale: Locale = 'en'): Promise<CalciteProfile> {
+	const ui = profileText(locale);
 	const buf = await file.arrayBuffer();
 	const bytes = new Uint8Array(buf);
 	// ZIP magic `PK\x03\x04`
 	if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
 		const extracted = await extractJsonFromPerfZip(bytes);
 		if (!extracted) {
-			throw new Error('ZIP archive does not contain server/profile.json or server/ticks.csv.');
+			throw new Error(ui.zipError);
 		}
 		return extracted;
 	}
@@ -786,11 +800,11 @@ export async function parseUploadedFile(file: File): Promise<CalciteProfile> {
 	try {
 		parsed = JSON.parse(text);
 	} catch {
-		throw new Error('File is not valid JSON.');
+		throw new Error(ui.jsonError);
 	}
 	const valid = validateProfile(parsed);
 	if (!valid) {
-		throw new Error('JSON file is not a valid calcite-profile v1 report.');
+		throw new Error(ui.schemaError);
 	}
 	return valid;
 }

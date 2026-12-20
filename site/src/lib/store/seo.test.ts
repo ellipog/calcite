@@ -9,7 +9,7 @@ import { publisherOf } from '@/lib/store/creators';
 import { NEWEST } from '@/lib/store/fixtures/listings';
 import { collectionLd, creatorLd, projectLd } from '@/lib/store/ld';
 import { avatarData, iconData } from '@/lib/store/og';
-import { PRIVATE, STORE_INDEXED, storePages, storeRobots } from '@/lib/store/seo';
+import { indexed, PRIVATE, STORE_INDEXED, storePages, storeRobots } from '@/lib/store/seo';
 
 const RECORD = {
 	publisher: { provider: 'github', account_id: '4242' },
@@ -17,7 +17,10 @@ const RECORD = {
 	profile: { name: 'Thimble Tram', bio: 'Ferries', website: 'https://tram.example.invalid/', x: 'tram_x' },
 };
 
-test('the Store is noindex until STORE_INDEXED is on, and Studio and admin always are', () => {
+test('the Store is indexed only once the deployment sets STORE_PRIVATE=0, and Studio and admin never are', () => {
+	assert.equal(indexed('0'), true);
+	for (const v of ['1', '', 'false', undefined]) assert.equal(indexed(v), false, String(v));
+	assert.equal(STORE_INDEXED, process.env.STORE_PRIVATE === '0');
 	assert.deepEqual(storeRobots(false), { index: false, follow: false });
 	assert.deepEqual(storeRobots(true), { index: true, follow: true });
 	assert.deepEqual(storeRobots(), STORE_INDEXED ? storeRobots(true) : storeRobots(false));

@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-De las 20 capacidades, 9 se conceden solo con pedirlas. Las otras 11 también necesitan que el operador las conceda en `plugins/capabilities.toml`, donde `deny` quita una de las que se conceden al pedirlas:
+De las 23 capacidades, 9 se conceden solo con pedirlas. Las otras 14 también necesitan que el operador las conceda en `plugins/capabilities.toml`, donde `deny` quita una de las que se conceden al pedirlas:
 
 ```toml
 [plugins.notes]
@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, que solo da `grant`. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
+Un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `mine_as_player` y `protect_mining`, que solo da `grant`. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas.
 
 Cargar automáticamente un plugin nativo que no figura en la lista no le concede capacidades adicionales del servidor. Estas concesiones no aíslan el código nativo.
 

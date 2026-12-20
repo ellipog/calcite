@@ -7,9 +7,12 @@
 // span inverts while you drag, as selected text does.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocale } from '@/components/locale-provider';
+import { t as tpl } from '@/lib/i18n/client-en';
+import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
 import { threshold } from '@/lib/dither/bayer';
 import { surface } from '@/lib/dither/canvas';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_SPIKE, PHASE_META, TICK_PHASE_IDS, type PhaseId, type ProfileTick } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_SPIKE, TICK_PHASE_IDS, type PhaseId, type ProfileTick } from '@/lib/profile-types';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 import { FILL_TONE, Flag, FloatTip, niceStep, Swatch, TipRow, type Fill, type Fills } from './parts';
@@ -75,6 +78,9 @@ export function TickTimeline({
 	focusTick: number | null;
 	onClearFocus?: () => void;
 }) {
+	const { locale } = useLocale();
+	const { label, number, percent, axis } = profileCharts(locale);
+	const phases = profilePhases(locale);
 	const budgetMs = 1000 / Math.max(1, tickRate || 20);
 	const [range, setRange] = useState<[number, number] | null>(null);
 	const [drag, setDrag] = useState<{ start: number; cur: number } | null>(null);
@@ -234,7 +240,7 @@ export function TickTimeline({
 		onClearFocus?.();
 	};
 
-	if (ticks.length === 0) return <p className="rule px-5 py-6 font-mono text-[13px]">No per-tick timeline in this profile.</p>;
+	if (ticks.length === 0) return <p className="rule px-5 py-6 font-mono text-[13px]">{label.emptyTimeline}</p>;
 
 	const hb = hover ? bins[hover.i] : null;
 	const hg = hb ? groupMs(hb, fills) : null;
@@ -252,16 +258,16 @@ export function TickTimeline({
 					<dl className="flex flex-wrap items-baseline gap-x-6 gap-y-1.5 font-mono text-[13px] leading-none tabular-nums">
 						{(
 							[
-								['Ticks', `#${ticks[startIdx].t}–${ticks[endIdx - 1].t}`],
-								['Mean', `${stats.meanMs.toFixed(2)} ms`],
-								['p95', `${stats.p95Ms.toFixed(2)} ms`],
-								['Max', `${stats.maxMs.toFixed(2)} ms`],
-								['Over budget', `${stats.over}`],
+								[label.ticks, `#${number(ticks[startIdx].t)}–${number(ticks[endIdx - 1].t)}`],
+								[label.mean, `${number(stats.meanMs, 2)} ms`],
+								['p95', `${number(stats.p95Ms, 2)} ms`],
+								[label.max, `${number(stats.maxMs, 2)} ms`],
+								[label.overBudget, number(stats.over)],
 							] as const
 						).map(([k, v]) => (
 							<div key={k} className="flex items-baseline gap-2">
 								<dt className="label">{k}</dt>
-								<dd className={cn('text-ink', k === 'Over budget' && stats.over > 0 && 'bg-ink px-1 text-paper')}>{v}</dd>
+								<dd className={cn('text-ink', k === label.overBudget && stats.over > 0 && 'bg-ink px-1 text-paper')}>{v}</dd>
 							</div>
 						))}
 					</dl>
@@ -269,15 +275,15 @@ export function TickTimeline({
 				<div className="flex flex-wrap items-center gap-2">
 					{solo && (
 						<Button size="sm" variant="secondary" onClick={() => setSolo(null)}>
-							All phases
+							{label.allPhases}
 						</Button>
 					)}
 					<Button size="sm" variant="secondary" onClick={zoomWorst}>
-						Worst tick
+						{label.worstTick}
 					</Button>
 					{zoomed && (
 						<Button size="sm" variant="primary" onClick={resetZoom}>
-							Reset zoom
+							{label.resetZoom}
 						</Button>
 					)}
 				</div>
@@ -287,7 +293,7 @@ export function TickTimeline({
 				ref={box}
 				tabIndex={0}
 				role="img"
-				aria-label={`Tick timeline, ${stats?.count ?? 0} ticks. Arrow keys step through them, Enter zooms in, Escape zooms out.`}
+				aria-label={tpl(label.timeline, { n: number(stats?.count ?? 0) })}
 				className="relative cursor-crosshair touch-none outline-none select-none"
 				style={{ height: H }}
 				onPointerDown={(e) => {
@@ -339,14 +345,14 @@ export function TickTimeline({
 			>
 				<canvas ref={cv} className="absolute inset-0 size-full" aria-hidden />
 				<span className="pointer-events-none absolute left-0 font-mono text-[10px] leading-none tracking-label uppercase" style={{ top: LANE_SPIKE - 1 }}>
-					over
+					{label.over}
 				</span>
 				<span className="pointer-events-none absolute left-0 font-mono text-[10px] leading-none tracking-label uppercase" style={{ top: LANE_SAVE - 1 }}>
-					save
+					{label.save}
 				</span>
 				{yTicks.map((v, k) => (
 					<span key={v} className="pointer-events-none absolute -translate-y-1/2 pr-2 text-right font-mono text-[11px] leading-none tabular-nums" style={{ right: `calc(100% - ${ML}px)`, top: yOf(v) }}>
-						{k === yTicks.length - 1 ? `${v} ms` : v}
+						{k === yTicks.length - 1 ? `${axis(v)} ms` : axis(v)}
 					</span>
 				))}
 				{!solo && budgetMs <= yMax && (
@@ -354,7 +360,7 @@ export function TickTimeline({
 						className="pointer-events-none absolute -translate-y-1/2 bg-ink px-1 py-0.5 font-mono text-[11px] leading-none text-paper tabular-nums"
 						style={{ right: `calc(100% - ${ML - 6}px)`, top: yOf(budgetMs) }}
 					>
-						{budgetMs.toFixed(0)} ms
+						{number(budgetMs)} ms
 					</span>
 				)}
 				{xLabels.map((i, k) => (
@@ -363,7 +369,7 @@ export function TickTimeline({
 						className={cn('pointer-events-none absolute font-mono text-[11px] leading-none tabular-nums', k === 0 ? '' : k === xLabels.length - 1 ? '-translate-x-full' : '-translate-x-1/2')}
 						style={{ left: k === 0 ? ML : k === xLabels.length - 1 ? ML + plotW : ML + (i + 0.5) * binW, top: H - MB + 9 }}
 					>
-						#{k === xLabels.length - 1 ? bins[i].lastTick : bins[i].firstTick}
+						#{number(k === xLabels.length - 1 ? bins[i].lastTick : bins[i].firstTick)}
 					</span>
 				))}
 				{hb && !drag && (
@@ -377,13 +383,13 @@ export function TickTimeline({
 			{hb && hg && !drag && (
 				<FloatTip x={hover!.x} y={hover!.y}>
 					<div className="mb-1.5 flex items-baseline justify-between gap-6 whitespace-nowrap">
-						<b className="font-medium">{hb.count === 1 ? `Tick #${hb.firstTick}` : `#${hb.firstTick}–${hb.lastTick}`}</b>
-						{hb.count > 1 && <span>{hb.count} ticks</span>}
+						<b className="font-medium">{hb.count === 1 ? `Tick #${number(hb.firstTick)}` : `#${number(hb.firstTick)}–${number(hb.lastTick)}`}</b>
+						{hb.count > 1 && <span>{tpl(label.tickCount, { n: number(hb.count) })}</span>}
 					</div>
 					<div className="mb-2 flex items-baseline gap-2 rule-b pb-2 whitespace-nowrap">
-						<b className="font-display text-[22px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">{(hb.maxNs / 1e6).toFixed(2)}</b>
-						<span>ms{hb.count > 1 ? ' slowest' : ''}</span>
-						<span className="ml-auto tabular-nums">{((hb.maxNs / 1e6 / budgetMs) * 100).toFixed(0)}% of budget</span>
+						<b className="font-display text-[22px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">{number(hb.maxNs / 1e6, 2)}</b>
+						<span>ms{hb.count > 1 ? ` ${label.slowest.toLowerCase()}` : ''}</span>
+						<span className="ml-auto tabular-nums">{percent((hb.maxNs / 1e6 / budgetMs) * 100, 0)} {label.ofBudget}</span>
 					</div>
 					<div className="grid gap-1">
 						{TICK_PHASE_IDS.map((id) => ({ id, v: (hb.avgPhases[PHASE_INDEX[id]] ?? 0) / 1e6 }))
@@ -391,22 +397,22 @@ export function TickTimeline({
 							.sort((a, b) => b.v - a.v)
 							.slice(0, 5)
 							.map((x) => (
-								<TipRow key={x.id} strong={x.id === solo} k={<><Swatch fill={fills[x.id]} />{PHASE_META[x.id].label}</>} v={`${x.v.toFixed(2)} ms`} />
+								<TipRow key={x.id} strong={x.id === solo} k={<><Swatch fill={fills[x.id]} />{phases[x.id].label}</>} v={`${number(x.v, 2)} ms`} />
 							))}
-						{hb.count > 1 && <TipRow k="Mean of these" v={`${(hb.avgNs / 1e6).toFixed(2)} ms`} />}
+						{hb.count > 1 && <TipRow k={label.meanOfThese} v={`${number(hb.avgNs / 1e6, 2)} ms`} />}
 					</div>
 					{(hb.flags & (FLAG_SPIKE | FLAG_AUTOSAVE | FLAG_JOURNAL)) !== 0 && (
 						<div className="mt-2 flex gap-1.5">
-							{(hb.flags & FLAG_SPIKE) !== 0 && <Flag solid>spike</Flag>}
-							{(hb.flags & FLAG_AUTOSAVE) !== 0 && <Flag solid>autosave</Flag>}
-							{(hb.flags & FLAG_JOURNAL) !== 0 && <Flag>journal</Flag>}
+							{(hb.flags & FLAG_SPIKE) !== 0 && <Flag solid>{label.spike}</Flag>}
+							{(hb.flags & FLAG_AUTOSAVE) !== 0 && <Flag solid>{label.autosave}</Flag>}
+							{(hb.flags & FLAG_JOURNAL) !== 0 && <Flag>{label.journal}</Flag>}
 						</div>
 					)}
 				</FloatTip>
 			)}
 
 			<div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-				<div className="flex flex-wrap items-center gap-1" role="group" aria-label="Show one phase">
+				<div className="flex flex-wrap items-center gap-1" role="group" aria-label={label.showPhase}>
 					{shares.map(({ id, share }) => {
 						const on = solo === id;
 						return (
@@ -421,8 +427,8 @@ export function TickTimeline({
 								)}
 							>
 								<Swatch fill={fills[id]} inverse={on} />
-								{PHASE_META[id].short}
-								<span className="tabular-nums">{share.toFixed(1)}%</span>
+								{phases[id].short}
+								<span className="tabular-nums">{percent(share)}</span>
 							</button>
 						);
 					})}
@@ -430,11 +436,11 @@ export function TickTimeline({
 				<div className="flex items-center gap-4 font-mono text-[11px] leading-none">
 					<span className="inline-flex items-center gap-1.5">
 						<i className="inline-block h-[7px] w-3 bg-ink" aria-hidden />
-						over {budgetMs.toFixed(0)} ms
+						{label.over} {number(budgetMs)} ms
 					</span>
 					<span className="inline-flex items-center gap-1.5">
 						<i className="inline-block h-[7px] w-3 border border-ink" aria-hidden />
-						autosave
+						{label.autosave}
 					</span>
 				</div>
 			</div>

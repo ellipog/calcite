@@ -1,0 +1,218 @@
+---
+title: Råpakker og modifiserte klienter
+description: Fang opp pakker til og fra klienten, bruk egne datakanaler og konfigurasjonsoppgaver og tilordne register-ID-er for modifiserte klienter.
+---
+
+# Råpakker og modifiserte klienter
+
+Disse kallene arbeider på klientens tilkobling før og utenfor ticken. De håndterer pakker til og fra klienten, egendefinerte data, konfigurasjonsoppgaver før spilleren kommer inn og ID-ene som sendes til klienten. Serverutgaver av klientmodifikasjoner bruker dem til å oppdage en mod, kontrollere versjonen og synkronisere registrene. Råpakkekall identifiserer pakker etter nummer i én protokollversjon. En plugin som bruker dem, er derfor bundet til den versjonen. Uten registreringer fungerer nettverket akkurat som i vanilla.
+
+## Eksempel {#example}
+
+En mod annonserer kanalen `hello_mod:version`. Klienter med denne moden får tilsendt serverens versjon av den under konfigureringen.
+
+```calx
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+pub struct HelloMod {
+    hello: Hello
+}
+
+pub struct Hello {}
+
+impl Part for Hello {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("hello_mod:version"), 1u32 << PROTOCOL_STATE_CONFIGURATION)
+        _ = try ctx.config_task_register(String("greet"))
+    }
+
+    // Each connection runs the task once in configuration, after the registries are synced.
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK {
+            return none
+        }
+        let ctx = NetCtx { token: token }
+        let current = Connection { raw: 0x0900000000000000 }
+        if announced(data, "hello_mod:version") {
+            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                return some(e.code)
+            }
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+// The task's input is the channels the client announced, joined by NUL bytes.
+fn announced(data: List<u8>, channel: str) -> bool {
+    let text = String.from_utf8(data.copy()) ?? String()
+    for c in text.split("\u{0}") {
+        if c == channel {
+            return true
+        }
+    }
+    return false
+}
+```
+
+Pluginen ber om `modded_clients` i `plugin.toml`, og operatøren gir rettigheten i `plugins/capabilities.toml`. Klienter med moden mottar én byte med serverens versjon. Alle klienter går videre inn i spillet. SDK-et har ennå ikke noe attributt for nettverkskall, så delen implementerer `Part` manuelt.
+
+## Nettverkets virkeområde {#the-net-scope}
+
+Kall for pakker, konfigurasjonsoppgaver og egendefinerte data kjører i nettverkets virkeområde med en `NetCtx` på nettverkstråden mens den håndterer tilkoblingen. De kjører utenfor alle regioner. Hvis nettverkets virkeområde ikke er oppført i referansen for et kall, feiler det med `wrong_scope`. Dette gjelder blant annet alle kall for verdener, entiteter og inventarer. Spilleroppslag fungerer og bruker spillerne som var pålogget ved starten av ticken.
+
+I et nettverkskall viser handlet `Connection { raw: 0x0900000000000000 }` til tilkoblingen kallet gjelder. Tilkoblingens eget aktive handle fungerer også. Alle andre tilkoblinger gir `stale_handle`.
+
+Erstatninger, sendinger, fullførte oppgaver og ID-tilordninger samles opp under kallet og brukes på tilkoblingen når kallet returnerer. Hvis kallet returnerer en negativ status eller krasjer, forkastes alt. Ved en konfigurasjonsoppgave avvises også klienten.
+
+Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens klientbudsjett og regnes bare som en kjørefeil hvis det alene overskrider tickbudsjettet. Tiden teller mot klientens andel av ticken. Når klienten har brukt opp sin andel, venter resten av pakkene i rekkefølge til en senere tick. Se [Mange hendelser på kort tid](events.md#floods). Kall for pakker serveren sender, har et eget [budsjett](#budget).
+
+## Rettigheter og funksjoner {#capabilities-and-features}
+
+| Kall | Rettighet | Funksjon |
+| --- | --- | --- |
+| `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
+| `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+
+Ingen av rettighetene gis automatisk på forespørsel. Et kall uten nødvendig rettighet feiler med `missing_capability`. Hosten tilbyr bare funksjonen `raw_packets` til plugins som lister opp protokollene de er bygget for i `plugin.toml`. Uten listen feiler råpakkekallene med `unsupported`.
+
+## Pakke-ID-er og protokollversjoner {#packet-ids-and-protocol-versions}
+
+En pakke-ID er pakkenummeret i pakkelisten for protokolltilstanden. Numrene endres mellom Minecraft-versjoner, så samme ID kan vise til en annen pakke i en annen versjon. Calcite bruker protokoll 778 for Minecraft 26.4. En plugin som leser, erstatter eller lager pakker, lister opp protokollene den håndterer.
+
+```toml
+protocol = [778]
+```
+
+Hosten kontrollerer listen ved innlasting. En plugin med en liste som mangler 778, avvises. En plugin uten liste lastes inn uten funksjonen `raw_packets`. Kanaler, konfigurasjonsoppgaver og tilordning av register-ID-er bruker ID-er med navnerom. De trenger derfor ingen `protocol`-liste og fungerer på tvers av versjoner.
+
+## Fange opp pakker {#intercepting-packets}
+
+`packet_intercept(state, direction, packet, priority)` abonnerer ved innlasting på én pakketype i én protokolltilstand. Det kan være håndtrykket (`PROTOCOL_STATE_HANDSHAKE` og pakke 0, med samme ID i alle versjoner) eller en pakke klienten sender eller mottar under status, konfigurering eller spill, angitt med ID-en i denne protokollversjonen. Påloggingstilstanden med pakkene for innlogging gir `unsupported`. Se [Pakker serveren sender](#packets-the-server-sends) for utgående pakker. Calcite beholder kontrollen over enkelte pakker klienten sender.
+
+| Pakker | Regler for oppfanging |
+| --- | --- |
+| `finish_configuration` under konfigurering og `configuration_acknowledged` under spill | Feiler med `denied`. Pakkene flytter klienten til en annen tilstand, som endrer hvordan resten av dataene den sender, leses. |
+| `keep_alive` og `pong` under konfigurering og spill, og `ping_request` under status og spill | Fungerer bare med `PRIORITY_OBSERVE` og gir `denied` ved andre prioriteter. Serveren bruker pakkene til å måle tid på tilkoblingen. |
+
+Hver pakke klienten sender, går til alle registrerte kroker for pakketypen som et `CALL_KIND_PACKET`-kall i nettverkets virkeområde med abonnementet som mål. Kallene kjører på nettverkstråden før Calcite leser pakken, i samme rekkefølge som klienten sendte pakkene, uansett antall regiontråder. Krokene kjører etter prioritet og deretter i pluginenes innlastingsrekkefølge. Hver krok ser pakken slik den forrige etterlot den. Ved avbrudd forkastes pakken. Calcite leser den aldri, og ingen senere kroker ser den. En krok med `PRIORITY_OBSERVE` kan se pakken uten å kunne endre den. Det kallet sender, går ut når kallet returnerer og før Calcite svarer på pakken.
+
+En erstatning for en pakke fra klienten må kunne leses av Calcite som nøyaktig én pakke av samme type. Ellers ignoreres erstatningen, pakken fortsetter uendret og serveren logger dette første gang hver krok gjør det. En spillpakke Calcite ennå ikke leser, kan ha vilkårlig innhold.
+
+Erstatninger under spill må også bestå pakkens vanlige kodekkontroller, inkludert kontrollene for klikk i beholdere og stabler i kreativt inventar. Senere kroker ser det siste godkjente innholdet.
+
+Ved håndtrykk deler Calcite deretter vertsnavnet ved NUL-byte, der Forge- og NeoForge-klienter legger inn markører som `FML3`. Moderne videresending fra Velocity skjer senere under pålogging og påvirkes ikke av disse kallene.
+
+Kroker for klientpakker bruker pluginens klientbudsjett som alle andre nettverkskall for en klient. Tiden belastes klientens andel av ticken. En treg krok gjør dermed at senere pakker fra samme klient må vente til en senere tick, fortsatt i samme rekkefølge. Pakker fra andre klienter påvirkes ikke.
+
+Hvis en plugin fanger opp håndtrykk, kjører Calcite krokene for høyst 16 håndtrykk per spilltick til sammen for alle tilkoblinger. Når grensen er nådd, venter resten av håndtrykkene og de påfølgende pakkene. I senere tick behandles ventende håndtrykk i rekkefølgen tilkoblingene ble godtatt. Uten kroker for håndtrykk gjelder ikke grensen.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `packet_intercept(state, direction, packet, priority)` | Abonnerer på en pakketype ved innlasting. Returnerer abonnementet. | `unsupported` under pålogging. `bad_argument` ved ugyldig tilstand eller retning, en ID utenfor pakkelisten for tilstanden og retningen eller en prioritet over `PRIORITY_OBSERVE`. `denied` for pakkene ovenfor og pakker fra serveren som [Calcite beholder kontrollen over](#what-an-interception-may-change). `wrong_phase` etter innlasting. |
+| `packet_intercept_for(subscription, connection, on)` | Slår en krok for pakker fra serveren av eller på for én tilkobling, eller for alle med `connection` satt til 0. Sistnevnte nullstiller også alle enkeltinnstillinger. Ved innlasting kan du bare velge alle tilkoblinger. | `bad_handle` hvis abonnementet ikke er en av pluginens kroker for serverpakker eller nøkkelen ikke er et tilkoblingshandle. `stale_handle` ved valg av én tilkobling under innlasting, en annen tilkobling i et nettverkskall eller en tilkobling uten en pålogget spiller i en region eller den globale instansen. `wrong_phase` i kall fra en leverandør av mob-KI. |
+| `handshake_read()` | Innholdet i håndtrykket uten lengde og ID. Det består av protokollversjon, vertsnavn, port og hensikt slik klienten skrev dem eller siste krok etterlot dem. | `wrong_phase` utenfor et pakkekall for håndtrykket. |
+| `handshake_replace(data)` | Erstatter innholdet i håndtrykket som ved videresending fra en proxy. Innhold som ikke kan leses som nøyaktig ett håndtrykk, ignoreres. Alle erstatninger ved `PRIORITY_OBSERVE` ignoreres også. | `wrong_phase` utenfor et pakkekall for håndtrykket. `budget_exceeded` når endringene i kø for kallet overstiger 8 MiB. |
+| `packet_read()` | Innholdet i pakken som ble fanget opp, uten lengde og ID, slik klienten skrev det, Calcite laget det eller siste krok etterlot det. | `wrong_phase` utenfor et pakkekall. |
+| `packet_replace(data)` | Erstatter innholdet i pakken som ble fanget opp. For klientpakker ignoreres innhold som ikke kan leses som nøyaktig én pakke av samme type. Alle erstatninger ved `PRIORITY_OBSERVE` ignoreres. | `wrong_phase` utenfor et pakkekall. `budget_exceeded` når endringene i kø for kallet overstiger 8 MiB. For serverpakker gir innhold over 1 MiB `bad_argument` og `denied` hvis pakken [ikke kan erstattes](#what-an-interception-may-change). |
+| `packet_cancel()` | Forkaster pakken som ble fanget opp. Ignoreres ved `PRIORITY_OBSERVE`. | `wrong_phase` utenfor et pakkekall. `denied` for håndtrykket og for serverpakker som [ikke kan forkastes](#what-an-interception-may-change). |
+| `packet_send(connection, state, packet, data)` | Sender en pakke pluginen har laget. Se [Sende pakker](#sending-packets). | Se nedenfor. |
+
+## Pakker serveren sender {#packets-the-server-sends}
+
+En krok for serverpakker ser hver pakke av sin type som Calcite sender på en tilkobling under status, konfigurering eller spill. Det omfatter svar, verdenen med chunker, entiteter, falske blokker og det Calcite sender på nytt når noe skjules eller vises. Bare det en plugin sender selv med `packet_send` eller `custom_payload_send`, går utenom krokene.
+
+Hver pakke går til alle aktiverte kroker for denne pakketypen på tilkoblingen som et `CALL_KIND_PACKET`-kall i tilkoblingens nettverksvirkeområde med abonnementet som mål. Kallene kjører på nettverkstråden under sending i samme rekkefølge som Calcite sender pakkene til tilkoblingen, uansett antall regiontråder. Krokene kjører etter prioritet og deretter i pluginenes innlastingsrekkefølge. Hver krok ser pakken slik den forrige etterlot den. Ved avbrudd forkastes pakken, og senere kroker ser den ikke. En krok med `PRIORITY_OBSERVE` ser pakken uten å kunne endre den. Det kallet sender, går ut rett etter pakken eller i stedet for den hvis kallet forkastet den.
+
+Først legges pluginenes falske blokker inn i pakken, så kjører krokene, og til slutt setter tilkoblingens [tilordning av register-ID-er](#registry-remapping) inn klientens ID-er. Krokene leser og skriver dermed serverens ID-er. Erstatninger på opptil 1 MiB sendes som angitt. Calcite leser dem ikke. Uleselig innhold kobler derfor fra klienten, som ved `packet_send`. Hvis tilordningen av register-ID-er på en tilkobling ikke kan lese en erstatning, sendes pakken slik den var før erstatningen. Serveren logger dette første gang hver krok gjør det.
+
+Alle kroker for serverpakker er i utgangspunktet på for alle tilkoblinger. `packet_intercept_for` slår en krok av eller på for alle eller én tilkobling, slik at pluginen bare trenger å fange opp pakker for aktuelle tilkoblinger. Fra et nettverkskall gjelder endringen pakker som sendes etter at kallet returnerer. Fra en region eller den globale instansen gjelder den fra starten av neste tick. Ved ny innlasting får hver krok innstillingen fra den nye versjonen for hver tilkobling.
+
+Calcite klargjør vanligvis chunker på andre tråder på forhånd. Hvis en krok for `level_chunk_with_light` er på for en tilkobling, klargjøres chunkene i stedet på nettverkstråden under sending. Da koster de mer å sende.
+
+### Dette kan en krok endre {#what-an-interception-may-change}
+
+Calcite beholder kontrollen over enkelte serverpakker eller beskytter feltene som både Calcite og klienten er avhengige av.
+
+| Pakker | Regler for oppfanging |
+| --- | --- |
+| `bundle_delimiter`, `start_configuration`, `chunk_batch_start` og `chunk_batch_finished` under spill og `finish_configuration` under konfigurering | `packet_intercept` feiler med `denied`. Pakkene rammer inn andre pakker eller flytter klienten til en annen tilstand. |
+| `pong_response` under status. `keep_alive`, `ping`, `registry_data`, `update_tags` og `update_enabled_features` under konfigurering. `keep_alive`, `ping`, `pong_response`, `login`, `respawn`, `player_position`, `set_chunk_cache_center`, `set_chunk_cache_radius`, `forget_level_chunk`, `block_changed_ack`, `set_held_slot`, `player_abilities`, `set_camera`, `commands`, `update_tags`, `game_event`, `player_chat`, `mount_screen_open`, `container_close`, `open_sign_editor`, `set_passengers` og `move_vehicle` under spill | Bare ved `PRIORITY_OBSERVE`. `packet_intercept` feiler med `denied` ved andre prioriteter. Serveren bruker pakkene til tidsmåling, venter på svar eller lagrer en kopi av opplysningene den sender. Avbrudd eller endringer ville gitt avvik i verden og dimensjon, spillerens posisjon, synsfelt, valgt plass, evner og kamera, blokkbekreftelser, kommandotreet, Calcites egne skjermbilder og kjøretøyet. Registre, tagger og funksjoner avgjør hvordan klienten leser alle påfølgende register-ID-er. En endring bryter signaturkjeden for `player_chat`. |
+| `select_known_packs` og `code_of_conduct` under konfigurering. `set_cursor_item`, `player_info_update`, `set_time`, `map_item_data`, `set_health`, `set_experience`, `container_set_data`, `player_rotation` og `player_look_at` under spill | `packet_cancel` feiler med `denied`. Serveren venter på svar fra klienten eller lagrer opplysningene den sender. |
+| `level_chunk_with_light` under spill | Kan ikke avbrytes. En erstatning må beholde chunkkoordinatene, som serveren registrerer som sendt. |
+| `resource_pack_push` under konfigurering | Kan ikke avbrytes. En erstatning må beholde pakkens UUID, som klienten bruker i svaret. |
+| `open_screen` og `container_set_content` under spill | Kan ikke avbrytes. En erstatning må beholde de to første feltene, beholder-ID-en og deretter menytypen eller tilstands-ID-en. Klienten sender dem tilbake ved hvert klikk. |
+| `container_set_slot` under spill | Kan ikke avbrytes. En erstatning må beholde beholder-ID-en, tilstands-ID-en og plassen. |
+| `set_player_inventory` og `player_combat_kill` under spill | Kan ikke avbrytes. En erstatning må beholde plassen eller spillerens entitets-ID. |
+| `boss_event` under spill | Kan ikke avbrytes. En erstatning må beholde linjens UUID og operasjonen. |
+| `set_player_team` og `set_objective` under spill | Kan ikke avbrytes. En erstatning må beholde navnet og metoden. |
+| `add_entity` under spill | En erstatning må beholde entitetens ID, UUID og type. |
+| `merchant_offers`, `update_recipes`, `recipe_book_add` og `recipe_book_remove` under spill | `packet_replace` feiler med `denied`. Klienten svarer med posisjoner i listene, som serveren leser mot sine egne lister. |
+
+Hvis en erstatning endrer et beskyttet felt, ignoreres den og pakken fortsetter uendret. Serveren logger dette første gang hver krok gjør det.
+
+### Budsjett {#budget}
+
+I hver tick deler pluginens kall for serverpakker et eget budsjett på størrelse med tickbudsjettet (`plugin-tick-budget-ms`). Det er atskilt fra andre kall, slik at krokene ikke kan bruke opp tiden til tickhåndtererne. Det teller CPU-tid med samme grense for faktisk tid som andre budsjetter. Se [Hva budsjettet måler](capabilities-and-budgets.md#what-a-budget-measures). Kallet som overskrider budsjettet, regnes som en kjørefeil. Resten av ticken hoppes pluginens kroker over og pakkene sendes uendret. Serveren logger dette første gang. Uansett hvor mange pakker som sendes i én tick, kan krokene til én plugin høyst forlenge ticken med tickbudsjettet eller grensen for faktisk tid, pluss ett kall. Nok feil (`plugin-fault-limit`, som standard 5 i løpet av 60 sekunder) deaktiverer pluginen og dermed krokene. Hvis et native kall bruker tiden i hostens kall, oppdages overskridelsen først når det returnerer. Se [Hvordan et kall stoppes](capabilities-and-budgets.md#how-a-call-is-stopped).
+
+## Sende pakker {#sending-packets}
+
+`packet_send(connection, state, packet, data)` sender klienten en pakke pluginen har laget. `packet` er ID-en i `state` i denne protokollversjonen, og `data` er innholdet uten lengde og ID. Calcite leser ikke innholdet. Innhold klienten ikke kan lese, kobler derfor fra klienten som andre ugyldige pakker. Pakken sendes sammen med Calcites egne pakker med samme komprimering og kryptering. Tilkoblingens tilordning av register-ID-er gjelder også her. Tre deler når klienten uendret. Det er partikler og lyd i `explode`, blokktilstanden i `add_entity` for en fallende blokk og verdiene i `container_set_data`.
+
+Fra et nettverkskall sendes pakken til samme tilkobling i gjeldende tilstand når kallet returnerer, i rekkefølge med kallets egendefinerte data. Fra en region eller den globale instansen sendes den til en tilkobling i spill via det aktive handlet fra `player_connection`. Et vellykket kall betyr at pakken står i kø. Nettverket sender den ved starten av neste tick eller forkaster den hvis tilkoblingen er borte eller har forlatt spilltilstanden.
+
+| Feil | Når |
+| --- | --- |
+| `unsupported` | `state` er pålogging. |
+| `bad_argument` | `state` har ingen pakke til klienten med den ID-en (håndtrykk og status har ingen her), eller innholdet overstiger 1 MiB. |
+| `denied` | Pakken er `bundle_delimiter` eller `start_configuration` under spill eller `finish_configuration` under konfigurering. Disse pakkene endrer hvordan klienten leser det som følger, så bare Calcite sender dem. |
+| `wrong_phase` | I nettverkskall samsvarer ikke `state` med tilkoblingens tilstand. Fra en region eller den globale instansen er `state` en annen tilstand enn spill. Gjelder også kall fra en leverandør av mob-KI. |
+| `stale_handle` | I et nettverkskall gjelder det en annen tilkobling. Fra en region eller den globale instansen gjelder det handlet for gjeldende tilkobling eller en spiller som har gått ut eller er på vei ut. |
+| `bad_handle` | `connection` er ikke et tilkoblingshandle. |
+| `budget_exceeded` | Endringene i kø for kallet overstiger 8 MiB. |
+
+## Kanaler for egendefinerte data {#custom-payload-channels}
+
+`channel_register(channel, states)` registrerer en kanal ved innlasting. Den er åpen i protokolltilstandene angitt i `states` med én bit per tilstand, som `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` eller `PROTOCOL_STATE_PLAY`. Calcite annonserer åpne kanaler under konfigurering og spill til hver klient i `minecraft:register` når den går inn i tilstanden. Calcite lagrer kanalene hver klient annonserer, opptil 256 kanaler på høyst 128 byte hver.
+
+Data klienten sender på pluginens kanal i en tilstand der kanalen er åpen, kommer som et `CALL_KIND_MESSAGE`-kall i nettverkets virkeområde med dataene som inndata. Mens pluginens egen konfigurasjonsoppgave kjører, går de i stedet til oppgaven (se nedenfor). Data på kanaler ingen har registrert, forkastes som i vanilla.
+
+Under pålogging sendes data fra pluginen som en påloggingsforespørsel. Klientens svar kommer som et meldingskall på samme kanal med tomme inndata hvis klienten ikke forsto forespørselen.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `channel_register(channel, states)` | Registrerer en kanal ved innlasting. Navn uten navnerom får `minecraft:`. Gjentatt registrering av samme kanal med samme tilstander har ingen virkning. | `bad_argument` ved ugyldig ID med navnerom, ingen tilstander eller en annen tilstand enn pålogging, konfigurering eller spill. `conflict` for en annen plugins kanal, samme kanal med andre tilstander, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` og `velocity:player_info`. `wrong_phase` etter innlasting. |
+| `custom_payload_send(connection, channel, payload)` | Sender data på en av pluginens kanaler. I et nettverkskall sendes dataene når kallet returnerer. | `bad_argument` ved mer enn 1 MiB. `not_found` for en uregistrert kanal. `denied` for en annen plugins kanal. I et nettverkskall gir en kanal som er lukket i gjeldende tilstand, `wrong_phase` og en annen tilkobling gir `stale_handle`. |
+| `connection_player(connection)` | Spilleren på gjeldende tilkobling under spill, for eksempel den som sendte dataene. | `wrong_phase` utenfor spill. `stale_handle` for en annen tilkobling. |
+
+Fra en region eller den globale instansen betyr et vellykket kall at dataene står i kø. Nettverket sender dem etter kallet eller forkaster dem hvis tilkoblingen er borte, kanalen er lukket i gjeldende tilstand eller klienten ikke har annonsert kanalen under spill. Kallene krever tilkoblingens aktive handle, som `player_connection` gir for en pålogget spiller. Handlet for gjeldende tilkobling gir `stale_handle` her.
+
+Et nettverkskall har ikke tilgang til verdenen. For å bruke dataene i spillet henter håndtereren avsenderen med `connection_player` og sender en melding til spillerens region med `message_send`. Se [Oppgaver og meldinger](tasks-and-messages.md). Meldingen sendes bare hvis kallet lykkes, og regionen mottar den ved neste barriere. Bruk NBT-dataene og kanalen til en `@message`-struktur som i `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
+
+## Konfigurasjonsoppgaver {#configuration-tasks}
+
+`config_task_register(name)` registrerer en oppgave ved innlasting. Hver tilkobling setter pluginoppgavene i kø når konfigureringen starter og kjører dem i registreringsrekkefølge når serverens registre er synkronisert med klienten. Konfigureringen avsluttes først når alle oppgavene er ferdige.
+
+En oppgave starter som et `CALL_KIND_CONFIG_TASK`-kall i nettverkets virkeområde med oppgavens handle som mål. Inndataene er kanalene klienten har annonsert så langt, atskilt med NUL-byte. Oppgaven kan fullføres i det kallet eller vente på klienten. Mens den venter, kommer hver sending fra klienten på en av pluginens kanaler til oppgaven som et nytt kall. Inndataene er kanalnavnet som en protokollstreng (lengden som VarInt og deretter UTF-8) etterfulgt av dataene.
+
+Hvis oppgaven ikke fullføres innen 30 sekunder eller pluginen deaktiveres mens oppgaven venter, kobles klienten fra med standardmeldingen i vanilla om inkompatibel klient.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `config_task_register(name)` | Registrerer en oppgave ved innlasting og returnerer handlet. Navn uten navnerom får pluginens ID som navnerom. | `bad_argument` ved navn i et annet navnerom eller ugyldig ID. `conflict` hvis navnet er i bruk. `wrong_phase` etter innlasting. |
+| `config_task_finish(connection, task, accept, reason)` | Fullfører oppgaven for tilkoblingen. `accept` lar konfigureringen gå videre til neste oppgave. Ellers kobles klienten fra med `reason`, en NBT-tekstkomponent, eller standardmeldingen i vanilla om inkompatibel klient hvis `reason` er tom. | `bad_handle` hvis `connection` eller `task` er et handle av feil type. `wrong_phase` utenfor oppgavens eget kall, for andre oppgaver enn den kallet gjelder eller ved ny fullføring i samme kall. `stale_handle` for en annen tilkobling. `budget_exceeded` når endringene i kø for kallet overstiger 8 MiB. |
+
+## Tilordning av register-ID-er {#registry-remapping}
+
+En klient med mods som legger til registeroppføringer, kan nummerere dem annerledes enn serveren. `registry_remap(connection, registry, mapping)` forteller Calcite hvordan klienten på den tilkoblingen nummererer ett register. Deretter oversettes ID-ene serveren sender til klienten. `mapping` er par av `u32`-verdier i little-endian-format med serverens ID først og deretter klientens. ID-er som ikke er oppført, sendes uendret. En tom tilordning fjerner tilkoblingens tilordning for registeret.
+
+| Kall | Virkning | Mulige feil |
+| --- | --- | --- |
+| `registry_remap(connection, registry, mapping)` | Tilordner nye nettverks-ID-er i et register for én tilkobling. Fungerer i alle nettverkskall unntatt pakkekall. | `bad_argument` for et ukjent register, en lengde som ikke er delelig med 8, en gjentatt server-ID, to server-ID-er tilordnet samme klient-ID, en klient-ID utenfor området eller et datadrevet register der parene ikke bytter ID-er seg imellom. For blokker gis også `bad_argument` for en ID som ikke viser til en blokk, en annen blokk enn luft tilordnet luft (0) eller en blokk tilordnet en med et annet antall tilstander, med mindre blokkene bytter ID-er i en syklus. `wrong_phase` i et pakkekall. `stale_handle` for en annen tilkobling. |
+
+Se [nettverk](../../../../../docs/plugins/api/net.md).

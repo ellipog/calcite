@@ -276,8 +276,9 @@ export interface Sample {
 export function samples(locale: Locale = DEFAULT_LOCALE): Sample[] {
 	const index = readLocalized('plugins/samples/README.md', locale);
 	return [...index.matchAll(/^\| ([^|]+) \| ([^|]+) \| \[`([^`]+)`\]\(([^)]+)\) \|$/gm)].map((m) => {
-		const path = posix.join('plugins/samples', m[4]);
-		return { id: posix.basename(m[4], '.calx'), name: m[1].trim(), stresses: m[2].trim(), path, code: read(path) };
+		// The label is relative to plugins/samples. The link can be relative to a translated README.
+		const path = posix.join('plugins/samples', m[3]);
+		return { id: posix.basename(path, '.calx'), name: m[1].trim(), stresses: m[2].trim(), path, code: read(path) };
 	});
 }
 

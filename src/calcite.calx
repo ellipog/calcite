@@ -87,7 +87,7 @@ import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_anti_xray_fake_ores_bad, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
-import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
+import server.i18n.{log_local_identity_inactive, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
 import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, restart_after_wait, restart_way, rollback_binary, run_wasm_upgrade_probe, settle_update}
 import server.i18n.{updater_restart_busy}
@@ -2523,6 +2523,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
     }
     if plugins_held { link.keep_boot_plugins_held() }
+    // Replaying a handoff doesn't pass --handoff on this command line.
+    let direct = not adopting and not link.has_adoption and flag(arguments, "--gate-socket") == none
+    let local_identity = config.local_identity_for(props.online_mode, props.server_ip, direct)
+    if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
+        out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
+    }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
     var plugins = if (prewarming and not warming_plugins) or plugins_held {
         var host = PluginHost.empty()
@@ -2535,6 +2541,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
+        plugin_config.local_identity_provider = local_identity.copy()
         if folder != none or replaying != none {
             plugin_config.configure_dynamic_worlds()
         }
@@ -2988,6 +2995,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         rate_limit: props.rate_limit,
         login_throttle: config.login_throttle,
         plugin_auth_timeout_ticks: config.plugin_auth_timeout_ticks,
+        local_identity_provider: local_identity.copy(),
+        local_identity_chat_tag: config.local_identity_chat_tag,
         restart_transfer_address: config.restart_transfer_address.copy(),
         allowed_connection_ids: props.allowed_connection_ids.copy(),
         key_rotation_period_seconds: props.key_rotation_period_seconds,
@@ -3986,6 +3995,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
         network.set_clock(unsafe { Timestamp.now() })
+        var need_flush = false
         for e in events {
             if let Event.Datagram(u) = e {
                 if serve_query(mut query, u, network, now) {
@@ -3995,7 +4005,13 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if restarter.takes(net, e) {
                 continue
             }
-            _ = network.handle(e, now)
+            let (_, nf) = network.handle_batched(e, now)
+            if nf {
+                need_flush = true
+            }
+        }
+        if need_flush {
+            network.flush_handled()
         }
         // Every stop signal that came is taken, so one that comes while the server is stopping
         // waits for nothing and changes nothing: the saves run to their end (CAL-571). SIGUSR2
@@ -4014,6 +4030,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
         }
         var ticked = false
+        var ran_console = false
         var tick_sprint_id: u64 = 0
         if not network.stopping() {
             // The clients the gate offered, new or held through a crash (CAL-1041, CAL-1042).
@@ -4031,6 +4048,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
             }
             while let input = console.next() {
+                ran_console = true
                 match input {
                     ConsoleInput.Line(line) => network.command(line),
                     ConsoleInput.Halt => network.halt(),
@@ -4425,7 +4443,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // In the language a `calcite language` the tick ran set, stopping too, so a stop that
         // came after it in the tick shows its lines, a store's too, in it (CAL-1828).
-        if let new_loc = network.log_to(mut out) {
+        let flush_logs_now = ticked or network.stopping() or not network.ready() or deep_idle or rcon != none or bar != none or signalled or not handed_input.is_empty() or ran_console or out.buffered_stdout_len() >= 4096usize
+        if let new_loc = network.log_to_with(mut out, flush_logs_now) {
             updater_locale(mut updater, new_loc)
         }
         record(mut network, mut recorder)

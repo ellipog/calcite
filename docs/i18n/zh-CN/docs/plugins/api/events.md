@@ -613,6 +613,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | 否 | `core` |
 
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | 否 | 启动时的 Java 版 TCP 端口。只有端口已确定且配置的本地身份验证提供程序已启用时才会提供此字段。 可选。 |
+
 ## server_stopping
 
 服务器即将停止，尚未执行保存。
@@ -820,3 +824,55 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 游戏阶段的玩家。 可选。 |
 | `pack` | `str` | 否 | 带连字符的资源包 UUID。 |
 | `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | 否 | 客户端报告的状态。 |
+
+## player_break_check
+
+玩家即将挖掉一个方块。取消此事件可在方块被移除、工具受损、掉落物生成或发放进度奖励之前阻止破坏。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `state` | `u32` | 否 | 挖掘前方块状态的运行时 ID。 |
+| `op` | `i64` | 否 | 本次服务器会话中的操作编号。 |
+| `origin` | `i64` | 否 | 直接破坏方块的操作编号。直接破坏时等于 `op`。 |
+| `secondary` | `bool` | 否 | 此次破坏是否由插件请求。 |
+
+## player_mined
+
+生存模式下的玩家成功采集了一个方块。只有玩家的直接破坏才能发起新一轮请求。需要 `mine_as_player`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `state` | `u32` | 否 | 挖掘前方块状态的运行时 ID。 |
+| `op` | `i64` | 否 | 本次服务器会话中的操作编号。 |
+| `origin` | `i64` | 否 | 直接破坏方块的操作编号。直接破坏时等于 `op`。 |
+| `secondary` | `bool` | 否 | 此次破坏是否由插件请求。 |
+
+## player_break_result
+
+`try_break_as_player` 的结果。仅发送给提出请求且仍启用的插件。需要 `mine_as_player`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 请求编号。 |
+| `origin` | `i64` | 否 | 最初直接破坏方块的操作编号。 |
+| `op` | `i64` | 否 | 此次破坏尝试的操作编号。若在破坏检查前被拒绝，则为零。 |
+| `pos` | `block_pos` | 否 | 请求挖掘的方块。 |
+| `reason` | `str` | 否 | 成功时为 `mined`。否则为 `denied`、`offline`、`interrupted`、`wrong_world`、`wrong_region`、`out_of_reach`、`unloaded`、`stale`、`tool_changed` 或 `not_harvestable`。 |

@@ -9,6 +9,151 @@ module world.biome_palette
 
 import std.palette.{BitStorage, Error, Packed}
 
+@inline
+fn spread_1to2(v: u64) -> u64 {
+    var x = (v | (v << 16)) & 0x0000FFFF0000FFFFu64
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FFu64
+    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0Fu64
+    x = (x | (x << 2)) & 0x3333333333333333u64
+    return (x | (x << 1)) & 0x5555555555555555u64
+}
+
+unsafe fn pack_biomes_4096(
+    vp: *const u32, first: u32, registry: u32,
+    pal_out: *u32, longs_out: *i64, out_nlongs: *i32
+) -> i32 {
+    var pal: [u32; 16] = [0u32; 16]
+    pal[0usize] = first
+    var k: i32 = 1
+    var last = first
+    let vp0_scan = u32x8.splat(first)
+    var vp1_scan = vp0_scan
+    var vlast = vp0_scan
+    unsafe {
+        var i = 0usize
+        while i < 4096usize {
+            let v = u32x8.load(vp.add(i))
+            let m = if k == 2 { v.eq(vp0_scan) | v.eq(vp1_scan) } else { v.eq(vlast) }
+            if m.all() {
+                i += 8usize
+                continue
+            }
+            for j in 0usize..8usize {
+                let x = vp.read_at(i + j)
+                if x != last {
+                    last = x
+                    var found = false
+                    for p in 0usize..usize.wrap(k) {
+                        if pal[p] == x {
+                            found = true
+                            break
+                        }
+                    }
+                    if not found {
+                        if x >= registry {
+                            return -2
+                        }
+                        if k < 16 {
+                            pal[usize.wrap(k)] = x
+                            k += 1
+                            if k == 2 {
+                                vp1_scan = u32x8.splat(x)
+                            }
+                        } else {
+                            return -1
+                        }
+                    }
+                }
+            }
+            vlast = u32x8.splat(last)
+            i += 8usize
+        }
+        for p in 0usize..usize.wrap(k) {
+            pal_out.write_at(p, pal[p])
+        }
+        if k == 1 {
+            out_nlongs.write(0)
+            return 1
+        }
+        if k == 2 {
+            let vp0 = u32x8.splat(pal[0usize])
+            for wi in 0usize..64usize {
+                let b = vp.add(wi << 6)
+                let m0 = u64(u32x8.load(b).ne(vp0).movemask())
+                let m1 = u64(u32x8.load(b.add(8usize)).ne(vp0).movemask())
+                let m2 = u64(u32x8.load(b.add(16usize)).ne(vp0).movemask())
+                let m3 = u64(u32x8.load(b.add(24usize)).ne(vp0).movemask())
+                let m4 = u64(u32x8.load(b.add(32usize)).ne(vp0).movemask())
+                let m5 = u64(u32x8.load(b.add(40usize)).ne(vp0).movemask())
+                let m6 = u64(u32x8.load(b.add(48usize)).ne(vp0).movemask())
+                let m7 = u64(u32x8.load(b.add(56usize)).ne(vp0).movemask())
+                longs_out.write_at(wi, i64.wrap(m0 | (m1 << 8) | (m2 << 16) | (m3 << 24) | (m4 << 32) | (m5 << 40) | (m6 << 48) | (m7 << 56)))
+            }
+            out_nlongs.write(64)
+            return 2
+        }
+        if k <= 4 {
+            let vp0 = u32x8.splat(pal[0usize])
+            let vp1 = u32x8.splat(pal[1usize])
+            let vp2 = u32x8.splat(pal[2usize])
+            for wi in 0usize..128usize {
+                let b = vp.add(wi << 5)
+                var b0 = 0u32
+                var b1 = 0u32
+                for g in 0usize..4usize {
+                    let v = u32x8.load(b.add(g << 3))
+                    let e0 = v.eq(vp0)
+                    let e1 = v.eq(vp1)
+                    let e2 = v.eq(vp2)
+                    let m_bit0 = (~(e0 | e2).movemask()) & 0xFFu32
+                    let m_bit1 = (~(e0 | e1).movemask()) & 0xFFu32
+                    b0 |= m_bit0 << u32.wrap(g << 3)
+                    b1 |= m_bit1 << u32.wrap(g << 3)
+                }
+                longs_out.write_at(wi, i64.wrap(spread_1to2(u64(b0)) | (spread_1to2(u64(b1)) << 1)))
+            }
+            out_nlongs.write(128)
+            return k
+        }
+        let bits = if k <= 8 { 3u32 } else { 4u32 }
+        let per = if k <= 8 { 21 } else { 16 }
+        var out_i = 0usize
+        var w = 0u64
+        var shift = 0u32
+        var put = 0
+        var id = 0u32
+        last = first
+        for idx in 0usize..4096usize {
+            let v = vp.read_at(idx)
+            if v != last {
+                last = v
+                for j in 0usize..usize.wrap(k) {
+                    if pal[j] == v {
+                        id = u32.wrap(j)
+                        break
+                    }
+                }
+            }
+            w |= u64(id) << shift
+            shift += bits
+            put += 1
+            if put == per {
+                longs_out.write_at(out_i, i64.wrap(w))
+                out_i += 1usize
+                w = 0u64
+                shift = 0u32
+                put = 0
+            }
+        }
+        if put > 0 {
+            longs_out.write_at(out_i, i64.wrap(w))
+            out_i += 1usize
+        }
+        out_nlongs.write(i32.wrap(out_i))
+        return k
+    }
+}
+
 /// Number of biome entries in one 16 × 16 × 16 section.
 pub const BIOME_ENTRIES: usize = 4096
 /// Bits per section axis (`1 << 4 = 16`).
@@ -125,6 +270,132 @@ struct BiomeConfig {
     stored: i32
 }
 
+/// Non-copying packed bit storage for 4,096 biome entries (`SimpleBitStorage`), exposing raw
+/// `data.as_ptr()` directly without copying longs.
+struct BiomeBits {
+    data: List<i64>
+    divide_mul: u32
+    mask: u32
+    width: u8
+    per_long: u8
+}
+
+impl BiomeBits {
+    fn new(bits: i32) -> BiomeBits {
+        if bits == 0 {
+            return BiomeBits { data: [], divide_mul: 0u32, mask: 0u32, width: 0u8, per_long: 0u8 }
+        }
+        let per_long = usize.wrap(64 / bits)
+        let n_longs = (BIOME_ENTRIES + per_long - 1usize) / per_long
+        return BiomeBits {
+            data: [0i64; n_longs],
+            divide_mul: u32.wrap((1u64 << 32) / u64(per_long) + 1u64),
+            mask: u32.wrap((1u64 << bits) - 1u64),
+            width: u8.wrap(bits),
+            per_long: u8.wrap(per_long),
+        }
+    }
+
+    fn of_longs(bits: i32, data: own List<i64>) -> BiomeBits {
+        if bits == 0 {
+            return BiomeBits { data: [], divide_mul: 0u32, mask: 0u32, width: 0u8, per_long: 0u8 }
+        }
+        let per_long = usize.wrap(64 / bits)
+        return BiomeBits {
+            data: data,
+            divide_mul: u32.wrap((1u64 << 32) / u64(per_long) + 1u64),
+            mask: u32.wrap((1u64 << bits) - 1u64),
+            width: u8.wrap(bits),
+            per_long: u8.wrap(per_long),
+        }
+    }
+
+    fn bits(self) -> i32 {
+        return i32(self.width)
+    }
+
+    fn get(self, i: usize) -> u32 {
+        if self.width == 0u8 {
+            return 0u32
+        }
+        let per = usize(self.per_long)
+        let cell = usize.wrap((u64(i) * u64(self.divide_mul)) >> 32)
+        let shift = i32.wrap((i - cell * per) * usize(self.width))
+        return u32.wrap(self.data[cell] >>> shift) & self.mask
+    }
+
+    fn set(mut self, i: usize, v: u32) {
+        if self.width == 0u8 {
+            return
+        }
+        let per = usize(self.per_long)
+        let cell = usize.wrap((u64(i) * u64(self.divide_mul)) >> 32)
+        let shift = i32.wrap((i - cell * per) * usize(self.width))
+        let m = i64(self.mask) << shift
+        self.data[cell] = (self.data[cell] & ~m) | (i64(v & self.mask) << shift)
+    }
+
+    fn get_and_set(mut self, i: usize, v: u32) -> u32 {
+        if self.width == 0u8 {
+            return 0u32
+        }
+        let per = usize(self.per_long)
+        let cell = usize.wrap((u64(i) * u64(self.divide_mul)) >> 32)
+        let shift = i32.wrap((i - cell * per) * usize(self.width))
+        let old_w = self.data[cell]
+        let old = u32.wrap(old_w >>> shift) & self.mask
+        let m = i64(self.mask) << shift
+        self.data[cell] = (old_w & ~m) | (i64(v & self.mask) << shift)
+        return old
+    }
+
+    fn fill(mut self, v: u32) {
+        if self.width == 0u8 {
+            return
+        }
+        let w = i32(self.width)
+        let each = usize(self.per_long)
+        var word: i64 = 0
+        var shift = 0
+        for _ in 0usize..each {
+            word |= i64(v & self.mask) << shift
+            shift += w
+        }
+        for k in 0usize..self.data.len() {
+            self.data[k] = word
+        }
+    }
+
+    fn values(self) -> List<u32> {
+        var out = List<u32>()
+        out.reserve(BIOME_ENTRIES)
+        if self.width == 0u8 {
+            for _ in 0usize..BIOME_ENTRIES {
+                out.push(0u32)
+            }
+            return out
+        }
+        let w = i32(self.width)
+        let mask = i64(self.mask)
+        let each = usize(self.per_long)
+        var i: usize = 0
+        for word in self.data {
+            var x = word
+            let end = (i + each).min(BIOME_ENTRIES)
+            while i < end {
+                out.push(u32.wrap(x & mask))
+                x = x >>> w
+                i += 1
+            }
+        }
+        return out
+    }
+
+    fn longs(self) -> List<i64> {
+        return self.data.copy()
+    }
+}
+
 /// Internal multi-biome 16 × 16 × 16 container, boxed inside `BiomeContainer` so uniform
 /// single-biome sections take zero heap allocations.
 struct MultiBiomes {
@@ -133,7 +404,7 @@ struct MultiBiomes {
     global: bool
     compact: bool = false
     palette: BiomePalette
-    storage: BitStorage
+    storage: BiomeBits
 }
 
 impl MultiBiomes {
@@ -155,7 +426,7 @@ impl MultiBiomes {
             global: false,
             compact: true,
             palette: palette,
-            storage: BitStorage.new(0, BIOME_ENTRIES),
+            storage: BiomeBits.new(0),
         }
     }
 
@@ -173,132 +444,50 @@ impl MultiBiomes {
         if first >= registry {
             panic("{first} is past the end of a biome registry of {registry}")
         }
-        // Fast path when values[0] == first and at most 16 distinct biomes occur (bits <= 4,
+        // Fast AVX2 path when values[0] == first and at most 16 distinct biomes occur (bits <= 4,
         // >99% of mixed sections): exact first-appearance palette order, zero relist, zero hash.
         if values[0] == first {
             var pal: [u32; 16] = [0u32; 16]
-            pal[0] = first
-            var k: usize = 1
-            var last = first
-            var fits = true
-            unsafe {
-                let vp = values.as_ptr()
+            var nlongs_i: [i32; 1] = [0]
+            var longs_buf: [i64; 256] = [0i64; 256]
+            let k_i = unsafe {
+                pack_biomes_4096(
+                    values.as_ptr(), first, registry,
+                    pal.as_mut_ptr(), longs_buf.as_mut_ptr(), nlongs_i.as_mut_ptr()
+                )
+            }
+            if k_i == -2 {
+                // Find the offending value to produce the exact panic message.
                 for i in 1usize..BIOME_ENTRIES {
-                    let v = vp.add(i).read()
-                    if v != last {
-                        last = v
-                        var found = false
-                        for j in 0usize..k {
-                            if pal[j] == v {
-                                found = true
-                                break
-                            }
-                        }
-                        if not found {
-                            if v >= registry {
-                                panic("{v} is past the end of a biome registry of {registry}")
-                            }
-                            if k < 16usize {
-                                pal[k] = v
-                                k += 1usize
-                            } else {
-                                fits = false
-                                break
-                            }
-                        }
+                    let v = values[i]
+                    if v >= registry {
+                        panic("{v} is past the end of a biome registry of {registry}")
                     }
                 }
             }
-            if fits {
-                if k == 1usize {
+            if k_i >= 1 {
+                if k_i == 1 {
                     return MultiBiomes.new(first, registry)
                 }
+                let k = usize.wrap(k_i)
                 let bits = ceil_log2(k)
                 var entries = List<u32>()
                 entries.reserve(k)
                 for j in 0usize..k {
                     entries.push(pal[j])
                 }
-                let per = usize.wrap(64 / bits)
-                let nlongs = (BIOME_ENTRIES + per - 1usize) / per
+                let nlongs = usize.wrap(nlongs_i[0])
                 var data = List<i64>()
                 data.reserve(nlongs)
                 unsafe {
-                    let vp = values.as_ptr()
-                    let dp = data.as_mut_ptr()
-                    if bits == 1 {
-                        let p0 = pal[0]
-                        for wi in 0usize..64usize {
-                            let base = wi << 6
-                            var w: u64 = 0u64
-                            for b in 0usize..64usize {
-                                if vp.add(base + b).read() != p0 {
-                                    w = w | (1u64 << u64(b))
-                                }
-                            }
-                            dp.add(wi).write(i64.wrap(w))
-                        }
-                        data.set_len(64usize)
-                    } else if bits == 2 {
-                        let p0 = pal[0]
-                        let p1 = pal[1]
-                        let p2 = pal[2]
-                        for wi in 0usize..128usize {
-                            let base = wi << 5
-                            var w: u64 = 0u64
-                            for b in 0usize..32usize {
-                                let v = vp.add(base + b).read()
-                                let id: u64 = if v == p0 {
-                                    0u64
-                                } else if v == p1 {
-                                    1u64
-                                } else if v == p2 {
-                                    2u64
-                                } else {
-                                    3u64
-                                }
-                                w = w | (id << u64(b << 1))
-                            }
-                            dp.add(wi).write(i64.wrap(w))
-                        }
-                        data.set_len(128usize)
-                    } else {
-                        var out_i: usize = 0
-                        var w: i64 = 0
-                        var shift = 0
-                        var put: usize = 0
-                        var id: u32 = 0
-                        last = first
-                        for i in 0usize..BIOME_ENTRIES {
-                            let v = vp.add(i).read()
-                            if v != last {
-                                last = v
-                                for j in 0usize..k {
-                                    if pal[j] == v {
-                                        id = u32.wrap(j)
-                                        break
-                                    }
-                                }
-                            }
-                            w |= i64(id) << shift
-                            shift += bits
-                            put += 1usize
-                            if put == per {
-                                dp.add(out_i).write(w)
-                                out_i += 1usize
-                                w = 0
-                                shift = 0
-                                put = 0usize
-                            }
-                        }
-                        if put > 0usize {
-                            dp.add(out_i).write(w)
-                            out_i += 1usize
-                        }
-                        data.set_len(out_i)
+                    let dst = data.as_mut_ptr()
+                    let src = longs_buf.as_ptr()
+                    for j in 0usize..nlongs {
+                        dst.add(j).write(src.add(j).read())
                     }
+                    data.set_len(nlongs)
                 }
-                let storage = BitStorage.from_longs(bits, BIOME_ENTRIES, data)!
+                let storage = BiomeBits.of_longs(bits, data)
                 return MultiBiomes {
                     registry: registry,
                     global_bits: u8.wrap(ceil_log2(usize(registry))),
@@ -342,7 +531,7 @@ impl MultiBiomes {
                 }
                 i += 1
             }
-            c.storage = BitStorage.from_longs(bits, BIOME_ENTRIES, packed_longs(bits, values))!
+            c.storage = BiomeBits.of_longs(bits, packed_longs(bits, values))
             return c
         }
         let per = usize.wrap(64 / bits)
@@ -376,7 +565,7 @@ impl MultiBiomes {
         if put > 0 {
             data.push(w)
         }
-        c.storage = BitStorage.from_longs(bits, BIOME_ENTRIES, data)!
+        c.storage = BiomeBits.of_longs(bits, data)
         return c
     }
 
@@ -398,7 +587,7 @@ impl MultiBiomes {
         self.global = false
         self.compact = true
         self.palette = palette
-        self.storage = BitStorage.new(0, BIOME_ENTRIES)
+        self.storage = BiomeBits.new(0)
     }
 
     /// Sets every entry in `[x0..=x1, y0..=y1, z0..=z1]` to `value`. Fast-paths full-section fills.
@@ -644,10 +833,11 @@ impl MultiBiomes {
             longs.push(w)
             pos += 8
         }
-        let storage = match BitStorage.from_longs(config.memory, BIOME_ENTRIES, longs) {
+        let storage_chk = match BitStorage.from_longs(config.memory, BIOME_ENTRIES, longs) {
             ok(s) => s,
             err(_) => fail String("invalid biome storage length"),
         }
+        let storage = BiomeBits.of_longs(config.memory, storage_chk.into_longs())
         let vals = storage.values()
         if config.global {
             for i in 0usize..BIOME_ENTRIES {
@@ -793,7 +983,7 @@ impl MultiBiomes {
                 global_bits: u8.wrap(global_bits),
                 global: false,
                 palette: palette,
-                storage: stored,
+                storage: BiomeBits.of_longs(config.memory, stored.into_longs()),
             }
         }
         var mapped = List<u32>()
@@ -801,7 +991,7 @@ impl MultiBiomes {
         for i in 0usize..BIOME_ENTRIES {
             mapped.push(p.palette[usize(values[i])])
         }
-        let storage = BitStorage.from_longs(config.memory, BIOME_ENTRIES, packed_longs(config.memory, mapped))!
+        let storage = BiomeBits.of_longs(config.memory, packed_longs(config.memory, mapped))
         return MultiBiomes {
             registry: registry,
             global_bits: u8.wrap(global_bits),
@@ -849,7 +1039,7 @@ impl MultiBiomes {
     fn resize(mut self, bits: i32) {
         let config = config_for(i32(self.global_bits), bits)
         var palette = BiomePalette.new(if config.global { 0 } else { config.memory })
-        var storage = BitStorage.new(config.memory, BIOME_ENTRIES)
+        var storage = BiomeBits.new(config.memory)
         if not self.global and self.palette.entries.len() == 1 {
             let v = self.palette.entries[0]
             storage.fill(if config.global { v } else { palette.add(v) })
@@ -996,23 +1186,90 @@ impl BiomeContainer {
             panic("{first} is past the end of a biome registry of {registry}")
         }
         if values[0] == first {
-            var all_same = true
-            for i in 1usize..BIOME_ENTRIES {
-                if values[i] != first {
-                    all_same = false
-                    break
-                }
-            }
-            if all_same {
-                return BiomeContainer {
-                    registry: registry,
-                    single: first,
-                    single_compact: true,
-                    multi: none,
-                }
+            var pal: [u32; 16] = [0u32; 16]
+            var longs_buf: [i64; 256] = [0i64; 256]
+            let fast = unsafe { BiomeContainer.try_pack_4096(first, registry, values.as_ptr(), pal.as_mut_ptr(), longs_buf.as_mut_ptr()) }
+            if let f = fast {
+                return f
             }
         }
         return BiomeContainer.wrap(MultiBiomes.from_values(first, registry, values))
+    }
+
+    @track_caller
+    pub unsafe fn from_values_scratch(first: u32, registry: u32, vp: *const u32, pal: *u32, longs_buf: *i64) -> BiomeContainer {
+        if registry == 0 {
+            panic("a biome registry needs at least one value")
+        }
+        if first >= registry {
+            panic("{first} is past the end of a biome registry of {registry}")
+        }
+        if unsafe { vp.read() } == first {
+            let fast = unsafe { BiomeContainer.try_pack_4096(first, registry, vp, pal, longs_buf) }
+            if let f = fast {
+                return f
+            }
+        }
+        var values = List<u32>()
+        values.reserve(BIOME_ENTRIES)
+        unsafe {
+            let dst = values.as_mut_ptr()
+            for i in 0usize..BIOME_ENTRIES {
+                dst.add(i).write(vp.add(i).read())
+            }
+            values.set_len(BIOME_ENTRIES)
+        }
+        return BiomeContainer.wrap(MultiBiomes.from_values(first, registry, values))
+    }
+
+    unsafe fn try_pack_4096(first: u32, registry: u32, vp: *const u32, pal: *u32, longs_buf: *i64) -> BiomeContainer? {
+        var nlongs_i: [i32; 1] = [0]
+        let k_i = unsafe { pack_biomes_4096(vp, first, registry, pal, longs_buf, nlongs_i.as_mut_ptr()) }
+        if k_i == -2 {
+            for i in 1usize..BIOME_ENTRIES {
+                let v = unsafe { vp.add(i).read() }
+                if v >= registry {
+                    panic("{v} is past the end of a biome registry of {registry}")
+                }
+            }
+        }
+        if k_i == 1 {
+            return some(BiomeContainer {
+                registry: registry,
+                single: first,
+                single_compact: true,
+                multi: none,
+            })
+        }
+        if k_i >= 2 {
+            let k = usize.wrap(k_i)
+            let bits = ceil_log2(k)
+            var entries = List<u32>()
+            entries.reserve(k)
+            for j in 0usize..k {
+                entries.push(unsafe { pal.add(j).read() })
+            }
+            let nlongs = usize.wrap(nlongs_i[0])
+            var data = List<i64>()
+            data.reserve(nlongs)
+            unsafe {
+                let dst = data.as_mut_ptr()
+                for j in 0usize..nlongs {
+                    dst.add(j).write(longs_buf.add(j).read())
+                }
+                data.set_len(nlongs)
+            }
+            let storage = BiomeBits.of_longs(bits, data)
+            return some(BiomeContainer.wrap(MultiBiomes {
+                registry: registry,
+                global_bits: u8.wrap(ceil_log2(usize(registry))),
+                global: false,
+                compact: true,
+                palette: BiomePalette { entries: entries, slots: [], shift: 0 },
+                storage: storage,
+            }))
+        }
+        return none
     }
 
     pub fn recreate(self) -> BiomeContainer {
@@ -1063,6 +1320,32 @@ impl BiomeContainer {
         return [self.single]
     }
 
+    /// Biome ID if the entire 16x16x16 section holds one biome; -1 if mixed.
+    pub fn single_biome(self) -> i32 {
+        if let m = self.multi {
+            if not m.value.global and m.value.storage.bits() == 0 {
+                return i32.wrap(m.value.palette.entries[0])
+            }
+            return -1
+        }
+        return i32.wrap(self.single)
+    }
+
+    /// Raw C descriptor for fast column biome lookup: `(bits, single_or_global, longs_addr, pal_addr)`.
+    pub fn c_desc(self) -> (i32, i32, usize, usize) {
+        if let m = self.multi {
+            let bits = m.value.storage.bits()
+            if bits == 0 {
+                return (0, i32.wrap(m.value.palette.entries[0]), 0usize, 0usize)
+            }
+            let is_g = if m.value.global { 1 } else { 0 }
+            let lp = unsafe { (m.value.storage.data.as_ptr()).addr() }
+            let pp = if m.value.global { 0usize } else { unsafe { (m.value.palette.entries.as_ptr()).addr() } }
+            return (bits, is_g, lp, pp)
+        }
+        return (0, i32.wrap(self.single), 0usize, 0usize)
+    }
+
     @track_caller
     pub fn get(self, x: i32, y: i32, z: i32) -> u32 {
         let i = biome_index(x, y, z)
@@ -1070,6 +1353,51 @@ impl BiomeContainer {
             return m.value.get_at(i)
         }
         return self.single
+    }
+
+    pub fn fill_col_y(self, x: i32, z: i32, y0: i32, y1: i32, dst: mut List<i32>, dst_off: usize) {
+        if let m = self.multi {
+            if m.value.storage.bits() == 0 {
+                let bv = i32.wrap(m.value.palette.entries[0])
+                unsafe {
+                    let dp = dst.as_mut_ptr().add(dst_off)
+                    var k: usize = 0
+                    var y = y0
+                    while y <= y1 {
+                        dp.add(k).write(bv)
+                        y += 1
+                        k += 1usize
+                    }
+                }
+                return
+            }
+            let xz_off = usize.wrap((z << 4) | x)
+            let is_global = m.value.global
+            unsafe {
+                let dp = dst.as_mut_ptr().add(dst_off)
+                var k: usize = 0
+                var y = y0
+                while y <= y1 {
+                    let id = m.value.storage.get((usize.wrap(y) << 8) | xz_off)
+                    let bv = if is_global { i32.wrap(id) } else { i32.wrap(m.value.palette.entries[usize(id)]) }
+                    dp.add(k).write(bv)
+                    y += 1
+                    k += 1usize
+                }
+            }
+            return
+        }
+        let bv = i32.wrap(self.single)
+        unsafe {
+            let dp = dst.as_mut_ptr().add(dst_off)
+            var k: usize = 0
+            var y = y0
+            while y <= y1 {
+                dp.add(k).write(bv)
+                y += 1
+                k += 1usize
+            }
+        }
     }
 
     @track_caller

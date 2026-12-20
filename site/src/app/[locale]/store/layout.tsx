@@ -8,7 +8,7 @@ import { CATEGORIES } from '@/lib/store/listing';
 import { storeRobots } from '@/lib/store/seo';
 import './store.css';
 
-// Whether search engines may index the Store is STORE_INDEXED in lib/store/seo.ts.
+// Search engines may index the Store only when the deployment sets STORE_PRIVATE=0 (lib/store/seo.ts).
 export const metadata: Metadata = { robots: storeRobots() };
 
 export default async function StoreLayout({ children, params }: { children: React.ReactNode; params: Promise<{ locale: string }> }) {

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 1u
-#define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 205u
+#define CALCITE_V1_ABI_MINOR 2u
+#define CALCITE_V1_ABI_VERSION 0x10002u
+#define CALCITE_V1_FN_COUNT 206u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -141,6 +141,8 @@ extern "C" {
 #define CALCITE_V1_CAP_SESSION_OP 18u
 #define CALCITE_V1_CAP_MANAGEMENT_RPC 19u
 #define CALCITE_V1_CAP_MODERATION 20u
+#define CALCITE_V1_CAP_MINE_AS_PLAYER 21u
+#define CALCITE_V1_CAP_PROTECT_MINING 22u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -447,6 +449,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_SLOT_CHANGE 55u
 #define CALCITE_V1_EVENT_FALLING_BLOCK_LAND 56u
 #define CALCITE_V1_EVENT_RESOURCE_PACK_STATUS 57u
+#define CALCITE_V1_EVENT_PLAYER_BREAK_CHECK 58u
+#define CALCITE_V1_EVENT_PLAYER_MINED 59u
+#define CALCITE_V1_EVENT_PLAYER_BREAK_RESULT 60u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1316,6 +1321,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ban_create)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
     int32_t (*player_ban_read)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_ban_pardon)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+    int32_t (*try_break_as_player)(void* host, uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1581,7 +1587,7 @@ CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
  * uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
  * such as a `block_break` that can't be. What a handler does is committed when it returns, whether
- * or not the event ends up cancelled. (ID 75)
+ * or not the event ends up cancelled. A veto in `player_break_check` cannot be revoked. (ID 75)
  */
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
@@ -1711,14 +1717,14 @@ CALCITE_V1_IMPORT("virtual_show") int32_t calcite_v1_virtual_show(uint64_t ctx, 
 CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 /* Destroys a packet-only object, removing it from every player who sees it. (ID 114) */
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
-/* Starts an HTTP or HTTPS request off the tick. In net scope, only the offline auth provider's
- * login callback may start one. (ID 115)
+/* Starts an HTTP or HTTPS request off the tick. In net scope, only the auth provider's login
+ * callback may start one. (ID 115)
  */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
 /* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
-/* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the
- * offline auth provider's login callback may start one. (ID 117)
+/* Runs a statement on the plugin's own SQLite database, off the tick. In net scope, only the auth
+ * provider's login callback may start one. (ID 117)
  */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
 /* Opens a socket off the tick. Each message it receives completes the operation again. (ID 118) */
@@ -1776,9 +1782,9 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
  * differently. (ID 133)
  */
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
-/* Decides an offline login. In the provider call, use the connection handle. In a later global
- * callback, use the login token from the provider call. A decision only applies if the callback
- * succeeds. (ID 134)
+/* Decides a login handled by an auth provider. In the provider call, use the connection handle. In
+ * a later global callback, use the login token from the provider call. A decision only applies if
+ * the callback succeeds. (ID 134)
  */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
 /* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer
@@ -2121,6 +2127,12 @@ CALCITE_V1_IMPORT("player_ban_read") int32_t calcite_v1_player_ban_read(uint64_t
  * another pending change. (ID 204)
  */
 CALCITE_V1_IMPORT("player_ban_pardon") int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
+/* Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first.
+ * The last successful direct survival break authorizes requests for up to 200 ticks. The server
+ * checks the live player, world, region, reach, block and tool again before mining. A rejected
+ * request never mines the block. (ID 205)
+ */
+CALCITE_V1_IMPORT("try_break_as_player") int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
