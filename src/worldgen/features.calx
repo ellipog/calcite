@@ -454,6 +454,8 @@ pub struct Placed {
     pub id: String? = none
     /// Preformatted `ResourceKey[...]` string for `Region.generating_shared`.
     pub generating_key: Shared<String>? = none
+    /// UTF-8 bytes of `generating_key` for zero-refcount reads during decoration.
+    pub generating_key_bytes: List<u8> = List<u8>()
 }
 
 /// What a feature given whole to `place feature` is read with as the argument's parsed,
@@ -509,7 +511,14 @@ impl Catalog {
             let json = try data_json(zip, id.copy(), "placed_feature")
             let i = try self.read_placed_direct(zip, facts, rd, json)
             self.placed[i].id = some(id.copy())
-            self.placed[i].generating_key = some(Shared("ResourceKey[minecraft:worldgen/placed_feature / {id}]"))
+            let gk = "ResourceKey[minecraft:worldgen/placed_feature / {id}]"
+            var gkb = List<u8>()
+            gkb.reserve(gk.len())
+            for bi in 0usize..gk.len() {
+                gkb.push(gk.byte_at(bi))
+            }
+            self.placed[i].generating_key = some(Shared(gk))
+            self.placed[i].generating_key_bytes = gkb
             self.placed_ids.insert(id, i)
             return i
         }
@@ -1717,6 +1726,8 @@ pub fn decorate(g: Gen, r: mut Region, seed: i64) ! Thrown {
     }
     r.generating = none
     r.generating_shared = none
+    r.generating_key_ptr = 0usize
+    r.generating_key_len = 0usize
 }
 
 /// What `applyBiomeDecoration` sets up before its steps: its random, seeded per structure and
@@ -1836,6 +1847,7 @@ impl Decorating {
                 return
             }
             r.generating = none
+            r.generating_shared = none
             let n_words = (n_step + 63usize) >> 6
             for w in 0..n_words {
                 var word = bits[w]
@@ -1844,11 +1856,21 @@ impl Decorating {
                     word = word & (word - 1u64)
                     let gi = (w << 6) | tz
                     let placed = d_sh.value.steps[s][gi]
-                    r.generating_shared = g.catalog.value.placed[placed].generating_key.copy()
+                    r.generating_key_ptr = unsafe { (g.catalog.value.placed[placed].generating_key_bytes.as_ptr()).addr() }
+                    r.generating_key_len = g.catalog.value.placed[placed].generating_key_bytes.len()
                     self.random.set_feature_seed(self.seed, i32.wrap(gi), step)
-                    _ = try place_placed(g, mut r, mut self.random, placed, ox, oy, oz, true)
+                    match place_placed(g, mut r, mut self.random, placed, ox, oy, oz, true) {
+                        ok(_) => {},
+                        err(e) => {
+                            r.generating_key_ptr = 0usize
+                            r.generating_key_len = 0usize
+                            fail e
+                        },
+                    }
                 }
             }
+            r.generating_key_ptr = 0usize
+            r.generating_key_len = 0usize
             r.generating_shared = none
             return
         }
@@ -1867,6 +1889,7 @@ impl Decorating {
             return
         }
         r.generating = none
+        r.generating_shared = none
         for gi in 0..n_step {
             if not seen[gi] {
                 continue
@@ -1874,10 +1897,20 @@ impl Decorating {
             let placed = d_sh.value.steps[s][gi]
             // `setCurrentlyGenerating`, its registry key, which a write past the region's chunks
             // names (CAL-706).
-            r.generating_shared = g.catalog.value.placed[placed].generating_key.copy()
+            r.generating_key_ptr = unsafe { (g.catalog.value.placed[placed].generating_key_bytes.as_ptr()).addr() }
+            r.generating_key_len = g.catalog.value.placed[placed].generating_key_bytes.len()
             self.seed_feature(i32.wrap(gi), step)
-            _ = try place_placed(g, mut r, mut self.random, placed, ox, oy, oz, true)
+            match place_placed(g, mut r, mut self.random, placed, ox, oy, oz, true) {
+                ok(_) => {},
+                err(e) => {
+                    r.generating_key_ptr = 0usize
+                    r.generating_key_len = 0usize
+                    fail e
+                },
+            }
         }
+        r.generating_key_ptr = 0usize
+        r.generating_key_len = 0usize
         r.generating_shared = none
     }
 }
@@ -3174,12 +3207,22 @@ fn ore_vein<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, targets: List<R
         and z_start + touched_max_z < (r.cz + 2) * 16 - 1)
 
     if all_pure and narrow_targets and no_journal and discard_c_ok and r.c_fast9 and r.chunk_reach == 1 and not r.below_zero_only and targets.len() > 0usize and targets.len() <= 16usize and touched_min_x <= touched_max_x and touched_min_z <= touched_max_z {
+        let tx0 = (((x_start + touched_min_x) >> 4) - r.cx + 1).max(0)
+        let tx1 = (((x_start + touched_max_x) >> 4) - r.cx + 1).min(2)
+        let tz0 = (((z_start + touched_min_z) >> 4) - r.cz + 1).max(0)
+        let tz1 = (((z_start + touched_max_z) >> 4) - r.cz + 1).min(2)
         var any_imp = false
-        for ci in 0usize..9usize {
-            if r.c_imposters[ci] != 0u8 {
-                any_imp = true
-                break
+        var tz = tz0
+        while tz <= tz1 and not any_imp {
+            var tx = tx0
+            while tx <= tx1 {
+                if r.c_imposters[usize.wrap(tz * 3 + tx)] != 0u8 {
+                    any_imp = true
+                    break
+                }
+                tx += 1
             }
+            tz += 1
         }
         if not any_imp {
             var t_kind: [u8; 16] = [0u8; 16]
@@ -3497,20 +3540,17 @@ fn place_simple_block<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, provi
 /// water is there.
 pub fn place_double_plant<T: RandomSource>(e: Env, r: mut Region, rand: mut T, state: u32, x: i32, y: i32, z: i32, flags: i32) ! Thrown {
     let Env { facts: f, .. } = e
-    let lower = try f.with_name(state, "half", "lower")
+    let lower = try f.double_plant_lower(state)
     let lower_here = try r.state(f, x, y, z)
     _ = try set_live_block(e, mut r, mut rand, x, y, z, copy_waterlogged(f, lower, lower_here), flags)
-    let upper = try f.with_name(state, "half", "upper")
+    let upper = try f.double_plant_upper(state)
     let upper_here = try r.state(f, x, y + 1, z)
     _ = try set_live_block(e, mut r, mut rand, x, y + 1, z, copy_waterlogged(f, upper, upper_here), flags)
 }
 
 // `DoublePlantBlock.copyWaterloggedFrom`.
 fn copy_waterlogged(f: Facts, state: u32, here: u32) -> u32 {
-    if not f.has(state, "waterlogged") {
-        return state
-    }
-    return f.try_bool(state, "waterlogged", f.is_water(here))
+    return f.with_waterlogged(state, f.is_water(here)) ?? state
 }
 
 /// `Feature.safeSetBlock`: the block set with flags 2 if what's there may be replaced.
@@ -4115,8 +4155,8 @@ fn place_freeze_top_layer(g: Gen, r: mut Region, x: i32, z: i32) -> bool ! Throw
                         if try should_snow(g, r, biome, px, y, pz) {
                             _ = r.set_block(f, px, y, pz, f.default_state(f.ids.snow), 2)
                             let below = try r.state(f, px, y - 1, pz)
-                            if f.has(below, "snowy") {
-                                _ = r.set_block(f, px, y - 1, pz, try f.with_bool(below, "snowy", true), 2)
+                            if let snowy = f.with_snowy_true(below) {
+                                _ = r.set_block(f, px, y - 1, pz, snowy, 2)
                             }
                         }
                     }
@@ -4137,8 +4177,8 @@ fn place_freeze_top_layer(g: Gen, r: mut Region, x: i32, z: i32) -> bool ! Throw
             if try should_snow(g, r, biome, px, y, pz) {
                 _ = r.set_block(f, px, y, pz, f.default_state(f.ids.snow), 2)
                 let below = try r.state(f, px, y - 1, pz)
-                if f.has(below, "snowy") {
-                    _ = r.set_block(f, px, y - 1, pz, try f.with_bool(below, "snowy", true), 2)
+                if let snowy = f.with_snowy_true(below) {
+                    _ = r.set_block(f, px, y - 1, pz, snowy, 2)
                 }
             }
         }
@@ -4183,7 +4223,7 @@ fn place_tree<T: RandomSource>(g: Gen, r: mut Region, rand: mut T, t: Tree, x: i
     if not t.decorators.is_empty() {
         let logs = by_y(grown.trunks)
         let leaves = by_y(grown.foliage)
-        let roots = by_y(grown.roots)
+        let roots = if let rs = grown.roots { by_y(rs) } else { List<Pos>() }
         try run_decorators(g, mut r, mut rand, t.tags, mut grown, t.decorators, logs, leaves, roots)
     }
     return try finish_tree(g.env, mut r, mut rand, t, grown)

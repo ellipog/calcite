@@ -180,13 +180,16 @@ impl Shape {
 /// column's is at its quart `x` and `z` modulo 128, until one 128 quarts from it takes its place,
 /// so the columns one chunk asks for never take each other's places. It holds 192 KB, from when
 /// it's first asked to keep one.
-const SHARED_LEVEL_SIDE: i32 = 256
+const SHARED_LEVEL_TILE_X_MASK: i32 = 63
+const SHARED_LEVEL_TILE_Z_MASK: i32 = 63
 const SHARED_LEVEL_PLACES: usize = 65536
 const SHARED_LEVEL_BIAS: i32 = 1073741824
 
 /// Lock-free direct-mapped preliminary surface level cache shared across all worker threads.
-/// Each 64-bit slot packs `(hx:16 | hz:16 | (level + bias):31 | valid:1)`, where `hx = qx >> 8`
-/// and `hz = qz >> 8`, covering `±33,554,432` blocks with zero locks and 512 KiB total RAM.
+/// Chunk-aligned into 4x4 quart tiles so a chunk's 16 quarts occupy 128 contiguous bytes
+/// (2 cache lines instead of 4). Each 64-bit slot packs `(hx:16 | hz:16 | (level + bias):31 | valid:1)`,
+/// where `hx = qx >> 8` and `hz = qz >> 8`, covering `±33,554,432` blocks in X and Z
+/// with zero locks and 512 KiB total RAM.
 pub struct SharedSurfaceLevels {
     slots: List<u64>
 }
@@ -201,6 +204,13 @@ impl SharedSurfaceLevels {
     }
 }
 
+@inline
+fn shared_level_slot(qx: i32, qz: i32) -> usize {
+    let local = (qx & 3) | ((qz & 3) << 2)
+    let tile = (((qx >> 2) & SHARED_LEVEL_TILE_X_MASK) << 4) | (((qz >> 2) & SHARED_LEVEL_TILE_Z_MASK) << 10)
+    return usize.wrap(local | tile)
+}
+
 fn shared_level_get(ptr_addr: usize, key: i64) -> i32? {
     let qx = i32.wrap(key) >> 2
     let qz = i32.wrap(key >> 32) >> 2
@@ -209,7 +219,7 @@ fn shared_level_get(ptr_addr: usize, key: i64) -> i32? {
     if hx < -32768 or hx > 32767 or hz < -32768 or hz > 32767 {
         return none
     }
-    let slot = usize.wrap((qx & (SHARED_LEVEL_SIDE - 1)) | ((qz & (SHARED_LEVEL_SIDE - 1)) * SHARED_LEVEL_SIDE))
+    let slot = shared_level_slot(qx, qz)
     let raw = unsafe { ptr_addr.to_ptr<u64>().add(slot).atomic_load_relaxed() }
     if (raw & 1u64) == 0u64 {
         return none
@@ -232,7 +242,7 @@ fn shared_level_put(ptr_addr: usize, key: i64, level: i32) {
     if hx < -32768 or hx > 32767 or hz < -32768 or hz > 32767 {
         return
     }
-    let slot = usize.wrap((qx & (SHARED_LEVEL_SIDE - 1)) | ((qz & (SHARED_LEVEL_SIDE - 1)) * SHARED_LEVEL_SIDE))
+    let slot = shared_level_slot(qx, qz)
     let tag = (u64(u16.wrap(hx)) << 48) | (u64(u16.wrap(hz)) << 32)
     let val = u64(u32.wrap(level + SHARED_LEVEL_BIAS)) & 0x7FFFFFFFu64
     let entry = tag | (val << 1) | 1u64
@@ -262,14 +272,15 @@ unsafe fn surface_scan(
         while qz <= max_qz {
             let hz = qz >> 8
             let z_ok = hz >= -32768 and hz <= 32767
-            let z_row = u32.wrap(qz & 255) << 8
+            let z_base = u32.wrap(((qz & 3) << 2) | (((qz >> 2) & SHARED_LEVEL_TILE_Z_MASK) << 10))
             let hz_u = u64(u16.wrap(hz))
             var qx = min_qx
             while qx <= max_qx {
                 let hx = qx >> 8
                 var hit = false
                 if z_ok and hx >= -32768 and hx <= 32767 {
-                    let slot = usize(u32.wrap(qx & 255) | z_row)
+                    let x_part = u32.wrap((qx & 3) | (((qx >> 2) & SHARED_LEVEL_TILE_X_MASK) << 4))
+                    let slot = usize(x_part | z_base)
                     let raw = slots.add(slot).atomic_load_relaxed()
                     if (raw & 1u64) != 0u64 {
                         let expected = (u64(u16.wrap(hx)) << 16) | hz_u
@@ -657,8 +668,19 @@ pub fn air_filled_from(level_min: i32, level_height: i32, reused: own List<u16>?
             if b.capacity() >= need {
                 unsafe {
                     let p = b.as_mut_ptr()
-                    for i in 0..need {
-                        p.add(i).write(air16)
+                    if air16 == 0u16 {
+                        p.zero(need)
+                    } else {
+                        let v = u16x16.splat(air16)
+                        var i = 0usize
+                        while i + 16usize <= need {
+                            v.store(p.add(i))
+                            i += 16usize
+                        }
+                        while i < need {
+                            p.write_at(i, air16)
+                            i += 1usize
+                        }
                     }
                     b.set_len(need)
                 }
@@ -1147,8 +1169,21 @@ fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx
             let tile_x0 = tx * tile
             let tile_z0 = tz * tile
             let prewritten = tile == 4 and not W.wide
-            if not W.wide and tile == 4 and highest < 384 {
+            if not W.wide and tile == 4 and highest < 65536 {
                 if highest >= 0 {
+                    let need_aq = usize.wrap(highest + 1) * 16usize
+                    if aq_y_buf.len() < need_aq {
+                        aq_y_buf.reserve(need_aq - aq_y_buf.len())
+                        unsafe {
+                            aq_y_buf.set_len(need_aq)
+                        }
+                    }
+                    if aq_raw_buf.len() < need_aq {
+                        aq_raw_buf.reserve(need_aq - aq_raw_buf.len())
+                        unsafe {
+                            aq_raw_buf.set_len(need_aq)
+                        }
+                    }
                     let aq_total = unsafe {
                         let dens_p = if density.is_empty() { dummy_dens.as_ptr() } else { density.as_ptr() }
                         let bs_p = if aq_pure_f != 0 { aquifer.band_state.as_ptr() } else { dummy_bs.as_ptr() }
@@ -3159,8 +3194,19 @@ fn take_u64_buf(given: own List<u64>?, n: usize, init: u64) -> List<u64> {
     }
     unsafe {
         let p = b.as_mut_ptr()
-        for i in 0..n {
-            p.add(i).write(init)
+        if init == 0u64 {
+            p.zero(n)
+        } else {
+            let v = u64x4.splat(init)
+            var i = 0usize
+            while i + 4usize <= n {
+                v.store(p.add(i))
+                i += 4usize
+            }
+            while i < n {
+                p.write_at(i, init)
+                i += 1usize
+            }
         }
     }
     return b
@@ -3226,8 +3272,20 @@ fn take_u8_buf(given: own List<u8>?, n: usize, init: u8) -> List<u8> {
     }
     unsafe {
         let p = b.as_mut_ptr()
-        for i in 0..n {
-            p.add(i).write(init)
+        if init == 0u8 {
+            p.zero(n)
+        } else {
+            let w = u32(init) * 0x01010101u32
+            let v = u32x8.splat(w)
+            var i = 0usize
+            while i + 32usize <= n {
+                v.store(p.add(i).cast<u32>())
+                i += 32usize
+            }
+            while i < n {
+                p.write_at(i, init)
+                i += 1usize
+            }
         }
     }
     return b
@@ -3243,8 +3301,19 @@ fn take_i32_buf(given: own List<i32>?, n: usize, init: i32) -> List<i32> {
     }
     unsafe {
         let p = b.as_mut_ptr()
-        for i in 0..n {
-            p.add(i).write(init)
+        if init == 0 {
+            p.zero(n)
+        } else {
+            let v = i32x8.splat(init)
+            var i = 0usize
+            while i + 8usize <= n {
+                v.store(p.add(i))
+                i += 8usize
+            }
+            while i < n {
+                p.write_at(i, init)
+                i += 1usize
+            }
         }
     }
     return b
@@ -3260,8 +3329,19 @@ fn take_u32_buf(given: own List<u32>?, n: usize, init: u32) -> List<u32> {
     }
     unsafe {
         let p = b.as_mut_ptr()
-        for i in 0..n {
-            p.add(i).write(init)
+        if init == 0u32 {
+            p.zero(n)
+        } else {
+            let v = u32x8.splat(init)
+            var i = 0usize
+            while i + 8usize <= n {
+                v.store(p.add(i))
+                i += 8usize
+            }
+            while i < n {
+                p.write_at(i, init)
+                i += 1usize
+            }
         }
     }
     return b
@@ -3277,8 +3357,19 @@ fn take_i64_buf(given: own List<i64>?, n: usize, init: i64) -> List<i64> {
     }
     unsafe {
         let p = b.as_mut_ptr()
-        for i in 0..n {
-            p.add(i).write(init)
+        if init == 0i64 {
+            p.zero(n)
+        } else {
+            let v = u64x4.splat(u64.wrap(init))
+            var i = 0usize
+            while i + 4usize <= n {
+                v.store(p.add(i).cast<u64>())
+                i += 4usize
+            }
+            while i < n {
+                p.write_at(i, init)
+                i += 1usize
+            }
         }
     }
     return b
