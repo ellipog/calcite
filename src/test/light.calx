@@ -3,16 +3,20 @@
 /// light engines (rig/README.md).
 module test.light
 
+import world.block_flags.{LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{flat_light}
 import world.light.{Layer, Light, LightChunks, LightStates, SkySources, light_sources}
 import world.light_faces.{FACE_BITS, FACE_SHAPES, face_occludes, state_faces}
+import world.state_shapes.{StateRow}
 
 // Vanilla 26.4's IDs of a few states.
 const AIR: u32 = 0
 const STONE: u32 = 1
 const TORCH: u32 = 4926
+const WATER: u32 = 89
+const OAK_LEAVES: u32 = 294
 const OAK_SLAB_BOTTOM: u32 = 16005
 const OAK_SLAB_TOP: u32 = 16003
 const OAK_STAIRS_NORTH: u32 = 5474
@@ -355,11 +359,325 @@ fn spread_after_saved_light_decrease() {
     println("ok spread_after_saved_light_decrease")
 }
 
+fn dial_parity_flat() {
+    let world = flat_world(-1, 1)
+    var fifo = Light.new(MIN_Y, SECTIONS * 16, true)
+    var dial = Light.new(MIN_Y, SECTIONS * 16, true)
+    dial.enable_dial_queue()
+    light_all(world, mut fifo, -1, 1, true)
+    light_all(world, mut dial, -1, 1, true)
+    same_light(fifo, dial, -1, 1, "dial flat")
+    println("ok dial_parity_flat")
+}
+
+fn dial_parity_glow_and_water_leaves() {
+    var world = flat_world(-2, 2)
+    // Overlapping glowstone + torch sources crossing chunk and section borders, with water, leaves, slabs, and stairs.
+    for x in 10..22 {
+        for z in 10..22 {
+            world.put(x, -59, z, if (x + z) & 1 == 0 { WATER } else { OAK_LEAVES })
+            if ((x + z) & 3) == 0 {
+                world.put(x, -58, z, OAK_SLAB_BOTTOM)
+            } else if ((x + z) & 3) == 1 {
+                world.put(x, -58, z, OAK_SLAB_TOP)
+            } else if ((x + z) & 3) == 2 {
+                world.put(x, -58, z, OAK_STAIRS_NORTH)
+            }
+        }
+    }
+    world.put(15, -59, 15, GLOWSTONE)
+    world.put(16, -59, 15, GLOWSTONE)
+    world.put(15, -49, 16, GLOWSTONE)
+    world.put(15, -48, 16, TORCH)
+    world.put(12, -57, 18, GLOWSTONE)
+    world.put(19, -57, 12, TORCH)
+    for cx in -2..3 {
+        for cz in -2..3 {
+            world.fill_sources(cx, cz)
+        }
+    }
+    var fifo = Light.new(MIN_Y, SECTIONS * 16, true)
+    var dial = Light.new(MIN_Y, SECTIONS * 16, true)
+    dial.enable_dial_queue()
+    light_all(world, mut fifo, -2, 2, true)
+    light_all(world, mut dial, -2, 2, true)
+    same_light(fifo, dial, -2, 2, "dial glow water leaves")
+    // Mutate blocks (break glowstone, place stone/water) to exercise decrease + re-spread in both modes.
+    for (x, y, z, st) in [(15, -59, 15, AIR), (16, -59, 15, WATER), (15, -48, 16, STONE), (14, -58, 14, GLOWSTONE)] {
+        let k = key(x >> 4, z >> 4)
+        let old = world.chunks[k].block(x & 15, y, z & 15)
+        let was_empty = world.chunks[k].section_only_air(usize.wrap((y - MIN_Y) >> 4))
+        _ = world.chunks[k].set_block(world.table, x & 15, y, z & 15, st)
+        var s_fifo = world.sources[k].copy()
+        var s_dial = world.sources[k].copy()
+        _ = fifo.block_set(world.states, world.chunks[k], mut s_fifo, x >> 4, z >> 4, x & 15, y, z & 15, old, st, was_empty)
+        _ = dial.block_set(world.states, world.chunks[k], mut s_dial, x >> 4, z >> 4, x & 15, y, z & 15, old, st, was_empty)
+        world.sources[k] = s_fifo
+    }
+    _ = fifo.run(world.states, world)
+    _ = dial.run(world.states, world)
+    same_light(fifo, dial, -2, 2, "dial glow mutated")
+    println("ok dial_parity_glow_and_water_leaves")
+}
+
+fn dial_parity_sky_columns_and_empty_below() {
+    var world = flat_world(-2, 2)
+    for cx in -2..3 {
+        for cz in -2..3 {
+            // Leave vertical empty-air section gaps between solid sections so `empty_below` runs.
+            for y in [-60, -20, 44, 108] {
+                for x in 0..16 {
+                    for z in 0..16 {
+                        if (x + z) % 5 != 0 {
+                            world.put(cx * 16 + x, y, cz * 16 + z, STONE)
+                        }
+                    }
+                }
+            }
+            world.put(cx * 16 + 0, 45, cz * 16 + 15, GLOWSTONE)
+            world.put(cx * 16 + 15, 45, cz * 16 + 0, GLOWSTONE)
+            world.put(cx * 16 + 8, 20, cz * 16 + 8, TORCH)
+            world.fill_sources(cx, cz)
+        }
+    }
+    var fifo = Light.new(MIN_Y, SECTIONS * 16, true)
+    var dial = Light.new(MIN_Y, SECTIONS * 16, true)
+    dial.enable_dial_queue()
+    light_all(world, mut fifo, -2, 2, true)
+    light_all(world, mut dial, -2, 2, true)
+    same_light(fifo, dial, -2, 2, "dial empty_below made")
+    // Punch holes through border columns so sky light propagates down across empty gaps.
+    var ys = List<i32>()
+    for i in 0..SECTIONS {
+        ys.push((MIN_Y >> 4) + i)
+    }
+    fifo.update_column_status(0, 0, ys.copy(), true)
+    dial.update_column_status(0, 0, ys, true)
+    _ = fifo.run(world.states, world)
+    _ = dial.run(world.states, world)
+    same_light(fifo, dial, -2, 2, "dial empty_below middle gone")
+    println("ok dial_parity_sky_columns_and_empty_below")
+}
+
+fn dial_parity_spread_after_saved_light_decrease() {
+    var world = World.new()
+    world.add(0, 1)
+    world.add(1, 1)
+    world.add(0, 0)
+    world.put(8, 8, 8, DIRT)
+    world.put(16, 24, 24, GLOWSTONE)
+    var saved: List<u8> = [17u8; 2048]
+    let source_and_air: usize = (8 * 256 + 8 * 16) / 2
+    saved[source_and_air] = u8.wrap((2 << 4) | 15)
+    var fifo = Light.new(MIN_Y, SECTIONS * 16, false)
+    var dial = Light.new(MIN_Y, SECTIONS * 16, false)
+    dial.enable_dial_queue()
+    fifo.queue_section_data(false, 1, 1, 1, some(Layer.of(saved.copy())))
+    dial.queue_section_data(false, 1, 1, 1, some(Layer.of(saved)))
+    fifo.update_section_status(0, 0, 0, false)
+    dial.update_section_status(0, 0, 0, false)
+    _ = fifo.run(world.states, world)
+    _ = dial.run(world.states, world)
+    fifo.propagate_light_sources(world.states, world, 1, 1)
+    dial.propagate_light_sources(world.states, world, 1, 1)
+    fifo.check_block(17, 24, 24)
+    dial.check_block(17, 24, 24)
+    _ = fifo.run(world.states, world)
+    _ = dial.run(world.states, world)
+    same_light(fifo, dial, 0, 1, "dial saved decrease")
+    check(i64(dial.value(false, 16, 24, 24)), 15, "dial boundary source")
+    check(i64(dial.value(false, 15, 24, 24)), 14, "dial across section boundary")
+    println("ok dial_parity_spread_after_saved_light_decrease")
+}
+
+fn dial_parity_high_dampening_and_emit1() {
+    let base = BlockStates.new([], [], 1)
+    let start = base.len()
+    let damp3 = start
+    let damp4 = start + 1u32
+    let emit1 = start + 2u32
+    let table = base.with_states(
+        [start, start + 1u32, start + 2u32],
+        [3u32 << LIGHT_DAMPENING_SHIFT, 4u32 << LIGHT_DAMPENING_SHIFT, 1u32 << LIGHT_EMISSION_SHIFT],
+        [false, false, false],
+        [
+            StateRow { template: 0u32, collision: none, outline: none },
+            StateRow { template: 0u32, collision: none, outline: none },
+            StateRow { template: 0u32, collision: none, outline: none },
+        ]
+    )
+    var world = World { table: table.copy(), states: LightStates.with_table(some(table)) }
+    for cx in 0..2 {
+        for cz in 0..2 {
+            world.add(cx, cz)
+        }
+    }
+    // Put damp=3 and damp=4 bands across both interior and section boundary (x=15/16, z=15/16, y=15/16).
+    for x in 10..22 {
+        for y in 12..20 {
+            for z in 12..20 {
+                if x == 14 or x == 16 or z == 15 {
+                    world.put(x, y, z, if ((x + y + z) & 1) == 0 { damp3 } else { damp4 })
+                }
+            }
+        }
+    }
+    world.put(13, 15, 15, GLOWSTONE)
+    world.put(17, 16, 15, GLOWSTONE)
+    world.put(15, 16, 17, GLOWSTONE)
+    world.put(12, 16, 12, emit1)
+    world.put(2, 16, 2, emit1)
+    world.put(30, 16, 30, emit1)
+    // Also place damp3 above open sky in chunk (1, 0) to hit sky + cross + damp > 1.
+    for x in 16..20 {
+        for z in 2..6 {
+            world.put(x, 30, z, damp3)
+        }
+    }
+    for cx in 0..2 {
+        for cz in 0..2 {
+            world.fill_sources(cx, cz)
+        }
+    }
+    var fifo = Light.new(MIN_Y, SECTIONS * 16, true)
+    var dial = Light.new(MIN_Y, SECTIONS * 16, true)
+    dial.enable_dial_queue()
+    light_all(world, mut fifo, 0, 1, true)
+    light_all(world, mut dial, 0, 1, true)
+    same_light(fifo, dial, 0, 1, "dial high dampening")
+    check(i64(dial.value(false, 2, 16, 2)), 1, "dial emit1 kept")
+    check(i64(dial.value(false, 30, 16, 30)), 1, "dial emit1 far kept")
+    println("ok dial_parity_high_dampening_and_emit1")
+}
+
+fn noting_and_column_helpers() {
+    var world = flat_world(-1, 1)
+    world.put(8, -60, 8, GLOWSTONE)
+    world.put(7, -60, 8, WATER)
+    world.fill_sources(0, 0)
+    var light = Light.new(MIN_Y, SECTIONS * 16, true)
+    light.enable_dial_queue()
+    light.note_changes()
+    check(if light.has_kept_in_column(0, 0) { 1 } else { 0 }, 0, "kept before run")
+    light_all(world, mut light, -1, 1, true)
+    check(if light.has_kept_in_column(0, 0) { 1 } else { 0 }, 1, "kept after mixed section run")
+    let changed = light.take_changed()
+    var seen_cols = Map<i64, bool>()
+    for pos in changed {
+        let k = key(pos.x, pos.z)
+        if seen_cols.contains(k) {
+            panic("duplicate column ({pos.x}, {pos.z}) in take_changed")
+        }
+        seen_cols.insert(k, true)
+    }
+    let affected = light.take_affected()
+    check(if affected.is_empty() { 0 } else { 1 }, 1, "affected non-empty")
+    var seen_aff = Map<(i32, i32, i32, bool), bool>()
+    for item in affected {
+        if seen_aff.contains(item) {
+            panic("duplicate affected section")
+        }
+        seen_aff.insert(item, true)
+    }
+    light.forget_bytes(0, 0)
+    check(if light.has_kept_in_column(0, 0) { 1 } else { 0 }, 0, "kept after forget_bytes")
+    light.queue_section_data(false, 5, 0, 5, some(Layer.filled(7)))
+    light.clear_column_queued(5, 5)
+    check(i64(light.layer_kind(false, 5, 0, 5)), 0, "cleared queued layer")
+    check(if light.has_kept_in_column(1, 0) { 1 } else { 0 }, 1, "neighbor kept before let_go_of_bytes")
+    light.let_go_of_bytes()
+    check(if light.has_kept_in_column(1, 0) { 1 } else { 0 }, 0, "neighbor cleared after let_go_of_bytes")
+    println("ok noting_and_column_helpers")
+}
+
+fn layer_slicing_and_repeat_first() {
+    // All zero stays non-empty (D247 ZeroData).
+    let zero = Layer.of([0u8; 2048])
+    check(if zero.is_empty() { 1 } else { 0 }, 0, "all-zero Layer.of is non-empty")
+    bytes_are(zero.bytes(), [0u8; 2048], "zero bytes")
+    check(if zero.repeat_first().is_empty() { 1 } else { 0 }, 0, "zero repeat_first is non-empty")
+
+    // All 0xFF becomes Fill(15).
+    let full = Layer.of([0xFFu8; 2048])
+    bytes_are(full.bytes(), [0xFFu8; 2048], "full bytes")
+    bytes_are(full.repeat_first().bytes(), [0xFFu8; 2048], "full repeat_first")
+
+    // Half zero, half 0xFF (mixed == 0) round-trips cleanly.
+    var half: List<u8> = [0u8; 2048]
+    for i in 1024..2048usize {
+        half[i] = 0xFFu8
+    }
+    let half_layer = Layer.of(half.copy())
+    bytes_are(half_layer.bytes(), half, "half sliced bytes")
+    bytes_are(half_layer.repeat_first().bytes(), [0u8; 2048], "half repeat_first")
+
+    // Mixed bottom slice with zero and full slices above (tests vectorized Sliced.repeat_first and expand).
+    var mixed: List<u8> = [0u8; 2048]
+    for i in 0..128usize {
+        mixed[i] = u8.wrap((i * 13 + 7) & 255)
+    }
+    for i in 128..256usize {
+        mixed[i] = 0xFFu8
+    }
+    let mixed_layer = Layer.of(mixed.copy())
+    bytes_are(mixed_layer.bytes(), mixed, "mixed sliced bytes")
+    var want_rep: List<u8> = [0u8; 2048]
+    for r in 0..16usize {
+        for i in 0..128usize {
+            want_rep[r * 128usize + i] = mixed[i]
+        }
+    }
+    bytes_are(mixed_layer.repeat_first().bytes(), want_rep, "mixed repeat_first")
+
+    // All 16 slices mixed (> 14 -> stays Owned).
+    var dense: List<u8> = [0u8; 2048]
+    for i in 0..2048usize {
+        dense[i] = u8.wrap((i * 37 + 3) & 255)
+    }
+    let dense_layer = Layer.of(dense.copy())
+    bytes_are(dense_layer.bytes(), dense, "dense bytes")
+    println("ok layer_slicing_and_repeat_first")
+}
+
+fn hot_ring_eviction() {
+    let world = World.new()
+    var light = Light.new(MIN_Y, SECTIONS * 16, false)
+    light.enable_dial_queue()
+    // Queue and modify > 1024 distinct sections so hot_ring evicts and compacts safely.
+    var pattern: List<u8> = [0u8; 2048]
+    pattern[0] = 0x55u8
+    for cx in 0..35 {
+        for cz in 0..35 {
+            light.queue_section_data(false, cx, 0, cz, some(Layer.of(pattern.copy())))
+            light.update_section_status(cx, 0, cz, false)
+        }
+    }
+    _ = light.run(world.states, world)
+    // Flip a block in every section across a second run to push > 1024 slots into hot_ring.
+    for cx in 0..35 {
+        for cz in 0..35 {
+            light.check_block(cx * 16, 0, cz * 16)
+        }
+    }
+    _ = light.run(world.states, world)
+    light.let_go_of_bytes()
+    check(i64(light.value(false, 0, 0, 0)), 0, "evicted section value updated")
+    println("ok hot_ring_eviction")
+}
+
 pub fn main() {
     faces()
     flat()
     glow()
     columns()
     spread_after_saved_light_decrease()
+    dial_parity_flat()
+    dial_parity_glow_and_water_leaves()
+    dial_parity_sky_columns_and_empty_below()
+    dial_parity_spread_after_saved_light_decrease()
+    dial_parity_high_dampening_and_emit1()
+    noting_and_column_helpers()
+    layer_slicing_and_repeat_first()
+    hot_ring_eviction()
     println("ok")
 }

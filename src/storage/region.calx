@@ -21,6 +21,23 @@ import world.pos.{ChunkPos}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
+@inline
+fn host_is_le() -> bool {
+    let probe: [u16; 1] = [1u16]
+    return unsafe { probe.as_ptr().cast<u8>().read() == 1u8 }
+}
+
+@inline
+fn to_be_u32(x: u32) -> u32 {
+    if not host_is_le() {
+        return x
+    }
+    return ((x & 0x000000FFu32) << 24) |
+    ((x & 0x0000FF00u32) << 8) |
+    ((x & 0x00FF0000u32) >> 8) |
+    ((x & 0xFF000000u32) >> 24)
+}
+
 /// The bytes in a sector.
 pub const SECTOR: i64 = 4096
 // The header's two tables, of 1,024 ints each: where each chunk is, then when it was saved.
@@ -209,9 +226,9 @@ pub fn empty_stream(bytes: List<u8>) -> bool {
     }
 }
 
-/// Encodes `payload` into reusable `scratch` (keeping the large deflate-bound buffer out of the
-/// global large allocator across worker threads) and returns a right-sized copy.
-pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut List<u8>) -> List<u8> {
+/// Encodes `payload` into reusable `scratch` at deflate `level` (0 to 9 for gzip/deflate; ignored
+/// for stored/lz4) and returns a right-sized copy.
+pub fn encode_cached_level(payload: List<u8>, compression: Compression, level: u32, scratch: mut List<u8>) -> List<u8> {
     scratch.clear()
     scratch.push(0u8)
     scratch.push(0u8)
@@ -219,8 +236,8 @@ pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut L
     scratch.push(0u8)
     scratch.push(compression.id())
     match compression {
-        Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, 6, mut scratch),
-        Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, 6, mut scratch),
+        Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, level, mut scratch),
+        Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, level, mut scratch),
         Compression.Stored => {
             let m = payload.len()
             if m > 0 {
@@ -246,6 +263,12 @@ pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut L
         tight.set_len(len)
     }
     return tight
+}
+
+/// Encodes `payload` into reusable `scratch` (keeping the large deflate-bound buffer out of the
+/// global large allocator across worker threads) and returns a right-sized copy.
+pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut List<u8>) -> List<u8> {
+    return encode_cached_level(payload, compression, 6, mut scratch)
 }
 
 /// Why a chunk couldn't be read: the exception vanilla's streams throw, by its class's simple
@@ -734,10 +757,13 @@ impl RegionFile {
         }
         var owned = List<(ChunkPos, List<u8>)>()
         owned.reserve(chunks.len())
-        for (pos, data) in chunks {
+        var i = chunks.len()
+        while i > 0 {
+            i -= 1
+            let (pos, data) = chunks[i]
             owned.push((pos, data.copy()))
         }
-        try self.write_owned(owned, now, sync, mut lines)
+        try self.write_owned_reversed(owned, now, sync, mut lines)
     }
 
     /// As `write`, taking ownership of `chunks` so payloads move directly into `parts` without an
@@ -746,9 +772,23 @@ impl RegionFile {
         if chunks.is_empty() {
             return
         }
-        self.ensure_external_files()
         var pending = chunks
         pending.reverse()
+        try self.write_pending(mut pending, now, sync, mut lines)
+    }
+
+    /// As `write_owned`, with `chunks` already in reverse write order so callers draining via
+    /// `pop` avoid reversing twice.
+    pub fn write_owned_reversed(mut self, chunks: own List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+        if chunks.is_empty() {
+            return
+        }
+        var pending = chunks
+        try self.write_pending(mut pending, now, sync, mut lines)
+    }
+
+    fn write_pending(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+        self.ensure_external_files()
         var parts: List<(u64, List<u8>)> = []
         var freed: List<i32> = []
         var gone: List<(usize, String)> = []
@@ -951,25 +991,34 @@ impl RegionFile {
             buf
         }
         unsafe {
-            let dp = header.as_mut_ptr()
+            let hp = header.as_mut_ptr()
             let op = self.offsets.as_ptr()
             let tp = self.timestamps.as_ptr()
-            var p: usize = 0
-            for i in 0usize..1024usize {
-                let v = op.add(i).read()
-                dp.add(p).write(u8.wrap(v >> 24))
-                dp.add(p + 1).write(u8.wrap(v >> 16))
-                dp.add(p + 2).write(u8.wrap(v >> 8))
-                dp.add(p + 3).write(u8.wrap(v))
-                p += 4
-            }
-            for i in 0usize..1024usize {
-                let v = tp.add(i).read()
-                dp.add(p).write(u8.wrap(v >> 24))
-                dp.add(p + 1).write(u8.wrap(v >> 16))
-                dp.add(p + 2).write(u8.wrap(v >> 8))
-                dp.add(p + 3).write(u8.wrap(v))
-                p += 4
+            if (hp.addr() & 3usize) == 0usize {
+                let dp = hp.cast<u32>()
+                for i in 0usize..1024usize {
+                    dp.add(i).write(to_be_u32(u32.wrap(op.add(i).read())))
+                }
+                for i in 0usize..1024usize {
+                    dp.add(1024usize + i).write(to_be_u32(u32.wrap(tp.add(i).read())))
+                }
+            } else {
+                for i in 0usize..1024usize {
+                    let v = u32.wrap(op.add(i).read())
+                    let o = i * 4usize
+                    hp.add(o).write(u8.wrap(v >> 24))
+                    hp.add(o + 1usize).write(u8.wrap(v >> 16))
+                    hp.add(o + 2usize).write(u8.wrap(v >> 8))
+                    hp.add(o + 3usize).write(u8.wrap(v))
+                }
+                for i in 0usize..1024usize {
+                    let v = u32.wrap(tp.add(i).read())
+                    let o = 4096usize + i * 4usize
+                    hp.add(o).write(u8.wrap(v >> 24))
+                    hp.add(o + 1usize).write(u8.wrap(v >> 16))
+                    hp.add(o + 2usize).write(u8.wrap(v >> 8))
+                    hp.add(o + 3usize).write(u8.wrap(v))
+                }
             }
         }
         parts.push((0u64, header))

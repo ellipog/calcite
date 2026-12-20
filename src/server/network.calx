@@ -13446,6 +13446,18 @@ impl Network {
         self.pregen_step(now, true)
     }
 
+    fn pregen_has_ready(self) -> bool {
+        if self.pregens.is_empty() {
+            return false
+        }
+        for i in 0..self.pregens.len() {
+            if self.levels[self.pregens[i].dim].has_pregen_ready() {
+                return true
+            }
+        }
+        return false
+    }
+
     fn pregen_step(mut self, now: u64, between_ticks: bool) {
         if self.pregens.is_empty() {
             return
@@ -13462,17 +13474,34 @@ impl Network {
             }
             var run = self.pregens.remove(i)
             let give_way = self.levels[d].players_loading()
-            self.levels[d].set_gen_bulk(fast and not give_way and not run.task.paused)
+            let bulk_on = fast and not give_way and not run.task.paused
+            self.levels[d].set_gen_bulk(bulk_on)
+            if bulk_on and run.task.at == none {
+                let cx = i32.wrap(i64.saturate((run.task.selection.center_x / 16.0).floor()).max(i64(i32.MIN)).min(i64(i32.MAX)))
+                let cz = i32.wrap(i64.saturate((run.task.selection.center_z / 16.0).floor()).max(i64(i32.MIN)).min(i64(i32.MAX)))
+                self.levels[d].recenter_cf_grid(ChunkPos { x: cx, z: cz })
+            }
             if fast and not give_way {
                 let max_held = (gw * 64).max(MOST_HELD).min(2048)
                 let max_started = (gw * 64).max(MOST_STARTED_A_TICK).min(2048)
-                run.task.step_with(mut self.levels[d], now, false, max_held, max_started)
+                let ready = self.levels[d].take_pregen_ready()
+                if between_ticks and ready.is_empty() and (run.task.paused or run.task.held() >= max_held) {
+                    self.pregens.insert(i, run)
+                    i += 1
+                    continue
+                }
+                run.task.step_ready(mut self.levels[d], now, false, max_held, max_started, ready)
             } else {
+                _ = self.levels[d].take_pregen_ready()
                 run.task.step(mut self.levels[d], now, give_way)
             }
             self.levels[d].pump()
+            if between_ticks {
+                self.levels[d].dispatch()
+            }
             self.flush_unloaded_generated(d)
             if run.task.finished() {
+                self.levels[d].clear_pregen_tracking()
                 self.levels[d].set_gen_bulk(false)
                 self.levels[d].set_pregen_order(false)
                 self.logs.push(Entry.info(run.done_line_in(self.locale)))
@@ -15253,11 +15282,13 @@ impl Network {
             Event.Woken => {
                 self.sent()
                 self.pois_read()
-                self.chunks_read()
+                let had_reads = self.chunks_read_any()
                 self.entities_read()
-                self.light_done()
+                let light_any = self.light_done_any()
                 self.saves_done()
-                self.pregen_refill(now)
+                if had_reads or light_any or self.pregen_has_ready() {
+                    self.pregen_refill(now)
+                }
                 if flush_now {
                     self.flush()
                     return (false, false)
@@ -36084,6 +36115,7 @@ impl Network {
         for cz in (z0 >> 4)..=(z1 >> 4) {
             for cx in (x0 >> 4)..=(x1 >> 4) {
                 let pos = ChunkPos { x: cx, z: cz }
+                self.levels[d].mark_non_pregen_dirty()
                 _ = self.levels[d].dm.add_ticket(pos.pack(), Ticket.new(TicketType.Unknown, FULL_STATUS_LEVEL))
             }
         }
@@ -132777,6 +132809,7 @@ impl Network {
                     var run = r
                     self.levels[run.dim].set_gen_bulk(false)
                     run.task.let_go_all(mut self.levels[run.dim])
+                    self.levels[run.dim].clear_pregen_tracking()
                     self.levels[run.dim].pump()
                     self.levels[run.dim].set_pregen_order(false)
                     names.insert(0, run.id.copy())
@@ -149367,11 +149400,15 @@ impl Network {
 
     // Takes in what the IO thread and chunk workers have done, recording what the IO thread
     // read, as the server's loop hands it over, then what it comes to (D178).
-    fn chunks_read(mut self) {
+    fn chunks_read_any(mut self) -> bool {
+        var any = false
         for dim in 0..self.levels.len() {
-            _ = self.dimension_read(dim)
+            if self.dimension_read(dim) {
+                any = true
+            }
         }
         for level in mut self.levels { level.retry_terrain() }
+        return any
     }
 
     // Takes in what the dimension's IO thread and chunk workers have done, as `chunks_read`, the
@@ -149558,9 +149595,17 @@ impl Network {
     // next step may take, so where two steps came together the recording and its replay asked in
     // another order otherwise (D515).
     fn light_done(mut self) {
+        _ = self.light_done_any()
+    }
+
+    fn light_done_any(mut self) -> bool {
+        var any = false
         for dim in 0..self.levels.len() {
-            _ = self.light_done_in(dim)
+            if self.light_done_in(dim) {
+                any = true
+            }
         }
+        return any
     }
 
     // `light_done` of the dimension `dim` alone.
@@ -149568,22 +149613,49 @@ impl Network {
         if dim >= self.levels.len() {
             return false
         }
+        let batch = not self.link.replaying() and not self.link.recording()
+        if not batch and self.levels[dim].has_light_pool() {
+            self.levels[dim].set_gen_bulk(false)
+        }
         var any = false
-        while let d = self.levels[dim].take_light() {
-            // The random sequences with it, as what it comes to may drop or spawn.
-            self.sequences_to(dim)
-            if d.reset {
-                self.link.light_reset(dim, d.covered, d.logged.copy())
+        var drained: usize = 0
+        while drained < 64 {
+            let d = self.levels[dim].take_light() else break
+            if batch {
+                _ = self.levels[dim].take_light_in(d)
             } else {
-                self.link.light(dim, d.covered)
+                // The random sequences with it, as what it comes to may drop or spawn.
+                self.sequences_to(dim)
+                if d.reset {
+                    self.link.light_reset(dim, d.covered, d.logged.copy())
+                } else {
+                    self.link.light(dim, d.covered)
+                }
+                self.levels[dim].light_done(d)
+                self.level_lines()
+                self.generation_spawns(dim)
+                self.record_starts()
             }
-            self.levels[dim].light_done(d)
-            self.level_lines()
-            self.generation_spawns(dim)
-            self.record_starts()
             any = true
+            drained += 1
+        }
+        if batch {
+            while drained < 64 {
+                let sd = self.levels[dim].take_shard_light() else break
+                _ = self.levels[dim].take_shard_light_in(sd)
+                any = true
+                drained += 1
+            }
         }
         if any {
+            if batch {
+                self.sequences_to(dim)
+                self.levels[dim].pump()
+                self.levels[dim].wake_light()
+                self.level_lines()
+                self.generation_spawns(dim)
+                self.record_starts()
+            }
             self.levels[dim].dispatch()
         }
         return any

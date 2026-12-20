@@ -209,6 +209,42 @@ impl RegionStorage {
         }
     }
 
+    /// As `write`, taking ownership of `chunks` so payloads move into the region files without
+    /// copying their bytes.
+    pub fn write_owned(mut self, chunks: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) ! FsError {
+        if chunks.is_empty() {
+            return
+        }
+        var pending = chunks
+        pending.reverse()
+        var regions = LinkedMap<i64, List<(ChunkPos, List<u8>?)>>()
+        while let item = pending.pop() {
+            let key = region_of(item.0).pack()
+            if regions.contains(key) {
+                regions[key].push(item)
+            } else {
+                var group = List<(ChunkPos, List<u8>?)>()
+                group.push(item)
+                regions.insert(key, group)
+            }
+        }
+        loop {
+            let entry = regions.pop_first() else break
+            let (key, items) = entry
+            let made = try self.find(key, items[0].0, true, mut lines)
+            var file = made else continue
+            var failed: FsError? = none
+            match write_region_owned(mut file, items, now, self.sync, mut lines) {
+                ok => {},
+                err(e) => failed = some(e),
+            }
+            self.kept.insert_first(key, Kept.Open(file))
+            if let e = failed {
+                fail e
+            }
+        }
+    }
+
     pub fn watch_syncs(mut self, observer: own Sender<i64>) {
         self.sync_observer = some(observer)
     }
@@ -366,6 +402,23 @@ fn write_region(file: mut RegionFile, chunks: List<(ChunkPos, List<u8>?)>, which
     try flush_batch(mut file, mut batch, now, sync, mut lines)
 }
 
+fn write_region_owned(file: mut RegionFile, entries: own List<(ChunkPos, List<u8>?)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+    var pending = entries
+    pending.reverse()
+    var batch: List<(ChunkPos, List<u8>)> = []
+    while let item = pending.pop() {
+        let (pos, data) = item
+        match data {
+            some(bytes) => batch.push((pos, bytes)),
+            none => {
+                try flush_batch(mut file, mut batch, now, sync, mut lines)
+                try file.clear(pos, now, sync)
+            },
+        }
+    }
+    try flush_batch(mut file, mut batch, now, sync, mut lines)
+}
+
 fn flush_batch(file: mut RegionFile, batch: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
     if batch.is_empty() {
         return
@@ -375,8 +428,7 @@ fn flush_batch(file: mut RegionFile, batch: mut List<(ChunkPos, List<u8>)>, now:
     while let item = batch.pop() {
         sent.push(item)
     }
-    sent.reverse()
-    try file.write_owned(sent, now, sync, mut lines)
+    try file.write_owned_reversed(sent, now, sync, mut lines)
 }
 
 /// A chunk's NBT from its bytes, as `NbtIo.read` reads a save's root: bytes that aren't NBT, or
