@@ -1,6 +1,7 @@
 import { Panel, Rules } from '@/components/ui/text';
 import { Sub } from '@/components/ui/sub';
 import { CodeBlock } from '@/components/ui/overlay';
+import { DATA } from '@/lib/data';
 import { contrast, INK, PAPER } from '@/lib/dither/math';
 import { cn } from '@/lib/cn';
 import { Cap, H3, Section } from './_parts';
@@ -183,7 +184,7 @@ export function Type() {
 						<b className="block font-medium">Mono</b>DM Mono 400 / 500 · 13
 					</div>
 					<div className="font-mono text-[13px] leading-[1.8]">
-						484.9 · 3,012.7 · 3,824.4 chunks/s at 1 · 8 · 32 threads
+						{[1, 8, 32].map((th) => DATA.worldgen.runs.find((r) => r.threads === th)!.cps.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })).join(' · ')} chunks/s at 1 · 8 · 32 threads
 						<br />
 						LABELS IN CAPS, TRACKED 0.06EM
 					</div>

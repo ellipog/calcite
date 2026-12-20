@@ -82,16 +82,16 @@ export function Charts() {
 	const gen = useMemo<LineCfg>(
 		() => ({
 			x: [0, 32],
-			y: [0, 4100],
+			y: [0, 6000],
 			xTicks: [1, 4, 8, 16, 32],
-			yTicks: [0, 1000, 2000, 3000, 4000],
+			yTicks: [0, 1500, 3000, 4500, 6000],
 			xFmt: (v) => (v === 32 ? '32 threads' : `${v}`),
 			yFmt: (v) => v.toLocaleString('en-US'),
 			series: [
 				{ pts: GEN.map((r) => [r.th, r.now] as const), area: 0.62, markers: true, end: `<b>Calcite</b> · ${fmt(last.now, 0)}` },
 				{ pts: GEN.map((r) => [r.th, r.c2me] as const), dotted: true, markers: true, end: `C2ME · ${fmt(last.c2me, 0)}` },
 			],
-			endW: 128,
+			endW: 138,
 			tip: (x, v) => `<b>${threads(x)}</b><br>Calcite ${fmt(v[0][1])} chunks/s<br>C2ME ${fmt(v[1][1])}<br>${fmt(v[0][1] / v[1][1], 2)}× as fast`,
 		}),
 		[last],
@@ -325,7 +325,7 @@ export function InUse() {
 				<div className="grid grid-cols-1 rule-t md:grid-cols-3">
 					{(
 						[
-							['chunk', '3,824 chunks a second on 32 threads'],
+							['chunk', `${fmt(GEN[GEN.length - 1].now, 0)} chunks a second on 32 threads`],
 							['parity', 'Worldgen checked against vanilla’s'],
 							['plugin', 'Native Calx and WASM plugins'],
 						] as const

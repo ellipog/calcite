@@ -3,7 +3,7 @@ import type { ServerDict } from './server-en';
 export const SERVER_PT: ServerDict = {
 	site: {
 		title: 'calcite · um servidor de Minecraft escrito em Calx',
-		description: 'Configure um servidor de Minecraft: Java Edition para Linux, macOS ou Windows e compare a geração de mundos com vanilla, Paper e C2ME.',
+		description: 'Configure um servidor de Minecraft: Java Edition para Linux, macOS ou Windows e compare a geração de mundos com Pumpkin, vanilla, Paper e C2ME.',
 		lead: 'Um servidor de Minecraft: Java Edition escrito do zero em Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'Não é um produto oficial do Minecraft, nem é aprovado ou associado à Mojang ou à Microsoft.',
@@ -14,7 +14,7 @@ export const SERVER_PT: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Benchmarks de geração de mundo, iluminação e voo de cliente contra o vanilla, Paper e C2ME.',
+			description: 'Benchmarks de geração de mundo, iluminação e voo de cliente contra Pumpkin, vanilla, Paper e C2ME.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -132,7 +132,8 @@ export const SERVER_PT: ServerDict = {
 				done: 'todos os {total} em {s} s',
 				again: 'Gerar de novo',
 				clock: '{s} s',
-				caption: 'Cada quadrado mostra os {total} chunks do benchmark de um mundo visto de cima, um ponto por chunk, gerados um arquivo de região por vez. Cada um preenche na taxa medida daquele servidor, em tempo real, na mesma máquina: um {cpu}, Minecraft 26.3, mediana de {passes} execuções.',
+				caption: 'Cada quadrado mostra os {total} chunks do benchmark de um mundo visto de cima, um ponto por chunk, na taxa medida no mesmo {cpu} (mediana de {passes} execuções): Calcite e Pumpkin no Minecraft 26.4.1, servidores Java no 26.3.',
+				captionPacks: 'Cada quadrado mostra os {total} chunks do benchmark com Terralith e Terratonic no mesmo {cpu} com Minecraft 26.3 (mediana de {passes} execuções).',
 				aria: '{name}: {v} chunks por segundo em {threads}',
 			},
 		},
@@ -188,8 +189,8 @@ export const SERVER_PT: ServerDict = {
 		worldgen: {
 			title: 'Geração de mundo',
 			switchLabel: 'Datapacks',
-			leadVanillaBefore: 'A geração de mundo do próprio vanilla, pelo servidor inteiro (gerada, iluminada, salva e comprimida), ao lado de C2ME, Paper e vanilla na mesma máquina. O Calcite a roda com seu próprio ',
-			leadVanillaAfter: ', e vanilla, Paper e C2ME a rodam com o Chunky. O Calcite chegou a {r1} vezes a taxa do C2ME com 1 thread e a {r32} vezes com 32.',
+			leadVanillaBefore: 'A geração de mundo do próprio vanilla, pelo servidor inteiro (gerada, iluminada, salva e comprimida), ao lado de Pumpkin, C2ME, Paper e vanilla na mesma máquina. O Calcite a roda com seu próprio ',
+			leadVanillaAfter: ', o Pumpkin com ChunkLoader, e vanilla, Paper e C2ME com o Chunky. O Calcite chegou a {rp1} vezes a taxa do Pumpkin com 1 thread ({r1} vezes a do C2ME) e a {rp32} vezes a do Pumpkin com 32 ({r32} vezes a do C2ME).',
 			leadPacksBefore: 'O C2ME publica um benchmark que gera um mundo com Terralith e Terratonic, ao lado de Paper e vanilla. O Calcite o roda com seu próprio ',
 			leadPacksAfter: ', e vanilla, Paper e C2ME o rodam com o Chunky, na mesma máquina e configurados como o do C2ME. O Calcite gerou {r1} vezes mais chunks por segundo que o C2ME com 1 thread e {r32} vezes mais com 32.',
 			figCpsTitle: 'Chunks por segundo',
@@ -205,9 +206,9 @@ export const SERVER_PT: ServerDict = {
 			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU do Calcite, s'],
 			memCol: 'Memória do Calcite, MiB',
 			pointsLeftVanilla: [
-				'Terreno vanilla sem datapacks, na seed do C2ME, {seed}, no Minecraft 26.3 (Linux, mediana de {passes} passadas alternadas, um servidor por vez).',
+				'Terreno vanilla sem datapacks, na seed do C2ME, {seed} (Linux, mediana de {passes} passadas alternadas, um servidor por vez). Calcite e Pumpkin rodaram no Minecraft 26.4.1; as referências Java são do 26.3 na mesma máquina.',
 				'Cada execução começa em um mundo novo com um aquecimento de {warmup} blocos ao redor da origem, e depois mede um raio de {radius} blocos em torno de 1.000.000, 1.000.000: {chunks} chunks.',
-				'Os servidores Java rodam no JDK 25 com as flags do C2ME e um heap de 16 GiB pré-alocado, então o pico de memória deles é esse heap e não entra na comparação.',
+				'Os servidores Java rodam no JDK 25 com as flags do C2ME e um heap de 16 GiB pré-alocado, então o pico de memória deles não entra na comparação. O Calcite ficou entre 761 e 1.307 MiB RSS e o Pumpkin entre 668 e 1.079 MiB.',
 				'Em uma execução longa, o vanilla com Chunky enche o heap, então ele recebe o flush do save-all do próprio vanilla a cada 120 segundos, o que custa cerca de 8% de desempenho. O benchmark do C2ME dá ao vanilla um Chunky modificado que não foi publicado.',
 			],
 			pointsLeftPacks: [
@@ -217,10 +218,10 @@ export const SERVER_PT: ServerDict = {
 				'Em uma execução longa, o vanilla com Chunky enche o heap, então ele recebe o flush do save-all do próprio vanilla a cada 120 segundos, o que custa cerca de 8% de desempenho. O benchmark do C2ME dá ao vanilla um Chunky modificado que não foi publicado.',
 			],
 			pointsRightVanilla: [
-				'Calcite em {commit}. Vanilla no Fabric {fabric}, Paper {paper} e C2ME {c2me}, cada um com Chunky {chunky}, em {othersCommit}.',
-				'O Paper chegou ao pico de cerca de 827 chunks por segundo com 16 threads e caiu um pouco com 32. O vanilla estabilizou entre 230 e 253 por segundo a partir de 8 threads.',
-				'O rig compara, bloco a bloco, a geração do Overworld, do Nether e do End do Calcite com a do vanilla, na grade de seeds dele.',
-				'O benchmark do próprio C2ME usa um raio de 3.072 blocos, o que leva horas no vanilla com 1 thread. Este é menor, para que os quatro servidores rodem em seis quantidades de threads, em três passadas.',
+				'Calcite em {commit}. Pumpkin {pumpkin} (Anvil, ZLib nível 6, iluminação padrão) com ChunkLoader {chunkloader} (lote 256, sem auto-throttle). Vanilla no Fabric {fabric}, Paper {paper} e C2ME {c2me}, cada um com Chunky {chunky}, em {othersCommit}.',
+				'O Pumpkin não tem ajuste de threads de geração, então abaixo de 32 threads ele é fixado com taskset (P-cores primeiro) e roda livre em 32, chegando a 1.346 chunks por segundo. O Paper chegou a cerca de 827 com 16 threads e o vanilla estabilizou entre 230 e 253 a partir de 8 threads.',
+				'O rig compara, bloco a bloco, a geração do Overworld, do Nether e do End do Calcite com a do vanilla, na grade de seeds dele. Os .mca salvos pelo Pumpkin chegam a minecraft:full com luz de céu e de bloco preenchidas, sem o composto structures.',
+				'O benchmark do próprio C2ME usa um raio de 3.072 blocos, o que leva horas no vanilla com 1 thread. Este é menor, para que os cinco servidores rodem em seis quantidades de threads, em três passadas.',
 			],
 			pointsRightPacks: [
 				'Calcite em {commit}. Vanilla no Fabric {fabric}, Paper {paper} e C2ME {c2me}, cada um com Chunky {chunky}, em {othersCommit}.',
@@ -248,8 +249,8 @@ export const SERVER_PT: ServerDict = {
 			lead: 'A partir do repositório, com o Calx. Todos compilam primeiro o servidor de release. O benchmark do cliente precisa de um desktop com o Minecraft: Java Edition instalado.',
 			comments: [
 				'# um cliente real, entrando e voando',
+				'# Calcite e Pumpkin na geração vanilla (3 passadas alternadas)',
 				'# suíte completa de geração de mundo alternada: Calcite, C2ME, Paper e vanilla, com e sem datapacks',
-				'# só o Calcite na geração de mundo do próprio vanilla',
 				'# luz, ao lado do motor do vanilla',
 			],
 			proseAfter: ' mostra como cada um é configurado e o histórico de cada número. O site lê os arquivos de resultados quando é compilado, então uma execução recém-gravada aparece aqui no próximo deploy.',

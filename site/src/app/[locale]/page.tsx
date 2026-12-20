@@ -128,7 +128,11 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 				<SectionHead split title={h.performance.title} more={<Link href={lp('/benchmarks')} className="link">{h.performance.moreLink}</Link>} />
 				<PregenRace
 					packsLabel={d.benchmarks.worldgen.switchLabel}
-					copy={{ ...h.performance.race, caption: t(h.performance.race.caption, { total: n0(DATA.packs.chunks), cpu: DATA.machine.cpu, passes: DATA.worldgen.passes }) }}
+					copy={{
+						...h.performance.race,
+						caption: t(h.performance.race.caption, { total: n0(DATA.packs.chunks), cpu: DATA.machine.cpu, passes: DATA.worldgen.passes }),
+						captionPacks: t(h.performance.race.captionPacks, { total: n0(DATA.packs.chunks), cpu: DATA.machine.cpu, passes: DATA.packs.passes }),
+					}}
 				/>
 			</Band>
 			<Uptime locale={locale} />

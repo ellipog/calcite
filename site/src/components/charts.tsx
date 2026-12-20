@@ -16,6 +16,7 @@ export interface Series {
 	pts: readonly (readonly [number, number])[];
 	area?: number;
 	dotted?: boolean;
+	dashed?: boolean;
 	markers?: boolean;
 	end: string;
 }
@@ -99,7 +100,11 @@ export function LineChart({ cfg, label, className }: { cfg: LineCfg; label: stri
 				for (let i = 1; i < s.pts.length; i++) {
 					const ax = X(s.pts[i - 1][0]), ay = Y(s.pts[i - 1][1]), bx = X(s.pts[i][0]), by = Y(s.pts[i][1]);
 					const n = Math.max(1, Math.ceil(Math.max(Math.abs(bx - ax), Math.abs(by - ay))));
-					for (let k = 0; k <= n; k++) if (!s.dotted || Math.floor(along + k) % 2 === 0) set(ax + ((bx - ax) * k) / n, ay + ((by - ay) * k) / n, 1);
+					for (let k = 0; k <= n; k++) {
+						const step = Math.floor(along + k);
+						const draw = s.dotted ? step % 2 === 0 : s.dashed ? step % 7 < 4 : true;
+						if (draw) set(ax + ((bx - ax) * k) / n, ay + ((by - ay) * k) / n, 1);
+					}
 					along += n;
 				}
 				for (const [mx, my] of s.markers ? s.pts : [s.pts[s.pts.length - 1]]) {
@@ -107,7 +112,9 @@ export function LineChart({ cfg, label, className }: { cfg: LineCfg; label: stri
 					for (let dy = -2; dy <= 2; dy++)
 						for (let dx = -2; dx <= 2; dx++) {
 							const ring = Math.abs(dx) === 2 || Math.abs(dy) === 2;
+							const center = dx === 0 && dy === 0;
 							if (s.dotted && !ring) T[(cy + dy) * cols + cx + dx] = 0;
+							else if (s.dashed && !ring && !center) T[(cy + dy) * cols + cx + dx] = 0;
 							else set(cx + dx, cy + dy, 1);
 						}
 				}
@@ -115,10 +122,20 @@ export function LineChart({ cfg, label, className }: { cfg: LineCfg; label: stri
 			for (let x = L; x <= R; x++) set(x, B, 1);
 			for (const v of cfg.xTicks) for (let d = 1; d <= 2; d++) set(X(v), B + d, 1);
 			const ends = cfg.series.map((s) => Y(s.pts[s.pts.length - 1][1]) * dot);
-			if (ends.length === 2 && Math.abs(ends[0] - ends[1]) < 30) {
-				const mid = (ends[0] + ends[1]) / 2, up = ends[0] < ends[1] ? -1 : 1;
-				ends[0] = mid + up * 15;
-				ends[1] = mid - up * 15;
+			if (ends.length >= 2) {
+				const order = ends.map((y, i) => ({ y, i })).sort((a, b) => a.y - b.y);
+				const gap = 22, minY = Tp * dot + 6, maxY = B * dot - 6;
+				for (let k = 1; k < order.length; k++) {
+					if (order[k].y - order[k - 1].y < gap) order[k].y = order[k - 1].y + gap;
+				}
+				if (order[order.length - 1].y > maxY) {
+					const shift = order[order.length - 1].y - maxY;
+					for (const o of order) o.y = Math.max(minY, o.y - shift);
+					for (let k = order.length - 2; k >= 0; k--) {
+						if (order[k + 1].y - order[k].y < gap) order[k].y = Math.max(minY, order[k + 1].y - gap);
+					}
+				}
+				for (const o of order) ends[o.i] = o.y;
 			}
 			setLabels([
 				...cfg.yTicks.map((v) => ({ cls: 'yl', html: cfg.yFmt(v), x: L * dot, y: Y(v) * dot })),
@@ -238,7 +255,7 @@ export function LineChart({ cfg, label, className }: { cfg: LineCfg; label: stri
 					ref={(d) => {
 						dots.current[j] = d;
 					}}
-					className={cn('pointer-events-none absolute -mt-1 -ml-1 hidden size-2', s.dotted ? 'border-2 border-ink bg-paper' : 'bg-ink')}
+					className={cn('pointer-events-none absolute -mt-1 -ml-1 hidden size-2', s.dotted || s.dashed ? 'border-2 border-ink bg-paper' : 'bg-ink')}
 				/>
 			))}
 			{labels.map((l, i) => (

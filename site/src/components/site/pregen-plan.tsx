@@ -15,12 +15,22 @@ export function PregenPlan({ threads, packs }: { threads: number; packs: boolean
 	const chunks = squareChunks(radius);
 	const data = packs ? DATA.packs : DATA.worldgen;
 	const runs = 'runs' in data ? data.runs : data.calcite;
-	const rows = [
-		{ name: 'Calcite', runs },
-		{ name: 'C2ME', runs: data.c2me },
-		{ name: 'Paper', runs: data.paper },
-		{ name: dict.benchCharts.vanilla, runs: data.vanilla },
-	].map(({ name, runs }) => {
+	const rows = (
+		packs
+			? [
+					{ name: 'Calcite', runs },
+					{ name: 'C2ME', runs: data.c2me },
+					{ name: 'Paper', runs: data.paper },
+					{ name: dict.benchCharts.vanilla, runs: data.vanilla },
+				]
+			: [
+					{ name: 'Calcite', runs },
+					{ name: 'Pumpkin', runs: DATA.worldgen.pumpkin },
+					{ name: 'C2ME', runs: data.c2me },
+					{ name: 'Paper', runs: data.paper },
+					{ name: dict.benchCharts.vanilla, runs: data.vanilla },
+				]
+	).map(({ name, runs }) => {
 		const cps = runs.find((r) => r.threads === threads)!.cps;
 		return { name, seconds: chunks / cps };
 	});

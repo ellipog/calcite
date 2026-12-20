@@ -27,6 +27,7 @@ export interface RaceCopy {
 	again: string;
 	clock: string;
 	caption: string;
+	captionPacks: string;
 	aria: string;
 }
 
@@ -88,13 +89,20 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 	const box = useRef<HTMLDivElement>(null), clock = useRef<HTMLSpanElement>(null);
 	const cvs = useRef<(HTMLCanvasElement | null)[]>([]), notes = useRef<(HTMLSpanElement | null)[]>([]);
 
-	const src = packs ? P : { calcite: W.runs, c2me: W.c2me, paper: W.paper, vanilla: W.vanilla };
-	const rows = [
-		{ name: 'Calcite', v: rate(src.calcite, threads) },
-		{ name: 'C2ME', v: rate(src.c2me, threads) },
-		{ name: 'Paper', v: rate(src.paper, threads) },
-		{ name: bc.vanilla, v: rate(src.vanilla, threads) },
-	];
+	const rows = packs
+		? [
+				{ name: 'Calcite', v: rate(P.calcite, threads) },
+				{ name: 'C2ME', v: rate(P.c2me, threads) },
+				{ name: 'Paper', v: rate(P.paper, threads) },
+				{ name: bc.vanilla, v: rate(P.vanilla, threads) },
+			]
+		: [
+				{ name: 'Calcite', v: rate(W.runs, threads) },
+				{ name: 'Pumpkin', v: rate(W.pumpkin, threads) },
+				{ name: 'C2ME', v: rate(W.c2me, threads) },
+				{ name: 'Paper', v: rate(W.paper, threads) },
+				{ name: bc.vanilla, v: rate(W.vanilla, threads) },
+			];
 	const lead = rows[0].v / Math.max(...rows.slice(1).map((r) => r.v));
 	const n0 = (v: number) => Math.round(v).toLocaleString(intl);
 	const rates = rows.map((r) => r.v).join(' ');
@@ -169,9 +177,9 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 				</p>
 			</div>
 			<div ref={box} className="bleed rule-t rule-b">
-				<div className="wrap grid grid-cols-2 gap-x-8 lg:grid-cols-4 lg:gap-x-12">
+				<div className={cn('wrap grid grid-cols-2 gap-x-8', packs ? 'lg:grid-cols-4 lg:gap-x-12' : 'sm:grid-cols-3 lg:grid-cols-5 lg:gap-x-8')}>
 					{rows.map((r, i) => (
-						<div key={r.name} className={cn('min-w-0 py-7 lg:py-9', i >= 2 && 'max-lg:rule-t')}>
+						<div key={r.name} className={cn('min-w-0 py-7 lg:py-9', i >= 2 && 'max-sm:rule-t', packs ? i >= 2 && 'max-lg:rule-t' : i >= 3 && 'sm:max-lg:rule-t')}>
 							<div>
 								<canvas
 									width={SIDE}
@@ -185,7 +193,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 								/>
 							</div>
 							<span className={cn('label mt-5 block leading-none', i === 0 && 'font-medium')}>{r.name}</span>
-							<b className="mt-3 mb-2.5 block font-display text-[clamp(36px,3.8vw,80px)] leading-none font-extrabold tracking-[-0.035em] whitespace-nowrap tabular-nums">{n0(r.v)}</b>
+							<b className={cn('mt-3 mb-2.5 block font-display leading-none font-extrabold tracking-[-0.035em] whitespace-nowrap tabular-nums', packs ? 'text-[clamp(36px,3.8vw,80px)]' : 'text-[clamp(30px,3.1vw,64px)]')}>{n0(r.v)}</b>
 							<span className="block font-mono text-xs leading-normal">
 								{copy.unit}
 								<span
@@ -201,7 +209,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 					))}
 				</div>
 			</div>
-			<p className="mt-5 max-w-[96ch] font-mono text-xs leading-normal">{copy.caption}</p>
+			<p className="mt-5 max-w-[96ch] font-mono text-xs leading-normal">{packs ? copy.captionPacks : copy.caption}</p>
 			<PregenPlan threads={threads} packs={packs} />
 		</div>
 	);

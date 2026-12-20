@@ -35,14 +35,22 @@ export function WorldgenRace({
 	const setN = onThreadsChange ?? setLocal;
 	const { dict, intl } = useLocale();
 	const bc = dict.benchCharts;
-	const src = which === 'worldgen' ? { calcite: W.runs, c2me: W.c2me, paper: W.paper, vanilla: W.vanilla } : P;
 	const fmt = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-	const rows = [
-		{ name: 'Calcite', v: at(src.calcite, n), strong: true },
-		{ name: 'C2ME', v: at(src.c2me, n) },
-		{ name: 'Paper', v: at(src.paper, n) },
-		{ name: bc.vanilla, v: at(src.vanilla, n) },
-	];
+	const rows =
+		which === 'worldgen'
+			? [
+					{ name: 'Calcite', v: at(W.runs, n), strong: true },
+					{ name: 'Pumpkin', v: at(W.pumpkin, n) },
+					{ name: 'C2ME', v: at(W.c2me, n) },
+					{ name: 'Paper', v: at(W.paper, n) },
+					{ name: bc.vanilla, v: at(W.vanilla, n) },
+				]
+			: [
+					{ name: 'Calcite', v: at(P.calcite, n), strong: true },
+					{ name: 'C2ME', v: at(P.c2me, n) },
+					{ name: 'Paper', v: at(P.paper, n) },
+					{ name: bc.vanilla, v: at(P.vanilla, n) },
+				];
 	const lead = rows[0].v / Math.max(...rows.slice(1).map((r) => r.v));
 	const th = tpl(n === 1 ? bc.threadsOne : bc.threadsMany, { n });
 	return (
@@ -54,7 +62,7 @@ export function WorldgenRace({
 				</p>
 			</div>
 			<BarChart
-				nameW={72}
+				nameW={76}
 				rows={rows.map((r) => ({
 					name: r.name,
 					v: r.v,

@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, and its region runtime on 1 to 32 threads, how to run each, and the results.
+description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them beside Pumpkin, vanilla, Paper and C2ME, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, and its region runtime on 1 to 32 threads, how to run each, and the results.
 ---
 
 # Benchmarks
@@ -8,7 +8,7 @@ description: How Calcite's server is timed with 100 bot players, generating a wo
 Five, each run on the server's release build:
 
 - [the bots](#bot-benchmark), which time the server with 100 players on it;
-- [worldgen](#worldgen-benchmark), which times generating a world with Terralith and Terratonic, set up as C2ME's own benchmark is, beside vanilla, Paper and C2ME on the same machine, and without the packs;
+- [worldgen](#worldgen-benchmark), which times generating a world with Terralith and Terratonic, set up as C2ME's own benchmark is, beside vanilla, Paper and C2ME on the same machine, and without the packs beside Pumpkin, vanilla, Paper and C2ME;
 - [a real client](#a-real-client), Mojang's own, joining a new world at view distance 32 and flying over it at 25 and 100 times vanilla's speed, with the server's memory;
 - [light](#light), Calcite's light engine against vanilla's;
 - [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
@@ -102,13 +102,15 @@ calx bench/terralith.calx                      # Calcite at 1, 8, 16 and 32 work
 calx bench/terralith.calx --record             # the same, written to bench/results/terralith-<platform>.json
 calx bench/terralith.calx --threads 8 --radius 512     # a quick look, not recorded
 calx bench/terralith.calx --no-packs --record  # vanilla's own worldgen, the same runs, to bench/results/worldgen-<platform>.json
+calx bench/pumpkin.calx --record               # Pumpkin 0.3.0+26.4-26.70 with ChunkLoader 0.3.0, to bench/results/pumpkin-worldgen-<platform>.json
 calx bench/others.calx --record                # vanilla, Paper and C2ME, the same runs, to bench/results/others-<platform>.json
 calx bench/others.calx --servers c2me --threads 8 --radius 512     # a quick look at one, not recorded
 calx bench/worldgen.calx --prepare-only        # fetch jars/packs, build Calcite, and first-boot Java servers
+calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --servers calcite,pumpkin --workloads vanilla --record
 calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record   # full rotating 3-pass median suite (one server at a time)
 ```
 
-[C2ME](https://modrinth.com/mod/c2me-fabric) publishes a benchmark of how fast it generates a world with [Terralith](https://modrinth.com/datapack/terralith) and [Terratonic](https://modrinth.com/datapack/terratonic), beside Paper and vanilla. [`terralith.calx`](terralith.calx) runs it on Calcite (CAL-92), [`others.calx`](others.calx) runs it on vanilla, Paper and C2ME on the same machine ([D293](../docs/decisions.md)), and [`worldgen.calx`](worldgen.calx) runs both workloads across all four servers over multiple rotating passes (strictly one server process at a time, taking the median and supporting `--resume`). Both are set up as C2ME's benchmark is, but over smaller areas, so one full pass across 1, 8, 16 and 32 threads takes about an hour and a half:
+[C2ME](https://modrinth.com/mod/c2me-fabric) publishes a benchmark of how fast it generates a world with [Terralith](https://modrinth.com/datapack/terralith) and [Terratonic](https://modrinth.com/datapack/terratonic), beside Paper and vanilla. [`terralith.calx`](terralith.calx) runs it on Calcite (CAL-92), [`pumpkin.calx`](pumpkin.calx) runs the vanilla-terrain workload on [Pumpkin](https://pumpkinmc.org/) with ChunkLoader (CAL-2535), [`others.calx`](others.calx) runs it on vanilla, Paper and C2ME on the same machine ([D293](../docs/decisions.md)), and [`worldgen.calx`](worldgen.calx) runs the servers over multiple rotating passes (strictly one server process at a time, taking the median and supporting `--resume`). Both are set up as C2ME's benchmark is, but over smaller areas, so one full pass across 1, 8, 16 and 32 threads takes about an hour and a half:
 
 - **The packs** are the versions made for 26.3, Terralith 2.6.5+26.3 and Terratonic 3.0.31, fetched from Modrinth into `build/bench/packs/` and checked against their SHA-512s. They're Stardust Labs', so they're never committed.
 - **The seed** is C2ME's, 114862964781274189.
@@ -118,9 +120,12 @@ Calcite runs from the release build in `build/bench/<platform>/terralith/`, with
 
 | Server | What runs | Threads set by |
 | --- | --- | --- |
+| Pumpkin | Pumpkin 0.3.0+26.4-26.70 (`anvil` storage, ZLib level 6, `lighting = "default"`) with ChunkLoader 0.3.0 (`batch_size = 256`, `auto_throttle = false`, `rate_limit = 0`) | `taskset` on Linux (P-cores first) for 1 to 16 threads; unrestricted at 32 |
 | Vanilla | Fabric loader 0.20.1 with Fabric API 0.165.0 | `-Dmax.bg.threads` |
 | Paper | Paper 26.3-238 | `chunk-system.worker-threads`, with `io-threads` at 4 |
 | C2ME | C2ME 0.4.2-alpha.0.115, with Lithium 0.26.3, ScalableLux 0.3.0-alpha.0.6, VMP 0.2.0+beta.7.238 and zfastnoise 1.1.2, as C2ME's benchmark runs it | C2ME's `globalExecutorParallelism` |
+
+Pumpkin ships no built-in `/pregen` command and no worldgen worker-thread config knob, so `pumpkin.calx` drives pregeneration with the official ChunkLoader WASM plugin from Pumpkin Market (`batch_size = 256` and `auto_throttle = false`, more than twice as fast as ChunkLoader's default `batch_size = 32`), pins Pumpkin to that many logical CPUs with `taskset` (physical P-cores first, then P-core HT siblings) below 32 threads, and leaves it unrestricted at 32 threads. Pumpkin is configured for standard Anvil `.mca` storage with ZLib level 6 and `lighting = "default"` to match the other servers; a 32-thread check with Pumpkin's native `.pump` format measured 1,241.2 chunks/s on the same 1,024-block area (within 8% of Anvil's 1,346.2). Auditing Pumpkin's saved `.mca` chunks confirms all 16,641 target chunks reach `Status = minecraft:full` with `isLightOn = 1` and populated `SkyLight` and `BlockLight` arrays, though Pumpkin's `.mca` output does not currently write a `structures` compound.
 
 Each runs on JDK 25.0.5 (Temurin) with C2ME's JVM flags: a 16 GiB ZGC heap, touched up front, with compact object headers. Large pages are left out, since Windows only gives them to a process with a privilege it doesn't have. The jars are fetched into `build/bench/jars/` and checked against their hashes, and Fabric and Paper fetch Mojang's server themselves.
 
@@ -164,18 +169,18 @@ Over the whole launch, warm-up included, Calcite used the least CPU time: on one
 
 Calcite's workers spent 66 to 78% of their time on terrain, 17 to 29% on features, 2% on starts, 1% on biomes and 1% finishing chunks. Starts took 9% at 32 threads at 868e0a0, as the workers queued for the templates; since the first worker to ask for one loads it ([D294](../docs/decisions.md)), they take 2% at every count.
 
-Vanilla's own worldgen, the same 3-pass rotating suite without the packs, recorded in [`results/worldgen-linux.json`](results/worldgen-linux.json) and [`results/others-worldgen-linux.json`](results/others-worldgen-linux.json):
+Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e0d92, Calx `0.1.0-nightly.202612191518`) and Pumpkin (`0.3.0+26.4-26.70`, ChunkLoader `0.3.0`) over 3 rotating passes on the same machine, recorded in [`results/worldgen-linux.json`](results/worldgen-linux.json) and [`results/pumpkin-worldgen-linux.json`](results/pumpkin-worldgen-linux.json), beside the 3-pass Minecraft 26.3 Java baselines in [`results/others-worldgen-linux.json`](results/others-worldgen-linux.json):
 
-| Threads | Calcite | C2ME | Paper | Vanilla | Calcite CPU |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 484.9 | 82.8 | 90.1 | 63.1 | 65 s |
-| 2 | 950.0 | 169.5 | 177.7 | 82.6 | 64 s |
-| 4 | 1,785.6 | 341.9 | 356.4 | 183.6 | 68 s |
-| 8 | 3,012.7 | 664.6 | 668.2 | 229.6 | 79 s |
-| 16 | 3,542.6 | 997.8 | 826.6 | 241.2 | 107 s |
-| 32 | 3,824.4 | 1,265.4 | 796.9 | 253.0 | 144 s |
+| Threads | Calcite | Pumpkin | C2ME | Paper | Vanilla | Calcite CPU | Pumpkin CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 599.2 | 128.8 | 82.8 | 90.1 | 63.1 | 50 s | 162 s |
+| 2 | 1,187.7 | 206.2 | 169.5 | 177.7 | 82.6 | 49 s | 166 s |
+| 4 | 2,261.4 | 278.1 | 341.9 | 356.4 | 183.6 | 50 s | 165 s |
+| 8 | 3,720.7 | 518.9 | 664.6 | 668.2 | 229.6 | 60 s | 172 s |
+| 16 | 5,213.2 | 864.0 | 997.8 | 826.6 | 241.2 | 76 s | 198 s |
+| 32 | 5,538.9 | 1,346.2 | 1,265.4 | 796.9 | 253.0 | 95 s | 241 s |
 
-Calcite made 5.86 times C2ME's rate on one thread (5.38 times Paper's, 7.68 times vanilla's), 4.53 times on 8, 3.55 times on 16 and 3.02 times on 32. Over the whole launch, Calcite used 65 s of CPU on one thread against Paper's 308 s, C2ME's 343 s and vanilla's 401 s, and 79 s at 8 threads against 335, 360 and 476. Earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961; at 868e0a0 these were 136.3, 832.1, 1,286.4 and 1,689.8. Here the workers spent 62 to 74% on terrain, 18 to 29% on features, 3% on biomes, 3% on starts and 2 to 3% finishing chunks. The packs' terrain is the dearer part: with them a chunk takes 2.0 times as long on one thread. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
+Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.50 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while Paper and C2ME led Pumpkin on 4 to 16 threads because Pumpkin sizes its internal compute pool from half its visible CPUs. Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 64% on terrain, 29 to 32% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
 
 ## A real client
 
@@ -229,15 +234,15 @@ calx rig/runner/light_timing.calx    # Calcite's light engine against vanilla's,
 
 ### Results
 
-On the reference machine, Linux, Minecraft 26.4, at commit 101d1ef with Calx 662de4a, the median of 15 runs each; the light is the run with it less the run without:
+On the reference machine, Linux, Minecraft 26.4.1, at commit 65e0d92 with Calx `0.1.0-nightly.202612191518`, the median of 15 runs each; the light is the run with it less the run without:
 
 | Workload | Vanilla | Calcite | Calcite is |
 | --- | --- | --- | --- |
-| Flat, 9×9 chunks | 5.43 ms | 3.66 ms | 1.49× as fast |
-| Terrain, 7×7 chunks | 200.55 ms | 127.04 ms | 1.58× as fast |
-| Terrain, 7×7 chunks, 5,000 edits relit | 259.85 ms | 182.74 ms | 1.42× as fast |
+| Flat, 9×9 chunks | 3.34 ms | 3.33 ms | 1.00× as fast |
+| Terrain, 7×7 chunks | 186.62 ms | 50.42 ms | 3.70× as fast |
+| Terrain, 7×7 chunks, 5,000 edits relit | 252.26 ms | 104.46 ms | 2.41× as fast |
 
-Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way. Earlier at commit 565d961 (26.3), the terrain workloads measured 252.4 / 141.7 ms (1.78×) and 311.1 / 194.7 ms (1.60×). Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
+Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way. Earlier at commit 101d1ef (26.4), the terrain workloads measured 200.55 / 127.04 ms (1.58×) and 259.85 / 182.74 ms (1.42×); at commit 565d961 (26.3), they measured 252.4 / 141.7 ms (1.78×) and 311.1 / 194.7 ms (1.60×). Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
 
 ## Regions
 

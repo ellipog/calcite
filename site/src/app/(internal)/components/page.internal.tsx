@@ -171,7 +171,7 @@ export default function Components() {
 							<Accordion
 								items={[
 									{ q: 'Is it vanilla?', a: "It's a new server that aims to match vanilla to the tick, and the oracle rig checks it against the real thing." },
-									{ q: 'How fast is its worldgen?', a: "484.9 chunks a second on one thread and 3,824 on 32, with vanilla's worldgen, on our benchmark." },
+									{ q: 'How fast is its worldgen?', a: `${fmt(DATA.worldgen.runs[0].cps)} chunks a second on one thread and ${fmt(DATA.worldgen.runs[DATA.worldgen.runs.length - 1].cps, 0)} on 32, with vanilla's worldgen, on our benchmark.` },
 									{ q: 'Where does progress show?', a: 'In the terminal, and in chat now and then. Never in a boss bar.' },
 								]}
 							/>
