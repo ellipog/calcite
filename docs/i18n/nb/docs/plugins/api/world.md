@@ -374,3 +374,44 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | Pluginens dynamiske Anvil-verden. |
 
 Returnerer 0 når kallet lykkes.
+
+## terrain_top_y
+
+Leser en kolonne fra et høydekart i en ferdig chunk i en publisert verden, også utenfor regionen til kallet. Returnerer `pending` hvis chunken ikke er ferdig. Laster ikke terreng og godtar ikke høydekart fra verdensgenerering.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 225 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målverdenen. |
+| `x` | `i32` | Blokkens X-koordinat innenfor verdensgrensene. |
+| `z` | `i32` | Blokkens Z-koordinat innenfor verdensgrensene. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | Høydekartet som brukes i den aktive verdenen. |
+
+Resultat: `i32`. Y-koordinaten over den høyeste blokken som passer.
+
+## terrain_request
+
+Legger en midlertidig lastetillatelse for målchunken i kø etter et vellykket kall. Tillatelsen tas i bruk i en senere tick uten å flytte spilleren. Sjekk om chunken er klar med `terrain_top_y` eller `terrain_block_get`. Returnerer `budget_exceeded` hvis serveren allerede har 16 ventende eller aktive tillatelser.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 226 | 1.5 | region, global | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målverdenen. |
+| `x` | `i32` | Blokkens X-koordinat innenfor verdensgrensene. |
+| `z` | `i32` | Blokkens Z-koordinat innenfor verdensgrensene. |
+
+Returnerer 0 når kallet lykkes.

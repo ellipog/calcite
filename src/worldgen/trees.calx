@@ -165,17 +165,25 @@ pub struct Tree {
     pub tags: TreeTags
 }
 
-/// What a tree has set: its roots, logs, leaves and decorations, in sets as vanilla keeps them.
+/// What a tree has set: its roots, logs, leaves and decorations, in sets as vanilla keeps them,
+/// or flat lists when there are no decorators and no `foliage.contains` lookup is needed.
 pub struct Grow {
     pub roots: JavaHashSet<Pos>? = none
     pub trunks: JavaHashSet<Pos>
     pub foliage: JavaHashSet<Pos>
     pub decorations: JavaHashSet<Pos>? = none
+    pub use_lists: bool = false
+    pub trunks_list: List<Pos> = List<Pos>()
+    pub foliage_list: List<Pos> = List<Pos>()
 }
 
 impl Grow {
     pub fn new() -> Grow {
         return Grow { trunks: JavaHashSet<Pos>(), foliage: JavaHashSet<Pos>() }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.trunks.is_empty() and self.foliage.is_empty() and self.trunks_list.is_empty() and self.foliage_list.is_empty()
     }
 }
 
@@ -520,8 +528,47 @@ fn is_free(f: Facts, r: Region, t: Tree, x: i32, y: i32, z: i32) -> bool ! Throw
     return f.in_set(try r.state(f, x, y, z), t.tags.logs)
 }
 
-fn set_tracked<T: RandomSource>(e: Env, r: mut Region, rand: mut T, set: mut JavaHashSet<Pos>, x: i32, y: i32, z: i32, state: u32) ! Thrown {
-    set.insert(Pos { x: x, y: y, z: z })
+fn record_trunk<T: RandomSource>(e: Env, r: mut Region, rand: mut T, g: mut Grow, x: i32, y: i32, z: i32, state: u32) ! Thrown {
+    let pos = Pos { x: x, y: y, z: z }
+    if g.use_lists {
+        if not g.trunks.is_empty() {
+            let prev = g.trunks.len()
+            g.trunks.insert(pos)
+            if g.trunks.len() != prev {
+                g.trunks_list.push(pos)
+            }
+        } else {
+            var dup = false
+            for p in g.trunks_list {
+                if p.x == x and p.y == y and p.z == z {
+                    dup = true
+                    break
+                }
+            }
+            if not dup {
+                if g.trunks_list.len() == 16usize {
+                    g.trunks.reserve(32usize)
+                    for tp in g.trunks_list {
+                        g.trunks.insert(tp)
+                    }
+                    g.trunks.insert(pos)
+                }
+                g.trunks_list.push(pos)
+            }
+        }
+    } else {
+        g.trunks.insert(pos)
+    }
+    _ = try set_live_block(e, mut r, mut rand, x, y, z, state, TREE_FLAGS)
+}
+
+fn record_foliage<T: RandomSource>(e: Env, r: mut Region, rand: mut T, g: mut Grow, x: i32, y: i32, z: i32, state: u32) ! Thrown {
+    let pos = Pos { x: x, y: y, z: z }
+    if g.use_lists {
+        g.foliage_list.push(pos)
+    } else {
+        g.foliage.insert(pos)
+    }
     _ = try set_live_block(e, mut r, mut rand, x, y, z, state, TREE_FLAGS)
 }
 
@@ -572,14 +619,14 @@ fn place_log<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T,
     if axis >= 0 {
         s = f.try_name(s, "axis", axis_name(axis))
     }
-    try set_tracked(e, mut r, mut rand, mut g.trunks, x, y, z, s)
+    try record_trunk(e, mut r, mut rand, mut g, x, y, z, s)
     return true
 }
 
 // `TrunkPlacer.placeBelowTrunkBlock`.
 fn place_below_trunk<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T, t: Tree, g: mut Grow, x: i32, y: i32, z: i32) ! Thrown {
     if let s = try optional_state(e, ps, r, mut rand, t.below_trunk, x, y, z) {
-        try set_tracked(e, mut r, mut rand, mut g.trunks, x, y, z, s)
+        try record_trunk(e, mut r, mut rand, mut g, x, y, z, s)
     }
 }
 
@@ -588,17 +635,17 @@ fn place_below_trunk<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand
 fn try_place_leaf<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T, t: Tree, g: mut Grow, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let here = try r.state(f, x, y, z)
-    if f.get_bool(here, "persistent") {
+    if f.state_persistent(here) {
         return false
     }
     if not (f.is_air(here) or f.in_set(here, t.tags.replaceable)) {
         return false
     }
     var s = try get_state(e, ps, r, mut rand, t.foliage_provider, x, y, z)
-    if f.has(s, "waterlogged") {
-        s = try f.with_bool(s, "waterlogged", f.is_source_of(here, WATER_FLUID))
+    if let wl = f.with_waterlogged(s, f.is_source_of(here, WATER_FLUID)) {
+        s = wl
     }
-    try set_tracked(e, mut r, mut rand, mut g.foliage, x, y, z, s)
+    try record_foliage(e, mut r, mut rand, mut g, x, y, z, s)
     return true
 }
 
@@ -635,6 +682,16 @@ fn all_shuffled<T: RandomSource>(rand: mut T) -> List<i32> {
 /// `TreeFeature.doPlace`: the tree's height and foliage drawn, then, if the tree fits in the
 /// world and has room, its roots, trunk and foliage placed.
 pub fn grow<T: RandomSource>(e: Env, ps: Providers, sin_table: SinTable, r: mut Region, rand: mut T, t: Tree, g: mut Grow, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    if t.decorators.is_empty() and not r.in_level() and not g.use_lists and g.trunks.is_empty() and g.foliage.is_empty() {
+        var is_cherry = false
+        match t.foliage.kind {
+            FoliageKind.Cherry { .. } => is_cherry = true,
+            _ => {},
+        }
+        if not is_cherry {
+            g.use_lists = true
+        }
+    }
     let tree_height = t.trunk.base + rand.next_int_below(t.trunk.rand_a + 1) + rand.next_int_below(t.trunk.rand_b + 1)
     let foliage_height = try foliage_height_of(t.foliage, mut rand, tree_height)
     let trunk_height = tree_height - foliage_height
@@ -1604,7 +1661,7 @@ fn poplar_logs<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut 
                 if here == leaf {
                     let log = try get_state(e, ps, r, mut rand, t.trunk_provider, px, py, pz)
                     let axis = if az == 0 { 0 } else { 2 }
-                    try set_tracked(e, mut r, mut rand, mut g.foliage, px, py, pz, f.try_name(log, "axis", axis_name(axis)))
+                    try record_foliage(e, mut r, mut rand, mut g, px, py, pz, f.try_name(log, "axis", axis_name(axis)))
                 }
             }
         }
@@ -1617,26 +1674,72 @@ fn poplar_logs<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut 
 /// lists.
 pub fn by_y(set: JavaHashSet<Pos>) -> List<Pos> {
     var all = List<Pos>()
+    all.reserve(set.len())
     for p in set {
         all.push(p)
     }
-    if all.is_empty() {
+    if all.len() <= 1usize {
         return all
     }
     var lo = all[0].y
     var hi = all[0].y
     for p in all {
-        lo = lo.min(p.y)
-        hi = hi.max(p.y)
+        if p.y < lo { lo = p.y }
+        if p.y > hi { hi = p.y }
     }
-    var out = List<Pos>()
-    out.reserve(all.len())
-    for yy in lo..hi + 1 {
-        for p in all {
-            if p.y == yy {
-                out.push(p)
+    let span_i64 = i64(hi) - i64(lo) + 1i64
+    if span_i64 <= 0i64 or span_i64 > 4096i64 {
+        var out = List<Pos>()
+        out.reserve(all.len())
+        var yy = lo
+        while yy <= hi {
+            for p in all {
+                if p.y == yy {
+                    out.push(p)
+                }
             }
+            if yy == i32.MAX { break }
+            yy += 1
         }
+        return out
+    }
+    let span = usize.wrap(span_i64)
+    if span <= 64usize {
+        var counts: [usize; 64] = [0usize; 64]
+        for p in all {
+            counts[usize.wrap(p.y - lo)] += 1usize
+        }
+        var acc = 0usize
+        for i in 0usize..span {
+            let c = counts[i]
+            counts[i] = acc
+            acc += c
+        }
+        var out: List<Pos> = [all[0]; all.len()]
+        for p in all {
+            let bi = usize.wrap(p.y - lo)
+            let dst = counts[bi]
+            out[dst] = p
+            counts[bi] = dst + 1usize
+        }
+        return out
+    }
+    var offsets: List<usize> = [0usize; span]
+    for p in all {
+        offsets[usize.wrap(p.y - lo)] += 1usize
+    }
+    var acc = 0usize
+    for i in 0usize..span {
+        let c = offsets[i]
+        offsets[i] = acc
+        acc += c
+    }
+    var out: List<Pos> = [all[0]; all.len()]
+    for p in all {
+        let bi = usize.wrap(p.y - lo)
+        let dst = offsets[bi]
+        out[dst] = p
+        offsets[bi] = dst + 1usize
     }
     return out
 }
@@ -2092,24 +2195,47 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
             }
         }
     }
-    for p in g.trunks {
-        if not any {
-            min_x = p.x; min_y = p.y; min_z = p.z
-            max_x = p.x; max_y = p.y; max_z = p.z
-            any = true
-        } else {
-            min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
-            max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+    if g.use_lists {
+        for p in g.trunks_list {
+            if not any {
+                min_x = p.x; min_y = p.y; min_z = p.z
+                max_x = p.x; max_y = p.y; max_z = p.z
+                any = true
+            } else {
+                min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
+                max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+            }
         }
-    }
-    for p in g.foliage {
-        if not any {
-            min_x = p.x; min_y = p.y; min_z = p.z
-            max_x = p.x; max_y = p.y; max_z = p.z
-            any = true
-        } else {
-            min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
-            max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+        for p in g.foliage_list {
+            if not any {
+                min_x = p.x; min_y = p.y; min_z = p.z
+                max_x = p.x; max_y = p.y; max_z = p.z
+                any = true
+            } else {
+                min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
+                max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+            }
+        }
+    } else {
+        for p in g.trunks {
+            if not any {
+                min_x = p.x; min_y = p.y; min_z = p.z
+                max_x = p.x; max_y = p.y; max_z = p.z
+                any = true
+            } else {
+                min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
+                max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+            }
+        }
+        for p in g.foliage {
+            if not any {
+                min_x = p.x; min_y = p.y; min_z = p.z
+                max_x = p.x; max_y = p.y; max_z = p.z
+                any = true
+            } else {
+                min_x = min_x.min(p.x); min_y = min_y.min(p.y); min_z = min_z.min(p.z)
+                max_x = max_x.max(p.x); max_y = max_y.max(p.y); max_z = max_z.max(p.z)
+            }
         }
     }
     if let decs = g.decorations {
@@ -2132,9 +2258,22 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
     let zs = max_z - min_z + 1
     var shape = Shape { min_x: min_x, min_y: min_y, min_z: min_z, xs: xs, ys: ys, zs: zs, full: [false; usize.wrap(xs * ys * zs)] }
     // 26.4 `TreeFeature.updateLeaves`: fill logs, decorations, roots into shape, then 2-list BFS.
-    for p in g.trunks {
-        if shape.inside(p.x, p.y, p.z) {
-            shape.fill(p.x, p.y, p.z)
+    var blocks_to_check = List<Pos>()
+    if g.use_lists {
+        blocks_to_check.reserve(g.trunks_list.len())
+        for p in g.trunks_list {
+            if shape.inside(p.x, p.y, p.z) {
+                shape.fill(p.x, p.y, p.z)
+            }
+            blocks_to_check.push(p)
+        }
+    } else {
+        blocks_to_check.reserve(g.trunks.len())
+        for p in g.trunks {
+            if shape.inside(p.x, p.y, p.z) {
+                shape.fill(p.x, p.y, p.z)
+            }
+            blocks_to_check.push(p)
         }
     }
     if let decs = g.decorations {
@@ -2150,10 +2289,6 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
                 shape.fill(p.x, p.y, p.z)
             }
         }
-    }
-    var blocks_to_check = List<Pos>()
-    for p in g.trunks {
-        blocks_to_check.push(p)
     }
     var next_blocks_to_check = List<Pos>()
     var distance: i32 = 0
@@ -2176,11 +2311,22 @@ pub fn finish<T: RandomSource>(e: Env, r: mut Region, rand: mut T, t: Tree, g: G
         }
     }
     // 26.4 `TreeFeature.place`: mark all foliage cells full before `updateShapeAtEdge`.
-    for p in g.foliage {
-        if shape.inside(p.x, p.y, p.z) {
-            let idx = shape.index(p.x, p.y, p.z)
-            if not shape.full[idx] {
-                shape.full[idx] = true
+    if g.use_lists {
+        for p in g.foliage_list {
+            if shape.inside(p.x, p.y, p.z) {
+                let idx = shape.index(p.x, p.y, p.z)
+                if not shape.full[idx] {
+                    shape.full[idx] = true
+                }
+            }
+        }
+    } else {
+        for p in g.foliage {
+            if shape.inside(p.x, p.y, p.z) {
+                let idx = shape.index(p.x, p.y, p.z)
+                if not shape.full[idx] {
+                    shape.full[idx] = true
+                }
             }
         }
     }

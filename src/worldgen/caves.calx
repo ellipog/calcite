@@ -11,6 +11,7 @@ import random.any.{AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import std.java.math.{cos, log, pow, sin}
+import std.memory.{uninit}
 import world.chunk.{WORLD_SURFACE_WG}
 import worldgen.codec.{bool_field, bool_of, double_of, field, float_range, float_range_field, int_of, int_range_field, map_of, no_key}
 import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, Facts, UP, direction_name, horizontal, opposite, step_x, step_y, step_z}
@@ -531,18 +532,19 @@ pub fn place_cluster<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: C
     let density = c.density.sample(mut rand)
     let xr = try c.radius.sample(mut rand)
     let zr = try c.radius.sample(mut rand)
+    let stone = f.tag("minecraft:base_stone_overworld")
     for dx in -xr..xr + 1 {
         for dz in -zr..zr + 1 {
             let from_edge = (xr - dx.abs()).min(zr - dz.abs())
             let chance = f64(clamped_map_f32(f32.nearest(from_edge), 0.0f32, f32.nearest(c.edge_distance), c.edge_chance, 1.0f32))
-            try cluster_column(f, mut r, mut rand, c, x + dx, y, z + dz, dx, dz, wetness, chance, height, density)
+            try cluster_column(f, mut r, mut rand, c, stone, x + dx, y, z + dz, dx, dz, wetness, chance, height, density)
         }
     }
     return true
 }
 
 // `SpeleothemClusterFeature.placeColumn`.
-fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Cluster, x: i32, y: i32, z: i32, dx: i32, dz: i32, wetness: f32, chance: f64, cluster_height: i32, density: f32) ! Thrown {
+fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Cluster, stone: BlockSet, x: i32, y: i32, z: i32, dx: i32, dz: i32, wetness: f32, chance: f64, cluster_height: i32, density: f32) ! Thrown {
     let scanned = try scan(f, r, x, y, z, c.search, false, c.base, c.replaceable, c.allow_water) else return
     let ceiling = if c.placement_mode != MODE_FLOOR_ONLY { scanned.ceiling } else { none }
     let base_floor = if c.placement_mode != MODE_CEILING_ONLY { scanned.floor } else { none }
@@ -553,7 +555,7 @@ fn cluster_column<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, c: Clus
     var floor = base_floor
     if want_pool {
         if let fy = base_floor {
-            if try can_place_pool(f, r, c, x, fy, z) {
+            if try can_place_pool(f, r, c, stone, x, fy, z) {
                 floor = some(fy - 1)
                 _ = r.set_block(f, x, fy, z, f.ids.water_state, 2)
             }
@@ -643,7 +645,7 @@ fn speleothem_height<T: RandomSource>(rand: mut T, c: Cluster, dx: i32, dz: i32,
 }
 
 // `canPlacePool`.
-fn can_place_pool(f: Facts, r: Region, c: Cluster, x: i32, y: i32, z: i32) -> bool ! Thrown {
+fn can_place_pool(f: Facts, r: Region, c: Cluster, stone: BlockSet, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let s = try r.state(f, x, y, z)
     if f.is(s, f.ids.water) or f.is(s, c.base) or f.is(s, c.pointed) {
         return false
@@ -653,17 +655,17 @@ fn can_place_pool(f: Facts, r: Region, c: Cluster, x: i32, y: i32, z: i32) -> bo
     }
     for i in 0..4 {
         let d = horizontal(i)
-        if not try beside_water_ok(f, r, x + step_x(d), y, z + step_z(d)) {
+        if not try beside_water_ok(f, r, stone, x + step_x(d), y, z + step_z(d)) {
             return false
         }
     }
-    return try beside_water_ok(f, r, x, y - 1, z)
+    return try beside_water_ok(f, r, stone, x, y - 1, z)
 }
 
 // `canBeAdjacentToWater`.
-fn beside_water_ok(f: Facts, r: Region, x: i32, y: i32, z: i32) -> bool ! Thrown {
+fn beside_water_ok(f: Facts, r: Region, stone: BlockSet, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let s = try r.state(f, x, y, z)
-    return f.in_tag(s, "minecraft:base_stone_overworld") or f.is_water(s)
+    return f.in_set(s, stone) or f.is_water(s)
 }
 
 // `replaceBlocksWithBaseBlocks`: up to `count` from the first, toward `step`, while each takes.
@@ -829,11 +831,29 @@ fn embedded(f: Facts, sin_tbl: SinTable, r: Region, x: i32, y: i32, z: i32, radi
 fn place_drip<T: RandomSource>(f: Facts, r: mut Region, rand: mut T, d: Drip, wind: Wind, base: u32) ! Thrown {
     let block = f.default_state(base)
     let stone = f.tag("minecraft:base_stone_overworld")
+    let r2 = d.radius * d.radius
+    let cache_n = if r2 >= 0 { usize.wrap((r2 + 1).min(512)) } else { 0usize }
+    var h_cache: [i32; 512] = unsafe { uninit() }
+    for k in 0..cache_n {
+        h_cache[k] = -1
+    }
     for dx in -d.radius..d.radius + 1 {
+        let dx2 = dx * dx
         for dz in -d.radius..d.radius + 1 {
-            let current = f32.nearest(f64(f32.nearest(dx * dx + dz * dz)).sqrt())
+            let d2 = dx2 + dz * dz
+            let current = f32.nearest(f64(f32.nearest(d2)).sqrt())
             if not (current > f32.nearest(d.radius)) {
-                var height = d.height_at(current)
+                var height = -1
+                if d2 >= 0 and usize.wrap(d2) < cache_n {
+                    let d2u = usize.wrap(d2)
+                    height = h_cache[d2u]
+                    if height < 0 {
+                        height = d.height_at(current)
+                        h_cache[d2u] = height
+                    }
+                } else {
+                    height = d.height_at(current)
+                }
                 if height > 0 {
                     if f64(rand.next_float()) < 0.2 {
                         height = i32.saturate(f32.nearest(height) * float_between(mut rand, 0.8f32, 1.0f32))

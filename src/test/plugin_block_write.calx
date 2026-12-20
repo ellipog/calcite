@@ -41,7 +41,7 @@ const ID: str = "builder"
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"persistence\""
 
 const BUILDER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, LIFETIME_SESSION, Player, RegionCtx, TASK_OWNER_CHUNK, World}
+import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, TASK_OWNER_CHUNK, World}
 import calcite.attrs.{command, on, plugin, task}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
@@ -53,6 +53,7 @@ pub struct Builder {
     look: Look
     put_look: PutLook
     top: Top
+    terrain: Terrain
     scan: Scan
     tiles: Tiles
     bad_box: BadBox
@@ -238,6 +239,43 @@ fn top_at(ctx: RegionCtx, x: i32, z: i32) -> String ! AbiError {
 @command("btop")
 pub fn top(ctx: RegionCtx, x: i32, z: i32) -> Text {
     return Text.plain(match top_at(ctx, x, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn remote(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let world = if mode == 4 { try ctx.world_by_name(String("minecraft:the_nether")) } else { try overworld(ctx) }
+    let pos = BlockPos { x: x, y: y, z: z }
+    if mode == 1 {
+        try ctx.terrain_request(world, x, z)
+        let status = match ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE) { ok(_) => 0, err(e) => e.code }
+        return "queued {status}."
+    }
+    if mode == 2 {
+        let height = try ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE_WG)
+        return "unexpected {height}."
+    }
+    if mode == 3 {
+        for dz in 0..4 {
+            for dx in 0..4 {
+                try ctx.terrain_request(world, x + 16 * dx, z + 16 * dz)
+            }
+        }
+        try ctx.terrain_request(world, x, z)
+        let refusal = match ctx.terrain_request(world, x + 64, z) { ok => 0, err(e) => e.code }
+        return "budget {refusal}."
+    }
+    if mode == 4 {
+        let block = match ctx.block_get(world, pos) { ok(_) => 0, err(e) => e.code }
+        let height = match ctx.world_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE) { ok(_) => 0, err(e) => e.code }
+        return "local {block} {height}."
+    }
+    let block = try ctx.terrain_block_get(world, pos)
+    let height = try ctx.terrain_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE)
+    return "remote {block} {height}."
+}
+
+@command("bterrain")
+pub fn terrain(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match remote(ctx, mode, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
 }
 
 fn scan_at(ctx: RegionCtx, box: BlockBox, state: i32) -> String ! AbiError {
@@ -903,6 +941,12 @@ fn exercise(dir: String, runtime: String) {
     _ = expect(mut rig, steve, "btop 14 14", "top -60.")
     _ = expect(mut rig, steve, "bget 14 -61 14", "is {s.grass}.")
     _ = expect(mut rig, steve, "bscan 0 -61 0 15 -61 15 {s.grass}", "count 256 of 256.")
+    _ = expect(mut rig, steve, "bterrain 0 14 -61 14", "remote {s.grass} -60.")
+    _ = expect(mut rig, steve, "bterrain 0 30000000 -61 14", "status -1.")
+    _ = expect(mut rig, steve, "bterrain 0 14 400 14", "status -1.")
+    _ = expect(mut rig, steve, "bterrain 2 14 -61 14", "status -1.")
+    _ = expect(mut rig, steve, "bterrain 4 14 64 14", "local -11 -11.")
+    _ = expect(mut rig, steve, "bterrain 1 30000000 -61 14", "status -1.")
 
     // Refusals, which set nothing. The server is one region, so a far block is in it but not
     // loaded, while another world is outside it.
@@ -1032,6 +1076,8 @@ fn exercise(dir: String, runtime: String) {
     check(suggested == s.stone, "the suggestion's block: {suggested}, stone {s.stone}")
 
     loot_and_heal(mut rig, steve, runtime)
+    _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
+    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
     chunk_data_roundtrip(mut rig, steve, s.stone)
     discarded_chunk_data(mut rig, steve, s.stone)
     check(faults(mut rig) == [String("failed")], String("the faulted chunk callback was not reported"))
@@ -1063,9 +1109,20 @@ fn recorded(dir: String) {
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    check(rig.server.driver.value!.host.plugins[0].runtime == (if is_file(join(dir.copy(), "plugins/builder.{native_ext()}")) { "native" } else { "wasm" }), String("unexpected terrain fixture runtime"))
     rig.server.reseed_levels(0, 1685)
     let steve = prepared(mut rig)
     let s = states(mut rig)
+    let teleport = rig.clients[steve].teleport
+    _ = expect(mut rig, steve, "bterrain 0 4096 -61 0", "status -18.")
+    _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "queued -18.")
+    var ready = false
+    for _ in 0..3 {
+        let reply = said(mut rig, steve, "bterrain 0 4096 -61 0")
+        if reply.contains("remote {s.grass} -60.") { ready = true; break }
+        check(reply.contains("status -18."), "unexpected terrain result: {reply}")
+    }
+    check(ready and rig.clients[steve].teleport == teleport, String("destination did not load without teleporting"))
     rig.console(String("setblock 2 -60 6 minecraft:redstone_lamp"))
     rig.console(String("setblock 2 -60 22 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"))
     for line in ["bput 3 -60 6 {s.power} 3", "bput 2 -55 26 {s.sand} 3", "bput 8 -55 26 {s.sand} 515", "btiles 14 -60 6 {s.stone} {s.dirt} {s.planks} {s.stone}", "bput 2 -60 22 0 3", "bputget 14 -60 2 {s.stone}"] {

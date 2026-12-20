@@ -374,3 +374,44 @@ int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
 
 成功時は 0 を返します。
+
+## terrain_top_y
+
+公開済みのワールドで、完全に読み込まれたチャンクの高さマップの列を1つ読み取ります。呼び出し元リージョン外も対象です。未準備なら `pending` を返します。地形は読み込まず、生成用の高さマップは指定できません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 225 | 1.5 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 移動先のワールド。 |
+| `x` | `i32` | ワールドの範囲内のブロック X 座標。 |
+| `z` | `i32` | ワールドの範囲内のブロック Z 座標。 |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 現在の高さマップ。 |
+
+結果: `i32`. 条件に合う最上部のブロックの1つ上の Y 座標。
+
+## terrain_request
+
+呼び出しが成功したら、移動先チャンク1つに一時的な読み込みチケットを予約します。処理は後続のティックで行われ、プレイヤーは移動しません。準備状況は `terrain_top_y` または `terrain_block_get` で確認できます。サーバー全体で保留中と有効なチケットが16件に達すると `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 226 | 1.5 | region, global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 移動先のワールド。 |
+| `x` | `i32` | ワールドの範囲内のブロック X 座標。 |
+| `z` | `i32` | ワールドの範囲内のブロック Z 座標。 |
+
+成功時は 0 を返します。

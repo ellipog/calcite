@@ -53,7 +53,7 @@ import registry.codecs.{environment_attributes}
 import world.hopper_reach.{HopperWorld, Shearable, Wearer}
 import json.tree.{Json, Member}
 import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark}
-import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData}
+import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENTS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_REDSTONE_WIRE_ORIENTATIONS, DEBUG_VILLAGE_SECTIONS, DebugGameEvent, DebugUpdate, DebugValue, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import pack.data.{Data}
@@ -65,7 +65,7 @@ import random.xoroshiro.{mix_stafford13}
 import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, INIT_FINISH, INIT_GONE, INIT_WANT, Loaded, Proto, SavedChunk, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
-import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightRegistryFence, LightService, LightSetup, LightThread, RESET_STEP, reset_done, saves_in}
+import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
 import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_event_id, poi_value}
 import server.lent.{Sequences}
 import server.log.{Entry}
@@ -79,6 +79,7 @@ import std.bytes.{put_u32_le}
 import std.crypto.{random_bytes}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
+import std.net.{Waker}
 import std.panic.{pop_context, push_context_values}
 import std.time.{Instant}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
@@ -328,8 +329,10 @@ struct Columns {
     flat_uniform_heights: List<i32> = List<i32>()
     // Per-chunk bitmask: CF_FLAT (1), CF_FLAT_AROUND (2), CF_LIGHT_NON_FLAT (4), CF_LIGHT_MATCHES_FLAT (8), CF_LIVE (16), CF_FULL (32).
     chunk_flags: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
-    // Direct-mapped 256x256 byte grid for cx, cz in [-128..128) eliminating hash lookups on hot chunk queries.
+    // Direct-mapped 256x256 byte grid for cx in [cf_origin_x..cf_origin_x+256), cz in [cf_origin_z..cf_origin_z+256).
     grid_flags: List<u8> = List<u8>()
+    cf_origin_x: i32 = -128
+    cf_origin_z: i32 = -128
     // Direct-mapped 128x128 live_chunks index grid for cx, cz in [-64..64) (-1 = not live).
     grid_live_idx: List<i32> = List<i32>()
     non_flat_biomes: bool = false
@@ -664,17 +667,53 @@ const CF_TICKING: u8 = 64u8
 const CF_SETTLED_SAVED: u8 = 128u8
 const CF_NO_GRID: usize = 65536
 
-fn cf_grid_slot(k: i64) -> usize {
-    let gx = i32.wrap(k) + 128
-    let gz = i32.wrap(k >> 32) + 128
+fn cf_grid_slot(k: i64, ox: i32, oz: i32) -> usize {
+    let gx = i64(i32.wrap(k)) - i64(ox)
+    let gz = i64(i32.wrap(k >> 32)) - i64(oz)
     if gx >= 0 and gx < 256 and gz >= 0 and gz < 256 {
         return usize.wrap((gz << 8) | gx)
     }
     return CF_NO_GRID
 }
 
-fn cf_set(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, bit: u8) {
-    let gs = cf_grid_slot(k)
+enum DeferredGhostChunk {
+    Saved(Shared<Chunk>)
+    Live(Chunk)
+    Flat
+}
+
+struct DeferredGhostSeed {
+    chunk: DeferredGhostChunk
+    light: Shared<CompactLight>?
+    was_full: bool
+}
+
+fn materialize_deferred_ghost(chunk: DeferredGhostChunk, light: Shared<CompactLight>?, states: LightStates, min_y: i32, total: i32) -> (LightBody, List<List<u8>?>, List<List<u8>?>, bool) {
+    let lb = match chunk {
+        DeferredGhostChunk.Saved(sc) => {
+            let light_chunk = if sc.value.has_packed() { sc.value.without_packed().into_shared() } else { sc.copy() }
+            var sources = SkySources.new(min_y)
+            sources.fill_from(light_chunk.value, states)
+            LightBody.Saved(light_chunk, sources)
+        },
+        DeferredGhostChunk.Live(lc) => {
+            let c = lc.copy()
+            var sources = SkySources.new(min_y)
+            sources.fill_from(c, states)
+            LightBody.Changed(c, sources)
+        },
+        DeferredGhostChunk.Flat => LightBody.Flat,
+    }
+    if let cl = light {
+        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.empty_sky_mask, cl.value.sky, total)
+        let block = decode_compact_layers(cl.value.block_mask, cl.value.empty_block_mask, cl.value.block, total)
+        return (lb, sky, block, true)
+    }
+    return (lb, [], [], false)
+}
+
+fn cf_set(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, ox: i32, oz: i32, k: i64, bit: u8) {
+    let gs = cf_grid_slot(k, ox, oz)
     if gs < CF_NO_GRID {
         if grid.is_empty() {
             grid = [0u8; 65536]
@@ -694,8 +733,8 @@ fn cf_set(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, bit: u8) {
     }
 }
 
-fn cf_clear(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, bit: u8) {
-    let gs = cf_grid_slot(k)
+fn cf_clear(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, ox: i32, oz: i32, k: i64, bit: u8) {
+    let gs = cf_grid_slot(k, ox, oz)
     if gs < CF_NO_GRID {
         if grid.is_empty() {
             return
@@ -724,8 +763,8 @@ fn cf_clear(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, bit: u8) {
     }
 }
 
-fn cf_set_light(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, matches_flat: bool) {
-    let gs = cf_grid_slot(k)
+fn cf_set_light(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, ox: i32, oz: i32, k: i64, matches_flat: bool) {
+    let gs = cf_grid_slot(k, ox, oz)
     if gs < CF_NO_GRID {
         if grid.is_empty() {
             grid = [0u8; 65536]
@@ -745,6 +784,48 @@ fn cf_set_light(m: mut OpenHashMap<i64, u8>, grid: mut List<u8>, k: i64, matches
     if next != cur {
         m.insert(k, next)
     }
+}
+
+fn mask_bit_set(bits: List<u8>, i: i32) -> bool {
+    let byte = usize.wrap(i >> 3)
+    if byte >= bits.len() {
+        return false
+    }
+    return (bits[byte] & u8.wrap(1 << (i & 7))) != 0u8
+}
+
+pub fn decode_compact_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<CompactLayer>, total: i32) -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    out.reserve(usize.wrap(total))
+    var idx: usize = 0
+    for i in 0..total {
+        if mask_bit_set(mask, i) and idx < layers.len() {
+            out.push(some(expand_compact_layer(layers[idx]).data))
+            idx += 1
+        } else if mask_bit_set(empty_mask, i) {
+            out.push(some([0u8; 2048]))
+        } else {
+            out.push(none)
+        }
+    }
+    return out
+}
+
+pub fn decode_light_layers(mask: List<u8>, empty_mask: List<u8>, layers: List<LightLayer>, total: i32) -> List<List<u8>?> {
+    var out = List<List<u8>?>()
+    out.reserve(usize.wrap(total))
+    var idx: usize = 0
+    for i in 0..total {
+        if mask_bit_set(mask, i) and idx < layers.len() {
+            out.push(some(layers[idx].data.copy()))
+            idx += 1
+        } else if mask_bit_set(empty_mask, i) {
+            out.push(some([0u8; 2048]))
+        } else {
+            out.push(none)
+        }
+    }
+    return out
 }
 
 fn compact_layer_matches_slice(layer: CompactLayer, expected: List<u8>, base: usize) -> bool {
@@ -870,11 +951,39 @@ fn compact_matches_flat(data: CompactLight, sections: i32, sky_layers: List<u8>,
 
 impl Columns {
     fn cf_get(self, k: i64) -> u8 {
-        let gs = cf_grid_slot(k)
+        let gs = cf_grid_slot(k, self.cf_origin_x, self.cf_origin_z)
         if gs < CF_NO_GRID {
             return if gs < self.grid_flags.len() { self.grid_flags[gs] } else { 0u8 }
         }
         return self.chunk_flags.get(k) ?? 0u8
+    }
+
+    fn recenter_cf_grid(mut self, cx: i32, cz: i32) {
+        let min_o = i64(i32.MIN)
+        let max_o = i64(i32.MAX) - 256
+        let ox = i32.wrap((i64(cx) - 128).max(min_o).min(max_o))
+        let oz = i32.wrap((i64(cz) - 128).max(min_o).min(max_o))
+        if self.cf_origin_x == ox and self.cf_origin_z == oz {
+            return
+        }
+        self.cf_origin_x = ox
+        self.cf_origin_z = oz
+        if self.grid_flags.is_empty() and self.chunk_flags.is_empty() {
+            return
+        }
+        if self.grid_flags.is_empty() {
+            self.grid_flags = [0u8; 65536]
+        } else {
+            for i in 0..65536usize {
+                self.grid_flags[i] = 0u8
+            }
+        }
+        for (k, v) in self.chunk_flags {
+            let gs = cf_grid_slot(k, ox, oz)
+            if gs < CF_NO_GRID {
+                self.grid_flags[gs] = v
+            }
+        }
     }
 
     fn is_flat_template_k(self, k: i64) -> bool {
@@ -887,7 +996,7 @@ impl Columns {
         if not self.is_flat_template_k(k) {
             for x in cx - 1..cx + 2 {
                 for z in cz - 1..cz + 2 {
-                    cf_clear(mut self.chunk_flags, mut self.grid_flags, ChunkPos { x: x, z: z }.pack(), CF_FLAT_AROUND)
+                    cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, ChunkPos { x: x, z: z }.pack(), CF_FLAT_AROUND)
                 }
             }
             return
@@ -897,9 +1006,9 @@ impl Columns {
                 let np = ChunkPos { x: x, z: z }
                 let nk = np.pack()
                 if flat_columns(self, np) {
-                    cf_set(mut self.chunk_flags, mut self.grid_flags, nk, CF_FLAT_AROUND)
+                    cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, nk, CF_FLAT_AROUND)
                 } else {
-                    cf_clear(mut self.chunk_flags, mut self.grid_flags, nk, CF_FLAT_AROUND)
+                    cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, nk, CF_FLAT_AROUND)
                 }
             }
         }
@@ -960,7 +1069,7 @@ impl Columns {
         self.live_keys.push(k)
         self.live_idx.insert(k, idx)
         self.live_grid_set(k, i32.wrap(idx))
-        cf_set(mut self.chunk_flags, mut self.grid_flags, k, CF_LIVE)
+        cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_LIVE)
         self.update_flat_around(k)
     }
 
@@ -968,7 +1077,7 @@ impl Columns {
         _ = self.shared_live.remove(k)
         let idx = self.live_idx.remove(k) else return none
         self.live_grid_set(k, -1)
-        cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_LIVE)
+        cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_LIVE)
         self.invalidate_rtick()
         let gone = self.live_chunks.swap_remove(idx)
         _ = self.live_keys.swap_remove(idx)
@@ -1346,9 +1455,9 @@ impl Columns {
                 }
                 saved.flat_template = is_flat
                 if is_flat {
-                    cf_set(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
+                    cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
                 } else {
-                    cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
+                    cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
                 }
                 if is_flat {
                     if exact_flat {
@@ -1401,12 +1510,12 @@ impl Columns {
             },
             Body.Loading => {
                 self.has_saved_or_loading = true
-                cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
+                cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Loading)
             },
             Body.Flat => {
-                cf_set(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
+                cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
                 _ = self.rests.take(k)
                 self.slots.insert(k, Body.Flat)
                 self.note_arrived(k)
@@ -1428,7 +1537,7 @@ impl Columns {
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
         let gone = self.slots.remove(k) else return none
-        cf_clear(mut self.chunk_flags, mut self.grid_flags, k, CF_FLAT)
+        cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
         self.update_flat_around(k)
         self.note_arrived(k)
         _ = self.flush_hoppers()
@@ -2812,6 +2921,11 @@ pub struct Level {
     // light, side effects and packets stay as they were till the new engine's lit them again; and
     // whether the server's stopping, so a new engine isn't told the chunks again.
     light_setup: LightSetup? = none
+    light_waker: Waker? = none
+    light_pool: LightRouter? = none
+    saving_per_shard: List<Deque<(i64, Whole)>> = List<Deque<(i64, Whole)>>()
+    deferred_ghost_seeds: OpenHashMap<i64, DeferredGhostSeed> = OpenHashMap<i64, DeferredGhostSeed>()
+    light_seeding: OpenHashSet<i64> = OpenHashSet<i64>()
     relighting: OpenHashSet<i64> = OpenHashSet<i64>()
     light_closing: bool = false
     // The chunks light's initialized, and those it's lit, which are full.
@@ -2829,6 +2943,7 @@ pub struct Level {
     // The chunks that may have come to be full, or stopped being, since `take_full_changes` was
     // last asked, and those it last said are full (CAL-148).
     full_maybe: List<i64> = List<i64>()
+    full_maybe_set: OpenHashSet<i64> = OpenHashSet<i64>()
     full_told: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks whose promotion to full had its confirmation cancelled by a ticking one before
     // they were full, with the level each last came to; of them, those whose ticking promotion's
@@ -2840,6 +2955,14 @@ pub struct Level {
     // The chunks whose holders were at full or lower when their levels last changed.
     full_level: OpenHashSet<i64> = OpenHashSet<i64>()
     generation_tickets: OpenHashSet<i64> = OpenHashSet<i64>()
+    gen_bulk: bool = false
+    pregen_order: bool = false
+    pregen_ticket_snapshot: OpenHashSet<i64> = OpenHashSet<i64>()
+    bulk_non_pregen: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
+    bulk_non_pregen_dirty: bool = true
+    bulk_unsafe_all: bool = false
+    pregen_held: OpenHashSet<i64> = OpenHashSet<i64>()
+    pregen_ready: List<i64> = List<i64>()
     // The chunks that came to be full while their holders have been there, as vanilla's holder
     // keeps its `LevelChunk` till it unloads (CAL-1193).
     been_full: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -3953,7 +4076,7 @@ impl Level {
             let column = self.columns.slots.find(k) else continue
             v.columns.invalidate_rtick_at(k)
             v.full_chunks.insert(k)
-            cf_set(mut v.columns.chunk_flags, mut v.columns.grid_flags, k, CF_FULL)
+            cf_set(mut v.columns.chunk_flags, mut v.columns.grid_flags, v.columns.cf_origin_x, v.columns.cf_origin_z, k, CF_FULL)
             if let ticks = self.block_ticks.membership(k) { v.block_ticks.add_container(k, ticks) }
             v.inhabited.insert(k, self.inhabited_time(unpacked(k)))
             v.columns.put(k, column.copy())
@@ -4046,12 +4169,14 @@ impl Level {
         worker.columns.read_ok = false
         worker.columns.chunk_flags.clear()
         worker.columns.grid_flags.clear()
+        worker.columns.cf_origin_x = self.columns.cf_origin_x
+        worker.columns.cf_origin_z = self.columns.cf_origin_z
         worker.full_chunks.clear()
         worker.light_data.clear()
         for k in keys {
             if let slot_body = self.columns.slots.find(k) {
                 worker.full_chunks.insert(k)
-                cf_set(mut worker.columns.chunk_flags, mut worker.columns.grid_flags, k, CF_FULL)
+                cf_set(mut worker.columns.chunk_flags, mut worker.columns.grid_flags, worker.columns.cf_origin_x, worker.columns.cf_origin_z, k, CF_FULL)
                 worker.columns.slots.insert(k, slot_body.copy())
             } else {
                 continue
@@ -6357,18 +6482,18 @@ impl Level {
                 mf = self.flat_light_uniform and compact_matches_flat(ld.value, self.sections, self.flat_sky_layers, self.flat_block_layers)
             }
             if found_l {
-                cf_set_light(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, mf)
+                cf_set_light(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, mf)
             }
         }
     }
 
     fn note_light_flag(mut self, k: i64, ld: CompactLight) {
         let mf = self.flat_light_uniform and compact_matches_flat(ld, self.sections, self.flat_sky_layers, self.flat_block_layers)
-        cf_set_light(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, mf)
+        cf_set_light(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, mf)
     }
 
     fn clear_light_flag(mut self, k: i64) {
-        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_LIGHT_NON_FLAT | CF_LIGHT_MATCHES_FLAT)
     }
 
     /// Gives the level the light of a flat chunk among flat ones, which theirs is, for natural
@@ -6695,6 +6820,10 @@ impl Level {
         self.light_eager = false
         self.light_here = none
         self.light_setup = none
+        self.light_waker = none
+        self.light_pool = none
+        self.saving_per_shard.clear()
+        self.light_seeding.clear()
         self.light_to = none
         self.light_pending = none
         self.light_back = none
@@ -6703,6 +6832,8 @@ impl Level {
             self.lighting = true
             if let j = jobs {
                 setup.testing(context.contain_test)
+                self.light_setup = some(setup.copy())
+                self.light_waker = some(j.poll_waker())
                 let asks = Receiver<Deque<LightAsk>>()
                 let back = Receiver<LightDone>()
                 self.light_to = some(asks.sender())
@@ -6773,6 +6904,9 @@ impl Level {
         if self.chunks_away() > 0 {
             return true
         }
+        if let pool = self.light_pool {
+            return pool.work_away()
+        }
         return match self.light_to {
             some(_) => self.light_covered < self.light_handed or self.light_more,
             none => false,
@@ -6782,8 +6916,8 @@ impl Level {
     pub fn loopback_work_for_test(self) -> String {
         let (chunks, regions, spawn) = if let j = self.jobs { j.away_by_kind_for_test() } else { (0usize, 0usize, 0usize) }
         let pois = if let j = self.poi_jobs { j.reads_away() } else { 0usize }
-        let light_asks = if self.light_to != none and self.light_handed > self.light_covered { self.light_handed - self.light_covered } else { 0u64 }
-        let light_more = self.light_to != none and self.light_more
+        let light_asks = if let pool = self.light_pool { pool.in_flight_count() } else if self.light_to != none and self.light_handed > self.light_covered { self.light_handed - self.light_covered } else { 0u64 }
+        let light_more = if let pool = self.light_pool { pool.any_more() } else { self.light_to != none and self.light_more }
         return "chunk_requests={chunks}, region_reads={regions}, spawn={spawn}, poi_reads={pois}, terrain_batches={self.terrain_batches.len()}, terrain_backlog={self.terrain_backlog != none}, light_asks={light_asks}, light_more={light_more}"
     }
 
@@ -6960,9 +7094,30 @@ impl Level {
         return self.dropping.len()
     }
 
+    fn saving_count(self) -> usize {
+        var total = self.saving.len()
+        for q in self.saving_per_shard {
+            total += q.len()
+        }
+        return total
+    }
+
+    fn saving_empty(self) -> bool {
+        if not self.saving.is_empty() {
+            return false
+        }
+        for q in self.saving_per_shard {
+            if not q.is_empty() {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Whether chunk reads, lighting, or saves are currently in flight for this level.
     pub fn has_pending_io(self) -> bool {
-        return not self.reading.chunks.is_empty() or self.light_covered < self.light_sent or self.light_blocks != none or not self.saving.is_empty() or not self.saves_waiting.is_empty() or not self.asks.is_empty()
+        let light_busy = if let pool = self.light_pool { pool.any_in_flight(false) or pool.has_pending() } else { self.light_covered < self.light_sent }
+        return not self.reading.chunks.is_empty() or light_busy or self.light_blocks != none or not self.saving_empty() or not self.saves_waiting.is_empty() or not self.asks.is_empty()
     }
 
     /// Marks that chunk simulation/ticking membership changed so stalled scheduled ticks are rechecked.
@@ -6973,6 +7128,7 @@ impl Level {
     /// Adds `player` in `chunk`, as `ChunkMap.updatePlayerStatus` does. What their tickets
     /// come to loads at the next `pump`.
     pub fn add_player(mut self, chunk: ChunkPos, player: i32) {
+        self.bulk_non_pregen_dirty = true
         self.dm.add_player(chunk.pack(), player)
     }
 
@@ -6985,6 +7141,7 @@ impl Level {
     /// section, until the next `pump`.
     pub fn move_player(mut self, from: ChunkPos, to: ChunkPos, player: i32) {
         self.dm.remove_player(from.pack(), player)
+        self.bulk_non_pregen_dirty = true
         self.dm.add_player(to.pack(), player)
         // One who jumped further than the next chunk, through a portal or by a teleport, wants
         // the light of the chunks full in their view now, so a chunk lit as it's made, as an end
@@ -7063,6 +7220,7 @@ impl Level {
         if not self.spawns.contains(k) {
             self.spawns.push(k)
         }
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.PlayerSpawn, SPAWN_RADIUS))
         self.sync_join_urgent()
         self.pump()
@@ -7128,6 +7286,7 @@ impl Level {
     /// at once, the holder waited for its ticking chunk as the purge came, so the ticket didn't run
     /// down that tick and ran out a tick after vanilla's.
     pub fn place_portal_ticket(mut self, chunk: ChunkPos) {
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(chunk.pack(), Ticket.with_radius(TicketType.Portal, PORTAL_RADIUS))
     }
 
@@ -7135,6 +7294,7 @@ impl Level {
     /// arena loaded, and settles what it comes to; and takes it away, as one without lets it go,
     /// where it's there (D586).
     pub fn load_dragon(mut self) {
+        self.bulk_non_pregen_dirty = true
         if self.dm.add_ticket(ChunkPos { x: 0, z: 0 }.pack(), Ticket.with_radius(TicketType.Dragon, 9)) {
             self.pump()
         }
@@ -7393,6 +7553,7 @@ impl Level {
     /// Adds an `ender_pearl` ticket 2 around `chunk`, as an ender pearl keeps where it flies
     /// loaded, `placeEnderPearlTicket`, and settles what it comes to (D579).
     pub fn load_pearl(mut self, chunk: ChunkPos) {
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(chunk.pack(), Ticket.with_radius(TicketType.EnderPearl, 2))
         self.pump()
     }
@@ -7435,6 +7596,7 @@ impl Level {
         if not self.join_searches.contains(k) {
             self.join_searches.push(k)
         }
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.SpawnSearch, 0))
         self.sync_join_urgent()
         self.pump()
@@ -7447,6 +7609,7 @@ impl Level {
     pub fn set_forced(mut self, pos: ChunkPos, forced: bool) -> bool {
         let changed = self.dm.update_forced(pos, forced)
         if changed {
+            self.bulk_non_pregen_dirty = true
             self.pump()
         }
         if forced and changed {
@@ -7501,6 +7664,7 @@ impl Level {
         self.read_cache_get(k, READ_FULL, full, true)
         if not full {
             self.take_reads()
+            self.bulk_non_pregen_dirty = true
             _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, FULL))
         }
         if self.dm.chunk_level(k, false) > FULL {
@@ -7514,6 +7678,7 @@ impl Level {
     /// has no holder at that level yet, `runDistanceManagerUpdates`.
     pub fn read_references_now(mut self, chunk: ChunkPos) {
         let k = chunk.pack()
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, REFERENCES_LEVEL))
         if self.dm.chunk_level(k, false) > REFERENCES_LEVEL {
             self.pump()
@@ -7582,6 +7747,7 @@ impl Level {
     /// on the server's thread for that status adds it, `getChunkFutureMainThread`, and settles
     /// what it comes to (CAL-526).
     pub fn load_at(mut self, chunk: ChunkPos, level: i32) {
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(chunk.pack(), Ticket.new(TicketType.Unknown, level))
         self.pump()
     }
@@ -8250,13 +8416,16 @@ impl Level {
             self.full_level.insert(k)
             if self.loaded_chunks.contains(k) {
                 self.full_chunks.insert(k)
-                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
+                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
+                if not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
+                    self.pregen_ready.push(k)
+                }
             }
         } else {
             self.columns.invalidate_rtick_at(k)
             self.full_level.remove(k)
             self.full_chunks.remove(k)
-            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
+            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         }
         if let was = self.unconfirmed.find(k) {
             let before = was
@@ -8380,6 +8549,20 @@ impl Level {
     /// full that came back to a full level comes in the rank it was given as it did, `full_back`, in
     /// the order the distance manager's update reached it, as vanilla's `updateFutures` promotes it
     /// then, its future done already, and isn't held for any still to come (CAL-1362).
+    fn push_full_maybe(mut self, k: i64) {
+        if not self.full_maybe_set.contains(k) {
+            self.full_maybe_set.insert(k)
+            self.full_maybe.push(k)
+        }
+    }
+
+    fn note_full_maybe(mut self, k: i64) {
+        if self.bulk_pregen_only(k) and not self.full_told.contains(k) and not self.full_hidden.contains(k) and not self.full_pending.contains(k) and not self.full_held.contains(k) and not self.full_ranks.contains(k) {
+            return
+        }
+        self.push_full_maybe(k)
+    }
+
     pub fn take_full_changes(mut self) -> List<(ChunkPos, FullChange)> {
         var out = List<(ChunkPos, FullChange)>()
         if self.full_maybe.is_empty() {
@@ -8387,6 +8570,7 @@ impl Level {
         }
         let maybe = self.full_maybe.copy()
         self.full_maybe.clear()
+        self.full_maybe_set.clear()
         var came = List<(i32, ChunkPos)>()
         var shown = List<ChunkPos>()
         self.full_seen.clear()
@@ -8415,7 +8599,7 @@ impl Level {
                     _ = self.full_held.remove(k)
                     _ = self.full_ranks.remove(k)
                     out.push((pos, FullChange.Gone))
-                    self.full_maybe.push(k)
+                    self.push_full_maybe(k)
                     continue
                 }
             }
@@ -8460,7 +8644,7 @@ impl Level {
                         self.full_held.insert(k, self.game_time)
                     }
                     if self.game_time - self.full_held[k] < FULL_HOLD {
-                        self.full_maybe.push(k)
+                        self.push_full_maybe(k)
                         continue
                     }
                 }
@@ -8473,7 +8657,7 @@ impl Level {
                     self.full_held.insert(k, self.game_time)
                 }
                 if self.game_time - self.full_held[k] < FULL_HOLD {
-                    self.full_maybe.push(k)
+                    self.push_full_maybe(k)
                     continue
                 }
             }
@@ -8693,6 +8877,7 @@ impl Level {
         if not self.spawns.contains(k) {
             self.spawns.push(k)
         }
+        self.bulk_non_pregen_dirty = true
         _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.PlayerSpawn, SPAWN_RADIUS))
         self.sync_join_urgent()
     }
@@ -9666,7 +9851,8 @@ impl Level {
     fn broadcast_light(mut self, pos: ChunkPos) -> bool {
         let k = pos.pack()
         let asked = self.watching.get(k) ?? 0u64
-        if not self.watching.contains(k) or asked <= self.light_covered {
+        let covered = if let pool = self.light_pool { pool.covered_of(pool.owner_of(k)) } else { self.light_covered }
+        if not self.watching.contains(k) or asked <= covered {
             self.watch(k)
         }
         if self.light_eager {
@@ -17284,6 +17470,7 @@ impl Level {
         if n == 0 {
             return
         }
+        self.bulk_non_pregen_dirty = true
         for i in 0..n {
             let (k, level) = self.asked_chunks.pending_at(i)
             _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, level))
@@ -17449,7 +17636,7 @@ impl Level {
     /// more to light. Then those waiting go, one at a time, and those that come meanwhile wait
     /// for the next time (CAL-1346). Where they're no longer held, those still waiting go first.
     pub fn take_light(mut self) -> LightDone? {
-        if self.light_stalled {
+        if self.light_stalled or self.light_pool != none {
             return none
         }
         var back = self.light_back.take() else return none
@@ -17494,6 +17681,9 @@ impl Level {
     /// their entities in. None's held while the server's thread waits in a main-thread pass, as
     /// the agent holds no full step while vanilla's is blocked, `managedBlock`.
     pub fn hold_light_steps(mut self, hold: bool) {
+        if hold and self.light_pool != none {
+            self.disable_light_pool()
+        }
         self.light_wait = hold
     }
 
@@ -17516,6 +17706,41 @@ impl Level {
             self.wake_light()
         }
         self.pump()
+    }
+
+    /// Takes in a step of light without running `pump` or waking the light thread, for burst
+    /// draining when not recording or replaying. Returns whether any chunk was lit.
+    pub fn take_light_in(mut self, done: own LightDone) -> bool {
+        let lit = not done.lit.is_empty()
+        self.take_in(done)
+        return lit
+    }
+
+    /// Whether this level currently routes light through the sharded bulk light pool.
+    pub fn has_light_pool(self) -> bool {
+        return self.light_pool != none
+    }
+
+    /// Takes the next completed bulk light shard step if available.
+    pub fn take_shard_light(mut self) -> ShardDone? {
+        if self.light_stalled {
+            return none
+        }
+        var pool = self.light_pool.take() else return none
+        let sd = pool.take()
+        let released = pool.take_released_deferred()
+        self.light_pool = some(pool)
+        for rk in released {
+            _ = self.deferred_ghost_seeds.remove(rk)
+        }
+        return sd
+    }
+
+    /// Takes in one sharded bulk light step without running `pump` or flushing. Returns whether any chunk was lit.
+    pub fn take_shard_light_in(mut self, sd: own ShardDone) -> bool {
+        let lit = not sd.done.lit.is_empty()
+        self.apply_light_done(sd.shard, true, sd.done)
+        return lit
     }
 
     /// Has light, run here, take the step the recording's took, which had taken `covered` asks
@@ -18360,8 +18585,23 @@ impl Level {
     // blocks give their states.
     fn removed_on_unload(self, k: i64) -> List<(String, BlockPos, u32)> {
         var out = List<(String, BlockPos, u32)>()
-        let held = if self.columns.block_entities.contains(k) { self.columns.block_entities[k].copy() } else { self.columns.rest_map(k) }
-        for (pos, saved) in held {
+        if let held = self.columns.block_entities.find(k) {
+            if held.is_empty() {
+                return out
+            }
+            for (pos, saved) in held {
+                let kind = kind_of(saved) ?? String()
+                if kind == "minecraft:beacon" or kind == "minecraft:jukebox" or kind == "minecraft:bell" {
+                    let state = self.own_state(k, pos.x, pos.y, pos.z) ?? 0
+                    out.push((kind, pos, state))
+                }
+            }
+            return out
+        }
+        if not self.columns.rests.has_block_entities(k) {
+            return out
+        }
+        for (pos, saved) in self.columns.rest_map(k) {
             let kind = kind_of(saved) ?? String()
             if kind == "minecraft:beacon" or kind == "minecraft:jukebox" or kind == "minecraft:bell" {
                 let state = self.own_state(k, pos.x, pos.y, pos.z) ?? 0
@@ -19234,6 +19474,13 @@ impl Level {
     // handed back, `generated_pois`, as vanilla's `WorldGenRegion.setBlock` does (CAL-960).
     // Before the block facts are here, they're looked for once they are.
     fn check_pois(mut self, k: i64, chunk: Shared<Chunk>, listed: List<bool>?, generated_now: bool) {
+        if generated_now and self.bulk_pregen_only(k) {
+            if let p = self.pois {
+                if not p.knows(unpacked(k)) {
+                    return
+                }
+            }
+        }
         let some_env = self.env.copy()
         let shared = some_env else {
             self.poi_waiting.push((k, chunk.copy(), listed.copy(), generated_now))
@@ -19338,7 +19585,16 @@ impl Level {
         if not self.poi_evict or self.poi_jobs == none or self.starts_from_log {
             return
         }
-        if self.poi_unflushed.contains(k) { return }
+        if self.poi_unflushed.contains(k) {
+            return
+        }
+        if self.bulk_pregen_only(k) {
+            if let p = self.pois {
+                if not p.knows(unpacked(k)) {
+                    return
+                }
+            }
+        }
         if self.poi_search.contains(k) or self.poi_previous.contains(k) {
             return
         }
@@ -19429,6 +19685,16 @@ impl Level {
     /// longer to be written with the rest (CAL-960).
     fn flush_pois(mut self, k: i64) {
         if self.poi_checkpointed { return }
+        if let p = self.pois {
+            if not p.has_dirty() {
+                return
+            }
+            if self.bulk_pregen_only(k) and not p.knows(unpacked(k)) {
+                return
+            }
+        } else {
+            return
+        }
         let held = self.poi_jobs.take() else return
         var jobs = held
         if let format = self.poi_format.copy() {
@@ -19874,7 +20140,7 @@ impl Level {
 
     /// How many chunks saved wait for their light before they go to the IO thread (CAL-909).
     pub fn saves_lighting(self) -> usize {
-        return self.saving.len()
+        return self.saving_count()
     }
 
     /// What the crash keeper holds to ask the chunks' and the points of interest's IO threads to
@@ -19908,18 +20174,401 @@ impl Level {
         return 0
     }
 
-    /// Toggles bulk idle pregeneration mode on the chunk generator (CAL-1512).
+    /// Toggles bulk idle pregeneration mode on the chunk generator and light service (CAL-1512).
     pub fn set_gen_bulk(mut self, on: bool) {
+        let changed = self.gen_bulk != on
+        self.gen_bulk = on
+        if on and self.bulk_non_pregen_dirty {
+            self.refresh_bulk_non_pregen()
+        }
+        if on {
+            if self.light_pool == none and self.light_to != none and not self.light_closing and not self.light_wait {
+                let shards = bulk_light_shards(self.gen_worker_count())
+                if shards > 1 {
+                    self.enable_light_pool(shards)
+                }
+            }
+        } else {
+            if self.light_pool != none {
+                self.disable_light_pool()
+            }
+            if changed and not self.unsaved.is_empty() {
+                var rest = List<i64>()
+                for k in self.unsaved {
+                    rest.push(k)
+                }
+                for k in rest {
+                    self.queue_settled(k)
+                }
+            }
+            if changed and not self.full_level.is_empty() {
+                var pending_full = List<i64>()
+                for k in self.full_level {
+                    pending_full.push(k)
+                }
+                for k in pending_full {
+                    self.push_full_maybe(k)
+                }
+            }
+        }
+        if changed and self.light_to != none {
+            self.send_light(LightAsk.Bulk(on))
+            self.wake_light()
+        }
         let held = self.jobs.take() else return
         var jobs = held
         jobs.set_gen_bulk(on)
         self.jobs = some(jobs)
     }
 
+    fn light_seed_for(self, k: i64) -> (List<List<u8>?>, List<List<u8>?>, bool) {
+        if not self.lit.contains(k) and not self.lighted(k) {
+            return ([], [], false)
+        }
+        let cl = self.light_data.find(k) else return ([], [], false)
+        let total = self.sections + 2
+        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.empty_sky_mask, cl.value.sky, total)
+        let block = decode_compact_layers(cl.value.block_mask, cl.value.empty_block_mask, cl.value.block, total)
+        return (sky, block, true)
+    }
+
+    fn enable_light_pool(mut self, shards: usize) {
+        let setup = self.light_setup.copy() else return
+        var exported = OpenHashMap<i64, SavedLight>()
+        if self.light_pending == none {
+            self.wake_light()
+            if let held = self.light_back.take() {
+                var back = held
+                while self.light_covered < self.light_sent or not self.light_held.is_empty() or self.light_more or not self.saving.is_empty() {
+                    let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                    let d = got else break
+                    self.take_in(d)
+                    self.wake_light()
+                }
+                self.light_back = some(back)
+                self.light_going = 0
+            }
+            var old_keys = List<i64>()
+            for (k, _) in self.came_at {
+                old_keys.push(k)
+            }
+            var old_full = List<i64>()
+            for k in self.told_full {
+                old_full.push(k)
+            }
+            if not old_keys.is_empty() or not old_full.is_empty() {
+                let was_closing = self.light_closing
+                self.light_closing = true
+                for k in old_keys {
+                    self.send_light(LightAsk.Export(k))
+                }
+                for k in old_full {
+                    self.send_light(LightAsk.Full { k: k, full: false })
+                }
+                for k in old_keys {
+                    self.send_light(LightAsk.Went { k: k, save: false })
+                }
+                self.wake_light()
+                if let held = self.light_back.take() {
+                    var back = held
+                    while self.light_covered < self.light_sent or not self.light_held.is_empty() or self.light_more {
+                        let got = if self.light_held.is_empty() { back.wait() } else { self.light_held.pop_first() }
+                        var d = got else break
+                        while let (ek, sl) = d.exported.pop() {
+                            exported.insert(ek, sl)
+                        }
+                        self.take_in(d)
+                        self.wake_light()
+                    }
+                    self.light_back = some(back)
+                    self.light_going = 0
+                }
+                self.light_closing = was_closing
+            }
+        } else {
+            // `LightThread` has not spawned yet; discard buffered pre-pool asks so they do not
+            // replay ahead of reseeded chunks when `disable_light_pool` later wakes `LightThread`.
+            self.light_asks = none
+            self.light_blocks = none
+            self.light_sent = 0
+            self.light_handed = 0
+            self.light_covered = 0
+            self.light_more = false
+        }
+        self.light_seeding.clear()
+        self.deferred_ghost_seeds.clear()
+        var pool = LightRouter.new(setup, shards, self.light_waker)
+        self.saving_per_shard.clear()
+        for _ in 0..shards {
+            self.saving_per_shard.push(Deque<(i64, Whole)>())
+        }
+        if not self.urgent_chunk_wait.is_empty() {
+            pool.send(LightAsk.ChunkWait(self.urgent_chunk_wait.copy()))
+        }
+        if not self.forward_chunks.is_empty() {
+            pool.send(LightAsk.ForwardChunks(self.forward_chunks.copy()))
+        }
+        var seed_keys = List<i64>()
+        for (k, _) in self.came_at {
+            seed_keys.push(k)
+        }
+        let total = self.sections + 2
+        for k in seed_keys {
+            let shape = self.light_body_now(k) else continue
+            let (sky, block, lighted) = if let sl = exported.remove(k) {
+                if let ld = sl.light {
+                    (decode_light_layers(ld.sky_mask, ld.empty_sky_mask, ld.sky, total), decode_light_layers(ld.block_mask, ld.empty_block_mask, ld.block, total), sl.on)
+                } else {
+                    self.light_seed_for(k)
+                }
+            } else {
+                self.light_seed_for(k)
+            }
+            if lighted and self.lit.contains(k) and self.told_full.contains(k) and not self.relighting.contains(k) {
+                self.light_seeding.insert(k)
+            }
+            pool.send(LightAsk.Came { k: k, body: shape, sky: sky, block: block, lighted: lighted })
+            let owner = pool.owner_of(k)
+            self.came_at.insert(k, pool.sent_of(owner))
+        }
+        for k in self.told_full {
+            pool.send(LightAsk.Full { k: k, full: true })
+        }
+        var watch_keys = List<i64>()
+        for (k, _) in self.watching {
+            watch_keys.push(k)
+        }
+        for k in watch_keys {
+            pool.send(LightAsk.Watch(k))
+            let owner = pool.owner_of(k)
+            self.watching.insert(k, pool.sent_of(owner))
+        }
+        pool.flush()
+        self.light_pool = some(pool)
+    }
+
+    fn drain_light_pool(mut self) {
+        self.flush_light_blocks()
+        loop {
+            var pool = self.light_pool.take() else return
+            pool.flush()
+            if pool.is_idle() {
+                let released = pool.take_released_deferred()
+                self.light_pool = some(pool)
+                for rk in released {
+                    _ = self.deferred_ghost_seeds.remove(rk)
+                }
+                if not self.saving_empty() {
+                    self.drain_orphaned_shard_saves()
+                }
+                return
+            }
+            let got = pool.wait()
+            let released = pool.take_released_deferred()
+            self.light_pool = some(pool)
+            for rk in released {
+                _ = self.deferred_ghost_seeds.remove(rk)
+            }
+            let sd = got else return
+            self.apply_light_done(sd.shard, true, sd.done)
+        }
+    }
+
+    fn drain_orphaned_shard_saves(mut self) {
+        for s in 0..self.saving_per_shard.len() {
+            while let (k, whole) = self.saving_per_shard[s].pop_first() {
+                self.light_save_done += 1
+                self.save_now(k, whole, none, false)
+            }
+        }
+    }
+
+    fn disable_light_pool(mut self) {
+        if self.light_pool == none {
+            return
+        }
+        self.drain_light_pool()
+        var seed_keys = List<i64>()
+        for (k, _) in self.came_at {
+            seed_keys.push(k)
+        }
+        var exported = OpenHashMap<i64, SavedLight>()
+        if not self.light_closing and self.light_to != none and not seed_keys.is_empty() {
+            if let held = self.light_pool.take() {
+                var pool = held
+                for k in seed_keys {
+                    pool.send(LightAsk.Export(k))
+                }
+                pool.flush()
+                self.light_pool = some(pool)
+            }
+            loop {
+                var pool = self.light_pool.take() else break
+                pool.flush()
+                if pool.is_idle() {
+                    self.light_pool = some(pool)
+                    if not self.saving_empty() {
+                        self.drain_orphaned_shard_saves()
+                    }
+                    break
+                }
+                let got = pool.wait()
+                self.light_pool = some(pool)
+                var sd = got else break
+                while let (ek, sl) = sd.done.exported.pop() {
+                    exported.insert(ek, sl)
+                }
+                self.apply_light_done(sd.shard, true, sd.done)
+            }
+        }
+        self.light_pool = none
+        self.saving_per_shard.clear()
+        self.deferred_ghost_seeds.clear()
+        self.light_seeding.clear()
+        if self.light_closing or self.light_to == none {
+            return
+        }
+        if not self.urgent_chunk_wait.is_empty() {
+            let priority = self.urgent_chunk_wait.copy()
+            self.send_light(LightAsk.ChunkWait(priority))
+        }
+        if not self.forward_chunks.is_empty() {
+            let priority = self.forward_chunks.copy()
+            self.send_light(LightAsk.ForwardChunks(priority))
+        }
+        let total = self.sections + 2
+        for k in seed_keys {
+            let shape = self.light_body_now(k) else continue
+            let (sky, block, lighted) = if let sl = exported.remove(k) {
+                if let ld = sl.light {
+                    (decode_light_layers(ld.sky_mask, ld.empty_sky_mask, ld.sky, total), decode_light_layers(ld.block_mask, ld.empty_block_mask, ld.block, total), sl.on)
+                } else {
+                    self.light_seed_for(k)
+                }
+            } else {
+                self.light_seed_for(k)
+            }
+            if lighted and self.lit.contains(k) and self.told_full.contains(k) and not self.relighting.contains(k) {
+                self.light_seeding.insert(k)
+            }
+            self.came(k, shape, sky, block, lighted)
+        }
+        var full_keys = List<i64>()
+        for k in self.told_full {
+            full_keys.push(k)
+        }
+        for k in full_keys {
+            self.send_light(LightAsk.Full { k: k, full: true })
+        }
+        var watch_keys = List<i64>()
+        for (k, _) in self.watching {
+            watch_keys.push(k)
+        }
+        for k in watch_keys {
+            self.watch(k)
+        }
+        self.wake_light()
+    }
+
     pub fn set_pregen_order(mut self, active: bool) {
+        let was = self.pregen_order
+        self.pregen_order = active
         if let jobs = mut self.jobs {
             jobs.set_pregen_order(active)
         }
+        if not was and active {
+            self.pregen_ticket_snapshot = self.generation_tickets.copy()
+        } else if was and not active {
+            if self.opened and self.gen != none {
+                for k in self.pregen_ticket_snapshot {
+                    if not self.generation_tickets.contains(k) {
+                        self.asks.push(Ask.TicketLevel(unpacked(k), self.dm.chunk_level(k, false)))
+                    }
+                }
+                for k in self.generation_tickets {
+                    self.asks.push(Ask.TicketLevel(unpacked(k), self.dm.chunk_level(k, false)))
+                }
+            }
+            self.pregen_ticket_snapshot.clear()
+        }
+    }
+
+    pub fn mark_non_pregen_dirty(mut self) {
+        self.bulk_non_pregen_dirty = true
+    }
+
+    fn refresh_bulk_non_pregen(mut self) {
+        self.bulk_non_pregen.clear()
+        self.bulk_unsafe_all = false
+        for k in self.dm.tickets.chunks() {
+            var min_level = PROTO_LEVEL + 1
+            for t in self.dm.tickets.tickets_at(k) {
+                if t.kind != TicketType.Pregen and t.level < min_level {
+                    min_level = t.level
+                }
+            }
+            if min_level <= PROTO_LEVEL {
+                if self.bulk_non_pregen.len() >= 64 {
+                    self.bulk_unsafe_all = true
+                    self.bulk_non_pregen.clear()
+                    break
+                }
+                let rad = (PROTO_LEVEL - min_level) + 2
+                self.bulk_non_pregen.push((i32.wrap(k), i32.wrap(k >> 32), rad))
+            }
+        }
+        self.bulk_non_pregen_dirty = false
+        if self.gen_bulk and (self.bulk_unsafe_all or not self.bulk_non_pregen.is_empty()) and not self.full_level.is_empty() {
+            var pending_full = List<i64>()
+            for k in self.full_level {
+                pending_full.push(k)
+            }
+            for k in pending_full {
+                self.push_full_maybe(k)
+            }
+        }
+    }
+
+    fn bulk_pregen_only(self, k: i64) -> bool {
+        if not self.gen_bulk or self.eager_all or self.starts_from_log or self.light_to == none {
+            return false
+        }
+        if self.bulk_non_pregen_dirty or self.bulk_unsafe_all {
+            return false
+        }
+        if self.bulk_non_pregen.is_empty() {
+            return true
+        }
+        let cx = i32.wrap(k)
+        let cz = i32.wrap(k >> 32)
+        for (ax, az, rad) in self.bulk_non_pregen {
+            if (i64(cx) - i64(ax)).abs() <= i64(rad) and (i64(cz) - i64(az)).abs() <= i64(rad) {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn recenter_cf_grid(mut self, center: ChunkPos) {
+        self.columns.recenter_cf_grid(center.x, center.z)
+    }
+
+    pub fn take_pregen_ready(mut self) -> List<i64> {
+        if self.pregen_ready.is_empty() {
+            return List<i64>()
+        }
+        let out = self.pregen_ready.copy()
+        self.pregen_ready.clear()
+        return out
+    }
+
+    pub fn has_pregen_ready(self) -> bool {
+        return not self.pregen_ready.is_empty()
+    }
+
+    pub fn clear_pregen_tracking(mut self) {
+        self.pregen_held.clear()
+        self.pregen_ready.clear()
     }
 
     /// Has the chunk and POI IO threads write every chunk they've been handed and force their
@@ -21656,6 +22305,7 @@ impl Level {
             }
             if not changed_sections.is_empty() {
                 let clean = fresh.value.without_packed().into_shared()
+                self.light_seeding.remove(k)
                 self.send_light(LightAsk.SwapDiff { k: k, was: was, fresh: clean.copy(), sections: changed_sections })
                 fresh_clean = some(clean)
             }
@@ -21699,7 +22349,7 @@ impl Level {
         self.ensure_start_workers(k)
         self.set_waiting(k)
         self.wait_to_promote(k, waiting)
-        self.full_maybe.push(k)
+        self.note_full_maybe(k)
         // Lit already as it was held, its mobs spawn now, as light won't say it's lit again.
         self.spawn_maybe(k)
         if self.opened {
@@ -22026,10 +22676,14 @@ impl Level {
         if self.opened and self.gen != none {
             if level <= LIGHT_BORDER {
                 self.generation_tickets.insert(k)
-                self.asks.push(Ask.TicketLevel(unpacked(k), level))
+                if not self.pregen_order {
+                    self.asks.push(Ask.TicketLevel(unpacked(k), level))
+                }
             } else if self.generation_tickets.contains(k) {
                 self.generation_tickets.remove(k)
-                self.asks.push(Ask.TicketLevel(unpacked(k), level))
+                if not self.pregen_order {
+                    self.asks.push(Ask.TicketLevel(unpacked(k), level))
+                }
             }
         }
         let was_full = self.full_level.contains(k)
@@ -22037,7 +22691,7 @@ impl Level {
             self.ticks_to_check.insert(k)
         }
         if level <= FULL or was_full or self.full_told.contains(k) or self.full_hidden.contains(k) {
-            self.full_maybe.push(k)
+            self.note_full_maybe(k)
         }
         // A chunk demoted before its generation spawn step can return already lit. There
         // won't be another light reply to queue it, even when no player is joining.
@@ -22069,7 +22723,7 @@ impl Level {
             if was_full or not self.ticking.is_empty() {
                 if self.ticking.contains(k) {
                     self.ticking.remove(k)
-                    cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_TICKING)
+                    cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_TICKING)
                     self.block_ticking_dirty = true
                 }
             }
@@ -22426,11 +23080,14 @@ impl Level {
     // The chunk at `k` came to be loaded, as `loaded` has it: each chunk waiting in the 5×5
     // around it may be ready now (D252).
     fn came_loaded(mut self, k: i64) {
-        self.full_maybe.push(k)
-        let pos = unpacked(k)
-        for x in pos.x - 1..pos.x + 2 {
-            for z in pos.z - 1..pos.z + 2 {
-                self.ticks_to_check.insert(ChunkPos { x: x, z: z }.pack())
+        self.note_full_maybe(k)
+        let skip_ticks = self.bulk_pregen_only(k) and self.dm.chunk_level(k, false) >= FULL
+        if not skip_ticks {
+            let pos = unpacked(k)
+            for x in pos.x - 1..pos.x + 2 {
+                for z in pos.z - 1..pos.z + 2 {
+                    self.ticks_to_check.insert(ChunkPos { x: x, z: z }.pack())
+                }
             }
         }
         if not self.opened {
@@ -22492,13 +23149,13 @@ impl Level {
         self.columns.invalidate_rtick_at(k)
         self.full_level.remove(k)
         self.full_chunks.remove(k)
-        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         self.been_full.remove(k)
         _ = self.full_places.remove(k)
         _ = self.waited.remove(k)
         _ = self.unconfirmed.remove(k)
         self.entity_confirmed.remove(k)
-        self.full_maybe.push(k)
+        self.note_full_maybe(k)
         self.stop_waiting(k)
         let ticks = self.drop_ticks(k)
         self.drop_tickers(k)
@@ -22532,6 +23189,19 @@ impl Level {
         }
         // Its block entities `setRemoved` once it's saved, `ServerLevel.unload` (CAL-1021).
         let removed = self.removed_on_unload(k)
+        let defer_ghost = if let pool = self.light_pool { pool.would_defer_went(k) } else { false }
+        if defer_ghost {
+            if let chunk = self.deferred_ghost_chunk_now(k) {
+                var light: Shared<CompactLight>? = none
+                if self.lit.contains(k) or self.lighted(k) {
+                    if let cl = self.light_data.find(k) {
+                        light = some(cl.copy())
+                    }
+                }
+                let was_full = self.told_full.contains(k) or self.lit.contains(k)
+                self.deferred_ghost_seeds.insert(k, DeferredGhostSeed { chunk: chunk, light: light, was_full: was_full })
+            }
+        }
         if let gone = self.columns.take(k) {
             self.stale(k)
             if self.opened {
@@ -22580,7 +23250,6 @@ impl Level {
         _ = self.blendings.remove(k)
         self.evict_poi(k)
         _ = self.spawn_due.remove(k)
-        self.sync_loaded(k)
         if let revisions = mut self.weather_chunk_revisions { _ = revisions.remove(k) }
         self.spawn_next.remove(k)
         self.spawn_watch.remove(k)
@@ -22697,7 +23366,12 @@ impl Level {
             return
         }
         self.send_light(if went { LightAsk.Went { k: k, save: true } } else { LightAsk.Save(k) })
-        self.saving.push_last((k, whole))
+        let pool_owner: usize? = if let pool = self.light_pool { some(pool.owner_of(k)) } else { none }
+        if let owner = pool_owner {
+            self.saving_per_shard[owner].push_last((k, whole))
+        } else {
+            self.saving.push_last((k, whole))
+        }
         self.light_save_sent += 1
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
@@ -23276,7 +23950,7 @@ impl Level {
         }
         if self.settled_saved.contains(k) {
             self.settled_saved.remove(k)
-            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_SETTLED_SAVED)
+            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_SETTLED_SAVED)
             self.unsaved.insert(k)
             self.preflushed.remove(k)
         }
@@ -23297,7 +23971,7 @@ impl Level {
         self.preflushed.remove(k)
         if self.eager_all and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.save_soon(k)
-        } else {
+        } else if not self.bulk_pregen_only(k) {
             self.queue_settled(k)
         }
     }
@@ -23332,7 +24006,7 @@ impl Level {
         if not self.opened or self.settled_order.is_empty() {
             return
         }
-        if self.saving.len() >= SETTLED_LIGHT_CAP or self.jobs_save_pressured() {
+        if self.saving_count() >= SETTLED_LIGHT_CAP or self.jobs_save_pressured() {
             return
         }
         var saved: usize = 0
@@ -23369,7 +24043,7 @@ impl Level {
             self.unsaved.remove(k)
             self.touched_tick = -1
             self.settled_saved.insert(k)
-            cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_SETTLED_SAVED)
+            cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_SETTLED_SAVED)
             self.save_lit(k, whole, false)
             self.drop_packed_at(k)
             saved += 1
@@ -24316,6 +24990,10 @@ impl Level {
         if let r = saved.rest {
             all = r.block_entities()
         }
+        if all.is_empty() {
+            saved.waiting_order.clear()
+            return JavaHashMap<BlockPos, Tag>()
+        }
         var kept = List<Tag>()
         var listed = List<(BlockPos, Tag)>()
         for t in all {
@@ -24530,10 +25208,8 @@ impl Level {
                 let block = saved.block
                 saved.block = []
                 let sources = saved.sources.take() ?? SkySources.new(self.min_section * 16)
-                if not saved.init_only {
-                    saved.chunk = saved.chunk.value.without_packed().into_shared()
-                }
-                let shape = LightBody.Saved(saved.chunk.value.without_packed().into_shared(), sources)
+                let light_chunk = if saved.chunk.value.has_packed() { saved.chunk.value.without_packed().into_shared() } else { saved.chunk.copy() }
+                let shape = LightBody.Saved(light_chunk, sources)
                 let lighted = saved.lighted
                 self.columns.put(k, Body.Saved(saved))
                 self.ensure_start_workers(k)
@@ -24549,7 +25225,13 @@ impl Level {
         if not self.lighting {
             return
         }
+        _ = self.deferred_ghost_seeds.remove(k)
         self.send_light(LightAsk.Came { k: k, body: shape, sky: sky, block: block, lighted: lighted })
+        let pool_at: u64? = if let pool = self.light_pool { some(pool.sent_of(pool.owner_of(k))) } else { none }
+        if let at = pool_at {
+            self.came_at.insert(k, at)
+            return
+        }
         self.came_at.insert(k, self.light_sent)
     }
 
@@ -24558,13 +25240,14 @@ impl Level {
     fn forget_light(mut self, k: i64, save: own Whole?) {
         self.columns.invalidate_rtick_at(k)
         self.mark_terrain_dirty(k)
-        self.full_maybe.push(k)
+        self.note_full_maybe(k)
         self.initialized.remove(k)
         self.lit.remove(k)
         self.loaded_chunks.remove(k)
         self.full_chunks.remove(k)
-        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
+        cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         self.relighting.remove(k)
+        self.light_seeding.remove(k)
         _ = self.came_at.remove(k)
         _ = self.watching.remove(k)
         _ = self.light_data.remove(k)
@@ -24586,6 +25269,10 @@ impl Level {
         if batch.is_empty() {
             return
         }
+        if let pool = mut self.light_pool {
+            pool.send(LightAsk.Blocks(batch))
+            return
+        }
         if let q = mut self.light_asks {
             q.push_last(LightAsk.Blocks(batch))
         } else {
@@ -24597,6 +25284,9 @@ impl Level {
     }
 
     fn send_light_block(mut self, k: i64, x: i32, y: i32, z: i32, state: u32) {
+        if not self.light_seeding.is_empty() {
+            self.light_seeding.remove(k)
+        }
         var should_flush = false
         if let lb = mut self.light_blocks {
             lb.push(LightBlock { k: k, x: x, y: y, z: z, state: state })
@@ -24615,6 +25305,10 @@ impl Level {
     // Tells light `ask`, once it's handed over.
     fn send_light(mut self, ask: own LightAsk) {
         self.flush_light_blocks()
+        if let pool = mut self.light_pool {
+            pool.send(ask)
+            return
+        }
         if let q = mut self.light_asks {
             q.push_last(ask)
         } else {
@@ -24672,6 +25366,10 @@ impl Level {
     /// `tryScheduleUpdate` schedules light's work (CAL-183).
     pub fn wake_light(mut self) {
         self.flush_light_blocks()
+        if let pool = mut self.light_pool {
+            pool.flush()
+            return
+        }
         // Every ask there's been is handed on now, as a replay counts it too (CAL-240).
         self.light_handed = self.light_sent
         if self.light_asks == none {
@@ -24728,6 +25426,9 @@ impl Level {
     }
 
     pub fn fence_registry_light(mut self) -> LightRegistryFence? {
+        if self.light_pool != none {
+            self.disable_light_pool()
+        }
         if self.light_to == none {
             if self.light_eager { _ = self.step_here() }
             return none
@@ -24773,7 +25474,7 @@ impl Level {
         if full {
             self.told_full.insert(k)
             self.send_light(LightAsk.Full { k: k, full: true })
-            if not self.watching.contains(k) and (self.flat_light == none or not self.flat_around(unpacked(k))) {
+            if not self.watching.contains(k) and (self.flat_light == none or not self.flat_around(unpacked(k))) and not self.bulk_pregen_only(k) {
                 self.watch(k)
             }
         } else {
@@ -24789,12 +25490,18 @@ impl Level {
             return
         }
         self.send_light(LightAsk.Watch(k))
+        let pool_at: u64? = if let pool = self.light_pool { some(pool.sent_of(pool.owner_of(k))) } else { none }
+        if let at = pool_at {
+            self.watching.insert(k, at)
+            return
+        }
         self.watching.insert(k, self.light_sent)
     }
 
     // Doesn't want the chunk at `k`'s light any more, if it did, and lets go of what light gave.
     fn release(mut self, k: i64) {
-        if self.is_kept_light(k) or self.told_full.contains(k) or self.lit.contains(k) {
+        let hold_full = (self.told_full.contains(k) or self.lit.contains(k)) and (not self.bulk_pregen_only(k) or self.spawn_due.contains(k) or self.post_lit.contains(k) or self.ticking.contains(k) or self.dm.in_entity_ticking_range(k))
+        if self.is_kept_light(k) or hold_full {
             return
         }
         // A chunk in range for its entities to tick keeps what light gave, which its random
@@ -24809,6 +25516,7 @@ impl Level {
         if self.watching.remove(k) == none {
             return
         }
+        _ = self.packets.remove(k)
         if self.light_data.remove(k) != none {
             self.clear_light_flag(k)
             self.mark_terrain_dirty(k)
@@ -24839,6 +25547,22 @@ impl Level {
     // `wait_for_light`'s wait.
     fn waited_light(mut self, pos: ChunkPos) -> bool {
         let k = pos.pack()
+        if self.light_pool != none {
+            self.flush_light_blocks()
+            while not self.light_data.contains(k) {
+                var pool = self.light_pool.take() else break
+                pool.flush()
+                let got = pool.wait_for(WAIT_FOR_LIGHT_NANOS)
+                let released = pool.take_released_deferred()
+                self.light_pool = some(pool)
+                for rk in released {
+                    _ = self.deferred_ghost_seeds.remove(rk)
+                }
+                let sd = got else break
+                _ = self.take_shard_light_in(sd)
+            }
+            return self.light_data.contains(k)
+        }
         var steps = List<u64>()
         let replaying = self.light_to == none and self.light_here != none and not self.light_eager
         if self.light_to != none or replaying {
@@ -25037,12 +25761,18 @@ impl Level {
     // last lost its engine, `relighting`, keeps its light, packets and saves as they were till the
     // new engine's lit it again, and then isn't taken in as one lit anew (CAL-1050).
     fn take_in(mut self, done: own LightDone) {
+        self.apply_light_done(0, false, done)
+    }
+
+    fn apply_light_done(mut self, shard: usize, is_pool: bool, done: own LightDone) {
         self.mark_terrain_global()
         let d = done
         let covered = d.covered
         let reset = d.reset
-        self.light_covered = covered
-        self.light_more = d.more
+        if not is_pool {
+            self.light_covered = covered
+            self.light_more = d.more
+        }
         for e in d.logged {
             self.lines.push(e.copy())
         }
@@ -25051,15 +25781,17 @@ impl Level {
                 self.initialized.insert(k)
             }
         }
+        let check_relight = not self.relighting.is_empty()
+        let check_seeding = not self.light_seeding.is_empty()
         if self.packets.len() > 0 {
             for k in d.changed {
-                if self.current(k, covered) and not self.relighting.contains(k) {
+                if self.current(k, covered) and (not check_relight or not self.relighting.contains(k)) and (not check_seeding or not self.light_seeding.contains(k)) {
                     _ = self.packets.remove(k)
                 }
             }
         }
         for k in d.unsaved {
-            if self.current(k, covered) and not self.relighting.contains(k) and self.whole(k) {
+            if self.current(k, covered) and (not check_relight or not self.relighting.contains(k)) and (not check_seeding or not self.light_seeding.contains(k)) and self.whole(k) {
                 self.marked_unsaved(k)
             }
         }
@@ -25069,22 +25801,40 @@ impl Level {
         // marked unsaved, so it's saved with that light and loads with it, as vanilla's
         // `sectionLightChanged` marks every chunk (CAL-1029).
         for k in d.block_lit {
-            if self.current(k, covered) and not self.relighting.contains(k) and self.flat_body(k) and not self.columns.has_live(k) and self.made_live(k) {
+            if self.current(k, covered) and (not check_relight or not self.relighting.contains(k)) and (not check_seeding or not self.light_seeding.contains(k)) and self.flat_body(k) and not self.columns.has_live(k) and self.made_live(k) {
                 self.marked_unsaved(k)
             }
         }
         // Those lit again after light lost its engine: their light's all sent again, as the
         // engine before may have had changes no player was told, and none of what lighting one
         // does is done twice (CAL-1050).
-        var relit = OpenHashSet<i64>()
+        var relit: OpenHashSet<i64>? = none
+        var seeded_lit: OpenHashSet<i64>? = none
         for k in d.lit {
             if not self.current(k, covered) {
                 continue
             }
-            if self.relighting.contains(k) {
+            if check_relight and self.relighting.contains(k) {
                 self.relighting.remove(k)
-                relit.insert(k)
+                if check_seeding {
+                    self.light_seeding.remove(k)
+                }
+                if relit == none {
+                    relit = some(OpenHashSet<i64>())
+                }
+                if let rs = mut relit {
+                    rs.insert(k)
+                }
                 _ = self.packets.remove(k)
+                continue
+            }
+            if check_seeding and self.light_seeding.contains(k) {
+                if seeded_lit == none {
+                    seeded_lit = some(OpenHashSet<i64>())
+                }
+                if let ss = mut seeded_lit {
+                    ss.insert(k)
+                }
                 continue
             }
             // Lit now and not as it was saved, as `setLightCorrect` marks it unsaved (D258); and
@@ -25100,7 +25850,7 @@ impl Level {
                 self.marked_unsaved(k)
             }
             self.lit.insert(k)
-            if self.unsaved.contains(k) {
+            if self.unsaved.contains(k) and not self.bulk_pregen_only(k) {
                 self.queue_settled(k)
             }
             self.sync_loaded(k)
@@ -25112,18 +25862,30 @@ impl Level {
             }
         }
         for (k, at, sky) in d.light_sections {
-            if self.current(k, covered) and not self.relighting.contains(k) and not relit.contains(k) {
+            if self.current(k, covered) and (not check_relight or not self.relighting.contains(k)) and (not check_seeding or not self.light_seeding.contains(k)) {
+                if let rs = relit {
+                    if rs.contains(k) {
+                        continue
+                    }
+                }
                 self.section_light_changed(k, at, sky)
             }
         }
-        for k in relit {
-            self.light_resent(k)
+        if let ss = seeded_lit {
+            for k in ss {
+                self.light_seeding.remove(k)
+            }
+        }
+        if let rs = relit {
+            for k in rs {
+                self.light_resent(k)
+            }
         }
         var data = d.data
         while let entry = data.pop() {
             let (k, light) = entry
             let from = self.watching.get(k) ?? (covered + 1)
-            if self.current(k, covered) and from <= covered and not self.relighting.contains(k) {
+            if self.current(k, covered) and from <= covered and (not check_relight or not self.relighting.contains(k)) {
                 self.note_light_flag(k, light)
                 self.light_data.insert(k, Shared(light))
                 self.mark_weather_chunk(k)
@@ -25152,14 +25914,98 @@ impl Level {
         for i in 0..saves.len() {
             let light = saves[i].light.take()
             let on = saves[i].on
-            let gone = self.saving.pop_first() else break
+            let gone = if is_pool { self.saving_per_shard[shard].pop_first() } else { self.saving.pop_first() }
+            let entry = gone else break
             self.light_save_done += 1
-            let (k, whole) = gone
+            let (k, whole) = entry
             self.save_now(k, whole, light, on)
         }
         if reset {
-            self.light_lost(covered)
+            if is_pool {
+                self.light_shard_lost(shard, covered)
+            } else {
+                self.light_lost(covered)
+            }
         }
+    }
+
+    fn light_shard_lost(mut self, shard: usize, covered: u64) {
+        if self.light_closing {
+            return
+        }
+        var pool = self.light_pool.take() else return
+        let shards = pool.shard_count()
+        let shard_bit = 1u64 << u64(shard)
+        if not self.urgent_chunk_wait.is_empty() {
+            pool.send_to_shard(shard, LightAsk.ChunkWait(self.urgent_chunk_wait.copy()))
+        }
+        if not self.forward_chunks.is_empty() {
+            pool.send_to_shard(shard, LightAsk.ForwardChunks(self.forward_chunks.copy()))
+        }
+        var ghost_keys = List<i64>()
+        var owned_keys = List<i64>()
+        for (k, at) in self.came_at {
+            let pos = unpacked(k)
+            let owner = light_shard_of(pos.x, pos.z, shards)
+            if owner == shard {
+                if at <= covered {
+                    owned_keys.push(k)
+                }
+            } else if (light_halo_shards(pos.x, pos.z, shards, owner) & shard_bit) != 0u64 {
+                ghost_keys.push(k)
+            }
+        }
+        for k in ghost_keys {
+            let shape = self.light_body_now(k) else continue
+            let (sky, block, lighted) = self.light_seed_for(k)
+            pool.reseed_ghost(shard, k, shape, sky, block, lighted)
+            if self.told_full.contains(k) or self.lit.contains(k) {
+                pool.send_to_shard(shard, LightAsk.GhostFull { k: k, full: true })
+            }
+        }
+        for k in owned_keys {
+            let shape = self.light_body_now(k) else continue
+            if self.lit.contains(k) {
+                self.light_seeding.remove(k)
+                self.relighting.insert(k)
+            }
+            pool.reseed_owned(shard, k, shape, [], [], false)
+            self.came_at.insert(k, pool.sent_of(shard))
+        }
+        if let flat = self.columns.flat {
+            let min_y = self.min_section * 16
+            let total = self.sections + 2
+            for dk in pool.take_lost_deferred() {
+                if let seed = self.deferred_ghost_seeds.find(dk) {
+                    let (lb, sky, block, lighted) = materialize_deferred_ghost(seed.chunk, seed.light, flat.states, min_y, total)
+                    pool.reseed_deferred_ghost(shard, dk, lb, sky, block, lighted, seed.was_full)
+                }
+            }
+        } else {
+            _ = pool.take_lost_deferred()
+        }
+        for rk in pool.take_released_deferred() {
+            _ = self.deferred_ghost_seeds.remove(rk)
+        }
+        for k in self.told_full {
+            let pos = unpacked(k)
+            if light_shard_of(pos.x, pos.z, shards) == shard {
+                pool.send_to_shard(shard, LightAsk.Full { k: k, full: true })
+            }
+        }
+        var watched = List<i64>()
+        for (k, at) in self.watching {
+            let pos = unpacked(k)
+            if light_shard_of(pos.x, pos.z, shards) == shard and at <= covered {
+                watched.push(k)
+            }
+        }
+        for k in watched {
+            pool.watch_to_shard(shard, k)
+            self.watching.insert(k, pool.sent_of(shard))
+        }
+        pool.flush()
+        self.light_pool = some(pool)
     }
 
     // Light lost its engine to a panic, the asks to `covered` with it, and has a blank one
@@ -25173,6 +26019,9 @@ impl Level {
     fn light_lost(mut self, covered: u64) {
         if self.light_closing {
             return
+        }
+        if self.gen_bulk {
+            self.send_light(LightAsk.Bulk(true))
         }
         if not self.urgent_chunk_wait.is_empty() {
             let priority = self.urgent_chunk_wait.copy()
@@ -25230,11 +26079,26 @@ impl Level {
         }
         return match self.columns.slots[k] {
             Body.Saved(s) => {
+                let light_chunk = if s.chunk.value.has_packed() { s.chunk.value.without_packed().into_shared() } else { s.chunk.copy() }
                 var sources = SkySources.new(self.min_section * 16)
-                sources.fill_from(s.chunk.value, flat.states)
-                some(LightBody.Saved(s.chunk.copy(), sources))
+                sources.fill_from(light_chunk.value, flat.states)
+                some(LightBody.Saved(light_chunk, sources))
             },
             Body.Flat => some(LightBody.Flat),
+            Body.Loading => none,
+        }
+    }
+
+    fn deferred_ghost_chunk_now(self, k: i64) -> DeferredGhostChunk? {
+        if not self.columns.slots.contains(k) or self.columns.flat == none {
+            return none
+        }
+        if let idx = self.columns.live_idx.get(k) {
+            return some(DeferredGhostChunk.Live(self.columns.live_chunks[idx].copy()))
+        }
+        return match self.columns.slots[k] {
+            Body.Saved(s) => some(DeferredGhostChunk.Saved(s.chunk.copy())),
+            Body.Flat => some(DeferredGhostChunk.Flat),
             Body.Loading => none,
         }
     }
@@ -25289,6 +26153,34 @@ impl Level {
         if not self.waiting_on_light_saves(all) {
             return
         }
+        if self.light_pool != none {
+            self.flush_light_blocks()
+            while self.waiting_on_light_saves(all) {
+                var pool = self.light_pool.take() else break
+                pool.flush()
+                let active = pool.any_in_flight(all) or pool.has_pending()
+                if not active {
+                    let released = pool.take_released_deferred()
+                    self.light_pool = some(pool)
+                    for rk in released {
+                        _ = self.deferred_ghost_seeds.remove(rk)
+                    }
+                    break
+                }
+                let got = pool.wait()
+                let released = pool.take_released_deferred()
+                self.light_pool = some(pool)
+                for rk in released {
+                    _ = self.deferred_ghost_seeds.remove(rk)
+                }
+                let sd = got else break
+                self.apply_light_done(sd.shard, true, sd.done)
+            }
+            if let pool = mut self.light_pool {
+                pool.flush()
+            }
+            return
+        }
         self.wake_light()
         if let held = self.light_back.take() {
             var back = held
@@ -25341,6 +26233,9 @@ impl Level {
     }
 
     fn waiting_on_light_saves(self, all: bool) -> bool {
+        if let pool = self.light_pool {
+            return not self.saving_empty() or (all and (pool.any_in_flight(true) or pool.has_pending() or self.light_blocks != none))
+        }
         return not self.saving.is_empty() or (all and (self.light_covered < self.light_sent or self.light_blocks != none or not self.light_held.is_empty() or self.light_more))
     }
 
@@ -25349,6 +26244,12 @@ impl Level {
     // nothing more (CAL-1050).
     fn finish_light(mut self) {
         self.light_closing = true
+        if self.light_pool != none {
+            self.drain_light_pool()
+            self.light_pool = none
+            self.saving_per_shard.clear()
+            return
+        }
         self.wake_light()
         if let held = self.light_back.take() {
             var back = held
@@ -25553,7 +26454,10 @@ impl Level {
             self.loaded_chunks.insert(k)
             if self.full_level.contains(k) {
                 self.full_chunks.insert(k)
-                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
+                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
+                if not self.pregen_held.is_empty() and self.pregen_held.contains(k) {
+                    self.pregen_ready.push(k)
+                }
             }
             if newly {
                 if let trace = mut self.rig_loads {
@@ -25566,7 +26470,7 @@ impl Level {
             self.columns.invalidate_rtick_at(k)
             self.loaded_chunks.remove(k)
             self.full_chunks.remove(k)
-            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_FULL)
+            cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_FULL)
         }
     }
 
@@ -25718,7 +26622,7 @@ impl Level {
             } else {
                 self.drop_to_tick(k)
                 self.ticking.insert(k)
-                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, k, CF_TICKING)
+                cf_set(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_TICKING)
                 self.block_ticks.wake_stalled(k)
                 self.fluid_ticks.wake_stalled(k)
                 self.block_ticking_dirty = true
@@ -25729,7 +26633,10 @@ impl Level {
                 // Its ticking promotion's confirmation, after, where it's what a hidden chunk
                 // waits for (CAL-1193).
                 if self.full_hidden.contains(k) {
-                    self.full_maybe.push(k)
+                    if not self.full_maybe_set.contains(k) {
+                        self.full_maybe_set.insert(k)
+                        self.full_maybe.push(k)
+                    }
                 }
                 if self.lighting and not self.light_data.contains(k) and not self.watching.contains(k) and not self.flat_around(unpacked(k)) {
                     self.watch(k)
@@ -25756,7 +26663,10 @@ impl Level {
                 // Its promotion's confirmation, where it's what a hidden chunk waits for
                 // (CAL-1193).
                 if self.full_hidden.contains(k) {
-                    self.full_maybe.push(k)
+                    if not self.full_maybe_set.contains(k) {
+                        self.full_maybe_set.insert(k)
+                        self.full_maybe.push(k)
+                    }
                 }
             }
         }
@@ -25962,7 +26872,7 @@ fn biome_lookup_when_loaded_column_is_missing() {
     let pos = ChunkPos { x: 0, z: 0 }
     level.opened = true
     level.full_chunks.insert(pos.pack())
-    cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, pos.pack(), CF_FULL)
+    cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, pos.pack(), CF_FULL)
     assert(level.full(pos))
     assert(not level.columns.slots.contains(pos.pack()))
     assert(level.attribute_biome_at(false, 0, 0, 0) == -1)
@@ -33405,6 +34315,7 @@ impl Chunks for Level {
                 // before reaching the requests that can free this player's slots.
                 return if self.far_visited >= loads { Next.Stop } else { Next.Skip }
             }
+            self.bulk_non_pregen_dirty = true
             _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.FarView, 1))
             self.far_lighting.insert(k, self.serving)
             self.far_loads.insert(self.serving, loads + 1)
@@ -34009,7 +34920,23 @@ fn level_reach(level: i32) -> i32 {
 // (CAL-71, D275).
 impl Holds for Level {
     fn hold(mut self, pos: ChunkPos) {
-        _ = self.dm.add_ticket(pos.pack(), Ticket.with_radius(TicketType.Pregen, 0))
+        let k = pos.pack()
+        if self.gen_bulk {
+            let ox = self.columns.cf_origin_x
+            let oz = self.columns.cf_origin_z
+            if cf_grid_slot(k, ox, oz) == CF_NO_GRID {
+                let cx = i64(ox) + 128
+                let cz = i64(oz) + 128
+                if (i64(pos.x) - cx).abs() > 192 or (i64(pos.z) - cz).abs() > 192 {
+                    self.columns.recenter_cf_grid(pos.x, pos.z)
+                }
+            }
+        }
+        self.pregen_held.insert(k)
+        if self.full_k(k) {
+            self.pregen_ready.push(k)
+        }
+        _ = self.dm.add_ticket(k, Ticket.with_radius(TicketType.Pregen, 0))
     }
 
     fn done(self, pos: ChunkPos) -> bool {
@@ -34017,7 +34944,9 @@ impl Holds for Level {
     }
 
     fn unhold(mut self, pos: ChunkPos) {
-        _ = self.dm.remove_ticket(pos.pack(), Ticket.with_radius(TicketType.Pregen, 0))
+        let k = pos.pack()
+        self.pregen_held.remove(k)
+        _ = self.dm.remove_ticket(k, Ticket.with_radius(TicketType.Pregen, 0))
     }
 }
 

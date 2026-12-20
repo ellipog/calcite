@@ -547,6 +547,9 @@ pub struct Task {
     /// The chunks done, `passed` and those held that are full.
     pub done: u64
     window: Deque<Held>
+    active_held: usize = 0
+    window_idx: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    next_seq: u64 = 0
     /// Whether it's paused: it starts no chunk, and those it holds finish.
     pub paused: bool
     /// The time it's run, in nanoseconds, not counting while it's paused.
@@ -577,7 +580,7 @@ impl Task {
         for _ in 0u64..along {
             _ = walk.next()
         }
-        return Task { selection: selection, area: area, walk: walk, total: total, passed: along, done: along, window: Deque<Held>(), paused: paused, spent: spent, last: none, marks: Deque<(u64, u64)>() }
+        return Task { selection: selection, area: area, walk: walk, total: total, passed: along, done: along, window: Deque<Held>(), active_held: 0, next_seq: along, paused: paused, spent: spent, last: none, marks: Deque<(u64, u64)>() }
     }
 
     /// Whether every chunk is done: the walk's given them all, and none is still held.
@@ -593,9 +596,14 @@ impl Task {
         self.paused = paused
     }
 
-    /// How many chunks it holds.
+    /// How many unfinished chunks it holds.
     pub fn held(self) -> usize {
-        return self.window.len()
+        return self.active_held
+    }
+
+    /// Whether admitting another chunk is blocked by the active cap or the bounded window cap.
+    pub fn window_full(self, max_held: usize) -> bool {
+        return self.active_held >= max_held or self.window.len() >= max_held * 2usize
     }
 
     /// A step at `now`, in nanoseconds: each chunk it holds that's full is let go and done, and
@@ -617,7 +625,9 @@ impl Task {
         for i in 0..self.window.len() {
             if not self.window[i].done and level.done(self.window[i].pos) {
                 level.unhold(self.window[i].pos)
+                _ = self.window_idx.remove(self.window[i].pos.pack())
                 self.window[i].done = true
+                self.active_held -= 1
                 self.done += 1
             }
         }
@@ -628,10 +638,61 @@ impl Task {
         self.giving_way = give_way and not self.paused
         if not self.paused and not give_way {
             var started: usize = 0
-            while self.window.len() < max_held and started < max_started {
+            while self.active_held < max_held and self.window.len() < max_held * 2usize and started < max_started {
                 let p = self.walk.next() else break
                 level.hold(p)
                 self.window.push_last(Held { pos: p, done: false })
+                self.active_held += 1
+                self.window_idx.insert(p.pack(), self.next_seq)
+                self.next_seq += 1
+                self.at = some(p)
+                started += 1
+            }
+        }
+        if self.marks.is_empty() or now >= self.marks[self.marks.len() - 1].0 + 1000000000 {
+            self.marks.push_last((now, self.done))
+            while self.marks.len() > 1 and now - self.marks[0].0 > RATE_SPAN {
+                _ = self.marks.pop_first()
+            }
+        }
+    }
+
+    /// Like `step_with`, but processes only chunks in `ready` that transitioned to full instead
+    /// of rescanning the entire held window.
+    pub fn step_ready<H: Holds>(mut self, level: mut H, now: u64, give_way: bool, max_held: usize, max_started: usize, ready: List<i64>) {
+        if let then = self.last {
+            if now > then {
+                self.spent += now - then
+            }
+        }
+        self.last = if self.paused { none } else { some(now) }
+        for k in ready {
+            if let seq = self.window_idx.remove(k) {
+                if seq >= self.passed {
+                    let idx = usize.wrap(seq - self.passed)
+                    if idx < self.window.len() and not self.window[idx].done {
+                        level.unhold(self.window[idx].pos)
+                        self.window[idx].done = true
+                        self.active_held -= 1
+                        self.done += 1
+                    }
+                }
+            }
+        }
+        while not self.window.is_empty() and self.window[0].done {
+            _ = self.window.pop_first()
+            self.passed += 1
+        }
+        self.giving_way = give_way and not self.paused
+        if not self.paused and not give_way {
+            var started: usize = 0
+            while self.active_held < max_held and self.window.len() < max_held * 2usize and started < max_started {
+                let p = self.walk.next() else break
+                level.hold(p)
+                self.window.push_last(Held { pos: p, done: false })
+                self.active_held += 1
+                self.window_idx.insert(p.pack(), self.next_seq)
+                self.next_seq += 1
                 self.at = some(p)
                 started += 1
             }
@@ -646,6 +707,9 @@ impl Task {
 
     /// Lets go of every chunk it holds, as it's cancelled.
     pub fn let_go_all<H: Holds>(mut self, level: mut H) {
+        self.window_idx.clear()
+        self.active_held = 0
+        self.next_seq = self.passed
         while let h = self.window.pop_first() {
             if not h.done {
                 level.unhold(h.pos)
