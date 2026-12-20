@@ -81,7 +81,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Das 19 capacidades, 9 são concedidas mediante solicitação, como `files`. As outras 10, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
+Das 21 capacidades, 9 são concedidas mediante solicitação, como `files`. As outras 12, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -121,3 +121,4 @@ As páginas descrevem o esquema 1.0 atual, que ainda pode receber adições ante
 19. [Como compilar um plugin WASM](../../docs/plugins/wasm.md)
 20. [Recarregar ao vivo](../../docs/plugins/reloading.md)
 21. [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md)
+22. [Testar um plugin](../../docs/plugins/testing.md)

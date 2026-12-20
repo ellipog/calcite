@@ -105,12 +105,15 @@ export interface Listing {
 	trailer?: string;
 }
 
-/** A featured list an admin sets, titled in every language: the shape the directory service's
+// Earlier directory entries have no Norwegian title. Preserve that when editing them.
+type FeaturedTitle = Record<Exclude<Locale, 'nb'>, string> & { nb?: string };
+
+/** A featured list an admin sets: the shape the directory service's
  *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
 	id: string;
 	tab: 'plugins' | 'ports';
-	title: Record<Locale, string>;
+	title: FeaturedTitle;
 	/** Approval IDs, in order. */
 	items: string[];
 	/** Whether the list is ranked, which numbers its entries. */
@@ -121,7 +124,7 @@ export interface Shelf {
  *  UTC days, its art, and its entries, which the store tags with its title. */
 export interface StoreEvent {
 	tab: 'plugins' | 'ports';
-	title: Record<Locale, string>;
+	title: FeaturedTitle;
 	starts: string;
 	ends: string;
 	art: string | null;
@@ -139,16 +142,16 @@ export interface Category {
 
 /** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
 export const CATEGORIES: Category[] = [
-	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração' } },
-	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat' } },
-	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia' } },
-	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade' } },
-	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas' } },
-	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos' } },
-	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção' } },
-	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários' } },
-	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo' } },
-	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros' } },
+	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon' } },
+	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat' } },
+	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi' } },
+	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk' } },
+	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker' } },
+	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill' } },
+	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse' } },
+	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy' } },
+	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden' } },
+	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet' } },
 ];
 
 type Json = Record<string, unknown>;
@@ -213,16 +216,23 @@ export function apiListingOf(v: unknown): ApiListing | null {
 	};
 }
 
+function titleOf(value: unknown): FeaturedTitle | null {
+	if (!isObject(value)) return null;
+	const entries = LOCALES.filter((l) => l !== 'nb' || value.nb !== undefined);
+	if (!entries.every((l) => typeof value[l] === 'string')) return null;
+	return Object.fromEntries(entries.map((l) => [l, value[l]])) as FeaturedTitle;
+}
+
 /** A shelf from the service, or null when it is malformed. */
 export function shelfOf(v: unknown): Shelf | null {
-	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.items)) return null;
+	if (!isObject(v) || !Array.isArray(v.items)) return null;
 	const id = text(v.id);
-	const title = v.title;
-	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	const title = titleOf(v.title);
+	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !title) return null;
 	return {
 		id,
 		tab: v.tab,
-		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
+		title,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
 	};
@@ -235,15 +245,15 @@ export const DAY = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 export const isDay = (s: string) => DAY.test(s) && new Date(`${s}T00:00:00Z`).toISOString().startsWith(s);
 
 export function eventOf(v: unknown): StoreEvent | null {
-	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.entries)) return null;
-	const title = v.title;
+	if (!isObject(v) || !Array.isArray(v.entries)) return null;
+	const title = titleOf(v.title);
 	const starts = text(v.starts) ?? '';
 	const ends = text(v.ends) ?? '';
 	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
-	if (!isDay(starts) || !isDay(ends) || ends < starts || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	if (!isDay(starts) || !isDay(ends) || ends < starts || !title) return null;
 	return {
 		tab: v.tab,
-		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
+		title,
 		starts,
 		ends,
 		art: imageSrc(text(v.art) ?? null),

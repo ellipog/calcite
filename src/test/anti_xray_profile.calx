@@ -1,0 +1,163 @@
+/// Anti-xray in the profiler, on a server with a client digging (D2490): with fake ores and line
+/// of sight on, a profile runs while the client digs a tunnel through deepslate with ores in it;
+/// then `/health`, `/mspt` and `/profile xray` name anti-xray with its time, and the saved
+/// report's `hide_ores` section has its parts, its time on the tick thread, what it counted and
+/// its memory, with no player named. Each answer and the section are printed, to be read.
+module test.anti_xray_profile
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import std.fs.{read_text, remove_dir, remove_file}
+import std.time.{Instant}
+import std.json.{Json, parse}
+import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data, one_player, packet, stopped}
+import world.anti_xray.{Settings}
+import world.pos.{BlockPos}
+
+const Y: i32 = -49
+
+fn dig(x: i32, y: i32, z: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1u8, sequence: sequence }, State.Play)
+}
+
+fn walk(x: f64, y: f64, z: f64) -> List<u8> {
+    return packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play)
+}
+
+// `n` ticks, each timed and given to the profiler as the server's loop does, `tick_took`.
+fn ticks(rig: mut Rig, a: usize, n: i32) {
+    for _ in 0..n {
+        rig.send(a, chunks_received())
+        rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+        rig.settle()
+    }
+}
+
+fn need(holds: bool, why: String) {
+    if not holds {
+        panic("hide_ores_profile: {why}")
+    }
+}
+
+fn at(j: Json, path: str) -> Json {
+    return j.pointer(path) ?? panic("hide_ores_profile: no {path} in the report")
+}
+
+fn number(j: Json, path: str) -> f64 {
+    return at(j, path).as_f64() ?? panic("hide_ores_profile: {path} isn't a number")
+}
+
+// The text of the object named `name` in `json`, its braces matched.
+fn object_text(json: String, name: str) -> String {
+    let key = "\"{name}\":\{"
+    let start = json.find(key.copy()) ?? panic("hide_ores_profile: no {name} in the report")
+    var depth = 0
+    var i = start + key.len() - 1
+    while i < json.len() {
+        let c = json[i..i + 1]
+        if c == "\{" {
+            depth += 1
+        } else if c == "\}" {
+            depth -= 1
+            if depth == 0 {
+                return json[start..i + 1].copy()
+            }
+        }
+        i += 1
+    }
+    return json[start..].copy()
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    var s = Settings.parse_rays(true, String(""), true)
+    _ = s.fake_ores(String("full"))
+    v.world.settings.anti_xray = s
+    let rsa = RsaKey.generate(1024)
+    let folder = "hide_ores_profile"
+    let (made, a) = one_player(v, rsa, String(folder), String("Bot"), true)
+    var rig = made
+    rig.console(String("gamemode creative Bot"))
+    rig.console("tp Bot 16.5 {Y + 30} 2.5")
+    rig.accept_pending(a)
+    ticks(mut rig, a, 20)
+    rig.console("fill -12 {Y - 12} -8 48 {Y + 12} 12 minecraft:deepslate")
+    rig.console("fill -11 {Y} -4 -6 {Y + 2} 10 minecraft:air")
+    var x = -4
+    while x < 30 {
+        rig.console("setblock {x} {Y + 2} 1 minecraft:deepslate_diamond_ore")
+        rig.console("setblock {x + 2} {Y} 3 minecraft:deepslate_iron_ore")
+        x += 4
+    }
+    // Away and back, so the box's chunks are sent as anti-xray writes them.
+    rig.console("tp Bot 400.5 {Y + 30} 400.5")
+    rig.accept_pending(a)
+    ticks(mut rig, a, 20)
+    // The profile from before the box's chunks are sent again, so it counts them.
+    let started = answer(mut rig, String("profile start"))
+    println("profile start: {started}")
+    rig.console("tp Bot -7.5 {Y} 1.5 -90 0")
+    rig.accept_pending(a)
+    ticks(mut rig, a, 40)
+    var sequence = 1
+    for cx in -5..30 {
+        rig.send(a, walk(f64(cx - 1) + 0.5, f64(Y), 1.5))
+        for dy in 0..2 {
+            rig.send(a, dig(cx, Y + dy, 1, sequence))
+            sequence += 1
+        }
+        ticks(mut rig, a, 3)
+        if rig.clients[a].pending {
+            rig.accept_pending(a)
+        }
+    }
+    ticks(mut rig, a, 20)
+    let health = answer(mut rig, String("health"))
+    let mspt = answer(mut rig, String("mspt"))
+    let in_profile = answer(mut rig, String("profile xray"))
+    let spikes = answer(mut rig, String("profile spikes"))
+    println("--- /health\n{health}\n--- /mspt\n{mspt}\n--- /profile xray (in the profile)\n{in_profile}\n--- /profile spikes\n{spikes}")
+    let stop = answer(mut rig, String("profile stop --local"))
+    ticks(mut rig, a, 2)
+    let since_start = answer(mut rig, String("profile xray"))
+    println("--- /profile stop --local\n{stop}\n--- /profile xray (since the server started)\n{since_start}")
+    need(health.contains("Hide ores") and health.contains("ms a tick"), String("/health has no anti-xray line"))
+    need(mspt.contains("Hide ores") and mspt.contains("ray threads"), String("/mspt has no anti-xray share"))
+    need(in_profile.contains("since the profile started") and in_profile.contains("(repair)") and in_profile.contains("(decoys)"), String("/profile xray in a profile lacks its rows"))
+    need(since_start.contains("since the server started"), String("/profile xray without a profile isn't since the start"))
+    // The report the stop saved, where it says, under the server's folder, which is the rig's
+    // working one; read and taken away.
+    let from = stop.find("debug/profiling/") ?? panic("hide_ores_profile: the stop saved no report")
+    let to = stop.find(".calcite-profile.json") ?? panic("hide_ores_profile: the stop saved no report")
+    let path = stop[from..to + 21].copy()
+    let report = read_text(path.copy())! ?? String()
+    remove_file(path.copy())!
+    // Its folders where they're left empty; another test's report keeps them.
+    for dir in ["debug/profiling", "debug"] {
+        match remove_dir(String(dir)) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+    need(not report.is_empty(), "no report at {path}")
+    let j = match parse(report.copy()) {
+        ok(p) => p,
+        err(e) => panic("hide_ores_profile: the report isn't JSON: {e}"),
+    }
+    need(at(j, "/hide_ores/on").as_bool() == some(true), String("hide_ores isn't on"))
+    need(at(j, "/hide_ores/parts").len() == 10, String("hide_ores hasn't 10 parts"))
+    need(number(j, "/hide_ores/tick_ns") > 0.0, String("no anti-xray time on the tick thread"))
+    need(number(j, "/hide_ores/counts/chunks_hidden") > 0.0 and number(j, "/hide_ores/counts/decoys") > 0.0, String("no chunks hidden or fakes counted"))
+    need(number(j, "/hide_ores/parts/5/total_ns") > 0.0, String("no repair time though blocks were dug"))
+    need(number(j, "/hide_ores/parts/9/total_ns") > 0.0, String("no fake ores' time though chunks were written"))
+    need(number(j, "/summary/xray_ns") > 0.0, String("no anti-xray time in the summary"))
+    need(not report.contains("\"Bot\""), String("the report names the player"))
+    println("--- the report's hide_ores\n{object_text(report.copy(), "hide_ores")}")
+    stopped(mut rig)
+    println("ok")
+}

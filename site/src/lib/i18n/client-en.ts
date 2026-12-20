@@ -1,6 +1,26 @@
 import type { Dashboard, Difficulty, GameMode, WorldType } from '@/lib/setup/settings';
 
 export interface ClientDict {
+	profileLanding: {
+		title: string;
+		ticks: string;
+		drop: string;
+		release: string;
+		choose: string;
+		sample: string;
+		privacy: string;
+		commands: string;
+		start: string;
+		stop: string;
+		share: string;
+		spikes: string;
+		stats: string;
+		replay: string;
+		loading: string;
+		closed: string;
+		unavailable: string;
+		local: string;
+	};
 	profilePlugins: {
 		plugin: string;
 		time: string;
@@ -12,6 +32,34 @@ export interface ClientDict {
 		longestCall: string;
 		budgetHits: string;
 		faults: string;
+	};
+	profileXray: {
+		tab: string;
+		off: string;
+		layers: string;
+		offValue: string;
+		tickThread: string;
+		longest: string;
+		rayThreads: string;
+		chunkWriters: string;
+		perTick: string;
+		note: string;
+		part: string;
+		time: string;
+		aTick: string;
+		ticks: string;
+		longestCol: string;
+		whatItDid: string;
+		count: string;
+		memory: string;
+		now: string;
+		heldBy: string;
+		nowCol: string;
+		most: string;
+		spike: string;
+		counts: Record<'chunks_hidden' | 'blocks_hidden' | 'decoys' | 'watch_steps' | 'watch_lines' | 'watch_budget_cuts' | 'reach_walks' | 'blocks_shown' | 'blocks_hidden_again' | 'section_reveals' | 'changes_resent_late' | 'restates' | 'restates_capped', string>;
+		memoryRows: Record<'watch' | 'reach' | 'terrain' | 'reveal' | 'kept' | 'seen', string>;
+		parts: Record<'rays' | 'sight' | 'far' | 'keep' | 'block_changes' | 'repair' | 'watch' | 'reach' | 'writer' | 'decoys', string>;
 	};
 	tools: {
 		plan: string; radius: string; estimate: string;
@@ -119,6 +167,12 @@ export interface ClientDict {
 	downloads: {
 		thisMachine: string;
 		minecraft: string;
+		lastUpdated: string;
+		updateDateUnknown: string;
+		maintenanceOnly: string;
+		noLongerSupported: string;
+		maintenanceVersionNote: string;
+		unsupportedVersionNote: string;
 		system: string;
 		architecture: string;
 		appleSilicon: string;
@@ -295,6 +349,26 @@ export interface ClientDict {
 }
 
 export const CLIENT_EN: ClientDict = {
+	profileLanding: {
+		title: 'Profile',
+		ticks: '{n} ticks',
+		drop: 'Drop a profile',
+		release: 'Let go to open it',
+		choose: 'Choose file',
+		sample: 'Load sample profile',
+		privacy: 'Read in your browser. Nothing is uploaded until you share it.',
+		commands: 'Commands',
+		start: 'Records tick phases, entities, block entities and chunks.',
+		stop: 'Saves the profile and opens a private link, deleted when its tab closes.',
+		share: 'Opens a link that lasts 24 hours instead.',
+		spikes: 'Lists recent lag spikes from the flight recorder.',
+		stats: 'Live TPS, MSPT percentiles, CPU, RAM and world counts.',
+		replay: 'Profiles a replay, for an exact A/B diff.',
+		loading: 'Loading profile',
+		closed: 'Private profile deleted',
+		unavailable: 'Profile unavailable',
+		local: 'Open a local profile',
+	},
 	profilePlugins: {
 		plugin: 'Plugin',
 		time: 'Plugin time in ticks',
@@ -306,6 +380,66 @@ export const CLIENT_EN: ClientDict = {
 		longestCall: 'Longest call',
 		budgetHits: 'Budget hits',
 		faults: 'Faults',
+	},
+	profileXray: {
+		tab: 'Hide ores',
+		off: 'Hide ores was off in this profile.',
+		layers: 'Layers',
+		offValue: 'off',
+		tickThread: 'Tick thread',
+		longest: 'Longest in a tick',
+		rayThreads: 'Ray threads',
+		chunkWriters: 'Chunk writers',
+		perTick: '{ms} a tick',
+		note: 'Only time on the tick thread can slow ticks. Ray threads and chunk writers run beside them.',
+		part: 'Part',
+		time: 'Time',
+		aTick: 'A tick',
+		ticks: 'Ticks',
+		longestCol: 'Longest',
+		whatItDid: 'What it did',
+		count: 'Count',
+		memory: 'Memory',
+		now: 'now {size}',
+		heldBy: 'Held by',
+		nowCol: 'Now',
+		most: 'Most since start',
+		spike: 'hide-ores',
+		counts: {
+			chunks_hidden: 'Chunks sent hiding blocks',
+			blocks_hidden: 'Blocks sent as another',
+			decoys: 'Decoys sent',
+			watch_steps: 'Line of sight steps',
+			watch_lines: 'Lines tried',
+			watch_budget_cuts: 'Steps cut by the budget',
+			reach_walks: 'Reach walks',
+			blocks_shown: 'Blocks shown as players came to see them',
+			blocks_hidden_again: 'Blocks hidden again',
+			section_reveals: 'Sections shown at once',
+			changes_resent_late: 'Changes shown a tick late',
+			restates: 'Answers to clients asking after hidden blocks',
+			restates_capped: 'Asks left unanswered past the cap',
+		},
+		memoryRows: {
+			watch: 'Line of sight watches',
+			reach: 'Reaches',
+			terrain: 'Ray terrain',
+			reveal: 'Reveal caches',
+			kept: 'Kept chunk packets',
+			seen: 'Blocks shown, kept',
+		},
+		parts: {
+			rays: 'Rays handed back and told what changed',
+			sight: 'Hidden blocks shown as players come to see them',
+			far: 'Far sections shown',
+			keep: 'Reveal packets kept',
+			block_changes: 'Rays told of block changes',
+			repair: 'Blocks uncovered and fakes ended',
+			watch: 'Line of sight: watches',
+			reach: 'Line of sight: reaches',
+			writer: 'Chunk packets: blocks hidden',
+			decoys: 'Chunk packets: decoys',
+		},
 	},
 	tools: {
 		plan: 'Pregeneration time', radius: 'Square radius in blocks', estimate: 'Estimates use the selected benchmark rates. Disk speed, terrain and online players can change the result.',
@@ -425,6 +559,12 @@ export const CLIENT_EN: ClientDict = {
 	downloads: {
 		thisMachine: 'this machine',
 		minecraft: 'Minecraft',
+		lastUpdated: 'Last updated {date}',
+		updateDateUnknown: 'Update date unknown',
+		maintenanceOnly: 'Bugfixes only',
+		noLongerSupported: 'No longer supported',
+		maintenanceVersionNote: 'This version only gets bug fixes. Newer versions are faster.',
+		unsupportedVersionNote: 'This version no longer gets updates. Newer versions are faster.',
 		system: 'System',
 		architecture: 'Architecture',
 		appleSilicon: 'Apple Silicon',

@@ -24,7 +24,7 @@ Un cliente consultó el estado del servidor desde la lista. Cambiar los campos c
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | no | La conexión que consultó el estado. |
-| `protocol` | `u32` | no | La versión del protocolo que el cliente dice usar. |
+| `protocol` | `u32` | sí | La versión del protocolo que el cliente dice usar. |
 | `motd` | `text` | sí | El mensaje del día. |
 | `online` | `i32` | sí | El número de jugadores mostrado. |
 | `max_players` | `i32` | sí | El máximo de jugadores mostrado. |
@@ -216,7 +216,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 
 ## block_break
 
-Un jugador rompió un bloque. Cancelar lo restaura. No se puede cancelar la rotura si las recompensas de progreso que activa hacen algo que el servidor no puede deshacer, como ejecutar un comando de un plugin o cambiar a otro jugador. Para entonces ya no está el bloque, la función de recompensa se ha ejecutado y `event_cancel` devuelve `denied`. Aún se pueden cambiar `drops` y `xp`, excepto si ya se generó algo de esa clase, como el contenido de un cofre o la experiencia de un horno: `event_set_field` devuelve `denied` para esa clase.
+Un jugador rompió un bloque. Cancelar lo restaura. No se puede cancelar la rotura si las recompensas de progreso que activa hacen algo que el servidor no puede deshacer, como ejecutar un comando de un plugin o cambiar a otro jugador u otra entidad. Para entonces ya no está el bloque, la función de recompensa se ha ejecutado y `event_cancel` devuelve `denied`. Aún se pueden cambiar `drops` y `xp`, excepto si ya se generó algo de esa clase, como el contenido de un cofre o la experiencia de un horno: `event_set_field` devuelve `denied` para esa clase.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -613,6 +613,10 @@ El servidor terminó de iniciarse y ya admite conexiones de jugadores.
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | no | `core` |
 
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `game_port` | `i32` | no | El puerto TCP de Java al arrancar. Solo aparece si se conoce el puerto y está activo el proveedor de identidad local configurado. Opcional. |
+
 ## server_stopping
 
 El servidor se está deteniendo, antes de guardar.
@@ -745,3 +749,193 @@ Un jugador atacó o usó una entidad falsa visible. Solo el plugin propietario r
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano utilizada. Se omite en los ataques. Opcional. |
 | `hit` | `vec3` | no | La posición del impacto relativa a la entidad. Se omite en los ataques. Opcional. |
 | `secondary` | `bool` | no | Si el jugador mantenía pulsado el control para agacharse. Se omite en los ataques. Opcional. |
+
+## player_death
+
+Un jugador murió, después de que desaparecieran los objetos con maldición de desaparición y antes de que cayera nada. Con `keepInventory` activado (o para un espectador), `drops` está vacío y `xp` es 0. Las otras tablas de botín no están en `drops`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 53 | 1.0 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | Dónde murió. |
+| `drops` | `list:item` | sí | Las pilas del inventario y del equipo que suelta, en orden de ranura. |
+| `xp` | `i32` | sí | La experiencia que suelta. |
+
+## player_swing
+
+El cliente pidió mover el brazo, antes de que el servidor lo procese. El paquete no indica la mano; se usa la principal.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 54 | 1.1 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano principal. |
+| `item` | `item` | no | El objeto de la mano principal, si no está vacía. Opcional. |
+| `sneaking` | `bool` | no | Si el servidor considera que el jugador está agachado. |
+
+## player_slot_change
+
+El cliente pidió otra ranura. Cancelarlo mantiene y reenvía la anterior sin interrumpir el uso del objeto.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 55 | 1.1 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `old_slot` | `i32` | no | La ranura actual, de 0 a 8. |
+| `new_slot` | `i32` | no | La ranura solicitada, de 0 a 8. |
+
+## falling_block_land
+
+Un bloque en caída se asentó o soltará un objeto. No se emite si se aplaza el aterrizaje o caduca la entidad.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 56 | 1.1 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad, consultable durante el evento. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo donde aterrizó. |
+| `pos` | `block_pos` | no | La posición de aterrizaje. |
+| `state` | `u32` | no | El estado del bloque que se asentó o cayó. |
+| `dropped` | `bool` | no | Si suelta un objeto en lugar de asentarse. |
+
+## resource_pack_status
+
+El cliente comunicó un estado del paquete. En configuración se usa el ámbito de red y en juego el de región. No cambia el manejo de paquetes obligatorios.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 57 | 1.1 | net, region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión en configuración. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador en juego. Opcional. |
+| `pack` | `str` | no | El UUID del paquete con guiones. |
+| `action` | [`enum:ResourcePackAction`](types.md#resourcepackaction) | no | El estado comunicado. |
+
+## player_break_check
+
+Un jugador está a punto de minar un bloque. Cancelar evita la rotura antes de que cambien el bloque, la herramienta, los objetos que se sueltan o las recompensas de los progresos.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 58 | 1.2 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID del estado del bloque en tiempo de ejecución antes de la extracción. |
+| `op` | `i64` | no | El número de operación en esta sesión del servidor. |
+| `origin` | `i64` | no | El número de operación de la rotura directa. Coincide con `op` si la rotura es directa. |
+| `secondary` | `bool` | no | Indica si un plugin solicitó esta rotura. |
+
+## player_mined
+
+Un jugador en supervivencia extrajo un bloque. Solo una rotura directa puede iniciar otra serie de solicitudes. Requiere `mine_as_player`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 59 | 1.2 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID del estado del bloque en tiempo de ejecución antes de la extracción. |
+| `op` | `i64` | no | El número de operación en esta sesión del servidor. |
+| `origin` | `i64` | no | El número de operación de la rotura directa. Coincide con `op` si la rotura es directa. |
+| `secondary` | `bool` | no | Indica si un plugin solicitó esta rotura. |
+| `xp` | `i32` | no | Experiencia directa que sigue en la cola tras los cambios en las recompensas. Vale cero si no está disponible. |
+| `instant_xp` | `bool` | sí | Usa true para solicitar la recogida inmediata de esta recompensa. Por defecto vale false. El servidor repara el equipo apto y entrega el resto al jugador. |
+
+## player_break_result
+
+El resultado de `try_break_as_player`. Solo lo recibe el plugin que lo solicitó si sigue activo. Requiere `mine_as_player`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 60 | 1.2 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número de solicitud. |
+| `origin` | `i64` | no | El número de operación de la rotura directa original. |
+| `op` | `i64` | no | El número de operación del intento o cero si se rechazó antes de comprobar la rotura. |
+| `pos` | `block_pos` | no | El bloque solicitado. |
+| `reason` | `str` | no | `mined` si se extrajo el bloque. En caso contrario, `denied`, `offline`, `interrupted`, `wrong_world`, `wrong_region`, `out_of_reach`, `unloaded`, `stale`, `tool_changed` o `not_harvestable`. |
+
+## virtual_menu
+
+Notificación de solo lectura para el propietario del menú en seguimiento. Los manejadores habituales de `container_open` e `inventory_click` pueden seguir cancelando la acción.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 61 | 1.4 | region | no | `virtual` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `uuid` | `str` | no | El UUID del jugador en minúsculas y con guiones, incluso después de que se desconecte. |
+| `view` | `i64` | no | El número de vista que devolvió `inventory_track_virtual`. |
+| `key` | `i64` | no | El número que el plugin proporcionó al iniciar el seguimiento del menú. |
+| `phase` | [`enum:VirtualMenuPhase`](types.md#virtualmenuphase) | no | Qué ha ocurrido con esta vista. |
+| `size` | `i32` | no | El número de ranuras del menú situadas encima del inventario del jugador. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador, solo mientras esté conectado. Opcional. |
+| `slot` | `i32` | no | La ranura, o -999 si se hizo clic fuera de la ventana. Opcional. |
+| `button` | `i32` | no | El botón del ratón o la tecla de la barra rápida. Opcional. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. Opcional. |
+| `carried` | `item` | no | La pila en el cursor, omitida si está vacía. Opcional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | Una instantánea de solo lectura en el orden de las ranuras del menú. Solo es válida durante esta llamada. Opcional. |
+
+## block_break_check
+
+Antes de simular la rotura del bloque por un jugador, con los datos de la entidad de bloque. Requiere `action_audit`. El veto es irrevocable. Solo se permiten lecturas, mensajes de registro y la cancelación.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 62 | 1.4 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `record` | `nbt` | no | Registro inmutable de la acción. La guía de eventos describe sus campos. |
+
+## block_break_committed
+
+Tras retirar un bloque, indica el objetivo y los objetos que se pudieron rastrear hasta su contenedor. Requiere `action_audit`. El registro no abarca todo el tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 63 | 1.4 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `record` | `nbt` | no | Registro inmutable de la acción. La guía de eventos describe sus campos. |
+
+## item_pickup_committed
+
+Cuando la recogida de un objeto del suelo cambia el inventario del jugador, aunque solo recoja una parte. Requiere `action_audit`. Un UUID coincidente no basta para descartar una fusión de pilas.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 64 | 1.4 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `record` | `nbt` | no | Registro inmutable de la acción. La guía de eventos describe sus campos. |

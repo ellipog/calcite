@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `provider` | `provider` | O ID do provedor. |
-| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. |
+| `target` | `str` | O alvo coberto, como `minecraft:overworld` ou `minecraft:zombie`, ou vazio para tudo. Um alvo vazio para `auth` cobre apenas logins diretos offline. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Envolver ou substituir. |
 | `priority` | `i32` | O valor mais alto executa primeiro entre wrappers e vence entre substituições. |
 
@@ -320,3 +320,64 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | Nome relativo do arquivo, ou vazio para sincronizar o diretório do armazenamento. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## storage_file_read_at
+
+Lê até `len` bytes de um arquivo regular do armazenamento a partir de `offset`. Se o arquivo não existir, retorna `not_found`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `store` | `u64` | Identificador ativo do armazenamento, recebido na abertura. |
+| `name` | `str` | Nome relativo do arquivo. |
+| `offset` | `u64` | Primeiro byte a ler. |
+| `len` | `u32` | Número máximo de bytes a ler, até 16 MiB. |
+
+Resultado: `bytes`. Bytes lidos. O resultado fica vazio no fim do arquivo ou depois dele.
+
+## storage_file_write_at
+
+Escreve a partir de `offset` sem truncar o arquivo. Cria o arquivo se ele não existir e preenche lacunas com zeros. A escrita não é atômica nem sincronizada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `store` | `u64` | Identificador ativo do armazenamento, recebido na abertura. |
+| `name` | `str` | Nome relativo do arquivo. |
+| `offset` | `u64` | Primeiro byte a escrever. |
+| `data` | `bytes` | Bytes a escrever, até 16 MiB. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## storage_file_size
+
+Retorna o tamanho de um arquivo regular do armazenamento. Se o arquivo não existir, retorna `not_found`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `store` | `u64` | Identificador ativo do armazenamento, recebido na abertura. |
+| `name` | `str` | Nome relativo do arquivo. |
+
+Resultado: `u64`. Tamanho em bytes.

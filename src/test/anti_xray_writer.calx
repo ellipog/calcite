@@ -1,0 +1,119 @@
+/// Checks `world.anti_xray.write_states`, which writes a section with blocks hidden straight from
+/// its states: that it writes the bytes `PalettedContainer.from_values` and `write_aligned` would,
+/// for sections of 1 to 300 kinds of block, in runs and scattered, with small and large state IDs,
+/// so a client reads the same blocks and the same palette as before (D2490).
+module test.anti_xray_writer
+
+import std.palette.{PalettedContainer, Strategy}
+import world.anti_xray.{AntiXray, Setup, write_states}
+
+// xorshift64*, for the sections.
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.s = self.s ^ (self.s >> 12)
+        self.s = self.s ^ (self.s << 25)
+        self.s = self.s ^ (self.s >> 27)
+        return self.s * 0x2545F4914F6CDD1Du64
+    }
+
+    fn below(mut self, n: u64) -> u64 {
+        return self.next() % n
+    }
+}
+
+// A section of `kinds` kinds of block, picked from `pool`, in runs of up to `run`.
+fn section(d: mut Dice, pool: List<u32>, kinds: usize, run: u64) -> List<u32> {
+    var picked = List<u32>()
+    for j in 0usize..kinds {
+        picked.push(pool[j])
+    }
+    var out = List<u32>()
+    // Each kind at least once, so it has all of them, then the rest at random.
+    for j in 0usize..kinds {
+        out.push(picked[j])
+    }
+    while out.len() < 4096usize {
+        let v = picked[usize.wrap(d.below(u64(kinds)))]
+        let n = 1u64 + d.below(run)
+        for _ in 0u64..n {
+            if out.len() < 4096usize {
+                out.push(v)
+            }
+        }
+    }
+    // Shuffled a little, so the first of each isn't always at the start.
+    for _ in 0..200 {
+        let a = usize.wrap(d.below(4096u64))
+        let b = usize.wrap(d.below(4096u64))
+        let t = out[a]
+        out[a] = out[b]
+        out[b] = t
+    }
+    return out
+}
+
+pub fn main() {
+    let states = 29873u32
+    var flags = List<u32>()
+    for _ in 0u32..states {
+        flags.push(0u32)
+    }
+    let xray = AntiXray.new(Setup { max_y: 64, hidden: [], lava: [], low: 1, high: 1, split: 0 }, flags)
+    let strategy = Strategy.block_states(states)
+    var d = Dice { s: 0x5DEECE66Du64 }
+    var checked = 0
+    for kinds in [1usize, 2, 3, 5, 8, 15, 16, 17, 31, 32, 33, 64, 100, 127, 128, 129, 200, 255, 256, 257, 300] {
+        for round in 0..12 {
+            // Small IDs, a byte as a varint, or large, three bytes, or both.
+            var pool = List<u32>()
+            for j in 0usize..kinds {
+                let v = match round % 3 {
+                    0 => u32.wrap(j) * 3u32 + 1u32,
+                    1 => 16384u32 + u32.wrap(j) * 37u32,
+                    _ => u32.wrap(d.below(u64(states))),
+                }
+                if not pool.contains(v) {
+                    pool.push(v)
+                }
+            }
+            while pool.len() < kinds {
+                let v = u32.wrap(d.below(u64(states)))
+                if not pool.contains(v) {
+                    pool.push(v)
+                }
+            }
+            let run = if round < 6 { 1u64 } else { 40u64 }
+            let values = section(mut d, pool, kinds, run)
+            var want = List<u8>()
+            PalettedContainer.from_values(values[0], strategy, values).write_aligned(mut want)
+            var got = List<u8>()
+            write_states(xray, values, mut got)
+            if got != want {
+                panic("{kinds} kinds, round {round}: {got.len()} bytes written, {want.len()} wanted")
+            }
+            checked += 1
+        }
+    }
+    // A section of one kind, and one whose first block is the only one of its kind.
+    for one in [7u32, 9u32] {
+        let values: List<u32> = [one; 4096]
+        var v = values.copy()
+        v[0] = 12345u32
+        for case in [values.copy(), v] {
+            var want = List<u8>()
+            PalettedContainer.from_values(case[0], strategy, case).write_aligned(mut want)
+            var got = List<u8>()
+            write_states(xray, case, mut got)
+            if got != want {
+                panic("a section of one kind, or two, isn't written as it was")
+            }
+            checked += 1
+        }
+    }
+    println("anti_xray_writer: {checked} sections written as before")
+    println("ok")
+}

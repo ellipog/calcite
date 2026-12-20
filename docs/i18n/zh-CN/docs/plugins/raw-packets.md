@@ -83,13 +83,13 @@ fn announced(data: List<u8>, channel: str) -> bool {
 
 ## 数据包 ID 和协议版本 {#packet-ids-and-protocol-versions}
 
-数据包 ID 是该数据包在其协议状态的数据包列表中的编号，而这些编号会随 Minecraft 版本变化：同一个 ID 在另一个版本中指代不同的数据包。Calcite 使用协议 778，即 Minecraft 26.4。读取、替换或构建数据包的插件要列出它所处理的协议：
+数据包 ID 是该数据包在其协议状态的数据包列表中的编号，而这些编号会随 Minecraft 版本变化：同一个 ID 在另一个版本中指代不同的数据包。Calcite 使用协议 779，即 Minecraft 26.4.1。读取、替换或构建数据包的插件要列出它所处理的协议：
 
 ```toml
-protocol = [778]
+protocol = [779]
 ```
 
-宿主在加载时检查该列表：列表中不含 778 的插件会被拒绝，不会加载。没有该列表的插件可以加载，但不会获得 `raw_packets` 功能。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
+宿主在加载时检查该列表：列表中不含 779 的插件会被拒绝，不会加载。没有该列表的插件可以加载，但不会获得 `raw_packets` 功能。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
 
 ## 拦截数据包 {#intercepting-packets}
 
@@ -130,6 +130,8 @@ protocol = [778]
 每个数据包都会以该连接的 net 作用域中的 `CALL_KIND_PACKET` 调用，交给该类型中对该连接开启的每个拦截，调用的目标是该订阅。这些调用在数据包发送时于网络线程上运行，按 Calcite 向该连接发送数据包的顺序进行，并且无论服务器运行多少个区域工作线程，顺序都相同。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的数据包。取消会丢弃数据包，之后的拦截也看不到它。`PRIORITY_OBSERVE` 的拦截能看到数据包，但不能更改它。调用发送的内容紧跟在该数据包之后发出；如果调用丢弃了该数据包，则代替它发出。
 
 插件的假方块先叠加到数据包上，然后运行拦截，再由连接的[注册表重映射](#registry-remapping)填入客户端的 ID，因此拦截读写的是服务器的 ID。替换按给出的内容原样发出，最多 1 MiB。Calcite 不读取它，所以客户端读不了的正文会让该客户端断开连接，与 `packet_send` 相同。在有注册表重映射的连接上，重映射无法读取的替换不会发出，而是发出替换之前的数据包，每个拦截第一次这样做时服务器日志会记录一次。
+
+有三个例外在拦截运行时已经使用客户端 ID：`explode` 中的粒子和声音、下落方块的 `add_entity` 中的方块状态，以及 `container_set_data` 中的附魔和信标效果 ID。替换这些字段时请使用客户端的 ID。
 
 对服务器发送的数据包的每个拦截一开始都对所有连接开启。`packet_intercept_for` 为所有连接或某一个连接关闭或开启它，因此插件可以只拦截它需要的连接。在 net 调用中，更改作用于调用返回后发送的数据包；在区域或全局实例中，则从下一个游戏刻开始时生效。重载会按新版本加载时的设置，为所有连接重新开始每个拦截。
 
@@ -214,5 +216,17 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+| `registry_remap_fallback(connection, registry, mapping)` | 为一个连接设置多对一的出站回退映射（例如将较新的方块状态映射到石头）。需要 `raw_packets`。对于 `block`，每对为 `(server_block_state_id, client_block_state_id)`；其他注册表为 `(server_id, client_id)`。传入空映射会清除。 | 注册表未知、长度不能被 8 整除、服务器 ID 重复或客户端 ID 超出范围时返回 `bad_argument`。其他连接返回 `stale_handle`。 |
+
+## 协议转换与连接状态 {#protocol-translation-and-connection-state}
+
+协议转换插件可在握手数据包调用中使用 `connection_translate(connection, client_protocol, flags)` 接管连接（需要 `raw_packets`）。接管后：
+
+- status、login、configuration 和 play 中的每一帧入站数据都会在 Calcite 解码前作为 `CALL_KIND_FRAME` 传入，Calcite 发送的每一帧出站数据也会在编码后作为 `CALL_KIND_FRAME` 传入（包括仅观察数据包和状态转换数据包）。
+- `target` 打包了 `state = target & 0xFF`、`direction = (target >> 8) & 0xFF`（`FrameDirection`：0 为服务端方向、1 为客户端方向、2 为关闭；`closed` 调用只读）以及 `packet_id = target >> 16`。若 `CALL_KIND_FRAME` 调用失败，Calcite 会按失败即关闭处理并断开客户端。
+- `packet_read()` 读取数据包正文；`packet_cancel()` 丢弃该帧；`packet_replace(data)` 在保持 ID 不变的情况下替换正文；`frame_replace(packet, data)` 同时替换 ID 与正文；`frame_emit(connection, direction, packet, data)` 可沿任一方向发送额外帧（也可从全局作用域调用）。
+- 在线模式的 X25519 会话密钥派生使用客户端原始握手协议号（或通过 `connection_translate` / `connection_protocol_set` 设置的值），因此重写握手后的 26.4 (778) 客户端也能以在线模式加入。
+- 在登录阶段的 `CALL_KIND_FRAME` 调用（不含 `closed`）中，协议转换插件可以发起 `async_http` 和 `async_sql` 操作。传入 `TRANSLATE_FLAG_OWN_LOGIN` 会把整个登录交互交给插件：Calcite 将登录帧转发给 `CALL_KIND_FRAME`，并由插件控制 `connection_set_encryption`、`connection_set_compression`（按与 `frame_emit` 的准确调用顺序生效）以及 `connection_login_complete`。
+- `connection_state_read` 与 `connection_state_write` 可跨调用为每个连接保存最多 256 KiB 的插件私有状态（断开连接时释放）；`connection_info` 返回连接与服务器协议元数据（含连接的实时句柄）；`connection_disconnect` 发送与当前状态匹配的断开数据包（包括握手阶段的自定义拒绝）；`config_read` 可在 net 作用域使用；`status_ping` 可修改其 `protocol` 字段。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。

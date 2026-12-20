@@ -14,10 +14,10 @@
 /// network does exactly what vanilla's does.
 module plugin.net_hooks
 
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED as ABI_FRAME_DIRECTION_CLOSED, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.block_views.{BlockView}
-import plugin.registries.{RemapTable}
+import plugin.registries.{RemapTable, decode_fallback}
 import protocol.configuration.{ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
@@ -31,6 +31,20 @@ import std.panic.{isolate_owned}
 /// The largest custom payload a plugin can send, as vanilla's `ClientboundCustomPayloadPacket`
 /// allows.
 pub const MAX_PAYLOAD: usize = 1048576
+
+/// The largest raw frame body a translator plugin can replace or emit (2 MiB).
+pub const MAX_FRAME_BODY: usize = 2097152
+
+/// The largest per-connection private state buffer a plugin can store (256 KiB).
+pub const MAX_CONN_STATE: usize = 262144
+
+/// Direction value packed in `CALL_KIND_FRAME`'s target when a claimed connection closes.
+pub const FRAME_DIRECTION_CLOSED: u32 = ABI_FRAME_DIRECTION_CLOSED
+
+/// Packs `(state, direction, packet)` into a `CALL_KIND_FRAME` target handle.
+pub fn frame_target(state: u32, direction: u32, packet: u32) -> u64 {
+    return u64(state & 0xFF) | (u64(direction & 0xFF) << 8) | (u64(packet) << 16)
+}
 
 /// The most custom payload channels one client can register in `minecraft:register`.
 pub const MAX_CLIENT_CHANNELS: usize = 256
@@ -82,6 +96,13 @@ pub interface NetPlugins {
     /// The plugin numbered `plugin`'s calls for packets the server sends ran past its budget for
     /// them in a tick, so its interceptions are skipped until the next: reported once.
     fn spent(mut self, plugin: u32) {}
+
+    /// Syncs the current connection's live hook fields (translator, client protocol, per-plugin
+    /// state) into the host bindings before a net call runs.
+    fn sync_conn(mut self, con: ConnHooks) {}
+
+    /// Sets whether the net call that follows is a `PRIORITY_OBSERVE` hook.
+    fn set_observe(mut self, observe: bool) {}
 }
 
 /// A call for a packet the server sends, as the hooks tell `NetPlugins.outbound` before it
@@ -420,7 +441,7 @@ pub struct Outgoing {
     pub packet: bool = false
 }
 
-/// How many clientbound packets configuration and play have in protocol 778: the IDs from 0 up to
+/// How many clientbound packets configuration and play have in protocol 779: the IDs from 0 up to
 /// these are the ones `packet_send` takes. `plugin_net_hooks` checks them against `packet_names`.
 pub const CLIENTBOUND_CONFIGURATION_PACKETS: u32 = 22
 pub const CLIENTBOUND_PLAY_PACKETS: u32 = 145
@@ -466,6 +487,24 @@ pub struct Finish {
     pub reason: List<u8>
 }
 
+/// An ordered transport, frame, disconnect or login-completion operation queued by a net call.
+pub enum FrameOp {
+    EmitOut(List<u8>)
+    EmitIn(List<u8>)
+    SetEncryption(List<u8>, List<u8>, List<u8>, List<u8>)
+    SetCompression(i32)
+    Disconnect(List<u8>)
+    CompleteLogin(List<u8>)
+}
+
+/// The outcome of handing one raw wire frame to a connection's translator plugin.
+pub enum FrameResult {
+    Pass(List<u8>)
+    Replaced(u32, List<u8>)
+    Dropped
+    Disabled
+}
+
 /// What a plugin's host calls asked for in one invocation, which the hooks apply once it ends.
 pub struct NetActions {
     /// No successful callback, distinct from a task waiting for a client reply.
@@ -473,17 +512,29 @@ pub struct NetActions {
     /// The intercepted packet's body in place of the one it had, `packet_replace` or
     /// `handshake_replace`.
     pub replacement: List<u8>? = none
+    /// The replaced `(packet_id, body)` from `frame_replace`.
+    pub frame_replacement: (u32, List<u8>)? = none
     /// The intercepted packet is dropped, `packet_cancel` (CAL-2071).
     pub cancelled: bool = false
     pub sends: List<Outgoing> = List<Outgoing>()
     pub finished: List<Finish> = List<Finish>()
-    /// Each registry's remapping for the connection, `registry_remap`.
-    pub remaps: List<(u32, List<u8>)> = List<(u32, List<u8>)>()
+    /// Ordered registry remappings (`(registry, mapping, is_fallback)`), `registry_remap` and
+    /// `registry_remap_fallback`.
+    pub remaps: List<(u32, List<u8>, bool)> = List<(u32, List<u8>, bool)>()
     /// The call wasn't made: its plugin's budget for packets the server sends was spent
     /// (CAL-2072).
     pub skipped: bool = false
     /// `packet_intercept_for`, in the order the call made them (CAL-2072).
     pub settings: List<OutSetting> = List<OutSetting>()
+    /// Raw-frame translation claim `(client_protocol, flags)` from `connection_translate`.
+    pub translate_claim: (i32, u32)? = none
+    /// Client protocol override from `connection_protocol_set`.
+    pub protocol_override: i32? = none
+    /// Private per-connection state update from `connection_state_write`.
+    pub state_write: List<u8>? = none
+    /// Ordered frame/transport/login/disconnect ops from `frame_emit`, `connection_set_encryption`,
+    /// `connection_set_compression`, `connection_disconnect` and `connection_login_complete`.
+    pub frame_ops: List<FrameOp> = List<FrameOp>()
 }
 
 /// `packet_intercept_for` (CAL-2072): the clientbound interception `subscription` on or off for the
@@ -498,6 +549,37 @@ pub struct OutSetting {
 // something per interception (CAL-2072). The plugin host numbers subscriptions across all its
 // plugins, but another driver, such as a test's, may number each plugin's from 0, so the handle
 // alone could be another plugin's. A subscription's generation is always 1.
+/// Applies plugin-private connection state (`connection_state_write`) from a successful net call.
+pub fn apply_conn_state(con: mut ConnHooks, plugin: u32, actions: NetActions) {
+    if actions.failed {
+        return
+    }
+    if let state_bytes = actions.state_write {
+        con.set_state(plugin, state_bytes)
+    }
+}
+
+/// Applies connection-level translation claim, protocol override, and ordered
+/// frame/transport/disconnect/login ops from a successful non-observe net call.
+pub fn apply_conn_actions(con: mut ConnHooks, plugin: u32, actions: NetActions) {
+    if actions.failed {
+        return
+    }
+    if let (proto, flags) = actions.translate_claim {
+        if con.translator == none or con.translator == some(plugin) {
+            con.translator = some(plugin)
+            con.client_protocol = proto
+            con.translate_flags = flags
+        }
+    }
+    if let proto = actions.protocol_override {
+        con.client_protocol = proto
+    }
+    for op in actions.frame_ops {
+        con.frame_ops.push(op.copy())
+    }
+}
+
 fn out_key(plugin: u32, subscription: u64) -> u64 {
     return (u64(plugin) << 32) | (subscription & 0xFFFFFFFF)
 }
@@ -568,7 +650,33 @@ impl NetActions {
         if layout.decode(registry, mapping) == none {
             return STATUS_BAD_ARGUMENT
         }
-        self.remaps.push((registry, mapping.copy()))
+        self.remaps.push((registry, mapping.copy(), false))
+        return STATUS_OK
+    }
+
+    /// `registry_remap_fallback`: many-to-one outbound fallback mapping for `registry`.
+    pub fn remap_fallback(mut self, registry: u32, mapping: List<u8>) -> i32 {
+        if decode_fallback(registry, mapping) == none {
+            return STATUS_BAD_ARGUMENT
+        }
+        self.remaps.push((registry, mapping.copy(), true))
+        return STATUS_OK
+    }
+
+    /// `frame_replace`: replaces both packet ID and body of the current `CALL_KIND_FRAME` packet.
+    pub fn replace_frame(mut self, packet: u32, data: List<u8>) -> i32 {
+        self.frame_replacement = some((packet, data.copy()))
+        return STATUS_OK
+    }
+
+    /// `frame_emit`: queues a raw wire frame in `direction`.
+    pub fn emit_frame(mut self, direction: u32, packet: u32, data: List<u8>) -> i32 {
+        let raw = packet_bytes(packet, data)
+        if direction == DIRECTION_SERVERBOUND {
+            self.frame_ops.push(FrameOp.EmitIn(raw))
+        } else {
+            self.frame_ops.push(FrameOp.EmitOut(raw))
+        }
         return STATUS_OK
     }
 }
@@ -644,6 +752,25 @@ pub struct ConnHooks {
     // `ProtocolState`, as of `NetHooks.out_version` `out_version`.
     out_bits: List<u64> = List<u64>()
     out_version: u64 = 0
+    /// The client's protocol version as announced in its raw handshake (before any plugin
+    /// rewrote the handshake), or overridden by `connection_translate` / `connection_protocol_set`.
+    pub client_protocol: i32 = 0
+    /// Plugin index that claimed raw-frame translation ownership via `connection_translate`.
+    pub translator: u32? = none
+    /// `TranslateFlag` bitmask set by `connection_translate`.
+    pub translate_flags: u32 = 0
+    /// Whether `connection_login_complete` advances directly into Configuration.
+    pub login_enter_config: bool = true
+    /// Per-plugin private connection state (`connection_state_read` / `connection_state_write`).
+    pub plugin_state: Map<u32, List<u8>> = Map<u32, List<u8>>()
+    /// Ordered wire/transport/login/disconnect ops queued by net calls for this connection.
+    pub frame_ops: List<FrameOp> = List<FrameOp>()
+    /// Serverbound frames emitted by `frame_emit(DIRECTION_SERVERBOUND, ...)` awaiting decode.
+    pub injected_in: List<List<u8>> = List<List<u8>>()
+    /// Whether the close `CALL_KIND_FRAME` notification has already been sent for this connection.
+    pub close_notified: bool = false
+    /// Re-entrancy guard while sending a `FrameOp.Disconnect` packet.
+    pub disconnecting: bool = false
 }
 
 impl ConnHooks {
@@ -668,14 +795,18 @@ impl ConnHooks {
     /// entity of it isn't sent: where it's sent custom blocks as vanilla ones, a custom type's
     /// vanilla one, and then its own remapping's or the server's.
     pub fn block_entity_id(self, hooks: NetHooks, kind: u32) -> u32? {
-        if not self.viewed(hooks) {
-            return some(self.network_id(hooks, REGISTRY_BLOCK_ENTITY_TYPE, kind))
-        }
-        let shown = hooks.block_view.block_entity(kind) else return none
         if self.remap.has(REGISTRY_BLOCK_ENTITY_TYPE) {
-            return some(self.remap.apply(REGISTRY_BLOCK_ENTITY_TYPE, shown))
+            if not hooks.block_view.is_custom_block_entity(kind) or self.remap.gives(REGISTRY_BLOCK_ENTITY_TYPE, kind) {
+                return some(self.remap.apply(REGISTRY_BLOCK_ENTITY_TYPE, kind))
+            }
+        } else if hooks.server_remap.has(REGISTRY_BLOCK_ENTITY_TYPE) {
+            if not hooks.block_view.is_custom_block_entity(kind) or hooks.server_remap.gives(REGISTRY_BLOCK_ENTITY_TYPE, kind) {
+                return some(hooks.server_remap.apply(REGISTRY_BLOCK_ENTITY_TYPE, kind))
+            }
         }
-        return some(hooks.server_remap.apply(REGISTRY_BLOCK_ENTITY_TYPE, shown))
+        if not hooks.block_view.is_custom_block_entity(kind) { return some(kind) }
+        let shown = hooks.block_view.block_entity(kind) else return none
+        return some(self.network_id(hooks, REGISTRY_BLOCK_ENTITY_TYPE, shown))
     }
 
     /// Whether its client is sent custom blocks as vanilla ones: there are some, and neither it
@@ -731,6 +862,52 @@ impl ConnHooks {
         let at = self.current else return false
         let d = driver else return false
         return not d.enabled(hooks.registered.tasks[at].plugin)
+    }
+
+    /// Whether a translator plugin owns the login wire exchange for this connection.
+    pub fn own_login(self) -> bool {
+        return self.translator != none and (self.translate_flags & TRANSLATE_FLAG_OWN_LOGIN) != 0
+    }
+
+    /// Reads plugin `plugin`'s private state bytes for this connection, or empty if unset.
+    pub fn state_of(self, plugin: u32) -> List<u8> {
+        if let v = self.plugin_state.find(plugin) {
+            return v.copy()
+        }
+        return List<u8>()
+    }
+
+    /// Stores plugin `plugin`'s private state bytes for this connection (empty clears it).
+    pub fn set_state(mut self, plugin: u32, data: List<u8>) {
+        if data.is_empty() {
+            _ = self.plugin_state.remove(plugin)
+        } else {
+            self.plugin_state.insert(plugin, data.copy())
+        }
+    }
+
+    /// Whether any queued `FrameOp` on this connection is a `Disconnect`.
+    pub fn has_disconnect_op(self) -> bool {
+        for op in self.frame_ops {
+            if let FrameOp.Disconnect(_) = op {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Takes queued ordered frame/transport/login/disconnect ops.
+    pub fn take_frame_ops(mut self) -> List<FrameOp> {
+        let out = self.frame_ops.copy()
+        self.frame_ops.clear()
+        return out
+    }
+
+    /// Takes injected serverbound frames awaiting decode.
+    pub fn take_injected_in(mut self) -> List<List<u8>> {
+        let out = self.injected_in.copy()
+        self.injected_in.clear()
+        return out
     }
 }
 
@@ -791,13 +968,15 @@ pub struct NetHooks {
 
 impl NetHooks {
     // The loader owns libraries and heaps, so it cannot be copied into a dyn value.
-    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, con: ConnHooks, input: List<u8>) -> NetActions {
         if let d = mut driver {
             d.in_state(state)
-            return d.call(plugin, kind, target, connection, input)
+            d.sync_conn(con)
+            return d.call(plugin, kind, target, con.handle, input)
         }
         self.plugins.in_state(state)
-        return self.plugins.call(plugin, kind, target, connection, input)
+        self.plugins.sync_conn(con)
+        return self.plugins.call(plugin, kind, target, con.handle, input)
     }
 
     /// Whether any plugin registered a channel, a task or a packet interception: when not, the
@@ -1148,17 +1327,26 @@ impl NetHooks {
     }
 
     pub fn handshake_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, p: ClientIntention) -> ClientIntention {
+        con.client_protocol = p.protocol_version
         var current = p.copy()
         for i in 0..self.registered.packets.len() {
             let hook = self.registered.packets[i]
             if hook.state != PROTOCOL_STATE_HANDSHAKE {
                 continue
             }
-            let actions = self.dispatch(mut driver, PROTOCOL_STATE_HANDSHAKE, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, body(current))
+            self.tell_observe(mut driver, hook.priority == PRIORITY_OBSERVE)
+            let actions = self.dispatch(mut driver, PROTOCOL_STATE_HANDSHAKE, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con, body(current))
+            self.tell_observe(mut driver, false)
+            if actions.failed {
+                continue
+            }
             self.apply_settings(mut con, hook.plugin, actions)
+            apply_conn_state(mut con, hook.plugin, actions)
             if hook.priority == PRIORITY_OBSERVE {
                 continue
             }
+            apply_conn_actions(mut con, hook.plugin, actions)
+            self.apply_remaps(mut con, actions)
             if let data = actions.replacement {
                 var r = Reader.new(data.copy())
                 var whole = false
@@ -1178,6 +1366,46 @@ impl NetHooks {
         info.replaced = current != p
         con.handshake = some(info)
         return current
+    }
+
+    /// Hands one raw wire frame on a translated connection to its translator plugin as a
+    /// `CALL_KIND_FRAME` call. Returns how the network should proceed with the current frame.
+    pub fn translate_frame_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, state: u32, direction: u32, packet: u32, data: own List<u8>) -> FrameResult {
+        let plugin = con.translator else return FrameResult.Pass(data)
+        let enabled = if let d = driver { d.enabled(plugin) } else { self.plugins.enabled(plugin) }
+        if not enabled {
+            return FrameResult.Disabled
+        }
+        let target = frame_target(state, direction, packet)
+        let actions = self.dispatch(mut driver, state, plugin, CALL_KIND_FRAME, target, con, data.copy())
+        if actions.failed {
+            return FrameResult.Disabled
+        }
+        self.apply_settings(mut con, plugin, actions)
+        apply_conn_state(mut con, plugin, actions)
+        apply_conn_actions(mut con, plugin, actions)
+        _ = self.apply_sends_and_remaps(mut con, plugin, state, actions)
+        if actions.cancelled {
+            return FrameResult.Dropped
+        }
+        if let (new_pid, new_body) = actions.frame_replacement {
+            return FrameResult.Replaced(new_pid, new_body.copy())
+        }
+        if let new_body = actions.replacement {
+            return FrameResult.Replaced(packet, new_body.copy())
+        }
+        return FrameResult.Pass(data)
+    }
+
+    /// Notifies a connection's translator plugin that the connection has closed.
+    pub fn translate_closed_with<T: NetPlugins>(mut self, driver: mut T?, con: ConnHooks, state: u32) {
+        let plugin = con.translator else return
+        let enabled = if let d = driver { d.enabled(plugin) } else { self.plugins.enabled(plugin) }
+        if not enabled {
+            return
+        }
+        let target = frame_target(state, FRAME_DIRECTION_CLOSED, 0)
+        _ = self.dispatch(mut driver, state, plugin, CALL_KIND_FRAME, target, con, List<u8>())
     }
 
     /// What the interceptions of the serverbound packet `packet`, which `con`'s client sent in
@@ -1213,15 +1441,20 @@ impl NetHooks {
             if hook.direction != DIRECTION_SERVERBOUND or hook.state != state or hook.packet != packet {
                 continue
             }
-            let actions = self.dispatch(mut driver, state, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, current.copy())
+            self.tell_observe(mut driver, hook.priority == PRIORITY_OBSERVE)
+            let actions = self.dispatch(mut driver, state, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con, current.copy())
+            self.tell_observe(mut driver, false)
             if actions.failed {
                 continue
             }
             self.apply_settings(mut con, hook.plugin, actions)
-            _ = self.apply(mut con, hook.plugin, state, actions)
+            apply_conn_state(mut con, hook.plugin, actions)
+            self.apply_sends(mut con, state, actions)
             if hook.priority == PRIORITY_OBSERVE {
                 continue
             }
+            apply_conn_actions(mut con, hook.plugin, actions)
+            self.apply_remaps(mut con, actions)
             if actions.cancelled {
                 return InterceptStep.Cancelled
             }
@@ -1257,7 +1490,9 @@ impl NetHooks {
                 continue
             }
             self.tell_outbound(mut driver, some(OutCall { packet: packet, no_cancel: hook.rule.no_cancel, no_replace: hook.rule.no_replace }))
-            let actions = self.dispatch(mut driver, state, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, current.copy())
+            self.tell_observe(mut driver, hook.priority == PRIORITY_OBSERVE)
+            let actions = self.dispatch(mut driver, state, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con, current.copy())
+            self.tell_observe(mut driver, false)
             self.tell_outbound(mut driver, none)
             if actions.skipped {
                 self.report_spent(mut driver, hook.plugin)
@@ -1266,10 +1501,13 @@ impl NetHooks {
                 continue
             }
             self.apply_settings(mut con, hook.plugin, actions)
-            _ = self.apply(mut con, hook.plugin, state, actions)
+            apply_conn_state(mut con, hook.plugin, actions)
+            self.apply_sends(mut con, state, actions)
             if hook.priority == PRIORITY_OBSERVE {
                 continue
             }
+            apply_conn_actions(mut con, hook.plugin, actions)
+            self.apply_remaps(mut con, actions)
             // The host refuses what the rule doesn't allow; this holds for any other driver.
             if actions.cancelled and not hook.rule.no_cancel {
                 return none
@@ -1307,6 +1545,15 @@ impl NetHooks {
             d.outbound(out)
         } else {
             self.plugins.outbound(out)
+        }
+    }
+
+    // Tells the plugins whether the call that follows is a `PRIORITY_OBSERVE` hook.
+    fn tell_observe<T: NetPlugins>(mut self, driver: mut T?, observe: bool) {
+        if let d = mut driver {
+            d.set_observe(observe)
+        } else {
+            self.plugins.set_observe(observe)
         }
     }
 
@@ -1509,7 +1756,7 @@ impl NetHooks {
             }
             con.current = some(at)
             con.task_started_at = some(now_ms)
-            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, con.announced_channels())
+            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, con.announced_channels())
             self.apply_settings(mut con, task.plugin, actions)
             match self.apply(mut con, task.plugin, PROTOCOL_STATE_CONFIGURATION, actions) {
                 some(TaskStep.Refused(reason)) => return TaskStep.Refused(reason),
@@ -1570,7 +1817,7 @@ impl NetHooks {
                     var w = Writer.new()
                     w.string(name, 32767)
                     w.raw(payload)
-                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, w.into_bytes())
+                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, w.into_bytes())
                     self.apply_settings(mut con, task.plugin, actions)
                     return match self.apply(mut con, task.plugin, state, actions) {
                         some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
@@ -1579,7 +1826,7 @@ impl NetHooks {
                 }
             }
         }
-        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload)
+        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload)
         self.apply_settings(mut con, c.plugin, actions)
         return match self.apply(mut con, c.plugin, state, actions) {
             some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
@@ -1601,7 +1848,7 @@ impl NetHooks {
         let index = con.queries.get(transaction) else return false
         _ = con.queries.remove(transaction)
         let c = self.registered.channels[index].copy()
-        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload.copy() ?? List<u8>())
+        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload.copy() ?? List<u8>())
         self.apply_settings(mut con, c.plugin, actions)
         _ = self.apply(mut con, c.plugin, PROTOCOL_STATE_LOGIN, actions)
         return true
@@ -1624,6 +1871,22 @@ impl NetHooks {
             }
             return none
         }
+        apply_conn_state(mut con, plugin, actions)
+        apply_conn_actions(mut con, plugin, actions)
+        return self.apply_sends_and_remaps(mut con, plugin, state, actions)
+    }
+
+    fn apply_remaps(self, con: mut ConnHooks, actions: NetActions) {
+        for (registry, mapping, fallback) in actions.remaps {
+            if fallback {
+                _ = con.remap.set_fallback_for_client(registry, mapping)
+            } else {
+                _ = con.remap.set_for_client(self.server_remap, registry, mapping)
+            }
+        }
+    }
+
+    fn apply_sends(self, con: mut ConnHooks, state: u32, actions: NetActions) {
         for o in actions.sends {
             // A send made for another state than the connection's is dropped.
             if o.state != state {
@@ -1644,9 +1907,11 @@ impl NetHooks {
             }
             con.outbox.push(out)
         }
-        for (registry, mapping) in actions.remaps {
-            _ = con.remap.set_for_client(self.server_remap, registry, mapping)
-        }
+    }
+
+    fn apply_sends_and_remaps(self, con: mut ConnHooks, plugin: u32, state: u32, actions: NetActions) -> TaskStep? {
+        self.apply_sends(mut con, state, actions)
+        self.apply_remaps(mut con, actions)
         if state != PROTOCOL_STATE_CONFIGURATION {
             return none
         }

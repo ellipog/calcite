@@ -19,7 +19,8 @@ import worldgen.interval.{Interval, Thrown}
 import worldgen.noise.{Noise, fbm, fbm_range}
 import worldgen.normal.{NormalNoise, Normalization, read_parameters}
 import worldgen.providers.{Anchor, GenContext, read_anchor}
-import worldgen.sampler.{Axis, ConstOp, Curve, Metric, Program, RoundOp, Sampler, Tiling, UnaryOp, UpscaleMode, round_to_integer, unary, upscale_modify_range}
+import worldgen.sampler.{Axis, ConstOp, Context, Curve, Metric, Program, RoundOp, Sampler, Tiling, UnaryOp, UpscaleMode, round_to_integer, sample, unary, upscale_modify_range}
+import worldgen.secret.{Keyed, VEIN_NOISES, VEIN_RANDOM}
 
 /// A function a chunk generator binds to its own: blending's alpha and offset, and the
 /// beardifier. They read the chunk's blender and beardifier as a sampler's context has them, and
@@ -116,6 +117,27 @@ pub fn compiled_sampler(c: CompiledSampler?) -> usize ! Thrown {
     }
 }
 
+pub struct DensitySource {
+    pub functions: Shared<Functions>
+    pub data: Shared<Data>
+}
+
+impl DensitySource {
+    pub fn at(self, name: String, x: i32, y: i32, z: i32) -> f64 ! Thrown {
+        var context = Context.new(false)
+        if let id = self.functions.value.compiled_ref(name) {
+            return f64(try sample(self.functions.value.program, mut context, id, x, y, z))
+        }
+        var compiled = self.functions.value.copy()
+        let function = match compiled.read(self.data.value, Json.Str(name.copy())) {
+            ok(id) => id,
+            err(e) => fail Thrown { exception: "IllegalStateException", message: e },
+        }
+        let id = try compiled.sampler(function)
+        return f64(try sample(compiled.program, mut context, id, x, y, z))
+    }
+}
+
 /// A cache the compiler has prepared: its input's range and axes, and its sampler.
 struct Prepared {
     range: Interval
@@ -158,6 +180,9 @@ pub struct Functions {
     random: AnyPositional
     /// `VerticalAnchor.Context` used to resolve Y anchors in `GradientFunction`.
     anchors: GenContext = GenContext { min_y: -64, depth: 384, sea: 63 }
+    /// With `seed-protection`, the dimension's keyed draws, which the ore veins' noises and
+    /// blocks are drawn from in place of the seed (D2491).
+    pub keyed: Keyed? = none
     /// The samplers compiled so far.
     pub program: Program
 }
@@ -191,6 +216,33 @@ impl Functions {
     /// randoms come from.
     pub fn positional(self) -> AnyPositional {
         return self.random
+    }
+
+    /// The random the noise `id` is made from: from the hash of its ID, or with
+    /// `seed-protection`, for an ore vein's, from the key (D2491).
+    pub fn noise_random(self, id: String) -> AnyRandom {
+        if let k = self.keyed {
+            for vein in VEIN_NOISES {
+                if id == vein {
+                    return k.noise_random(id, self.legacy)
+                }
+            }
+        }
+        return self.random.from_hash_of(id)
+    }
+
+    /// With `seed-protection`, the keyed draws the factory `name` is drawn from chunk by chunk
+    /// in place of `random_factory`'s, where it's the ore veins' (D2491).
+    pub fn keyed_factory(self, name: String) -> Keyed? {
+        if name != VEIN_RANDOM {
+            return none
+        }
+        return self.keyed
+    }
+
+    /// Whether the random sources are legacy ones.
+    pub fn is_legacy(self) -> bool {
+        return self.legacy
     }
 
     // Reading.
@@ -1777,7 +1829,7 @@ impl Functions {
         } else if self.holders[h].inline {
             fail Thrown { exception: "NoSuchElementException", message: "No value present" }
         } else {
-            var r = self.random.from_hash_of(id)
+            var r = self.noise_random(id)
             let stack = self.holders[h].noise.create(mut r)
             self.program.noises.push(Noise.Stack(stack))
         }

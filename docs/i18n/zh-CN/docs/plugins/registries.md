@@ -121,7 +121,7 @@ grant = ["registries"]
 | 实体的 `tick` | 在它自己的刻之后，回合结束时。 | 空。 |
 | 实体的 `interact` | 在默认处理之前，玩家使用它时。 | 插件已处理时为 1，此时默认处理不会运行；或为空。 |
 
-`physics`、`collide` 和 `hurt` 会被接受，但目前还不会被调用。
+`physics`: 在 `tick` 后运行；返回 `Vec3` 以进行带碰撞检测的移动，无返回值则保持原位。 `collide`: 仅报告重叠，不推挤。 `hurt`: 在战斗链之后运行；1 表示接受，0 或无返回值表示忽略。
 
 延迟是 1 到 72000 刻的小端序 `u32`，到时如果方块仍是同一状态，它会再受到一次刻。其他任何应答都会使调用失败，而失败的调用不会改变任何东西。
 
@@ -159,6 +159,8 @@ fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
 ```
 
 方块的 `on_neighbor`、`on_tick`、`on_random_tick` 和 `on_place` 函数返回一个延迟，没有则返回 0；`on_use` 和实体的 `on_interact` 返回是否处理了这次使用；`on_break` 和实体的 `on_tick` 不返回任何值。
+
+自定义方块通过 `block_entity` 指定方块实体类型。若该类型设置了 `ticks: 1b`，每当该实体可以进行刻更新时，服务器就按方块实体的顺序回调注册它的插件。目标是该类型的条目句柄；输入为 `BLOCK_CALLBACK_TICK`，其后是 `BlockTickCall`，响应必须为空。使用 `block_entity_nbt_read` 和 `block_entity_nbt_merge` 读写其保存数据。启用 `sync: 1b`（默认值）时，变更数据和区块初始数据会发送给具有该类型重映射或原版显示的客户端。
 
 ## 客户端 {#clients}
 

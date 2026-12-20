@@ -1,0 +1,224 @@
+/// Anti-xray's line of sight off the tick thread (D2490): where a level's `Terrain` reads the blocks
+/// that stop sight from, `ColumnWords` and `ColumnNow`, and the threads that step the watches,
+/// `Rays`. A watch
+/// moves to a thread with what it's stepped with and back with what it found, so no two threads
+/// step one at once, and the tick thread only hands over and takes back.
+module server.ray_work
+
+import server.rays.{Changes, Eyes, MISSING, MIXED, OPEN, Reach, Reached, SOLID, TerrainSource, TerrainView, Watch}
+import std.thread
+import std.thread.{Task as ThreadTask}
+import std.time.{Instant}
+import world.anti_xray.{AntiXray, COVERS, bits_of}
+import world.chunk.{Chunk}
+
+/// Which blocks of a section of `chunk` stop sight, as `TerrainSource.solid_bits` says it, by
+/// `classes`, the anti-xray's, a byte a state: those that cover the blocks beside them. `index`
+/// counts from the chunk's bottom; `buf` is scratch.
+pub fn section_solid(chunk: Chunk, index: usize, classes: List<u8>, buf: mut List<u8>, out: mut List<u64>) -> u8 {
+    // Every kind its palette names stops sight, or none does: no block need be looked at.
+    let all = chunk.section_palette_all(index, classes, COVERS)
+    if all >= 0 {
+        return if all == 1 { SOLID } else { OPEN }
+    }
+    let one = chunk.map_section(index, classes, mut buf)
+    if one >= 0 {
+        return if u8.wrap(one) & COVERS != 0u8 { SOLID } else { OPEN }
+    }
+    _ = bits_of(buf, 0u64, mut out)
+    // A section of many kinds, each stopping sight, or none, as stone and its ores.
+    var ones = true
+    var zeros = true
+    for w in out {
+        if w != 0xFFFFFFFFFFFFFFFFu64 {
+            ones = false
+        }
+        if w != 0u64 {
+            zeros = false
+        }
+    }
+    return if ones { SOLID } else if zeros { OPEN } else { MIXED }
+}
+
+/// A column's blocks that stop sight as a chunk's packet's encoding found them, a kind a section
+/// from the bottom and the words of each `MIXED` one (D2490).
+pub struct ColumnWords {
+    pub cx: i32
+    pub cz: i32
+    pub min_section: i32
+    pub kinds: List<u8>
+    pub words: List<Shared<List<u64>>?>
+}
+
+impl TerrainSource for ColumnWords {
+    fn solid_bits(self, section: i64, out: mut List<u64>) -> u8 {
+        let (sx, sy, sz) = unpack(section)
+        let i = sy - self.min_section
+        if sx != self.cx or sz != self.cz or i < 0 or usize.wrap(i) >= self.kinds.len() {
+            return MISSING
+        }
+        let k = self.kinds[usize.wrap(i)]
+        if k == MIXED {
+            let w = self.words[usize.wrap(i)].copy() else return MISSING
+            out.clear()
+            out.extend(w.value)
+        }
+        return k
+    }
+}
+
+/// A column of the level as it is now, for a section of it read on the tick thread: where a block
+/// changed after the packet's encoding read it, or no packet's did.
+pub struct ColumnNow {
+    pub cx: i32
+    pub cz: i32
+    pub min_section: i32
+    pub sections: i32
+    pub chunk: Shared<Chunk>?
+    pub xray: Shared<AntiXray>
+}
+
+impl TerrainSource for ColumnNow {
+    fn solid_bits(self, section: i64, out: mut List<u64>) -> u8 {
+        let (sx, sy, sz) = unpack(section)
+        let i = sy - self.min_section
+        if sx != self.cx or sz != self.cz or i < 0 or i >= self.sections {
+            return MISSING
+        }
+        let chunk = self.chunk.copy() else return MISSING
+        var buf = List<u8>()
+        return section_solid(chunk.value, usize.wrap(i), self.xray.value.classes, mut buf, mut out)
+    }
+}
+
+// A section's key's x, y and z, in sections, as `SectionPos.asLong` packs them.
+fn unpack(section: i64) -> (i32, i32, i32) {
+    return (i32.wrap(section >> 42), i32.wrap((section << 44) >> 44), i32.wrap((section << 22) >> 42))
+}
+
+/// A player's watch to step: whose, by connection slot and a number that changes each time the
+/// player leaves or changes level, and what with; and their reach, which goes with it, walked
+/// where `far` is given, the terrain out to their view's edge, from their eyes' section `home`.
+pub struct RayJob {
+    pub slot: usize
+    pub gen: u64
+    pub watch: Watch
+    pub terrain: TerrainView
+    pub eyes: Eyes
+    pub tick: i64
+    pub budget_ns: u64
+    pub reach: Reach? = none
+    pub far: TerrainView? = none
+    pub home: i64 = 0
+}
+
+/// A watch stepped, back with what it found and how long it took, in nanoseconds.
+pub struct RayDone {
+    pub slot: usize
+    pub gen: u64
+    pub watch: Watch
+    pub changes: Changes
+    pub ns: u64
+    /// The reach, and what its walk found where it walked, and how long that took.
+    pub reach: Reach? = none
+    pub reached: Reached? = none
+    pub reach_ns: u64 = 0
+}
+
+// A thread that steps the watches it's handed, one at a time, and hands each back.
+struct RayWorker {
+    jobs: Receiver<RayJob>
+    back: Sender<RayDone>
+}
+
+impl ThreadTask for RayWorker {
+    fn run(own self) {
+        thread.set_name("Anti-xray rays")
+        let RayWorker { jobs: jobs, back: back } = self
+        var queue = jobs
+        var out = back
+        while let job = queue.wait() {
+            let RayJob { slot: slot, gen: gen, watch: w, terrain: terrain, eyes: eyes, tick: tick, budget_ns: budget, reach: r, far: far, home: home } = job
+            var watch = w
+            let t = unsafe { Instant.now() }
+            let changes = watch.step(terrain, eyes, tick, budget)
+            let ns = unsafe { Instant.now() }.nanos_since(t)
+            var reach = r
+            var reached: Reached? = none
+            var reach_ns = 0u64
+            if let view = far {
+                if let rr = mut reach {
+                    let t2 = unsafe { Instant.now() }
+                    reached = some(rr.step(view, home, tick))
+                    reach_ns = unsafe { Instant.now() }.nanos_since(t2)
+                }
+            }
+            out.send(RayDone { slot: slot, gen: gen, watch: watch, changes: changes, ns: ns, reach: reach, reached: reached, reach_ns: reach_ns })
+        }
+    }
+}
+
+/// The threads that step the watches, made the first time a level traces rays: `threads` of
+/// them, taking jobs from one queue, in turn.
+pub struct Rays {
+    to: Sender<RayJob>
+    back: Receiver<RayDone>
+    ready: List<RayDone> = List<RayDone>()
+    /// The watches away on a thread.
+    pub away: usize = 0
+}
+
+impl Rays {
+    pub fn new(threads: usize) -> Rays {
+        let jobs = Receiver<RayJob>()
+        let back = Receiver<RayDone>()
+        for _ in 0usize..threads.max(1) {
+            _ = unsafe { Thread.spawn(RayWorker { jobs: jobs.share(), back: back.sender() }) }
+        }
+        return Rays { to: jobs.sender(), back: back }
+    }
+
+    /// Hands `job` to a thread.
+    pub fn send(mut self, job: own RayJob) {
+        self.away += 1
+        self.to.send(job)
+    }
+
+    /// The watches stepped since it was last asked.
+    pub fn done(mut self) -> List<RayDone> {
+        var out = List<RayDone>()
+        while let d = self.ready.pop() {
+            out.push(d)
+        }
+        while let d = self.back.next() {
+            self.away -= 1
+            out.push(d)
+        }
+        return out
+    }
+
+    /// Waits for every watch currently away on a worker thread, buffering their results for the
+    /// next `done()` call (CAL-2511).
+    pub fn wait_pending(mut self) {
+        while self.away > 0 {
+            if let d = self.back.wait() {
+                self.away -= 1
+                self.ready.push(d)
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// What happened to a player's watch's blocks while it was away being stepped, done to it as it
+/// comes back, in order: a section's blocks given again, a section let go as its chunk was sent
+/// again, a section that left the player's reach, whose shown blocks are hidden again, and a
+/// block that changed, and a chunk the terrain was given.
+pub enum RayOp {
+    Add(i64, List<u16>)
+    Drop(i64)
+    Leave(i64)
+    Changed(i32, i32, i32)
+    Chunk(i32, i32)
+}

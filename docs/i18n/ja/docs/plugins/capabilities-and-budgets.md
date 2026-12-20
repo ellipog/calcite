@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-20 個の権限のうち 9 個は要求すれば付与されます。残り 11 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。ここでは `deny` で、要求すれば付与される権限を取り消せます。
+23 個の権限のうち 9 個は要求すれば付与されます。残り 14 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。ここでは `deny` で、要求すれば付与される権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -26,7 +26,9 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-ID が `trusted-plugins` にあるプラグインには、要求した権限のうち `session_op` 以外がすべて付与されます。`session_op` を与えるのは `grant` だけです。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+ID が `trusted-plugins` にあるプラグインには、要求した権限のうち `session_op`、`mine_as_player`、`protect_mining` と `action_audit` 以外がすべて付与されます。`session_op`、`mine_as_player`、`protect_mining` と `action_audit` を与えるのは `grant` だけです。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
+
+リストにないネイティブプラグインを自動で読み込んでも、サーバーの権限が追加で付与されることはありません。これらの権限はネイティブコードをサンドボックスに隔離するものではありません。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 

@@ -5,10 +5,550 @@
 module worldgen.biome_manager
 
 import std.hash.{sha256}
+import std.hint.{unlikely}
 import world.biome_palette.{BiomeContainer}
 import worldgen.biome_source.{BiomeSource, ClimateSampler}
 import worldgen.interval.{Thrown}
-import worldgen.sampler.{Context, Program}
+import worldgen.sampler.{Context, Program, SharedQuart2D}
+
+@inline
+fn biome_lcg(r: u64, c: i64) -> u64 {
+    return r.wrapping_mul(r.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)).wrapping_add(u64.wrap(c))
+}
+
+@inline
+fn biome_fiddle(r: u64) -> f64 {
+    let u = i32.wrap((i64.wrap(r) >> 24) & 1023)
+    let uniform = f64(u) * (1.0 / 1024.0)
+    return (uniform - 0.5) * 0.9
+}
+
+@inline
+fn biome_fiddles(seed: i64, x: i32, y: i32, z: i32) -> (f64, f64, f64) {
+    var r = u64.wrap(seed)
+    r = biome_lcg(r, i64(x))
+    r = biome_lcg(r, i64(y))
+    r = biome_lcg(r, i64(z))
+    r = biome_lcg(r, i64(x))
+    r = biome_lcg(r, i64(y))
+    r = biome_lcg(r, i64(z))
+    let fx = biome_fiddle(r)
+    r = biome_lcg(r, seed)
+    let fy = biome_fiddle(r)
+    r = biome_lcg(r, seed)
+    let fz = biome_fiddle(r)
+    return (fx, fy, fz)
+}
+
+@inline
+fn two_biome_min_f32x8(
+    maskB: u32,
+    d0: f32x8, d1: f32x8, d2: f32x8, d3: f32x8,
+    d4: f32x8, d5: f32x8, d6: f32x8, d7: f32x8,
+) -> (f32x8, f32x8) {
+    if maskB == 0xF0u32 {
+        return (d0.fast_min(d1).fast_min(d2.fast_min(d3)), d4.fast_min(d5).fast_min(d6.fast_min(d7)))
+    }
+    if maskB == 0xAAu32 {
+        return (d0.fast_min(d2).fast_min(d4.fast_min(d6)), d1.fast_min(d3).fast_min(d5.fast_min(d7)))
+    }
+    if maskB == 0xCCu32 {
+        return (d0.fast_min(d1).fast_min(d4.fast_min(d5)), d2.fast_min(d3).fast_min(d6.fast_min(d7)))
+    }
+    var minA = d0
+    var minB = f32x8.splat(1.0e30f32)
+    if (maskB & 2u32) != 0u32 { minB = minB.fast_min(d1) } else { minA = minA.fast_min(d1) }
+    if (maskB & 4u32) != 0u32 { minB = minB.fast_min(d2) } else { minA = minA.fast_min(d2) }
+    if (maskB & 8u32) != 0u32 { minB = minB.fast_min(d3) } else { minA = minA.fast_min(d3) }
+    if (maskB & 16u32) != 0u32 { minB = minB.fast_min(d4) } else { minA = minA.fast_min(d4) }
+    if (maskB & 32u32) != 0u32 { minB = minB.fast_min(d5) } else { minA = minA.fast_min(d5) }
+    if (maskB & 64u32) != 0u32 { minB = minB.fast_min(d6) } else { minA = minA.fast_min(d6) }
+    if (maskB & 128u32) != 0u32 { minB = minB.fast_min(d7) } else { minA = minA.fast_min(d7) }
+    return (minA, minB)
+}
+
+@inline
+fn exact_corner_pick(sx: [f64; 32], sy: [f64; 32], sz: [f64; 32], cb: [u32; 8], xi: usize, yi: usize, zi: usize) -> u32 {
+    var best_d = (sx[xi] + sy[yi * 8usize]) + sz[zi * 8usize]
+    var best_b = cb[0usize]
+    for k in 1usize..8usize {
+        let dk = (sx[k * 4usize + xi] + sy[yi * 8usize + k]) + sz[zi * 8usize + k]
+        if best_d > dk {
+            best_d = dk
+            best_b = cb[k]
+        }
+    }
+    return best_b
+}
+
+unsafe fn upscale_biome_cell(
+    cfx: [f64; 8], cfy: [f64; 8], cfz: [f64; 8], cb: [u32; 8],
+    x0: i32, y0: i32, z0: i32,
+    nx: i32, ny: i32, nz: i32,
+    vp: *u32
+) {
+    var sx: [f64; 32] = [0.0; 32]
+    var sy: [f64; 32] = [0.0; 32]
+    var sz: [f64; 32] = [0.0; 32]
+    for xi in 0usize..usize.wrap(nx) {
+        let fx = f64(((x0 + i32.wrap(xi)) - 2) & 3) * 0.25
+        let fx1 = fx - 1.0
+        for k in 0usize..4usize {
+            let d = fx + cfx[k]
+            sx[k * 4usize + xi] = d * d
+        }
+        for k in 4usize..8usize {
+            let d = fx1 + cfx[k]
+            sx[k * 4usize + xi] = d * d
+        }
+    }
+    for yi in 0usize..usize.wrap(ny) {
+        let fy = f64(((y0 + i32.wrap(yi)) - 2) & 3) * 0.25
+        let fy1 = fy - 1.0
+        let yb = yi * 8usize
+        let d0 = fy + cfy[0usize]
+        let d1 = fy + cfy[1usize]
+        let d2 = fy1 + cfy[2usize]
+        let d3 = fy1 + cfy[3usize]
+        let d4 = fy + cfy[4usize]
+        let d5 = fy + cfy[5usize]
+        let d6 = fy1 + cfy[6usize]
+        let d7 = fy1 + cfy[7usize]
+        sy[yb + 0usize] = d0 * d0
+        sy[yb + 1usize] = d1 * d1
+        sy[yb + 2usize] = d2 * d2
+        sy[yb + 3usize] = d3 * d3
+        sy[yb + 4usize] = d4 * d4
+        sy[yb + 5usize] = d5 * d5
+        sy[yb + 6usize] = d6 * d6
+        sy[yb + 7usize] = d7 * d7
+    }
+    for zi in 0usize..usize.wrap(nz) {
+        let fz = f64(((z0 + i32.wrap(zi)) - 2) & 3) * 0.25
+        let fz1 = fz - 1.0
+        let zb = zi * 8usize
+        let d0 = fz + cfz[0usize]
+        let d1 = fz1 + cfz[1usize]
+        let d2 = fz + cfz[2usize]
+        let d3 = fz1 + cfz[3usize]
+        let d4 = fz + cfz[4usize]
+        let d5 = fz1 + cfz[5usize]
+        let d6 = fz + cfz[6usize]
+        let d7 = fz1 + cfz[7usize]
+        sz[zb + 0usize] = d0 * d0
+        sz[zb + 1usize] = d1 * d1
+        sz[zb + 2usize] = d2 * d2
+        sz[zb + 3usize] = d3 * d3
+        sz[zb + 4usize] = d4 * d4
+        sz[zb + 5usize] = d5 * d5
+        sz[zb + 6usize] = d6 * d6
+        sz[zb + 7usize] = d7 * d7
+    }
+    unsafe {
+        let sxp = sx.as_ptr()
+        let vsx0 = f64x4.load(sxp)
+        let vsx1 = f64x4.load(sxp.add(4usize))
+        let vsx2 = f64x4.load(sxp.add(8usize))
+        let vsx3 = f64x4.load(sxp.add(12usize))
+        let vsx4 = f64x4.load(sxp.add(16usize))
+        let vsx5 = f64x4.load(sxp.add(20usize))
+        let vsx6 = f64x4.load(sxp.add(24usize))
+        let vsx7 = f64x4.load(sxp.add(28usize))
+
+        let bA = cb[0usize]
+        var bB = bA
+        var maskB = 0u32
+        var two_biomes = true
+        for k in 1usize..8usize {
+            if cb[k] != bA {
+                if maskB == 0u32 {
+                    bB = cb[k]
+                } else if cb[k] != bB {
+                    two_biomes = false
+                    break
+                }
+                maskB |= 1u32 << u32.wrap(k)
+            }
+        }
+        let nzu = usize.wrap(nz)
+        let nyu = usize.wrap(ny)
+        let nxu = usize.wrap(nx)
+        if two_biomes {
+            let vbA_f = u32x8.splat(bA)
+            let vbB_f = u32x8.splat(bB)
+            let veps = f32x8.splat(1.0e-5f32)
+            if nx == 4 and (nz == 4 or nz == 2) {
+                let s0 = vsx0.to_f32x4()
+                let s1 = vsx1.to_f32x4()
+                let s2 = vsx2.to_f32x4()
+                let s3 = vsx3.to_f32x4()
+                let s4 = vsx4.to_f32x4()
+                let s5 = vsx5.to_f32x4()
+                let s6 = vsx6.to_f32x4()
+                let s7 = vsx7.to_f32x4()
+                let fsx0 = f32x8.from_halves(s0, s0)
+                let fsx1 = f32x8.from_halves(s1, s1)
+                let fsx2 = f32x8.from_halves(s2, s2)
+                let fsx3 = f32x8.from_halves(s3, s3)
+                let fsx4 = f32x8.from_halves(s4, s4)
+                let fsx5 = f32x8.from_halves(s5, s5)
+                let fsx6 = f32x8.from_halves(s6, s6)
+                let fsx7 = f32x8.from_halves(s7, s7)
+                var fsz_pair: [f32x8; 16] = [f32x8.zero(); 16]
+                var zi = 0usize
+                while zi < nzu {
+                    let base_p = (zi >> 1) * 8usize
+                    for k in 0usize..8usize {
+                        fsz_pair[base_p + k] = f32x8.from_halves(
+                            f32x4.splat(f32.nearest(sz[zi * 8usize + k])),
+                            f32x4.splat(f32.nearest(sz[(zi + 1usize) * 8usize + k]))
+                        )
+                    }
+                    zi += 2usize
+                }
+                for yi in 0usize..nyu {
+                    let y_off = usize.wrap(y0 + i32.wrap(yi)) << 8
+                    let yb = yi * 8usize
+                    let fsy0 = fsx0 + f32x8.splat(f32.nearest(sy[yb + 0usize]))
+                    let fsy1 = fsx1 + f32x8.splat(f32.nearest(sy[yb + 1usize]))
+                    let fsy2 = fsx2 + f32x8.splat(f32.nearest(sy[yb + 2usize]))
+                    let fsy3 = fsx3 + f32x8.splat(f32.nearest(sy[yb + 3usize]))
+                    let fsy4 = fsx4 + f32x8.splat(f32.nearest(sy[yb + 4usize]))
+                    let fsy5 = fsx5 + f32x8.splat(f32.nearest(sy[yb + 5usize]))
+                    let fsy6 = fsx6 + f32x8.splat(f32.nearest(sy[yb + 6usize]))
+                    let fsy7 = fsx7 + f32x8.splat(f32.nearest(sy[yb + 7usize]))
+                    var zj = 0usize
+                    while zj < nzu {
+                        let bp = (zj >> 1) * 8usize
+                        let (minA, minB) = two_biome_min_f32x8(
+                            maskB,
+                            fsy0 + fsz_pair[bp + 0usize], fsy1 + fsz_pair[bp + 1usize],
+                            fsy2 + fsz_pair[bp + 2usize], fsy3 + fsz_pair[bp + 3usize],
+                            fsy4 + fsz_pair[bp + 4usize], fsy5 + fsz_pair[bp + 5usize],
+                            fsy6 + fsz_pair[bp + 6usize], fsy7 + fsz_pair[bp + 7usize]
+                        )
+                        let vbest = minA.gt(minB).select(vbB_f, vbA_f)
+                        let row0 = vp.add(y_off | (usize.wrap(z0 + i32.wrap(zj)) << 4) | usize.wrap(x0))
+                        let row1 = row0.add(16usize)
+                        vbest.lo().store(row0)
+                        vbest.hi().store(row1)
+                        let close_m = (minA - minB).abs().le(veps).movemask()
+                        if unlikely(close_m != 0u32) {
+                            var rem = close_m
+                            while rem != 0u32 {
+                                let lane = usize.wrap(rem.trailing_zeros())
+                                rem &= rem - 1u32
+                                let xi = lane & 3usize
+                                let b = exact_corner_pick(sx, sy, sz, cb, xi, yi, zj + (lane >> 2))
+                                (if lane < 4usize { row0 } else { row1 }).write_at(xi, b)
+                            }
+                        }
+                        zj += 2usize
+                    }
+                }
+                return
+            }
+            if nx == 2 and nz == 4 {
+                var fxz: [f32x8; 8] = [f32x8.zero(); 8]
+                for k in 0usize..8usize {
+                    let x0f = f32.nearest(sx[k * 4usize])
+                    let x1f = f32.nearest(sx[k * 4usize + 1usize])
+                    let z0f = f32.nearest(sz[k])
+                    let z1f = f32.nearest(sz[8usize + k])
+                    let z2f = f32.nearest(sz[16usize + k])
+                    let z3f = f32.nearest(sz[24usize + k])
+                    fxz[k] = f32x8(x0f + z0f, x1f + z0f, x0f + z1f, x1f + z1f, x0f + z2f, x1f + z2f, x0f + z3f, x1f + z3f)
+                }
+                for yi in 0usize..nyu {
+                    let y_off = usize.wrap(y0 + i32.wrap(yi)) << 8
+                    let yb = yi * 8usize
+                    let (minA, minB) = two_biome_min_f32x8(
+                        maskB,
+                        fxz[0usize] + f32x8.splat(f32.nearest(sy[yb + 0usize])),
+                        fxz[1usize] + f32x8.splat(f32.nearest(sy[yb + 1usize])),
+                        fxz[2usize] + f32x8.splat(f32.nearest(sy[yb + 2usize])),
+                        fxz[3usize] + f32x8.splat(f32.nearest(sy[yb + 3usize])),
+                        fxz[4usize] + f32x8.splat(f32.nearest(sy[yb + 4usize])),
+                        fxz[5usize] + f32x8.splat(f32.nearest(sy[yb + 5usize])),
+                        fxz[6usize] + f32x8.splat(f32.nearest(sy[yb + 6usize])),
+                        fxz[7usize] + f32x8.splat(f32.nearest(sy[yb + 7usize]))
+                    )
+                    let vbest = minA.gt(minB).select(vbB_f, vbA_f)
+                    let out = vbest.to_array()
+                    let base_r = vp.add(y_off | (usize.wrap(z0) << 4) | usize.wrap(x0))
+                    base_r.write_at(0usize, out[0usize])
+                    base_r.write_at(1usize, out[1usize])
+                    base_r.write_at(16usize, out[2usize])
+                    base_r.write_at(17usize, out[3usize])
+                    base_r.write_at(32usize, out[4usize])
+                    base_r.write_at(33usize, out[5usize])
+                    base_r.write_at(48usize, out[6usize])
+                    base_r.write_at(49usize, out[7usize])
+                    let close_m = (minA - minB).abs().le(veps).movemask()
+                    if unlikely(close_m != 0u32) {
+                        var rem = close_m
+                        while rem != 0u32 {
+                            let lane = usize.wrap(rem.trailing_zeros())
+                            rem &= rem - 1u32
+                            let xi = lane & 1usize
+                            let zj = lane >> 1
+                            base_r.write_at(zj * 16usize + xi, exact_corner_pick(sx, sy, sz, cb, xi, yi, zj))
+                        }
+                    }
+                }
+                return
+            }
+            if nx == 2 and nz == 2 and (ny & 1) == 0 {
+                var fxz: [f32x8; 8] = [f32x8.zero(); 8]
+                for k in 0usize..8usize {
+                    let x0f = f32.nearest(sx[k * 4usize])
+                    let x1f = f32.nearest(sx[k * 4usize + 1usize])
+                    let z0f = f32.nearest(sz[k])
+                    let z1f = f32.nearest(sz[8usize + k])
+                    let s4 = f32x4(x0f + z0f, x1f + z0f, x0f + z1f, x1f + z1f)
+                    fxz[k] = f32x8.from_halves(s4, s4)
+                }
+                var yi = 0usize
+                while yi < nyu {
+                    let yb0 = yi * 8usize
+                    let yb1 = (yi + 1usize) * 8usize
+                    let (minA, minB) = two_biome_min_f32x8(
+                        maskB,
+                        fxz[0usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 0usize])), f32x4.splat(f32.nearest(sy[yb1 + 0usize]))),
+                        fxz[1usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 1usize])), f32x4.splat(f32.nearest(sy[yb1 + 1usize]))),
+                        fxz[2usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 2usize])), f32x4.splat(f32.nearest(sy[yb1 + 2usize]))),
+                        fxz[3usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 3usize])), f32x4.splat(f32.nearest(sy[yb1 + 3usize]))),
+                        fxz[4usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 4usize])), f32x4.splat(f32.nearest(sy[yb1 + 4usize]))),
+                        fxz[5usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 5usize])), f32x4.splat(f32.nearest(sy[yb1 + 5usize]))),
+                        fxz[6usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 6usize])), f32x4.splat(f32.nearest(sy[yb1 + 6usize]))),
+                        fxz[7usize] + f32x8.from_halves(f32x4.splat(f32.nearest(sy[yb0 + 7usize])), f32x4.splat(f32.nearest(sy[yb1 + 7usize])))
+                    )
+                    let vbest = minA.gt(minB).select(vbB_f, vbA_f)
+                    let out = vbest.to_array()
+                    let r0 = vp.add((usize.wrap(y0 + i32.wrap(yi)) << 8) | (usize.wrap(z0) << 4) | usize.wrap(x0))
+                    let r1 = r0.add(256usize)
+                    r0.write_at(0usize, out[0usize])
+                    r0.write_at(1usize, out[1usize])
+                    r0.write_at(16usize, out[2usize])
+                    r0.write_at(17usize, out[3usize])
+                    r1.write_at(0usize, out[4usize])
+                    r1.write_at(1usize, out[5usize])
+                    r1.write_at(16usize, out[6usize])
+                    r1.write_at(17usize, out[7usize])
+                    let close_m = (minA - minB).abs().le(veps).movemask()
+                    if unlikely(close_m != 0u32) {
+                        var rem = close_m
+                        while rem != 0u32 {
+                            let lane = usize.wrap(rem.trailing_zeros())
+                            rem &= rem - 1u32
+                            let xi = lane & 1usize
+                            let zj = (lane >> 1) & 1usize
+                            let yj = yi + (lane >> 2)
+                            (if lane < 4usize { r0 } else { r1 }).write_at(zj * 16usize + xi, exact_corner_pick(sx, sy, sz, cb, xi, yj, zj))
+                        }
+                    }
+                    yi += 2usize
+                }
+                return
+            }
+        }
+        let vc0 = u64x4.splat(u64(cb[0usize]))
+        let vc1 = u64x4.splat(u64(cb[1usize]))
+        let vc2 = u64x4.splat(u64(cb[2usize]))
+        let vc3 = u64x4.splat(u64(cb[3usize]))
+        let vc4 = u64x4.splat(u64(cb[4usize]))
+        let vc5 = u64x4.splat(u64(cb[5usize]))
+        let vc6 = u64x4.splat(u64(cb[6usize]))
+        let vc7 = u64x4.splat(u64(cb[7usize]))
+        for yi in 0usize..nyu {
+            let y_off = usize.wrap(y0 + i32.wrap(yi)) << 8
+            let yb = yi * 8usize
+            let vsy0 = vsx0 + f64x4.splat(sy[yb + 0usize])
+            let vsy1 = vsx1 + f64x4.splat(sy[yb + 1usize])
+            let vsy2 = vsx2 + f64x4.splat(sy[yb + 2usize])
+            let vsy3 = vsx3 + f64x4.splat(sy[yb + 3usize])
+            let vsy4 = vsx4 + f64x4.splat(sy[yb + 4usize])
+            let vsy5 = vsx5 + f64x4.splat(sy[yb + 5usize])
+            let vsy6 = vsx6 + f64x4.splat(sy[yb + 6usize])
+            let vsy7 = vsx7 + f64x4.splat(sy[yb + 7usize])
+            for zi in 0usize..nzu {
+                let zb = zi * 8usize
+                let d0 = vsy0 + f64x4.splat(sz[zb + 0usize])
+                let d1 = vsy1 + f64x4.splat(sz[zb + 1usize])
+                let m01 = d0.gt(d1)
+                let d01 = m01.select(d1, d0)
+                let b01 = m01.select(vc1, vc0)
+
+                let d2 = vsy2 + f64x4.splat(sz[zb + 2usize])
+                let d3 = vsy3 + f64x4.splat(sz[zb + 3usize])
+                let m23 = d2.gt(d3)
+                let d23 = m23.select(d3, d2)
+                let b23 = m23.select(vc3, vc2)
+
+                let m03 = d01.gt(d23)
+                let d03 = m03.select(d23, d01)
+                let b03 = m03.select(b23, b01)
+
+                let d4 = vsy4 + f64x4.splat(sz[zb + 4usize])
+                let d5 = vsy5 + f64x4.splat(sz[zb + 5usize])
+                let m45 = d4.gt(d5)
+                let d45 = m45.select(d5, d4)
+                let b45 = m45.select(vc5, vc4)
+
+                let d6 = vsy6 + f64x4.splat(sz[zb + 6usize])
+                let d7 = vsy7 + f64x4.splat(sz[zb + 7usize])
+                let m67 = d6.gt(d7)
+                let d67 = m67.select(d7, d6)
+                let b67 = m67.select(vc7, vc6)
+
+                let m47 = d45.gt(d67)
+                let d47 = m47.select(d67, d45)
+                let b47 = m47.select(b67, b45)
+
+                let mall = d03.gt(d47)
+                let vbest = mall.select(b47, b03)
+                let row = vp.add(y_off | (usize.wrap(z0 + i32.wrap(zi)) << 4) | usize.wrap(x0))
+                if nx == 4 {
+                    let lo32 = vbest.lo().bitcast<u32x4>()
+                    let hi32 = vbest.hi().bitcast<u32x4>()
+                    u32x4.shuffle(lo32, hi32, 0, 2, 4, 6).store(row)
+                } else {
+                    let out4 = vbest.to_array()
+                    for xi in 0usize..nxu {
+                        row.write_at(xi, u32.wrap(out4[xi]))
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe fn upscale_biome_section(
+    nb: *const i32, y_size: i32,
+    min_qx: i32, min_qy: i32, min_qz: i32,
+    min_qy_below: i32, seed: i64,
+    vp: *u32,
+    sec_fid: *f64, sec_ok: *u8, reuse_prev: bool
+) {
+    unsafe {
+        if reuse_prev {
+            for col in 0usize..36usize {
+                let b = col * 6usize
+                let ok4 = sec_ok.read_at(b + 4usize)
+                let ok5 = sec_ok.read_at(b + 5usize)
+                sec_ok.write_at(b + 0usize, ok4)
+                sec_ok.write_at(b + 1usize, ok5)
+                sec_ok.write_at(b + 2usize, 0u8)
+                sec_ok.write_at(b + 3usize, 0u8)
+                sec_ok.write_at(b + 4usize, 0u8)
+                sec_ok.write_at(b + 5usize, 0u8)
+                if ok4 != 0u8 {
+                    let f0 = (b + 0usize) * 3usize
+                    let f4 = (b + 4usize) * 3usize
+                    sec_fid.write_at(f0, sec_fid.read_at(f4))
+                    sec_fid.write_at(f0 + 1usize, sec_fid.read_at(f4 + 1usize))
+                    sec_fid.write_at(f0 + 2usize, sec_fid.read_at(f4 + 2usize))
+                }
+                if ok5 != 0u8 {
+                    let f1 = (b + 1usize) * 3usize
+                    let f5 = (b + 5usize) * 3usize
+                    sec_fid.write_at(f1, sec_fid.read_at(f5))
+                    sec_fid.write_at(f1 + 1usize, sec_fid.read_at(f5 + 1usize))
+                    sec_fid.write_at(f1 + 2usize, sec_fid.read_at(f5 + 2usize))
+                }
+            }
+        } else {
+            sec_ok.zero(216usize)
+        }
+        let ys_u = usize.wrap(y_size)
+        let ys6_u = ys_u * 6usize
+        for qx in 0..5 {
+            var x0 = qx * 4 - 2
+            if x0 < 0 { x0 = 0 }
+            var x1 = qx * 4 + 2
+            if x1 > 16 { x1 = 16 }
+            x1 -= 1
+            let qx_base = usize.wrap(qx) * ys6_u
+            let sx_base = usize.wrap(qx) * 36usize
+            for qz in 0..5 {
+                var z0 = qz * 4 - 2
+                if z0 < 0 { z0 = 0 }
+                var z1 = qz * 4 + 2
+                if z1 > 16 { z1 = 16 }
+                z1 -= 1
+                let qxz_base = qx_base + usize.wrap(qz) * ys_u
+                let sxz_base = sx_base + usize.wrap(qz) * 6usize
+                for qy in 0..5 {
+                    var y0 = qy * 4 - 2
+                    if y0 < 0 { y0 = 0 }
+                    var y1 = qy * 4 + 2
+                    if y1 > 16 { y1 = 16 }
+                    y1 -= 1
+                    let py = min_qy_below + qy
+                    let c000 = qxz_base + usize.wrap(py)
+                    let b0 = nb.read_at(c000)
+                    let b1 = nb.read_at(c000 + ys_u)
+                    let b2 = nb.read_at(c000 + 1usize)
+                    let b3 = nb.read_at(c000 + ys_u + 1usize)
+                    let c100 = c000 + ys6_u
+                    let b4 = nb.read_at(c100)
+                    let b5 = nb.read_at(c100 + ys_u)
+                    let b6 = nb.read_at(c100 + 1usize)
+                    let b7 = nb.read_at(c100 + ys_u + 1usize)
+                    if ((b1 ^ b0) | (b2 ^ b0) | (b3 ^ b0) | (b4 ^ b0) | (b5 ^ b0) | (b6 ^ b0) | (b7 ^ b0)) == 0 {
+                        let bu = u32.wrap(b0)
+                        let nx = x1 - x0 + 1
+                        let v4 = u32x4.splat(bu)
+                        var y = y0
+                        while y <= y1 {
+                            let y_off = usize.wrap(y) << 8
+                            var z = z0
+                            while z <= z1 {
+                                let row = vp.add(y_off | (usize.wrap(z) << 4) | usize.wrap(x0))
+                                if nx == 4 {
+                                    v4.store(row)
+                                } else {
+                                    for xi in 0usize..usize.wrap(nx) {
+                                        row.write_at(xi, bu)
+                                    }
+                                }
+                                z += 1
+                            }
+                            y += 1
+                        }
+                    } else {
+                        let s000 = sxz_base + usize.wrap(qy)
+                        let s100 = s000 + 36usize
+                        let sidx: [usize; 8] = [s000, s000 + 6usize, s000 + 1usize, s000 + 7usize, s100, s100 + 6usize, s100 + 1usize, s100 + 7usize]
+                        let cb: [u32; 8] = [u32.wrap(b0), u32.wrap(b1), u32.wrap(b2), u32.wrap(b3), u32.wrap(b4), u32.wrap(b5), u32.wrap(b6), u32.wrap(b7)]
+                        var cfx: [f64; 8] = [0.0; 8]
+                        var cfy: [f64; 8] = [0.0; 8]
+                        var cfz: [f64; 8] = [0.0; 8]
+                        for ci in 0usize..8usize {
+                            let idx = sidx[ci]
+                            let fi = idx * 3usize
+                            if sec_ok.read_at(idx) == 0u8 {
+                                let (fx, fy, fz) = biome_fiddles(seed, min_qx + qx + i32.wrap((ci >> 2) & 1usize), min_qy + py + i32.wrap((ci >> 1) & 1usize), min_qz + qz + i32.wrap(ci & 1usize))
+                                sec_fid.write_at(fi, fx)
+                                sec_fid.write_at(fi + 1usize, fy)
+                                sec_fid.write_at(fi + 2usize, fz)
+                                sec_ok.write_at(idx, 1u8)
+                                cfx[ci] = fx
+                                cfy[ci] = fy
+                                cfz[ci] = fz
+                            } else {
+                                cfx[ci] = sec_fid.read_at(fi)
+                                cfy[ci] = sec_fid.read_at(fi + 1usize)
+                                cfz[ci] = sec_fid.read_at(fi + 2usize)
+                            }
+                        }
+                        upscale_biome_cell(cfx, cfy, cfz, cb, x0, y0, z0, x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1, vp)
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// `BiomeManager.obfuscateSeed`: the first 8 bytes of the SHA-256 of the seed's 8 bytes, each
 /// little-endian, as Guava's `hashLong` and `asLong` take them. The client gets it as the
@@ -34,6 +574,26 @@ pub interface BlockBiomes {
     /// Every biome `biome` can give at a block of the chunk it's for, each once, or none where
     /// that isn't known.
     fn possible(mut self) -> List<i32> ! Thrown
+
+    fn cheap_column_biomes(self) -> bool {
+        return false
+    }
+
+    fn fill_column_biomes(mut self, p: Program, bx: i32, bz: i32, base: i32, lo_y: i32, hi_y: i32, out: mut List<i32>) ! Thrown {
+        var y = lo_y
+        while y <= hi_y {
+            out[usize.wrap(y - base)] = try self.biome(p, bx, y, bz)
+            y += 1
+        }
+    }
+
+    fn c_biome_descs(self, out_bits: mut [i32; 64], out_val: mut [i32; 64], out_longs: mut [usize; 64], out_pal: mut [usize; 64]) -> (i32, i32, i32) {
+        _ = out_bits
+        _ = out_val
+        _ = out_longs
+        _ = out_pal
+        return (-1, 0, 0)
+    }
 }
 
 /// The quarts a biome manager reads: `BiomeManager.NoiseBiomeSource.getNoiseBiome`.
@@ -237,12 +797,27 @@ pub struct SourceBiomes {
     // Reused across `chunk` / `chunk_fixed` calls so scratch buffers and cache tables aren't
     // reallocated on every chunk.
     chunk_ctx: Context
+    // 512-entry direct-mapped 2D climate cache `(qx, qz) -> (qt, qh, qc, qe, qw)` for `at()` / `valid_in_range()`.
+    c2d_key: List<i64> = List<i64>()
+    c2d_q: List<i64> = List<i64>()
+    c2d_ok: u8 = 0u8
 }
 
 impl SourceBiomes {
     /// The source's biomes in a world of seed `seed`.
     pub fn new(source: own BiomeSource, climate: own ClimateSampler, seed: i64) -> SourceBiomes {
         return SourceBiomes { source: source, climate: climate, seed: obfuscate_seed(seed), uncached: Context.new(true), caching: Context.new(true), chunk_ctx: Context.new(true) }
+    }
+
+    /// The source's biomes sharing a lock-free cross-stage 2D quart cache across workers.
+    pub fn new_shared(source: own BiomeSource, climate: own ClimateSampler, seed: i64, q2d: own Shared<SharedQuart2D>) -> SourceBiomes {
+        var u = Context.new(true)
+        u.set_q2d(q2d.copy())
+        var ca = Context.new(true)
+        ca.set_q2d(q2d.copy())
+        var ch = Context.new(true)
+        ch.set_q2d(q2d)
+        return SourceBiomes { source: source, climate: climate, seed: obfuscate_seed(seed), uncached: u, caching: ca, chunk_ctx: ch }
     }
 
     /// `ChunkGenerator.createBiomes` of the chunk at `x`, `z` in a world `height` blocks tall
@@ -264,7 +839,13 @@ impl SourceBiomes {
 
     /// The uncached resolver's biome at a quart.
     pub fn at(mut self, p: Program, qx: i32, qy: i32, qz: i32) -> i32 ! Thrown {
-        return try self.source.biome_at(p, mut self.uncached, self.climate, qx, qy, qz, mut self.last)
+        return try self.source.biome_at_cached(p, mut self.uncached, self.climate, qx, qy, qz, mut self.last, mut self.c2d_key, mut self.c2d_q, mut self.c2d_ok)
+    }
+
+    /// Whether any quart `qy in low..=high` at `(qx, qz)` has a biome in `allowed`,
+    /// preserving exact `last` state and short-circuit order.
+    pub fn valid_in_range(mut self, p: Program, qx: i32, low: i32, high: i32, qz: i32, allowed: List<i32>) -> bool ! Thrown {
+        return try self.source.valid_in_column_cached(p, mut self.uncached, mut self.chunk_ctx, self.climate, qx, low, high, qz, allowed, mut self.last, mut self.c2d_key, mut self.c2d_q, mut self.c2d_ok)
     }
 
     /// The caching resolver's biome at a quart, `createCachingResolver`, as a search asks it
@@ -763,6 +1344,13 @@ impl CachedChunkBiomes {
 
     /// Upscales all sections of chunk `(cx, cz)` into 16 × 16 × 16 `BiomeContainer`s.
     pub fn upscale_chunk(cx: i32, cz: i32, min_y: i32, height: i32, chunks: List<Shared<List<i32>>>, seed: i64, biome_count: u32) -> List<BiomeContainer> ! Thrown {
+        var nb = List<i32>()
+        var values = List<u32>()
+        return try CachedChunkBiomes.upscale_chunk_scratch(cx, cz, min_y, height, chunks, seed, biome_count, mut nb, mut values)
+    }
+
+    /// Same as `upscale_chunk`, reusing worker-owned `nb` and `values` scratch buffers across chunks.
+    pub fn upscale_chunk_scratch(cx: i32, cz: i32, min_y: i32, height: i32, chunks: List<Shared<List<i32>>>, seed: i64, biome_count: u32, nb: mut List<i32>, values: mut List<u32>) -> List<BiomeContainer> ! Thrown {
         let sections = height >> 4
         let min_x = cx << 4
         let min_z = cz << 4
@@ -827,7 +1415,9 @@ impl CachedChunkBiomes {
         }
         // Stage 2: mixed chunk — populate only the 6x6xY noise_biomes grid (14 KiB); compute fiddles lazily per non-uniform 4x4x4 cell.
         let total = usize.wrap(36 * y_size)
-        var nb: List<i32> = [0; total]
+        if nb.len() < total {
+            nb = [0; total]
+        }
         unsafe {
             let nbp = nb.as_mut_ptr()
             for x in 0..6 {
@@ -850,14 +1440,14 @@ impl CachedChunkBiomes {
                 }
             }
         }
-        var values = List<u32>()
+        var pal_buf: [u32; 16] = [0u32; 16]
+        var longs_buf: [i64; 256] = [0i64; 256]
+        var fid_buf = [0.0; 648]
+        var ok_buf = [0u8; 216]
+        var last_sec = -2
         let ys_u = usize.wrap(y_size)
-        let ys6_u = ys_u * 6usize
         var out = List<BiomeContainer>()
         out.reserve(usize.wrap(sections))
-        // Stack-allocated 6x6x6 section fiddle cache (5.1 KiB, hoisted outside section loop so it is zeroed once).
-        var sec_fid: [f64; 648] = [0.0; 648]
-        var sec_ok: [u8; 216] = [0u8; 216]
         for s in 0..sections {
             let min_qy_in_sec = (s << 2) + 1
             let min_qy_below = min_qy_in_sec - 1
@@ -884,183 +1474,22 @@ impl CachedChunkBiomes {
                 out.push(BiomeContainer.new(first, biome_count))
                 continue
             }
-            if values.is_empty() {
+            if values.len() < 4096usize {
                 values = [0u32; 4096]
             }
+            let reuse_prev = s == last_sec + 1
             unsafe {
-                let nbp = nb.as_ptr()
-                let vp = values.as_mut_ptr()
-                let fp = sec_fid.as_mut_ptr()
-                let okp = sec_ok.as_mut_ptr()
-                for k in 0..216usize {
-                    okp.add(k).write(0u8)
-                }
-                for qx in 0..5 {
-                    let x0 = (qx * 4 - 2).max(0)
-                    let x1 = (qx * 4 + 2).min(16) - 1
-                    let qx_base = usize.wrap(qx) * ys6_u
-                    let sx_base = usize.wrap(qx) * 36usize
-                    for qz in 0..5 {
-                        let z0 = (qz * 4 - 2).max(0)
-                        let z1 = (qz * 4 + 2).min(16) - 1
-                        let qxz_base = qx_base + usize.wrap(qz) * ys_u
-                        let sxz_base = sx_base + usize.wrap(qz) * 6usize
-                        for qy in 0..5 {
-                            let y0 = (qy * 4 - 2).max(0)
-                            let y1 = (qy * 4 + 2).min(16) - 1
-                            let py = min_qy_below + qy
-                            let c000 = qxz_base + usize.wrap(py)
-                            let b0 = nbp.add(c000).read()
-                            let b1 = nbp.add(c000 + ys_u).read()
-                            let b2 = nbp.add(c000 + 1usize).read()
-                            let b3 = nbp.add(c000 + ys_u + 1usize).read()
-                            let c100 = c000 + ys6_u
-                            let b4 = nbp.add(c100).read()
-                            let b5 = nbp.add(c100 + ys_u).read()
-                            let b6 = nbp.add(c100 + 1usize).read()
-                            let b7 = nbp.add(c100 + ys_u + 1usize).read()
-                            if b1 == b0 and b2 == b0 and b3 == b0 and b4 == b0 and b5 == b0 and b6 == b0 and b7 == b0 {
-                                let bu = u32.wrap(b0)
-                                var y = y0
-                                while y <= y1 {
-                                    var z = z0
-                                    while z <= z1 {
-                                        let row = usize.wrap(((y << 4) | z) << 4)
-                                        var x = x0
-                                        while x <= x1 {
-                                            vp.add(row | usize.wrap(x)).write(bu)
-                                            x += 1
-                                        }
-                                        z += 1
-                                    }
-                                    y += 1
-                                }
-                            } else {
-                                let s000 = sxz_base + usize.wrap(qy)
-                                let s100 = s000 + 36usize
-                                let sidx: [usize; 8] = [s000, s000 + 6usize, s000 + 1usize, s000 + 7usize, s100, s100 + 6usize, s100 + 1usize, s100 + 7usize]
-                                let cb: [u32; 8] = [u32.wrap(b0), u32.wrap(b1), u32.wrap(b2), u32.wrap(b3), u32.wrap(b4), u32.wrap(b5), u32.wrap(b6), u32.wrap(b7)]
-                                var cfx: [f64; 8] = [0.0; 8]
-                                var cfy: [f64; 8] = [0.0; 8]
-                                var cfz: [f64; 8] = [0.0; 8]
-                                for ci in 0..8usize {
-                                    let idx = sidx[ci]
-                                    let fi = idx * 3usize
-                                    if okp.add(idx).read() == 0u8 {
-                                        let gqx = min_qx + qx + i32.wrap((ci >> 2) & 1usize)
-                                        let gqy = min_qy + py + i32.wrap((ci >> 1) & 1usize)
-                                        let gqz = min_qz + qz + i32.wrap(ci & 1usize)
-                                        let (fx, fy, fz) = fiddles(seed, gqx, gqy, gqz)
-                                        fp.add(fi).write(fx)
-                                        fp.add(fi + 1usize).write(fy)
-                                        fp.add(fi + 2usize).write(fz)
-                                        okp.add(idx).write(1u8)
-                                        cfx[ci] = fx
-                                        cfy[ci] = fy
-                                        cfz[ci] = fz
-                                    } else {
-                                        cfx[ci] = fp.add(fi).read()
-                                        cfy[ci] = fp.add(fi + 1usize).read()
-                                        cfz[ci] = fp.add(fi + 2usize).read()
-                                    }
-                                }
-                                // Precompute squared 1D distances for all (x, y, z) in this cell:
-                                // 96 multiplies instead of 672, and write sequentially in (y, z, x) order.
-                                var sx_tbl: [f64; 32] = [0.0; 32]
-                                var sy_tbl: [f64; 32] = [0.0; 32]
-                                var sz_tbl: [f64; 32] = [0.0; 32]
-                                let nx = usize.wrap(x1 - x0 + 1)
-                                let ny = usize.wrap(y1 - y0 + 1)
-                                let nz = usize.wrap(z1 - z0 + 1)
-                                for xi in 0..nx {
-                                    let fx = f64(((x0 + i32.wrap(xi)) - 2) & 3) * 0.25
-                                    let fx1 = fx - 1.0
-                                    let b = xi << 3
-                                    sx_tbl[b] = square(fx + cfx[0])
-                                    sx_tbl[b + 1] = square(fx + cfx[1])
-                                    sx_tbl[b + 2] = square(fx + cfx[2])
-                                    sx_tbl[b + 3] = square(fx + cfx[3])
-                                    sx_tbl[b + 4] = square(fx1 + cfx[4])
-                                    sx_tbl[b + 5] = square(fx1 + cfx[5])
-                                    sx_tbl[b + 6] = square(fx1 + cfx[6])
-                                    sx_tbl[b + 7] = square(fx1 + cfx[7])
-                                }
-                                for yi in 0..ny {
-                                    let fy = f64(((y0 + i32.wrap(yi)) - 2) & 3) * 0.25
-                                    let fy1 = fy - 1.0
-                                    let b = yi << 3
-                                    sy_tbl[b] = square(fy + cfy[0])
-                                    sy_tbl[b + 1] = square(fy + cfy[1])
-                                    sy_tbl[b + 2] = square(fy1 + cfy[2])
-                                    sy_tbl[b + 3] = square(fy1 + cfy[3])
-                                    sy_tbl[b + 4] = square(fy + cfy[4])
-                                    sy_tbl[b + 5] = square(fy + cfy[5])
-                                    sy_tbl[b + 6] = square(fy1 + cfy[6])
-                                    sy_tbl[b + 7] = square(fy1 + cfy[7])
-                                }
-                                for zi in 0..nz {
-                                    let fz = f64(((z0 + i32.wrap(zi)) - 2) & 3) * 0.25
-                                    let fz1 = fz - 1.0
-                                    let b = zi << 3
-                                    sz_tbl[b] = square(fz + cfz[0])
-                                    sz_tbl[b + 1] = square(fz1 + cfz[1])
-                                    sz_tbl[b + 2] = square(fz + cfz[2])
-                                    sz_tbl[b + 3] = square(fz1 + cfz[3])
-                                    sz_tbl[b + 4] = square(fz + cfz[4])
-                                    sz_tbl[b + 5] = square(fz1 + cfz[5])
-                                    sz_tbl[b + 6] = square(fz + cfz[6])
-                                    sz_tbl[b + 7] = square(fz1 + cfz[7])
-                                }
-                                for yi in 0..ny {
-                                    let yb = yi << 3
-                                    let sy0 = sy_tbl[yb]
-                                    let sy1 = sy_tbl[yb + 1]
-                                    let sy2 = sy_tbl[yb + 2]
-                                    let sy3 = sy_tbl[yb + 3]
-                                    let sy4 = sy_tbl[yb + 4]
-                                    let sy5 = sy_tbl[yb + 5]
-                                    let sy6 = sy_tbl[yb + 6]
-                                    let sy7 = sy_tbl[yb + 7]
-                                    let y_off = usize.wrap(y0 + i32.wrap(yi)) << 8
-                                    for zi in 0..nz {
-                                        let zb = zi << 3
-                                        let sz0 = sz_tbl[zb]
-                                        let sz1 = sz_tbl[zb + 1]
-                                        let sz2 = sz_tbl[zb + 2]
-                                        let sz3 = sz_tbl[zb + 3]
-                                        let sz4 = sz_tbl[zb + 4]
-                                        let sz5 = sz_tbl[zb + 5]
-                                        let sz6 = sz_tbl[zb + 6]
-                                        let sz7 = sz_tbl[zb + 7]
-                                        let row = y_off | (usize.wrap(z0 + i32.wrap(zi)) << 4)
-                                        for xi in 0..nx {
-                                            let xb = xi << 3
-                                            var min_d = (sx_tbl[xb] + sy0) + sz0
-                                            var best = cb[0]
-                                            let d1 = (sx_tbl[xb + 1] + sy1) + sz1
-                                            if min_d > d1 { min_d = d1; best = cb[1] }
-                                            let d2 = (sx_tbl[xb + 2] + sy2) + sz2
-                                            if min_d > d2 { min_d = d2; best = cb[2] }
-                                            let d3 = (sx_tbl[xb + 3] + sy3) + sz3
-                                            if min_d > d3 { min_d = d3; best = cb[3] }
-                                            let d4 = (sx_tbl[xb + 4] + sy4) + sz4
-                                            if min_d > d4 { min_d = d4; best = cb[4] }
-                                            let d5 = (sx_tbl[xb + 5] + sy5) + sz5
-                                            if min_d > d5 { min_d = d5; best = cb[5] }
-                                            let d6 = (sx_tbl[xb + 6] + sy6) + sz6
-                                            if min_d > d6 { min_d = d6; best = cb[6] }
-                                            let d7 = (sx_tbl[xb + 7] + sy7) + sz7
-                                            if min_d > d7 { best = cb[7] }
-                                            vp.add(row | usize.wrap(x0 + i32.wrap(xi))).write(best)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                upscale_biome_section(
+                    nb.as_ptr(), y_size,
+                    min_qx, min_qy, min_qz,
+                    min_qy_below, seed,
+                    values.as_mut_ptr(),
+                    fid_buf.as_mut_ptr(), ok_buf.as_mut_ptr(), reuse_prev
+                )
             }
-            out.push(BiomeContainer.from_values(first, biome_count, values))
+            last_sec = s
+            let bc = unsafe { BiomeContainer.from_values_scratch(first, biome_count, values.as_ptr(), pal_buf.as_mut_ptr(), longs_buf.as_mut_ptr()) }
+            out.push(bc)
         }
         return out
     }
@@ -1139,5 +1568,63 @@ impl BlockBiomes for ChunkBiomes {
             }
         }
         return out
+    }
+
+    fn cheap_column_biomes(self) -> bool {
+        return true
+    }
+
+    fn c_biome_descs(self, out_bits: mut [i32; 64], out_val: mut [i32; 64], out_longs: mut [usize; 64], out_pal: mut [usize; 64]) -> (i32, i32, i32) {
+        let n = self.sections.len()
+        if n == 0usize or n > 64usize {
+            return (-1, 0, 0)
+        }
+        for i in 0..n {
+            let (b, v, lp, pp) = self.sections[i].c_desc()
+            out_bits[i] = b
+            out_val[i] = v
+            out_longs[i] = lp
+            out_pal[i] = pp
+        }
+        return (i32.wrap(n), self.min_y, self.height)
+    }
+
+    fn fill_column_biomes(mut self, p: Program, bx: i32, bz: i32, base: i32, lo_y: i32, hi_y: i32, out: mut List<i32>) ! Thrown {
+        _ = p
+        let lx = bx & 15
+        let lz = bz & 15
+        let min_y = self.min_y
+        let max_y = min_y + self.height - 1
+        var y = lo_y
+        while y <= hi_y {
+            if y < min_y {
+                let b = i32.wrap(self.sections[0].get(lx, 0, lz))
+                let lim = (min_y - 1).min(hi_y)
+                unsafe {
+                    let op = out.as_mut_ptr()
+                    while y <= lim {
+                        op.add(usize.wrap(y - base)).write(b)
+                        y += 1
+                    }
+                }
+            } else if y > max_y {
+                let last = self.sections.len() - 1
+                let b = i32.wrap(self.sections[last].get(lx, 15, lz))
+                unsafe {
+                    let op = out.as_mut_ptr()
+                    while y <= hi_y {
+                        op.add(usize.wrap(y - base)).write(b)
+                        y += 1
+                    }
+                }
+            } else {
+                let s = usize.wrap((y - min_y) >> 4)
+                let sec_hi = (min_y + i32.wrap(s) * 16 + 15).min(hi_y).min(max_y)
+                let ly0 = (y - min_y) & 15
+                let ly1 = (sec_hi - min_y) & 15
+                self.sections[s].fill_col_y(lx, lz, ly0, ly1, mut out, usize.wrap(y - base))
+                y = sec_hi + 1
+            }
+        }
     }
 }

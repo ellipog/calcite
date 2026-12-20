@@ -24,7 +24,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `provider` | `provider` | El ID del proveedor. |
-| `target` | `str` | El ámbito, por ejemplo `minecraft:overworld` o `minecraft:zombie`, o vacío para todo. |
+| `target` | `str` | El ámbito, por ejemplo `minecraft:overworld` o `minecraft:zombie`, o vacío para todo. Un destino vacío para `auth` solo cubre inicios directos sin conexión. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Envolver o reemplazar. |
 | `priority` | `i32` | El valor más alto se ejecuta primero entre envoltorios y gana entre reemplazos. |
 
@@ -320,3 +320,64 @@ int32_t calcite_v1_storage_file_sync(uint64_t ctx, uint64_t store, const uint8_t
 | `name` | `str` | Nombre de archivo relativo, o vacío para sincronizar el directorio del almacén. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## storage_file_read_at
+
+Lee hasta `len` bytes de un archivo regular del almacén a partir de `offset`. Si el archivo no existe, devuelve `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 218 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_read_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo. |
+| `offset` | `u64` | Primer byte que se lee. |
+| `len` | `u32` | Número máximo de bytes que se pueden leer, hasta 16 MiB. |
+
+Resultado: `bytes`. Bytes leídos. El resultado está vacío al final del archivo o después.
+
+## storage_file_write_at
+
+Escribe en `offset` sin truncar el archivo. Crea el archivo si no existe y rellena los huecos con ceros. La escritura no es atómica ni se sincroniza.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 219 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_write_at(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t offset, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo. |
+| `offset` | `u64` | Primer byte que se escribe. |
+| `data` | `bytes` | Bytes que se escriben, hasta 16 MiB. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## storage_file_size
+
+Devuelve el tamaño de un archivo regular del almacén. Si el archivo no existe, devuelve `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.3 | storage | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_file_size(uint64_t ctx, uint64_t store, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `store` | `u64` | Identificador activo del almacén devuelto al abrirlo. |
+| `name` | `str` | Nombre de archivo relativo. |
+
+Resultado: `u64`. Tamaño en bytes.

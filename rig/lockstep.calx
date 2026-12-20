@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --trades]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --redstone-power | --physics | --pathfinding | --fluid-rules | --spawning | --raids | --trades]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -59,7 +59,9 @@ module rig.lockstep
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
 
-import rig.runner.servers.{DATA_VERSION, players_json}
+import rig.runner.servers.{DATA_VERSION, Server, players_json}
+import rig.runner.session_configs.{base}
+import rig.runner.sessions.{bot_argv, prepare as prepare_session}
 import std.cli.{cli}
 import std.env.{variable}
 import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, open_read, read_text, remove_dir_all, write_text}
@@ -157,6 +159,30 @@ const DISABLED: str = "PLUGIN DISABLED: lockstep_"
 const JOINED: str = " logged in with entity id "
 const SPAWNING_IDS: [str; 2] = ["spawning_test", "spawning_wrap"]
 const SPAWNING_MARK: str = "] spawning op "
+const RAID_WAVE_MARK: str = "lockstep raid wave"
+const RAID_WAVE_FIXTURE: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_WRAP, PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_RAID_WAVE, STATUS_BAD_LAYOUT}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_SPAWNING, String("minecraft:raid"), PROVIDER_MODE_WRAP, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or len < 6 or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or u32_le(input, 0) != PROVIDER_SPAWNING_OP_RAID_WAVE { return STATUS_BAD_LAYOUT }
+    var out = List<u8>()
+    let status = abi.provider_call_next(ctx, claim, input, mut out)
+    if status < 0 { return status }
+    if out != [0] { return STATUS_BAD_LAYOUT }
+    _ = abi.log(ctx, LOG_LEVEL_INFO, "lockstep raid wave")
+    return abi.invocation_output(ctx, out)
+}
+"#
 const SPAWNING_FIXTURE: str = #"
 import calcite.abi
 import calcite.{LOG_LEVEL_INFO, PROVIDER_MODE_WRAP, PROVIDER_SPAWNING, STATUS_OK}
@@ -211,11 +237,13 @@ const COMBAT_IDS: [str; 5] = [HURTER_ID, CNEXT_ID, CVANILLA_ID, COUTER_ID, CTYPE
 const HURT: str = " hurt its mob: "
 const HIT: str = " handed a hit on: "
 const ATTACK_STRENGTH: str = " handed attack strength on: "
+const SHIELD: str = " handed shield on: "
 
 const PHYSICS_ID: str = "lockstep_physics"
 const PATHFINDING_ID: str = "lockstep_pathfinding"
 const PATH_FOUND: str = "pathfinding op 0"
 const PATH_PRICED: str = "pathfinding op 1"
+const PATH_MULTI: str = "pathfinding multiple goals"
 const PATHFINDING: str = #"
 import calcite.abi
 import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_WRAP, PROVIDER_PATHFINDING, STATUS_BAD_LAYOUT}
@@ -228,20 +256,24 @@ fn load(ctx: u64) -> i32 {
     if zombie < 0 { return zombie }
     let husk = abi.provider_claim(ctx, PROVIDER_PATHFINDING, String("minecraft:husk"), PROVIDER_MODE_WRAP, 0, mut claim)
     if husk < 0 { return husk }
-    return abi.provider_claim_ops(ctx, claim, 2)
+    let price = abi.provider_claim_ops(ctx, claim, 2)
+    if price < 0 { return price }
+    let villager = abi.provider_claim(ctx, PROVIDER_PATHFINDING, String("minecraft:villager"), PROVIDER_MODE_WRAP, 0, mut claim)
+    if villager < 0 { return villager }
+    return abi.provider_claim_ops(ctx, claim, 1)
 }
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     var input = List<u8>()
-    if kind != CALL_KIND_PROVIDER or len != 24 or abi.invocation_input(ctx, mut input) < 0 or input.len() != 24 { return STATUS_BAD_LAYOUT }
+    if kind != CALL_KIND_PROVIDER or len < 24 or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return STATUS_BAD_LAYOUT }
     let op = u32_le(input, 0)
     var out = List<u8>()
     let status = abi.provider_call_next(ctx, claim, input, mut out)
     if status < 0 { return status }
-    if op == 0 and out == [0] {
-        _ = abi.log(ctx, LOG_LEVEL_INFO, "pathfinding op 0")
-    } else if op == 1 and out.len() == 4 {
+    if op == 0 and out == [0] and (len - 12) % 12 == 0 {
+        _ = abi.log(ctx, LOG_LEVEL_INFO, if len == 24 { "pathfinding op 0" } else { "pathfinding multiple goals" })
+    } else if op == 1 and len == 24 and out.len() == 4 {
         _ = abi.log(ctx, LOG_LEVEL_INFO, "pathfinding op 1")
     } else {
         return STATUS_BAD_LAYOUT
@@ -346,7 +378,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 // vanilla's, so the host disables none.
 const COMBAT_LAYERS: str = #"
 import calcite.abi
-import calcite.{BlockBox, BlockPos, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, REGISTRY_DAMAGE_TYPE, STATUS_OK}
+import calcite.{BlockBox, BlockPos, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_SHIELD, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, REGISTRY_DAMAGE_TYPE, STATUS_OK}
 import std.bytes.{f32_le, put_f32_le, u32_le}
 
 fn own_id(ctx: u64) -> String {
@@ -438,6 +470,9 @@ fn hit(ctx: u64, target: u64, input: List<u8>, id: String) -> i32 {
     if op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH {
         return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed attack strength on: {status}")
     }
+    if op == PROVIDER_COMBAT_OP_SHIELD {
+        return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed shield on: {status}")
+    }
     return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed a hit on: {op} {status} {read}")
 }
 
@@ -447,7 +482,8 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 { return -1 }
     let id = own_id(ctx)
-    if id != "lockstep_hurter" and u32_le(input, 0) == PROVIDER_COMBAT_OP_ATTACK_STRENGTH {
+    let op = u32_le(input, 0)
+    if id != "lockstep_hurter" and (op == PROVIDER_COMBAT_OP_ATTACK_STRENGTH or op == PROVIDER_COMBAT_OP_SHIELD) {
         return hit(ctx, target, input, id)
     }
     if input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -1 }
@@ -993,7 +1029,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(SHIELD) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED) or line.contains(RAID_WAVE_MARK) or line.contains(PATH_MULTI)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -1013,6 +1049,7 @@ fn keep(lines: mut List<String>, line: own String) {
     }
     for id in [CNEXT_ID, CVANILLA_ID] {
         marks.push("{id}{ATTACK_STRENGTH}")
+        marks.push("{id}{SHIELD}")
     }
     marks.push(String(RANDOM_TICKED))
     marks.push(String(POWER_MARK))
@@ -1022,7 +1059,7 @@ fn keep(lines: mut List<String>, line: own String) {
         }
     }
     marks.push(String(MOVED))
-    marks.extend([String(PATH_FOUND), String(PATH_PRICED)])
+    marks.extend([String(PATH_FOUND), String(PATH_PRICED), String(PATH_MULTI)])
     marks.extend([String(FLUID_TICK), String(FLUID_SPREAD)])
     for mark in marks {
         if line.contains(mark) {
@@ -1123,10 +1160,13 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
         p.write_text("forceload add 8 8\n")!
     }
     if args.pathfinding {
-        p.write_text("gamerule spawn_mobs false\ngamerule advance_time false\ntime set 18000\ndifficulty normal\ndefaultgamemode creative\nforceload add -16 -16 15 15\n")!
+        p.write_text("gamerule spawn_mobs false\ngamerule advance_time false\ntime set 4000\ndifficulty normal\ndefaultgamemode creative\nforceload add -16 -16 15 15\n")!
+    }
+    if args.raids {
+        p.write_text("tick rate 100\ngamerule random_tick_speed 0\ngamerule spawn_mobs false\nforceload add -64 -64 64 64\ndifficulty easy\ndefaultgamemode creative\n")!
     }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
-    let speed = if args.pathfinding { 0 } else { 4 }
+    let speed = if args.pathfinding or args.raids { 0 } else { 4 }
     var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed={speed}", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
     if args.combat { flock = flock.arg("--melee") }
     if ci_role {
@@ -1146,7 +1186,9 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var mob_ready = false
     var trade_setup = false
     var combat_setup = false
+    var shield_hit = false
     var path_setup = false
+    var raid_setup = false
     loop {
         if let _ = b.try_wait() {
             break
@@ -1155,8 +1197,10 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
             if args.combat and not combat_setup and line.contains("bot0[/") and line.contains(JOINED) {
                 let setup = #"
 forceload add -16 -16 15 15
-gamemode creative bot0
+gamemode survival bot0
 tp bot0 4.5 -60 4.5
+effect give bot0 minecraft:resistance 30 4 true
+item replace entity bot0 weapon.offhand with minecraft:shield
 summon minecraft:pig 5.5 -60 4.5 {NoAI:1b,PersistenceRequired:1b,Tags:["melee_fixture"]}
 attribute @e[tag=melee_fixture,limit=1] minecraft:knockback_resistance base set 1
 summon minecraft:pig 14.5 -60 14.5 {PersistenceRequired:1b,Tags:["hurt_fixture"]}
@@ -1164,6 +1208,21 @@ attribute @e[tag=hurt_fixture,limit=1] minecraft:movement_speed base set 0
 "#
                 p.write_text("{setup}\n")!
                 combat_setup = true
+            }
+            if args.combat and line.contains(SHIELD) { shield_hit = true }
+            if args.combat and combat_setup and not shield_hit and line.contains("<bot0> hello from bot 0") {
+                p.write_text("damage bot0 2 minecraft:mob_attack at 4.5 -60 5.5\n")!
+            }
+            if args.raids and not raid_setup and line.contains("bot0[/") and line.contains(JOINED) {
+                let setup = #"
+tp bot0 0.5 -60 0.5
+setblock 4 -60 1 minecraft:white_bed[facing=north,part=foot]
+setblock 4 -60 0 minecraft:white_bed[facing=north,part=head]
+summon minecraft:villager 5.5 -60 0.5 {PersistenceRequired:1b}
+effect give bot0 minecraft:bad_omen 120 0
+"#
+                p.write_text("{setup}\n")!
+                raid_setup = true
             }
             if not mob_layers.is_empty() and not mob_ready and line.contains(JOINED) and line.contains("bot0[/") {
                 if let err(e) = p.write_text("execute at bot0 run forceload add ~ ~\nexecute at bot0 run summon minecraft:pig ~ ~ ~ \{PersistenceRequired:1b,Invulnerable:1b\}\n") {
@@ -1218,9 +1277,13 @@ attribute @e[tag=lockstep_trader,limit=1] minecraft:movement_speed base set 0
 gamemode survival bot0
 tp bot0 8.5 -60 4.5
 effect give bot0 minecraft:resistance infinite 4 true
+fill 0 -57 2 10 -57 6 minecraft:stone
 summon minecraft:zombie 1.5 -60 4.5 {PersistenceRequired:1b,Tags:["path_fixture"]}
 summon minecraft:husk 1.5 -60 3.5 {PersistenceRequired:1b,Tags:["path_fixture"]}
 execute as @e[tag=path_fixture] run damage @s 1 minecraft:player_attack by bot0
+setblock 6 -60 12 minecraft:composter
+setblock 9 -60 12 minecraft:composter
+summon minecraft:villager 3.5 -60 12.5
 "#
                 p.write_text("{setup}\n")!
                 path_setup = true
@@ -1385,6 +1448,54 @@ fn given(p: String) -> String {
     }
 }
 
+fn portal_riders(server: String, world: String, ci_role: bool, workers: i64) {
+    var bot = String("")
+    if let prebuilt = variable("CALCITE_SESSION_BIN") {
+        if not prebuilt.is_empty() and is_file(prebuilt.copy()) {
+            bot = given(prebuilt)
+        }
+    }
+    if bot.is_empty() {
+        let calx = find_calx()
+        make_dir_all(build_dir())!
+        bot = path.join(build_dir(), "session{exe()}")
+        Command.new(calx.copy()).args(["build", "--release", "src/rig/session.calx", "-o", bot.copy()]).dir(root()).run()!
+    }
+    let scenario = "portal-riders"
+    let config = base([("level-type", "minecraft:flat"), ("level-seed", "2460"), ("generate-structures", "false"), ("difficulty", "normal")]).seen(4).with_ops(["Bot"])
+    let port = free_port()
+    prepare_session(world.copy(), config, port, false)
+    put(path.join(world.copy(), "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\nlevel-random-seed=1103\nchunk-send-boost=1\nchunk-send-batches=1\nplayer-chunk-loads=4\nrig-gate=true\ncrash-guard=false\nrescue-journal=false\nchunk-workers={workers}\n")
+    var envs: List<(String, String)> = [(String("CALCITE_LOCKSTEP_PACKETS"), String("recorded.packets")), (String("CALCITE_LOCKSTEP_POOL"), String("4"))]
+    if ci_role {
+        envs.push((String("CALCITE_CI_ROLE"), String("server")))
+    }
+    var live = Server.try_start_env([server.copy()], world.copy(), String(scenario), envs)!
+    let ready = live.wait_for("Done (", 0, 180)
+    _ = live.wait_for("Server empty for 2 seconds, pausing", ready, 120)
+    let ran = live.beside(bot_argv(bot, config, port, scenario, world.copy()), 180)
+    if ran.code != some(0i32) or not ran.stdout.contains("left at game time") or ran.stdout.contains("timed out") {
+        let tail = live.tail(20)
+        live.abort("lockstep: {scenario} failed:\n{ran.stdout}{ran.stderr}\n{tail}")
+    }
+    _ = live.wait_for("Bot has made the advancement [We Need to Go Deeper]", ready, 30)
+    live.stop()
+    println("{scenario}: {ran.stdout.trim()}")
+    let logs = glob(path.join(world.copy(), "recordings/*.inputs"))!
+    if logs.len() != 1 {
+        die("lockstep: {scenario} expected one input log, found {logs.len()}")
+    }
+    for (pool, dump) in [(1i64, "replayed-one.packets"), (4i64, "replayed-many.packets")] {
+        let (same, lines, _, _) = replay(server.copy(), world.copy(), logs[0].copy(), ci_role, none, dump, pool)
+        println(lines.join("\n"))
+        if not same or not lines.any(|line| line.contains("Replayed ")) {
+            die("lockstep: {scenario} replay at pool={pool} did not match")
+        }
+        check_topology(lines, pool, false, false)
+        compare_packets(world.copy(), dump)
+    }
+}
+
 /// Checks that one thread and many give the same packets and lines.
 @cli(name: "lockstep")
 struct Args {
@@ -1410,6 +1521,8 @@ struct Args {
     swarm: String?
     /// A saved world to start from, copied, instead of a new one.
     world: String?
+    /// Working directory for this run (defaults to a mode-specific folder under build/lockstep/<platform>).
+    work_dir: String?
     /// Runs the sessions with a terrain provider loaded: one on one chunk worker, one on `--workers`.
     terrain: bool = false
     /// Runs the sessions with mob AI wraps loaded: one handing each call on, one handing it to
@@ -1430,14 +1543,36 @@ struct Args {
     redstone_power: bool = false
     /// Runs natural and due special provider callbacks, recording on one worker and comparing raw packet streams.
     spawning: bool = false
+    /// Runs a raid wave provider over a village raid.
+    raids: bool = false
     /// Runs a session with a physics provider replacing claimed mobs' travel.
     physics: bool = false
-    /// Runs a pathfinding chain on single-goal searches and candidate node costs.
+    /// Runs a pathfinding chain on single- and multi-goal searches and candidate node costs.
     pathfinding: bool = false
     /// Runs a scheduled water source and its spread through a plugin on the tick thread.
     fluid_rules: bool = false
     /// Runs a trade wrapper over a working villager's offer generation.
     trades: bool = false
+    /// Records portal-riders with the Rig gate and compares replays at pools 1 and 4.
+    portal_riders: bool = false
+}
+
+fn mode_world_name(args: Args) -> String {
+    if args.terrain { return String("world-terrain") }
+    if args.mob_ai { return String("world-mob-ai") }
+    if args.hooks { return String("world-hooks") }
+    if args.virtual { return String("world-virtual") }
+    if args.combat { return String("world-combat") }
+    if args.block_rules { return String("world-block-rules") }
+    if args.redstone_power { return String("world-redstone-power") }
+    if args.spawning { return String("world-spawning") }
+    if args.raids { return String("world-raids") }
+    if args.physics { return String("world-physics") }
+    if args.pathfinding { return String("world-pathfinding") }
+    if args.fluid_rules { return String("world-fluid-rules") }
+    if args.trades { return String("world-trades") }
+    if args.portal_riders { return String("world-portal-riders") }
+    return String("world")
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -1485,13 +1620,17 @@ pub fn main() {
     if args.sessions < 1 {
         die("lockstep: there must be at least one session")
     }
-    let world = path.join(build_dir(), "world")
+    let world = if let wd = args.work_dir { given(wd.copy()) } else { path.join(build_dir(), mode_world_name(args)) }
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.trades] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.redstone_power, args.physics, args.pathfinding, args.fluid_rules, args.spawning, args.raids, args.trades, args.portal_riders] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning and --trades are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --redstone-power, --physics, --pathfinding, --fluid-rules, --spawning, --raids, --trades and --portal-riders are separate checks; run them one at a time")
+    }
+    if args.portal_riders {
+        portal_riders(server, world, ci_role, args.workers)
+        return
     }
     if args.physics {
         fresh(world.copy(), args)
@@ -1608,6 +1747,14 @@ pub fn main() {
         println("same: spawning providers recorded on one worker and replayed on one and four")
         return
     }
+    if args.raids {
+        fresh(world.copy(), args)
+        disable_spawning_at_start(world.copy())
+        let loaded = Loaded { calx: find_calx(), ids: [String("raid_wave_test")], terrain: false }
+        plugin_world(world.copy(), args.bots, loaded.ids, RAID_WAVE_FIXTURE)
+        check(server, swarm, world, args, 1, args.workers, 5, ci_role, some(loaded))
+        return
+    }
     if args.fluid_rules {
         fresh(world.copy(), args)
         let loaded = Loaded { calx: find_calx(), ids: [String(FLUID_ID)], terrain: false }
@@ -1680,7 +1827,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         hooks = l.hooks
         virtual = l.virtual
         block_rules = l.block_rules
-        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.trades and not args.pathfinding { layers = l.ids.copy() }
+        if not terrain and not hooks and not virtual and not block_rules and not args.fluid_rules and not args.spawning and not args.raids and not args.trades and not args.pathfinding { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1689,16 +1836,20 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, loaded, args.trades or args.pathfinding or args.combat or args.spawning)
+    settings(world.copy(), workers, view, port, loaded, args.trades or args.raids or args.pathfinding or args.combat or args.spawning)
     var began = unsafe { Instant.now() }
     let mob_layers = if args.mob_ai { layers.copy() } else { [] }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy(), mob_layers.copy())
     if args.pathfinding {
         let found = server_lines.any(|line| line.contains(PATHFINDING_ID) and line.contains(PATH_FOUND))
         let priced = server_lines.any(|line| line.contains(PATHFINDING_ID) and line.contains(PATH_PRICED))
-        if not found or not priced or server_lines.any(|line| line.contains(DISABLED)) {
-            die("lockstep: pathfinding did not run both ops successfully:\n{last(server_lines, 40)}")
+        let multi = server_lines.any(|line| line.contains(PATHFINDING_ID) and line.contains(PATH_MULTI))
+        if not found or not priced or not multi or server_lines.any(|line| line.contains(DISABLED)) {
+            die("lockstep: pathfinding did not run single-goal, multi-goal and node-cost calls successfully:\n{last(server_lines, 40)}")
         }
+    }
+    if args.raids and (not server_lines.any(|line| line.contains(RAID_WAVE_MARK)) or server_lines.any(|line| line.contains(DISABLED))) {
+        die("lockstep: raid wave provider did not run successfully:\n{last(server_lines, 40)}")
     }
     if args.trades {
         if not server_lines.any(|line| line.contains("trade offers drawn")) or server_lines.any(|line| line.contains(DISABLED)) {
@@ -1813,6 +1964,10 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             let mark = "{id}{ATTACK_STRENGTH}"
             if not server_lines.any(|line| line.contains(mark)) {
                 die("lockstep: session {session}: no recorded {mark}:\n{last(server_lines, 40)}")
+            }
+            let shield = "{id}{SHIELD}"
+            if not server_lines.any(|line| line.contains(shield)) {
+                die("lockstep: session {session}: no recorded {shield}:\n{last(server_lines, 40)}")
             }
         }
     }

@@ -496,7 +496,7 @@ impl BlockSet {
         if w >= self.words.len() {
             return false
         }
-        return self.words[w] & (1u64 << u64(block & 63)) != 0
+        return unsafe { (self.words.as_ptr().add(w).read() & (1u64 << u64(block & 63))) != 0u64 }
     }
 
     /// The set with room for `blocks` blocks, holding what it held.
@@ -644,6 +644,8 @@ struct Tables {
     multiface_dir_props: List<Prop?>
     multiface_wl_props: List<Prop?>
     plain_class: u32
+    falling_class: u32
+    brushable_class: u32
     exp_flags: List<u16>
     loot_tables: List<String?>
     wire_power_of: List<u8>
@@ -667,6 +669,7 @@ pub const TICK_DIODE: u8 = 3
 pub const TICK_COMPARATOR: u8 = 4
 pub const TICK_LAMP: u8 = 5
 pub const TICK_TORCH: u8 = 6
+pub const TICK_FALLING: u8 = 7
 
 pub const NEIGH_OTHER: u8 = 0
 pub const NEIGH_NONE: u8 = 1
@@ -1040,10 +1043,15 @@ impl Facts {
             stack_sizes.insert(String(small[s]), i32.wrap(sizes[s]))
         }
         var plain_class: u32 = 0xFFFFFFFFu32
+        var falling_class: u32 = 0xFFFFFFFFu32
+        var brushable_class: u32 = 0xFFFFFFFFu32
         for ci in 0..names.len() {
             if names[ci] == "BlockBehaviour" {
                 plain_class = u32.wrap(ci)
-                break
+            } else if names[ci] == "FallingBlock" {
+                falling_class = u32.wrap(ci)
+            } else if names[ci] == "BrushableBlock" {
+                brushable_class = u32.wrap(ci)
             }
         }
         let neighbours = neighbour_classes()
@@ -1303,6 +1311,7 @@ impl Facts {
                 "ComparatorBlock" => TICK_COMPARATOR,
                 "RedstoneLampBlock" => TICK_LAMP,
                 "RedstoneTorchBlock" => TICK_TORCH,
+                "FallingBlock" => TICK_FALLING,
                 _ => TICK_OTHER,
             }
             tick_kind_of.push(tk)
@@ -1340,6 +1349,10 @@ impl Facts {
                 if names[usize(cls)] == "BaseRailBlock" { fb = fb | 1u8 }
                 if names[usize(cls)] == "ObserverBlock" { fb = fb | 2u8 }
                 if names[usize(cls)] == "RedstoneWallTorchBlock" { fb = fb | 4u8 }
+                if names[usize(cls)] == "AnvilBlock" { fb = fb | 16u8 }
+                if names[usize(cls)] == "ConcretePowderBlock" { fb = fb | 32u8 }
+                if names[usize(cls)] == "HoneyBlock" or names[usize(cls)] == "SlimeBlock" { fb = fb | 64u8 }
+                if names[usize(cls)] == "BrushableBlock" { fb = fb | 128u8 }
                 let next_cls = parents[usize(cls)]
                 if next_cls == cls { break }
                 cls = next_cls
@@ -1425,6 +1438,8 @@ impl Facts {
                 multiface_dir_props: multiface_dir_props,
                 multiface_wl_props: multiface_wl_props,
                 plain_class: plain_class,
+                falling_class: falling_class,
+                brushable_class: brushable_class,
                 exp_flags: exp_flags,
                 loot_tables: loot_tables,
                 wire_power_of: wire_power_of,
@@ -2062,6 +2077,18 @@ impl Facts {
         unsafe { return self.t.value.fluids.as_ptr() }
     }
 
+    pub unsafe fn multiface_faces_ptr(self) -> *const u8 {
+        unsafe { return self.t.value.multiface_faces.as_ptr() }
+    }
+
+    pub unsafe fn fire_tag_words_ptr(self) -> *const u64 {
+        unsafe { return self.tags.value.fire_tag.words_ptr() }
+    }
+
+    pub fn fire_tag_words_len(self) -> usize {
+        return self.tags.value.fire_tag.words_len()
+    }
+
     /// `isAir`.
     pub fn is_air(self, state: u32) -> bool {
         return self.t.value.flag_bits[usize(state)] & AIR != 0
@@ -2233,9 +2260,24 @@ impl Facts {
 
     /// Whether the state's block is in `set`.
     pub fn in_set(self, state: u32, set: BlockSet) -> bool {
-        return set.contains(u32(self.t.value.blocks_of[usize(state)]))
+        let st = usize(state)
+        if st >= self.t.value.blocks_of.len() {
+            return false
+        }
+        return set.contains(u32(unsafe { self.t.value.blocks_of.as_ptr().add(st).read() }))
     }
 
+    pub fn blocks_of_len(self) -> usize {
+        return self.t.value.blocks_of.len()
+    }
+}
+
+pub fn solid_flag() -> u32 { return SOLID }
+pub fn replaceable_flag() -> u32 { return REPLACEABLE }
+pub fn fluid_source_flag() -> u32 { return FLUID_SOURCE }
+pub fn air_flag() -> u32 { return AIR }
+
+impl Facts {
     /// Whether the state's block is in the block tag `name` without copying the `BlockSet`.
     pub fn in_tag(self, state: u32, name: str) -> bool {
         if let set = self.tags.value.tags.find(name) {
@@ -2420,6 +2462,35 @@ impl Facts {
 
     pub fn is_plain_shape(self, block: u32) -> bool {
         return self.t.value.shapes[usize(block)] == self.t.value.plain_class
+    }
+
+    pub fn is_falling_shape(self, block: u32) -> bool {
+        let s = self.t.value.shapes[usize(block)]
+        return s == self.t.value.falling_class or s == self.t.value.brushable_class
+    }
+
+    pub fn is_falling_place(self, block: u32) -> bool {
+        return self.t.value.places[usize(block)] == self.t.value.falling_class
+    }
+
+    pub fn is_plain_survive(self, block: u32) -> bool {
+        return self.t.value.survive[usize(block)] == self.t.value.plain_class
+    }
+
+    pub fn is_anvil(self, block: u32) -> bool {
+        return (self.t.value.block_fast_bits[usize(block)] & 16u8) != 0u8
+    }
+
+    pub fn is_concrete_powder(self, block: u32) -> bool {
+        return (self.t.value.block_fast_bits[usize(block)] & 32u8) != 0u8
+    }
+
+    pub fn is_honey_or_slime(self, block: u32) -> bool {
+        return (self.t.value.block_fast_bits[usize(block)] & 64u8) != 0u8
+    }
+
+    pub fn is_brushable(self, block: u32) -> bool {
+        return (self.t.value.block_fast_bits[usize(block)] & 128u8) != 0u8
     }
 
     /// The class whose `neighborChanged` the block runs, as `LiquidBlock`, or `BlockBehaviour`'s,

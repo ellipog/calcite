@@ -70,6 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_abilities(player)` | 一个 `Abilities`：`flags`（1 无敌，2 正在飞行，4 可以飞行，8 创造模式：瞬间破坏方块，不消耗物品）、`fly_speed` 和 `walk_speed`。 | `out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
+| `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | 玩家打开的交易界面对应的 `Merchant`：商人的 `entity`、村民的交易经验 `xp` 和等级 `level`，以及 `flags`（1 表示是村民而不是流浪商人；2 表示有工作站点）。流浪商人的 `xp` 和 `level` 为 0。 | 没有打开交易界面时返回 `not_found`。`out_of_region`、`stale_handle`。 |
 
 ## 更改玩家 {#changing-a-player}
@@ -88,6 +89,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
 
 宿主尚未实现：`player_kick`。它返回 `unsupported`。
+
+## 玩家封禁 {#player-bans}
+
+在全局命令和定时回调中，拥有 `moderation` 权限的插件可用 `player_ban_create` 按 UUID 封禁玩家。临时封禁到期后的首次登录会继续进行其余的访问检查。用 `player_ban_read` 读取当前生效的封禁，再将其条目令牌传给 `player_ban_pardon`，仅在该条封禁仍然生效时解除。
 
 ## 队伍、前缀和管理员等级 {#teams-prefixes-and-operator-levels}
 

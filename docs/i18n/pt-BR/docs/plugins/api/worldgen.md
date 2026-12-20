@@ -134,7 +134,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_density
 
-Avalia em um bloco uma função de densidade do jogo base ou de um datapack, para geradores que usam o ruído do jogo base.
+Avalia em um bloco uma função de densidade do jogo base ou de um datapack, usando o amostrador inicializado com a semente da dimensão em geração. Não avança a sequência aleatória da etapa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

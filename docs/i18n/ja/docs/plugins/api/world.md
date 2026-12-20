@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator` (`generator` はバニラのノイズ設定 ID)、long 型の `seed`、省略可能な文字列の `storage` (既定値は `anvil` で、唯一サポートされるストレージ)。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID）、long 型の `seed`、任意の文字列 `storage`（既定値は `anvil`）、任意の文字列 `source`（保存先が存在しない場合に使う Anvil テンプレート名）。 |
 
 結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
@@ -166,3 +166,211 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
 | `world` | [`handle:world`](README.md#handles) | `world_create` が返したハンドル。 |
 
 結果: [`enum:WorldOpenState`](types.md#worldopenstate). 直近のティック境界での結果。
+
+## world_border
+
+ロード済みワールドの実際の境界を読み取ります。この呼び出しでキューに追加した変更を含みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 190 | 1.1 | global | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+
+結果: [`layout:WorldBorderState`](types.md#worldborderstate). 境界の状態。
+
+## world_set_border_size
+
+実際の境界の直径の変更をキューに追加し、呼び出し成功後のティックバリアで適用します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 191 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `diameter` | `f64` | 目標の直径（1 以上 59999968 以下のブロック数）。 |
+| `ticks` | `i32` | 期間（ティック）。即時変更は 0。 |
+
+成功時は 0 を返します。
+
+## world_set_border_center
+
+実際の境界の中心の変更をキューに追加し、呼び出し成功後のティックバリアで適用します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 192 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `x` | `f64` | 中心の X 座標（-29999984 以上 29999984 以下）。 |
+| `z` | `f64` | 中心の Z 座標（-29999984 以上 29999984 以下）。 |
+
+成功時は 0 を返します。
+
+## world_set_pvp
+
+選択したワールドのプレイヤー間戦闘の設定をキューに追加します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 193 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `enabled` | `bool` | 有効にするかどうか。 |
+
+成功時は 0 を返します。
+
+## world_set_spawning
+
+選択したワールドのモブのスポーン設定をキューに追加します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 194 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `enabled` | `bool` | 有効にするかどうか。 |
+
+成功時は 0 を返します。
+
+## world_set_difficulty
+
+選択したワールドの難易度を設定します。 ティックバリアで適用します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 195 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `difficulty` | `i32` | 0 ピースフル、1 イージー、2 ノーマル、3 ハード。 |
+
+成功時は 0 を返します。
+
+## world_set_time
+
+選択したワールドのデフォルト時計を設定します。 ティックバリアで適用します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 196 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `ticks` | `i32` | 経過ティック数（0 以上）。 |
+
+成功時は 0 を返します。
+
+## world_set_weather
+
+選択したワールドの天候を設定します。 ティックバリアで適用します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 197 | 1.1 | global | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `weather` | `i32` | 0 晴れ、1 雨、2 雷雨。 |
+| `ticks` | `i32` | 期間（正のティック数）。 |
+
+成功時は 0 を返します。
+
+## world_snapshot
+
+空の動的 Anvil ワールドを永続保存してアンロードし、ティックスレッドの外で唯一のスナップショットを置き換えます。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。
+
+## world_rollback
+
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でスナップショットを復元します。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。
+
+## world_delete
+
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でワールドとスナップショットを削除します。`pending` の後は同じ呼び出しで結果を確認します。テンプレートは変更されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。

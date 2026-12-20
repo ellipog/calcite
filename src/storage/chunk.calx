@@ -974,6 +974,7 @@ pub struct RestStore {
     /// them and each referenced chunk's starts with all their pieces, was most of a tick's time
     /// with a player under ground among mineshafts.
     pub index: OpenHashMap<i64, StructureIndex> = OpenHashMap<i64, StructureIndex>()
+    pub index_gen: u64 = 1
     // Which rest each chunk's is, a number no rest kept before had, so a copy of its block
     // entities made for an earlier one is known to be of another (CAL-1748).
     serials: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
@@ -1033,6 +1034,7 @@ impl RestStore {
         if r.meta_ready {
             if let idx = r.cached_index.take() {
                 self.index.insert(k, idx)
+                self.index_gen += 1
             }
             if r.has_marks_cached {
                 self.marked_keys.insert(k)
@@ -1058,6 +1060,7 @@ impl RestStore {
             let index = StructureIndex.of(read_unnamed(r.bytes, mut scan, mut accounter)!)
             if not index.is_empty() {
                 self.index.insert(k, index)
+                self.index_gen += 1
             }
             if rest_has_marks(r.bytes, 0) {
                 self.marked_keys.insert(k)
@@ -1086,6 +1089,7 @@ impl RestStore {
         self.be_offs = OpenHashMap<i64, u32>()
         self.no_be_keys = OpenHashSet<i64>()
         self.index = OpenHashMap<i64, StructureIndex>()
+        self.index_gen += 1
         self.serials = OpenHashMap<i64, u64>()
     }
 
@@ -1096,7 +1100,9 @@ impl RestStore {
         self.marked_keys.remove(k)
         _ = self.be_offs.remove(k)
         self.no_be_keys.remove(k)
-        _ = self.index.remove(k)
+        if self.index.remove(k) != none {
+            self.index_gen += 1
+        }
         let start = usize.wrap(span >> 32)
         let len = usize.wrap(span & SPAN_LEN_MASK)
         let out = if span & SPAN_COMPRESSED != 0 {
@@ -1306,7 +1312,9 @@ impl RestStore {
         self.marked_keys.remove(k)
         _ = self.be_offs.remove(k)
         self.no_be_keys.remove(k)
-        _ = self.index.remove(k)
+        if self.index.remove(k) != none {
+            self.index_gen += 1
+        }
         _ = self.serials.remove(k)
         let span = self.spans.remove(k) else return
         self.loose += usize.wrap(span & SPAN_LEN_MASK)
@@ -2288,7 +2296,17 @@ impl ChunkData {
                     if sec_map.contains("biomes") {
                         match sec_map["biomes"] {
                             Tag.Compound(bm) => {
-                                if not bm.contains("palette") {
+                                if not validate_biome_container_tag(format, bm, 4096usize) {
+                                    return none
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if sec_map.contains("noise_biomes") {
+                        match sec_map["noise_biomes"] {
+                            Tag.Compound(nb) => {
+                                if not validate_biome_container_tag(format, nb, 64usize) {
                                     return none
                                 }
                             },
@@ -2332,17 +2350,20 @@ impl ChunkData {
                             if not has_poi {
                                 if pal_len > 1usize {
                                     let bits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
-                                    let per_long = usize.wrap(64 / bits)
-                                    let expected_longs = (4096usize + per_long - 1usize) / per_long
                                     if not bs_map.contains("data") {
                                         return none
                                     }
                                     match bs_map["data"] {
                                         Tag.LongArray(ls) => {
-                                            if ls.len() != expected_longs {
+                                            if not validate_packed_indices_longs(ls, bits, 4096usize, pal_len) {
                                                 return none
                                             }
                                         },
+                                        _ => return none,
+                                    }
+                                } else if bs_map.contains("data") {
+                                    match bs_map["data"] {
+                                        Tag.LongArray(_) => {},
                                         _ => return none,
                                     }
                                 }
@@ -2524,6 +2545,7 @@ impl ChunkData {
             var sy: i32 = 0
             var bs_off: usize? = none
             var bi_off: usize? = none
+            var nb_off: usize? = none
             loop {
                 if sat >= n {
                     return none
@@ -2589,6 +2611,17 @@ impl ChunkData {
                     if not safe_skip_payload(sk, bytes, mut sat, 3) {
                         return none
                     }
+                } else if eq_key(bytes, skstart, sklen, "noise_biomes") {
+                    if (sseen & 64u32) != 0u32 {
+                        return none
+                    }
+                    sseen |= 64u32
+                    if sk == 10u8 {
+                        nb_off = some(sat)
+                    }
+                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
+                        return none
+                    }
                 } else if eq_key(bytes, skstart, sklen, "block_states") {
                     if (sseen & 16u32) != 0u32 {
                         return none
@@ -2613,7 +2646,12 @@ impl ChunkData {
             let iu = usize.wrap(idx)
             listed[iu] = true
             if let bio = bi_off {
-                if not compound_has_key(bytes, bio, "palette") {
+                if not validate_biome_container_bytes(format, bytes, bio, 4096usize, mut cache) {
+                    return none
+                }
+            }
+            if let nb = nb_off {
+                if not validate_biome_container_bytes(format, bytes, nb, 64usize, mut cache) {
                     return none
                 }
             }
@@ -2621,13 +2659,12 @@ impl ChunkData {
                 placed[iu] = some(empty_sec.copy())
                 continue
             }
-            let (pal_len, has_poi, data_longs) = scan_proto_block_states(format, table, bytes, bso, mut cache) else return none
+            let (pal_len, has_poi, data_span) = scan_proto_block_states(format, table, bytes, bso, mut cache) else return none
             if not has_poi {
                 if pal_len > 1usize {
                     let bits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
-                    let per_long = usize.wrap(64 / bits)
-                    let expected_longs = (4096usize + per_long - 1usize) / per_long
-                    if data_longs != some(expected_longs) {
+                    let (data_off, data_len) = data_span else return none
+                    if not validate_packed_indices_bytes(bytes, data_off, data_len, bits, 4096usize, pal_len) {
                         return none
                     }
                 }
@@ -4791,9 +4828,123 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
     return some(SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: none, noise_broken: none })
 }
 
-fn compound_has_key(b: List<u8>, start: usize, want: str) -> bool {
+fn ceil_log2_proto(n: usize) -> i32 {
+    var bits = 0
+    var v = 1usize
+    while v < n {
+        bits += 1
+        v = v << 1usize
+    }
+    return bits
+}
+
+fn validate_packed_indices_longs(ls: List<i64>, bits: i32, entries: usize, pal_len: usize) -> bool {
+    if bits <= 0 or bits > 32 {
+        return false
+    }
+    let per_long = usize.wrap(64 / bits)
+    let expected_longs = (entries + per_long - 1usize) / per_long
+    if ls.len() != expected_longs {
+        return false
+    }
+    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
+        return true
+    }
+    let step = u64.wrap(bits)
+    let mask = (1u64 << step) - 1u64
+    let limit = u64(pal_len)
+    var slot = 0usize
+    for raw in ls {
+        var w = u64.wrap(raw)
+        var j = 0usize
+        while j < per_long and slot < entries {
+            if (w & mask) >= limit {
+                return false
+            }
+            w = w >> step
+            j += 1usize
+            slot += 1usize
+        }
+    }
+    return true
+}
+
+fn validate_packed_indices_bytes(b: List<u8>, data_off: usize, data_len: usize, bits: i32, entries: usize, pal_len: usize) -> bool {
+    if bits <= 0 or bits > 32 {
+        return false
+    }
+    let per_long = usize.wrap(64 / bits)
+    let expected_longs = (entries + per_long - 1usize) / per_long
+    if data_len != expected_longs {
+        return false
+    }
+    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
+        return true
+    }
+    let step = u64.wrap(bits)
+    let mask = (1u64 << step) - 1u64
+    let limit = u64(pal_len)
+    var slot = 0usize
+    var p = data_off
+    for _ in 0usize..expected_longs {
+        let hi = (u64(b[p]) << 56) | (u64(b[p + 1]) << 48) | (u64(b[p + 2]) << 40) | (u64(b[p + 3]) << 32)
+        let lo = (u64(b[p + 4]) << 24) | (u64(b[p + 5]) << 16) | (u64(b[p + 6]) << 8) | u64(b[p + 7])
+        var w = hi | lo
+        var j = 0usize
+        while j < per_long and slot < entries {
+            if (w & mask) >= limit {
+                return false
+            }
+            w = w >> step
+            j += 1usize
+            slot += 1usize
+        }
+        p += 8usize
+    }
+    return true
+}
+
+fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String, Tag>, entries: usize) -> bool {
+    if not fields.contains("palette") {
+        return false
+    }
+    var pal_len: usize = 0
+    match fields["palette"] {
+        Tag.List(pal_items) => {
+            pal_len = pal_items.len()
+            if pal_len == 0usize {
+                return false
+            }
+            for pe in pal_items {
+                match format.biomes.decode(pe) {
+                    ok(_) => {},
+                    err(_) => return false,
+                }
+            }
+        },
+        _ => return false,
+    }
+    if fields.contains("data") {
+        match fields["data"] {
+            Tag.LongArray(ls) => {
+                if pal_len > 1usize and not validate_packed_indices_longs(ls, ceil_log2_proto(pal_len), entries, pal_len) {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    } else if pal_len > 1usize {
+        return false
+    }
+    return true
+}
+
+fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, entries: usize, cache: mut LoadCache) -> bool {
     var at = start
     let n = b.len()
+    var seen: u32 = 0u32
+    var pal_len: usize = 0
+    var data_span: (usize, usize)? = none
     loop {
         if at >= n {
             return false
@@ -4801,7 +4952,7 @@ fn compound_has_key(b: List<u8>, start: usize, want: str) -> bool {
         let k = b[at]
         at += 1
         if k == 0u8 {
-            return false
+            break
         }
         let klen = rd_u16_safe(b, mut at) else return false
         if n - at < klen or not is_plain_ascii(b, at, klen) {
@@ -4809,22 +4960,78 @@ fn compound_has_key(b: List<u8>, start: usize, want: str) -> bool {
         }
         let kstart = at
         at += klen
-        if eq_key(b, kstart, klen, want) {
-            return true
-        }
-        if not safe_skip_payload(k, b, mut at, 4) {
+        if eq_key(b, kstart, klen, "palette") {
+            if (seen & 1u32) != 0u32 or k != 9u8 or n - at < 5 {
+                return false
+            }
+            seen |= 1u32
+            let ek = b[at]
+            let ec = rd_i32_at(b, at + 1)
+            at += 5
+            if ec <= 0 {
+                return false
+            }
+            pal_len = usize.wrap(ec)
+            if pal_len > n - at {
+                return false
+            }
+            if ek == 8u8 {
+                for _ in 0..pal_len {
+                    let slen = rd_u16_safe(b, mut at) else return false
+                    if n - at < slen {
+                        return false
+                    }
+                    let sstart = at
+                    at += slen
+                    if cache.biome_str(format, b, sstart, slen) == none {
+                        return false
+                    }
+                }
+            } else if ek == 10u8 {
+                for _ in 0..pal_len {
+                    let cstart = at
+                    if not safe_skip_payload(10u8, b, mut at, 5) {
+                        return false
+                    }
+                    if cache.biome_compound(format, b, cstart, at - cstart) == none {
+                        return false
+                    }
+                }
+            } else {
+                return false
+            }
+        } else if eq_key(b, kstart, klen, "data") {
+            if (seen & 2u32) != 0u32 or k != 12u8 {
+                return false
+            }
+            seen |= 2u32
+            let count = rd_i32_safe(b, mut at) else return false
+            if count < 0 or (n - at) / 8usize < usize.wrap(count) {
+                return false
+            }
+            data_span = some((at, usize.wrap(count)))
+            at += usize.wrap(count) * 8usize
+        } else if not safe_skip_payload(k, b, mut at, 4) {
             return false
         }
     }
+    if (seen & 1u32) == 0u32 {
+        return false
+    }
+    if pal_len == 1usize {
+        return true
+    }
+    let (data_off, data_len) = data_span else return false
+    return validate_packed_indices_bytes(b, data_off, data_len, ceil_log2_proto(pal_len), entries, pal_len)
 }
 
-fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>, start: usize, cache: mut LoadCache) -> (usize, bool, usize?)? {
+fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>, start: usize, cache: mut LoadCache) -> (usize, bool, (usize, usize)?)? {
     var at = start
     let n = b.len()
     var seen: u32 = 0u32
     var pal_len: usize = 0
     var has_poi = false
-    var data_longs: usize? = none
+    var data_span: (usize, usize)? = none
     loop {
         if at >= n {
             return none
@@ -4896,7 +5103,7 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
             if count < 0 or (n - at) / 8usize < usize.wrap(count) {
                 return none
             }
-            data_longs = some(usize.wrap(count))
+            data_span = some((at, usize.wrap(count)))
             at += usize.wrap(count) * 8usize
         } else if not safe_skip_payload(k, b, mut at, 4) {
             return none
@@ -4905,7 +5112,7 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
     if (seen & 1u32) == 0u32 {
         return none
     }
-    return some((pal_len, has_poi, data_longs))
+    return some((pal_len, has_poi, data_span))
 }
 
 fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>? {

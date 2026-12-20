@@ -5,9 +5,10 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { decide, decisions, publish, REASON_MAX, revoke, takeDown, utc, type Named, type ReleaseDetails } from '@/lib/store/admin';
+import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, utc, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
+import { listedCapabilities } from '@/lib/store/directory';
 import { number, size } from '@/lib/store/format';
-import { httpsUrl } from '@/lib/store/safe';
+import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { useStore } from '../context';
 import { Requirement, useAdmin } from './shell';
 
@@ -39,6 +40,7 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 	const targets = d.targets as Record<string, string>;
 	const badges = d.badges as Record<string, string>;
 	const capabilities = d.capabilities as Record<string, string>;
+	const listed = listedCapabilities(r.entry);
 	const ci = r.ci;
 	const yes = (v: boolean) => (v ? a.yes : a.no);
 	return (
@@ -79,12 +81,12 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 						{targets[t] ?? t}: {badges[b as string] ?? b}
 					</li>
 				))}
-				{r.entry.provenance_badge && <li>{badges[r.entry.provenance_badge] ?? r.entry.provenance_badge}</li>}
+				{r.entry.provenance_badge && <li>{badges[r.entry.provenance_badge] ?? directoryText(r.entry.provenance_badge)}</li>}
 			</ul>
 			<h3>{a.capabilities}</h3>
-			{r.entry.capabilities?.length ? (
+			{listed.length ? (
 				<ul>
-					{r.entry.capabilities.map((c) => (
+					{listed.map((c) => (
 						<li key={c}>
 							{capabilities[c] ?? c} <code>{c}</code>
 						</li>
@@ -94,7 +96,7 @@ export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route'
 				<p>{d.page.none}</p>
 			)}
 			<h3>{a.entry}</h3>
-			<pre>{JSON.stringify(r.entry, null, 2)}</pre>
+			<pre>{JSON.stringify(r.entry, (key, value) => (key === 'name' || key === 'provenance_badge') && typeof value === 'string' ? directoryText(value) : value, 2)}</pre>
 			{r.translations && (
 				<>
 					<h3>{d.studio.translations}</h3>
@@ -123,7 +125,7 @@ function ReviewForm({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<vo
 				...(feedback ? { feedback } : {}),
 			});
 			await onDone();
-			return fill(decision === 'approve' ? a.approved : a.rejected, { name: r.entry.name, version: r.version });
+			return fill(decision === 'approve' ? a.approved : a.rejected, { name: directoryText(r.entry.name), version: r.version });
 		});
 	};
 	return (
@@ -156,7 +158,7 @@ function ReleaseActions({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 	const { token, run } = useAdmin();
 	const [withdrawing, setWithdrawing] = useState<'revoke' | 'take_down' | null>(null);
 	const a = d.admin;
-	const names = { name: r.entry.name, version: r.version };
+	const names = { name: directoryText(r.entry.name), version: r.version };
 	const live = r.revoked_at === null;
 	const submit = (e: FormEvent<HTMLFormElement>) => {
 		e.preventDefault();
@@ -225,7 +227,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 		<details className="submission">
 			<summary>
 				<b>
-					{r.entry.name} v{r.version}
+					{directoryText(r.entry.name)} v{r.version}
 				</b>{' '}
 				<small>{a.states[r.state] ?? r.state}</small>
 			</summary>
@@ -294,16 +296,61 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 	);
 }
 
+function MediaReview({ media, onDone }: { media: PendingMedia; onDone: () => Promise<void> }) {
+	const { d } = useStore();
+	const { token, run } = useAdmin();
+	const [reason, setReason] = useState('');
+	const a = d.admin;
+	const src = imageSrc(media.url);
+	const kind = d.studio[media.kind];
+	const submit = (e: FormEvent<HTMLFormElement>) => {
+		e.preventDefault();
+		const submitter = (e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+		const decision = submitter?.value === 'reject' ? 'reject' : 'approve';
+		void run(async () => {
+			await decideMedia(token, media, decision, decision === 'reject' ? reason.trim() : undefined);
+			await onDone();
+			return a.states[decision === 'reject' ? 'rejected' : 'approved'];
+		});
+	};
+	return (
+		<article className="submission">
+			<h3>{media.id} · {kind}</h3>
+			{src && (media.kind === 'trailer' ? (
+				<video className="review-media" src={src} controls preload="metadata" aria-label={kind} />
+			) : (
+				// eslint-disable-next-line @next/next/no-img-element
+				<img className="review-media" src={src} alt={media.alt || kind} />
+			))}
+			<form onSubmit={submit}>
+				<label>
+					{a.reason}
+					<textarea value={reason} maxLength={REASON_MAX} onChange={(e) => setReason(e.target.value)} />
+				</label>
+				<div className="form-actions">
+					<button className="action" value="approve">{a.approve}</button>
+					<button className="btn" value="reject" disabled={!reason.trim()}>{a.reject}</button>
+				</div>
+			</form>
+		</article>
+	);
+}
+
 export function Reviews() {
 	const { d } = useStore();
 	const { pending, reloadPending, version, fail } = useAdmin();
 	const [decided, setDecided] = useState<ReleaseDetails[] | null>(null);
+	const [media, setMedia] = useState<PendingMedia[] | null>(null);
 	const a = d.admin;
 
 	useEffect(() => {
 		let live = true;
 		decisions().then(
 			(x) => live && setDecided(x),
+			(e: unknown) => live && fail(e),
+		);
+		pendingMedia().then(
+			(x) => live && setMedia(x),
 			(e: unknown) => live && fail(e),
 		);
 		return () => {
@@ -315,6 +362,7 @@ export function Reviews() {
 		const [, x] = await Promise.all([reloadPending(), decisions()]);
 		setDecided(x);
 	};
+	const onMediaDone = async () => setMedia(await pendingMedia());
 
 	return (
 		<div className="admin-columns">
@@ -326,6 +374,10 @@ export function Reviews() {
 			<section>
 				<h2>{a.recent}</h2>
 				{decided && (decided.length ? decided.map((r) => <Release key={r.sha256} r={r} onDone={onDone} />) : <small>{a.noReleases}</small>)}
+			</section>
+			<section>
+				<h2>{a.mediaReview}</h2>
+				{media && (media.length ? media.map((m) => <MediaReview key={`${m.id}/${m.sha256}`} media={m} onDone={onMediaDone} />) : <small>{a.noMedia}</small>)}
 			</section>
 		</div>
 	);

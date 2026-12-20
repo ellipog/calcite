@@ -2,6 +2,8 @@
 /// large dripstone, and geodes, read as their codecs read them and placed as 26.3 places them.
 module worldgen.caves
 
+import worldgen.caves_fast.{geode_classify_box_direct, geode_pack_active, geode_row}
+
 import json.tree.{Member, as_string}
 import math.mth.{SinTable}
 import pack.data.{Data}
@@ -872,7 +874,8 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
     var pz = List<i32>()
     var offsets = List<i32>()
     let count = try g.points.sample(mut rand)
-    var seeded = AnyRandom.Legacy(LegacyRandom.new(r.seed))
+    // From the world's seed, or with `seed-protection` the geode's own from the key (D2491).
+    var seeded = AnyRandom.Legacy(LegacyRandom.new(r.placed_seed("geode", x, y, z)))
     let noise = parity(-4, [1.0]).create(mut seeded)
     let adjustment = f64(count) / f64(g.wall.max())
     let inner_air = 1.0 / g.filling_layer.sqrt()
@@ -947,221 +950,346 @@ pub fn place_geode<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: 
     var yz2_s: [f64; 16] = [0.0; 16]
     let row_n = usize.wrap((hi - lo + 1).max(0))
     let use_row_batch = use_stack_pts and can_bound and row_n <= 64
-    let batch_fill = use_row_batch and ps.is_noise_provider(g.filling)
-    let batch_inner = use_row_batch and ps.is_noise_provider(g.inner)
-    let batch_mid = use_row_batch and ps.is_noise_provider(g.middle)
-    let batch_out = use_row_batch and ps.is_noise_provider(g.outer)
-    let any_prov_batch = batch_fill or batch_inner or batch_mid or batch_out
-    var row_mask: [u8; 64] = [0u8; 64]
-    var row_noise: [f32; 64] = [0.0f32; 64]
-    var row_inv: [f64; 1024] = [0.0; 1024]
-    var row_shell: [f64; 64] = [0.0; 64]
-    var row_noff: [f64; 64] = [0.0; 64]
-    var row_kind: [u8; 64] = [0u8; 64]
-    var fill_mask: [u8; 64] = [0u8; 64]
-    var in_mask: [u8; 64] = [0u8; 64]
-    var mid_mask: [u8; 64] = [0u8; 64]
-    var out_mask: [u8; 64] = [0u8; 64]
-    var fill_st: [u32; 64] = [0u32; 64]
-    var in_st: [u32; 64] = [0u32; 64]
-    var mid_st: [u32; 64] = [0u32; 64]
-    var out_st: [u32; 64] = [0u32; 64]
-    for bz in z + lo..z + hi + 1 {
-        for by in y + lo..y + hi + 1 {
-            if use_stack_pts {
-                var min_yz2 = f64.INFINITY
-                for i in 0..n_pts {
-                    let ddy = f64(by - py_s[i])
-                    let ddz = f64(bz - pz_s[i])
-                    let v = ddy * ddy + ddz * ddz + off_s[i]
-                    yz2_s[i] = v
-                    if v < min_yz2 {
-                        min_yz2 = v
-                    }
-                }
-                if can_bound and min_yz2 > coarse_d2 {
-                    continue
-                }
+    var box_done = false
+    if use_row_batch and n_pts > 0usize {
+        var bx0 = x + lo
+        var bx1 = x + hi
+        var by0 = y + lo
+        var by1 = y + hi
+        var bz0 = z + lo
+        var bz1 = z + hi
+        if coarse_d2.is_finite() {
+            var min_px = px_s[0]
+            var max_px = px_s[0]
+            var min_py = py_s[0]
+            var max_py = py_s[0]
+            var min_pz = pz_s[0]
+            var max_pz = pz_s[0]
+            for i in 1..n_pts {
+                if px_s[i] < min_px { min_px = px_s[i] }
+                if px_s[i] > max_px { max_px = px_s[i] }
+                if py_s[i] < min_py { min_py = py_s[i] }
+                if py_s[i] > max_py { max_py = py_s[i] }
+                if pz_s[i] < min_pz { min_pz = pz_s[i] }
+                if pz_s[i] > max_pz { max_pz = pz_s[i] }
             }
-            var did_fill = false
-            var did_in = false
-            var did_mid = false
-            var did_out = false
-            if use_row_batch {
-                var any_cand = false
-                for xi in 0..row_n {
-                    let bx = x + lo + i32.wrap(xi)
-                    var min_d2 = f64.INFINITY
-                    for i in 0..n_pts {
-                        let ddx = f64(bx - px_s[i])
-                        let d2 = ddx * ddx + yz2_s[i]
-                        if d2 < min_d2 {
-                            min_d2 = d2
+            let max_r = i32.saturate(coarse_d2.sqrt()) + 1
+            bx0 = bx0.max(min_px - max_r)
+            bx1 = bx1.min(max_px + max_r)
+            by0 = by0.max(min_py - max_r)
+            by1 = by1.min(max_py + max_r)
+            bz0 = bz0.max(min_pz - max_r)
+            bz1 = bz1.min(max_pz + max_r)
+        }
+        let bnx = bx1 - bx0 + 1
+        let bny = by1 - by0 + 1
+        let bnz = bz1 - bz0 + 1
+        if bnx <= 0 or bny <= 0 or bnz <= 0 {
+            box_done = true
+        } else if bnx <= 64 and bny <= 64 and bnz <= 64 {
+            let total = usize.wrap(bnx) * usize.wrap(bny) * usize.wrap(bnz)
+            if total <= 98304usize {
+                box_done = true
+                var vol_noise: List<f32> = [0.0f32; total]
+                noise.eval_vol_unmasked(bx0, by0, bz0, bnx, bny, bnz, 1.0, mut vol_noise)
+                var vol_kind: List<u8> = [0u8; total]
+                var cnts = [0, 0, 0, 0]
+                var bnds = [0, 0, 0, 0, 0, 0]
+                let n_act_i = unsafe {
+                    geode_classify_box_direct(
+                        bx0, by0, bz0, bnx, bny, bnz,
+                        px_s.as_ptr(), py_s.as_ptr(), pz_s.as_ptr(), off_s.as_ptr(), n_pts,
+                        g.noise_multiplier, outer_crust, inner_crust, innermost, inner_air,
+                        vol_noise.as_ptr(), vol_kind.as_mut_ptr(),
+                        cnts.as_mut_ptr(), bnds.as_mut_ptr()
+                    )
+                }
+                if n_act_i > 0 {
+                    let n_act = usize.wrap(n_act_i)
+                    var act_x: List<i32> = [0; n_act]
+                    var act_y: List<i32> = [0; n_act]
+                    var act_z: List<i32> = [0; n_act]
+                    var act_kind: List<u8> = [0u8; n_act]
+                    var act_noff: List<f64> = [0.0; n_act]
+                    unsafe {
+                        geode_pack_active(
+                            bx0, by0, bz0, bnx, bny, bnds.as_ptr(),
+                            vol_kind.as_ptr(), vol_noise.as_ptr(), g.noise_multiplier,
+                            act_x.as_mut_ptr(), act_y.as_mut_ptr(), act_z.as_mut_ptr(),
+                            act_kind.as_mut_ptr(), act_noff.as_mut_ptr()
+                        )
+                    }
+                    var act_st: List<u32> = [0u32; n_act]
+                    let did_vf = cnts[0] >= 1 and ps.is_noise_provider(g.filling) and ps.pts_noise(g.filling, act_x, act_y, act_z, act_kind, 1u8, n_act, mut act_st)
+                    let did_vi = cnts[1] >= 1 and ps.is_noise_provider(g.inner) and ps.pts_noise(g.inner, act_x, act_y, act_z, act_kind, 3u8, n_act, mut act_st)
+                    let did_vm = cnts[2] >= 1 and ps.is_noise_provider(g.middle) and ps.pts_noise(g.middle, act_x, act_y, act_z, act_kind, 4u8, n_act, mut act_st)
+                    let did_vo = cnts[3] >= 1 and ps.is_noise_provider(g.outer) and ps.pts_noise(g.outer, act_x, act_y, act_z, act_kind, 5u8, n_act, mut act_st)
+                    for ai in 0..n_act {
+                        let bx = act_x[ai]
+                        let by = act_y[ai]
+                        let bz = act_z[ai]
+                        let kind = act_kind[ai]
+                        if kind == 1u8 {
+                            let s = if did_vf { act_st[ai] } else { try get_state(e, ps, r, mut rand, g.filling, bx, by, bz) }
+                            try safe_set(f, mut r, g, bx, by, bz, s)
+                            continue
+                        }
+                        let noise_offset = act_noff[ai]
+                        var crack_sum = 0.0
+                        for i in 0..cx.len() {
+                            let ddx = f64(bx - cx[i])
+                            let ddy = f64(by - cy[i])
+                            let ddz = f64(bz - cz[i])
+                            crack_sum += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(g.crack_offset)).sqrt() + noise_offset
+                        }
+                        if crack and crack_sum >= crack_size {
+                            try safe_set(f, mut r, g, bx, by, bz, f.ids.air_state)
+                            for d in 0..6 {
+                                let ax = bx + step_x(d)
+                                let ay = by + step_y(d)
+                                let az = bz + step_z(d)
+                                let fluid = f.fluid(try r.state(f, ax, ay, az))
+                                if fluid != EMPTY_FLUID {
+                                    r.schedule_fluid(fluid, ax, ay, az)
+                                }
+                            }
+                        } else if kind == 3u8 {
+                            let alternate = f64(rand.next_float()) < g.alternate_chance
+                            let s = if not alternate and did_vi {
+                                act_st[ai]
+                            } else {
+                                try get_state(e, ps, r, mut rand, if alternate { g.alternate } else { g.inner }, bx, by, bz)
+                            }
+                            try safe_set(f, mut r, g, bx, by, bz, s)
+                            if (not g.require_alternate or alternate) and f64(rand.next_float()) < g.potential_chance {
+                                potential.push(bx)
+                                potential.push(by)
+                                potential.push(bz)
+                            }
+                        } else if kind == 4u8 {
+                            let s = if did_vm { act_st[ai] } else { try get_state(e, ps, r, mut rand, g.middle, bx, by, bz) }
+                            try safe_set(f, mut r, g, bx, by, bz, s)
+                        } else {
+                            let s = if did_vo { act_st[ai] } else { try get_state(e, ps, r, mut rand, g.outer, bx, by, bz) }
+                            try safe_set(f, mut r, g, bx, by, bz, s)
                         }
                     }
-                    if min_d2 > coarse_d2 {
-                        row_mask[xi] = 0u8
-                        continue
-                    }
-                    var base_shell = 0.0
-                    let rbase = xi * 16usize
+                }
+            }
+        }
+    }
+    if not box_done {
+        let batch_fill = use_row_batch and ps.is_noise_provider(g.filling)
+        let batch_inner = use_row_batch and ps.is_noise_provider(g.inner)
+        let batch_mid = use_row_batch and ps.is_noise_provider(g.middle)
+        let batch_out = use_row_batch and ps.is_noise_provider(g.outer)
+        let any_prov_batch = batch_fill or batch_inner or batch_mid or batch_out
+        var row_mask: [u8; 64] = [0u8; 64]
+        var row_interior: [u8; 64] = [0u8; 64]
+        var row_noise: [f32; 64] = [0.0f32; 64]
+        var row_inv: [f64; 1024] = [0.0; 1024]
+        var row_shell: [f64; 64] = [0.0; 64]
+        var row_noff: [f64; 64] = [0.0; 64]
+        var row_kind: [u8; 64] = [0u8; 64]
+        var fill_mask: [u8; 64] = [0u8; 64]
+        var in_mask: [u8; 64] = [0u8; 64]
+        var mid_mask: [u8; 64] = [0u8; 64]
+        var out_mask: [u8; 64] = [0u8; 64]
+        var fill_st: [u32; 64] = [0u32; 64]
+        var in_st: [u32; 64] = [0u32; 64]
+        var mid_st: [u32; 64] = [0u32; 64]
+        var out_st: [u32; 64] = [0u32; 64]
+        for bz in z + lo..z + hi + 1 {
+            for by in y + lo..y + hi + 1 {
+                if use_stack_pts {
+                    var min_yz2 = f64.INFINITY
                     for i in 0..n_pts {
-                        let ddx = f64(bx - px_s[i])
-                        let inv = 1.0 / (ddx * ddx + yz2_s[i]).sqrt()
-                        row_inv[rbase + i] = inv
-                        base_shell += inv
+                        let ddy = f64(by - py_s[i])
+                        let ddz = f64(bz - pz_s[i])
+                        let v = ddy * ddy + ddz * ddz + off_s[i]
+                        yz2_s[i] = v
+                        if v < min_yz2 {
+                            min_yz2 = v
+                        }
                     }
-                    if base_shell + noise_margin < outer_crust {
-                        row_mask[xi] = 0u8
+                    if can_bound and min_yz2 > coarse_d2 {
                         continue
                     }
-                    row_mask[xi] = 1u8
-                    any_cand = true
                 }
-                if not any_cand {
-                    continue
+                var did_fill = false
+                var did_in = false
+                var did_mid = false
+                var did_out = false
+                if use_row_batch {
+                    let rflags = unsafe {
+                        geode_row(
+                            x + lo, row_n, px_s.as_ptr(), yz2_s.as_ptr(), n_pts,
+                            coarse_d2, noise_margin, outer_crust, inner_air,
+                            row_mask.as_mut_ptr(), row_interior.as_mut_ptr(), row_inv.as_mut_ptr()
+                        )
+                    }
+                    let any_cand = (rflags & 1) != 0
+                    let any_interior = (rflags & 2) != 0
+                    if not any_cand and not any_interior {
+                        continue
+                    }
+                    if any_cand {
+                        noise.eval_row_x_masked(x + lo, by, bz, 1.0, row_mask, row_n, mut row_noise)
+                    }
+                    if any_prov_batch {
+                        var n_fill: usize = 0
+                        var n_in: usize = 0
+                        var n_mid: usize = 0
+                        var n_out: usize = 0
+                        for xi in 0..row_n {
+                            row_kind[xi] = 0u8
+                            fill_mask[xi] = 0u8
+                            in_mask[xi] = 0u8
+                            mid_mask[xi] = 0u8
+                            out_mask[xi] = 0u8
+                            if row_interior[xi] != 0u8 {
+                                row_kind[xi] = 1u8
+                                if batch_fill {
+                                    fill_mask[xi] = 1u8
+                                    n_fill += 1
+                                }
+                                continue
+                            }
+                            if row_mask[xi] == 0u8 {
+                                continue
+                            }
+                            let noff = f64(row_noise[xi]) * g.noise_multiplier
+                            var sh = 0.0
+                            let rbase = xi * 16usize
+                            for i in 0..n_pts {
+                                sh += row_inv[rbase + i] + noff
+                            }
+                            row_shell[xi] = sh
+                            row_noff[xi] = noff
+                            if sh < outer_crust {
+                                continue
+                            }
+                            if sh >= inner_air {
+                                row_kind[xi] = 1u8
+                                if batch_fill {
+                                    fill_mask[xi] = 1u8
+                                    n_fill += 1
+                                }
+                            } else if sh >= innermost {
+                                row_kind[xi] = 3u8
+                                if batch_inner {
+                                    in_mask[xi] = 1u8
+                                    n_in += 1
+                                }
+                            } else if sh >= inner_crust {
+                                row_kind[xi] = 4u8
+                                if batch_mid {
+                                    mid_mask[xi] = 1u8
+                                    n_mid += 1
+                                }
+                            } else {
+                                row_kind[xi] = 5u8
+                                if batch_out {
+                                    out_mask[xi] = 1u8
+                                    n_out += 1
+                                }
+                            }
+                        }
+                        if n_fill >= 2usize {
+                            did_fill = ps.row_x_noise(g.filling, x + lo, by, bz, fill_mask, row_n, mut fill_st)
+                        }
+                        if n_in >= 2usize {
+                            did_in = ps.row_x_noise(g.inner, x + lo, by, bz, in_mask, row_n, mut in_st)
+                        }
+                        if n_mid >= 2usize {
+                            did_mid = ps.row_x_noise(g.middle, x + lo, by, bz, mid_mask, row_n, mut mid_st)
+                        }
+                        if n_out >= 2usize {
+                            did_out = ps.row_x_noise(g.outer, x + lo, by, bz, out_mask, row_n, mut out_st)
+                        }
+                    }
                 }
-                noise.eval_row_x_masked(x + lo, by, bz, 1.0, row_mask, row_n, mut row_noise)
-                if any_prov_batch {
-                    var n_fill: usize = 0
-                    var n_in: usize = 0
-                    var n_mid: usize = 0
-                    var n_out: usize = 0
-                    for xi in 0..row_n {
-                        row_kind[xi] = 0u8
-                        fill_mask[xi] = 0u8
-                        in_mask[xi] = 0u8
-                        mid_mask[xi] = 0u8
-                        out_mask[xi] = 0u8
+                for xi in 0..row_n {
+                    let bx = x + lo + i32.wrap(xi)
+                    var noise_offset = 0.0
+                    var shell = 0.0
+                    if use_row_batch {
+                        if row_interior[xi] != 0u8 {
+                            let s = if did_fill { fill_st[xi] } else { try get_state(e, ps, r, mut rand, g.filling, bx, by, bz) }
+                            try safe_set(f, mut r, g, bx, by, bz, s)
+                            continue
+                        }
                         if row_mask[xi] == 0u8 {
                             continue
                         }
-                        let noff = f64(row_noise[xi]) * g.noise_multiplier
-                        var sh = 0.0
-                        let rbase = xi * 16usize
-                        for i in 0..n_pts {
-                            sh += row_inv[rbase + i] + noff
-                        }
-                        row_shell[xi] = sh
-                        row_noff[xi] = noff
-                        if sh < outer_crust {
-                            continue
-                        }
-                        if sh >= inner_air {
-                            row_kind[xi] = 1u8
-                            if batch_fill {
-                                fill_mask[xi] = 1u8
-                                n_fill += 1
+                        if any_prov_batch {
+                            if row_kind[xi] == 0u8 {
+                                continue
                             }
-                        } else if sh >= innermost {
-                            row_kind[xi] = 3u8
-                            if batch_inner {
-                                in_mask[xi] = 1u8
-                                n_in += 1
-                            }
-                        } else if sh >= inner_crust {
-                            row_kind[xi] = 4u8
-                            if batch_mid {
-                                mid_mask[xi] = 1u8
-                                n_mid += 1
-                            }
+                            noise_offset = row_noff[xi]
+                            shell = row_shell[xi]
                         } else {
-                            row_kind[xi] = 5u8
-                            if batch_out {
-                                out_mask[xi] = 1u8
-                                n_out += 1
+                            noise_offset = f64(row_noise[xi]) * g.noise_multiplier
+                            let rbase = xi * 16usize
+                            for i in 0..n_pts {
+                                shell += row_inv[rbase + i] + noise_offset
                             }
                         }
+                    } else {
+                        noise_offset = f64(noise.get(f64(bx), f64(by), f64(bz))) * g.noise_multiplier
+                        for i in 0..n_pts {
+                            let ddx = f64(bx - px[i])
+                            let ddy = f64(by - py[i])
+                            let ddz = f64(bz - pz[i])
+                            shell += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(offsets[i])).sqrt() + noise_offset
+                        }
                     }
-                    if n_fill >= 2usize {
-                        did_fill = ps.row_x_noise(g.filling, x + lo, by, bz, fill_mask, row_n, mut fill_st)
-                    }
-                    if n_in >= 2usize {
-                        did_in = ps.row_x_noise(g.inner, x + lo, by, bz, in_mask, row_n, mut in_st)
-                    }
-                    if n_mid >= 2usize {
-                        did_mid = ps.row_x_noise(g.middle, x + lo, by, bz, mid_mask, row_n, mut mid_st)
-                    }
-                    if n_out >= 2usize {
-                        did_out = ps.row_x_noise(g.outer, x + lo, by, bz, out_mask, row_n, mut out_st)
-                    }
-                }
-            }
-            for xi in 0..row_n {
-                let bx = x + lo + i32.wrap(xi)
-                var noise_offset = 0.0
-                var shell = 0.0
-                if use_row_batch {
-                    if row_mask[xi] == 0u8 {
+                    if shell < outer_crust {
                         continue
                     }
-                    if any_prov_batch {
-                        if row_kind[xi] == 0u8 {
-                            continue
+                    if shell >= inner_air {
+                        let s = if did_fill { fill_st[xi] } else { try get_state(e, ps, r, mut rand, g.filling, bx, by, bz) }
+                        try safe_set(f, mut r, g, bx, by, bz, s)
+                        continue
+                    }
+                    var crack_sum = 0.0
+                    for i in 0..cx.len() {
+                        let ddx = f64(bx - cx[i])
+                        let ddy = f64(by - cy[i])
+                        let ddz = f64(bz - cz[i])
+                        crack_sum += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(g.crack_offset)).sqrt() + noise_offset
+                    }
+                    if crack and crack_sum >= crack_size {
+                        try safe_set(f, mut r, g, bx, by, bz, f.ids.air_state)
+                        for d in 0..6 {
+                            let ax = bx + step_x(d)
+                            let ay = by + step_y(d)
+                            let az = bz + step_z(d)
+                            let fluid = f.fluid(try r.state(f, ax, ay, az))
+                            if fluid != EMPTY_FLUID {
+                                r.schedule_fluid(fluid, ax, ay, az)
+                            }
                         }
-                        noise_offset = row_noff[xi]
-                        shell = row_shell[xi]
-                    } else {
-                        noise_offset = f64(row_noise[xi]) * g.noise_multiplier
-                        let rbase = xi * 16usize
-                        for i in 0..n_pts {
-                            shell += row_inv[rbase + i] + noise_offset
+                    } else if shell >= innermost {
+                        let alternate = f64(rand.next_float()) < g.alternate_chance
+                        let s = if not alternate and did_in {
+                            in_st[xi]
+                        } else {
+                            try get_state(e, ps, r, mut rand, if alternate { g.alternate } else { g.inner }, bx, by, bz)
                         }
-                    }
-                } else {
-                    noise_offset = f64(noise.get(f64(bx), f64(by), f64(bz))) * g.noise_multiplier
-                    for i in 0..n_pts {
-                        let ddx = f64(bx - px[i])
-                        let ddy = f64(by - py[i])
-                        let ddz = f64(bz - pz[i])
-                        shell += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(offsets[i])).sqrt() + noise_offset
-                    }
-                }
-                if shell < outer_crust {
-                    continue
-                }
-                if shell >= inner_air {
-                    let s = if did_fill { fill_st[xi] } else { try get_state(e, ps, r, mut rand, g.filling, bx, by, bz) }
-                    try safe_set(f, mut r, g, bx, by, bz, s)
-                    continue
-                }
-                var crack_sum = 0.0
-                for i in 0..cx.len() {
-                    let ddx = f64(bx - cx[i])
-                    let ddy = f64(by - cy[i])
-                    let ddz = f64(bz - cz[i])
-                    crack_sum += 1.0 / (ddx * ddx + ddy * ddy + ddz * ddz + f64(g.crack_offset)).sqrt() + noise_offset
-                }
-                if crack and crack_sum >= crack_size {
-                    try safe_set(f, mut r, g, bx, by, bz, f.ids.air_state)
-                    for d in 0..6 {
-                        let ax = bx + step_x(d)
-                        let ay = by + step_y(d)
-                        let az = bz + step_z(d)
-                        let fluid = f.fluid(try r.state(f, ax, ay, az))
-                        if fluid != EMPTY_FLUID {
-                            r.schedule_fluid(fluid, ax, ay, az)
+                        try safe_set(f, mut r, g, bx, by, bz, s)
+                        if (not g.require_alternate or alternate) and f64(rand.next_float()) < g.potential_chance {
+                            potential.push(bx)
+                            potential.push(by)
+                            potential.push(bz)
                         }
+                    } else if shell >= inner_crust {
+                        let s = if did_mid { mid_st[xi] } else { try get_state(e, ps, r, mut rand, g.middle, bx, by, bz) }
+                        try safe_set(f, mut r, g, bx, by, bz, s)
+                    } else if shell >= outer_crust {
+                        let s = if did_out { out_st[xi] } else { try get_state(e, ps, r, mut rand, g.outer, bx, by, bz) }
+                        try safe_set(f, mut r, g, bx, by, bz, s)
                     }
-                } else if shell >= innermost {
-                    let alternate = f64(rand.next_float()) < g.alternate_chance
-                    let s = if not alternate and did_in {
-                        in_st[xi]
-                    } else {
-                        try get_state(e, ps, r, mut rand, if alternate { g.alternate } else { g.inner }, bx, by, bz)
-                    }
-                    try safe_set(f, mut r, g, bx, by, bz, s)
-                    if (not g.require_alternate or alternate) and f64(rand.next_float()) < g.potential_chance {
-                        potential.push(bx)
-                        potential.push(by)
-                        potential.push(bz)
-                    }
-                } else if shell >= inner_crust {
-                    let s = if did_mid { mid_st[xi] } else { try get_state(e, ps, r, mut rand, g.middle, bx, by, bz) }
-                    try safe_set(f, mut r, g, bx, by, bz, s)
-                } else if shell >= outer_crust {
-                    let s = if did_out { out_st[xi] } else { try get_state(e, ps, r, mut rand, g.outer, bx, by, bz) }
-                    try safe_set(f, mut r, g, bx, by, bz, s)
                 }
             }
         }

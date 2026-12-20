@@ -1,5 +1,9 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
+import { profileText, profileNumbers } from './i18n/profile';
+import type { Locale } from './i18n/config';
+import { t as tpl } from './i18n/client-en';
+
 export const PHASE_ORDER = [
 	'entities',
 	'block_entities',
@@ -96,6 +100,9 @@ export interface ProfileSummary {
 	plugin_ns?: number;
 	plugin_share?: number;
 	plugin_between_ns?: number;
+	xray_ns?: number;
+	xray_share?: number;
+	xray_off_tick_ns?: number;
 }
 
 export interface ProfilePhase {
@@ -183,6 +190,41 @@ export interface ProfileSpike {
 	plugin_top_ns?: number;
 	handler?: string;
 	handler_ns?: number;
+	xray_ns?: number;
+	xray_part?: string;
+	xray_part_ns?: number;
+}
+
+/** Where an anti-xray part runs: only `tick` holds up a tick. */
+export type XrayWhere = 'tick' | 'ray_threads' | 'chunk_writers';
+
+export interface ProfileXrayPart {
+	id: string;
+	label: string;
+	where: XrayWhere;
+	total_ns: number;
+	ms_per_tick: number;
+	ticks: number;
+	max_ns: number;
+}
+
+/** The profile's `hide_ores` section: totals, counts and memory, never a player. */
+export interface ProfileXray {
+	on: boolean;
+	mode: string;
+	layers: string;
+	ticks: number;
+	tick_ns: number;
+	tick_ms_per_tick: number;
+	tick_share: number;
+	tick_max_ns: number;
+	ray_threads_ns: number;
+	ray_threads_ms_per_tick: number;
+	chunk_writers_ns: number;
+	chunk_writers_ms_per_tick: number;
+	parts: ProfileXrayPart[];
+	counts: Record<string, number>;
+	memory: Record<string, number>;
 }
 
 interface ProfilePluginStats {
@@ -233,6 +275,7 @@ export interface CalciteProfile {
 	ticks: ProfileTick[];
 	spikes: ProfileSpike[];
 	plugins?: ProfilePlugin[];
+	hide_ores?: ProfileXray;
 }
 
 export type ProfileMode = 'ephemeral' | 'shared' | 'local';
@@ -387,9 +430,10 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			flags: Math.floor(num(sp.flags)) & 0xff,
 			dominant: str(sp.dominant, 'other', 48),
 			p: sanitizePhasesArr(sp.p),
-			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns']),
+			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns', 'xray_ns', 'xray_part_ns']),
 			...(typeof sp.plugin === 'string' && { plugin: str(sp.plugin, '', 128) }),
 			...(typeof sp.handler === 'string' && { handler: str(sp.handler, '', 128) }),
+			...(typeof sp.xray_part === 'string' && { xray_part: str(sp.xray_part, '', 48) }),
 		}));
 
 	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
@@ -413,6 +457,9 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		: undefined;
 	const pluginSummary = optionalNumbers(sum, ['plugin_ns', 'plugin_share', 'plugin_between_ns']);
 	if (pluginSummary.plugin_share !== undefined) pluginSummary.plugin_share = Math.min(100, pluginSummary.plugin_share);
+	const xraySummary = optionalNumbers(sum, ['xray_ns', 'xray_share', 'xray_off_tick_ns']);
+	if (xraySummary.xray_share !== undefined) xraySummary.xray_share = Math.min(100, xraySummary.xray_share);
+	const antiXray = isObj(raw.hide_ores) ? sanitizeXray(raw.hide_ores) : undefined;
 
 	return {
 		format: 'calcite-profile',
@@ -458,6 +505,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			spike_threshold_ms: Math.max(1, num(sum.spike_threshold_ms, 50)),
 			total_work_ns: Math.max(0, num(sum.total_work_ns)),
 			...pluginSummary,
+			...xraySummary,
 		},
 		phases,
 		tree: sanitizeTree(raw.tree),
@@ -477,6 +525,47 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		ticks,
 		spikes,
 		...(plugins && { plugins }),
+		...(antiXray && { hide_ores: antiXray }),
+	};
+}
+
+const XRAY_WHERE: readonly XrayWhere[] = ['tick', 'ray_threads', 'chunk_writers'];
+
+// Its numbers' names kept to short words, at most 64 of them, so a made-up file can't grow it.
+function xrayNumbers(raw: unknown): Record<string, number> {
+	const out: Record<string, number> = {};
+	if (!isObj(raw)) return out;
+	for (const [key, value] of Object.entries(raw).slice(0, 64)) {
+		if (/^[a-z_]{1,48}$/.test(key) && typeof value === 'number' && Number.isFinite(value)) out[key] = Math.max(0, value);
+	}
+	return out;
+}
+
+function sanitizeXray(raw: Record<string, unknown>): ProfileXray {
+	return {
+		on: raw.on === true,
+		mode: str(raw.mode, 'off', 16),
+		layers: str(raw.layers, '', 200),
+		ticks: Math.max(0, Math.floor(num(raw.ticks))),
+		tick_ns: Math.max(0, num(raw.tick_ns)),
+		tick_ms_per_tick: Math.max(0, num(raw.tick_ms_per_tick)),
+		tick_share: Math.max(0, Math.min(100, num(raw.tick_share))),
+		tick_max_ns: Math.max(0, num(raw.tick_max_ns)),
+		ray_threads_ns: Math.max(0, num(raw.ray_threads_ns)),
+		ray_threads_ms_per_tick: Math.max(0, num(raw.ray_threads_ms_per_tick)),
+		chunk_writers_ns: Math.max(0, num(raw.chunk_writers_ns)),
+		chunk_writers_ms_per_tick: Math.max(0, num(raw.chunk_writers_ms_per_tick)),
+		parts: (Array.isArray(raw.parts) ? raw.parts.slice(0, 32) : []).filter(isObj).map((p) => ({
+			id: str(p.id, 'other', 48),
+			label: str(p.label, '', 128),
+			where: XRAY_WHERE.includes(p.where as XrayWhere) ? p.where as XrayWhere : 'tick',
+			total_ns: Math.max(0, num(p.total_ns)),
+			ms_per_tick: Math.max(0, num(p.ms_per_tick)),
+			ticks: Math.max(0, Math.floor(num(p.ticks))),
+			max_ns: Math.max(0, num(p.max_ns)),
+		})),
+		counts: xrayNumbers(raw.counts),
+		memory: xrayNumbers(raw.memory),
 	};
 }
 
@@ -484,23 +573,30 @@ export function shortId(id: string): string {
 	return id.startsWith('minecraft:') ? id.slice('minecraft:'.length) : id;
 }
 
-export function fmtMs(ns: number): string {
+export function fmtMs(ns: number, locale: Locale = 'en'): string {
+	const { fixed } = profileNumbers(locale);
 	const ms = ns / 1e6;
-	if (ms >= 100) return `${ms.toFixed(1)} ms`;
-	if (ms >= 1) return `${ms.toFixed(2)} ms`;
-	if (ms >= 0.01) return `${ms.toFixed(3)} ms`;
-	return `${(ns / 1e3).toFixed(1)} us`;
+	if (ms >= 100) return `${fixed(ms, 1)} ms`;
+	if (ms >= 1) return `${fixed(ms, 2)} ms`;
+	if (ms >= 0.01) return `${fixed(ms, 3)} ms`;
+	return `${fixed(ns / 1e3, 1)} ${locale === 'nb' ? 'µs' : 'us'}`;
 }
 
-export function fmtRam(bytes: number): string {
+export function fmtRam(bytes: number, locale: Locale = 'en'): string {
 	if (!bytes) return '0 MB';
 	const mib = bytes / (1024 * 1024);
 	if (mib < 1024) return `${Math.round(mib)} MB`;
-	return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+	return `${profileNumbers(locale).fixed(bytes / (1024 * 1024 * 1024), 2)} GB`;
 }
 
-export function fmtDuration(ms: number): string {
+export function fmtDuration(ms: number, locale: Locale = 'en'): string {
 	const s = Math.floor(ms / 1000);
+	if (locale === 'nb') {
+		if (s < 60) return `${s} s`;
+		if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+		if (s < 86400) return `${Math.floor(s / 3600)} t ${Math.floor((s % 3600) / 60)} min`;
+		return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} t`;
+	}
 	if (s < 60) return `${s}s`;
 	if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
 	if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
@@ -515,7 +611,9 @@ export interface DiagnosticFinding {
 }
 
 /** Extracts factual bottleneck findings directly from measured profile numbers. */
-export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
+export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases: Record<PhaseId, { label: string }> = PHASE_META): DiagnosticFinding[] {
+	const ui = profileText(locale);
+	const { fixed } = profileNumbers(locale);
 	const findings: DiagnosticFinding[] = [];
 	const ticks = Math.max(1, p.kept_ticks || p.tick_count || 1);
 	const budgetMs = 1000 / Math.max(1, p.server.tick_rate || 20);
@@ -530,8 +628,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 		if (share >= 35 && perTickMs >= 2) {
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.5 ? 'high' : 'medium',
-				title: `${top.label}: ${share.toFixed(0)}% of tick work`,
-				detail: `${perTickMs.toFixed(2)} ms/tick average (peak ${(top.max_ns / 1e6).toFixed(2)} ms).`,
+				title: tpl(ui.phaseShare, { phase: phases[top.id as PhaseId]?.label ?? top.label, pct: fixed(share) }),
+				detail: tpl(ui.phaseTime, { avg: fixed(perTickMs, 2), max: fixed(top.max_ns / 1e6, 2) }),
 			});
 		}
 	}
@@ -545,8 +643,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 			const usPerCall = top.calls > 0 ? top.total_ns / 1e3 / top.calls : 0;
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.35 ? 'high' : 'medium',
-				title: `${shortId(top.type)} takes ${perTickMs.toFixed(2)} ms/tick`,
-				detail: `${share.toFixed(1)}% of tick work across ${top.count || Math.round(top.calls / ticks)} entities in ${shortId(top.dim)} (${usPerCall.toFixed(1)} us/tick each).`,
+				title: tpl(ui.entityTime, { type: shortId(top.type), avg: fixed(perTickMs, 2) }),
+				detail: tpl(ui.entityShare, { pct: fixed(share, 1), count: top.count || Math.round(top.calls / ticks), dim: shortId(top.dim), us: fixed(usPerCall, 1) }),
 			});
 		}
 	}
@@ -559,8 +657,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 		if (share >= 15 && perTickMs >= 1) {
 			findings.push({
 				severity: perTickMs >= budgetMs * 0.3 ? 'high' : 'medium',
-				title: `${shortId(top.type)} takes ${perTickMs.toFixed(2)} ms/tick`,
-				detail: `${share.toFixed(1)}% of tick work across ${top.count} active tickers in ${shortId(top.dim)}.`,
+				title: tpl(ui.entityTime, { type: shortId(top.type), avg: fixed(perTickMs, 2) }),
+				detail: tpl(ui.blockShare, { pct: fixed(share, 1), count: top.count, dim: shortId(top.dim) }),
 			});
 		}
 	}
@@ -575,8 +673,8 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 			const bz = hot.z * 16 + 8;
 			findings.push({
 				severity: chunkShare >= 35 ? 'high' : 'medium',
-				title: `Hot chunk (${hot.x}, ${hot.z}) in ${shortId(hot.dim)}`,
-				detail: `${chunkShare.toFixed(1)}% of tick work (${perTickMs.toFixed(2)} ms/tick), ${hot.entities} entities, ${hot.block_entities} block entities.`,
+				title: tpl(ui.hot, { x: hot.x, z: hot.z, dim: shortId(hot.dim) }),
+				detail: tpl(ui.hotDetail, { pct: fixed(chunkShare, 1), avg: fixed(perTickMs, 2), entities: hot.entities, blocks: hot.block_entities }),
 				actionCmd: `/execute in ${hot.dim} run tp @s ${bx} 100 ${bz}`,
 			});
 		}
@@ -587,19 +685,19 @@ export function analyzeProfile(p: CalciteProfile): DiagnosticFinding[] {
 	if (overBudget.length > 0) {
 		const worst = overBudget.reduce((a, b) => (b.ns > a.ns ? b : a), overBudget[0]);
 		const autosaves = overBudget.filter((t) => (t.flags & FLAG_AUTOSAVE) !== 0).length;
-		const extra = autosaves > 0 ? ` (${autosaves} coincided with autosave)` : '';
+		const extra = autosaves > 0 ? tpl(ui.saved, { count: autosaves }) : '';
 		findings.push({
 			severity: worst.ns / 1e6 >= budgetMs * 2 ? 'high' : 'medium',
-			title: `${overBudget.length} tick${overBudget.length === 1 ? '' : 's'} exceeded ${budgetMs.toFixed(0)} ms`,
-			detail: `Worst tick #${worst.t} took ${(worst.ns / 1e6).toFixed(1)} ms${extra}.`,
+			title: tpl(ui.exceeded, { count: overBudget.length, unit: overBudget.length === 1 ? 'tick' : ui.ticks, ms: fixed(budgetMs) }),
+			detail: tpl(ui.worst, { id: worst.t, ms: fixed(worst.ns / 1e6, 1), extra }),
 		});
 	}
 
 	if (findings.length === 0) {
 		findings.push({
 			severity: 'info',
-			title: `Healthy tick budget (${p.summary.mspt_mean.toFixed(2)} ms avg)`,
-			detail: `Using ${((p.summary.mspt_mean / budgetMs) * 100).toFixed(1)}% of the ${budgetMs.toFixed(0)} ms tick budget with p99 at ${p.summary.mspt_p99.toFixed(2)} ms.`,
+			title: tpl(ui.healthy, { mean: fixed(p.summary.mspt_mean, 2) }),
+			detail: tpl(ui.margin, { pct: fixed(p.summary.mspt_mean / budgetMs * 100, 1), budget: fixed(budgetMs), p99: fixed(p.summary.mspt_p99, 2) }),
 		});
 	}
 
@@ -685,14 +783,15 @@ export function diffProfiles(base: CalciteProfile, head: CalciteProfile): Profil
 }
 
 /** Browser-side file loader supporting both `.calcite-profile.json` and `/perf` `.zip` archives. */
-export async function parseUploadedFile(file: File): Promise<CalciteProfile> {
+export async function parseUploadedFile(file: File, locale: Locale = 'en'): Promise<CalciteProfile> {
+	const ui = profileText(locale);
 	const buf = await file.arrayBuffer();
 	const bytes = new Uint8Array(buf);
 	// ZIP magic `PK\x03\x04`
 	if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
 		const extracted = await extractJsonFromPerfZip(bytes);
 		if (!extracted) {
-			throw new Error('ZIP archive does not contain server/profile.json or server/ticks.csv.');
+			throw new Error(ui.zipError);
 		}
 		return extracted;
 	}
@@ -701,11 +800,11 @@ export async function parseUploadedFile(file: File): Promise<CalciteProfile> {
 	try {
 		parsed = JSON.parse(text);
 	} catch {
-		throw new Error('File is not valid JSON.');
+		throw new Error(ui.jsonError);
 	}
 	const valid = validateProfile(parsed);
 	if (!valid) {
-		throw new Error('JSON file is not a valid calcite-profile v1 report.');
+		throw new Error(ui.schemaError);
 	}
 	return valid;
 }

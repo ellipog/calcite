@@ -66,16 +66,50 @@ Os jogadores recebem as mesmas mensagens que o vanilla mostra: que estão banido
 
 O vanilla deixa um endereço tentar fazer login quantas vezes quiser. Em um servidor público, `login-throttle=4000` em `calcite.properties` recusa a tentativa de um endereço que tentou há menos de 4 segundos e pede ao jogador que espere um pouco.
 
+## Anti-xray {#anti-xray}
+
+Um cliente de x-ray desenha o mundo sem a pedra, então mostra cada minério e cada baú enterrado que o servidor envia. O anti-xray do Calcite para de enviar o que nenhum jogador consegue ver. Vem desligado e funciona em camadas, cada uma ligada em `calcite.properties`; as outras precisam de `hide-ores=true`.
+
+- `hide-ores=true` envia cada bloco que vale a pena achar (um minério, um baú ou outro contêiner, um spawner e afins) cercado pelos seis lados por blocos opacos inteiros como a pedra ao redor: um minério no granito como granito, um na ardósia profunda como ardósia profunda. O que não está cercado é enviado como é. Quando um bloco ao lado de um oculto é quebrado, queimado, explodido ou empurrado, o oculto é enviado como é no mesmo tick, então os jogadores nunca veem nada estranho. A entidade de bloco de um baú oculto também não é enviada, e a paleta de uma seção nunca cita um tipo oculto.
+- `hide-ores-decoys=veins` acrescenta pequenos veios de minério falso aqui e ali no fundo da rocha, dos tipos que surgem naquela altura; `full` envia como minério todo bloco de rocha fundo o bastante, os verdadeiros entre eles, e um cliente de x-ray vê uma parede de minério. Nunca há um falso a menos de 5 blocos de ar, de um fluido ou de um bloco que deixa ver através, e os falsos de que uma escavação se aproxima são enviados como são antes que o jogador chegue a eles, então minerar nunca mostra um.
+- `hide-ores-raycast=true` também oculta os mesmos blocos nas paredes de cavernas que a luz do dia não alcança. Cada jogador recebe os que estão a até 3 seções (48 blocos) da sua só enquanto uma linha dos seus olhos chega a eles, e além disso, até a distância de visão, os das cavernas ligadas à sua. Trabalha para cada jogador a cada tick, em duas threads em segundo plano, por isso é a camada mais cara.
+- `hide-ores-extra-blocks` lista mais blocos para ocultar, por ID, separados por vírgulas.
+
+O que um chunk oculta depende só dos seus blocos, nunca de quem está olhando, então o pacote dele é calculado uma vez, nas threads que codificam pacotes, e compartilhado por todos os jogadores que o recebem. Com o anti-xray desligado, cada pacote é byte a byte o de antes.
+
+| Configuração | Padrão | O que faz |
+| --- | --- | --- |
+| `hide-ores` | `false` | Envia minérios, baús, spawners e afins cercados como a pedra ao redor |
+| `hide-ores-decoys` | `false` | `false`, `veins` ou `full`: minérios falsos no fundo da rocha. `true` vale como `veins` |
+| `hide-ores-raycast` | `false` | Também os oculta em paredes escuras de cavernas, até que um jogador consiga vê-los |
+| `hide-ores-extra-blocks` | vazio | Mais blocos para ocultar, por ID, separados por vírgulas, como `vault,trial_spawner` |
+
+Uma mudança vale a partir da próxima inicialização, e o servidor diz ao iniciar o que está ligado. Enquanto o anti-xray está ligado, o `/mspt` tem uma linha com o tempo dele.
+
+## Quebra da semente {#seed-cracking}
+
+A semente de um mundo decide onde ficam os minérios, as estruturas e os saques. Quem conhece a semente, ou a descobre a partir do que o cliente do jogo mostra, consegue mapear o mundo inteiro offline e ir direto aos diamantes, às fortalezas e às cidades antigas. O Calcite é de código aberto, então a forma como ele transforma uma semente em um mundo também não é segredo.
+
+Com `seed-protection=true` no `calcite.properties`, o Calcite posiciona os minérios (inclusive os grandes veios de ferro e cobre), os outros elementos do terreno, as estruturas, as salas e tesouros dentro delas e o saque sorteado sem semente própria, como as recompensas de cofres, a pesca e o que blocos e criaturas deixam cair, a partir de uma chave secreta em vez da semente. O terreno, os biomas e as cavernas continuam seguindo a semente, então o mundo tem a mesma cara, se joga do mesmo jeito e os jogadores não percebem nada. Uma semente conhecida ou quebrada mostra onde ficam os morros, mas não onde há algo de valor. Isso não impede o x-ray.
+
+- A chave é criada na primeira vez que o servidor inicia com a opção ativada e é salva na hora na pasta do mundo, em `data/calcite/worldgen_secret.dat`. Ela nunca é enviada aos jogadores, gravada no log nem exibida. Faça backup dela junto com o mundo e deixe-a de fora das cópias do mundo que você compartilhar: com ela, qualquer um consegue descobrir de novo onde tudo fica.
+- Só os chunks gerados enquanto a opção está ativada são posicionados assim. Ativada em um mundo já jogado, o que já foi gerado continua como está. Chunks novos ao lado de antigos podem cortar um veio ou uma árvore na borda, como qualquer troca de semente faria. `/locate` e os olhos de ender só encontram estruturas posicionadas com a chave, então uma vila gerada antes, em terreno já explorado, deixa de ser encontrada por eles.
+- Desativada de novo, os chunks novos voltam a seguir a semente. Ativada de novo, continua com a mesma chave.
+- Se o arquivo da chave for perdido, a próxima inicialização com a opção ativada cria uma chave nova, e os chunks novos ficam posicionados de forma diferente dos antigos. Se o arquivo existir mas não puder ser lido, o servidor não inicia e pede para restaurar uma cópia ou apagá-lo.
+- O mundo continua sendo um mundo comum: o vanilla o abre, ignora o arquivo da chave e gera os chunks novos a partir da semente.
+- `/seed` continua mostrando a semente aos operadores.
+- Custa alguns microssegundos por chunk, e só quando chunks são gerados.
+
 ## Idioma {#language}
 
-Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`) e português do Brasil (`pt`).
+Os comandos próprios do Calcite, as mensagens no jogo (avisos de reinício e crash na hotbar, motivos de desconexão e upgrade, andamento da pré-geração) e o visual de console e logs próprios do Calcite estão disponíveis em inglês (`en`), chinês simplificado (`zh`), japonês (`ja`), espanhol (`es`), português do Brasil (`pt`) e norueguês bokmål (`nb`).
 
 Por padrão, `calcite.properties` vem com `language=auto`:
 
 - No jogo, cada jogador vê as mensagens do Calcite no idioma do cliente Minecraft dele, com fallback para inglês nos idiomas ainda não traduzidos.
 - Terminais interativos detectam o locale do sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); pipes, painéis de hospedagem e `logs/latest.log` mantêm a compatibilidade com o vanilla.
-- Definir `language=pt`, `zh`, `ja`, `es` ou `en` (ou tags como `pt-BR` e `zh-CN`) fixa o idioma do servidor.
-- Operadores e o console podem trocar o idioma na hora com `/calcite language [auto|en|zh|ja|es|pt]`.
+- Definir `language=pt`, `zh`, `ja`, `es`, `nb` ou `en` (ou tags como `pt-BR`, `zh-CN` e `nb-NO`) fixa o idioma do servidor.
+- Operadores e o console podem trocar o idioma na hora com `/calcite language [auto|en|zh|ja|es|pt|nb]`.
 - Qualquer mensagem de reinício ou crash personalizada em `calcite.properties` é mantida exatamente como escrita.
 
 ## Heartbeat {#heartbeat}
@@ -120,11 +154,13 @@ Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
 Para instalar um plugin WASM, escolha **uma só opção**: coloque `plugins/hello.calcite` com apenas `plugin.toml` e `plugin.wasm` na raiz do zip ou coloque `plugins/hello.wasm` e `plugins/hello.toml` lado a lado.
 
-O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM, a menos que `wasm-plugins` o cite. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+Por padrão, um plugin fora de `trusted-plugins` prefere o `plugin.wasm` do pacote; se ele não existir, usa o build nativo compatível. Um plugin listado prefere o build nativo compatível.
+
+Com `require-trusted-plugins=true`, bibliotecas nativas pré-compiladas fora da lista são recusadas, mesmo quando o pacote inclui `plugin.wasm`, a menos que `wasm-plugins` selecione WASM.
 
 Para usar o `plugin.wasm` de um plugin no lugar, adicione o ID dele a `wasm-plugins` (separados por vírgula). Ele passa a rodar em WASM mesmo que tenha um build nativo ou não esteja em `trusted-plugins`, e um plugin listado sem `plugin.wasm` não é carregado. `wasm-plugins=*` faz o mesmo com todos os plugins que têm `plugin.wasm`. Um que não tenha é carregado como seria sem a opção, e o console o cita uma vez ("roda de forma nativa: ele não tem build WASM para wasm-plugins=*"). É possível combinar `*` e IDs: um ID listado sem `plugin.wasm` continua sendo recusado.
 
-Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, exceto `session_op`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
+Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, exceto `session_op`, `mine_as_player` e `protect_mining`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
 
 - `usize` e `isize` têm 32 bits, não 64.
 - `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
@@ -153,7 +189,7 @@ heap-mb = 512
 
 Um plugin que exporta serviços roda nas chamadas de outros plugins, e qualquer plugin pode chamá-lo. Cada chamada a um serviço para no teto, o menor entre o orçamento por tick do serviço e o que sobra para quem chama menos 1 ms, e quem chama é cobrado no máximo por isso. Um serviço cujo tempo de CPU termina mais de 2 ms depois do teto tem culpa, não quem o chama (18 ms para um serviço WebAssembly no Windows), assim como um que leva em tempo real mais que o quádruplo do teto, e pelo menos 50 ms. Esse limite em tempo real conta também o tempo real dos serviços que o próprio serviço chama, e nunca é maior que o que sobra para quem chama do seu próprio quádruplo do orçamento, para o qual conta o tempo real dos serviços que ele chamou antes, nem menor que 2 ms depois do teto, e quem chama sem nada disso sobrando tem as chamadas a serviços recusadas. Ainda assim, o tick espera o serviço parar: um WebAssembly para no máximo cerca de 1 ms depois do teto, ou 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms, e um nativo quando o combustível acaba, mais tarde quanto mais devagar o código dele roda para o combustível. Um serviço que tem uma falha grave por passar ainda mais do teto, como um nativo que dorme, segura o tick por mais tempo a cada vez, até que as falhas graves o desativem: com os padrões, depois de 5 em um minuto.
 
-Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, que você precisa conceder explicitamente em `plugins/capabilities.toml`.
+Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, `mine_as_player` e `protect_mining`, que você precisa conceder explicitamente em `plugins/capabilities.toml`. Um plugin nativo fora da lista também roda sem isolamento. O servidor avisa, mas não concede capacidades extras da API.
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 

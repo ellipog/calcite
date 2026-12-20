@@ -8,11 +8,12 @@ module test.directory_client
 // the directory calcite.properties picks is the one checked (CAL-2088).
 
 import java.properties.{Properties}
-import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, tag_time}
+import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, stage_release, tag_time}
 import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list, official_directory, official_from_pins}
 import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
 import plugin.directory_setting.{SettingProblem}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
+import protocol.ids.{PROTOCOL_VERSION, game_version}
 import server.config.{CalciteConfig}
 import server.build_info.{current_target}
 import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
@@ -129,40 +130,40 @@ fn key(seed_byte: u8) -> Ed25519Key {
     return Ed25519Key.from_seed(seed) ?? panic("seed")
 }
 
-fn signed(doc: Json, k: Ed25519Key, id: str, kind: DocType) -> Json {
-    return match sign(doc, k, String(id), Context { doc: kind, directory: String(DIR) }) {
+fn signed(doc: Json, k: Ed25519Key, id: str, kind: DocType, directory_id: str = DIR) -> Json {
+    return match sign(doc, k, String(id), Context { doc: kind, directory: String(directory_id) }) {
         ok(d) => d,
         err(e) => panic("sign: {e}"),
     }
 }
 
-fn keys_text(issued: i64, expires: i64) -> String {
+fn keys_text(issued: i64, expires: i64, directory_id: str = DIR, root_id: str = "root-1") -> String {
     let online: List<TrustedKey> = [TrustedKey { key_id: String("online-1"), public: key(2).public_key().bytes(), not_after: some(expires) }]
-    return "{signed(key_list(3, issued, expires, 1, online), key(1), "root-1", DocType.Keys)}"
+    return "{signed(key_list(3, issued, expires, 1, online), key(1), root_id, DocType.Keys, directory_id)}"
 }
 
-fn bundle(version: str, payload: str) -> List<u8> {
+fn bundle(version: str, payload: str, id: str = "sample") -> List<u8> {
     var zip = Writer.new()
-    zip.add(String("plugin.toml"), "id = 'sample'\nversion = '{version}'\napi_version = '1.0'\n".to_bytes())
+    zip.add(String("plugin.toml"), "id = '{id}'\nversion = '{version}'\napi_version = '1.0'\n".to_bytes())
     zip.add(String("plugin.wasm"), String(payload).to_bytes())
     return zip.finish()
 }
 
-fn release(order: i64, version: str, payload: str, decision: str = "manually_approved") -> (Release, List<u8>) {
-    let bytes = bundle(version, payload)
+fn release(order: i64, version: str, payload: str, decision: str = "manually_approved", id: str = "sample", mc: String = "26.4", protocol: i32 = 778, directory_id: str = DIR) -> (Release, List<u8>) {
+    let bytes = bundle(version, payload, id)
     let sha = hex(sha256(bytes.copy()))
     let size = i64.wrap(bytes.len())
-    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "sample", "version": "VERSION", "sha256": "SHA", "size": SIZE}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
-    let doc = match json.parse(String(text).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}").replace("DECISION", decision)) {
+    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "PLUGIN_ID", "version": "VERSION", "sha256": "SHA", "size": SIZE}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
+    let doc = match json.parse(String(text).replace("26.4", mc).replace("778", "{protocol}").replace("PLUGIN_ID", id).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}").replace("DECISION", decision)) {
         ok(d) => d,
         err(e) => panic("entry: {e}"),
     }
-    let e = signed(doc, key(2), "online-1", DocType.Entry)
-    return (Release { order: order, id: String("sample"), version: String(version), sha256: sha, size: size, entry: e }, bytes)
+    let e = signed(doc, key(2), "online-1", DocType.Entry, directory_id)
+    return (Release { order: order, id: String(id), version: String(version), sha256: sha, size: size, entry: e }, bytes)
 }
 
-fn index_text(sequence: i64, releases: List<Release>, issued: i64, expires: i64) -> String {
-    return "{signed(index_document(sequence, issued, expires, releases, List<Withdrawn>()), key(2), "online-1", DocType.Index)}"
+fn index_text(sequence: i64, releases: List<Release>, issued: i64, expires: i64, directory_id: str = DIR) -> String {
+    return "{signed(index_document(sequence, issued, expires, releases, List<Withdrawn>()), key(2), "online-1", DocType.Index, directory_id)}"
 }
 
 fn directory() -> Directory {
@@ -189,6 +190,34 @@ fn fetched(h: Host, index: Index, r: own Release) -> String {
         ok(b) => "verified {b.into_bytes().len()}",
         err(p) => p.describe(),
     }
+}
+
+fn staged_download() {
+    let h = host()
+    let state = temp_dir()!
+    let (offered, bytes) = release(1, "1.0.0", "first")
+    put(h, String("keys.json"), keys_text(NOW - DAY, NOW + DAY).to_bytes())
+    publish(h, 5, [offered.copy()])
+    let blob = "blobs/{offered.sha256}.calcite"
+    let index = check_directory(state.copy(), directory(), source(h), NOW, 0)!
+    let part = "{state}/download.part"
+    var oversized = bytes.copy()
+    oversized.push(0)
+    put(h, blob.copy(), oversized)
+    match stage_release(source(h), index, offered.copy(), part.copy()) {
+        err(FetchProblem.TooLong(_, _)) => {},
+        err(p) => panic("a staged download must enforce the signed byte limit: {p.describe()}"),
+        ok(_) => panic("a staged download accepted more than the signed byte limit"),
+    }
+    check(read(part.copy())!.len() <= bytes.len(), "the staging file never exceeds the signed byte limit")
+    remove_file(part.copy())!
+    put(h, blob, bytes.copy())
+    let staged = stage_release(source(h), index, offered.copy(), part.copy())!
+    let (id, path, digest, size) = staged.parts()
+    check(id == offered.id and path == part and digest == offered.sha256 and size == u64(bytes.len()), "staging keeps the signed identity and path")
+    check(read(part)! == bytes, "verified download is on disk")
+    remove_dir_all(state)!
+    finish(h)
 }
 
 fn clock() {
@@ -664,6 +693,104 @@ fn installs_approved_updates() {
     finish(h)
 }
 
+fn plugin_directory_commands() {
+    let h = host()
+    let state = temp_dir()!
+    var setup = updater_setup(state.copy(), Locale.En)
+    setup.current_version = game_version()
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = "{state}/plugins"
+    let live = "{setup.plugins_dir}/sample.calcite"
+    let unofficial = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample"), 0))
+    check(unofficial.error == some(String("This command requires the official plugin directory")), "custom directory is refused")
+    setup.plugin_directory = some(official_from_pins([(String("official-root-1"), hex(key(1).public_key().bytes()))]))
+    let (compatible, bytes) = release(1, "1.0.0", "valid", mc: game_version(), protocol: PROTOCOL_VERSION, directory_id: "official")
+    let (incompatible, _) = release(2, "2.0.0", "another Minecraft version", directory_id: "official")
+    let now = unsafe { Timestamp.now() }.unix_ms / 1000
+    put(h, String("keys.json"), keys_text(now - DAY, now + DAY, "official", "official-root-1").to_bytes())
+    let signed_index = index_text(5, [compatible.copy(), incompatible], now - DAY, now + DAY, "official")
+    put(h, String("index.json"), signed_index.to_bytes())
+    let blob = "blobs/{compatible.sha256}.calcite"
+    put(h, blob.copy(), bytes.copy())
+
+    var up = Updater.start_with(setup.copy())
+    up.send(UpdateMsg.SearchPlugins(String("SaMp"), 0))
+    check(lines(mut up, 1, 300) == [String("Matching plugins: sample@2.0.0: Sample")], "search lists one result per ID by latest publication")
+    up.send(UpdateMsg.SearchPlugins(String("nothing"), 0))
+    check(lines(mut up, 1, 300) == [String("No matching plugins in the directory")], "search reports no matches")
+    up.stop()
+    for (wanted, error) in [
+        (String("missing"), String("Plugin missing is not in the directory")),
+        (String("sample@9.0.0"), String("Plugin version sample@9.0.0 is not in the directory")),
+        (String("sample@2.0.0"), String("No compatible release of sample@2.0.0")),
+        (String("sample@"), String("Usage: /plugin install")),
+    ] {
+        let refused = applied(setup.copy(), UpdateMsg.InstallPlugin(wanted.copy(), 0))
+        check(not refused.cold and (refused.error.copy() ?? String()).contains(error), "install {wanted} was refused: {refused.error}")
+    }
+    check(not is_file(live.copy()), "refused releases never install")
+    put(h, blob.copy(), String("wrong size").to_bytes())
+    let bad_blob = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample@1.0.0"), 0))
+    check(not bad_blob.cold and bad_blob.error != none and not is_file(live.copy()), "a mismatching blob never installs")
+    put(h, blob.copy(), bytes.copy())
+    let installed = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample"), 0))
+    check(installed.cold and not installed.binary and installed.error == none, "first install schedules a cold restart: {installed.error}")
+    check(read(live.copy())! == bytes, "first install writes the latest compatible signed bundle")
+    let duplicate = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample@1.0.0"), 0))
+    check(not duplicate.cold and duplicate.error == some(String("Plugin update failed: Plugin sample is already installed")), "duplicate leaves the installed bundle alone: {duplicate.error}")
+    put(h, String("index.json"), signed_index.replace("2.0.0", "3.0.0").to_bytes())
+    let bad_index = applied(setup.copy(), UpdateMsg.InstallPlugin(String("sample"), 0))
+    check(not bad_index.cold and (bad_index.error.copy() ?? String()).contains("signature"), "signature failure is reported: {bad_index.error}")
+    remove_dir_all(state)!
+    finish(h)
+}
+
+fn verify_all_before_install() {
+    var h = host()
+    let state = temp_dir()!
+    var setup = updater_setup(state.copy(), Locale.En)
+    setup.target = String()
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = "{state}/plugins"
+    make_dir(setup.plugins_dir.copy())!
+    let (old_a, before_a) = release(1, "1.0.0", "first", id: "alpha")
+    let (old_b, before_b) = release(2, "1.0.0", "first", id: "beta")
+    let (new_a, after_a) = release(3, "1.1.0", "second", id: "alpha")
+    let (new_b, after_b) = release(4, "1.1.0", "second", id: "beta")
+    let live_a = "{setup.plugins_dir}/alpha.calcite"
+    let live_b = "{setup.plugins_dir}/beta.calcite"
+    write(live_a.copy(), before_a.copy())!
+    write(live_b.copy(), before_b.copy())!
+    let blob_a = "blobs/{new_a.sha256}.calcite"
+    let blob_b = "blobs/{new_b.sha256}.calcite"
+    let now = unsafe { Timestamp.now() }.unix_ms / 1000
+    put(h, String("keys.json"), keys_text(now - DAY, now + DAY).to_bytes())
+    put(h, String("index.json"), index_text(5, [old_a, old_b, new_a, new_b], now - DAY, now + DAY).to_bytes())
+    put(h, blob_a.copy(), after_a.copy())
+    put(h, blob_b.copy(), after_b.copy())
+    let cmd = UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false }
+    let initial = applied(setup.copy(), cmd.copy())
+    check(initial.cold and initial.error == none, "both valid updates install: {initial.error}")
+    let gets = asked(mut h)
+    check(gets.len() == 4, "both bundles were fetched: {gets}")
+    check(read(live_a.copy())! == after_a and read(live_b.copy())! == after_b, "both staged files installed")
+
+    write(live_a.copy(), before_a.copy())!
+    write(live_b.copy(), before_b.copy())!
+    let previous = rollback_point(setup.backups_dir.copy())
+    let bad = if gets[3] == "/{blob_a}" { blob_a } else { blob_b }
+    remove_file("{h.root}/{bad}")!
+    let refused = applied(setup.copy(), cmd)
+    check(refused.error != none and not refused.cold and not refused.hot, "the second download must stop the update")
+    check(asked(mut h) == gets, "both downloads were attempted in the same order")
+    check(read(live_a)! == before_a and read(live_b)! == before_b, "a refused download changed no installed files")
+    check(rollback_point(setup.backups_dir.copy()) == previous, "a refused download changed no rollback point")
+    remove_dir_all(state)!
+    finish(h)
+}
+
 // `update --plugins` checks the directory calcite.properties picks (CAL-2088): one of the
 // operator's own, by its ID and root key, and under the official ID only through the root keys
 // built in, so a mirror's own root key is never taken. Settings that can't be used stop the
@@ -759,7 +886,7 @@ fn words() {
     ]
     for p in problems {
         var said = List<String>()
-        for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+        for loc in Locale.all() {
             let w = p.words(loc)
             check(not w.is_empty() and not said.contains(w.copy()), "{p.describe()} in {loc.code()}: {w}")
             said.push(w)
@@ -772,8 +899,11 @@ pub fn main() {
     clock()
     sources()
     fetching()
+    staged_download()
     plugin_update()
     installs_approved_updates()
+    plugin_directory_commands()
+    verify_all_before_install()
     reports_withdrawn()
     configured()
     words()

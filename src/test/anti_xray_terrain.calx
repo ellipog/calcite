@@ -1,0 +1,308 @@
+/// Checks `server.rays`'s `Terrain`, which blocks of a level stop sight, against the blocks
+/// themselves, on small random worlds: every block read through a view as the world has it, after
+/// the columns are set and after blocks change one at a time, sections going from some to all, to
+/// none and back; a section read as mixed but with all or none of its blocks stopping sight kept
+/// as one of those, with no bits; the bytes it says it holds following what it keeps; and a
+/// watch's walk of a line, which jumps through a section or brick none of whose blocks stop sight,
+/// finding what a walk a block at a time does.
+module test.anti_xray_terrain
+
+import server.rays.{MISSING, MIXED, Terrain, TerrainSource, TerrainView, Watch}
+
+// The world: two chunks by two, from y 0 to 32, two sections high.
+const SIZE: i32 = 32
+
+struct Grid {
+    solid: List<bool>
+}
+
+impl Grid {
+    fn get(self, x: i32, y: i32, z: i32) -> bool {
+        return self.solid[usize.wrap((y * SIZE + z) * SIZE + x)]
+    }
+
+    fn put(mut self, x: i32, y: i32, z: i32, b: bool) {
+        self.solid[usize.wrap((y * SIZE + z) * SIZE + x)] = b
+    }
+}
+
+// Every section as mixed, with its words, as a source might whose blocks differ but all, or none,
+// stop sight.
+impl TerrainSource for Grid {
+    fn solid_bits(self, section: i64, out: mut List<u64>) -> u8 {
+        let (sx, sy, sz) = (i32.wrap(section >> 42), i32.wrap((section << 44) >> 44), i32.wrap((section << 22) >> 42))
+        if sx < 0 or sz < 0 or sx >= SIZE / 16 or sz >= SIZE / 16 {
+            return MISSING
+        }
+        out.clear()
+        for w in 0..64 {
+            var word = 0u64
+            for b in 0..64 {
+                let i = w * 64 + b
+                if self.get(sx * 16 + (i & 15), sy * 16 + (i >> 8), sz * 16 + ((i >> 4) & 15)) {
+                    word = word | (1u64 << u64.wrap(i64(b)))
+                }
+            }
+            out.push(word)
+        }
+        return MIXED
+    }
+}
+
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self) -> u64 {
+        self.s = self.s ^ (self.s >> 12)
+        self.s = self.s ^ (self.s << 25)
+        self.s = self.s ^ (self.s >> 27)
+        return self.s * 0x2545F4914F6CDD1Du64
+    }
+
+    fn int(mut self, lo: i32, hi: i32) -> i32 {
+        return lo + i32.wrap(self.next() % u64.wrap(i64(hi - lo + 1)))
+    }
+
+    // A coordinate from lo to hi: on a block's side, at its middle, or anywhere in it.
+    fn at(mut self, lo: i32, hi: i32) -> f64 {
+        let b = f64(self.int(lo, hi))
+        let k = self.int(0, 3)
+        return if k == 0 { b } else if k == 1 { b + 0.5 } else { b + f64.nearest(self.next() >> 11) / 9007199254740992.0 }
+    }
+}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+// Every block of the world read through a view as the grid has it.
+fn same(t: Terrain, g: Grid, what: String) {
+    let v = t.view(0, 0)
+    for y in 0..SIZE {
+        for z in 0..SIZE {
+            for x in 0..SIZE {
+                check(v.stops(x, y, z) == g.get(x, y, z), "{what}: the block at {x} {y} {z} read wrong")
+            }
+        }
+    }
+}
+
+fn set_all(t: mut Terrain, g: Grid) {
+    for cz in 0..SIZE / 16 {
+        for cx in 0..SIZE / 16 {
+            t.set_chunk(g, cx, cz)
+        }
+    }
+}
+
+// Random worlds of a few densities, set and then changed a block at a time.
+fn random() {
+    var d = Dice { s: 0x243F6A8885A308D3u64 }
+    for density in [1, 10, 50, 90, 99] {
+        var g = Grid { solid: List<bool>() }
+        for _ in 0..SIZE * SIZE * SIZE {
+            g.solid.push(d.int(0, 99) < density)
+        }
+        // A section all solid and one all open, and a brick of each kind in another.
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    g.put(x, y, z, true)
+                    g.put(16 + x, y, z, false)
+                }
+            }
+        }
+        var t = Terrain.new(0, SIZE / 16)
+        set_all(mut t, g)
+        same(t, g, "set")
+        for _ in 0..3000 {
+            let (x, y, z) = (d.int(0, SIZE - 1), d.int(0, SIZE - 1), d.int(0, SIZE - 1))
+            let b = d.int(0, 1) == 0
+            g.put(x, y, z, b)
+            t.block_changed(x, y, z, b)
+        }
+        same(t, g, "changed")
+    }
+    println("ok random")
+}
+
+// A section filled a block at a time, then emptied: read right all along, and with no bits kept
+// once all or none of its blocks stop sight.
+fn uniform() {
+    var g = Grid { solid: List<bool>() }
+    for _ in 0..SIZE * SIZE * SIZE {
+        g.solid.push(false)
+    }
+    // Read as mixed, the source's words none set: kept with no bits.
+    var t = Terrain.new(0, SIZE / 16)
+    set_all(mut t, g)
+    check(t.kept() == (0usize, 0usize), "sections read as mixed but all open keep no bits")
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                g.put(x, y, z, true)
+                t.block_changed(x, y, z, true)
+                if x == 0 and z == 0 and y == 0 {
+                    check(t.kept() == (1usize, 1usize), "one block in, one brick kept")
+                }
+            }
+        }
+    }
+    same(t, g, "filled")
+    check(t.kept() == (0usize, 0usize), "a section filled keeps no bits")
+    g.put(5, 6, 7, false)
+    t.block_changed(5, 6, 7, false)
+    same(t, g, "one taken out")
+    check(t.kept() == (1usize, 1usize), "a section with one brick mixed keeps that one")
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                g.put(x, y, z, false)
+                t.block_changed(x, y, z, false)
+            }
+        }
+    }
+    same(t, g, "emptied")
+    check(t.kept() == (0usize, 0usize), "a section emptied keeps no bits")
+    // Read as mixed, the source's words all set: kept with no bits.
+    for y in 0..SIZE {
+        for z in 0..SIZE {
+            for x in 0..SIZE {
+                g.put(x, y, z, true)
+            }
+        }
+    }
+    set_all(mut t, g)
+    same(t, g, "all solid")
+    check(t.kept() == (0usize, 0usize), "sections read as mixed but all solid keep no bits")
+    // A plane through a section at y 5: the bricks it's in, 16 of them, and no others.
+    for z in 0..16 {
+        for x in 0..16 {
+            g.put(x, 5, z, false)
+        }
+    }
+    set_all(mut t, g)
+    same(t, g, "a plane")
+    check(t.kept() == (1usize, 16usize), "a plane keeps its 16 bricks: {t.kept()}")
+    println("ok uniform")
+}
+
+// Whether a line from a to b crosses only blocks that let sight through, a block at a time, as
+// Amanatides and Woo walk a grid: with `ends`, the blocks its ends are in too. The block that
+// stopped it, but for the first, which a watch doesn't keep, and the blocks it went through after
+// the first.
+fn by_block(t: TerrainView, a: (f64, f64, f64), b: (f64, f64, f64), ends: bool) -> (bool, (i32, i32, i32), i64) {
+    var (x, y, z) = (i32.saturate(a.0.floor()), i32.saturate(a.1.floor()), i32.saturate(a.2.floor()))
+    let (tx, ty, tz) = (i32.saturate(b.0.floor()), i32.saturate(b.1.floor()), i32.saturate(b.2.floor()))
+    if ends and t.stops(x, y, z) {
+        return (false, (0, 0, 0), 0i64)
+    }
+    let (dx, dy, dz) = (b.0 - a.0, b.1 - a.1, b.2 - a.2)
+    let huge = 1.0e30
+    let sx = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+    let sy = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+    let sz = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 }
+    let ddx = if sx != 0 { 1.0 / dx.abs() } else { huge }
+    let ddy = if sy != 0 { 1.0 / dy.abs() } else { huge }
+    let ddz = if sz != 0 { 1.0 / dz.abs() } else { huge }
+    var mx = if sx > 0 { (f64(x) + 1.0 - a.0) * ddx } else if sx < 0 { (a.0 - f64(x)) * ddx } else { huge }
+    var my = if sy > 0 { (f64(y) + 1.0 - a.1) * ddy } else if sy < 0 { (a.1 - f64(y)) * ddy } else { huge }
+    var mz = if sz > 0 { (f64(z) + 1.0 - a.2) * ddz } else if sz < 0 { (a.2 - f64(z)) * ddz } else { huge }
+    var cells = 0i64
+    while x != tx or y != ty or z != tz {
+        if mx <= my and mx <= mz {
+            if mx > 1.0 {
+                break
+            }
+            x += sx
+            mx += ddx
+        } else if my <= mz {
+            if my > 1.0 {
+                break
+            }
+            y += sy
+            my += ddy
+        } else {
+            if mz > 1.0 {
+                break
+            }
+            z += sz
+            mz += ddz
+        }
+        if not ends and x == tx and y == ty and z == tz {
+            return (true, (0, 0, 0), cells)
+        }
+        cells += 1
+        if t.stops(x, y, z) {
+            return (false, (x, y, z), cells)
+        }
+    }
+    return (true, (0, 0, 0), cells)
+}
+
+// Lines through random worlds with rooms of open air in them, and over them and out of the view,
+// some along an axis, some from and to blocks' sides and middles, some short, some ending in a
+// section or brick a walk jumps through: walked by a watch as a block at a time does, to the same
+// end and the same block, through as many blocks.
+fn walks() {
+    var d = Dice { s: 0x13198A2E03707344u64 }
+    var lines = 0
+    var stopped = 0
+    for density in [0, 1, 5, 30, 80] {
+        var g = Grid { solid: List<bool>() }
+        for _ in 0..SIZE * SIZE * SIZE {
+            g.solid.push(d.int(0, 99) < density)
+        }
+        for _ in 0..d.int(0, 12) {
+            let (x0, y0, z0) = (d.int(0, SIZE - 1), d.int(0, SIZE - 1), d.int(0, SIZE - 1))
+            let (w, h, l) = (d.int(1, 12), d.int(1, 12), d.int(1, 12))
+            for y in y0..(y0 + h).min(SIZE) {
+                for z in z0..(z0 + l).min(SIZE) {
+                    for x in x0..(x0 + w).min(SIZE) {
+                        g.put(x, y, z, false)
+                    }
+                }
+            }
+        }
+        var t = Terrain.new(0, SIZE / 16)
+        set_all(mut t, g)
+        let v = t.view(0, 0)
+        var w = Watch.new()
+        for _ in 0..40000 {
+            let a = (d.at(-6, SIZE + 22), d.at(-6, SIZE + 22), d.at(-6, SIZE + 22))
+            let k = d.int(0, 5)
+            var b = (d.at(-6, SIZE + 22), d.at(-6, SIZE + 22), d.at(-6, SIZE + 22))
+            if k == 0 {
+                b = (d.at(i32.saturate(a.0.floor()) - 6, i32.saturate(a.0.floor()) + 6), d.at(i32.saturate(a.1.floor()) - 6, i32.saturate(a.1.floor()) + 6), d.at(i32.saturate(a.2.floor()) - 6, i32.saturate(a.2.floor()) + 6))
+            } else if k == 1 {
+                b = (a.0, b.1, a.2)
+            } else if k == 2 {
+                b = (b.0, a.1, a.2)
+            } else if k == 3 {
+                b = (a.0, a.1, b.2)
+            }
+            let ends = d.int(0, 1) == 0
+            let cells = w.stats.cells
+            let (clear, hit) = w.walk_line(v, a, b, ends)
+            let want = by_block(v, a, b, ends)
+            let n = w.stats.cells - cells
+            check(clear == want.0 and hit == want.1 and n == want.2, "density {density}, {a} to {b}, ends {ends}: {clear} at {hit} through {n}, not {want.0} at {want.1} through {want.2}")
+            lines += 1
+            if not clear {
+                stopped += 1
+            }
+        }
+    }
+    println("ok walks ({lines} lines, {stopped} stopped)")
+}
+
+pub fn main() {
+    random()
+    uniform()
+    walks()
+    println("ok")
+}

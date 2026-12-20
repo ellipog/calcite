@@ -81,7 +81,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-19 個の権限のうち 9 個は、`files` のように要求すれば付与されます。`providers`、`console`、`net_http` などの残り 10 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+21 個の権限のうち 9 個は、`files` のように要求すれば付与されます。`providers`、`console`、`net_http` などの残り 12 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
@@ -121,3 +121,4 @@ grant = ["net_http"]
 19. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
 20. [ライブリロード](../../docs/plugins/reloading.md)
 21. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
+22. [プラグインのテスト](../../docs/plugins/testing.md)
