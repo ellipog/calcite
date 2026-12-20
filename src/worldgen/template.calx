@@ -36,6 +36,14 @@ import worldgen.region.{Region}
 import worldgen.shapes.{Shape, update_edges, update_from_neighbours}
 import worldgen.survive.{Env}
 
+fn locked_fits(x: i32, y: i32, z: i32) -> bool {
+    return x >= -33554432 and x <= 33554431 and z >= -33554432 and z <= 33554431 and y >= -2048 and y <= 2047
+}
+
+fn locked_key(x: i32, y: i32, z: i32) -> i64 {
+    return ((i64(x) & 0x3FFFFFFi64) << 38) | ((i64(z) & 0x3FFFFFFi64) << 12) | (i64(y) & 0xFFFi64)
+}
+
 /// `Mirror`, in its order.
 pub const MIRROR_NONE: i32 = 0
 pub const LEFT_RIGHT: i32 = 1
@@ -1475,7 +1483,7 @@ pub fn place_in_world<T: RandomSource>(e: Env, r: mut Region, t: Template, x: i3
     var max_x = -2147483648
     var max_y = -2147483648
     var max_z = -2147483648
-    let barrier = f.default_state(try f.named_block("barrier"))
+    var barrier: u32? = none
     for info in processed {
         if let b = s.bounds {
             if not b.inside(info.x, info.y, info.z) {
@@ -1489,7 +1497,10 @@ pub fn place_in_world<T: RandomSource>(e: Env, r: mut Region, t: Template, x: i3
         // Check the final palette or jigsaw state before installing a temporary barrier.
         let state = f.rotate(f.mirror(info.state, s.mirror), s.rotation)
         if info.nbt != none {
-            _ = r.set_block(f, info.x, info.y, info.z, barrier, 820)
+            if barrier == none {
+                barrier = some(f.default_state(try f.named_block("barrier")))
+            }
+            _ = r.set_block(f, info.x, info.y, info.z, barrier ?? 0u32, 820)
         }
         if not r.set_block(f, info.x, info.y, info.z, state, flags) {
             continue
@@ -1525,38 +1536,61 @@ pub fn place_in_world<T: RandomSource>(e: Env, r: mut Region, t: Template, x: i3
         }
     }
     // Liquid that flows into what's placed from sources beside it, until none does.
-    var filled = true
-    while filled and not to_fill.is_empty() {
-        filled = false
-        var left = List<(i32, i32, i32)>()
-        for (px, py, pz) in to_fill {
-            var source = try r.state(f, px, py, pz)
-            // Up, north, east, south, west.
-            let dx: List<i32> = [0, 0, 1, 0, -1]
-            let dy: List<i32> = [1, 0, 0, 0, 0]
-            let dz: List<i32> = [0, -1, 0, 1, 0]
-            var i: usize = 0
-            while i < 5 and not f.is_source(source) {
-                let nx = px + dx[i]
-                let ny = py + dy[i]
-                let nz = pz + dz[i]
-                let neighbour = try r.state(f, nx, ny, nz)
-                if f.is_source(neighbour) and not locked.contains((nx, ny, nz)) {
-                    source = neighbour
+    if not to_fill.is_empty() {
+        var locked_set: OpenHashSet<i64>? = none
+        if locked.len() >= 16usize {
+            var set = OpenHashSet<i64>()
+            var all_fit = true
+            for (lx, ly, lz) in locked {
+                if not locked_fits(lx, ly, lz) {
+                    all_fit = false
+                    break
                 }
-                i += 1
+                set.insert(locked_key(lx, ly, lz))
             }
-            if f.is_source(source) {
-                let here = try r.state(f, px, py, pz)
-                if f.liquid_container(f.block(here)) {
-                    _ = try place_liquid(f, mut r, px, py, pz, here, source)
-                    filled = true
-                    continue
-                }
+            if all_fit {
+                locked_set = some(set)
             }
-            left.push((px, py, pz))
         }
-        to_fill = left
+        // Up, north, east, south, west.
+        let dx: List<i32> = [0, 0, 1, 0, -1]
+        let dy: List<i32> = [1, 0, 0, 0, 0]
+        let dz: List<i32> = [0, -1, 0, 1, 0]
+        var filled = true
+        while filled and not to_fill.is_empty() {
+            filled = false
+            var left = List<(i32, i32, i32)>()
+            for (px, py, pz) in to_fill {
+                var source = try r.state(f, px, py, pz)
+                var i: usize = 0
+                while i < 5 and not f.is_source(source) {
+                    let nx = px + dx[i]
+                    let ny = py + dy[i]
+                    let nz = pz + dz[i]
+                    let neighbour = try r.state(f, nx, ny, nz)
+                    if f.is_source(neighbour) {
+                        let is_locked = match locked_set {
+                            some(ls) => locked_fits(nx, ny, nz) and ls.contains(locked_key(nx, ny, nz)),
+                            none => locked.contains((nx, ny, nz)),
+                        }
+                        if not is_locked {
+                            source = neighbour
+                        }
+                    }
+                    i += 1
+                }
+                if f.is_source(source) {
+                    let here = try r.state(f, px, py, pz)
+                    if f.liquid_container(f.block(here)) {
+                        _ = try place_liquid(f, mut r, px, py, pz, here, source)
+                        filled = true
+                        continue
+                    }
+                }
+                left.push((px, py, pz))
+            }
+            to_fill = left
+        }
     }
     if min_x <= max_x {
         if not s.known_shape {

@@ -81,7 +81,7 @@ import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, en
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
-import worldgen.scheduler.{Carried, Retro, Saved, Scheduler, WholeChunk}
+import worldgen.scheduler.{Carried, Evicted, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -675,9 +675,16 @@ const MOST_FAR_BULK: usize = 2048
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 64
 const CHUNK_WAIT_HEADROOM: usize = 25
+const TRIM_MIN_NANOS: u64 = 2000000000
 
-fn sched_active_cap(bulk: bool, workers: usize) -> usize {
-    return if bulk { (workers * 32).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+fn sched_active_cap(bulk: bool, workers: usize, save_pressured: bool = false) -> usize {
+    if bulk {
+        return (workers * 32).max(MAX_SCHED_ACTIVE).min(512usize)
+    }
+    if save_pressured {
+        return MAX_SCHED_ACTIVE
+    }
+    return (workers * 8).max(MAX_SCHED_ACTIVE).min(128usize)
 }
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
@@ -1115,16 +1122,10 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
     // No light was saved for it, so its lists of saved light are empty, not a `none` for each
     // section: two lists of 26 took 1.8 KB a chunk.
     _ = sections
-    var r = rest
-    // A chunk made again below zero keeps what its upgrade from before 1.13 left (CAL-74).
-    let kept_upgrade = r.upgrade.take()
-    let upgrading = r.upgrading
-    // The order its block entities go in its map, and its markers in its waiting ones, which
-    // isn't packed (CAL-1212, CAL-1311).
-    let order = r.map_order.copy()
-    r.map_order.clear()
-    let waiting_order = r.waiting_order.copy()
-    r.waiting_order.clear()
+    // Move out the fields not kept in `PackedRest`: a chunk made again below zero's upgrade
+    // (CAL-74), and the order of its block entities and markers (CAL-1212, CAL-1311).
+    let ChunkRest { block_entities: be, block_ticks: bt, fluid_ticks: ft, post_processing: pp, structures: st, entities: en, blending: bl, upgrade: kept_upgrade, upgrading: upgrading, map_order: order, waiting_order: waiting_order } = rest
+    let r = ChunkRest { block_entities: be, block_ticks: bt, fluid_ticks: ft, post_processing: pp, structures: st, entities: en, blending: bl }
     return SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(r)), upgrade: kept_upgrade, upgrading: upgrading, map_order: order, waiting_order: waiting_order }
 }
 
@@ -4754,6 +4755,7 @@ enum GenIn {
     Terrain(i32, i32, List<u8>)
     ProviderStage(i32, i32, List<u8>)
     Made(u32, Made, u64)
+    MadeBatch(u32, List<(Made, u64)>)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
     Written(List<(i64, u64)>, List<(i64, u64, ParkFailure)>, List<Entry>)
@@ -4972,6 +4974,7 @@ impl Task for GenWorker {
         var retags_in: usize = 0
         // A job's panic is contained (CAL-1046).
         var budget = Budget.new(Site.ChunkGen)
+        var jobs_since_carve_clear: usize = 0
         loop {
             var next: GenGiven? = none
             if held.is_empty() {
@@ -4980,6 +4983,7 @@ impl Task for GenWorker {
                 next = unsafe { tasks.wait_for(KEEP_COPY_NANOS) }
                 if next == none {
                     held.clear()
+                    jobs_since_carve_clear = 0
                     release_thread_mem()
                     next = tasks.wait()
                 }
@@ -4990,6 +4994,7 @@ impl Task for GenWorker {
             // the one made with them copied (CAL-880).
             if changes.value.retags != retags_in {
                 held.clear()
+                jobs_since_carve_clear = 0
             }
             if held.is_empty() {
                 reloads_in = 0
@@ -5057,8 +5062,11 @@ impl Task for GenWorker {
                 },
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
+                    var made_batch = List<(Made, u64)>()
+                    var ran_count: usize = 0
                     while not jobs.is_empty() {
                         let job = jobs.remove(0)
+                        ran_count += 1
                         // How long it takes is only told, for `--stage-times`: nothing made
                         // depends on it.
                         let began = unsafe { Instant.now() }
@@ -5089,12 +5097,33 @@ impl Task for GenWorker {
                                 _ => {},
                             }
                         } else {
-                            out.send(GenIn.Made(epoch, result, unsafe { Instant.now() }.nanos_since(began)))
+                            let elapsed = unsafe { Instant.now() }.nanos_since(began)
+                            let fast_batch = match result {
+                                Made.Starts(_, _, _, _, _) | Made.Biomes(_, _, _, _) | Made.Ring(_, _, _, _, _) => true,
+                                _ => false,
+                            }
+                            if fast_batch and not jobs.is_empty() {
+                                made_batch.push((result, elapsed))
+                            } else {
+                                if not made_batch.is_empty() {
+                                    out.send(GenIn.MadeBatch(epoch, made_batch))
+                                    made_batch = List<(Made, u64)>()
+                                }
+                                out.send(GenIn.Made(epoch, result, elapsed))
+                            }
                         }
                     }
+                    if not made_batch.is_empty() {
+                        out.send(GenIn.MadeBatch(epoch, made_batch))
+                    }
+                    jobs_since_carve_clear += ran_count
                     out.send(GenIn.Free)
                     continue
                 },
+            }
+            if jobs_since_carve_clear > 0 {
+                held[0].clear_carve_cache()
+                jobs_since_carve_clear = 0
             }
             out.send(GenIn.AuxiliaryDone)
         }
@@ -5317,6 +5346,7 @@ fn retry_one_park(s: mut GenState, out: mut GenOut, key: i64, on_close: bool) ->
     pending.retry_at = 0
     s.parked_pending.insert(key, pending.copy())
     s.parking.insert(key, true)
+    touch_region(mut s, i32.wrap(key), i32.wrap(key >> 32))
     send_parked(mut s.to_io, new_gen, pending.save)
     return true
 }
@@ -5443,6 +5473,7 @@ struct GenState {
     urgent_wants: List<i64> = List<i64>()
     forward_wants: List<i64> = List<i64>()
     forward_keys: OpenHashSet<i64> = OpenHashSet<i64>()
+    forward_queue: Deque<(i32, i32, bool, u64)> = Deque<(i32, i32, bool, u64)>()
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -5454,9 +5485,13 @@ struct GenState {
     want_full: OpenHashSet<i64> = OpenHashSet<i64>()
     renew_on_overflow: Sender<bool>? = none
     sched_active: OpenHashSet<i64> = OpenHashSet<i64>()
-    // Periodic trim counter on GenThread so freed `Filled.states` large blocks don't pile up in
-    // `calx_alloc`'s 256 MiB large-block cache during sustained high-speed flight.
+    // Periodic trim counter and timestamp on GenThread so freed `Filled.states` large blocks don't
+    // pile up in `calx_alloc`'s 256 MiB large-block cache without trimming on every burst.
     finished_since_trim: usize = 0
+    last_trim_ns: u64 = 0
+    evict_active: bool = false
+    evict_stalls: usize = 0
+    evict_backoff: usize = 0
     // How many tasks of jobs are out, of whatever epoch: a batch of terrain jobs is one (D298).
     tasks_out: usize = 0
     auxiliary_out: usize = 0
@@ -5511,6 +5546,8 @@ struct GenState {
     // Which chunks each region's file has, by `chunk_key` of the region, as the IO thread found
     // them and has written since, and the chunks to look at that wait for their region's (D334).
     presence: Map<i64, List<u64>> = Map<i64, List<u64>>()
+    absent_regions: OpenHashSet<i64> = OpenHashSet<i64>()
+    touched_regions: OpenHashSet<i64> = OpenHashSet<i64>()
     looks: Map<i64, List<(i32, i32)>> = Map<i64, List<(i32, i32)>>()
     // The chunks asked for after they were written and let go, by a read from before they were
     // written, which are read again.
@@ -5874,7 +5911,7 @@ impl GenOut {
         let asked = match m {
             GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
             GenIn.AuxiliaryDone => false,
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -6016,8 +6053,19 @@ impl GenOut {
                     s.sched = some(sched)
                 }
                 s.forward_keys.clear()
+                s.forward_queue.clear()
                 for k in keys {
+                    if s.forward_keys.contains(k) {
+                        continue
+                    }
                     s.forward_keys.insert(k)
+                    if s.want_queued.contains(k) and s.asked.contains(k) {
+                        let fx = i32.wrap(k)
+                        let fz = i32.wrap(k >> 32)
+                        let finit = not s.want_full.contains(k)
+                        let fseq = s.asked[k][0].ask_seq
+                        s.forward_queue.push_last((fx, fz, finit, fseq))
+                    }
                 }
                 s.forward_wants = keys
             },
@@ -6074,65 +6122,10 @@ impl GenOut {
                 self.waker.wake()
             },
             GenIn.Made(epoch, made, nanos) => {
-                let stage = stage_of(made)
-                s.stage_nanos[stage] += nanos
-                s.stages_changed = true
-                if epoch == s.epoch {
-                    if stage == 1 {
-                        s.protos_dirty = true
-                    }
-                    if let g = s.sched.take() {
-                        var sched = g
-                        sched.take(made)
-                        self.refs_dropped(s.record_terrain, mut sched)
-                        while let (x, z) = sched.unavailable.pop() {
-                            let key = chunk_key(x, z)
-                            s.sched_active.remove(key)
-                            _ = s.init_asks.remove(key)
-                            if let works = s.asked.remove(key) {
-                                for w in works {
-                                    s.withdrawals.push_last(Done.Unavailable(w.pos, w.io.copy(), w.made.copy()))
-                                }
-                            }
-                            if spawn_tries(s, x, z) {
-                                var find = s.spawn.take()!
-                                find.asked = false
-                                // spawn_ended releases the active search's held chunks.
-                                for i in find.at..find.offsets.len() {
-                                    let (ox, oz) = find.offsets[i]
-                                    let k = chunk_key(find.x + ox, find.z + oz)
-                                    if s.finished.contains(k) { find.completed.insert(k, s.finished[k].chunk.copy()) }
-                                }
-                                s.spawn_retry = some(find)
-                                s.spawn_wanted = false
-                                self.spawn_ended(mut s, Done.SpawnUnavailable)
-                            }
-                        }
-                        // Each it decorated, for the server to record (CAL-903), with the points of
-                        // interest it changed (CAL-960).
-                        if not sched.decorations.is_empty() {
-                            for i in 0..sched.decorations.len() {
-                                let (dx, dz, kept) = sched.decorations[i]
-                                var records = s.terrain.decorating(dx, dz)
-                                while let (x, z, bytes) = records.pop() {
-                                    self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
-                                }
-                                let changes = if i < sched.decoration_pois.len() { sched.decoration_pois[i].copy() } else { List<PoiChange>() }
-                                // And the blocks it set in full chunks (CAL-1185).
-                                let sets = if i < sched.decoration_sets.len() { sched.decoration_sets[i].copy() } else { List<(i32, i32, i32, u32)>() }
-                                // And the block entities it changed in full chunks (CAL-1245).
-                                let data = if i < sched.decoration_data.len() { sched.decoration_data[i].copy() } else { List<(i32, i32, i32, Tag)>() }
-                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes, sets, data, if s.record_terrain { kept } else { none }))
-                            }
-                            sched.decorations.clear()
-                            sched.decoration_pois.clear()
-                            sched.decoration_sets.clear()
-                            sched.decoration_data.clear()
-                            self.waker.wake()
-                        }
-                        s.sched = some(sched)
-                    }
-                }
+                self.take_made_batch(mut s, epoch, [(made, nanos)])
+            },
+            GenIn.MadeBatch(epoch, batch) => {
+                self.take_made_batch(mut s, epoch, batch)
             },
             GenIn.Finished(epoch, x, z, saved, nanos, lines) => {
                 s.stage_nanos[5] += nanos
@@ -6145,6 +6138,7 @@ impl GenOut {
                 // Full, wherever it goes, till it's written (CAL-114).
                 let fkey = chunk_key(x, z)
                 s.full_unwritten.insert(fkey, true)
+                touch_region(mut s, x, z)
                 _ = s.parking.remove(fkey)
                 _ = s.parked_pending.remove(fkey)
                 s.parked_failed.remove(fkey)
@@ -6242,6 +6236,7 @@ impl GenOut {
                     // On the disk now, for the scheduler's looks (D334).
                     let x = i32.wrap(k)
                     let z = i32.wrap(k >> 32)
+                    touch_region(mut s, x, z)
                     let region = chunk_key(x >> 5, z >> 5)
                     if s.presence.contains(region) {
                         let i = (x & 31) + (z & 31) * 32
@@ -6383,6 +6378,13 @@ impl GenOut {
                         Saved.Full => true,
                         _ => false,
                     }
+                    let is_nothing = match saved {
+                        Saved.Nothing => true,
+                        _ => false,
+                    }
+                    if not is_nothing or starts != none or old != none {
+                        touch_region_sched(mut s, mut sched, x, z)
+                    }
                     let pk = chunk_key(x, z)
                     sched.peeked_old(x, z, saved, starts, old)
                     if is_full {
@@ -6481,15 +6483,22 @@ impl GenOut {
                 }
             },
             GenIn.Presence(region, bits) => {
+                let empty = all_zero_bits(bits)
                 s.presence.insert(region, bits)
                 let waiting = s.looks.remove(region) ?? List<(i32, i32)>()
                 if let g = s.sched.take() {
                     var sched = g
+                    if empty and not s.record_looks and not s.touched_regions.contains(region) {
+                        s.absent_regions.insert(region)
+                        sched.absent_regions.insert(region)
+                    }
                     for spot in waiting {
                         let (x, z) = spot
                         look(mut s, mut self, mut sched, x, z)
                     }
                     s.sched = some(sched)
+                } else if empty and not s.record_looks and not s.touched_regions.contains(region) {
+                    s.absent_regions.insert(region)
                 }
             },
             // The service told first, so a worker that asks for it after it takes the task in is
@@ -6554,6 +6563,90 @@ impl GenOut {
                 }
             },
         }
+    }
+
+    fn take_made_batch(mut self, s: mut GenState, epoch: u32, batch: own List<(Made, u64)>) {
+        if batch.is_empty() {
+            return
+        }
+        var any_starts = false
+        for i in 0..batch.len() {
+            let stage = stage_of(batch[i].0)
+            s.stage_nanos[stage] += batch[i].1
+            s.stages_changed = true
+            if stage == 1 {
+                any_starts = true
+            }
+        }
+        if epoch != s.epoch {
+            return
+        }
+        if any_starts {
+            s.protos_dirty = true
+        }
+        let g = s.sched.take() else return
+        var sched = g
+        var items = batch
+        items.reverse()
+        while let (made, _) = items.pop() {
+            sched.take(made)
+        }
+        self.refs_dropped(s.record_terrain, mut sched)
+        while let (x, z) = sched.unavailable.pop() {
+            let key = chunk_key(x, z)
+            s.sched_active.remove(key)
+            _ = s.init_asks.remove(key)
+            if let works = s.asked.remove(key) {
+                for w in works {
+                    s.withdrawals.push_last(Done.Unavailable(w.pos, w.io.copy(), w.made.copy()))
+                }
+            }
+            if spawn_tries(s, x, z) {
+                var find = s.spawn.take()!
+                find.asked = false
+                // spawn_ended releases the active search's held chunks.
+                for i in find.at..find.offsets.len() {
+                    let (ox, oz) = find.offsets[i]
+                    let k = chunk_key(find.x + ox, find.z + oz)
+                    if s.finished.contains(k) { find.completed.insert(k, s.finished[k].chunk.copy()) }
+                }
+                s.spawn_retry = some(find)
+                s.spawn_wanted = false
+                self.spawn_ended(mut s, Done.SpawnUnavailable)
+            }
+        }
+        // Each it decorated, for the server to record (CAL-903), with the points of interest it
+        // changed (CAL-960), moved out in order without copying the per-chunk lists.
+        if not sched.decorations.is_empty() {
+            sched.decorations.reverse()
+            sched.decoration_pois.reverse()
+            sched.decoration_sets.reverse()
+            sched.decoration_data.reverse()
+            var woke = false
+            while let (dx, dz, kept) = sched.decorations.pop() {
+                let changes = sched.decoration_pois.pop() ?? List<PoiChange>()
+                // And the blocks it set in full chunks (CAL-1185).
+                let sets = sched.decoration_sets.pop() ?? List<(i32, i32, i32, u32)>()
+                // And the block entities it changed in full chunks (CAL-1245).
+                let data = sched.decoration_data.pop() ?? List<(i32, i32, i32, Tag)>()
+                var records = s.terrain.decorating(dx, dz)
+                while let (x, z, bytes) = records.pop() {
+                    self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
+                    woke = true
+                }
+                if s.record_looks or s.record_terrain or not changes.is_empty() or not sets.is_empty() or not data.is_empty() {
+                    self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes, sets, data, if s.record_terrain { kept } else { none }))
+                    woke = true
+                }
+            }
+            sched.decoration_pois.clear()
+            sched.decoration_sets.clear()
+            sched.decoration_data.clear()
+            if woke {
+                self.waker.wake()
+            }
+        }
+        s.sched = some(sched)
     }
 
     // Does what can be done without waiting: the spawn's next chunk asked for, and the most
@@ -6624,15 +6717,44 @@ impl GenOut {
         }
         let check_every = if bulk { CHECK_EVERY_BULK } else { CHECK_EVERY }
         let most_far = if bulk { MOST_FAR_BULK } else { MOST_FAR }
+        let active_cap = sched_active_cap(bulk, s.workers, s.save_pressured)
+        let proto_cap = if bulk { (s.workers * 192).max(384usize).min(2048usize) } else { (s.workers * 12).max(96usize).min(256usize) }
+        if s.evict_backoff > 0 {
+            s.evict_backoff -= 1
+        }
         if s.wants >= check_every {
             s.wants = 0
-            if sched.kept_outside(s.hot, CELL_SHIFT) > most_far {
-                s.renew_due = true
+            if sched.kept_outside(s.hot, CELL_SHIFT) > most_far or (not bulk and (sched.biomes_count() > most_far * 4 or sched.starts_count() > most_far * 4)) {
+                s.evict_active = true
             }
+        } else if not bulk and not s.evict_active and s.evict_backoff == 0 and sched.proto_count() >= proto_cap {
+            s.evict_active = true
         }
         let renew_overflow = s.renew_on_overflow != none and not s.want_queued.is_empty()
         if renew_overflow {
             s.renew_due = true
+        }
+        if s.evict_active and not s.closing and not s.renew_due {
+            let evict_budget = if bulk { 64usize } else { 32usize }
+            let evicted = evict_cold_step(mut s, mut self, mut sched, evict_budget)
+            if evicted > 0 {
+                s.evict_stalls = 0
+                progressed = true
+                if sched.evict_queue_empty() {
+                    s.evict_active = false
+                }
+            } else {
+                s.evict_stalls += 1
+                if sched.evict_queue_empty() or s.evict_stalls >= 64usize {
+                    if sched.kept_outside(s.hot, CELL_SHIFT) > most_far * 2 {
+                        s.renew_due = true
+                    } else {
+                        s.evict_active = false
+                        s.evict_stalls = 0
+                        s.evict_backoff = 64usize
+                    }
+                }
+            }
         }
         // The scheduler starts again, or the server stops, once no chunk's out, so what it keeps
         // part-way is all there to save; till then no more goes out (CAL-114). Stopping, what the
@@ -6665,8 +6787,6 @@ impl GenOut {
             progressed = true
         }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        let active_cap = sched_active_cap(bulk, s.workers)
-        let proto_cap = if bulk { (s.workers * 192).max(384usize).min(2048usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         let active_floor = if bulk { (s.workers * 16).max(16usize).min(active_cap) } else { 16usize }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < active_floor) and not s.closing and not s.renew_due {
             let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
@@ -6784,7 +6904,7 @@ impl GenOut {
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
             let batch = if (s.save_pressured and not bulk) or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { if bulk and s.workers > 1 { 8usize } else { TERRAIN_BATCH } } else { 1usize }
-            let task_cap = if bulk { s.workers * 4 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
+            let task_cap = if bulk { s.workers * 2 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
             while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
                 let job = sched.next(urgent_only: save_throttled) else break
@@ -6931,7 +7051,11 @@ impl GenOut {
         let trim_every = if s.bulk { 2048usize } else { 384usize }
         if s.finished_since_trim >= trim_every {
             s.finished_since_trim = 0
-            release_thread_mem()
+            let now = unsafe { Instant.now() }.nanos_since(s.began)
+            if now >= s.last_trim_ns + TRIM_MIN_NANOS {
+                s.last_trim_ns = now
+                release_thread_mem()
+            }
         }
         // A chunk saved full, which the scheduler finished from its save read through, as only the
         // spawn's search asks one finished: its save is the chunk, which vanilla's `getChunk`
@@ -7112,11 +7236,14 @@ impl GenOut {
                 _ = s.reread.remove(key)
                 _ = s.full_unwritten.remove(key)
                 s.renew_due = true
-            } else if not s.closing and (s.sched_active.len() >= sched_active_cap(s.bulk, s.workers) or not s.want_queued.is_empty()) {
+            } else if not s.closing and (s.sched_active.len() >= sched_active_cap(s.bulk, s.workers, s.save_pressured) or not s.want_queued.is_empty()) {
                 s.want_queue.push_last((x, z, init, seq))
                 s.want_queued.insert(key)
                 if not init {
                     s.want_full.insert(key)
+                }
+                if s.forward_keys.contains(key) {
+                    s.forward_queue.push_last((x, z, init, seq))
                 }
             } else if let g = s.sched.take() {
                 var sched = g
@@ -7257,6 +7384,7 @@ impl GenOut {
         _ = s.init_held.remove(key)
         s.init_saved.insert(key, true)
         s.parking.insert(key, true)
+        touch_region(mut s, pos.x, pos.z)
         _ = s.parked_pending.remove(key)
         s.parked_failed.remove(key)
         s.retried_on_close.remove(key)
@@ -7478,22 +7606,29 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
         fresh.by_asking = not pregen
     }
     fresh.own_terrain = s.own_terrain.copy()
+    fresh.absent_regions = s.absent_regions.copy()
     for (k, _) in s.full_unwritten {
         fresh.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
     }
-    // Those the server holds decorated and no further are carried on from what this one had of
-    // them, as they're saved, the server having them as they are; and those it let go of and
-    // saved are read from its save (CAL-901).
-    if let context = s.context {
-        for p in held {
+    // Those the server holds decorated and no further are carried on in memory without
+    // round-tripping through `parked_data` -> `to_chunk` -> `read_saved` (CAL-901).
+    var held_list = held
+    held_list.reverse()
+    while let p = held_list.pop() {
+        if p.decorated {
+            fresh.restore_held(p)
+        } else if let context = s.context {
             let (x, z) = (p.x, p.z)
-            var data = parked_data(context.value.format, context.value.table, p.copy())
+            var data = parked_data(context.value.format, context.value.table, p)
             data.status = context.value.format.init_light_status()
             fresh.peeked(x, z, Saved.Decorated(data))
             fresh.want_decorated(x, z, false)
         }
     }
     s.init_saved = Map<i64, bool>()
+    s.evict_active = false
+    s.evict_stalls = 0
+    s.evict_backoff = 0
     var order = List<(u64, i64, bool)>()
     for (k, works) in s.asked {
         var init = true
@@ -7507,8 +7642,9 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.want_queued.clear()
     s.want_full.clear()
     s.want_queue.clear()
+    s.forward_queue.clear()
     let bulk = s.bulk
-    let active_cap = sched_active_cap(bulk, s.workers)
+    let active_cap = sched_active_cap(bulk, s.workers, s.save_pressured)
     for (seq, k, init) in order {
         let kx = i32.wrap(k)
         let kz = i32.wrap(k >> 32)
@@ -7524,6 +7660,9 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
             s.want_queued.insert(k)
             if not init {
                 s.want_full.insert(k)
+            }
+            if s.forward_keys.contains(k) {
+                s.forward_queue.push_last((kx, kz, init, seq))
             }
         }
     }
@@ -7578,35 +7717,31 @@ fn earlier_queued_want(s: GenState, k: i64) -> i64? {
 }
 
 fn pop_forward_want(s: mut GenState) -> (i32, i32, bool, u64)? {
-    var pending = false
-    for k in s.forward_wants {
-        if s.want_queued.contains(k) {
-            pending = true
-            break
-        }
-    }
-    if not pending {
+    if s.forward_queue.is_empty() {
         return none
     }
-    let count = s.want_queue.len()
-    for i in 0..count {
-        let w = s.want_queue.pop_first() else break
+    var skipped = List<(i32, i32, bool, u64)>()
+    var picked: (i32, i32, bool, u64)? = none
+    while let w = s.forward_queue.pop_first() {
         let (x, z, _, seq) = w
         let k = chunk_key(x, z)
-        if s.forward_keys.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) and s.asked[k][0].ask_seq == seq and earlier_queued_want(s, k) == none {
-            for _ in i + 1..count {
-                let rest = s.want_queue.pop_first() else break
-                s.want_queue.push_last(rest)
-            }
-            return some(w)
+        if not s.forward_keys.contains(k) or not s.want_queued.contains(k) or not s.asked.contains(k) or s.asked[k][0].ask_seq != seq {
+            continue
         }
-        s.want_queue.push_last(w)
+        if earlier_queued_want(s, k) == none {
+            picked = some((x, z, not s.want_full.contains(k), seq))
+            break
+        }
+        skipped.push(w)
     }
-    return none
+    while let w = skipped.pop() {
+        s.forward_queue.push_first(w)
+    }
+    return picked
 }
 
 fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
-    let cap = sched_active_cap(s.bulk, s.workers) + CHUNK_WAIT_HEADROOM
+    let cap = sched_active_cap(s.bulk, s.workers, s.save_pressured) + CHUNK_WAIT_HEADROOM
     let before = s.sched_active.len()
     if before >= cap {
         return false
@@ -7671,7 +7806,8 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                     for (k, level) in s.ticket_levels {
                         sched.ticket_level(i32.wrap(k), i32.wrap(k >> 32), level)
                     }
-                    sched.report_decorations = true
+                    sched.report_decorations = s.record_looks or s.live_terrain
+                    sched.absent_regions = s.absent_regions.copy()
                     sched.own_terrain = s.own_terrain.copy()
                     for (k, _) in s.full_unwritten {
                         sched.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
@@ -7857,6 +7993,9 @@ fn release_gen_state(s: mut GenState) {
     s.to_templates = none
     s.light_states = none
     s.idle_renewed = false
+    s.evict_active = false
+    s.evict_stalls = 0
+    s.evict_backoff = 0
 }
 
 fn settle(s: mut GenState, out: mut GenOut, now: u64) {
@@ -7883,6 +8022,129 @@ fn settle(s: mut GenState, out: mut GenOut, now: u64) {
 // (CAL-114): each chunk with its terrain, but a full one's, goes to the IO thread, which has a
 // saver encode it and writes it; until it's written, a look at it asks the IO thread. Those saved
 // with their terrain alone are this run's, and decorated ones aren't any more.
+fn all_zero_bits(bits: List<u64>) -> bool {
+    for word in bits {
+        if word != 0u64 {
+            return false
+        }
+    }
+    return true
+}
+
+fn touch_region(s: mut GenState, x: i32, z: i32) {
+    let region = chunk_key(x >> 5, z >> 5)
+    if not s.touched_regions.contains(region) {
+        s.touched_regions.insert(region)
+        s.absent_regions.remove(region)
+        if let sched = mut s.sched {
+            sched.absent_regions.remove(region)
+        }
+    }
+}
+
+fn touch_region_sched(s: mut GenState, sched: mut Scheduler, x: i32, z: i32) {
+    let region = chunk_key(x >> 5, z >> 5)
+    if not s.touched_regions.contains(region) {
+        s.touched_regions.insert(region)
+        s.absent_regions.remove(region)
+        sched.absent_regions.remove(region)
+    }
+}
+
+fn send_park_biomes(s: mut GenState, sched: mut Scheduler, x: i32, z: i32, biomes: own List<i32>, structures: own Tag) {
+    let key = chunk_key(x, z)
+    if s.init_held.contains(key) or s.init_saved.contains(key) {
+        return
+    }
+    let pos = ChunkPos { x: x, z: z }
+    s.next_park_gen += 1
+    let gen = s.next_park_gen
+    let sb = Shared(biomes)
+    let ss = Shared(structures)
+    s.parking.insert(key, true)
+    s.own_parked.insert(key, true)
+    touch_region_sched(mut s, mut sched, x, z)
+    s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Biomes(pos, sb.copy(), ss.copy()) })
+    s.parked_failed.remove(key)
+    s.to_io.send(Ask.ParkBiomes(pos, gen, sb, ss))
+}
+
+fn send_park_starts(s: mut GenState, sched: mut Scheduler, x: i32, z: i32, structures: own Tag) {
+    let key = chunk_key(x, z)
+    if s.init_held.contains(key) or s.init_saved.contains(key) {
+        return
+    }
+    let pos = ChunkPos { x: x, z: z }
+    s.next_park_gen += 1
+    let gen = s.next_park_gen
+    let ss = Shared(structures)
+    s.parking.insert(key, true)
+    s.own_parked.insert(key, true)
+    touch_region_sched(mut s, mut sched, x, z)
+    s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Starts(pos, ss.copy()) })
+    s.parked_failed.remove(key)
+    s.to_io.send(Ask.ParkStarts(pos, gen, ss))
+}
+
+fn send_park_chunk(s: mut GenState, sched: mut Scheduler, p: own Parked, sync_sched_own: bool) {
+    let key = chunk_key(p.x, p.z)
+    if p.decorated {
+        _ = s.own_terrain.remove(key)
+        if sync_sched_own {
+            _ = sched.own_terrain.remove(key)
+        }
+    } else {
+        s.own_terrain.insert(key, true)
+        if sync_sched_own {
+            sched.own_terrain.insert(key, true)
+        }
+        if s.terrain.parked(p.x, p.z) {
+            _ = s.looked.remove(key)
+        }
+    }
+    let pos = ChunkPos { x: p.x, z: p.z }
+    s.next_park_gen += 1
+    let gen = s.next_park_gen
+    let sp = Shared(p)
+    s.parking.insert(key, true)
+    s.own_parked.insert(key, true)
+    touch_region_sched(mut s, mut sched, pos.x, pos.z)
+    s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Chunk(pos, sp.copy()) })
+    s.parked_failed.remove(key)
+    s.to_io.send(Ask.Park(pos, gen, sp))
+}
+
+fn evict_cold_step(s: mut GenState, out: mut GenOut, sched: mut Scheduler, budget: usize) -> usize {
+    let Evicted { biomes: b_list, starts: s_list, protos: p_list, count: count } = sched.evict_cold(s.hot, CELL_SHIFT, s.init_held, s.init_saved, s.sched_active, s.full_unwritten, budget)
+    if count == 0 {
+        return 0
+    }
+    var biomes = b_list
+    biomes.reverse()
+    while let (x, z, bio, st) = biomes.pop() {
+        send_park_biomes(mut s, mut sched, x, z, bio, st)
+    }
+    var starts = s_list
+    starts.reverse()
+    while let (x, z, st) = starts.pop() {
+        send_park_starts(mut s, mut sched, x, z, st)
+    }
+    var protos = p_list
+    while let p = protos.pop() {
+        let key = chunk_key(p.x, p.z)
+        if s.init_held.contains(key) or s.init_saved.contains(key) {
+            continue
+        }
+        send_park_chunk(mut s, mut sched, p, true)
+    }
+    out.refs_dropped(s.record_terrain, mut sched)
+    if not s.closing and not s.parked_failed.is_empty() {
+        let now = unsafe { Instant.now() }.nanos_since(s.began)
+        _ = retry_failed_parks(mut s, mut out, false, now)
+    }
+    return count
+}
+
 fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> {
     var held = List<Parked>()
     // The chunks beside those whose terrain was made, with their biomes, as vanilla's pyramid takes
@@ -7890,39 +8152,14 @@ fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> 
     var parked_b = sched.parked_biomes()
     parked_b.reverse()
     while let (x, z, biomes, structures) = parked_b.pop() {
-        let key = chunk_key(x, z)
-        if s.init_held.contains(key) or s.init_saved.contains(key) {
-            continue
-        }
-        let pos = ChunkPos { x: x, z: z }
-        s.next_park_gen += 1
-        let gen = s.next_park_gen
-        let sb = Shared(biomes)
-        let ss = Shared(structures)
-        s.parking.insert(key, true)
-        s.own_parked.insert(key, true)
-        s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Biomes(pos, sb.copy(), ss.copy()) })
-        s.parked_failed.remove(key)
-        s.to_io.send(Ask.ParkBiomes(pos, gen, sb, ss))
+        send_park_biomes(mut s, mut sched, x, z, biomes, structures)
     }
     // The chunks with only their starts, whose starts a decoration changed (CAL-271) or which a
     // holder past 36 had made (CAL-832).
     var parked_s = sched.parked_starts()
     parked_s.reverse()
     while let (x, z, structures) = parked_s.pop() {
-        let key = chunk_key(x, z)
-        if s.init_held.contains(key) or s.init_saved.contains(key) {
-            continue
-        }
-        let pos = ChunkPos { x: x, z: z }
-        s.next_park_gen += 1
-        let gen = s.next_park_gen
-        let ss = Shared(structures)
-        s.parking.insert(key, true)
-        s.own_parked.insert(key, true)
-        s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Starts(pos, ss.copy()) })
-        s.parked_failed.remove(key)
-        s.to_io.send(Ask.ParkStarts(pos, gen, ss))
+        send_park_starts(mut s, mut sched, x, z, structures)
     }
     var parked = sched.parked()
     while let p = parked.pop() {
@@ -7936,23 +8173,7 @@ fn park(s: mut GenState, out: mut GenOut, sched: mut Scheduler) -> List<Parked> 
         if s.init_saved.contains(key) {
             continue
         }
-        if p.decorated {
-            _ = s.own_terrain.remove(key)
-        } else {
-            s.own_terrain.insert(key, true)
-            if s.terrain.parked(p.x, p.z) {
-                _ = s.looked.remove(key)
-            }
-        }
-        let pos = ChunkPos { x: p.x, z: p.z }
-        s.next_park_gen += 1
-        let gen = s.next_park_gen
-        let sp = Shared(p)
-        s.parking.insert(key, true)
-        s.own_parked.insert(key, true)
-        s.parked_pending.insert(key, PendingPark { gen: gen, save: ParkedSave.Chunk(pos, sp.copy()) })
-        s.parked_failed.remove(key)
-        s.to_io.send(Ask.Park(pos, gen, sp))
+        send_park_chunk(mut s, mut sched, p, false)
     }
     if not s.closing {
         let now = unsafe { Instant.now() }.nanos_since(s.began)

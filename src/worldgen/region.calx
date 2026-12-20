@@ -281,6 +281,8 @@ pub struct BlockEntity {
     /// for it, `ProtoChunk.pendingBlockEntities`, what it loads as in its type, data and
     /// components (CAL-922).
     pub packed: bool = false
+    /// Whether this entry is a plain `{x, y, z, id: "DUMMY"}` marker created by `put_block`.
+    pub plain_dummy: bool = false
 }
 
 impl BlockEntity {
@@ -381,6 +383,8 @@ pub struct RegionChunk {
     // Lazy O(1) dedup index for scheduled ticks once a chunk accumulates >= 8 entries.
     block_tick_set: OpenHashSet<u64>? = none
     fluid_tick_set: OpenHashSet<u64>? = none
+    // Lazy O(1) position index into `block_entities` once a chunk accumulates >= 8 entries.
+    be_index: Map<i64, usize>? = none
     pub entities: List<Tag>
     /// Whether its `WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG` heightmaps were read, `get_height`,
     /// which a running level's chunk holds from then on as they were primed (CAL-472, CAL-912).
@@ -415,7 +419,66 @@ pub struct RegionChunk {
     pub upscaled_biomes: List<BiomeContainer> = List<BiomeContainer>()
 }
 
+fn be_pos_fits(x: i32, y: i32, z: i32) -> bool {
+    return x >= -33554432 and x <= 33554431 and z >= -33554432 and z <= 33554431 and y >= -2048 and y <= 2047
+}
+
 impl RegionChunk {
+    fn find_be(self, x: i32, y: i32, z: i32) -> usize? {
+        if be_pos_fits(x, y, z) {
+            if let idx_map = self.be_index {
+                return idx_map.get(BlockPos { x: x, y: y, z: z }.pack())
+            }
+        }
+        for i in 0..self.block_entities.len() {
+            let at = self.block_entities[i].x == x and self.block_entities[i].y == y
+            if at and self.block_entities[i].z == z {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    fn ensure_be_index(mut self) {
+        if self.be_index != none or self.block_entities.len() < 8usize {
+            return
+        }
+        var idx_map = Map<i64, usize>()
+        for i in 0..self.block_entities.len() {
+            let bx = self.block_entities[i].x
+            let by = self.block_entities[i].y
+            let bz = self.block_entities[i].z
+            if not be_pos_fits(bx, by, bz) {
+                return
+            }
+            let k = BlockPos { x: bx, y: by, z: bz }.pack()
+            if not idx_map.contains(k) {
+                idx_map.insert(k, i)
+            }
+        }
+        self.be_index = some(idx_map)
+    }
+
+    fn push_be(mut self, be: own BlockEntity) {
+        let idx = self.block_entities.len()
+        let bx = be.x
+        let by = be.y
+        let bz = be.z
+        self.block_entities.push(be)
+        if not be_pos_fits(bx, by, bz) {
+            self.be_index = none
+            return
+        }
+        if let idx_map = mut self.be_index {
+            let k = BlockPos { x: bx, y: by, z: bz }.pack()
+            if not idx_map.contains(k) {
+                idx_map.insert(k, idx)
+            }
+        } else if self.block_entities.len() >= 8usize {
+            self.ensure_be_index()
+        }
+    }
+
     pub fn copy_provider_heights(self, chunk: mut Chunk) {
         for kind in self.provider_heights {
             let k = usize.wrap(kind)
@@ -719,8 +782,9 @@ impl RegionChunk {
     /// one waiting, for the level to keep waiting (CAL-921).
     pub fn saved_block_entities(self, facts: Facts, lines: mut List<Entry>) -> List<Tag> {
         // Each real one set, in its map's order, and whether it's kept.
+        let order = self.real_order()
         var kept: List<bool> = [false; self.block_entities.len()]
-        for i in self.real_order() {
+        for i in order {
             let be = self.block_entities[i].copy()
             let state = self.read_for_height(facts, self.filled.min_y, be.x, be.y, be.z)
             let at = "BlockPos\{x={be.x}, y={be.y}, z={be.z}\}"
@@ -744,7 +808,7 @@ impl RegionChunk {
         // map, in the order its `ProtoChunk`'s map gives them, and its markers, put in all at
         // once, `putAll`, in their `HashMap`'s order, which makes room for them first (CAL-1305).
         var held = OpenHashMap<BlockPos, bool>()
-        for i in self.real_order() {
+        for i in order {
             if kept[i] {
                 held.insert(BlockPos { x: self.block_entities[i].x, y: self.block_entities[i].y, z: self.block_entities[i].z }, true)
             }
@@ -797,6 +861,7 @@ impl RegionChunk {
     // `map_order` gives them; one real with nothing put for it, which only a chunk read
     // part-way could have, after them.
     fn real_order(self) -> List<usize> {
+        let n = self.block_entities.len()
         var map = OpenHashMap<BlockPos, bool>()
         for (x, y, z, put) in self.map_log {
             if put {
@@ -806,18 +871,36 @@ impl RegionChunk {
             }
         }
         var out = List<usize>()
-        var placed: List<bool> = [false; self.block_entities.len()]
-        for (pos, _) in map {
-            for i in 0..self.block_entities.len() {
-                let at = self.block_entities[i].x == pos.x and self.block_entities[i].y == pos.y and self.block_entities[i].z == pos.z
-                if not placed[i] and self.block_entities[i].real and at {
+        var placed: List<bool> = [false; n]
+        if n >= 8usize {
+            var heads = OpenHashMap<BlockPos, usize>()
+            for i in 0..n {
+                if self.block_entities[i].real {
+                    let bp = BlockPos { x: self.block_entities[i].x, y: self.block_entities[i].y, z: self.block_entities[i].z }
+                    if not heads.contains(bp) {
+                        heads.insert(bp, i)
+                    }
+                }
+            }
+            for (pos, _) in map {
+                if let i = heads.get(pos) {
                     out.push(i)
                     placed[i] = true
-                    break
+                }
+            }
+        } else {
+            for (pos, _) in map {
+                for i in 0..n {
+                    let at = self.block_entities[i].x == pos.x and self.block_entities[i].y == pos.y and self.block_entities[i].z == pos.z
+                    if not placed[i] and self.block_entities[i].real and at {
+                        out.push(i)
+                        placed[i] = true
+                        break
+                    }
                 }
             }
         }
-        for i in 0..self.block_entities.len() {
+        for i in 0..n {
             if not placed[i] and self.block_entities[i].real {
                 out.push(i)
             }
@@ -886,12 +969,28 @@ impl RegionChunk {
             set.insert(pos)
         }
         var out = List<usize>()
-        for pos in set {
-            for i in 0..self.block_entities.len() {
-                let at = self.block_entities[i].x == pos.x and self.block_entities[i].y == pos.y
-                if at and self.block_entities[i].z == pos.z {
+        let n = self.block_entities.len()
+        if n >= 8usize {
+            var by_pos = OpenHashMap<BlockPos, usize>()
+            for i in 0..n {
+                let bp = BlockPos { x: self.block_entities[i].x, y: self.block_entities[i].y, z: self.block_entities[i].z }
+                if not by_pos.contains(bp) {
+                    by_pos.insert(bp, i)
+                }
+            }
+            for pos in set {
+                if let i = by_pos.get(pos) {
                     out.push(i)
-                    break
+                }
+            }
+        } else {
+            for pos in set {
+                for i in 0..n {
+                    let at = self.block_entities[i].x == pos.x and self.block_entities[i].y == pos.y
+                    if at and self.block_entities[i].z == pos.z {
+                        out.push(i)
+                        break
+                    }
                 }
             }
         }
@@ -1014,7 +1113,7 @@ impl RegionChunk {
                         // `setBlockEntityNbt`, each into its markers, as `read` puts them
                         // (CAL-1305).
                         c.pending_log.push((be.x, be.y, be.z, true))
-                        c.block_entities.push(be)
+                        c.push_be(be)
                     }
                 },
                 _ => {},
@@ -1056,7 +1155,7 @@ impl RegionChunk {
     /// to -1; with `old`'s block entities, ticks and entities, and `upgrade`, its `UpgradeData`, kept
     /// till it ticks. Its heightmaps are made from its blocks, as `buildTerrain` primes them.
     pub fn retrogen(facts: Facts, made: own Filled?, old: own RegionChunk, missing: List<i64>, upgrade: own Upgrade?, upgrading: bool) -> RegionChunk {
-        let RegionChunk { filled: old_filled, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, upscaled_biomes: old_biomes, .. } = old
+        let RegionChunk { filled: old_filled, block_entities: block_entities, be_index: old_be_index, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities, map_log: map_log, pending_log: pending_log, upscaled_biomes: old_biomes, .. } = old
         var f = padded(made ?? old_filled)
         let air = facts.ids.air_state
         var bedrock = air
@@ -1072,6 +1171,7 @@ impl RegionChunk {
         }
         var c = RegionChunk.live(facts, f)
         c.block_entities = block_entities
+        c.be_index = old_be_index
         c.map_log = map_log
         c.pending_log = pending_log
         c.block_ticks = block_ticks
@@ -1198,12 +1298,11 @@ impl RegionChunk {
             if be.y < self.filled.min_y or be.y >= self.filled.min_y + self.filled.height { continue }
             let state = self.state_at(facts, be.x, be.y, be.z)
             if facts.block_entity_kind(facts.block(state)) != some(be.kind.copy()) { continue }
-            let existing = self.block_entities.position(|old| old.x == be.x and old.y == be.y and old.z == be.z)
-            if let i = existing {
+            if let i = self.find_be(be.x, be.y, be.z) {
                 self.block_entities[i] = be
             } else {
                 self.pending_log.push((be.x, be.y, be.z, true))
-                self.block_entities.push(be)
+                self.push_be(be)
             }
         }
     }
@@ -1272,6 +1371,9 @@ pub struct Region {
     pub generating: String? = none
     /// Shared preformatted key used during feature decoration to avoid per-feature string copies.
     pub generating_shared: Shared<String>? = none
+    /// Borrowed UTF-8 bytes of the active placed feature key during `Decorating.features`.
+    pub generating_key_ptr: usize = 0usize
+    pub generating_key_len: usize = 0usize
     /// Reusable scratch buffers for `ore_vein` and `place_placed` to avoid per-call allocations.
     pub ore_tested: List<u64>? = none
     pub ore_data: List<f64>? = none
@@ -1292,6 +1394,10 @@ pub struct Region {
     pub c_hm_ptrs: List<usize> = List<usize>()
     pub c_bio_single: List<i32> = List<i32>()
     pub c_bio_n_sec: i32 = 0
+    pub c_bio_bits: List<u8> = List<u8>()
+    pub c_bio_is_global: List<u8> = List<u8>()
+    pub c_bio_longs: List<usize> = List<usize>()
+    pub c_bio_pal: List<usize> = List<usize>()
     pub c_reg_desc: List<usize> = List<usize>()
     pub c_place_stk: List<i32> = List<i32>()
     pub c_place_stk_top: i32 = 0
@@ -1404,6 +1510,32 @@ impl Region {
                 }
             }
             self.chunks[4].upscaled_biomes[i] = section.biomes()
+            if self.c_fast9 {
+                let n_sec = usize.wrap(self.c_bio_n_sec)
+                if i < n_sec {
+                    let slot = 4usize * n_sec + i
+                    let (bits, val_or_global, lp, pp) = self.chunks[4].upscaled_biomes[i].c_desc()
+                    if bits == 0 {
+                        self.c_bio_single[slot] = val_or_global
+                        self.c_bio_bits[slot] = 0u8
+                        self.c_bio_is_global[slot] = 0u8
+                        self.c_bio_longs[slot] = 0usize
+                        self.c_bio_pal[slot] = 0usize
+                    } else if bits >= 1 and bits <= 32 and lp != 0usize and (val_or_global != 0 or pp != 0usize) {
+                        self.c_bio_single[slot] = -1
+                        self.c_bio_bits[slot] = u8.wrap(bits)
+                        self.c_bio_is_global[slot] = if val_or_global != 0 { 1u8 } else { 0u8 }
+                        self.c_bio_longs[slot] = lp
+                        self.c_bio_pal[slot] = pp
+                    } else {
+                        self.c_bio_single[slot] = -1
+                        self.c_bio_bits[slot] = 0u8
+                        self.c_bio_is_global[slot] = 0u8
+                        self.c_bio_longs[slot] = 0usize
+                        self.c_bio_pal[slot] = 0usize
+                    }
+                }
+            }
         }
         if let edits = chunk.terrain_edits {
             self.chunks[4].apply_provider_edits(facts, edits.value)
@@ -1491,18 +1623,36 @@ impl Region {
             self.c_imposters = im
             self.c_hm_ptrs = hm
             let n_sec = usize.wrap(self.height >> 4)
-            var bs: List<i32> = [-1; 9usize * n_sec]
+            let n_bio = 9usize * n_sec
+            var bs: List<i32> = [-1; n_bio]
+            var bb: List<u8> = [0u8; n_bio]
+            var bg: List<u8> = [0u8; n_bio]
+            var bl: List<usize> = [0usize; n_bio]
+            var bp: List<usize> = [0usize; n_bio]
             for c in 0usize..9usize {
                 if self.chunks[c].upscaled_biomes.len() == n_sec {
                     let base = c * n_sec
                     for sec in 0usize..n_sec {
-                        bs[base + sec] = self.chunks[c].upscaled_biomes[sec].single_biome()
+                        let slot = base + sec
+                        let (bits, val_or_global, lp, pp) = self.chunks[c].upscaled_biomes[sec].c_desc()
+                        if bits == 0 {
+                            bs[slot] = val_or_global
+                        } else if bits >= 1 and bits <= 32 and lp != 0usize and (val_or_global != 0 or pp != 0usize) {
+                            bb[slot] = u8.wrap(bits)
+                            bg[slot] = if val_or_global != 0 { 1u8 } else { 0u8 }
+                            bl[slot] = lp
+                            bp[slot] = pp
+                        }
                     }
                 }
             }
             self.c_bio_single = bs
             self.c_bio_n_sec = i32.wrap(n_sec)
-            var rd: List<usize> = [0usize; 11usize]
+            self.c_bio_bits = bb
+            self.c_bio_is_global = bg
+            self.c_bio_longs = bl
+            self.c_bio_pal = bp
+            var rd: List<usize> = [0usize; 15usize]
             unsafe {
                 rd[0usize] = (self.c_states_ptrs.as_ptr()).addr()
                 rd[1usize] = (self.c_states_lens.as_ptr()).addr()
@@ -1515,6 +1665,10 @@ impl Region {
                 rd[8usize] = usize.wrap(i64(self.cz))
                 rd[9usize] = usize.wrap(i64(self.min_y))
                 rd[10usize] = usize.wrap(i64(self.height))
+                rd[11usize] = if n_sec > 0usize { (self.c_bio_bits.as_ptr()).addr() } else { 0usize }
+                rd[12usize] = if n_sec > 0usize { (self.c_bio_is_global.as_ptr()).addr() } else { 0usize }
+                rd[13usize] = if n_sec > 0usize { (self.c_bio_longs.as_ptr()).addr() } else { 0usize }
+                rd[14usize] = if n_sec > 0usize { (self.c_bio_pal.as_ptr()).addr() } else { 0usize }
             }
             self.c_reg_desc = rd
             if self.c_place_stk.len() < 1024usize {
@@ -1610,6 +1764,30 @@ impl Region {
     // writes, `Util.logAndPauseIfInIde`'s error, before `getChunk` finds the chunk or throws
     // (CAL-1305). A placement into the running level reads the level in vanilla, which has no
     // such zone.
+    fn generating_suffix(self) -> String {
+        if let g = self.generating {
+            return ", currently generating: {g}"
+        }
+        if let gs = self.generating_shared {
+            return ", currently generating: {gs.value}"
+        }
+        if self.generating_key_ptr != 0usize and self.generating_key_len > 0usize {
+            var bytes = List<u8>()
+            bytes.reserve(self.generating_key_len)
+            unsafe {
+                let src = self.generating_key_ptr.to_ptr<u8>()
+                let dst = bytes.as_mut_ptr()
+                for i in 0usize..self.generating_key_len {
+                    dst.add(i).write(src.add(i).read())
+                }
+                bytes.set_len(self.generating_key_len)
+            }
+            let text = String.from_utf8(bytes) ?? String()
+            return ", currently generating: {text}"
+        }
+        return String()
+    }
+
     fn warn_unsafe_read(mut self, x: i32, z: i32) {
         if self.journal != none {
             return
@@ -1618,13 +1796,7 @@ impl Region {
         let dx = if rx > self.cx { rx - self.cx } else { self.cx - rx }
         let dz = if rz > self.cz { rz - self.cz } else { self.cz - rz }
         let distance = if dx > dz { dx } else { dz }
-        let what = if let g = self.generating {
-            ", currently generating: {g}"
-        } else if let gs = self.generating_shared {
-            ", currently generating: {gs.value}"
-        } else {
-            String()
-        }
+        let what = self.generating_suffix()
         self.logged.push(Entry.error("Detected unsafe terrain read during worldgen: reading from chunk [{rx}, {rz}] while generating chunk [{self.cx}, {self.cz}] (distance: {distance}, write radius: {self.chunk_reach}), step: minecraft:features{what}"))
     }
 
@@ -1711,13 +1883,7 @@ impl Region {
             // `Util.logAndPauseIfInIde` (CAL-706); a placement into the running level writes into
             // the level in vanilla, which has no such zone.
             if self.journal == none {
-                let what = if let g = self.generating {
-                    ", currently generating: {g}"
-                } else if let gs = self.generating_shared {
-                    ", currently generating: {gs.value}"
-                } else {
-                    String()
-                }
+                let what = self.generating_suffix()
                 self.logged.push(Entry.error("Detected setBlock in a far chunk [{x >> 4}, {z >> 4}], pos: BlockPos\{x={x}, y={y}, z={z}\}, status: minecraft:features{what}"))
             }
             return false
@@ -1899,26 +2065,27 @@ impl Region {
         }
         if facts.has_block_entity(state) {
             // `setBlockEntityNbt`: a marker, unless the block entity itself is there.
-            var found = false
-            for be in self.chunks[c].block_entities {
-                if be.x == x and be.y == y and be.z == z and be.real {
-                    found = true
+            if let i = self.find_block_entity(c, x, y, z) {
+                if not self.chunks[c].block_entities[i].real {
+                    // `pendingBlockEntities.put`: a marker there already, or one a part-way save
+                    // held, gives way to this one where it is, keeping its place (CAL-1305).
+                    if not self.chunks[c].block_entities[i].plain_dummy {
+                        var tag = JavaHashMap<String, Tag>()
+                        tag.insert("x", Tag.Int(x))
+                        tag.insert("y", Tag.Int(y))
+                        tag.insert("z", Tag.Int(z))
+                        tag.insert("id", Tag.Str("DUMMY"))
+                        self.chunks[c].block_entities[i] = BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(tag), real: false, plain_dummy: true }
+                    }
+                    self.chunks[c].pending_log.push((x, y, z, true))
                 }
-            }
-            if not found {
+            } else {
                 var tag = JavaHashMap<String, Tag>()
                 tag.insert("x", Tag.Int(x))
                 tag.insert("y", Tag.Int(y))
                 tag.insert("z", Tag.Int(z))
                 tag.insert("id", Tag.Str("DUMMY"))
-                let marker = BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(tag), real: false }
-                // `pendingBlockEntities.put`: a marker there already, or one a part-way save
-                // held, gives way to this one where it is, keeping its place (CAL-1305).
-                if let i = self.find_block_entity(c, x, y, z) {
-                    self.chunks[c].block_entities[i] = marker
-                } else {
-                    self.chunks[c].block_entities.push(marker)
-                }
+                self.chunks[c].push_be(BlockEntity { x: x, y: y, z: z, tag: Tag.Compound(tag), real: false, plain_dummy: true })
                 self.chunks[c].pending_log.push((x, y, z, true))
             }
         } else if let o = old {
@@ -2417,13 +2584,7 @@ impl Region {
 
     // The block entity or marker at the block, among its chunk's.
     fn find_block_entity(self, c: usize, x: i32, y: i32, z: i32) -> usize? {
-        for i in 0..self.chunks[c].block_entities.len() {
-            let at = self.chunks[c].block_entities[i].x == x and self.chunks[c].block_entities[i].y == y
-            if at and self.chunks[c].block_entities[i].z == z {
-                return some(i)
-            }
-        }
-        return none
+        return self.chunks[c].find_be(x, y, z)
     }
 
     // `WorldGenRegion.getBlockEntity` of the block entity `i` of the chunk `c`, one a chunk saved
@@ -2451,6 +2612,7 @@ impl Region {
         self.chunks[c].map_log.push((be.x, be.y, be.z, true))
         self.chunks[c].block_entities[i].real = true
         self.chunks[c].block_entities[i].packed = false
+        self.chunks[c].block_entities[i].plain_dummy = false
         self.chunks[c].block_entities[i].cached = some(state)
         self.chunks[c].block_entities[i].kind = kind.copy()
         self.chunks[c].block_entities[i].rebuild()
@@ -2459,6 +2621,14 @@ impl Region {
 
     // Takes away the block entity or marker at the block, as `removeBlockEntity`.
     fn remove_block_entity(mut self, c: usize, x: i32, y: i32, z: i32) {
+        if be_pos_fits(x, y, z) {
+            if let idx_map = self.chunks[c].be_index {
+                if not idx_map.contains(BlockPos { x: x, y: y, z: z }.pack()) {
+                    return
+                }
+            }
+        }
+        var removed = false
         var i: usize = 0
         while i < self.chunks[c].block_entities.len() {
             let at = self.chunks[c].block_entities[i].x == x and self.chunks[c].block_entities[i].y == y
@@ -2471,9 +2641,14 @@ impl Region {
                     self.chunks[c].pending_log.push((x, y, z, false))
                 }
                 _ = self.chunks[c].block_entities.remove(i)
+                removed = true
             } else {
                 i += 1
             }
+        }
+        if removed and self.chunks[c].be_index != none {
+            self.chunks[c].be_index = none
+            self.chunks[c].ensure_be_index()
         }
     }
 }
@@ -2870,6 +3045,7 @@ impl BlockAccess for Region {
         self.chunks[c].pending_log.push((x, y, z, false))
         self.chunks[c].map_log.push((x, y, z, true))
         self.chunks[c].block_entities[i].real = true
+        self.chunks[c].block_entities[i].plain_dummy = false
         self.chunks[c].block_entities[i].cached = some(state)
         self.chunks[c].block_entities[i].kind = kind.copy()
         self.chunks[c].block_entities[i].fields = fields

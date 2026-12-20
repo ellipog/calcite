@@ -82,7 +82,7 @@ import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D,
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
-import worldgen.structures.{Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search}
+import worldgen.structures.{Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
 import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps}
@@ -1820,6 +1820,50 @@ impl Worker {
         return reads
     }
 
+    /// `locate` with vanilla's `STRUCTURE_STARTS` read list populated when `reach` is
+    /// `Reach.Anywhere`, sharing ring setup, flat adjustment, and structure-tag resolution.
+    /// What the read-collection pass logs is discarded so `found.logged` matches `locate`.
+    pub fn locate_with_reads(mut self, rings: own Rings, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, look: mut SavedLook) -> Nearest {
+        self.state.set_rings(rings)
+        self.flat_as(true)
+        if let Wanted.Biomes(ask) = wanted {
+            var found = match nearest_biome(mut self.w.biomes, self.w.functions.value.program, ask, x, y, z) {
+                ok(f) => f,
+                err(t) => Nearest { placed: true, problems: ["Couldn't search for the nearest biome: {t.exception}: {t.message}"] },
+            }
+            found.scans = look.take_scans()
+            found.logged = self.w.logged.copy()
+            self.w.logged.clear()
+            return found
+        }
+        let (structures, problem) = wanted_structures(self.zip.value, self.placer.structures.value, wanted)
+        let list = structures else {
+            var invalid = Nearest { invalid: true }
+            if let p = problem {
+                invalid.problems.push("Couldn't read a structure tag: {p}")
+            }
+            invalid.scans = look.take_scans()
+            invalid.logged = self.w.logged.copy()
+            self.w.logged.clear()
+            return invalid
+        }
+        var found = self.search_structures(list.copy(), x, y, z, reach, mut look)
+        found.scans = look.take_scans()
+        found.logged = self.w.logged.copy()
+        self.w.logged.clear()
+        if let Reach.Anywhere = reach {
+            match nearest_map_structure(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures.value, mut self.state, list, x, y, z, LOCATE_SECTORS, false, List<(i32, i32, String)>(), mut look) {
+                ok(theirs) => found.reads = theirs.reads,
+                err(_) => {},
+            }
+            self.w.logged.clear()
+            for s in look.take_scans() {
+                found.scans.push(s.copy())
+            }
+        }
+        return found
+    }
+
     // `locate`, but for what the structure world logs.
     fn finding(mut self, rings: own Rings, wanted: own Wanted, x: i32, y: i32, z: i32, reach: Reach, look: mut SavedLook) -> Nearest {
         self.state.set_rings(rings)
@@ -1838,6 +1882,10 @@ impl Worker {
             }
             return invalid
         }
+        return self.search_structures(list, x, y, z, reach, mut look)
+    }
+
+    fn search_structures(mut self, list: List<usize>, x: i32, y: i32, z: i32, reach: Reach, look: mut SavedLook) -> Nearest {
         match reach {
             Reach.Sectors(radius) => {
                 return match nearest_map_structure(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures.value, mut self.state, list, x, y, z, radius, false, List<(i32, i32, String)>(), mut look) {
@@ -2953,10 +3001,7 @@ pub fn structures_tag(structures: Structures, refs: List<Refs>, starts: List<Sta
     for s in starts {
         // `createTag` of the chunk x, z that holds it, which a start read from a chunk saved at
         // another position isn't from (CAL-1163).
-        var held = s.copy()
-        held.chunk_x = x
-        held.chunk_z = z
-        starts_tag.insert(s.id.copy(), held.tag())
+        starts_tag.insert(s.id.copy(), start_tag_at(s, x, z))
     }
     var refs_tag = JavaHashMap<String, Tag>()
     for r in refs {

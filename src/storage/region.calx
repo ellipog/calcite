@@ -13,7 +13,7 @@ module storage.region
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.world.{temp_path}
-import std.fs.{File, FsError, is_file, metadata, open, read, read_part, remove_file, rename, rename_synced, write, write_parts}
+import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.text.mutf8.{decode as utf_decode}
 import std.zlib.{Error as ZipError, Format, compress_into as zlib_compress, decompress_into as zlib_decompress}
@@ -152,20 +152,59 @@ pub fn empty_stream(bytes: List<u8>) -> bool {
         return false
     }
     let compression = Compression.from_id(id) else return false
-    var out = List<u8>()
     return match compression {
         Compression.Stored => false,
-        Compression.Deflate => match zlib_decompress(bytes, 5, bytes.len(), Format.Zlib, 1, mut out) {
-            ok(_) => out.is_empty(),
-            err(_) => false,
+        Compression.Deflate => {
+            let n = bytes.len()
+            if n >= 13 and u64(declared) + 4u64 == u64(n) {
+                let adler_empty = bytes[n - 4] == 0u8 and bytes[n - 3] == 0u8 and bytes[n - 2] == 0u8 and bytes[n - 1] == 1u8
+                let has_dict = (bytes[6] & 0x20u8) != 0u8
+                let btype = bytes[7] & 6u8
+                let maybe_empty_start = has_dict or btype == 4u8 or
+                    (btype == 2u8 and (bytes[8] & 3u8) == 0u8) or
+                    (btype == 0u8 and bytes[8] == 0u8 and bytes[9] == 0u8 and bytes[10] == 0xFFu8 and bytes[11] == 0xFFu8)
+                if not adler_empty and not maybe_empty_start {
+                    return false
+                }
+            }
+            var out = List<u8>()
+            match zlib_decompress(bytes, 5, n, Format.Zlib, 1, mut out) {
+                ok(_) => out.is_empty(),
+                err(_) => false,
+            }
         },
-        Compression.Gzip => match zlib_decompress(bytes, 5, bytes.len(), Format.Gzip, 1, mut out) {
-            ok(_) => out.is_empty(),
-            err(_) => false,
+        Compression.Gzip => {
+            let n = bytes.len()
+            if n >= 25 and u64(declared) + 4u64 == u64(n) {
+                let isize_zero = bytes[n - 4] == 0u8 and bytes[n - 3] == 0u8 and bytes[n - 2] == 0u8 and bytes[n - 1] == 0u8
+                let has_extra = (bytes[8] & 0x1Eu8) != 0u8
+                let btype = bytes[15] & 6u8
+                let maybe_empty_start = has_extra or btype == 4u8 or
+                    (btype == 2u8 and (bytes[16] & 3u8) == 0u8) or
+                    (btype == 0u8 and bytes[16] == 0u8 and bytes[17] == 0u8 and bytes[18] == 0xFFu8 and bytes[19] == 0xFFu8)
+                if not isize_zero and not maybe_empty_start {
+                    return false
+                }
+            }
+            var out = List<u8>()
+            match zlib_decompress(bytes, 5, n, Format.Gzip, 1, mut out) {
+                ok(_) => out.is_empty(),
+                err(_) => false,
+            }
         },
-        Compression.Lz4 => match lz4_decompress(bytes, 5, bytes.len(), 1, mut out) {
-            ok(_) => out.is_empty(),
-            err(_) => false,
+        Compression.Lz4 => {
+            let n = bytes.len()
+            if n >= 26 and
+                bytes[5] == 0x4Cu8 and bytes[6] == 0x5Au8 and bytes[7] == 0x34u8 and bytes[8] == 0x42u8 and
+                bytes[9] == 0x6Cu8 and bytes[10] == 0x6Fu8 and bytes[11] == 0x63u8 and bytes[12] == 0x6Bu8 and
+                (bytes[18] | bytes[19] | bytes[20] | bytes[21]) != 0u8 {
+                return false
+            }
+            var out = List<u8>()
+            match lz4_decompress(bytes, 5, n, 1, mut out) {
+                ok(_) => out.is_empty(),
+                err(_) => false,
+            }
         },
     }
 }
@@ -462,8 +501,11 @@ pub fn written_into(bytes: List<u8>, chunks: List<(ChunkPos, List<u8>)>, now: i3
         if count >= EXTERNAL_SECTORS {
             lines.push(Entry.warn("Saving oversized chunk {show(pos)} ({data.len()} bytes) to external file {folder}/c.{pos.x}.{pos.z}.mcc"))
             var own_file = List<u8>()
-            for k in 5..data.len() {
-                own_file.push(data[k])
+            let out_len = data.len() - 5
+            own_file.reserve(out_len)
+            unsafe {
+                _ = memcpy(own_file.as_mut_ptr(), data.as_ptr().add(5), out_len)
+                own_file.set_len(out_len)
             }
             outside.push((pos, some(own_file)))
             data = [0, 0, 0, 1, given[4] | EXTERNAL_FLAG]
@@ -524,6 +566,14 @@ pub struct RegionFile {
     used: List<u64>
     // How long the file is.
     size: i64
+    // A bit per chunk index (`x + z * 32`), set if `c.X.Z.mcc` may exist on disk.
+    external_files: [u64; 16] = [0u64; 16]
+    // Whether `folder` has been scanned for this region's `.mcc` files.
+    external_scanned: bool = false
+    // Reusable 8 KiB header part so `write_header` allocates once per region file.
+    header_parts: List<(u64, List<u8>)>? = none
+    // Lowest word index in `used` that might contain a free sector bit.
+    first_free_word: usize = 0
 }
 
 impl RegionFile {
@@ -682,18 +732,37 @@ impl RegionFile {
         if chunks.is_empty() {
             return
         }
+        var owned = List<(ChunkPos, List<u8>)>()
+        owned.reserve(chunks.len())
+        for (pos, data) in chunks {
+            owned.push((pos, data.copy()))
+        }
+        try self.write_owned(owned, now, sync, mut lines)
+    }
+
+    /// As `write`, taking ownership of `chunks` so payloads move directly into `parts` without an
+    /// extra copy.
+    pub fn write_owned(mut self, chunks: own List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+        if chunks.is_empty() {
+            return
+        }
+        self.ensure_external_files()
+        var pending = chunks
+        pending.reverse()
         var parts: List<(u64, List<u8>)> = []
         var freed: List<i32> = []
-        var gone: List<String> = []
+        var gone: List<(usize, String)> = []
         var moved: List<(String, String)> = []
-        for (pos, data) in chunks {
+        while let item = pending.pop() {
+            let (pos, data) = item
             let i = index_of(pos)
             let old = self.offsets[i]
-            var count = sectors_for(data.len())
+            let dlen = data.len()
+            var count = sectors_for(dlen)
             var at = 0
             if count >= EXTERNAL_SECTORS {
                 let external = self.external_path(pos)
-                lines.push(Entry.warn("Saving oversized chunk {show(pos)} ({data.len()} bytes) to external file {external}"))
+                lines.push(Entry.warn("Saving oversized chunk {show(pos)} ({dlen} bytes) to external file {external}"))
                 count = 1
                 at = self.allocate(1)
                 // Vanilla writes the new bytes to a temporary file and moves it into place only
@@ -701,9 +770,11 @@ impl RegionFile {
                 // a failed or interrupted write leaves the old external file and its header entry
                 // intact.
                 var outside = List<u8>()
-                outside.reserve(data.len() - 5)
-                for k in 5..data.len() {
-                    outside.push(data[k])
+                let out_len = dlen - 5
+                outside.reserve(out_len)
+                unsafe {
+                    _ = memcpy(outside.as_mut_ptr(), data.as_ptr().add(5), out_len)
+                    outside.set_len(out_len)
                 }
                 // With `sync`, the temporary file is synced before the header is written, and the
                 // move is synced before the write returns (D188). Its temporary file
@@ -714,15 +785,18 @@ impl RegionFile {
                 if sync {
                     try write_parts(temporary, [], true)
                 }
+                self.set_external(i)
                 moved.push((temporary, external))
                 let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
                 parts.push((u64.wrap(i64(at) * SECTOR), stub))
                 self.grow(i64(at) * SECTOR + 5)
             } else {
                 at = self.allocate(i32.wrap(count))
-                parts.push((u64.wrap(i64(at) * SECTOR), data.copy()))
-                self.grow(i64(at) * SECTOR + i64.wrap(data.len()))
-                gone.push(self.external_path(pos))
+                parts.push((u64.wrap(i64(at) * SECTOR), data))
+                self.grow(i64(at) * SECTOR + i64.wrap(dlen))
+                if self.has_external(i) {
+                    gone.push((i, self.external_path(pos)))
+                }
             }
             self.offsets[i] = (at << 8) | i32.wrap(count)
             self.timestamps[i] = now
@@ -740,8 +814,9 @@ impl RegionFile {
                 try rename(temporary, external)
             }
         }
-        for external in gone {
+        for (ei, external) in gone {
             try remove_if_there(external)
+            self.clear_external(ei)
         }
         for old in freed {
             self.free(sector_of(old), count_of(old))
@@ -756,10 +831,14 @@ impl RegionFile {
         if old == 0 {
             return
         }
+        self.ensure_external_files()
         self.offsets[i] = 0
         self.timestamps[i] = now
         try self.write_header(sync)
-        try remove_if_there(self.external_path(pos))
+        if self.has_external(i) {
+            try remove_if_there(self.external_path(pos))
+            self.clear_external(i)
+        }
         self.free(sector_of(old), count_of(old))
     }
 
@@ -855,8 +934,22 @@ impl RegionFile {
     }
 
     fn write_header(mut self, sync: bool) ! FsError {
-        var header = List<u8>()
-        header.reserve(HEADER)
+        var parts = if let cached = self.header_parts.take() {
+            cached
+        } else {
+            List<(u64, List<u8>)>()
+        }
+        var header = if let popped = parts.pop() {
+            let (_, h) = popped
+            h
+        } else {
+            var buf = List<u8>()
+            buf.reserve(HEADER)
+            unsafe {
+                buf.set_len(HEADER)
+            }
+            buf
+        }
         unsafe {
             let dp = header.as_mut_ptr()
             let op = self.offsets.as_ptr()
@@ -878,10 +971,67 @@ impl RegionFile {
                 dp.add(p + 3).write(u8.wrap(v))
                 p += 4
             }
-            header.set_len(HEADER)
         }
-        let parts: List<(u64, List<u8>)> = [(0, header)]
-        try self.write_at(parts, sync)
+        parts.push((0u64, header))
+        var failed: FsError? = none
+        match self.write_at(parts, sync) {
+            ok => {},
+            err(e) => failed = some(e),
+        }
+        self.header_parts = some(parts)
+        if let e = failed {
+            fail e
+        }
+    }
+
+    fn ensure_external_files(mut self) {
+        if self.external_scanned {
+            return
+        }
+        self.external_scanned = true
+        let coords = region_coords_of(self.path) else {
+            self.external_files = [0xFFFFFFFFFFFFFFFFu64; 16]
+            return
+        }
+        let (rx, rz) = coords
+        let names = match list(self.folder.copy()) {
+            ok(n) => n,
+            err(_) => {
+                self.external_files = [0xFFFFFFFFFFFFFFFFu64; 16]
+                return
+            },
+        }
+        for name in names {
+            if not name.starts_with("c.") or not name.ends_with(".mcc") {
+                continue
+            }
+            let parts = name.split(".")
+            if parts.len() != 4 {
+                continue
+            }
+            let x = i32.parse(parts[1].copy()) else continue
+            let z = i32.parse(parts[2].copy()) else continue
+            if (x >> 5) != rx or (z >> 5) != rz {
+                continue
+            }
+            let idx = index_of(ChunkPos { x: x, z: z })
+            let w = idx >> 6
+            self.external_files[w] = self.external_files[w] | (1u64 << u64(idx & 63usize))
+        }
+    }
+
+    fn has_external(self, index: usize) -> bool {
+        return (self.external_files[index >> 6] & (1u64 << u64(index & 63usize))) != 0u64
+    }
+
+    fn set_external(mut self, index: usize) {
+        let w = index >> 6
+        self.external_files[w] = self.external_files[w] | (1u64 << u64(index & 63usize))
+    }
+
+    fn clear_external(mut self, index: usize) {
+        let w = index >> 6
+        self.external_files[w] = self.external_files[w] & ~(1u64 << u64(index & 63usize))
     }
 
     fn external_path(self, pos: ChunkPos) -> String {
@@ -908,9 +1058,17 @@ impl RegionFile {
     // The first free run of `count` sectors, or the sectors from the last taken one on, taken,
     // as `RegionBitmap.allocate`.
     fn allocate(mut self, count: i32) -> i32 {
-        var current = 0
+        var current = i32.wrap(self.first_free_word << 6)
+        var first = true
         loop {
             let start = self.next_clear(current)
+            if first {
+                let sw = usize.wrap(start >> 6)
+                if sw > self.first_free_word and sw <= self.used.len() {
+                    self.first_free_word = sw
+                }
+                first = false
+            }
             let end = self.next_set(start)
             if end < 0 or end - start >= count {
                 self.take(start, count)
@@ -934,7 +1092,12 @@ impl RegionFile {
         for s in from..from + count {
             let w = usize.wrap(s >> 6)
             if w < self.used.len() {
-                self.used[w] = self.used[w] & ~(1u64 << u64.wrap(s & 63))
+                let prev = self.used[w]
+                let next = prev & ~(1u64 << u64.wrap(s & 63))
+                self.used[w] = next
+                if next != prev and w < self.first_free_word {
+                    self.first_free_word = w
+                }
             }
         }
     }
@@ -1086,6 +1249,27 @@ fn describe(e: FsError) -> String {
         FsError.NotEmpty => String("not empty"),
         FsError.Os(code) => "system error {code}",
     }
+}
+
+fn region_coords_of(path: String) -> (i32, i32)? {
+    var start: usize = 0
+    for i in 0..path.len() {
+        let b = path.byte_at(i)
+        if b == 47u8 or b == 92u8 {
+            start = i + 1
+        }
+    }
+    let name = path[start..]
+    if not name.starts_with("r.") or not name.ends_with(".mca") {
+        return none
+    }
+    let parts = name.split(".")
+    if parts.len() != 4 {
+        return none
+    }
+    let rx = i32.parse(parts[1].copy()) else return none
+    let rz = i32.parse(parts[2].copy()) else return none
+    return some((rx, rz))
 }
 
 fn remove_if_there(path: String) ! FsError {
