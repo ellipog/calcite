@@ -124,3 +124,60 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | The data component type. |
 
 Result: `bytes`. The component's value as NBT, empty if the stack has none.
+
+## inventory_track_virtual
+
+Track a pending virtual menu once during the call that opens it. Only the owner receives `virtual_menu` notifications. Wait for `opened` before editing or closing the view.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 218 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The inventory returned by `inventory_open_virtual`. |
+| `key` | `i64` | A nonnegative number chosen by the plugin, including zero. |
+
+Result: `i64`. A positive view number for this player, valid only on this server run.
+
+## inventory_edit_virtual
+
+Edit a copy of the displayed slots in your open menu. Changes apply together when the call succeeds and the same view is still open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 219 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player viewing the menu in this region. |
+| `view` | `i64` | The view number returned by `inventory_track_virtual`. |
+
+Result: [`handle:inventory`](README.md#handles). A writable copy valid only during this call. Writing with `inventory_set` requires `world_write`.
+
+## inventory_close_virtual
+
+Queue a close for your open menu. It takes effect after a successful call only if the same view is still open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player viewing the menu in this region. |
+| `view` | `i64` | The view number returned by `inventory_track_virtual`. |
+
+Returns 0 on success.

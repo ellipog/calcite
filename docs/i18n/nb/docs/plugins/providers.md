@@ -79,6 +79,10 @@ Kall [`auth_complete`](api/net.md#auth_complete) med `connection` før du return
 
 Standardverdien for `plugin-auth-timeout-ticks` i `calcite.properties` er 100 tick (fem sekunder ved 20 TPS). Utsettelse forlenger aldri den vanlige tidsfristen for innlogging.
 
+Hvis hvitelisten avviser en bekreftet lokal spiller, kan Calcite foreslå `/whitelist add .Guest#0123456789abcdef` i konsollen og for spillere med tillatelse til å legge til navn. Klikk for å fylle ut kommandoen, sjekk navnet og send den. Vanlige tillatelser og `command_preprocess` gjelder fortsatt. Be spilleren koble til på nytt etter godkjenning.
+
+Navnet i en forespørsel må begynne med `.` etterfulgt av 1–15 ASCII-bokstaver, sifre, understreker eller bindestreker. Opptil 64 forespørsler lagres i minnet i fem minutter hver. Endelsen identifiserer én forespørsel. `/whitelist add .Guest` godtar også en entydig, gyldig forespørsel eller en tilkoblet, bekreftet gjest. Et hurtigbufret navn alene er ikke nok. `/whitelist remove .Guest` sammenligner hele navnet på listen, inkludert tegnsetting, uten å skille mellom store og små bokstaver. Flere treff gjør at kommandoen mislykkes.
+
 Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-tekst på `calcite:local_chat_v1` (1–256 UTF-16-kodeenheter). Den kan ikke sende kommando, avsender eller signatur. Vanlige chatavslag, filtrering, `player_chat` og spamsjekker gjelder. Oversatt chat får `[Bro]`-merket som standard (sett `local-identity-chat-tag=false` i `calcite.properties` for å skjule det) og har ingen signatur fra en Java-spiller.
 
 ## Tilgangssjekker {#permission-checks}

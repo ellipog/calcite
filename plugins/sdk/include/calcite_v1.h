@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 3u
-#define CALCITE_V1_ABI_VERSION 0x10003u
-#define CALCITE_V1_FN_COUNT 218u
+#define CALCITE_V1_ABI_MINOR 4u
+#define CALCITE_V1_ABI_VERSION 0x10004u
+#define CALCITE_V1_FN_COUNT 221u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -143,6 +143,7 @@ extern "C" {
 #define CALCITE_V1_CAP_MODERATION 20u
 #define CALCITE_V1_CAP_MINE_AS_PLAYER 21u
 #define CALCITE_V1_CAP_PROTECT_MINING 22u
+#define CALCITE_V1_CAP_ACTION_AUDIT 23u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -395,6 +396,10 @@ extern "C" {
 #define CALCITE_V1_BLOCK_RULE_ACTION_VANILLA 0u
 #define CALCITE_V1_BLOCK_RULE_ACTION_KEEP 1u
 #define CALCITE_V1_BLOCK_RULE_ACTION_SET 2u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_OPENED 0u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_CLICK 1u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_CLOSED 2u
+#define CALCITE_V1_VIRTUAL_MENU_PHASE_REJECTED 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -457,6 +462,10 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_BREAK_CHECK 58u
 #define CALCITE_V1_EVENT_PLAYER_MINED 59u
 #define CALCITE_V1_EVENT_PLAYER_BREAK_RESULT 60u
+#define CALCITE_V1_EVENT_VIRTUAL_MENU 61u
+#define CALCITE_V1_EVENT_BLOCK_BREAK_CHECK 62u
+#define CALCITE_V1_EVENT_BLOCK_BREAK_COMMITTED 63u
+#define CALCITE_V1_EVENT_ITEM_PICKUP_COMMITTED 64u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1339,6 +1348,9 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_set_compression)(void* host, uint64_t ctx, uint64_t connection, int32_t threshold);
     int32_t (*connection_login_complete)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
     int32_t (*registry_remap_fallback)(void* host, uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
+    int32_t (*inventory_track_virtual)(void* host, uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+    int32_t (*inventory_edit_virtual)(void* host, uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+    int32_t (*inventory_close_virtual)(void* host, uint64_t ctx, uint64_t player, int64_t view);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2250,6 +2262,18 @@ CALCITE_V1_IMPORT("connection_login_complete") int32_t calcite_v1_connection_log
  * `stale_handle` for another connection. (ID 217)
  */
 CALCITE_V1_IMPORT("registry_remap_fallback") int32_t calcite_v1_registry_remap_fallback(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
+/* Track a pending virtual menu once during the call that opens it. Only the owner receives
+ * `virtual_menu` notifications. Wait for `opened` before editing or closing the view. (ID 218)
+ */
+CALCITE_V1_IMPORT("inventory_track_virtual") int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+/* Edit a copy of the displayed slots in your open menu. Changes apply together when the call
+ * succeeds and the same view is still open. (ID 219)
+ */
+CALCITE_V1_IMPORT("inventory_edit_virtual") int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+/* Queue a close for your open menu. It takes effect after a successful call only if the same view
+ * is still open. (ID 220)
+ */
+CALCITE_V1_IMPORT("inventory_close_virtual") int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

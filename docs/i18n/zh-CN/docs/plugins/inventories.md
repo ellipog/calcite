@@ -60,6 +60,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 支持箱子菜单（`minecraft:generic_9x1` 至 `minecraft:generic_9x6`）、`minecraft:anvil` 和 `minecraft:hopper`。使用返回的句柄在打开菜单的调用中填充槽位。`inventory_click` 提供只读快照。点击不会移动菜单或玩家的物品；关闭时会还原光标。
 
+在虚拟菜单中，只有窗口和菜单状态都与当前值匹配时才会触发 `inventory_click`。如果第二次点击仍使用第一次点击前的状态，Calcite 会重新发送菜单内容和光标上的物品，不会再次调用事件处理函数。
+
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
 let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")

@@ -48,7 +48,7 @@ Pluginen ber om rettigheten `events` i `plugin.toml`. Den innvilges på forespø
 
 ## Rekkefølge og avbrudd {#order-and-cancelling}
 
-`@on` tar en prioritet som kan være `Priority.Early`, `Priority.Normal` (standard), `Priority.Late` eller `Priority.Observe`. Håndtererne kjører i denne rekkefølgen. Innenfor hver prioritet kjører plugins i avhengighetsrekkefølge og deretter etter ID. En avbrutt hendelse går videre til senere håndterere, som kan oppheve avbruddet. Håndterere med `Observe` ser utfallet og kan ikke endre det. Et veto i `player_break_check` kan ikke oppheves.
+`@on` tar en prioritet som kan være `Priority.Early`, `Priority.Normal` (standard), `Priority.Late` eller `Priority.Observe`. Håndtererne kjører i denne rekkefølgen. Innenfor hver prioritet kjører plugins i avhengighetsrekkefølge og deretter etter ID. En avbrutt hendelse går videre til senere håndterere, som kan oppheve avbruddet. Håndterere med `Observe` ser utfallet og kan ikke endre det. Et veto i `player_break_check` eller `block_break_check` kan ikke oppheves.
 
 Handlingene til en håndterer, for eksempel teleportering eller endring av inventar, trer i kraft når den returnerer, selv om en senere håndterer avbryter hendelsen. Bruk en `Observe`-håndterer hvis pluginen bare skal reagere på det som faktisk skjedde. Den ser utfallet.
 
@@ -207,7 +207,9 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 
 En spiller som ble overført ved hot restart, får `"hot_restart_adopt"` i stedet for `"player_join"`, aldri begge. `how` angir om spilleren ble værende i spillet, gikk gjennom konfigureringen på nytt eller ble sendt bort ved overføring og kom tilbake. Ingen får beskjed om at spilleren kom inn, så det vises ingen melding.
 
-Hver håndterer for `"player_join"`, `"player_quit"`, `"player_transfer"` og `"hot_restart_adopt"` får sitt eget fulle tickbudsjett. Tiden belastes bare den aktuelle spilleren, og håndtereren hoppes ikke over når spillerens andel er brukt opp. En håndterer som overskrider sin egen grense, kan fortsatt gi pluginen en feil.
+Hver håndterer for `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` og `"hot_restart_adopt"` får sitt eget fulle tickbudsjett. Tiden belastes bare den aktuelle spilleren, og håndtereren hoppes ikke over når spillerens andel er brukt opp. En håndterer som overskrider sin egen grense, kan fortsatt gi pluginen en feil.
+
+`"player_kick"` utløses én gang per tilkoblet spiller som `/kick` retter seg mot, før frakobling. Hvis du avbryter hendelsen, forblir spilleren tilkoblet og telles ikke med i resultatet av kommandoen. En endret `reason` vises både på frakoblingsskjermen og i svaret på kommandoen. Utestengelser, protokollfeil, frakoblinger via administrasjonsgrensesnittet og tapte tilkoblinger utløser ikke hendelsen.
 
 `"player_transfer"` utløses før `/transfer` eller en plugins kall til `player_transfer` sender en spiller til en annen server. Ved avbrudd blir spilleren her, og `/transfer` teller ikke spilleren. En håndterer kan endre `host` og `port`. Ved tomt vertsnavn eller port utenfor intervallet 1–65 535 beholdes forrige verdi. Overføringer ved hot restart utløser ikke hendelsen.
 
@@ -231,15 +233,33 @@ Det valgfrie feltet `filter_mask` er en sammensatt verdi med `type` satt til `pa
 | --- | --- | --- |
 | `"player_break_check"` | ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
 | `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`* |
-| `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary` |
+| `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`* |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | ja | `player`, `item`* |
 | `"item_pickup"` | ja | `player`, `entity`, `item` |
+| `"block_break_check"` | ja | `player`, `record` |
+| `"block_break_committed"` | nei | `player`, `record` |
+| `"item_pickup_committed"` | nei | `player`, `record` |
 | `"item_consumed"` | ja | `player`, `item` |
 | `"inventory_click"` | ja | `player`, `inventory`, `slot`, `button`, `action` |
+| `"virtual_menu"` | nei | `uuid`, `view`, `key`, `phase`, `size`, `player`, `slot`, `button`, `action`, `carried`, `inventory` |
 | `"container_open"` | ja | `player`, `pos`, `inventory` |
 | `"container_close"` | nei | `player`, `inventory` |
 | `"craft_item"` | ja | `player`, `recipe`, `result`* |
+
+`"craft_item"` utløses etter `"inventory_click"` når en spiller kan ta et resultat fra rutenettet i inventaret eller fra en arbeidsbenk. En forhåndsvisning eller et klikk som ikke tar noe, utløser ingen hendelse. Ved Skift+klikk eller Ctrl+Q behandles hvert parti i rekkefølge. `recipe` inneholder oppskrifts-ID-en. Endring av `result` påvirker det spilleren får, uten å endre ingrediensene eller restene. Gjenstander som spilleren kaster, går deretter gjennom `"item_drop"`. Avbrytes et parti eller et kast, byttes menyen ut eller skrives det til spillerens inventar, forkastes hele det ventende klikket. Behandlerens egne endringer blir stående.
+
+`"item_pickup"` utløses når spilleren kan plukke opp minst én gjenstand. `item` er hele stabelen. Ved avbryting blir den liggende på bakken til neste forsøk. Endringer i inventaret skjer før overføringen, så spilleren kan få færre eller ingen gjenstander selv med tillatelse. En behandler som ber om å fjerne enheten, bør også avbryte opptaket.
+
+API 1.4 legger til tre hendelser med en handlingslogg. Be om `events` og `action_audit`. Operatøren må gi `action_audit` eksplisitt i `plugins/capabilities.toml`, også for observatører og klarerte pluginer. Oppføringene kan vise innholdet i beholdere og private inventardata. Gi bare tilgang til pluginer du stoler på med disse dataene.
+
+`"block_break_check"` utløses etter godkjent `"player_break_check"` og før simulering, både ved direkte utvinning og ved forespørsler fra pluginer. Et veto eller en feil hindrer at blokken fjernes. Vetoet kan ikke oppheves. Deaktiveres beskyttelsen etter feil, forblir utvinning sperret til du retter eller fjerner pluginen og starter serveren på nytt. Sjekk ved oppstart at den er lastet inn. Uten en behandler er det ingen beskyttelse.
+
+Alle tre hendelsene har `player` og en skrivebeskyttet NBT-sammensetning `record`. Behandleren kan lese metadata om kallet, spillerens navn og UUID, konfigurasjon og egne data og skrive til loggen. Kontroller kan avbryte. Bare bekreftede hendelser kan skrive plugindata med `persistence`. Andre kall returnerer `STATUS_WRONG_PHASE`.
+
+* Hver oppføring inneholder `schema` (Int 1), `op` (Long for økten), `actor` (UUID som tekst), `name`, `world` (dimensjons-ID), `tick` og `time` (Unix-millisekunder). Bare bekreftede handlinger får `sequence`, en felles teller for blokkbrudd og opptak i økten. Utelatte eller for store meldinger kan gi hull. Telleren garanterer ingen fullstendig historikk.
+* Blokkbrudd deler `op`, `origin` og `secondary` med den vanlige kontrollen. De har `pos` (tre heltall), `before` (blokktilstand) og eventuelt `before_entity`. Kontrollen skjer før byttet genereres. `"block_break_committed"` viser tilstanden ved fjerning med `after` og eventuelt `after_entity`. `spills` knytter beholderens `slot` til `uuid` og `stack` for gjenstanden som oppstår. `complete` gjelder bare innhold som ble sporet da det oppsto. Selve blokken, naboer og senere sammenslåinger er utelatt.
+* `"item_pickup_committed"` utløses bare når inventaret får flere gjenstander. Feltene er `uuid`, tilbudt `stack`, faktisk antall mottatt `gained`, antall igjen på bakken `remaining` og endrede `slots`. Hver rad har `slot` i spillermenyen, eventuelt `before` og alltid `after`. I kreativ modus kan gjenstanden forsvinne uten at spilleren får noe.
 
 Bruk `"player_break_check"` for å beskytte en blokk før den fjernes, også når en plugin har bedt om å få den ødelagt. Det første slaget kan allerede ha utløst en effekt i blokken. En hendelsesbehandler kan lese data, logge eller avbryte. Senere behandlere kan ikke oppheve et veto.
 
@@ -249,6 +269,8 @@ Bruk spillerens UUID og en lokal regel i sjekken. Du kan lese data eller innstil
 
 For å be om en blokk til må du oppgi `events` og `mine_as_player` i et manifest for API 1.2. Operatøren må gi `mine_as_player` eksplisitt i `plugins/capabilities.toml`, også for klarerte pluginer. Abonner på `"player_mined"` i regionen og `"player_break_result"` i den globale instansen.
 
+Fra API 1.4 kan du sette `instant_xp` i hvert kall til `player_mined` for å motta `xp` fra køen direkte. Hver erfaringskule brukes til reparasjon først. Andre kuler blir i verdenen. Mangler valget, er verktøyet byttet eller er køen utilgjengelig, faller kulene som vanlig. Reparasjon av samme verktøy i hånden beholder den opprinnelige fristen.
+
 Vent til spilleren har utvunnet en blokk i overlevelsesmodus med `secondary = false`. Kall `try_break_as_player(player, world, pos, expected, origin)` i regionen med nøyaktig blokktilstand på målposisjonen og det opprinnelige operasjonsnummeret. Bare den siste blokken spilleren selv utvant, gir adgang til å sende forespørsler i opptil 200 tick. Pluginen velger målene og tempoet. Serveren kontrollerer spiller, verden, region, rekkevidde, blokk og verktøy på nytt ved et senere tick.
 
 Send forespørselen fra den direkte hendelsen, en regionkommando eller en planlagt oppgave for spilleren. Hvis verktøyet går i stykker, opphavet utløper eller blokken endres, kan du få `STATUS_CONFLICT` med en gang. Hvis blokken endres etter at forespørselen er lagt i kø, blir resultatet `stale`. Serveren har plass til 256 forespørsler i køen og behandler opptil 16 per tick.
@@ -257,9 +279,19 @@ Ta vare på forespørselsnummeret du får tilbake. Bare pluginen som spurte, mot
 
 Disse handlingene bruker klientbudsjettet. Ved avbrudd av samhandling med en blokk eller entitet hoppes den vanlige handlingen over. For `"player_interact_entity"` får du et entitetshandle for mobs og andre mål som ikke er spillere, men `entity_snapshot` kan ikke lese dem i dette tilbakekallet. Avbryter du `"inventory_click"`, sendes menyen og markøren på nytt uten at klikket utføres. Inventaret er et skrivebeskyttet øyeblikksbilde i menyens plassrekkefølge og er bare gyldig i håndtereren.
 
+Fra API 1.4 kan du endre knapper uten å åpne vinduet på nytt. Abonner på `"virtual_menu"` med `events` og `virtual`. Kall `inventory_track_virtual(inventory, key)` én gang i samme tilbakekall som `inventory_open_virtual`. Lagre `view` sammen med spillerens UUID. Flere spillere kan bruke samme `key`.
+
+Vent på `opened`. Øyeblikksbildet ved `click` er skrivebeskyttet. I et regionalt tilbakekall for samme spiller kan du bruke `inventory_edit_virtual(player, view)` og `inventory_set` med `world_write` for å endre de `size` øverste plassene. Serveren bruker endringene samlet og beholder vinduet og stabelen på pekeren. Hvis skriving eller tilbakekallet feiler, forkastes endringen. Avbryter du `inventory_click`, får eieren ingen klikkmelding. En visning kan bare ha én ventende endring eller lukking. Senere behandlere får `STATUS_CONFLICT` til serveren har utført handlingen. Hvis en behandler feiler eller endringen forkastes, kan den neste prøve igjen.
+
+Lukk menyen med `inventory_close_virtual(player, view)`. Glem visningen ved `closed`, `rejected` eller omlasting. Etter frakobling kan du ha bare `uuid`. Ikke behold inventarreferanser mellom tilbakekall. Slett lagrede visnings-ID-er når spilleren kobler fra eller du mottar `"hot_restart_adopt"`. ID-ene gjelder bare til serveren starter på nytt.
+
 En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement har utløst noe serveren ikke kan angre, for eksempel en pluginkommando eller en endring hos en annen spiller. Da er blokken allerede borte og belønningen gitt, så `Event.cancel` returnerer `denied`. Hendelsen kan heller ikke avbrytes hvis ødeleggelsen oppdaterer en blokk en plugin har reservert med `"block_rules"`. Serveren kan ikke spørre pluginen før blokken ødelegges. Du kan fortsatt endre `drops` og `xp`, unntatt hvis noe av samme slag allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn.
 
 `"block_place"` utløses etter kontrollene for samhandling og plassering, før serveren setter blokken eller bruker opp itemet. `pos` er målposisjonen, og `against` er blokken spilleren klikket på eller siktet mot på vannet. Ved avbrudd påvirker ikke plasseringen verdenen eller stabelen i hånden. En gyldig erstatning i `state` brukes i stedet for tilstanden fra itemet. Ved ugyldige tilstander og endringer i plasseringer med flere blokker, som senger og dører, beholdes den opprinnelige tilstanden.
+
+`"item_drop"` utløses før en spiller kaster en stabel fra hånden, en bunt, markøren eller et menyspor, også i kreativ modus. Ved klikk skjer dette etter at `"inventory_click"` har tillatt klikket. Hvis hendelsen avbrytes, beholdes kilden og menyen sendes på nytt. I kreativ modus opprettes et nytt item, så en avbrutt handling legger ingenting i inventaret. Endringer i `item` påvirker det som faller på bakken. Det opprinnelige antallet fjernes fra kilden. Hendelsen gjelder ikke bytte ved død eller items som gis tilbake når en meny lukkes. Serveren avviser et ventende kast hvis en behandler skriver til kildesporet, selv om itemet er identisk. For et menyklikk gjelder dette alle spillerens spor som klikket ville skrevet tilbake.
+
+`"container_close"` utløses når en åpen meny lukkes eller erstattes, også for virtuelle menyer. Ved frakobling skjer det før `"player_quit"`. Det skrivebeskyttede øyeblikksbildet `inventory` inneholder bare beholderens spor slik de var ved lukking. Det utløper når behandleren returnerer. Du kan verken avbryte lukkingen eller åpne en virtuell meny fra denne behandleren. Et avvist forsøk på å åpne en meny og lukking av spillerens eget inventar gir ingen hendelse.
 
 ### Entiteter {#entities}
 
@@ -311,8 +343,16 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 
 `"tick_start"` og `"tick_end"` er definert for hver region og for den globale instansen. Resten kjører i den globale instansen.
 
+Etter verdensfasen og før barrieren kjøres `"tick_end"` én gang per aktiv region, først sortert etter dimensjon og så etter region-ID. Til slutt kjøres hendelsen én gang globalt. Billetter som holder simuleringen i gang kan holde en region aktiv uten spillere. Uten regioner kjøres bare det globale kallet. Når simuleringen er fryst, kan samme spilltid forekomme flere ganger. Hendelsen utløses ikke under klargjøring av verdener eller når en tom server er satt på pause. Kallene deler det gjenværende budsjettet for ticken. En behandler kan ikke endre `tick`, avbryte hendelsen eller utløse den rekursivt.
+
 `"server_started"` utløses én gang når oppstarten er ferdig. `"server_stopping"` utløses før plugins lastes ut og før siste lagring ved stopp eller avslutning med overføring. En direkte overlevering utløser ikke `"server_stopping"` mens serveren er midlertidig fryst og fortsatt kan gjenoppta driften. Begge hendelsene bruker den globale instansen og et nytt tickbudsjett.
 
-Utløses nå: `"block_break"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_open"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. Serveren utløser ikke de øvrige hendelsene ennå, og `"tick_start"` utløses bare i den globale instansen.
+`"autosave"` utløses før en planlagt lagring og når serveren settes på pause fordi den er tom. Det utløses ikke ved manuell lagring eller avslutning. Data skrevet med `persistence` for varig lagring tas med i denne lagringen. `"datapack_reload"` utløses etter en vellykket `/reload` eller endring av valgte pakker. Begge er globale varsler uten felt. De kan slå opp verdener og spillere, deler budsjettet for gjeldende tick og kan ikke avbrytes.
+
+Når en annen plugin er ferdig med å laste, får en plugin som allerede lytter, hendelsen `"plugin_enabled"`. Den globale behandleren får ID-en i `plugin`. Tidligere hendelser sendes ikke på nytt. Oppgi nødvendige avhengigheter i manifestet. Hvis en avhengighet tilbyr en tjeneste, kan du bruke [`service_lookup`](services.md) med `messaging` under innlasting for å sjekke at versjonen passer.
+
+En vellykket omlasting gir `"plugin_disabled"` med `reload` i `reason`, deretter `"plugin_enabled"`. Hvis innlastingen eller utskiftingen blir avvist, sendes det ikke varsel om aktivering eller omlasting. Hvis en plugin deaktiveres, er årsaken `budget` ved overskredet tids- eller drivstoffgrense og `faults` ved panikk eller feilstatus. Verten varsler etter at det mislykkede kallet er avsluttet, ved neste tikk eller før omlasting eller avslutning. Hvis en lytter feiler, venter varslet om det til alle har fått det pågående varslet. Ved endelig avslutning lastes pluginene ut i omvendt rekkefølge, og bare gjenværende lyttere får `unload`. En overlevering som kan reverseres, sender ingen slike varsler.
+
+Utløses nå: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"entity_death"`, `"falling_block_land"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_drop"`, `"item_pickup"`, `"item_pickup_committed"`, `"piston_move"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_death"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_kick"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_slot_change"`, `"player_swing"`, `"player_teleport"`, `"player_transfer"`, `"plugin_disabled"`, `"plugin_enabled"`, `"pre_auth"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"status_ping"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`. Serveren utløser ikke de øvrige hendelsene ennå, og `"tick_start"` utløses bare i den globale instansen.
 
 Hendelsen `"container_open"` utløses etter at en eventuell loot-tabell er pakket ut og før menyen åpnes. Feltet `inventory` er et skrivebeskyttet øyeblikksbilde som bare er gyldig i denne håndtereren. Les det med `inventory_size` og `inventory_get`. Avbrudd hindrer at menyen åpnes og synkroniserer spillerens inventar på nytt uten å angre genereringen av loot.

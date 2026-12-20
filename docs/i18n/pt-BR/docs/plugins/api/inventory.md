@@ -124,3 +124,60 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | O tipo do componente de dados. |
 
 Resultado: `bytes`. O valor do componente em NBT, vazio se a pilha não o tiver.
+
+## inventory_track_virtual
+
+Começa a monitorar um menu virtual pendente uma única vez durante a chamada que o abre. Só o proprietário recebe notificações de `virtual_menu`. Aguarde `opened` antes de editar ou fechar a visualização.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 218 | 1.4 | region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | O inventário retornado por `inventory_open_virtual`. |
+| `key` | `i64` | Um número maior ou igual a zero escolhido pelo plugin. |
+
+Resultado: `i64`. Um número de visualização positivo para este jogador, válido apenas durante a execução atual do servidor.
+
+## inventory_edit_virtual
+
+Edita uma cópia dos espaços exibidos no seu menu aberto. As alterações são aplicadas em conjunto se a chamada for bem-sucedida e a mesma visualização continuar aberta.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 219 | 1.4 | region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que está vendo o menu nesta região. |
+| `view` | `i64` | O número de visualização retornado por `inventory_track_virtual`. |
+
+Resultado: [`handle:inventory`](README.md#handles). Uma cópia editável válida apenas durante esta chamada. A gravação com `inventory_set` requer `world_write`.
+
+## inventory_close_virtual
+
+Enfileira o fechamento do seu menu aberto. O menu só será fechado se a chamada for bem-sucedida e a mesma visualização continuar aberta.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 220 | 1.4 | region | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que está vendo o menu nesta região. |
+| `view` | `i64` | O número de visualização retornado por `inventory_track_virtual`. |
+
+Retorna 0 se a operação for bem-sucedida.

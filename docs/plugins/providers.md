@@ -79,6 +79,10 @@ Call [`auth_complete`](api/net.md#auth_complete) with `connection` before return
 
 `plugin-auth-timeout-ticks` in `calcite.properties` defaults to 100 ticks (five seconds at 20 TPS). Deferring never extends the normal login timeout.
 
+If the whitelist blocks a verified local login, Calcite can suggest `/whitelist add .Guest#0123456789abcdef` in the console and to players allowed to add names. Click to fill in the command, check the name, then send it. The usual permissions and `command_preprocess` still apply. Ask the player to reconnect after approval.
+
+Requests require `.` followed by 1–15 ASCII letters, digits, underscores or hyphens. Up to 64 requests stay in memory for five minutes each. The suffix identifies one request. `/whitelist add .Guest` also accepts a unique current request or a connected, verified guest. A cached name alone is insufficient. `/whitelist remove .Guest` matches one full listed name, ignoring case and treating punctuation literally. Ambiguous matches fail.
+
 Only an authenticated local bridge without a Java chat session can send nonblank literal UTF-8 text on `calcite:local_chat_v1` (1–256 UTF-16 code units). It cannot supply a command, sender or signature. The usual chat refusal, filtering, `player_chat` and spam checks apply. Translated chat carries the `[Bridge]` label by default (set `local-identity-chat-tag=false` in `calcite.properties` to hide it) and has no Java player signature.
 
 ## Permission checks

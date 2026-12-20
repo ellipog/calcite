@@ -3280,6 +3280,12 @@ pub struct Level {
     /// Whether `spawn_wardens` is on, as the network sets it (CAL-275).
     pub spawn_wardens: bool = true
     pub dropped: List<Dropped> = List<Dropped>()
+    // Harvest operation, first and past-last queue indices, and the final XP.
+    mining_xp: (i64, usize, usize, i32)? = none
+    // A player break may request the exact range appended by this container.
+    // The slot list lives only across the synchronous removal, never on an item.
+    pub spill_target: BlockPos? = none
+    pub spill_origin: (usize, List<i32>)? = none
     // A mining view has no generator or map allocator. Its searches are answered in order from
     // those the network ran on the live level, `mined_searches`; the first it has no answer
     // for is `mined_ask`, and `mining_search` marks one it can't be answered for (CAL-1687).
@@ -13678,6 +13684,7 @@ impl Level {
     /// The items and orbs dropped since this was last asked, in the order they were popped
     /// (CAL-153, CAL-154).
     pub fn take_dropped(mut self) -> List<Dropped> {
+        self.mining_xp = none
         var out = List<Dropped>()
         out.reserve(self.dropped.len())
         while let drop = self.dropped.pop() {
@@ -13702,6 +13709,7 @@ impl Level {
     /// Pop to replay in order. Move each drop with its event offset so a container's
     /// stacks need no deep copies on the way to the entities (CAL-167, CAL-1656).
     pub fn drop_stack_heard(mut self) -> List<(Dropped, usize)> {
+        self.mining_xp = none
         var out = List<(Dropped, usize)>()
         out.reserve(self.dropped.len())
         while let drop = self.dropped.pop() {
@@ -13710,9 +13718,47 @@ impl Level {
         return out
     }
 
+    // A player can accept only the orbs queued by this block's direct reward,
+    // after the last drop edit. A drain or rewrite retires the observation before
+    // an equal-looking batch can reuse the same indices.
+    pub fn mark_mining_xp(mut self, op: i64, first: usize, x: i32, y: i32, z: i32) {
+        self.mining_xp = none
+        let end = self.dropped.len()
+        if op <= 0 or first >= end or self.dropped_heard.len() != end { return }
+        var amount = 0
+        for i in first..end {
+            if let Dropped.Orb(a, b, c, value, _) = self.dropped[i] {
+                if a != f64(x) + 0.5 or b != f64(y) + 0.5 or c != f64(z) + 0.5 { return }
+                if value <= 0 or value > i32.MAX - amount { return }
+                amount += value
+            }
+        }
+        if amount > 0 { self.mining_xp = some((op, first, end, amount)) }
+    }
+
+    pub fn pending_mining_xp(self, op: i64) -> i32 {
+        let (owner, _, end, amount) = self.mining_xp else return 0
+        if owner != op or end != self.dropped.len() or end != self.dropped_heard.len() { return 0 }
+        return amount
+    }
+
+    // Keep the original split and order. Repairing with one combined award
+    // would change rounding and the random selection of damaged equipment.
+    pub fn take_mining_xp(mut self, op: i64, expected: i32) -> List<i32> {
+        var values = List<i32>()
+        if expected <= 0 or self.pending_mining_xp(op) != expected { return values }
+        let (_, first, end, _) = self.mining_xp.take() else return values
+        for i in first..end {
+            if let Dropped.Orb(_, _, _, value, _) = self.dropped[i] { values.push(value) }
+        }
+        self.omit_mining_rewards(first, false, true)
+        return values
+    }
+
     // Remove only the edited reward kinds from this phase. Non-rewards (e.g.
     // silverfish), earlier drops and the ordering of level events stay intact.
     pub fn omit_mining_rewards(mut self, first: usize, items: bool, xp: bool) {
+        self.mining_xp = none
         var keep = List<(Dropped, usize)>()
         while self.dropped.len() > first {
             let drop = self.dropped.pop()!
@@ -18351,9 +18397,24 @@ impl Level {
                 }
             }
         }
+        let collecting = self.spill_target == some(pos)
+        let start = self.dropped.len()
+        var origin = List<i32>()
         for i in 0..n {
             let stack: Tag? = if by_slot.contains(i) { some(by_slot[i].copy()) } else { none }
             spill_stack(mut self, pos.x, pos.y, pos.z, stack)
+            if collecting {
+                while origin.len() < self.dropped.len() - start { origin.push(i) }
+            }
+        }
+        if collecting {
+            if self.spill_origin == none {
+                self.spill_origin = some((start, origin))
+            } else {
+                // There is no single removal to attribute these to.
+                self.spill_origin = none
+                self.spill_target = none
+            }
         }
         if kind == "minecraft:furnace" or kind == "minecraft:blast_furnace" or kind == "minecraft:smoker" {
             self.furnace_experience(tags, pos)
@@ -25741,6 +25802,47 @@ impl Level {
             _ => {},
         }
     }
+}
+
+@test
+fn mining_xp_only_uses_the_committed_split() {
+    var level = Level.new(0, 0)
+    level.add_orb(1.5, 2.5, 3.5, 19, 1)
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    level.dropped.push(Dropped.Fresh(1.5, 2.5, 3.5, Tag.End))
+    level.dropped_heard.push(9)
+    level.add_orb(1.5, 2.5, 3.5, 3, 3)
+    level.add_orb(1.5, 2.5, 3.5, 1, 4)
+    level.mark_mining_xp(41, 1, 1, 2, 3)
+    assert(level.pending_mining_xp(41) == 11)
+    assert(level.take_mining_xp(42, 11).is_empty())
+    assert(level.take_mining_xp(41, 10).is_empty())
+    assert(level.take_mining_xp(41, 11) == [7, 3, 1])
+    assert(level.take_mining_xp(41, 11).is_empty())
+    assert(level.dropped.len() == 2 and level.dropped_heard == [0usize, 9usize])
+    let Dropped.Orb(_, _, _, value, pick) = level.dropped[0] else panic("lost existing orb")
+    assert(value == 19 and pick == 1)
+    let Dropped.Fresh(_, _, _, _) = level.dropped[1] else panic("lost direct item")
+}
+
+@test
+fn mining_xp_rejects_a_replaced_or_ambiguous_batch() {
+    var level = Level.new(0, 0)
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    level.mark_mining_xp(41, 0, 1, 2, 3)
+    _ = level.drop_stack_heard()
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    assert(level.take_mining_xp(41, 7).is_empty())
+    level.mark_mining_xp(42, 0, 1, 2, 3)
+    level.omit_mining_rewards(0, false, true)
+    level.add_orb(1.5, 2.5, 3.5, 7, 2)
+    assert(level.take_mining_xp(42, 7).is_empty())
+    level.mark_mining_xp(43, 0, 1, 2, 3)
+    level.add_orb(0.5, 2.5, 3.5, 1, 3)
+    assert(level.take_mining_xp(43, 7).is_empty())
+    level.mark_mining_xp(44, 0, 1, 2, 3)
+    assert(level.pending_mining_xp(44) == 0)
+    assert(level.take_dropped().len() == 2)
 }
 
 @test

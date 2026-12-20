@@ -26,7 +26,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`mine_as_player` 和 `protect_mining` 除外，这两项只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`mine_as_player`、`protect_mining` 和 `action_audit` 除外，这些能力只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
 
 自动加载未列入名单的原生插件不会授予额外的服务端能力。这些授权不会为原生代码提供沙箱。
 
