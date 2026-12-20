@@ -972,3 +972,13 @@ A player's food level and saturation. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Food level from 0 through 20. |
 | `saturation` | `f32` | 4 | Saturation from 0 through the food level. |
+
+### ExperienceStatus
+
+A player's experience at the start of the callback. 12 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Current level. |
+| `progress` | `f32` | 4 | Fraction of the bar filled toward the next level. |
+| `total` | `i32` | 8 | The stored `XpTotal` counter, independent of the level and progress. |

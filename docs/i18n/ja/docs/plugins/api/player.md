@@ -821,3 +821,60 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | `player_ban_read` が返す `entry` 文字列。 |
 
 成功時は 0 を返します。
+
+## player_experience
+
+このコールバックの開始時に確定していたプレイヤーの経験値を読み取ります。保留中の変更は含みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: [`layout:ExperienceStatus`](types.md#experiencestatus). レベル、進捗率、保存された合計値。
+
+## player_advancement_done
+
+プレイヤーが進捗を達成したかを調べます。ID の形式が正しくない場合は `bad_argument`、進捗が存在しない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bool`. 達成済みの場合は真、存在するが未達成の場合は偽。
+
+## player_teleport_cost
+
+テレポートをキューに入れ、移動が成功したときだけレベルを消費します。消費量がゼロなら `player_teleport` を使います。正の値の場合、移動先のワールドが変更されたり、移動時にレベルが不足したりすると、レベルを消費せずに中止します。指定されたワールド内での座標変更は可能です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 232 | 1.6 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `to` | [`layout:Location`](types.md#location) | 移動先。 |
+| `levels` | `i32` | 消費するレベル数。負の値は `bad_argument` を返します。 |
+
+成功時は 0 を返します。

@@ -972,3 +972,13 @@ O nível de alimento e a saturação do jogador. 8 bytes, com alinhamento de 4.
 | --- | --- | --- | --- |
 | `food` | `i32` | 0 | Nível de alimento de 0 a 20. |
 | `saturation` | `f32` | 4 | Saturação de 0 até o nível de alimento. |
+
+### ExperienceStatus
+
+A experiência do jogador no início da chamada. 12 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `level` | `i32` | 0 | Nível atual. |
+| `progress` | `f32` | 4 | Fração preenchida da barra até o próximo nível. |
+| `total` | `i32` | 8 | O contador `XpTotal` salvo, independente do nível e do progresso. |

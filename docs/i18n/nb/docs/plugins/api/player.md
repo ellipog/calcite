@@ -821,3 +821,60 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | Strengen entry fra player_ban_read. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_experience
+
+Leser spillerens bekreftede erfaring ved starten av dette tilbakekallet. Ventende endringer er utelatt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: [`layout:ExperienceStatus`](types.md#experiencestatus). Nivå, fremdrift og lagret totalsum.
+
+## player_advancement_done
+
+Sjekker om spilleren har fullført et fremskritt. Returnerer `bad_argument` ved ugyldig ID og `not_found` ved ukjent fremskritt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `id` | `str` | ID for fremskrittet. Standard navnerom er `minecraft`. |
+
+Resultat: `bool`. Sann hvis det er fullført, usann hvis det finnes, men er ufullført.
+
+## player_teleport_cost
+
+Legger en teleportering i kø og trekker nivåer bare når flyttingen lykkes. Null bruker `player_teleport`. Ved positiv pris avbrytes reisen uten trekk hvis målverdenen endres eller spilleren mangler nivåer ved flytting. Koordinater i den angitte verdenen kan endres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 232 | 1.6 | region | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `to` | [`layout:Location`](types.md#location) | Målposisjon. |
+| `levels` | `i32` | Antall nivåer å trekke. Negativ pris gir `bad_argument`. |
+
+Returnerer 0 når kallet lykkes.

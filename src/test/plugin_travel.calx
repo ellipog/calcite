@@ -1,0 +1,314 @@
+/// Paid travel through player commands on a live server, including the
+/// balance shown to the client and the advancement earned on arrival.
+module test.plugin_travel
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSetExperience, ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, leave_heard, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+
+const TRAVEL: str = #"
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_PLUGIN, Vec3}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "travel", api: "1.6")
+pub struct Travel {
+    journey: Journey
+    reroute: Reroute
+    previous: Previous
+}
+
+@command("journey")
+pub fn journey(ctx: RegionCtx, src: Source, route: String) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    if route == "handle" { return Text.plain("handle {p.raw}.") }
+    let xp = ctx.player_experience(p)!
+    let here = ctx.player_location(p)!
+    if route == "state" {
+        let done = ctx.player_advancement_done(p, "minecraft:story/enter_the_end")!
+        let nether = ctx.world_by_name("minecraft:the_nether")!
+        let arrived = here.world == nether.raw
+        let entered = ctx.player_advancement_done(p, "minecraft:story/enter_the_nether")!
+        if entered != arrived { fail Text.plain("wrong Nether advancement") }
+        // The fixture gives points at level zero, then changes only levels.
+        if xp.progress != f32.nearest(xp.total) / 7.0f32 { fail Text.plain("progress changed") }
+        return Text.plain("level {xp.level} total {xp.total} earned {done} nether {arrived}.")
+    }
+    if route == "ids" {
+        let err(absent) = ctx.player_advancement_done(p, "travel:unknown") else fail Text.plain("unknown returned a value")
+        let err(bad) = ctx.player_advancement_done(p, "Bad ID") else fail Text.plain("invalid returned a value")
+        if absent.code != STATUS_NOT_FOUND or bad.code != STATUS_BAD_ARGUMENT { fail Text.plain("wrong errors") }
+        return Text.plain("distinct errors")
+    }
+
+    var dest = here
+    dest.x = match route {
+        "free" => 4.5,
+        "cancel" => 5.5,
+        "redirect" => 6.5,
+        "replace" => 8.5,
+        "twice" => 9.5,
+        "invalid" => 30000000.0,
+        _ => 3.5,
+    }
+    if route == "nether" {
+        let nether = ctx.world_by_name("minecraft:the_nether")!
+        dest.world = nether.raw
+        dest.y = 129.0
+    }
+    let cost = if route == "negative" { -1 } else if route == "free" { 0 } else { 2 }
+    if let err(e) = ctx.player_teleport_cost(p, dest, cost) {
+        return Text.plain("request {e.code}.")
+    }
+    if route == "decline" { fail Text.plain("discard trip") }
+    if route == "twice" {
+        dest.x = 10.5
+        ctx.player_teleport_cost(p, dest, cost)!
+    }
+    if cost > 0 and (ctx.player_experience(p)! != xp or ctx.player_location(p)! != here) {
+        fail Text.plain("premature move or charge")
+    }
+    return Text.plain("queued trip")
+}
+
+@on("player_teleport")
+pub fn reroute(ctx: RegionCtx, e: Event) ! AbiError {
+    let cause: i32? = e.get("cause")
+    if cause != some(i32.wrap(TELEPORT_CAUSE_PLUGIN)) { return }
+    let to: Vec3? = e.get("to")
+    let at = to else fail AbiError { code: -1 }
+    if at.x == 5.5 {
+        try Event.cancel(ctx, true)
+    } else if at.x == 6.5 {
+        try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(7.5), Tag.Double(at.y), Tag.Double(at.z)])))
+    } else if at.x == 8.5 {
+        let nether = try ctx.world_by_name("minecraft:the_nether")
+        try ctx.event_set_field("to_world", to_bytes(Tag.Long(i64.wrap(nether.raw))))
+    }
+}
+
+@command("previous")
+pub fn previous(ctx: RegionCtx, src: Source, value: String) -> Text {
+    let p = src.player() else return Text.plain("players only")
+    let old = Player { raw: u64.parse(value) ?? 0 }
+    let err(xp) = ctx.player_experience(old) else return Text.plain("stale experience")
+    let err(done) = ctx.player_advancement_done(old, "minecraft:story/enter_the_end") else return Text.plain("stale advancement")
+    let err(fee) = ctx.player_teleport_cost(old, ctx.player_location(p)!, 1) else return Text.plain("stale trip")
+    if xp.code != STATUS_STALE_HANDLE or done.code != STATUS_STALE_HANDLE or fee.code != STATUS_STALE_HANDLE {
+        return Text.plain("wrong stale handle status")
+    }
+    return Text.plain("old session rejected")
+}
+"#
+
+const INSPECTOR: str = #"
+import calcite.{RegionCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "reader", api: "1.6")
+pub struct Reader {
+    inspect: Inspect
+}
+
+@command("inspect")
+pub fn inspect(ctx: RegionCtx, src: Source) -> Text {
+    let p = src.player() else return Text.plain("players only")
+    _ = ctx.player_experience(p)!
+    _ = ctx.player_advancement_done(p, "minecraft:story/enter_the_end")!
+    let here = ctx.player_location(p)!
+    for fee in [0, 1] {
+        let err(e) = ctx.player_teleport_cost(p, here, fee) else return Text.plain("unexpected trip")
+        if e.code != STATUS_MISSING_CAPABILITY { return Text.plain("wrong capability status") }
+    }
+    return Text.plain("read only")
+}
+"#
+
+fn started(dir: String, runtime: String) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("travel"), String("reader")] }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 2 and host.plugins[0].runtime == runtime and host.plugins[1].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    let text = ClientboundSystemChat.read(mut r)!.content.to_json()
+                    // A dimension change can also announce an advancement.
+                    if not text.contains("chat.type.advancement.") { reply = some(text) }
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no reply to {line}, closed {rig.clients[at].closed}")
+    rig.tick()
+    return got
+}
+
+fn expect(rig: mut Rig, at: usize, command: String, wanted: String) {
+    let got = said(mut rig, at, command.copy())
+    assert(got.contains(wanted), "{command} expected {wanted}, got {got}")
+}
+
+// The balance read inside a queued request is its original snapshot.
+// Check the next callback and the client's actual experience update.
+fn trip(rig: mut Rig, at: usize, route: str, dest: (f64, f64, f64), level: i32, total: i32) {
+    rig.clients[at].play_bytes = some([])
+    expect(mut rig, at, "travel:journey {route}", "queued trip")
+    rig.accept_pending(at)
+    rig.tick()
+    assert(rig.clients[at].at == dest, "{route}: expected {dest}, got {rig.clients[at].at}")
+    let packets = rig.clients[at].play_bytes.take()!
+    var last: ClientboundSetExperience? = none
+    for (id, body) in packets {
+        if id != ClientboundSetExperience.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        last = some(ClientboundSetExperience.read(mut r)!)
+    }
+    let update = last else panic("{route}: no experience update")
+    assert(update.level == level and update.total == total and update.progress == f32.nearest(total) / 7.0f32, "{route}: {update}")
+}
+
+fn journeys(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex 2.5 -60 0.5")
+    rig.console("xp add Steve 3 points")
+    rig.console("xp add Alex 5 points")
+    rig.console("xp set Steve 4 levels")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.accept_pending(alex)
+    expect(mut rig, steve, "reader:inspect", "read only")
+    expect(mut rig, steve, "travel:journey ids", "distinct errors")
+    expect(mut rig, steve, "travel:journey state", "level 4 total 3 earned false nether false.")
+    rig.console("advancement grant Steve only minecraft:story/enter_the_end")
+    rig.tick()
+    expect(mut rig, steve, "travel:journey state", "level 4 total 3 earned true nether false.")
+    expect(mut rig, alex, "travel:journey state", "level 0 total 5 earned false nether false.")
+
+    expect(mut rig, alex, "travel:journey plain", "request -10.")
+    assert(rig.clients[alex].at == (2.5, -60.0, 0.5))
+    expect(mut rig, alex, "travel:journey free", "queued trip")
+    rig.accept_pending(alex)
+    assert(rig.clients[alex].at == (4.5, -60.0, 0.5))
+    for (route, reply) in [("negative", "request -1."), ("invalid", "request -1."), ("decline", "discard trip"), ("cancel", "queued trip"), ("replace", "queued trip")] {
+        expect(mut rig, steve, "travel:journey {route}", String(reply))
+        assert(rig.clients[steve].at == (0.5, -60.0, 0.5), "{route} moved Steve")
+        expect(mut rig, steve, "travel:journey state", "level 4 total 3 earned true nether false.")
+    }
+
+    trip(mut rig, steve, "plain", (3.5, -60.0, 0.5), 2, 3)
+    expect(mut rig, steve, "travel:journey state", "level 2 total 3 earned true nether false.")
+    rig.console("advancement revoke Steve only minecraft:story/enter_the_end")
+    rig.tick()
+    trip(mut rig, steve, "redirect", (7.5, -60.0, 0.5), 0, 3)
+    expect(mut rig, steve, "travel:journey state", "level 0 total 3 earned false nether false.")
+
+    // Both requests could afford the move at entry. Only the first can pay.
+    rig.console("xp set Steve 2 levels")
+    rig.tick()
+    trip(mut rig, steve, "twice", (9.5, -60.0, 0.5), 0, 3)
+    expect(mut rig, steve, "travel:journey state", "level 0 total 3 earned false nether false.")
+    expect(mut rig, alex, "travel:journey state", "level 0 total 5 earned false nether false.")
+
+    // A genuine dimension handoff, distinct from changing worlds in the event.
+    rig.console("xp set Alex 2 levels")
+    rig.tick()
+    trip(mut rig, alex, "nether", (3.5, 129.0, 0.5), 0, 5)
+    expect(mut rig, alex, "travel:journey state", "level 0 total 5 earned false nether true.")
+    expect(mut rig, steve, "travel:journey state", "level 0 total 3 earned false nether false.")
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.console("gamerule spawn_mobs false")
+    rig.tick()
+
+    // A reconnect must invalidate the old handle even for the same player.
+    let line = said(mut rig, steve, "travel:journey handle")
+    let pos = line.find("handle ") else panic("missing session handle")
+    var end = pos + 7
+    while end < line.len() and line.byte_at(end) >= 48u8 and line.byte_at(end) <= 57u8 { end += 1 }
+    let old = line[pos + 7..end].copy()
+    _ = leave_heard(mut rig, alex, steve)
+    let back = rig.join("Steve")
+    expect(mut rig, back, "travel:previous {old}", "old session rejected")
+    journeys(mut rig, back, alex)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TRAVEL_DIR") {
+        let runtime = variable("CALCITE_TRAVEL_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        exercise(dir, runtime.copy())
+        println("{runtime} paid teleports, XP packets and advancement reads, {workers} workers")
+        return
+    }
+    let prebuilt = variable("CALCITE_TRAVEL_FIXTURES")
+    let publish = "CALCITE_BUILD_TRAVEL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["travel", "reader"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "travel", String(TRAVEL), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.6"), "building travel needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(INSPECTOR), "\"commands\"", runtime == "wasm", "1.6"), "building reader needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for workers in [1, 4] {
+                let child = Command.new(current_exe()).arg("plugin_travel").env("CALCITE_TRAVEL_DIR", dir.copy()).env("CALCITE_TRAVEL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

@@ -821,3 +821,60 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 | `entry` | `str` | `player_ban_read` 返回的 `entry` 字符串。 |
 
 成功时返回 0。
+
+## player_experience
+
+读取本次回调开始时玩家已提交的经验值，不包括待处理的变更。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 230 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： [`layout:ExperienceStatus`](types.md#experiencestatus). 等级、进度和已保存的总经验值。
+
+## player_advancement_done
+
+检查玩家是否已完成某项进度。ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 231 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bool`. 已完成时为真，进度存在但尚未完成时为假。
+
+## player_teleport_cost
+
+将传送请求加入队列，仅在移动成功时扣除等级。费用为零时使用 `player_teleport`。费用为正时，如果目标世界改变或移动时玩家等级不足，传送会取消且不扣费。允许在指定的目标世界内修改坐标。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 232 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 目的地。 |
+| `levels` | `i32` | 要扣除的等级数。负值会返回 `bad_argument`。 |
+
+成功时返回 0。

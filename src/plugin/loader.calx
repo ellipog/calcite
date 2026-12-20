@@ -52,7 +52,7 @@ import plugin.host.{BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
-import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
+import plugin.abi_v1.{CAP_VIRTUAL, CAP_WORLD_WRITE, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -3092,6 +3092,14 @@ fn mining_check(event: u32) -> bool {
     return event == EVENT_PLAYER_BREAK_CHECK or event == EVENT_BLOCK_BREAK_CHECK
 }
 
+fn paid_travel(change: PlayerChange) -> bool {
+    return match change {
+        PlayerChange.TeleportCost(_, _, _) => true,
+        PlayerChange.HandoffCost(_, _, _) => true,
+        _ => false,
+    }
+}
+
 impl PluginHost {
     // Startup can return before or after Network takes ownership. Explicit shutdown
     // drains load_order, so the fallback never unloads a plugin twice.
@@ -4890,6 +4898,8 @@ impl PluginHost {
         }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
+            // A command can reply with a failure even when its ABI call succeeded.
+            if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
             self.bindings.project_player(change)
             self.player_changes.push((owner, change.copy()))
         }
@@ -4914,6 +4924,12 @@ impl PluginHost {
         if not self.plugins[i].enabled { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {
+        return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
+            self.calls_run(owner) and not self.plugins[owner].guard.disabled and
+            self.plugins[owner].granted & (1u64 << CAP_WORLD_WRITE) != 0
     }
 
     pub fn defer_auth(mut self, token: u64) {
@@ -7793,6 +7809,9 @@ impl PluginHost {
         }
 
         // The new version took over.
+        // A late region event may still have a trip waiting for the next drain.
+        // It must not inherit the replacement plugin's authority to spend XP.
+        self.player_changes.retain(|entry| entry.0 != i or not paid_travel(entry.1))
         if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
@@ -8073,7 +8092,7 @@ impl PluginHost {
 /// The network borrows the same loader that runs global callbacks and owns the guards.
 pub struct Driver {
     pub host: PluginHost
-    pub handoffs: List<(usize, u64, Location)> = []
+    pub handoffs: List<(usize, u64, Location, u64, i32)> = []
     pub disabled_during_dispatch: bool = false
     state: u32 = 0
     // The packet the server sends that the calls are for, or none for what a client sends
