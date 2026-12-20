@@ -345,6 +345,29 @@ fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
 }
 "#
 
+const ACT_FALLBACK: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_WRAP, LOG_LEVEL_INFO, STATUS_OK, STATUS_SERVICE_FAILED}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_WRAP, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, claim: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() < 4 { return -1 }
+    var out = List<u8>()
+    let next = abi.provider_call_next(ctx, claim, input, mut out)
+    if u32_le(input, 0) == PROVIDER_MOB_AI_OP_SENSE { return next }
+    if abi.provider_call_vanilla(ctx, claim, input, mut out) != STATUS_OK { return -2 }
+    return abi.log(ctx, LOG_LEVEL_INFO, if next == STATUS_SERVICE_FAILED { "vanilla after service error" } else { "vanilla without service error" })
+}
+"#
+
 // Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
 // state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
 // zombie to 9.5, 2.5 and fails.
@@ -1047,6 +1070,9 @@ fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
             write_text(join(at, "capabilities.toml"), "[plugins.reader]\ntick-budget-ms = 50\n")!
         }
     }
+    let fallback = join(plugins.copy(), "act-service-fallback")
+    copy_dir_all(join(plugins.copy(), "act-service-reject"), fallback.copy())!
+    build(dir.copy(), calx.copy(), "act-fallback", "fallback", String(ACT_FALLBACK), fallback, wasm: wasm)
     build(dir.copy(), calx.copy(), "idle", "idle", String(IDLE), join(plugins.copy(), "idle"), wasm: wasm)
     let rivals = join(plugins.copy(), "rivals")
     copy_dir_all(join(plugins.copy(), "calm"), rivals.copy())!
@@ -1320,7 +1346,7 @@ pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_
     let folder = join(dir.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(plugins, folder.copy())!
-    var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states"]
+    var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states", "fallback"]
     for id in LAYER_IDS {
         trusted.push(String(id))
     }
@@ -2736,6 +2762,22 @@ fn act_service_replay(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     }
 }
 
+fn act_service_fallback(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let at = join(plugins, "act-service-fallback")
+    let plain = live_scene(v, dir.copy(), none, "fallback-plain", 1)
+    let live = recorded_scene(v, dir.copy(), at.copy(), "fallback-live", 5000, herd_ns: 1, wasm: wasm)
+    let records = logs_of(live.notices, "herd")
+    assert(not records.is_empty() and records.all(|line| line == "act record 0"), "inner layer leaked a staged record: {records}")
+    let fallback = logs_of(live.notices, "fallback")
+    assert(not fallback.is_empty(), "outer layer did not queue vanilla goals")
+    same_lines(plain.zombie, live.zombie, "vanilla goals after inner act-service error")
+    assert(fallback.contains(String("vanilla after service error")), "inner act-service error did not reach its caller: {fallback[0]}")
+    let back = replayed_scene(v, dir, at, "fallback-back", 5000, live.log, herd_ns: 1, wasm: wasm)
+    assert(back.plugins.contains("reader true 1 0;"), "replay invoked the act-service guest: {back.plugins}")
+    same_lines(fallback, logs_of(back.notices, "fallback"), "act-service fallback during replay")
+    same_lines(live.zombie, back.zombie, "replayed vanilla goals after inner act-service error")
+}
+
 // A level for `block_reads` whose blocks say where they are, with chunk 3, 0 not full, and each
 // heightmap's top 60 below 0 and its kind up.
 struct StubLevel {}
@@ -3108,6 +3150,7 @@ fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     limits(v, dir.copy(), plugins.copy(), wasm)
     query_replay(v, dir.copy(), plugins.copy(), wasm)
     act_service_replay(v, dir.copy(), plugins.copy(), wasm)
+    act_service_fallback(v, dir.copy(), plugins.copy(), wasm)
     clocks(v, dir, plugins, wasm)
 }
 
