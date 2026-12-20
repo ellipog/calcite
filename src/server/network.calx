@@ -35,7 +35,7 @@ import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
-import protocol.codec.{Decoder, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
+import protocol.codec.{Decoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
@@ -8044,6 +8044,7 @@ pub struct Network {
     provider_checkpoints: Map<usize, ProviderCheckpoint> = Map<usize, ProviderCheckpoint>()
     provider_dimensions: Set<usize> = Set<usize>()
     shared_provider_dimensions: Set<usize> = Set<usize>()
+    journaled_dynamic_anvil: Map<usize, bool> = Map<usize, bool>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -13746,12 +13747,16 @@ impl Network {
             if let checkpoint = self.provider_checkpoints.remove(d) {
                 saving.provider(self.world.dims[d].id.to_string(), checkpoint)
             }
+            let world = if self.journaled_dynamic_anvil.contains(d) { some(self.dim_folder(d)) } else { none }
             self.levels[d].journal_chunks()
             if let context = self.levels[d].chunks_saved_with() {
                 saving.context("{self.dim_folder(d)}/region", context)
             }
             if let g = self.levels[d].chunk_gate() {
-                saving.gate(g)
+                saving.gate(g, world.copy())
+            }
+            if world != none {
+                if let gate = self.levels[d].poi_gate() { saving.entity_gate(gate, world) }
             }
         }
         for (d, s) in entity_setups {
@@ -13769,7 +13774,8 @@ impl Network {
                 // saver's records are (CAL-1976).
                 jobs.base(saving.bases())
                 let eg = jobs.gate()
-                saving.entity_gate(eg)
+                let world = if self.journaled_dynamic_anvil.contains(d) { some(self.dim_folder(d)) } else { none }
+                saving.entity_gate(eg, world)
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
@@ -13794,7 +13800,7 @@ impl Network {
                 continue
             }
             let id = self.world.dims[d].id.copy()
-            let slug = "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")
+            let slug = if self.journaled_dynamic_anvil.contains(d) { "dynamic-{hashed(id.to_string().to_bytes())}" } else { "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_") }
             out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
         }
         return out
@@ -14086,10 +14092,13 @@ impl Network {
         for d in dims {
             let folder = self.dim_folder(d)
             self.journal_entities(d, prev_slot, cur_slot, shares, batch_seq, "{folder}/entities", mut saves)
-            if self.provider_dimensions.contains(d) {
-                for (pos, tag) in self.levels[d].journal_pois() {
-                    saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
-                }
+            let pois = if self.journaled_dynamic_anvil.contains(d) {
+                self.levels[d].journal_anvil_pois(tick, batch_seq)
+            } else if self.provider_dimensions.contains(d) {
+                self.levels[d].journal_pois()
+            } else { List<(ChunkPos, Tag)>() }
+            for (pos, tag) in pois {
+                saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
             }
         }
         if drain_all and self.journal_in == 0 {
@@ -14138,6 +14147,11 @@ impl Network {
                     es.jobs = some(jobs)
                 }
                 self.put_entities(d, es)
+            }
+            for d in self.all_levels() {
+                if self.journaled_dynamic_anvil.contains(d) {
+                    if let p = self.levels[d].poi_flush_probe_at(batch_seq) { probes.push(p) }
+                }
             }
             self.journal_probes = some((at, gen, probes))
             self.start_journal_prune_wait()
@@ -33430,7 +33444,7 @@ impl Network {
                     d.host.bindings.region = player.region
                     d.host.bindings.region_world = player.info.world
                     d.host.client = leaving
-                    _ = d.host.dispatch_inventory_event(EVENT_CONTAINER_CLOSE, player_event("player", i64.wrap(leaving)), Shared(contents.copy()))
+                    _ = d.host.dispatch_inventory_event(EVENT_CONTAINER_CLOSE, player_event("player", i64.wrap(leaving)), Shared(contents.copy()), false)
                     d.host.clear_region()
                 }
                 if event == EVENT_HOT_RESTART_ADOPT {
@@ -33512,7 +33526,7 @@ impl Network {
         }
     }
 
-    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, drop_slots: u64 = 0) -> EventOutcome {
+    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0, owner: String? = none, target: (usize, i32)? = none, menu_view: VirtualMenu? = none, drop_slots: u64 = 0, live_inventory: bool = false) -> EventOutcome {
         let (raw, player_dim) = match self.connections[slot] {
             some(cx_cb_27956) => { let c = cx_cb_27956.value else panic("empty conn"); (plugin_player(c), c.player.dim) },
             none => return missed_player_event(event),
@@ -33561,7 +33575,7 @@ impl Network {
                 } else if let id = owner {
                     d.host.dispatch_owned_event(event, SCOPE_REGION, input, id)
                 } else if let contents = inventory {
-                    d.host.dispatch_inventory_event(event, input, Shared(contents.copy()))
+                    d.host.dispatch_inventory_event(event, input, Shared(contents.copy()), live_inventory)
                 } else {
                     d.host.dispatch_fields(event, SCOPE_REGION, input, entity)
                 }
@@ -34557,9 +34571,37 @@ impl Network {
                     saving.context(folder, c.copy())
                 }
             }
+        } else if anvil and self.journal_setup != none and not self.link.replaying() {
+            self.open_dynamic_anvil_journal(d)
         }
         self.dynamic_handles.insert(d, WorldOpens.handle(sequence).raw)
         return d
+    }
+
+    fn open_dynamic_anvil_journal(mut self, d: usize) {
+        let setup = self.journal_setup.copy()!
+        var saving = self.saving.take()!
+        let folder = self.dim_folder(d)
+        self.levels[d].journal_chunks()
+        self.levels[d].checkpoint_pois()
+        self.levels[d].set_poi_evict(not self.link.recording())
+        if let context = self.levels[d].chunks_saved_with() { saving.context("{folder}/region", context) }
+        let chunk = self.levels[d].chunk_gate()
+        let has_chunk_gate = chunk != none
+        if let gate = chunk { saving.gate(gate, some(folder.copy())) }
+        if let gate = self.levels[d].poi_gate() { saving.entity_gate(gate, some(folder.copy())) }
+        var es = self.take_entities(d)
+        es.list.journaling = true
+        if let jobs = mut es.jobs {
+            let id = self.world.dims[d].id.to_string()
+            let log = JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-dynamic-{hashed(id.to_bytes())}", locale: setup.locale }
+            jobs.journal(log, "{folder}/entities")
+            jobs.base(saving.bases())
+            saving.entity_gate(jobs.gate(), some(folder.copy()))
+        }
+        self.put_entities(d, es)
+        self.saving = some(saving)
+        self.journaled_dynamic_anvil.insert(d, has_chunk_gate)
     }
 
     fn has_plugin_services(self) -> bool {
@@ -35085,7 +35127,6 @@ impl Network {
         let storage = if let Tag.Str(target) = fields.find(String("storage")) { target.copy() } else { String("anvil") }
         let provider = storage != "anvil" and storage != "minecraft:anvil"
         if provider and not job.journal { fail String("provider worlds require the rescue journal") }
-        if not provider and job.journal { fail String("dynamic Anvil worlds require the rescue journal to be disabled") }
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         var settings = JavaHashMap<String, Tag>()
@@ -35152,7 +35193,7 @@ impl Network {
                 err(why) => { self.dynamic_stores = some(owners); fail why.copy() },
             }
         }
-        match owners.open_anvil(id, folder, self.world.settings.sync_chunk_writes) {
+        match owners.open_anvil(id, folder, self.world.settings.sync_chunk_writes or self.dynamic_journal != none) {
             ok(stores) => {
                 self.dynamic_stores = some(owners)
                 return (stores, WorldId.mint())
@@ -35368,6 +35409,10 @@ impl Network {
             self.link.pass_end()
         }
         self.unloading_world = none
+        if let chunk = self.journaled_dynamic_anvil.remove(d) {
+            let folder = self.dim_folder(d)
+            if let saving = mut self.saving { saving.retire_gates(folder, chunk) }
+        }
         if self.shared_provider_dimensions.contains(d) {
             self.shared_provider_dimensions.remove(d)
             self.provider_dimensions.remove(d)
@@ -41890,7 +41935,7 @@ impl Network {
             }
             if not virtual_slots.is_empty() {
                 if self.plugins_listen(EVENT_CONTAINER_OPEN) {
-                    if not self.allow_container_open(mut con, none, virtual_slots.copy()) { return OpenResult.PluginCancelled }
+                    if self.container_open_event(mut con, none, virtual_slots.copy()).cancelled { return OpenResult.PluginCancelled }
                     if not self.open_still_reachable(con, d, o, none) { return OpenResult.PluginCancelled }
                 }
                 if let view = menu_view {
@@ -41961,14 +42006,36 @@ impl Network {
                 let p = o.parts[0]
                 some((p.x, p.y, p.z))
             }
+            let live = con.player.mode != GameType.Spectator and (o.ender or o.vehicle != none or not o.parts.is_empty())
+            var ids = List<u64>()
+            for p in o.parts { ids.push(self.levels[d].openers(p.x, p.y, p.z).id) }
             var inventory = if o.ender { con.player.ender.items.copy() } else if let vehicle = o.vehicle {
                 self.boat_items(d, vehicle)
             } else {
                 items_of(self.levels[d], o)
             }
             while inventory.len() < o.slots() { inventory.push(none) }
-            if not self.allow_container_open(mut con, pos, inventory) { return OpenResult.PluginCancelled }
+            let outcome = self.container_open_event(mut con, pos, inventory.copy(), live)
+            if outcome.cancelled { return OpenResult.PluginCancelled }
             if not self.open_still_reachable(con, d, o, clicked ?? pos) { return OpenResult.PluginCancelled }
+            if not outcome.container_slots.is_empty() {
+                for i in 0..o.parts.len() {
+                    let p = o.parts[i]
+                    if self.levels[d].openers(p.x, p.y, p.z).id != ids[i] { return OpenResult.PluginCancelled }
+                }
+                inventory = if o.ender { con.player.ender.items.copy() } else if let vehicle = o.vehicle {
+                    self.boat_items(d, vehicle)
+                } else {
+                    items_of(self.levels[d], o)
+                }
+                while inventory.len() < o.slots() { inventory.push(none) }
+                let replaces_input = o.kind == FURNACE_MENU and outcome.container_slots.any(|slot| slot.0 == 0)
+                let old_input = if replaces_input { inventory[0].copy() } else { none }
+                for (i, stack) in outcome.container_slots { inventory[i] = stack.copy() }
+                let new_input = if replaces_input { inventory[0].copy() } else { none }
+                self.container_changed(mut con, o, inventory)
+                if replaces_input { self.furnace_input(d, o, old_input, new_input) }
+            }
             if let trader = o.trader {
                 var es = self.take_entities(d)
                 var mob = es.list.lend_mob(trader)!
@@ -42073,19 +42140,18 @@ impl Network {
         return entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 3.0)
     }
 
-    fn allow_container_open(mut self, con: mut Connection, pos: (i32, i32, i32)?, inventory: own List<Tag?>) -> bool {
+    fn container_open_event(mut self, con: mut Connection, pos: (i32, i32, i32)?, inventory: own List<Tag?>, live: bool = false) -> EventOutcome {
         let lent = self.lend_player(con)
-        if not lent { return true }
+        if not lent { return EventOutcome() }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         if let (x, y, z) = pos {
             fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         }
-        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_CONTAINER_OPEN, fields, true, some(inventory))
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_CONTAINER_OPEN, fields, true, some(inventory), live_inventory: live)
         self.take_lent(mut con, lent)
-        if not outcome.cancelled { return true }
-        self.send_inventory(mut con)
-        return false
+        if outcome.cancelled { self.send_inventory(mut con) }
+        return outcome
     }
 
     // Whether any of the blocks the opening `o` in the level `d` opens has a loot table it's yet to
@@ -42151,7 +42217,7 @@ impl Network {
             held.push(s.copy())
         }
         if self.plugins_listen(EVENT_CONTAINER_OPEN) {
-            if not self.allow_container_open(mut con, none, held.copy()) { return }
+            if self.container_open_event(mut con, none, held.copy()).cancelled { return }
             if con.player.awaiting or con.player.dim != d or not self.mount_valid(con, horse, made) { return }
         }
         if con.player.container != none {
@@ -112127,13 +112193,13 @@ impl Network {
         self.drain_between()
     }
 
-    // The answer to the request `id` for `command` of the player in `slot`, no more than 1000
-    // suggestions, `limitSuggestionCount` (CAL-165).
+    // The answer to the request `id` for `command` of the player in `slot`.
     fn answer_suggestion(mut self, slot: usize, id: i32, command: String) {
-        let found = self.suggestions_for(slot, command)
+        var contributors = List<String>()
+        let found = self.suggestions_for(slot, command, mut contributors)
         // The plugins' `tab_complete` sees them all, and the cap comes after its handlers (D2336).
         let hooked = self.plugins_listen(EVENT_TAB_COMPLETE)
-        let limit: usize = if hooked { found.list.len() } else { 1000 }
+        let limit: usize = if hooked or not contributors.is_empty() { found.list.len() } else { 1000 }
         var entries = List<SuggestionEntry>()
         for s in found.list {
             if entries.len() >= limit {
@@ -112142,18 +112208,31 @@ impl Network {
             entries.push(SuggestionEntry { text: s.text.copy(), tooltip: s.tooltip.copy() })
         }
         if hooked {
-            entries = self.tab_complete(slot, command, entries)
-            if entries.len() > 1000 { entries.truncate(1000) }
+            entries = self.tab_complete(slot, command, entries, mut contributors)
         }
         let answer = ClientboundCommandSuggestions { request: id, start: i32.wrap(found.start), length: i32.wrap(found.end - found.start), suggestions: entries }
         var back = self.take_conn(slot) else return
-        self.send(mut back, answer, State.Play)
+        self.send_suggestions(mut back, answer, contributors)
         self.put_conn(slot, back)
+    }
+
+    fn send_suggestions(mut self, con: mut Connection, answer: own ClientboundCommandSuggestions, contributors: List<String>) {
+        if contributors.is_empty() {
+            var vanilla = answer
+            if vanilla.suggestions.len() > 1000 { vanilla.suggestions.truncate(1000) }
+            self.send(mut con, vanilla, State.Play)
+        } else {
+            let (packet, dropped) = fit_suggestions(answer, con.out.compression(), self.world.registries)
+            if dropped > 0 {
+                self.logs.push(Entry.warn("Dropped {dropped} command suggestions from plugins {contributors.join(", ")} to fit the reply packet"))
+            }
+            self.send_bytes(mut con, packet)
+        }
     }
 
     // `tab_complete` (D2336): the suggestions `found` for `command` of the player in `slot` as the
     // plugins' handlers leave them, each one that was there with its tooltip, a new one with none.
-    fn tab_complete(mut self, slot: usize, command: String, found: own List<SuggestionEntry>) -> List<SuggestionEntry> {
+    fn tab_complete(mut self, slot: usize, command: String, found: own List<SuggestionEntry>, contributors: mut List<String>) -> List<SuggestionEntry> {
         let raw = match self.connections[slot] {
             some(cx_cb_100026) => { let c = cx_cb_100026.value else panic("empty conn"); plugin_player(c) },
             none => return found,
@@ -112166,6 +112245,10 @@ impl Network {
         fields.insert(String("suggestions"), Tag.List(texts))
         let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields, true)
         if not outcome.changed("suggestions") { return found }
+        if let owner = outcome.suggestion_plugin {
+            contributors.clear()
+            contributors.push(owner.copy())
+        }
         let Tag.List(items) = outcome.field("suggestions") ?? Tag.End else return found
         var at = Map<String, usize>()
         for i in 0..found.len() {
@@ -112184,7 +112267,7 @@ impl Network {
     // `getCompletionSuggestions` of its parse with the cursor at its end: what each child of the
     // node before the cursor suggests, a custom provider's as Calcite runs it, all as one
     // (CAL-165).
-    fn suggestions_for(mut self, slot: usize, command: String) -> Suggestions {
+    fn suggestions_for(mut self, slot: usize, command: String, contributors: mut List<String>) -> Suggestions {
         self.refresh_commands(slot, some(command.trim_prefix("/")), true)
         let (level, provider) = match self.connections[slot] {
             some(cx_cb_100058) => { let c = cx_cb_100058.value else panic("empty conn"); (c.player.level, c.command_access != none) },
@@ -112253,6 +112336,7 @@ impl Network {
             for text in read_suggestions(reply.output) {
                 b.suggest(text.copy(), none)
             }
+            if not b.list.is_empty() and not contributors.contains(ask.plugin) { contributors.push(ask.plugin.copy()) }
             parts.push(create(command.copy(), b.list.copy()))
         }
         return merge(command, parts)
@@ -153426,6 +153510,87 @@ fn packet_writer(registries: Shared<Registries>?) -> Writer {
 // as it's sent (CAL-734).
 pub fn encode_play<T: Wire + Packet>(p: T) -> List<u8> {
     return encode_play_with(p, none)
+}
+
+fn fit_suggestions(reply: ClientboundCommandSuggestions, threshold: i32, registries: Shared<Registries>?) -> (List<u8>, usize) {
+    var wire = List<u8>()
+    var scratch = List<u8>()
+    let full = encode_play_with(reply, registries)
+    if unwritable(full) == none and (if let ok = frame_packet_for(full, threshold, mut wire, mut scratch) { true } else { false }) {
+        return (full, 0)
+    }
+    var short = reply.copy()
+    short.suggestions.clear()
+    var best = encode_play_with(short, registries)
+    var kept: usize = 0
+    var end = reply.suggestions.len()
+    while kept + 1 < end {
+        let middle = kept + (end - kept) / 2
+        short.suggestions = reply.suggestions[..middle].copy()
+        let packet = encode_play_with(short, registries)
+        wire.clear()
+        if unwritable(packet) == none and (if let ok = frame_packet_for(packet, threshold, mut wire, mut scratch) { true } else { false }) {
+            kept = middle
+            best = packet
+        } else {
+            end = middle
+        }
+    }
+    return (best, reply.suggestions.len() - kept)
+}
+
+@test
+fn suggestion_reply_fits_frame() {
+    let text = String("é").repeat(32767)
+    var suggestions = List<SuggestionEntry>()
+    for _ in 0..256 {
+        suggestions.push(SuggestionEntry { text: text.copy(), tooltip: none })
+    }
+    let answer = ClientboundCommandSuggestions { request: 123, start: 4, length: 2, suggestions: suggestions }
+    for (threshold, want) in [(-1, 31usize), (256, 127usize)] {
+        let (packet, dropped) = fit_suggestions(answer, threshold, none)
+        var r = Reader.new(packet)
+        assert(r.varint()! == ClientboundCommandSuggestions.id(State.Play))
+        let back = ClientboundCommandSuggestions.read(mut r)!
+        assert(back.request == 123 and back.start == 4 and back.length == 2)
+        assert(back.suggestions.len() == want and dropped == 256usize - want)
+        assert(back.suggestions[want - 1].text == text)
+    }
+    var short = List<SuggestionEntry>()
+    for _ in 0..1001 {
+        short.push(SuggestionEntry { text: String("short"), tooltip: none })
+    }
+    let reply = ClientboundCommandSuggestions { request: 123, start: 4, length: 2, suggestions: short }
+    let (packet, dropped) = fit_suggestions(reply, -1, none)
+    var r = Reader.new(packet)
+    _ = r.varint()!
+    let back = ClientboundCommandSuggestions.read(mut r)!
+    assert(back.suggestions.len() == 1001 and dropped == 0)
+}
+
+@test
+fn oversized_plugin_suggestions_leave_connection_open() {
+    let net = Net.new()!
+    let (network, conn, _) = connected_server(net)
+    var server = network
+    let slot = conn.slot()
+    var con = server.take_conn(slot)!
+    con.phase = Phase.Play
+    con.outbound = State.Play
+    let text = String("é").repeat(32767)
+    var entries = List<SuggestionEntry>()
+    for _ in 0..32 {
+        entries.push(SuggestionEntry { text: text.copy(), tooltip: none })
+    }
+    let reply = ClientboundCommandSuggestions { request: 8, start: 1, length: 0, suggestions: entries }
+    server.send_suggestions(mut con, reply, [String("oversized")])
+    con.out.flush_now()
+    server.put_conn(slot, con)
+    server.flush()
+    assert(not server.connections[slot]!.value!.closing, "oversized suggestions closed the connection")
+    assert(server.sending.wire_bytes > 0, "no suggestion reply was written")
+    let logs = server.take_logs()
+    assert(logs.len() == 1 and logs[0].level == LogLevel.Warn and logs[0].message.contains("oversized"), "expected one warning naming the plugin")
 }
 
 pub fn encode_play_with<T: Wire + Packet>(p: T, registries: Shared<Registries>?) -> List<u8> {

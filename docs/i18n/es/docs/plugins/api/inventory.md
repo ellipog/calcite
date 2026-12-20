@@ -131,7 +131,7 @@ Inicia el seguimiento de un menú virtual pendiente una sola vez durante la llam
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 218 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 221 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edita una copia de las ranuras visibles de tu menú abierto. Los cambios se apli
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 219 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 222 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Solicita el cierre de tu menú abierto. Solo se cierra tras una llamada correcta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 220 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 223 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);

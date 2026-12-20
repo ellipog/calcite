@@ -131,7 +131,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 218 | 1.4 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 221 | 1.4 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 219 | 1.4 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 222 | 1.4 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 220 | 1.4 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 223 | 1.4 | region | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);

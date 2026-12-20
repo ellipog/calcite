@@ -35,7 +35,7 @@ import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, LiveInputs, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
@@ -105,7 +105,7 @@ import protocol.ids.{PROTOCOL_VERSION}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
-import server.i18n.{Locale, dynamic_worlds_need_journal_support}
+import server.i18n.{Locale}
 import server.link.{Link}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
@@ -155,7 +155,6 @@ pub struct Settings {
     pub calx: String = "calx"
     /// The features this host provides, one bit each.
     pub features: u64 = 1
-    dynamic_worlds_blocked_by_journal: bool = false
     pub live_terrain: bool = false
     /// Whether the server records or replays an input log: terrain providers' calls then settle
     /// at ticks and managed waits, where the log keeps the result (CAL-1689).
@@ -180,8 +179,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn configure_dynamic_worlds(mut self, rescue_journal: bool) {
-        self.dynamic_worlds_blocked_by_journal = rescue_journal
+    pub fn configure_dynamic_worlds(mut self) {
         self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
     }
 }
@@ -2542,6 +2540,8 @@ pub struct EventOutcome {
     /// Whether an enabled plugin's handler didn't run, the budget it was to run on spent. Where it
     /// was for what a client did and could have cancelled it, the event ends cancelled.
     pub skipped: bool = false
+    pub suggestion_plugin: String? = none
+    pub container_slots: List<(usize, Tag?)> = []
 }
 
 impl EventOutcome {
@@ -2894,9 +2894,6 @@ impl PluginHost {
             host.bindings.before_packs = true
         }
         host.setup_load_clocks(tape.records_load_clocks(), tape.take_load_clocks())
-        if host.settings.dynamic_worlds_blocked_by_journal {
-            host.bindings.dynamic_worlds_refusal = some(dynamic_worlds_need_journal_support(host.settings.locale))
-        }
         unsafe {
             let p = Box([0u64]).into_ptr()
             host.bindings.nest = u64(p.addr())
@@ -4842,8 +4839,8 @@ impl PluginHost {
         return self.dispatch(event, scope, input, none, true, none, entity: entity)
     }
 
-    pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>) -> EventOutcome {
-        return self.dispatch(event, SCOPE_REGION, input, none, true, some(slots))
+    pub fn dispatch_inventory_event(mut self, event: u32, input: List<u8>, slots: own Shared<List<Tag?>>, live: bool) -> EventOutcome {
+        return self.dispatch(event, SCOPE_REGION, input, none, true, some(slots), live_inventory: live)
     }
 
     pub fn dispatch_owned_event(mut self, event: u32, scope: u32, input: List<u8>, owner: String) -> EventOutcome {
@@ -4873,7 +4870,7 @@ impl PluginHost {
         return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame), cancellable, none, fixed)
     }
 
-    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none) -> EventOutcome {
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -4882,6 +4879,7 @@ impl PluginHost {
         let at = usize(event)
         var current = input.copy()
         var frame = original
+        var contents = inventory.copy()
         // An event fired for what a client sent runs on the budget for clients, and what the
         // client did is refused where a handler that could cancel it didn't run, so a flood
         // can't get past a check (CAL-2019).
@@ -4905,7 +4903,7 @@ impl PluginHost {
                 let observe = priority == PRIORITY_OBSERVE
                 var call_input = current.copy()
                 var snapshot: (AbiHandle, Shared<List<Tag?>>)? = none
-                if let slots = inventory {
+                if let slots = contents {
                     self.next_snapshot = (self.next_snapshot + 1) & INVENTORY_SERIAL_MASK
                     let h = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_snapshot), u32.wrap(self.next_snapshot >> 32) | 0x800000)
                     var fields = compound_of(current)
@@ -4916,7 +4914,7 @@ impl PluginHost {
                     }
                     snapshot = some((h, slots.copy()))
                 }
-                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, entity: entity })
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and cancellable and not observe, event: event, mutable: not observe and notice == none, break_frame: frame.copy(), fixed: fixed.copy(), inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited)
                 self.bindings.event = none
                 if mining_check(event) and not observe and (out.fault != none or out.status == none or out.code() < 0) {
@@ -4930,15 +4928,27 @@ impl PluginHost {
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
                 if unjudged and mining_check(event) { outcome.cancelled = true }
+                if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
+                    var shown = contents!.value.copy()
+                    for (slot, stack) in out.effects.container_slots {
+                        shown[slot] = stack.copy()
+                        outcome.container_slots.push((slot, stack.copy()))
+                    }
+                    contents = some(Shared(shown))
+                }
                 if out.effects.event_input.is_empty() { continue }
                 current = out.effects.event_input.copy()
                 frame = out.effects.break_frame.copy()
                 for name in out.effects.touched {
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
+                    if name == "suggestions" and event == EVENT_TAB_COMPLETE {
+                        outcome.suggestion_plugin = some(self.plugins[plugin].manifest.id.copy())
+                    }
                 }
             }
         }
         if unjudged { outcome.cancelled = true }
+        if outcome.cancelled { outcome.container_slots.clear() }
         if not outcome.touched.is_empty() {
             if let kept = frame {
                 if let Tag.Compound(fields) = kept.value { outcome.fields = some(fields.copy()) }

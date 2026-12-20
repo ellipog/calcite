@@ -187,15 +187,22 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         let handle = if key == 9 { unsafe { fixture_open_handle() } } else { key }
         let file = if input[8] == 2 { "poi" } else { "record" }
         var bytes = List<u8>()
-        let result = abi.storage_file_read(ctx, handle, file, mut bytes)
-        if result == STATUS_NOT_FOUND {
+        var size = 0u64
+        let status = abi.storage_file_size(ctx, handle, file, mut size)
+        if status == STATUS_NOT_FOUND {
             out = [1]
-        } else if result >= 20 {
-            out.extend(bytes)
-        } else if result >= 0 {
+        } else if status != 0 or size > 16777216 {
+            panic("storage_file_size({file}): status {status}, size {size}")
+        } else if size < 20 {
             out = [2, 3, 0, 0, 0, 98, 97, 100]
         } else {
-            return -94
+            let result = abi.storage_file_read_at(ctx, handle, file, 0, u32.wrap(size), mut bytes)
+            if result < 0 { panic("storage_file_read_at({file}): status {result}") }
+            if result < 20 or u64(u32.wrap(result)) != size or usize(u32_le(bytes, 16)) != bytes.len() - 20 {
+                out = [2, 3, 0, 0, 0, 98, 97, 100]
+            } else {
+                out.extend(bytes)
+            }
         }
     } else if op == 3 or op == 4 {
         let key = u64_le(input, 9)
@@ -205,7 +212,7 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         let next = input[at..at + 16].copy()
         var bytes = List<u8>()
         let result = abi.storage_file_read(ctx, handle, file, mut bytes)
-        if result != STATUS_NOT_FOUND and result < 0 { return -95 }
+        if result != STATUS_NOT_FOUND and result < 0 { panic("storage_file_read({file}) before save: status {result}") }
         if result >= 0 and result < 16 {
             return abi.invocation_output(ctx, [2, 3, 0, 0, 0, 98, 97, 100])
         }
@@ -217,15 +224,24 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
             out.extend(next.copy())
             var record = next
             if op == 3 { record.extend(input[at + 16..].copy()) } else { put_u32_le(mut record, 0) }
-            if abi.storage_file_replace(ctx, handle, file, record) != 0 { return -96 }
+            if result > 0 and usize.wrap(result) > record.len() {
+                let status = abi.storage_file_replace(ctx, handle, file, record)
+                if status != 0 { panic("storage_file_replace({file}): status {status}") }
+            } else {
+                let body = abi.storage_file_write_at(ctx, handle, file, 16, record[16..].copy())
+                if body != 0 { panic("storage_file_write_at({file}, 16): status {body}") }
+                let revision = abi.storage_file_write_at(ctx, handle, file, 0, record[..16].copy())
+                if revision != 0 { panic("storage_file_write_at({file}, 0): status {revision}") }
+            }
         }
     } else if op == 5 {
         let handle = unsafe { fixture_open_handle() }
         for file in ["section", "record", "poi"] {
             let synced = abi.storage_file_sync(ctx, handle, file)
-            if synced != 0 and synced != STATUS_NOT_FOUND { return -96 }
+            if synced != 0 and synced != STATUS_NOT_FOUND { panic("storage_file_sync({file}): status {synced}") }
         }
-        if abi.storage_file_sync(ctx, handle, "") != 0 { return -96 }
+        let synced = abi.storage_file_sync(ctx, handle, "")
+        if synced != 0 { panic("storage_file_sync(store directory): status {synced}") }
         put_u64_le(mut out, u64_le(input, 8))
     } else if op == 6 {
         for _ in 0..128 { out.push(0) }
@@ -1516,8 +1532,8 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
         } else {
             let flushed = parity_records(root, "{players}-old/{player_file}")
             check(flushed[..3] == expected[..3] and flushed[3] != expected[3], "provider-flushed/player-failed cut was not reached")
-            for rewind in [false, true] {
-                let restart = "{dir}/crash-restart-{rewind}"
+            for cut in ["flushed", "rewind", "torn"] {
+                let restart = "{dir}/crash-restart-{cut}"
                 let copied = "{restart}/world"
                 copy_dir_all(world, copied)!
                 copy_dir_all(rescue.copy(), "{restart}/rescue")!
@@ -1525,16 +1541,22 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
                 rename(blocked.copy(), "{restart}/blocked-player-path")!
                 rename("{blocked}-old", blocked.copy())!
                 check(read("{blocked}/{player_file}")! == old_player, "restart cut lost the old player file")
-                if rewind {
+                if cut != "flushed" {
                     for i in 0..provider_files.len() {
                         write_bytes("{copied}/{PARITY_ROOT}/storage/testmod/{provider_files[i]}", old[i].copy())!
                     }
                 }
+                if cut == "torn" {
+                    write_bytes("{copied}/{PARITY_ROOT}/storage/testmod/record", old[1][..18].copy())!
+                }
                 var recovery = PinnedRecovery.new(factory.copy(), copied, pin.world.copy())
                 var recovered = List<Entry>()
                 let result = recover_through("{restart}/rescue", copied, "world", id, "2026-12-16_05-00-02", none, Locale.En, mut recovery, mut recovered)
-                if let Recovery.Done(_) = result {} else { panic("provider crash cut {rewind} did not recover: {result}, {recovered}") }
-                check(parity_records("{copied}/{PARITY_ROOT}/storage/testmod", "{blocked}/{player_file}") == expected, "crash cut {rewind} differs from synced chunk, entity, POI or player state")
+                if let Recovery.Done(_) = result {} else {
+                    let backend = if wasm { "WASM" } else { "native" }
+                    panic("{backend} provider crash cut {cut} did not recover: {result}, {recovered}")
+                }
+                check(parity_records("{copied}/{PARITY_ROOT}/storage/testmod", "{blocked}/{player_file}") == expected, "crash cut {cut} differs from synced chunk, entity, POI or player state")
             }
         }
         check(chunk_store.close() == none and stores.drain_rest().is_empty(), "crash fixture provider close")
@@ -1854,7 +1876,11 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     let reopened = u64_le(read(handle_file.copy())!, 0)
     check(reopened != handle, "wire reopen reused the closed handle")
     let failed = store.read_revision(ChunkPos { x: 3, z: 0 }, mut lines)
-    check(failed == RevisionRead.Failed(true, String("the storage callback faulted")), "wire callback fault: {failed}")
+    if let RevisionRead.Failed(true, reason) = failed {
+        check(reason.starts_with("the storage callback faulted: returned -93"), "wire callback fault: {failed}")
+    } else {
+        panic("wire callback fault: {failed}")
+    }
     check(store.open_provider(mut lines) == none, "wire replacement must reject the faulted handle")
     check(u64_le(read(handle_file)!, 0) != reopened, "wire replacement reused the faulted handle")
     check(store.close() == none and stores.drain_rest().is_empty(), "wire close")

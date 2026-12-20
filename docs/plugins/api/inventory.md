@@ -131,7 +131,7 @@ Track a pending virtual menu once during the call that opens it. Only the owner 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 218 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+| 221 | 1.4 | region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edit a copy of the displayed slots in your open menu. Changes apply together whe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 219 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+| 222 | 1.4 | region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Queue a close for your open menu. It takes effect after a successful call only i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 220 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+| 223 | 1.4 | region | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);

@@ -131,7 +131,7 @@ Begynn å følge en virtuell meny én gang i kallet som åpner den. Bare eieren 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 218 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 221 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Rediger en kopi av plassene som vises i den åpne menyen din. Endringene trer i 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 219 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 222 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Legger en forespørsel om å lukke den åpne menyen din i kø. Menyen lukkes bar
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 220 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
+| 223 | 1.4 | region | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
