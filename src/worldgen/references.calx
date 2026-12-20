@@ -21,14 +21,104 @@ pub struct Refs {
     pub chunks: LongOpenHashSet
 }
 
-/// Every chunk's starts, by `chunk_key`.
+const START_CELL_SHIFT: i32 = 4
+
+/// Cached horizontal bounds of a non-empty start, with terrain-adaptation margin applied.
+pub struct StartEntry {
+    pub structure: usize
+    pub min_x: i32
+    pub min_z: i32
+    pub max_x: i32
+    pub max_z: i32
+}
+
+/// Every chunk's starts, by `chunk_key`, with an optional spatial index of non-empty starts
+/// populated by `Scheduler` so `create_references` skips empty chunks and avoids recomputing
+/// `pieces_box` on every query.
 pub struct StartMap {
     pub chunks: Map<i64, Shared<List<Start>>>
+    pub indexed: bool = false
+    pub non_empty: Map<i64, List<StartEntry>> = Map<i64, List<StartEntry>>()
+    pub cells: Map<i64, List<i64>> = Map<i64, List<i64>>()
 }
 
 impl StartMap {
     pub fn new() -> StartMap {
         return StartMap { chunks: Map<i64, Shared<List<Start>>>() }
+    }
+
+    pub fn new_indexed() -> StartMap {
+        return StartMap { chunks: Map<i64, Shared<List<Start>>>(), indexed: true }
+    }
+
+    pub fn put(mut self, s: Structures, key: i64, shared: own Shared<List<Start>>) {
+        if self.indexed {
+            var entries = List<StartEntry>()
+            for start in shared.value {
+                let st = s.structure_ids.get(start.id) else continue
+                if start.pieces.is_empty() {
+                    continue
+                }
+                var b = pieces_box(start.pieces)
+                if s.structures[st].adaptation != ADAPT_NONE {
+                    b.min_x -= 12
+                    b.min_z -= 12
+                    b.max_x += 12
+                    b.max_z += 12
+                }
+                entries.push(StartEntry { structure: st, min_x: b.min_x, min_z: b.min_z, max_x: b.max_x, max_z: b.max_z })
+            }
+            let had = self.non_empty.contains(key)
+            if entries.is_empty() {
+                if had {
+                    _ = self.non_empty.remove(key)
+                    self.remove_from_cell(key)
+                }
+            } else {
+                self.non_empty.insert(key, entries)
+                if not had {
+                    let cell = chunk_key(i32.wrap(key) >> START_CELL_SHIFT, i32.wrap(key >> 32) >> START_CELL_SHIFT)
+                    if self.cells.contains(cell) {
+                        self.cells[cell].push(key)
+                    } else {
+                        self.cells.insert(cell, [key])
+                    }
+                }
+            }
+        }
+        self.chunks.insert(key, shared)
+    }
+
+    pub fn remove(mut self, key: i64) -> Shared<List<Start>>? {
+        if self.indexed {
+            match self.non_empty.remove(key) {
+                some(_) => self.remove_from_cell(key),
+                none => {},
+            }
+        }
+        return self.chunks.remove(key)
+    }
+
+    fn remove_from_cell(mut self, key: i64) {
+        let cell = chunk_key(i32.wrap(key) >> START_CELL_SHIFT, i32.wrap(key >> 32) >> START_CELL_SHIFT)
+        if not self.cells.contains(cell) {
+            return
+        }
+        var i: usize = 0
+        while i < self.cells[cell].len() {
+            if self.cells[cell][i] == key {
+                let last = self.cells[cell].len() - 1
+                if i != last {
+                    self.cells[cell].swap(i, last)
+                }
+                _ = self.cells[cell].pop()
+                if self.cells[cell].is_empty() {
+                    _ = self.cells.remove(cell)
+                }
+                return
+            }
+            i += 1
+        }
     }
 }
 
@@ -58,6 +148,62 @@ pub fn create_references(s: Structures, starts: StartMap, cx: i32, cz: i32) -> L
     var refs = List<Refs>()
     let bx = cx << 4
     let bz = cz << 4
+    if starts.indexed {
+        if starts.non_empty.is_empty() {
+            return refs
+        }
+        var found = List<(i32, i32, i64)>()
+        for cell_x in (cx - 8) >> START_CELL_SHIFT..=((cx + 8) >> START_CELL_SHIFT) {
+            for cell_z in (cz - 8) >> START_CELL_SHIFT..=((cz + 8) >> START_CELL_SHIFT) {
+                let list = starts.cells.find(chunk_key(cell_x, cell_z)) else continue
+                for key in list {
+                    let sx = i32.wrap(key)
+                    let sz = i32.wrap(key >> 32)
+                    if sx >= cx - 8 and sx <= cx + 8 and sz >= cz - 8 and sz <= cz + 8 {
+                        found.push((sx, sz, key))
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return refs
+        }
+        if found.len() > 1 {
+            found.sort()
+        }
+        for (_, _, key) in found {
+            let entries = starts.non_empty.find(key) else continue
+            for entry in entries {
+                if entry.max_x >= bx and entry.min_x <= bx + 15 and entry.max_z >= bz and entry.min_z <= bz + 15 {
+                    var at: usize? = none
+                    for i in 0..refs.len() {
+                        if refs[i].structure == entry.structure {
+                            at = some(i)
+                        }
+                    }
+                    if let i = at {
+                        _ = refs[i].chunks.add(key)
+                    } else {
+                        var set = LongOpenHashSet.new()
+                        _ = set.add(key)
+                        refs.push(Refs { structure: entry.structure, chunks: set })
+                    }
+                }
+            }
+        }
+        if refs.len() < 2 {
+            return refs
+        }
+        let rank = ranks_of(s)
+        for i in 1..refs.len() {
+            var j = i
+            while j > 0 and rank[refs[j - 1].structure] > rank[refs[j].structure] {
+                refs.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        return refs
+    }
     for sx in cx - 8..cx + 9 {
         for sz in cz - 8..cz + 9 {
             let key = chunk_key(sx, sz)

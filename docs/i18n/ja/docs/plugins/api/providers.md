@@ -22,6 +22,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `stage` | 0 | チャンクに対して `WorldgenStage` を 1 つ実行します。 | 操作 ID。`worldgen_stage` でチャンクを、`worldgen_section_read` でセクションを読みます。 | `structure_starts` では、保存形式の構造物開始データを持つコンパウンドの NBT リストを `invocation_output` で返します。不正な開始データがあれば結果全体が拒否されます。他のステージは何も返さず、ワールド生成関数でセクション、高さマップ、エンティティ、ブロックエンティティを書き込みます。 |
 | `spawn_position` | 1 | ワールドのスポーン位置を選びます。 | 操作 ID の後にリトルエンディアン `u64` のワールドのハンドル。 | `BlockPos`。 |
 | `locate_structure` | 2 | `/locate` 用に最も近い構造物を探します。 | 操作 ID の後に `structure` とブロック座標の `from` を含む NBT コンパウンド。 | `BlockPos`。範囲内になければ何も返しません。 |
+| `init` | 3 | `provider_claim_ops` で有効にします。生成ワーカーのコピーがクレームを初めて使うときに実行します。ステージ入力では操作 ID の後ろにキャッシュが付きます。 | 操作 ID、生のシード（`i64`）、最小 Y と高さ（`i32`）をリトルエンディアンで並べ、その後に UTF-8 のワールド ID が続きます。 | `invocation_output` で最大 64 KiB の不変キャッシュを返します。 |
+| `shutdown` | 4 | `init` と一緒に有効にします。初期化に成功したワーカーコピーの破棄時に実行します。無効なプロバイダーは呼びません。 | 操作 ID にキャッシュのバイト列が続きます。 | なし。 |
 
 ## chunk_storage
 
