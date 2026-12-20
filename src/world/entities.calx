@@ -1998,9 +1998,6 @@ pub struct Entities {
     // The mobs given searches found ahead of their turns, which let go of them as the next are
     // given (CAL-2038).
     ahead_given: List<i32> = List<i32>()
-    // The encoded `BlockState` of each state compact falling blocks were made with, as
-    // `BlockState.CODEC` writes it, so materialized compact entries save their real block.
-    compact_blocks: Map<u32, Shared<Tag>> = Map<u32, Shared<Tag>>()
 }
 
 impl Entities {
@@ -3206,49 +3203,6 @@ impl Entities {
         }
     }
 
-    /// Remembers the encoded block of `state`, as `BlockState.CODEC` writes it, for compact
-    /// entries materialized later.
-    pub fn remember_compact_block(mut self, state: u32, block: Shared<Tag>) {
-        if not self.compact_blocks.contains(state) {
-            self.compact_blocks.insert(state, block.copy())
-        }
-    }
-
-    /// Materializes every live compact falling block into a full `Entity.Falling`, with the
-    /// block remembered for its state, splicing its ID into the tick list in `entered` order as
-    /// a promoted one is. Query paths that hand out entity IDs or targets call this so callers
-    /// can read and act on what they find.
-    pub fn materialize_compact_falling(mut self) {
-        if not self.has_compact_falling() {
-            return
-        }
-        let (cfs, old_cursor, old_end) = self.take_all_compact_falling()
-        var pre_ids = List<(u64, i32)>()
-        var mid_ids = List<(u64, i32)>()
-        var post_ids = List<(u64, i32)>()
-        var idx: usize = 0usize
-        for cf in cfs {
-            if cf.alive {
-                let tag = if let t = self.compact_blocks.find(cf.state) {
-                    t.copy()
-                } else {
-                    Shared(Tag.End)
-                }
-                let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag)
-                self.add_falling_no_tick_list(p, cf.arrival_seq)
-                if idx < old_cursor {
-                    pre_ids.push((cf.entered, cf.id))
-                } else if idx < old_end {
-                    mid_ids.push((cf.entered, cf.id))
-                } else {
-                    post_ids.push((cf.entered, cf.id))
-                }
-            }
-            idx += 1usize
-        }
-        self.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
-    }
-
     fn entered_at_row(self, row: usize) -> u64 {
         if row < self.hot.len() and self.hot[row].valid {
             return self.hot[row].entered
@@ -4163,8 +4117,7 @@ impl Entities {
     /// is its dragon's. Each comes with where its eyes are, `getEyePosition`: its own place
     /// across, not its box's middle (CAL-1078), at `getEyeY`. The players in the sections looked
     /// at come in their places among the rest with no box, for the caller.
-    pub fn look_candidates(mut self, b: Aabb, except: i32) -> List<(i32, Aabb?, (f64, f64, f64))> {
-        self.materialize_compact_falling()
+    pub fn look_candidates(self, b: Aabb, except: i32) -> List<(i32, Aabb?, (f64, f64, f64))> {
         var out = List<(i32, Aabb?, (f64, f64, f64))>()
         for id in self.found(b, except, -1 ^ LENT) {
             if self.players_in.contains(id) {
@@ -4174,6 +4127,17 @@ impl Entities {
             let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             let body = body_of(e.value!)
             out.push((id, some(box_of(e.value!)), (body.x, body.y + f64(body.eyes), body.z)))
+        }
+        if self.compact_live > 0usize {
+            let eye_h = f64(0.98f32 * 0.85f32)
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != except {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        out.push((cf.id, some(cb), (f64(cf.bx) + 0.5, cf.y + eye_h, f64(cf.bz) + 0.5)))
+                    }
+                }
+            }
         }
         for p in self.parts_reached(b, except) {
             let owner = self.part_of(p.id)
@@ -5308,8 +5272,7 @@ impl Entities {
     /// Every entity whose box meets `b` and every player in the sections looked at, whose boxes
     /// the caller tests, in the order the entities' sections give them, as vanilla's
     /// `EntitySectionStorage.getEntities` does for a selector with a box (CAL-165).
-    pub fn in_box_order(mut self, b: Aabb, include_remote: bool = false) -> List<i32> {
-        self.materialize_compact_falling()
+    pub fn in_box_order(self, b: Aabb, include_remote: bool = false) -> List<i32> {
         var out = List<i32>()
         let kinds = 16383 | PLAYERS | BOLTS | FALLING | BOATS | CARTS | HANGING | OMENS | PROPS
         let ids = if include_remote { self.ordered_found(b, -1, kinds) } else { self.found(b, -1, kinds) }
@@ -5324,6 +5287,16 @@ impl Entities {
                 }
             }
             out.push(id)
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        out.push(cf.id)
+                    }
+                }
+            }
         }
         return out
     }
@@ -13917,8 +13890,7 @@ impl Entities {
     /// says may be, after the rest, as `Level.getEntities` gives them (CAL-751), the one the line
     /// from `from` to `to` meets nearest, as `AABB.clip` meets it, and how far, squared; none
     /// where it meets none.
-    pub fn picked_along(mut self, area: Aabb, except: i32, from: (f64, f64, f64), to: (f64, f64, f64)) -> (i32, f64)? {
-        self.materialize_compact_falling()
+    pub fn picked_along(self, area: Aabb, except: i32, from: (f64, f64, f64), to: (f64, f64, f64)) -> (i32, f64)? {
         var best: (i32, f64)? = none
         for id in self.found(area, except, 2047 | 2048 | 8192 | 32768 | FALLING | BOATS | CARTS | HANGING | OMENS | PROPS) {
             if not self.pickable(id) {
@@ -13933,6 +13905,24 @@ impl Entities {
                 }
             }
             best = some((id, dd))
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != except {
+                    let cb = compact_aabb(cf)
+                    if not cb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                        continue
+                    }
+                    let at = box_clip(cb.min_x, cb.min_y, cb.min_z, cb.max_x, cb.max_y, cb.max_z, from, to) else continue
+                    let dd = distance_sqr(from, at)
+                    if let (_, nearest) = best {
+                        if dd >= nearest {
+                            continue
+                        }
+                    }
+                    best = some((cf.id, dd))
+                }
+            }
         }
         for p in self.parts_reached(area, except) {
             let b = p.bounds
@@ -13976,6 +13966,16 @@ impl Entities {
             }
             if box_of(e.value!).inflate(r, r, r).holds(eyes) {
                 return true
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != except {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) and cb.holds(eyes) {
+                        return true
+                    }
+                }
             }
         }
         for p in self.parts_reached(area, except) {
@@ -15029,6 +15029,16 @@ impl Entities {
             let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             if not body_of(e.value!).removed {
                 return true
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        return true
+                    }
+                }
             }
         }
         return not self.parts_targets(b, none).is_empty()
@@ -21787,7 +21797,7 @@ impl Entities {
     // redirectable projectiles among them, which it redirects (CAL-182, CAL-416); and the
     // boats and minecarts, which it hits (CAL-417). Nothing that goes through blocks, `noPhysics`,
     // `AbstractHurtingProjectile.canHitEntity`: a shulker's bullet, a vex (CAL-897).
-    fn fireball_targets(mut self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
+    fn fireball_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         let reach = b.reach()
         let wind = wind_kind(b.kind)
         var kept = List<Target>()
@@ -21809,7 +21819,7 @@ impl Entities {
     // What a shulker's bullet may hit along its way (CAL-200): what any projectile may,
     // `projectile_targets`, but what goes through blocks, `noPhysics`, as a vex,
     // `ShulkerBullet.canHitEntity`.
-    fn bullet_targets(mut self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
+    fn bullet_targets(self, b: Fireball, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         var kept = List<Target>()
         for target in self.projectile_targets(b.reach(), b.body.id, b.left_owner, owner, players, true, true) {
             if not self.passes_through(target.id) {
@@ -22804,7 +22814,7 @@ impl Entities {
 
     // What the thrown potion `p` may hit along its way, `getEntityHitResult`'s candidates (D527),
     // `projectile_targets`, boats and minecarts among them (CAL-417).
-    fn thrown_targets(mut self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
+    fn thrown_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         return self.projectile_targets(p.reach(), p.body.id, p.left_owner, owner, players, true, true)
     }
 
@@ -23003,7 +23013,7 @@ impl Entities {
     // potion may, then the items alive whose boxes meet its reach. The wind charges and large
     // fireballs among them, which it redirects and hooks (CAL-416), and the boats and minecarts,
     // `VehicleEntity.isPickable` (CAL-418).
-    fn hook_targets(mut self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
+    fn hook_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         let reach = p.reach()
         var out = self.projectile_targets(reach, p.body.id, p.left_owner, owner, players, true, true)
         for found in self.ordered_found(reach, p.body.id, 1) {
@@ -23027,8 +23037,7 @@ impl Entities {
     // ride nor what rides with them (CAL-418); then the ender dragons' parts, `parts_targets`
     // (CAL-167). Where `vehicles`, the boats and minecarts too, `VehicleEntity`'s, for a thrown
     // item, whose hit hurts them (CAL-417).
-    fn projectile_targets(mut self, reach: Aabb, id: i32, left_owner: bool, owner: OwnerView?, players: List<Follower>, redirectable: bool, vehicles: bool) -> List<Target> {
-        self.materialize_compact_falling()
+    fn projectile_targets(self, reach: Aabb, id: i32, left_owner: bool, owner: OwnerView?, players: List<Follower>, redirectable: bool, vehicles: bool) -> List<Target> {
         var out = List<Target>()
         var own_root: i32? = none
         if let o = owner {
@@ -23095,6 +23104,16 @@ impl Entities {
                     }
                 },
                 _ => {},
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != id {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) {
+                        out.push(Target { id: cf.id, bounds: cb, x: f64(cf.bx) + 0.5, y: cf.y, z: f64(cf.bz) + 0.5, player: false })
+                    }
+                }
             }
         }
         for pl in players {
@@ -23676,8 +23695,7 @@ impl Entities {
     // the boats and minecarts, `VehicleEntity`'s, not gone (CAL-417). Where it hasn't left its
     // owner, nothing that rides at bottom what they do, `isPassengerOfSameVehicle`: not them, what
     // they ride nor what rides with them (CAL-418).
-    fn targets_of(mut self, a: Arrow, owner: OwnerView?, players: List<Follower>) -> List<Target> {
-        self.materialize_compact_falling()
+    fn targets_of(self, a: Arrow, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         let reach = a.reach()
         var out = List<Target>()
         var own_root: i32? = none
@@ -23743,6 +23761,16 @@ impl Entities {
                     }
                 },
                 _ => {},
+            }
+        }
+        if self.compact_live > 0usize {
+            for cf in self.compact_falling {
+                if cf.alive and cf.id != a.body.id and a.may_hit(cf.id, false, owner, self.pvp) {
+                    let cb = compact_aabb(cf)
+                    if cb.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) {
+                        out.push(Target { id: cf.id, bounds: cb, x: f64(cf.bx) + 0.5, y: cf.y, z: f64(cf.bz) + 0.5, player: false })
+                    }
+                }
             }
         }
         for p in players {
